@@ -1,4 +1,0 @@
-web/gen/
-zig/zig-out/
-zig/.zig-cache/
-results/*.log
