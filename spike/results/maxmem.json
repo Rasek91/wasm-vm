@@ -1,0 +1,196 @@
+{
+ "env": {
+  "cpu": "12th Gen Intel(R) Core(TM) i5-12400F",
+  "cores": 12,
+  "free": "total        used        free      shared  buff/cache   available\nMem:           31938       13936        8079         651       11040       18002\nSwap:              0           0           0",
+  "chrome": "Google Chrome 158.0.8127.36",
+  "zig": "0.16.0",
+  "go": "go version go1.26.2 linux/amd64",
+  "kernel": "7.0.3+deb14-amd64",
+  "jsFlags": "--expose-gc",
+  "sizes": {
+   "zig32-ReleaseSmall": {
+    "bytes": 7791,
+    "gzip": 3289
+   },
+   "zig64-ReleaseSmall": {
+    "bytes": 8115,
+    "gzip": 3315
+   },
+   "zig32-ReleaseFast": {
+    "bytes": 14979,
+    "gzip": 4025
+   },
+   "zig64-ReleaseFast": {
+    "bytes": 15149,
+    "gzip": 4085
+   },
+   "spike_go": {
+    "bytes": 2084223,
+    "gzip": 613091
+   },
+   "spike_go_stripped": {
+    "bytes": 2045713,
+    "gzip": 600083
+   }
+  }
+ },
+ "results": {
+  "suites": [
+   "maxmem"
+  ],
+  "crossOriginIsolated": true,
+  "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+  "deviceMemory": 32,
+  "hardwareConcurrency": 12,
+  "zig": {
+   "32": {
+    "startup": {
+     "compileMs": 0.53,
+     "instantiateMs": 0.34,
+     "firstCallMs": 0.48
+    },
+    "synthMatchesInterp": true
+   },
+   "64": {
+    "startup": {
+     "compileMs": 0.19,
+     "instantiateMs": 0.345,
+     "firstCallMs": 0.66
+    },
+    "synthMatchesInterp": true
+   }
+  },
+  "maxmem": {
+   "gcExposed": true,
+   "wasm32_steps": [
+    {
+     "gb": 1,
+     "ok": true,
+     "ms": 0.24
+    },
+    {
+     "gb": 2,
+     "ok": true,
+     "ms": 0.71
+    },
+    {
+     "gb": 3,
+     "ok": true,
+     "ms": 0.31
+    },
+    {
+     "gb": 3.5,
+     "ok": true,
+     "ms": 0.18
+    },
+    {
+     "gb": 4,
+     "ok": true,
+     "ms": 0.2
+    }
+   ],
+   "wasm32_oneStep4G": [
+    {
+     "gb": 4,
+     "ok": true,
+     "ms": 0.21
+    }
+   ],
+   "wasm32_max65537": [
+    {
+     "create": "max 65537 pages",
+     "ok": false,
+     "error": "RangeError: WebAssembly.Memory(): Property 'maximum': value 65537 is above the upper bound 65536"
+    }
+   ],
+   "wasm64_steps": [
+    {
+     "gb": 1,
+     "ok": true,
+     "ms": 0.16
+    },
+    {
+     "gb": 2,
+     "ok": true,
+     "ms": 0.38
+    },
+    {
+     "gb": 4,
+     "ok": true,
+     "ms": 0.24
+    },
+    {
+     "gb": 6,
+     "ok": true,
+     "ms": 0.52
+    },
+    {
+     "gb": 8,
+     "ok": true,
+     "ms": 0.15
+    },
+    {
+     "gb": 10,
+     "ok": true,
+     "ms": 0.52
+    },
+    {
+     "gb": 12,
+     "ok": true,
+     "ms": 0.17
+    },
+    {
+     "gb": 13,
+     "ok": true,
+     "ms": 0.19
+    },
+    {
+     "gb": 14,
+     "ok": true,
+     "ms": 0.17
+    },
+    {
+     "gb": 15,
+     "ok": true,
+     "ms": 0.18
+    },
+    {
+     "gb": 15.125,
+     "ok": true,
+     "ms": 0.19
+    },
+    {
+     "gb": 15.25,
+     "ok": false,
+     "error": "RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory"
+    }
+   ],
+   "wasm64_oneStep16G": [
+    {
+     "gb": 16,
+     "ok": false,
+     "error": "RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory"
+    }
+   ],
+   "wasm64_oneStep12G": [
+    {
+     "gb": 12,
+     "ok": true,
+     "ms": 0.56
+    }
+   ],
+   "wasm64_max65G": [
+    {
+     "create": "max 1048576 pages",
+     "ok": false,
+     "error": "RangeError: WebAssembly.Memory(): Property 'maximum': value 1048576 is above the upper bound 262144"
+    }
+   ],
+   "severalMemoriesTotalGB": {
+    "total": 15,
+    "error": "RangeError: WebAssembly.Memory.grow(): Unable to grow instance memory"
+   }
+  }
+ }
+}

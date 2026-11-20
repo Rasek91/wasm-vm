@@ -1,0 +1,631 @@
+{
+ "env": {
+  "cpu": "12th Gen Intel(R) Core(TM) i5-12400F",
+  "cores": 12,
+  "free": "total        used        free      shared  buff/cache   available\nMem:           31938       14094        7921         665       11054       17843\nSwap:              0           0           0",
+  "chrome": "Google Chrome 158.0.8127.36",
+  "zig": "0.16.0",
+  "go": "go version go1.26.2 linux/amd64",
+  "kernel": "7.0.3+deb14-amd64",
+  "jsFlags": "--no-liftoff",
+  "sizes": {
+   "zig32-ReleaseSmall": {
+    "bytes": 7791,
+    "gzip": 3289
+   },
+   "zig64-ReleaseSmall": {
+    "bytes": 8115,
+    "gzip": 3315
+   },
+   "zig32-ReleaseFast": {
+    "bytes": 14979,
+    "gzip": 4025
+   },
+   "zig64-ReleaseFast": {
+    "bytes": 15149,
+    "gzip": 4085
+   },
+   "spike_go": {
+    "bytes": 2084223,
+    "gzip": 613091
+   },
+   "spike_go_stripped": {
+    "bytes": 2045713,
+    "gzip": 600083
+   }
+  }
+ },
+ "results": {
+  "suites": [
+   "zig",
+   "jit",
+   "compile"
+  ],
+  "crossOriginIsolated": true,
+  "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+  "deviceMemory": 32,
+  "hardwareConcurrency": 12,
+  "zig": {
+   "32": {
+    "startup": {
+     "compileMs": 0.59,
+     "instantiateMs": 0.55,
+     "firstCallMs": 1.175
+    },
+    "synthMatchesInterp": true,
+    "jit": {
+     "dispatch/alu": {
+      "insns": 70000002,
+      "mips": 710.9,
+      "runs": [
+       714.4,
+       712.6,
+       710.9,
+       710.7,
+       702.4
+      ],
+      "cold": {
+       "mips": 702.6,
+       "compileMs": 0.28,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "dispatch/mem": {
+      "insns": 73736001,
+      "mips": 946.5,
+      "runs": [
+       945.4,
+       946.5,
+       920,
+       952.4,
+       958.2
+      ],
+      "cold": {
+       "mips": 910.7,
+       "compileMs": 0.165,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "dispatch+tlb/alu": {
+      "insns": 70000002,
+      "mips": 723.1,
+      "runs": [
+       691.1,
+       727.1,
+       723.1,
+       746.5,
+       719.5
+      ],
+      "cold": {
+       "mips": 685.7,
+       "compileMs": 0.16,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "dispatch+tlb/mem": {
+      "insns": 73736001,
+      "mips": 840,
+      "runs": [
+       840,
+       832.9,
+       844.1,
+       848.3,
+       832.6
+      ],
+      "cold": {
+       "mips": 806.4,
+       "compileMs": 0.15,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop/alu": {
+      "insns": 350000002,
+      "mips": 5174.8,
+      "runs": [
+       5526.2,
+       5250.5,
+       5011.5,
+       5157.3,
+       5174.8
+      ],
+      "cold": {
+       "mips": 5281.8,
+       "compileMs": 0.155,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop/mem": {
+      "insns": 368680001,
+      "mips": 5877.7,
+      "runs": [
+       5886.6,
+       5863.2,
+       5802.3,
+       5877.7,
+       5878.2
+      ],
+      "cold": {
+       "mips": 5834.9,
+       "compileMs": 0.14,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll/alu": {
+      "insns": 350000002,
+      "mips": 3811.8,
+      "runs": [
+       3896.2,
+       3944.8,
+       3726.6,
+       3811.8,
+       3646.8
+      ],
+      "cold": {
+       "mips": 3481.7,
+       "compileMs": 0.155,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll/mem": {
+      "insns": 368680001,
+      "mips": 4709.2,
+      "runs": [
+       4709.2,
+       4612,
+       4779.7,
+       4735.2,
+       4396.4
+      ],
+      "cold": {
+       "mips": 4419.8,
+       "compileMs": 0.18,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll+tlb/alu": {
+      "insns": 350000002,
+      "mips": 3675.9,
+      "runs": [
+       3675.9,
+       3717.7,
+       3749.1,
+       3406.3,
+       3636.6
+      ],
+      "cold": {
+       "mips": 3680.7,
+       "compileMs": 0.18,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll+tlb/mem": {
+      "insns": 368680001,
+      "mips": 2833.2,
+      "runs": [
+       2867.8,
+       2910.6,
+       2642.4,
+       2833.2,
+       2830.9
+      ],
+      "cold": {
+       "mips": 2755.4,
+       "compileMs": 0.175,
+       "modules": 1
+      },
+      "matchesInterp": true
+     }
+    },
+    "compile": {
+     "sync/B1": {
+      "modules": 512,
+      "bytesPerModule": 209.539,
+      "emitMs": 0.001,
+      "copyMs": 0.001,
+      "compileMs": 0.02,
+      "instantiateMs": 0.003,
+      "firstCallMs": 0.028,
+      "perModuleMs": 0.056,
+      "perBlockUs": 56.1,
+      "emitPerBlockUs": 0.97
+     },
+     "sync/B8": {
+      "modules": 64,
+      "bytesPerModule": 1166.25,
+      "emitMs": 0.004,
+      "copyMs": 0.001,
+      "compileMs": 0.041,
+      "instantiateMs": 0.005,
+      "firstCallMs": 0.197,
+      "perModuleMs": 0.252,
+      "perBlockUs": 31.5,
+      "emitPerBlockUs": 0.54
+     },
+     "sync/B64": {
+      "modules": 8,
+      "bytesPerModule": 8823.5,
+      "emitMs": 0.026,
+      "copyMs": 0.005,
+      "compileMs": 0.084,
+      "instantiateMs": 0.008,
+      "firstCallMs": 1.472,
+      "perModuleMs": 1.603,
+      "perBlockUs": 25,
+      "emitPerBlockUs": 0.4
+     },
+     "sync/B256": {
+      "modules": 2,
+      "bytesPerModule": 35256.5,
+      "emitMs": 0.087,
+      "copyMs": 0.018,
+      "compileMs": 0.13,
+      "instantiateMs": 0.012,
+      "firstCallMs": 5.623,
+      "perModuleMs": 5.887,
+      "perBlockUs": 23,
+      "emitPerBlockUs": 0.34
+     },
+     "async/B1": {
+      "modules": 512,
+      "bytesPerModule": 209.701,
+      "emitMs": 0.001,
+      "copyMs": 0.001,
+      "compileMs": 0.04,
+      "instantiateMs": 0.003,
+      "firstCallMs": 0.028,
+      "perModuleMs": 0.074,
+      "perBlockUs": 74.3,
+      "emitPerBlockUs": 1.46
+     },
+     "async/B8": {
+      "modules": 64,
+      "bytesPerModule": 1166.859,
+      "emitMs": 0.005,
+      "copyMs": 0.002,
+      "compileMs": 0.072,
+      "instantiateMs": 0.006,
+      "firstCallMs": 0.216,
+      "perModuleMs": 0.304,
+      "perBlockUs": 38,
+      "emitPerBlockUs": 0.59
+     },
+     "async/B64": {
+      "modules": 8,
+      "bytesPerModule": 8825.75,
+      "emitMs": 0.031,
+      "copyMs": 0.008,
+      "compileMs": 0.102,
+      "instantiateMs": 0.012,
+      "firstCallMs": 2.129,
+      "perModuleMs": 2.289,
+      "perBlockUs": 35.8,
+      "emitPerBlockUs": 0.49
+     },
+     "async/B256": {
+      "modules": 2,
+      "bytesPerModule": 35237,
+      "emitMs": 0.112,
+      "copyMs": 0.023,
+      "compileMs": 0.195,
+      "instantiateMs": 0.02,
+      "firstCallMs": 8.072,
+      "perModuleMs": 8.445,
+      "perBlockUs": 33,
+      "emitPerBlockUs": 0.44
+     },
+     "asyncParallel/B1": {
+      "modules": 512,
+      "compileInstantiateMs": 10.6,
+      "firstCallsMs": 12.235,
+      "perBlockUs": 44.6
+     },
+     "asyncParallel/B8": {
+      "modules": 64,
+      "compileInstantiateMs": 1.72,
+      "firstCallsMs": 11.465,
+      "perBlockUs": 25.8
+     }
+    }
+   },
+   "64": {
+    "startup": {
+     "compileMs": 0.25,
+     "instantiateMs": 0.6,
+     "firstCallMs": 1.275
+    },
+    "synthMatchesInterp": true,
+    "jit": {
+     "dispatch/alu": {
+      "insns": 70000002,
+      "mips": 690.1,
+      "runs": [
+       690.1,
+       684.3,
+       689.3,
+       698.8,
+       702.8
+      ],
+      "cold": {
+       "mips": 683.7,
+       "compileMs": 0.31,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "dispatch/mem": {
+      "insns": 73736001,
+      "mips": 959.4,
+      "runs": [
+       921.9,
+       946.7,
+       959.4,
+       964.9,
+       962.7
+      ],
+      "cold": {
+       "mips": 929,
+       "compileMs": 0.22,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "dispatch+tlb/alu": {
+      "insns": 70000002,
+      "mips": 708.5,
+      "runs": [
+       703.7,
+       716.3,
+       699.3,
+       708.5,
+       721.1
+      ],
+      "cold": {
+       "mips": 714.8,
+       "compileMs": 0.155,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "dispatch+tlb/mem": {
+      "insns": 73736001,
+      "mips": 822.2,
+      "runs": [
+       821.8,
+       821.4,
+       822.4,
+       842.2,
+       822.2
+      ],
+      "cold": {
+       "mips": 800.2,
+       "compileMs": 0.15,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop/alu": {
+      "insns": 350000002,
+      "mips": 5402.5,
+      "runs": [
+       5367.3,
+       5428.5,
+       5402.5,
+       5370.6,
+       5438.6
+      ],
+      "cold": {
+       "mips": 5355,
+       "compileMs": 0.155,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop/mem": {
+      "insns": 368680001,
+      "mips": 5373.6,
+      "runs": [
+       5638.2,
+       5223.6,
+       5111.7,
+       5373.6,
+       5453
+      ],
+      "cold": {
+       "mips": 5737.8,
+       "compileMs": 0.195,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll/alu": {
+      "insns": 350000002,
+      "mips": 3402.7,
+      "runs": [
+       3459.7,
+       3402.7,
+       3436.1,
+       3259.8,
+       3361.5
+      ],
+      "cold": {
+       "mips": 3304.2,
+       "compileMs": 0.17,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll/mem": {
+      "insns": 368680001,
+      "mips": 4190.3,
+      "runs": [
+       4174.4,
+       4178.4,
+       4278.3,
+       4197.2,
+       4190.3
+      ],
+      "cold": {
+       "mips": 4160,
+       "compileMs": 0.18,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll+tlb/alu": {
+      "insns": 350000002,
+      "mips": 3417.3,
+      "runs": [
+       3417.1,
+       3414.3,
+       3417.3,
+       3481.9,
+       3489
+      ],
+      "cold": {
+       "mips": 3366.4,
+       "compileMs": 0.175,
+       "modules": 1
+      },
+      "matchesInterp": true
+     },
+     "loop+poll+tlb/mem": {
+      "insns": 368680001,
+      "mips": 2526,
+      "runs": [
+       2526,
+       2522.2,
+       2499.8,
+       2539.8,
+       2528.7
+      ],
+      "cold": {
+       "mips": 2509.2,
+       "compileMs": 0.185,
+       "modules": 1
+      },
+      "matchesInterp": true
+     }
+    },
+    "compile": {
+     "sync/B1": {
+      "modules": 512,
+      "bytesPerModule": 207.492,
+      "emitMs": 0.001,
+      "copyMs": 0.001,
+      "compileMs": 0.02,
+      "instantiateMs": 0.003,
+      "firstCallMs": 0.036,
+      "perModuleMs": 0.063,
+      "perBlockUs": 63.3,
+      "emitPerBlockUs": 1.16
+     },
+     "sync/B8": {
+      "modules": 64,
+      "bytesPerModule": 1149.609,
+      "emitMs": 0.005,
+      "copyMs": 0.001,
+      "compileMs": 0.041,
+      "instantiateMs": 0.005,
+      "firstCallMs": 0.25,
+      "perModuleMs": 0.305,
+      "perBlockUs": 38.1,
+      "emitPerBlockUs": 0.57
+     },
+     "sync/B64": {
+      "modules": 8,
+      "bytesPerModule": 8691.5,
+      "emitMs": 0.027,
+      "copyMs": 0.005,
+      "compileMs": 0.083,
+      "instantiateMs": 0.009,
+      "firstCallMs": 1.925,
+      "perModuleMs": 2.057,
+      "perBlockUs": 32.1,
+      "emitPerBlockUs": 0.42
+     },
+     "sync/B256": {
+      "modules": 2,
+      "bytesPerModule": 34731,
+      "emitMs": 0.095,
+      "copyMs": 0.015,
+      "compileMs": 0.142,
+      "instantiateMs": 0.018,
+      "firstCallMs": 7.455,
+      "perModuleMs": 7.748,
+      "perBlockUs": 30.3,
+      "emitPerBlockUs": 0.37
+     },
+     "async/B1": {
+      "modules": 512,
+      "bytesPerModule": 207.635,
+      "emitMs": 0.001,
+      "copyMs": 0.001,
+      "compileMs": 0.042,
+      "instantiateMs": 0.003,
+      "firstCallMs": 0.034,
+      "perModuleMs": 0.083,
+      "perBlockUs": 82.7,
+      "emitPerBlockUs": 1.16
+     },
+     "async/B8": {
+      "modules": 64,
+      "bytesPerModule": 1150.344,
+      "emitMs": 0.003,
+      "copyMs": 0.002,
+      "compileMs": 0.047,
+      "instantiateMs": 0.005,
+      "firstCallMs": 0.244,
+      "perModuleMs": 0.304,
+      "perBlockUs": 38,
+      "emitPerBlockUs": 0.36
+     },
+     "async/B64": {
+      "modules": 8,
+      "bytesPerModule": 8694.125,
+      "emitMs": 0.026,
+      "copyMs": 0.006,
+      "compileMs": 0.087,
+      "instantiateMs": 0.008,
+      "firstCallMs": 1.871,
+      "perModuleMs": 2.002,
+      "perBlockUs": 31.3,
+      "emitPerBlockUs": 0.4
+     },
+     "async/B256": {
+      "modules": 2,
+      "bytesPerModule": 34708,
+      "emitMs": 0.105,
+      "copyMs": 0.012,
+      "compileMs": 0.153,
+      "instantiateMs": 0.015,
+      "firstCallMs": 7.67,
+      "perModuleMs": 7.97,
+      "perBlockUs": 31.1,
+      "emitPerBlockUs": 0.41
+     },
+     "asyncParallel/B1": {
+      "modules": 512,
+      "compileInstantiateMs": 9.255,
+      "firstCallsMs": 15.485,
+      "perBlockUs": 48.3
+     },
+     "asyncParallel/B8": {
+      "modules": 64,
+      "compileInstantiateMs": 1.72,
+      "firstCallsMs": 14.775,
+      "perBlockUs": 32.2
+     }
+    }
+   }
+  }
+ }
+}
