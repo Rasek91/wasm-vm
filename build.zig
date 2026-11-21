@@ -39,17 +39,61 @@ pub fn build(b: *std.Build) void {
 
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
-    for ([_][]const u8{ "src/engine/main.zig", "src/cli/main.zig" }) |path| {
-        const tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(path),
-                .target = b.graph.host,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "build_options", .module = build_options }},
-            }),
+    const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
+    _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
+    // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`).
+    for ([_][]const u8{ "hello.S", "arith.zig" }) |source| {
+        const bare = addBare(b, source);
+        engine_tests.addAnonymousImport(b.fmt("{s}.elf", .{bare.name}), .{
+            .root_source_file = bare.getEmittedBin(),
         });
-        test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+}
+
+/// Adds the tests of the module rooted at `path` to `test_step` and returns that module.
+fn addTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    path: []const u8,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Module,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "build_options", .module = build_options }},
+    });
+    const tests = b.addTest(.{ .root_module = module });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    return module;
+}
+
+/// Cross-builds a bare-metal aarch64 test program from test/bare/ (assembly or Zig), linked at
+/// the start of guest RAM. FP/SIMD is off because the interpreter only does integer code so far.
+fn addBare(b: *std.Build, source: []const u8) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .freestanding,
+        .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic },
+        .cpu_features_sub = std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),
+    });
+    const path = b.path(b.fmt("test/bare/{s}", .{source}));
+    const is_zig = std.mem.endsWith(u8, source, ".zig");
+    const module = b.createModule(.{
+        .root_source_file = if (is_zig) path else null,
+        .target = target,
+        .optimize = .ReleaseSmall,
+    });
+    if (!is_zig) module.addAssemblyFile(path);
+    const exe = b.addExecutable(.{
+        .name = source[0..std.mem.indexOfScalar(u8, source, '.').?],
+        .root_module = module,
+    });
+    exe.setLinkerScript(b.path("test/bare/link.ld"));
+    exe.entry = .{ .symbol_name = "_start" };
+    exe.bundle_compiler_rt = false;
+    return exe;
 }
 
 /// Installs zig-out/web/engine32.wasm or zig-out/web/engine64.wasm.
