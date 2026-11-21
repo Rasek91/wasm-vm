@@ -1,0 +1,19 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.16.0
+      - run: zig fmt --check .
+      - run: zig build
+      - run: zig build -Dmemory=32
+      - run: zig build -Dmemory=64
+      - run: zig build test --summary all
