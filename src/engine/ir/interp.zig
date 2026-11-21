@@ -1,0 +1,223 @@
+//! The IR interpreter: the reference backend and the oracle for differential tests of the JIT.
+
+const std = @import("std");
+const ir = @import("ir.zig");
+const State = @import("../cpu/state.zig").State;
+const machine = @import("../vm/machine.zig");
+
+/// Executes one block on `state` and sets `state.pc` to its successor. On a stop, `state.pc` is
+/// the PC of the instruction that stopped (and everything before it has been executed).
+pub fn exec(block: *const ir.Block, state: *State, bus: *const machine.Bus) ?machine.Stop {
+    var v: [ir.max_block_ops]u64 = undefined;
+    for (block.ops, 0..) |op, i| {
+        v[i] = switch (op) {
+            .imm => |x| x,
+            .get => |r| state.get(r),
+            .set => |o| blk: {
+                state.set(o.reg, v[o.v]);
+                break :blk 0;
+            },
+
+            .add => |o| trunc(o.width, v[o.a] +% v[o.b]),
+            .sub => |o| trunc(o.width, v[o.a] -% v[o.b]),
+            .mul => |o| trunc(o.width, v[o.a] *% v[o.b]),
+            .@"and" => |o| trunc(o.width, v[o.a] & v[o.b]),
+            .@"or" => |o| trunc(o.width, v[o.a] | v[o.b]),
+            .xor => |o| trunc(o.width, v[o.a] ^ v[o.b]),
+            .shl => |o| switch (o.width) {
+                .x => v[o.a] << @truncate(v[o.b]),
+                .w => @as(u32, @truncate(v[o.a])) << @truncate(v[o.b]),
+            },
+            .lshr => |o| switch (o.width) {
+                .x => v[o.a] >> @truncate(v[o.b]),
+                .w => @as(u32, @truncate(v[o.a])) >> @truncate(v[o.b]),
+            },
+            .ashr => |o| switch (o.width) {
+                .x => @bitCast(@as(i64, @bitCast(v[o.a])) >> @truncate(v[o.b])),
+                .w => @as(u32, @bitCast(@as(i32, @bitCast(@as(u32, @truncate(v[o.a])))) >> @truncate(v[o.b]))),
+            },
+            .ror => |o| switch (o.width) {
+                .x => std.math.rotr(u64, v[o.a], v[o.b] % 64),
+                .w => std.math.rotr(u32, @truncate(v[o.a]), v[o.b] % 32),
+            },
+            .udiv => |o| switch (o.width) {
+                .x => udiv(u64, v[o.a], v[o.b]),
+                .w => udiv(u32, @truncate(v[o.a]), @truncate(v[o.b])),
+            },
+            .sdiv => |o| switch (o.width) {
+                .x => sdiv(i64, v[o.a], v[o.b]),
+                .w => sdiv(i32, v[o.a], v[o.b]),
+            },
+            .umulh => |o| @truncate(@as(u128, v[o.a]) * v[o.b] >> 64),
+            .smulh => |o| @truncate(@as(u128, @bitCast(@as(i128, @as(i64, @bitCast(v[o.a]))) * @as(i64, @bitCast(v[o.b])))) >> 64),
+
+            .not => |o| trunc(o.width, ~v[o.a]),
+            .clz => |o| switch (o.width) {
+                .x => @clz(v[o.a]),
+                .w => @clz(@as(u32, @truncate(v[o.a]))),
+            },
+            .cls => |o| switch (o.width) {
+                .x => cls(i64, v[o.a]),
+                .w => cls(i32, v[o.a]),
+            },
+            .rbit => |o| switch (o.width) {
+                .x => @bitReverse(v[o.a]),
+                .w => @bitReverse(@as(u32, @truncate(v[o.a]))),
+            },
+            .rev => |o| switch (o.width) {
+                .x => @byteSwap(v[o.a]),
+                .w => @byteSwap(@as(u32, @truncate(v[o.a]))),
+            },
+            .rev16 => |o| trunc(o.width, (v[o.a] >> 8 & 0x00ff_00ff_00ff_00ff) | (v[o.a] << 8 & 0xff00_ff00_ff00_ff00)),
+            .rev32 => |o| std.math.rotr(u64, @byteSwap(v[o.a]), 32) & ones(o.width),
+            .sext => |o| trunc(o.width, signExtend(v[o.a], o.from)),
+            .zext => |o| trunc(o.width, v[o.a] & ones64(o.from.bits())),
+
+            .adc => |o| trunc(o.width, v[o.a] +% v[o.b] +% v[o.c]),
+            .nzcv_adc => |o| switch (o.width) {
+                .x => addFlags(u64, v[o.a], v[o.b], @truncate(v[o.c])),
+                .w => addFlags(u32, @truncate(v[o.a]), @truncate(v[o.b]), @truncate(v[o.c])),
+            },
+            .nzcv_logic => |o| switch (o.width) {
+                .x => nz(u64, v[o.a]),
+                .w => nz(u32, @truncate(v[o.a])),
+            },
+            .cond => |o| @intFromBool(holds(v[o.nzcv], o.cond)),
+            .select => |o| trunc(o.width, if (v[o.c] != 0) v[o.t] else v[o.f]),
+
+            .load => |o| blk: {
+                const x = bus.read(v[o.addr], o.size) orelse return fault(block, state, o.insn, v[o.addr]);
+                break :blk trunc(o.width, if (o.signed) signExtend(x, o.size) else x);
+            },
+            .store => |o| blk: {
+                if (!bus.write(v[o.addr], o.size, v[o.v])) return fault(block, state, o.insn, v[o.addr]);
+                break :blk 0;
+            },
+        };
+    }
+    switch (block.exit) {
+        .jump => |pc| state.pc = pc,
+        .branch => |br| state.pc = if (v[br.cond] != 0) br.nonzero else br.zero,
+        .indirect => |r| state.pc = v[r],
+        .undefined => |pc| {
+            state.pc = pc;
+            return .{ .undefined_instruction = pc };
+        },
+    }
+    return null;
+}
+
+fn fault(block: *const ir.Block, state: *State, insn: u8, addr: u64) machine.Stop {
+    state.pc = block.pc + 4 * @as(u64, insn);
+    return .{ .bus_error = .{ .pc = state.pc, .addr = addr } };
+}
+
+fn ones(width: ir.Width) u64 {
+    return switch (width) {
+        .x => std.math.maxInt(u64),
+        .w => std.math.maxInt(u32),
+    };
+}
+
+fn ones64(bits: u8) u64 {
+    return if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+}
+
+fn trunc(width: ir.Width, x: u64) u64 {
+    return x & ones(width);
+}
+
+fn signExtend(x: u64, from: ir.Size) u64 {
+    return switch (from) {
+        .b8 => @bitCast(@as(i64, @as(i8, @bitCast(@as(u8, @truncate(x)))))),
+        .b16 => @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(x)))))),
+        .b32 => @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(x)))))),
+        .b64 => x,
+    };
+}
+
+fn udiv(comptime T: type, a: T, b: T) T {
+    return if (b == 0) 0 else a / b;
+}
+
+fn sdiv(comptime T: type, a: u64, b: u64) std.meta.Int(.unsigned, @bitSizeOf(T)) {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const x: T = @bitCast(@as(U, @truncate(a)));
+    const y: T = @bitCast(@as(U, @truncate(b)));
+    if (y == 0) return 0;
+    if (y == -1) return @bitCast(0 -% x);
+    return @bitCast(@divTrunc(x, y));
+}
+
+fn cls(comptime T: type, a: u64) u64 {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const x: T = @bitCast(@as(U, @truncate(a)));
+    return @as(u64, @clz(@as(U, @bitCast(x ^ (x >> 1))))) - 1;
+}
+
+const n_bit = 1 << 31;
+const z_bit = 1 << 30;
+const c_bit = 1 << 29;
+const v_bit = 1 << 28;
+
+/// NZCV of AddWithCarry(a, b, carry).
+fn addFlags(comptime T: type, a: T, b: T, carry: u1) u64 {
+    const s1 = @addWithOverflow(a, b);
+    const s2 = @addWithOverflow(s1[0], carry);
+    const r = s2[0];
+    const overflow = ((a ^ r) & (b ^ r)) >> (@bitSizeOf(T) - 1) != 0;
+    return nz(T, r) | @as(u64, s1[1] | s2[1]) * c_bit | @as(u64, @intFromBool(overflow)) * v_bit;
+}
+
+fn nz(comptime T: type, r: T) u64 {
+    return @as(u64, r >> (@bitSizeOf(T) - 1)) * n_bit | @as(u64, @intFromBool(r == 0)) * z_bit;
+}
+
+/// ConditionHolds() from the Arm ARM.
+pub fn holds(nzcv: u64, cond: ir.Cond) bool {
+    const n = nzcv & n_bit != 0;
+    const z = nzcv & z_bit != 0;
+    const c = nzcv & c_bit != 0;
+    const v = nzcv & v_bit != 0;
+    const c4 = @intFromEnum(cond);
+    const r = switch (c4 >> 1) {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c and !z,
+        5 => n == v,
+        6 => !z and n == v,
+        7 => true,
+        else => unreachable,
+    };
+    return if (c4 & 1 == 1 and cond != .nv) !r else r;
+}
+
+test addFlags {
+    const t = std.testing;
+    try t.expectEqual(z_bit | c_bit, addFlags(u64, 1, std.math.maxInt(u64), 0));
+    try t.expectEqual(n_bit | v_bit, addFlags(u64, std.math.maxInt(i64), 1, 0));
+    try t.expectEqual(z_bit | c_bit | v_bit, addFlags(u32, 0x8000_0000, 0x8000_0000, 0));
+    try t.expectEqual(z_bit | c_bit, addFlags(u32, 5, ~@as(u32, 5), 1)); // 5 - 5
+    try t.expectEqual(n_bit, addFlags(u32, 4, ~@as(u32, 5), 1)); // 4 - 5
+    try t.expectEqual(n_bit | v_bit, addFlags(u64, std.math.maxInt(i64), 0, 1));
+    try t.expectEqual(n_bit | c_bit, addFlags(u64, std.math.maxInt(u64), 1 << 63, 1));
+}
+
+test holds {
+    const t = std.testing;
+    try t.expect(holds(z_bit, .eq) and !holds(z_bit, .ne));
+    try t.expect(holds(c_bit, .hi) and !holds(c_bit | z_bit, .hi) and holds(c_bit | z_bit, .ls));
+    try t.expect(holds(n_bit | v_bit, .ge) and holds(n_bit, .lt) and holds(0, .gt));
+    try t.expect(!holds(z_bit, .gt) and holds(z_bit, .le));
+    try t.expect(holds(0, .al) and holds(0, .nv));
+}
+
+test cls {
+    try std.testing.expectEqual(63, cls(i64, 0));
+    try std.testing.expectEqual(63, cls(i64, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, cls(i64, 1 << 62));
+    try std.testing.expectEqual(31, cls(i32, 0xffff_ffff_0000_0000));
+    try std.testing.expectEqual(2, cls(i32, 0xe000_0000));
+}
