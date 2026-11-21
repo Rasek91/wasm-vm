@@ -15,8 +15,10 @@ pub fn load(ram: []u8, ram_base: u64, image: []const u8) Error!u64 {
     if (header.phoff > image.len or image.len - header.phoff < @as(u64, header.phnum) * @sizeOf(elf.Elf64_Phdr))
         return error.InvalidElf;
 
-    var it = header.iterateProgramHeadersBuffer(image);
-    while (it.next() catch return error.InvalidElf) |ph| {
+    // Not `header.iterateProgramHeadersBuffer`: it doesn't compile for 32-bit targets (wasm32).
+    reader = .fixed(image[@intCast(header.phoff)..]);
+    for (0..header.phnum) |_| {
+        const ph = reader.takeStruct(elf.Elf64_Phdr, .little) catch return error.InvalidElf;
         if (ph.p_type != elf.PT_LOAD or ph.p_memsz == 0) continue;
         if (ph.p_filesz > ph.p_memsz or ph.p_offset > image.len or image.len - ph.p_offset < ph.p_filesz)
             return error.InvalidElf;

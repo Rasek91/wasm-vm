@@ -98,6 +98,9 @@ pub const Stop = union(enum) {
 pub const Vcpu = struct {
     state: *State,
     cache: *BlockCache,
+    /// Guest instructions executed so far, counted per whole block (also the block a stop
+    /// happens in).
+    insns: *u64,
 };
 
 pub const Machine = struct {
@@ -120,12 +123,12 @@ pub const Machine = struct {
     /// Runs `cpu` for about `budget` guest instructions (whole blocks, so it may overshoot by
     /// less than one block).
     pub fn run(m: *const Machine, cpu: Vcpu, budget: u64) Stop {
-        var done: u64 = 0;
-        while (done < budget) {
+        const end = cpu.insns.* +| budget;
+        while (cpu.insns.* < end) {
             const pc = cpu.state.pc;
             const block = m.blockAt(cpu.cache, pc) orelse
                 return .{ .bus_error = .{ .pc = pc, .addr = pc } };
-            done += block.insns;
+            cpu.insns.* += block.insns;
             if (interp.exec(block, cpu.state, &m.bus)) |stop| return stop;
             if (block.isSelfLoop()) return .self_loop;
         }
@@ -146,6 +149,7 @@ pub const TestMachine = struct {
     machine: Machine,
     state: State,
     cache: BlockCache,
+    insns: u64,
     ram: []u8,
     out_buffer: [256]u8,
     out: std.Io.Writer,
@@ -159,6 +163,7 @@ pub const TestMachine = struct {
         t.machine.init(t.ram, &t.out);
         t.state = .{ .pc = ram_base };
         t.cache.reset();
+        t.insns = 0;
         return t;
     }
 
@@ -168,7 +173,7 @@ pub const TestMachine = struct {
     }
 
     pub fn run(t: *TestMachine, budget: u64) Stop {
-        return t.machine.run(.{ .state = &t.state, .cache = &t.cache }, budget);
+        return t.machine.run(.{ .state = &t.state, .cache = &t.cache, .insns = &t.insns }, budget);
     }
 };
 
@@ -225,6 +230,7 @@ test "run stops at the budget and at undefined instructions" {
     std.mem.writeInt(u32, t.ram[4..8], 0x17ffffff, .little);
     try std.testing.expectEqual(Stop.budget, t.run(10));
     try std.testing.expectEqual(5, t.state.regs[0]);
+    try std.testing.expectEqual(10, t.insns);
     try std.testing.expectEqual(ram_base, t.state.pc);
 
     // add x0, x0, #1; udf #0

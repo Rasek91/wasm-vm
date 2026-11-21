@@ -17,3 +17,5 @@ jobs:
       - run: zig build -Dmemory=32
       - run: zig build -Dmemory=64
       - run: zig build test --summary all
+      - name: node --check web/*.js
+        run: for f in web/*.js; do node --input-type=module --check < "$f"; done
