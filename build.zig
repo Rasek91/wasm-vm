@@ -36,17 +36,20 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
     });
     b.installArtifact(cli);
+    // The page goes next to the engines: zig-out/web/{index.html,main.js,worker.js,vendor/}.
+    b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "" });
 
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
     _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
-    // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`).
+    // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
+    // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
     for ([_][]const u8{ "hello.S", "arith.zig" }) |source| {
         const bare = addBare(b, source);
-        engine_tests.addAnonymousImport(b.fmt("{s}.elf", .{bare.name}), .{
-            .root_source_file = bare.getEmittedBin(),
-        });
+        const elf_name = b.fmt("{s}.elf", .{bare.name});
+        engine_tests.addAnonymousImport(elf_name, .{ .root_source_file = bare.getEmittedBin() });
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(bare.getEmittedBin(), .{ .custom = "bare" }, elf_name).step);
     }
 }
 

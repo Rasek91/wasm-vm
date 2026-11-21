@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wasm-vm</title>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <style>
+    html, body { height: 100%; margin: 0; background: #000; }
+    body { display: flex; flex-direction: column; }
+    #terminal { flex: 1; min-height: 0; padding: 4px; }
+    #status { padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; }
+    #status.error { color: #fff; background: #a00; }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <div id="status">loading</div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>
