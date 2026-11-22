@@ -42,7 +42,8 @@ function run(vm, clock, port) {
     postMessage({ type: 'running', insns, ms: clock.ms });
     port.postMessage(null);
   } else {
-    postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), insns, ms: clock.ms, stats: vm.stats(), report: vm.report() });
+    postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), insns, ms: clock.ms, stats: vm.stats(), report: vm.report(),
+      exception: vm.exception() });
   }
 }
 

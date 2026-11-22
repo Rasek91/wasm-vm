@@ -5,14 +5,44 @@
 
 const std = @import("std");
 
-/// Registers as the IR names them. X0–X30 come first, so `regs[n]` is Xn.
+/// Registers as the IR names them. X0–X30 come first, so `regs[n]` is Xn. After them come SP,
+/// NZCV and the system registers that are plain storage: the decoder lowers MRS/MSR of those to
+/// `get`/`set` (cpu/sysreg.zig), so JIT code keeps them in locals like any other register.
 pub const Reg = enum(u8) {
     sp = 31,
     /// The condition flags in their PSTATE position: N = bit 31, Z = 30, C = 29, V = 28.
     nzcv = 32,
+    /// PSTATE.{D,A,I,F} in their SPSR position (bits 9:6).
+    daif,
+    /// The banked stack pointers. The current one lives in `sp`; its bank is stale until the
+    /// stack pointer is switched (exception.zig `selectSp`).
+    sp_el0,
+    sp_el1,
+    elr_el1,
+    spsr_el1,
+    esr_el1,
+    far_el1,
+    vbar_el1,
+    sctlr_el1,
+    tcr_el1,
+    ttbr0_el1,
+    ttbr1_el1,
+    mair_el1,
+    contextidr_el1,
+    cpacr_el1,
+    par_el1,
+    tpidr_el0,
+    tpidrro_el0,
+    tpidr_el1,
+    mdscr_el1,
+    csselr_el1,
+    fpcr,
+    fpsr,
+    /// Read-only: the vCPU's affinity (set at reset).
+    mpidr_el1,
     _,
 
-    pub const count = 33;
+    pub const count = @intFromEnum(Reg.mpidr_el1) + 1;
 
     /// General-purpose register Xn (n < 31; register number 31 means XZR or SP, which the
     /// decoder resolves per encoding).
@@ -22,14 +52,62 @@ pub const Reg = enum(u8) {
     }
 };
 
+/// PSTATE bits in SPSR positions.
+pub const daif_d = 1 << 9;
+pub const daif_a = 1 << 8;
+pub const daif_i = 1 << 7;
+pub const daif_f = 1 << 6;
+pub const daif_all = daif_d | daif_a | daif_i | daif_f;
+
+/// The JIT's per-EL lookup tables in front of the TLB, filled by interpreted accesses that
+/// translate to plain RAM (vm/machine.zig): direct-mapped by VA page, they answer "is this page
+/// plain RAM that the EL may read (write), and where is it".
+pub const FastTlb = extern struct {
+    pub const entries = 256;
+    /// Tags never match a page address (whose low 12 bits are 0).
+    pub const invalid: u64 = 1;
+
+    pub const Entry = extern struct {
+        /// The VA page (address with the low 12 bits clear) if the EL may read it, else `invalid`.
+        read: u64 = invalid,
+        /// The same for writes.
+        write: u64 = invalid,
+        /// Added to a VA of the page, gives its offset into guest RAM.
+        addend: u64 = 0,
+        _pad: u64 = 0,
+    };
+
+    /// By the EL whose permissions apply (LDTR/STTR at EL1 use EL0's).
+    el: [2][entries]Entry = @splat(@splat(.{})),
+
+    pub fn index(va: u64) usize {
+        return @intCast(va >> 12 & (entries - 1));
+    }
+
+    pub fn flush(t: *FastTlb) void {
+        t.el = @splat(@splat(.{}));
+    }
+};
+
 /// JIT code reads and writes the fields at fixed offsets (jit/emit.zig), so the layout is part of
 /// the JIT ABI.
 pub const State = extern struct {
-    regs: [Reg.count]u64 = @splat(0),
+    regs: [Reg.count]u64 = reset_regs,
     pc: u64 = 0,
-    /// Not architectural: the guest instructions this vCPU has executed. It lives here so JIT
+    /// Not architectural: the guest instructions this vCPU has completed. It lives here so JIT
     /// code can count without calling back into the engine.
     insns: u64 = 0,
+    /// PSTATE.EL (0 or 1) and PSTATE.SP (0: SP_EL0, 1: SP_ELx; always 0 at EL0).
+    el: u8 = 1,
+    spsel: u8 = 1,
+    /// PSTATE.IL: the last exception return was illegal, so the next instruction takes an
+    /// Illegal State exception.
+    il: u8 = 0,
+    _pad: u8 = 0,
+    /// Pending interrupt lines (bit 0 IRQ, bit 1 FIQ), raised by the interrupt controller
+    /// (stage 5b) and checked between blocks. May be written by other threads.
+    irq: u32 = 0,
+    fast_tlb: FastTlb align(64) = .{},
 
     pub fn get(s: *const State, r: Reg) u64 {
         return s.regs[@intFromEnum(r)];
@@ -40,9 +118,18 @@ pub const State = extern struct {
     }
 };
 
+/// The registers at reset: EL1h with all of DAIF masked and the MMU off.
+const reset_regs = blk: {
+    var r: [Reg.count]u64 = @splat(0);
+    r[@intFromEnum(Reg.daif)] = daif_all;
+    r[@intFromEnum(Reg.sctlr_el1)] = @import("sysreg.zig").sctlr_res1;
+    r[@intFromEnum(Reg.mpidr_el1)] = 1 << 31;
+    break :blk r;
+};
+
 /// vCPU states are placed this far apart: the stage 1 spike measured a 30% slowdown with
-/// 8 KiB, which went away with 16 KiB.
-pub const stride = 16 << 10;
+/// 8 KiB, which went away with 16 KiB. The fast TLB takes 16 KiB of each.
+pub const stride = 32 << 10;
 
 /// One vCPU's state padded to `stride`. Use arrays of these, aligned to `stride`.
 pub const Slot = extern union {
@@ -52,4 +139,5 @@ pub const Slot = extern union {
 
 comptime {
     std.debug.assert(@sizeOf(Slot) == stride);
+    std.debug.assert(Reg.count <= 64);
 }

@@ -15,6 +15,10 @@ const programs = {
   smc: 'smc ok\n',
   edge: 'edge ok\n',
   bench: /^bench ok [0-9a-f]{16}\n$/,
+  mmu: 'mmu on\nhello from el0\nel0 data\nmmu ok\n',
+  faults: 'faults ok\n',
+  tlb: 'tlb ok\n',
+  benchmmu: /^benchmmu ok [0-9a-f]{16}\n$/,
 };
 const modes = {
   interpreter: { jit: false, check: false, threshold: 0 },
@@ -42,7 +46,7 @@ for (const [name, want] of Object.entries(programs)) {
       stats.failed === 0 && (!options.jit || stats.regions > 0 || name === 'hello'); // hello is never hot
     if (!ok) failed++;
     const mips = Math.round(vm.insns() / ms / 1000);
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name.padEnd(6)} ${mode.padEnd(11)} ${stop} ${JSON.stringify(output)} ` +
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name.padEnd(8)} ${mode.padEnd(11)} ${stop} ${JSON.stringify(output)} ` +
       `${vm.insns()} insns ${mips} MIPS, JIT ${stats.jitInsns} insns in ${stats.regions} regions` +
       `${stats.compileError ? ` (${stats.compileError})` : ''}${vm.report() ? `: ${vm.report()}` : ''}`);
   }

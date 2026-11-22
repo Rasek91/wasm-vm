@@ -3,17 +3,26 @@
 //! `bench ok <checksum>` or `bench FAIL <checksum>` on the PL011 and spins on `b .`.
 //!
 //! The kernels are in `work`, which has no hardware dependencies, so the expected checksum can
-//! be recomputed on the host (see `expected`).
+//! be recomputed on the host (see `expected`). benchmmu.zig runs them with the MMU on.
 
 const std = @import("std");
 
 const uart_dr: *volatile u32 = @ptrFromInt(0x0900_0000);
 
 /// `work(seed)` as computed natively.
-const expected: u64 = 0x5406_a8a8_6454_d045;
-var seed: u64 = 0x2545_f491_4f6c_dd1d;
+pub const expected: u64 = 0x5406_a8a8_6454_d045;
+pub var seed: u64 = 0x2545_f491_4f6c_dd1d;
 
-export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
+// The entry points only when this is the program, not a library for benchmmu.zig.
+comptime {
+    if (@import("root") == @This()) {
+        @export(&_start, .{ .name = "_start", .section = ".text.boot" });
+        @export(&main, .{ .name = "main" });
+        @export(&memset, .{ .name = "memset" });
+    }
+}
+
+fn _start() callconv(.naked) noreturn {
     asm volatile (
         \\ ldr x0, =stack_top
         \\ mov sp, x0
@@ -24,10 +33,19 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
 
 pub const panic = std.debug.no_panic;
 
-export fn main() void {
-    // A volatile load, so the compiler can't run the kernels at compile time.
-    const sum = work(@as(*volatile u64, &seed).*);
-    print(if (sum == expected) "bench ok " else "bench FAIL ");
+fn main() callconv(.c) void {
+    report("bench", run());
+}
+
+/// `work(seed)`. A volatile load, so the compiler can't run the kernels at compile time.
+pub fn run() u64 {
+    return work(@as(*volatile u64, &seed).*);
+}
+
+/// Prints `<name> ok <checksum>` or `<name> FAIL <checksum>`.
+pub fn report(name: []const u8, sum: u64) void {
+    print(name);
+    print(if (sum == expected) " ok " else " FAIL ");
     var buf: [16]u8 = undefined;
     for (&buf, 0..) |*c, i| c.* = "0123456789abcdef"[@intCast(sum >> @intCast(60 - 4 * i) & 0xf)];
     print(&buf);
@@ -40,7 +58,7 @@ fn print(s: []const u8) void {
 
 /// LLVM turns fill loops into memset calls, and there is no libc. The volatile store keeps it
 /// from turning this loop into a call to itself.
-export fn memset(dest: [*]u8, c: c_int, n: usize) [*]u8 {
+fn memset(dest: [*]u8, c: c_int, n: usize) callconv(.c) [*]u8 {
     for (0..n) |i| @as(*volatile u8, &dest[i]).* = @truncate(@as(c_uint, @bitCast(c)));
     return dest;
 }

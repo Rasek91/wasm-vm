@@ -11,10 +11,15 @@
 //!   `br_table`, after checking that `state.insns` has not reached `limit`. Every loop
 //!   therefore returns to the dispatcher regularly, which V8 needs to tier up (no OSR).
 //! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target.
-//! - Memory accesses go straight to guest RAM in the shared memory. Anything else (MMIO, an
-//!   address outside RAM, or a store to a page that holds translated code) returns 1
-//!   (`Exit.slow`) with the state precise at the start of that instruction, and the dispatcher
-//!   interprets it. Stores check the code map (vm/machine.zig `CodeMap`) for that.
+//! - Memory accesses go straight to guest RAM in the shared memory. With the MMU off the address
+//!   is physical; with it on (or alignment checks on), the region does an inline lookup in the
+//!   vCPU's fast TLB (cpu/state.zig `FastTlb`, of the EL whose permissions apply), which only
+//!   holds plain RAM pages the EL may access. Anything else (a TLB miss, MMIO, an address
+//!   outside RAM, an access across a page boundary with the MMU on, or a store to a page that
+//!   holds translated code) returns 1 (`Exit.slow`) with the state precise at the start of that
+//!   instruction, and the dispatcher interprets it: faults become exceptions there. Stores check
+//!   the code map (vm/machine.zig `CodeMap`) for that.
+//! - Instructions the engine performs (`ir.Exit.system`) leave the same way.
 //! - Within a block, values are wasm locals by IR index. Register reads that the block does not
 //!   overwrite later are used in place, and a register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
@@ -27,6 +32,7 @@
 const std = @import("std");
 const ir = @import("../ir/ir.zig");
 const State = @import("../cpu/state.zig").State;
+const FastTlb = @import("../cpu/state.zig").FastTlb;
 const Reg = @import("../cpu/state.zig").Reg;
 
 /// Wasm opcodes used by the JIT (and checked by validate.zig).
@@ -223,6 +229,14 @@ pub const Layout = struct {
     }
 };
 
+/// How a region accesses memory: decided by the translation context of its blocks.
+pub const Regime = struct {
+    /// Through the fast TLB (MMU or alignment checks on), else by physical address.
+    tlb: bool = false,
+    /// The EL whose fast TLB normal accesses use (LDTR/STTR use EL0's).
+    el: u1 = 1,
+};
+
 /// The region function's result (mirrored by `jit/module.zig`).
 pub const Exit = enum(u32) {
     /// `state.pc` is the next block to run.
@@ -277,7 +291,7 @@ const Val = union(enum) {
 const m32 = 0xffff_ffff;
 
 /// Emits the code entry (size, locals, body) of the region function for `blocks`.
-pub fn function(w: *Writer, layout: Layout, blocks: []const *const ir.Block, scratch: *Scratch) void {
+pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const *const ir.Block, scratch: *Scratch) void {
     std.debug.assert(blocks.len > 0);
     var max_ops: u32 = 0;
     var touched: u64 = 0;
@@ -293,20 +307,25 @@ pub fn function(w: *Writer, layout: Layout, blocks: []const *const ir.Block, scr
     touched |= written;
 
     const size_at = w.reserve();
-    // Locals: the fixed i64s and one i64 per value, then kind, cur and the flags kind (i32).
-    w.uleb(2);
+    // Locals: the fixed i64s and one i64 per value, then kind, cur and the flags kind (i32),
+    // then the address of a fast TLB entry.
+    w.uleb(3);
     w.uleb(n_fixed_i64 + max_ops);
     w.byte(@intFromEnum(ValType.i64));
     w.uleb(3);
     w.byte(@intFromEnum(ValType.i32));
+    w.uleb(1);
+    w.byte(@intFromEnum(layout.addrType()));
     var f: Fn = .{
         .w = w,
         .layout = layout,
+        .regime = regime,
         .blocks = blocks,
         .scratch = scratch,
         .l_kind = l_values + max_ops,
         .l_cur = l_values + max_ops + 1,
         .l_flags_kind = l_values + max_ops + 2,
+        .l_entry_addr = l_values + max_ops + 3,
     };
     f.body(touched, written);
     w.op(.end);
@@ -320,15 +339,18 @@ fn bit(r: Reg) u64 {
 const state_regs = @offsetOf(State, "regs");
 const state_pc = @offsetOf(State, "pc");
 const state_insns = @offsetOf(State, "insns");
+const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
 const Fn = struct {
     w: *Writer,
     layout: Layout,
+    regime: Regime,
     blocks: []const *const ir.Block,
     scratch: *Scratch,
     l_kind: u32,
     l_cur: u32,
     l_flags_kind: u32,
+    l_entry_addr: u32,
     /// Open structured instructions inside the function body.
     depth: u32 = 0,
     /// The block being emitted.
@@ -416,7 +438,7 @@ const Fn = struct {
         const loops = switch (b.exit) {
             .jump => |pc| pc == b.pc,
             .branch => |branch| branch.nonzero == b.pc or branch.zero == b.pc,
-            .indirect, .undefined => false,
+            .indirect, .undefined, .system => false,
         };
         if (loops) {
             f.open(.loop, void_block);
@@ -478,7 +500,7 @@ const Fn = struct {
         switch (f.block.exit) {
             .branch => |b| s.lazy[s.origin[b.cond]] = false,
             .indirect => |r| s.lazy[s.origin[r]] = false,
-            .jump, .undefined => {},
+            .jump, .undefined, .system => {},
         }
     }
 
@@ -766,7 +788,7 @@ const Fn = struct {
             },
 
             .load => |o| {
-                f.address(o.addr, o.size, o.insn, false);
+                f.address(o.addr, o.size, o.insn, false, o.unpriv);
                 const loads = [4][2]Op{
                     .{ .i64_load8_u, .i64_load8_s },
                     .{ .i64_load16_u, .i64_load16_s },
@@ -778,7 +800,7 @@ const Fn = struct {
                 f.result(k);
             },
             .store => |o| {
-                f.address(o.addr, o.size, o.insn, true);
+                f.address(o.addr, o.size, o.insn, true, o.unpriv);
                 f.push(o.v);
                 const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
                 w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
@@ -1237,9 +1259,10 @@ const Fn = struct {
 
     /// Pushes the wasm address of a guest RAM access (the RAM offset; the memarg adds the
     /// base), after leaving through the slow exit if it is not plain RAM.
-    fn address(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8, store: bool) void {
+    fn address(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8, store: bool, unpriv: bool) void {
         const w = f.w;
         const l = f.layout;
+        if (f.regime.tlb) return f.tlbAddress(addr, size, insn, store, unpriv);
         f.push(addr);
         w.i64Const(l.ram_base);
         w.op(.i64_sub);
@@ -1257,6 +1280,57 @@ const Fn = struct {
                 f.codeMapAt(size.bytes() - 1);
                 w.op(.i32_or);
             }
+            f.open(.@"if", void_block);
+            f.slowExit(insn);
+            f.close();
+        }
+        w.local(.local_get, l_off);
+        if (!l.memory64) w.op(.i32_wrap_i64);
+    }
+
+    /// `address` through the fast TLB: the entry for the VA's page must have the page as its
+    /// read (write) tag; the access must not cross into the next page, so the tag is compared
+    /// with the page of its last byte.
+    fn tlbAddress(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8, store: bool, unpriv: bool) void {
+        const w = f.w;
+        const l = f.layout;
+        const addr_add: Op = if (l.memory64) .i64_add else .i32_add;
+        const va = l_scratch;
+        const el: u64 = if (unpriv) 0 else f.regime.el;
+        const table = state_fast_tlb + el * @sizeOf([FastTlb.entries]FastTlb.Entry);
+        // The entry's address: state + table + index * 32.
+        f.push(addr);
+        w.local(.local_tee, va);
+        w.i64Const(12);
+        w.op(.i64_shr_u);
+        w.i64Const(FastTlb.entries - 1);
+        w.op(.i64_and);
+        w.i64Const(@ctz(@as(u64, @sizeOf(FastTlb.Entry))));
+        w.op(.i64_shl);
+        if (!l.memory64) w.op(.i32_wrap_i64);
+        w.local(.local_get, l_state);
+        w.op(addr_add);
+        w.local(.local_tee, f.l_entry_addr);
+        w.mem(.i64_load, 3, table + @as(u64, if (store) @offsetOf(FastTlb.Entry, "write") else @offsetOf(FastTlb.Entry, "read")));
+        w.local(.local_get, va);
+        if (size != .b8) {
+            w.i64Const(size.bytes() - 1);
+            w.op(.i64_add);
+        }
+        w.i64Const(~@as(u64, 0xfff));
+        w.op(.i64_and);
+        w.op(.i64_ne);
+        f.open(.@"if", void_block);
+        f.slowExit(insn);
+        f.close();
+        w.local(.local_get, f.l_entry_addr);
+        w.mem(.i64_load, 3, table + @offsetOf(FastTlb.Entry, "addend"));
+        w.local(.local_get, va);
+        w.op(.i64_add);
+        w.local(.local_set, l_off);
+        if (store) {
+            // The whole access is on one page.
+            f.codeMapAt(0);
             f.open(.@"if", void_block);
             f.slowExit(insn);
             f.close();
@@ -1346,6 +1420,8 @@ const Fn = struct {
                 f.br(exit_level);
             },
             .undefined => |pc| f.exitTo(pc),
+            // The last instruction is the engine's: leave before it.
+            .system => f.slowExit(@intCast(f.block.insns - 1)),
         }
     }
 };

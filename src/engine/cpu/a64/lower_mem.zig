@@ -59,9 +59,14 @@ fn access(size: u2, opc: u2) ?Access {
 }
 
 fn transfer(b: *ir.Builder, a: Access, rt: u5, addr: ir.Ref) void {
+    transferAs(b, a, rt, addr, false);
+}
+
+/// With EL0's permissions if `unpriv`.
+fn transferAs(b: *ir.Builder, a: Access, rt: u5, addr: ir.Ref, unpriv: bool) void {
     switch (a.kind) {
-        .store => b.store(addr, getX(b, rt), a.size),
-        .load => setX(b, rt, b.load(addr, a.size, a.signed, a.width)),
+        .store => b.storeAs(addr, getX(b, rt), a.size, unpriv),
+        .load => setX(b, rt, b.loadAs(addr, a.size, a.signed, a.width, unpriv)),
         .prefetch => unreachable, // PRFM and PRFUM are hints; callers emit nothing
     }
 }
@@ -116,7 +121,7 @@ fn unsignedImm(b: *ir.Builder, i: UnsignedImm) Error!void {
     transfer(b, a, i.rt, addr);
 }
 
-/// LDUR/STUR (unscaled), and the post- and pre-index forms.
+/// LDUR/STUR (unscaled), the post- and pre-index forms, and LDTR/STTR (unprivileged).
 fn imm9(b: *ir.Builder, i: Imm9) Error!void {
     const a = access(i.size, i.opc) orelse return error.Undefined;
     const offset: u64 = @bitCast(@as(i64, @as(i9, @bitCast(i.imm9))));
@@ -130,8 +135,11 @@ fn imm9(b: *ir.Builder, i: Imm9) Error!void {
             transfer(b, a, i.rt, if (post) base else updated);
             setXSp(b, i.rn, updated);
         },
-        // LDTR/STTR: unprivileged accesses only mean something with an MMU (stage 5b).
-        0b10 => return error.Undefined,
+        // LDTR/STTR: at EL1 with EL0's permissions.
+        0b10 => {
+            if (a.kind == .prefetch) return error.Undefined;
+            transferAs(b, a, i.rt, plus(b, base, offset), true);
+        },
     }
 }
 

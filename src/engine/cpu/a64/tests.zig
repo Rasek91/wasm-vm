@@ -5,6 +5,7 @@
 const std = @import("std");
 const machine = @import("../../vm/machine.zig");
 const Reg = @import("../state.zig").Reg;
+const decode = @import("decode.zig");
 const TestMachine = machine.TestMachine;
 const ram_base = machine.ram_base;
 
@@ -335,19 +336,16 @@ test "branches, loads and stores, SP and XZR" {
 }
 
 const undefined_cases = [_]struct { u32, []const u8 }{
-    // Not implemented yet (exceptions, system registers, barriers, FP/SIMD, exclusives, ...).
-    .{ 0xd400_0001, "svc #0" },
-    .{ 0xd400_0002, "hvc #0" },
-    .{ 0xd420_0000, "brk #0" },
-    .{ 0xd53b_4200, "mrs x0, nzcv" },
-    .{ 0xd51b_4200, "msr nzcv, x0" },
-    .{ 0xd503_3f5f, "clrex" },
+    // Not implemented yet (FP/SIMD, exclusives, ...), or not without EL2/EL3.
+    .{ 0xd400_0002, "hvc #0" }, // no PSCI handler in the test machine
+    .{ 0xd400_0003, "smc #0" },
     .{ 0xd503_30ff, "sb" },
     .{ 0x1e62_2820, "fadd d0, d1, d2" },
     .{ 0xc85f_7c20, "ldxr x0, [x1]" },
-    .{ 0xf840_0820, "ldtr x0, [x1]" },
     .{ 0x3dc0_0020, "ldr q0, [x1]" },
-    .{ 0xd69f_03e0, "eret" },
+    .{ 0xd53c_1000, "mrs x0, sctlr_el2" },
+    .{ 0xd508_8720 | 4 << 16, "tlbi vae2, x0" },
+    .{ 0xd503_201f | 1 << 21, "sysl (hint space with L = 1)" },
     // Unallocated encodings.
     .{ 0x0000_0000, "udf #0" },
     .{ 0x3280_0000, "move wide, opc = 01" },
@@ -374,19 +372,85 @@ const undefined_cases = [_]struct { u32, []const u8 }{
     .{ 0x5400_0010, "bc.cond" },
 };
 
-test "undefined instructions stop cleanly" {
+/// Points VBAR_EL1 at RAM offset 0x800 and puts `b .` at every synchronous vector.
+fn vectors(t: *TestMachine) void {
+    t.state.set(.vbar_el1, vbar);
+    for ([_]u64{ 0, 0x200, 0x400 }) |offset| {
+        std.mem.writeInt(u32, t.ram[vbar - ram_base + offset ..][0..4], b_self, .little);
+    }
+}
+
+const vbar = ram_base + 0x800;
+
+test "undefined instructions take an Unknown reason exception" {
     for (undefined_cases) |c| {
         errdefer std.debug.print("failed: {s}\n", .{c[1]});
         const t = try create();
         defer t.destroy(std.testing.allocator);
+        vectors(t);
         load(t, &.{ 0x9100_0421, c[0] }); // add x1, x1, #1
         const before = t.state.regs;
 
-        try std.testing.expectEqual(machine.Stop{ .undefined_instruction = ram_base + 4 }, t.run(100));
-        try std.testing.expectEqual(ram_base + 4, t.state.pc);
+        try std.testing.expectEqual(machine.Stop.self_loop, t.run(100));
+        try std.testing.expectEqual(vbar + 0x200, t.state.pc);
+        try std.testing.expectEqual(ram_base + 4, t.state.get(.elr_el1));
+        try std.testing.expectEqual(0x0200_0000, t.state.get(.esr_el1));
         try std.testing.expectEqual(before[1] + 1, t.state.regs[1]);
-        try std.testing.expectEqualSlices(u64, before[2..], t.state.regs[2..]);
+        // X2–X30, SP and NZCV.
+        try std.testing.expectEqualSlices(u64, before[2..33], t.state.regs[2..33]);
     }
+}
+
+test "system registers, SVC and ERET" {
+    const t = try create();
+    defer t.destroy(std.testing.allocator);
+    vectors(t);
+    t.state.set(.x(1), 0x1234);
+    t.state.set(.sp, 0x4000_f000);
+    load(t, &.{
+        0xd51b_d041, // msr tpidr_el0, x1
+        0xd53b_d040, // mrs x0, tpidr_el0
+        0xd538_4242, // mrs x2, currentel
+        0xd503_42ff, // msr daifclr, #2
+        0xd53b_4223, // mrs x3, daif
+        0xd538_00a9, // mrs x9, mpidr_el1
+        0xd400_2461, // svc #0x123
+    });
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(100));
+    try std.testing.expectEqual(0x1234, t.state.regs[0]);
+    try std.testing.expectEqual(4, t.state.regs[2]); // EL1
+    try std.testing.expectEqual(0x340, t.state.regs[3]); // D, A and F still masked
+    try std.testing.expectEqual(1 << 31, t.state.regs[9]);
+    try std.testing.expectEqual(vbar + 0x200, t.state.pc);
+    try std.testing.expectEqual(0x5600_0123, t.state.get(.esr_el1));
+    try std.testing.expectEqual(ram_base + 7 * 4, t.state.get(.elr_el1));
+    try std.testing.expectEqual(0x345, t.state.get(.spsr_el1)); // EL1h, I clear
+    try std.testing.expectEqual(8, t.state.insns); // and the `b .` at the vector once
+    try std.testing.expectEqual(0x4000_f000, t.state.get(.sp));
+
+    // ERET to EL0 at 0x100: `mrs x0, sctlr_el1` is UNDEFINED there and goes to the lower EL
+    // vector; then `svc` from EL0.
+    const el0 = ram_base + 0x100;
+    std.mem.writeInt(u32, t.ram[0x100..][0..4], 0xd538_1000, .little); // mrs x0, sctlr_el1
+    std.mem.writeInt(u32, t.ram[0x104..][0..4], 0xd400_0001, .little); // svc #0
+    t.state.pc = ram_base + 0x200;
+    std.mem.writeInt(u32, t.ram[0x200..][0..4], 0xd69f_03e0, .little); // eret
+    t.state.set(.elr_el1, el0);
+    t.state.set(.spsr_el1, 0);
+    t.state.set(.sp_el0, 0x4000_e000);
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(100));
+    try std.testing.expectEqual(vbar + 0x400, t.state.pc);
+    try std.testing.expectEqual(el0, t.state.get(.elr_el1));
+    try std.testing.expectEqual(0x0200_0000, t.state.get(.esr_el1));
+    try std.testing.expectEqual(0, t.state.get(.spsr_el1)); // from EL0t, nothing masked
+    try std.testing.expectEqual(0x4000_e000, t.state.get(.sp_el0));
+    try std.testing.expectEqual(0x4000_f000, t.state.get(.sp));
+    // Skip the MRS and return to EL0.
+    t.state.pc = ram_base + 0x200;
+    t.state.set(.elr_el1, el0 + 4);
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(100));
+    try std.testing.expectEqual(0x5600_0000, t.state.get(.esr_el1));
+    try std.testing.expectEqual(el0 + 8, t.state.get(.elr_el1));
 }
 
 test "faulting accesses leave the registers untouched" {
@@ -425,7 +489,8 @@ test "blocks end after max_block_insns and at page boundaries" {
 
     try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000));
     try std.testing.expectEqual(104, t.state.regs[0]);
-    try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base).?.block.insns);
-    try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088).?.block.insns);
-    try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096).?.block.insns); // add, add, b .
+    const ctx: u16 = @bitCast(decode.Context.of(&t.state));
+    try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base, ctx, 0).?.block.insns);
+    try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088, ctx, 0).?.block.insns);
+    try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096, ctx, 0).?.block.insns); // add, add, b .
 }

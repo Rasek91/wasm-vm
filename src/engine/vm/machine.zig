@@ -1,10 +1,14 @@
 //! The guest machine: RAM, the MMIO bus and the run loop that ties decoder, block cache,
-//! interpreter and JIT together.
+//! interpreter and JIT together, with the MMU and exceptions in between.
 //!
 //! Sharing: a `Machine` is set up once and is read-only while vCPUs run, so all vCPUs can use
 //! the same one. Everything a vCPU mutates is in its `Vcpu`. Devices are responsible for their
 //! own synchronization (the PL011 is only used by a single vCPU so far). The code map is
 //! machine-wide but only written by the single vCPU so far (stage 5c makes it shared).
+//!
+//! Guest faults (translation, permission, alignment, undefined instructions, ...) become
+//! exceptions to EL1. Only physical accesses that hit neither RAM nor a device stop the vCPU
+//! (`Stop.bus_error`): on this board that is an engine or guest bug worth seeing right away.
 
 const std = @import("std");
 const ir = @import("../ir/ir.zig");
@@ -14,6 +18,11 @@ const BlockCache = block_cache.BlockCache;
 const Jit = @import("../jit/module.zig").Jit;
 const decode = @import("../cpu/a64/decode.zig");
 const State = @import("../cpu/state.zig").State;
+const FastTlb = @import("../cpu/state.zig").FastTlb;
+const sysreg = @import("../cpu/sysreg.zig");
+const exception = @import("../cpu/exception.zig");
+const mmu = @import("../cpu/mmu.zig");
+const Tlb = @import("../cpu/tlb.zig").Tlb;
 const Pl011 = @import("../dev/pl011.zig").Pl011;
 const elf = @import("../boot/elf.zig");
 
@@ -138,11 +147,22 @@ pub const Bus = struct {
         return true;
     }
 
-    /// Fetches an instruction. Code runs from RAM only.
-    pub fn fetch(bus: *const Bus, pc: u64) ?u32 {
-        if (pc % 4 != 0) return null;
-        const p = bus.ramBytes(pc, 4) orelse return null;
-        return std.mem.readInt(u32, p[0..4], .little);
+    /// Reads a u64 from RAM only (translation table walks).
+    pub fn readRam(bus: *const Bus, addr: u64) ?u64 {
+        const p = bus.ramBytes(addr, 8) orelse return null;
+        return std.mem.readInt(u64, p[0..8], .little);
+    }
+
+    /// The code from `pa` to the end of its page. Code runs from RAM only.
+    pub fn codeAt(bus: *const Bus, pa: u64) ?[]const u8 {
+        const len: usize = @intCast(page_size - pa % page_size);
+        const p = bus.ramBytes(pa, 4) orelse return null;
+        if (pa - ram_base + len > bus.ram.len) return null;
+        return p[0..len];
+    }
+
+    pub fn isRam(bus: *const Bus, pa: u64) bool {
+        return bus.ramBytes(pa, 1) != null;
     }
 
     fn ramBytes(bus: *const Bus, addr: u64, len: u8) ?[*]u8 {
@@ -165,22 +185,43 @@ pub const Stop = union(enum) {
     budget,
     /// The guest spins on `b .` (finished, or waiting for an interrupt that can't come yet).
     self_loop,
-    /// The instruction at this PC is unallocated or not supported yet.
-    undefined_instruction: u64,
-    /// A fetch or data access at `addr` hit neither RAM nor a device.
+    /// An instruction at this PC took an exception whose vector is this PC again (an unmapped
+    /// or undefined vector, typically VBAR_EL1 not set up): it would loop forever.
+    exception_loop: u64,
+    /// A fetch or data access at `addr` (physical) hit neither RAM nor a device.
     bus_error: struct { pc: u64, addr: u64 },
     /// Check mode only: the JIT and the interpreter disagree (vm/check.zig has the details).
     divergence,
 };
 
 /// Everything one vCPU owns and mutates. Nothing in it is shared with other vCPUs.
-/// `state.insns` counts executed guest instructions: per whole block for interpreted blocks
-/// (also the block a stop happens in), exactly for JIT code.
+/// `state.insns` counts completed guest instructions exactly; an instruction that takes an
+/// exception (other than SVC, HVC, BRK and the system instructions, which complete) does not
+/// count.
 pub const Vcpu = struct {
     state: *State,
     cache: *BlockCache,
+    tlb: *Tlb,
     /// Null runs everything on the interpreter.
     jit: ?*Jit = null,
+};
+
+/// The result of a data access.
+pub const Access = union(enum) {
+    ok: u64,
+    /// The access takes a data abort (the caller takes it, at the instruction).
+    fault: mmu.Fault,
+    /// Nothing at this physical address.
+    bus_error: u64,
+};
+
+/// The result of finding or translating the block at a PC.
+pub const Lookup = union(enum) {
+    entry: *BlockCache.Entry,
+    pc_alignment,
+    /// The instruction fetch faults.
+    abort: mmu.Fault,
+    bus_error: u64,
 };
 
 pub const Machine = struct {
@@ -188,6 +229,8 @@ pub const Machine = struct {
     uart: Pl011,
     devices: [1]Device,
     code: CodeMap,
+    /// Handles HVC at EL1 (PSCI, stage 5b) with the immediate; null makes HVC UNDEFINED.
+    hvc: ?*const fn (m: *Machine, s: *State, imm: u16) void = null,
 
     /// Sets up the machine in place (the bus points into `m`, so it must not move afterwards).
     /// `code_pages` needs `CodeMap.len(ram.len)` bytes.
@@ -198,6 +241,7 @@ pub const Machine = struct {
         m.devices = .{m.uart.device(pl011_base)};
         m.code = .{ .pages = code_pages };
         m.bus = .{ .ram = ram, .devices = &m.devices, .code = &m.code };
+        m.hvc = null;
     }
 
     /// Copies a bare ELF image into RAM and returns its entry point.
@@ -215,27 +259,55 @@ pub const Machine = struct {
         return .budget;
     }
 
-    /// One dispatch: the JIT region that covers the block at the PC (it runs until `end`
-    /// instructions at most), or else the interpreted block.
+    /// One dispatch: a pending interrupt is taken first; then the JIT region that covers the
+    /// block at the PC runs (until `end` instructions at most), or else the interpreted block.
     pub fn step(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
         const s = cpu.state;
+        if (exception.pendingInterrupt(s)) |kind| exception.takeInterrupt(s, kind);
         const pc = s.pc;
-        const e = m.entryAt(cpu.cache, pc) orelse return .{ .bus_error = .{ .pc = pc, .addr = pc } };
+        const insns = s.insns;
+        const stop = m.dispatch(cpu, end);
+        if (stop == null and s.pc == pc and s.insns == insns) return .{ .exception_loop = pc };
+        return stop;
+    }
+
+    fn dispatch(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
+        const s = cpu.state;
+        const pc = s.pc;
+        if (s.il != 0) {
+            exception.takeSync(s, .illegal_state, 0, pc);
+            return null;
+        }
+        const e = switch (m.entryAt(cpu, pc)) {
+            .entry => |e| e,
+            .pc_alignment => {
+                exception.takePcAlignment(s, pc);
+                return null;
+            },
+            .abort => |f| {
+                exception.takeAbort(s, f, pc, .fetch, pc);
+                return null;
+            },
+            .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+        };
         if (cpu.jit) |jit| {
             if (e.region != 0) return switch (jit.call(e.region - 1, e.region_entry, s, end)) {
                 .next => null,
-                // The instruction at the PC needs the bus (MMIO, a code page, outside RAM).
+                // The instruction at the PC needs the interpreter: MMIO, a code page, outside
+                // RAM, a TLB miss, or an instruction for the engine.
                 .slow => m.single(cpu),
             };
         }
 
         s.insns += e.block.insns;
-        const stop = interp.exec(&e.block, s, &m.bus, &cpu.cache.values);
+        const generation = cpu.cache.generation;
+        const stop = interp.exec(&e.block, m, cpu);
         const self_loop = e.block.isSelfLoop();
         if (m.code.n_dirty != 0 or m.code.overflow) {
             m.invalidate(cpu.cache);
         } else if (cpu.jit) |jit| {
-            if (stop == null and !self_loop) jit.hit(m, cpu.cache, e);
+            // Not if the block dropped translations (TLBI): `e` may be gone.
+            if (stop == null and !self_loop and generation == cpu.cache.generation) jit.hit(m, cpu, e);
         }
         if (stop) |x| return x;
         if (self_loop) return .self_loop;
@@ -245,30 +317,78 @@ pub const Machine = struct {
     /// Interprets the single instruction at the PC.
     pub fn single(m: *Machine, cpu: Vcpu) ?Stop {
         const s = cpu.state;
+        const pc = s.pc;
+        if (s.il != 0) {
+            exception.takeSync(s, .illegal_state, 0, pc);
+            return null;
+        }
+        if (pc % 4 != 0) {
+            exception.takePcAlignment(s, pc);
+            return null;
+        }
+        const code = switch (m.fetch(cpu, pc)) {
+            .code => |c| c,
+            .abort => |f| {
+                exception.takeAbort(s, f, pc, .fetch, pc);
+                return null;
+            },
+            .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+        };
         var storage: [ir.max_insn_ops]ir.Op = undefined;
-        var b: ir.Builder = .init(s.pc, &storage);
-        decode.translateOne(&b, &m.bus) catch return .{ .bus_error = .{ .pc = s.pc, .addr = s.pc } };
+        var b: ir.Builder = .init(pc, &storage);
+        decode.translateOne(&b, code.bytes, .of(s));
         const block = b.block();
         s.insns += block.insns;
-        const stop = interp.exec(&block, s, &m.bus, &cpu.cache.values);
+        const stop = interp.exec(&block, m, cpu);
         m.invalidate(cpu.cache);
         if (stop) |x| return x;
         if (block.isSelfLoop()) return .self_loop;
         return null;
     }
 
-    /// The cached block at `pc`, translating it on a miss. Null if `pc` can't be fetched.
-    pub fn entryAt(m: *Machine, cache: *BlockCache, pc: u64) ?*BlockCache.Entry {
-        if (cache.lookup(pc)) |e| return e;
-        if (!m.translatable(pc)) return null;
-        var b = cache.builder(pc);
-        decode.translate(&b, &m.bus) catch return null;
-        m.code.markCode(pc - ram_base);
-        return cache.insert(&b);
+    const Fetch = union(enum) {
+        code: struct { bytes: []const u8, pa: u64, map: mmu.Mapping },
+        abort: mmu.Fault,
+        bus_error: u64,
+    };
+
+    /// Translates an instruction fetch at `pc` and finds the code from there to the end of its
+    /// page.
+    fn fetch(m: *Machine, cpu: Vcpu, pc: u64) Fetch {
+        const s = cpu.state;
+        const map = switch (mmu.translate(&m.bus, s, cpu.tlb, pc, .fetch, @intCast(s.el))) {
+            .ok => |map| map,
+            .fault => |f| return .{ .abort = f },
+        };
+        const pa = map.pa | pc % page_size;
+        const bytes = m.bus.codeAt(pa) orelse return .{ .bus_error = pa };
+        return .{ .code = .{ .bytes = bytes, .pa = pa, .map = map } };
     }
 
-    fn translatable(m: *const Machine, pc: u64) bool {
-        return m.bus.fetch(pc) != null;
+    /// The cached block at `pc` for the vCPU's current context, translating it on a miss.
+    /// Translating takes no exception: the caller decides what a fault means.
+    pub fn entryAt(m: *Machine, cpu: Vcpu, pc: u64) Lookup {
+        if (pc % 4 != 0) return .pc_alignment;
+        const s = cpu.state;
+        const ctx: decode.Context = .of(s);
+        const asid = sysreg.asid(s);
+        if (cpu.cache.lookup(pc, @bitCast(ctx), asid)) |e| return .{ .entry = e };
+        const code = switch (m.fetch(cpu, pc)) {
+            .code => |c| c,
+            .abort => |f| return .{ .abort = f },
+            .bus_error => |pa| return .{ .bus_error = pa },
+        };
+        var b = cpu.cache.builder(pc);
+        decode.translate(&b, code.bytes, ctx);
+        m.code.markCode(code.pa - ram_base);
+        return .{ .entry = cpu.cache.insert(&b, .{
+            .ctx = @bitCast(ctx),
+            .asid = asid,
+            .global = !ctx.mmu or code.map.global,
+            .translated = ctx.mmu,
+            .shift = code.map.shift,
+            .ppage = code.pa >> block_cache.page_shift,
+        }) };
     }
 
     /// Drops the translations of the code pages written since the last call.
@@ -282,6 +402,90 @@ pub const Machine = struct {
         m.code.n_dirty = 0;
         m.code.overflow = false;
     }
+
+    /// Reads `size` bytes at `va` for the vCPU, with EL0's permissions if `unpriv`.
+    pub fn load(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, unpriv: bool) Access {
+        const s = cpu.state;
+        if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
+            return if (m.bus.read(va, size)) |v| .{ .ok = v } else .{ .bus_error = va };
+        }
+        const pa = switch (m.translateData(cpu, va, size, .read, unpriv)) {
+            .ok => |pa| pa,
+            .fault => |f| return .{ .fault = f },
+            .split => |pages| {
+                // An unaligned access across two pages: byte by byte, both pages translated.
+                const first = page_size - va % page_size;
+                var v: u64 = 0;
+                for (0..size.bytes()) |k| {
+                    const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
+                    const byte = m.bus.read(at, .b8) orelse return .{ .bus_error = at };
+                    v |= byte << @intCast(8 * k);
+                }
+                return .{ .ok = v };
+            },
+        };
+        return if (m.bus.read(pa, size)) |v| .{ .ok = v } else .{ .bus_error = pa };
+    }
+
+    /// Writes the low `size` bytes of `value` at `va` for the vCPU.
+    pub fn store(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, value: u64, unpriv: bool) Access {
+        const s = cpu.state;
+        if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
+            return if (m.bus.write(va, size, value)) .{ .ok = 0 } else .{ .bus_error = va };
+        }
+        const pa = switch (m.translateData(cpu, va, size, .write, unpriv)) {
+            .ok => |pa| pa,
+            .fault => |f| return .{ .fault = f },
+            .split => |pages| {
+                const first = page_size - va % page_size;
+                for (0..size.bytes()) |k| {
+                    const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
+                    if (!m.bus.write(at, .b8, value >> @intCast(8 * k))) return .{ .bus_error = at };
+                }
+                return .{ .ok = 0 };
+            },
+        };
+        return if (m.bus.write(pa, size, value)) .{ .ok = 0 } else .{ .bus_error = pa };
+    }
+
+    const DataTranslation = union(enum) {
+        ok: u64,
+        fault: mmu.Fault,
+        /// The access crosses into the next page: the PAs of both pages.
+        split: [2]u64,
+    };
+
+    /// Translates a data access (MMU on, or alignment checks on) and fills the fast TLB.
+    fn translateData(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, kind: mmu.Access, unpriv: bool) DataTranslation {
+        const s = cpu.state;
+        const sctlr = s.get(.sctlr_el1);
+        const el: u1 = if (unpriv) 0 else @intCast(s.el);
+        const n = size.bytes();
+        const aligned = va % n == 0;
+        if (sctlr & sysreg.sctlr_a != 0 and !aligned) return .{ .fault = .{ .kind = .alignment } };
+        const map = switch (mmu.translate(&m.bus, s, cpu.tlb, va, kind, el)) {
+            .ok => |map| map,
+            .fault => |f| return .{ .fault = f },
+        };
+        if (map.device() and !aligned) return .{ .fault = .{ .kind = .alignment } };
+        if (va % page_size + n > page_size) {
+            const next = switch (mmu.translate(&m.bus, s, cpu.tlb, va + n - 1, kind, el)) {
+                .ok => |next| next,
+                .fault => |f| return .{ .fault = f },
+            };
+            return .{ .split = .{ map.pa, next.pa } };
+        }
+        // Plain RAM goes to the fast TLB, for the JIT.
+        if (sctlr & (sysreg.sctlr_m | sysreg.sctlr_a) == sysreg.sctlr_m and !map.device() and m.bus.isRam(map.pa)) {
+            const page = va & ~@as(u64, page_size - 1);
+            s.fast_tlb.el[el][FastTlb.index(va)] = .{
+                .read = if (map.readable) page else FastTlb.invalid,
+                .write = if (map.writable) page else FastTlb.invalid,
+                .addend = (map.pa - ram_base) -% page,
+            };
+        }
+        return .{ .ok = map.pa | va % page_size };
+    }
 };
 
 /// A machine with its own RAM and one vCPU, for tests.
@@ -289,6 +493,7 @@ pub const TestMachine = struct {
     machine: Machine,
     state: State,
     cache: BlockCache,
+    tlb: Tlb,
     jit: ?*Jit = null,
     ram: []u8,
     code_pages: []u8,
@@ -306,6 +511,7 @@ pub const TestMachine = struct {
         t.machine.init(t.ram, t.code_pages, &t.out);
         t.state = .{ .pc = ram_base };
         t.cache.reset();
+        t.tlb = .{};
         t.jit = null;
         return t;
     }
@@ -320,12 +526,13 @@ pub const TestMachine = struct {
     pub fn load(t: *TestMachine, image: []const u8) !void {
         t.state = .{ .pc = try t.machine.loadElf(image) };
         t.cache.reset();
+        t.tlb = .{};
         @memset(t.code_pages, 0);
         t.out.end = 0;
     }
 
     pub fn vcpu(t: *TestMachine) Vcpu {
-        return .{ .state = &t.state, .cache = &t.cache, .jit = t.jit };
+        return .{ .state = &t.state, .cache = &t.cache, .tlb = &t.tlb, .jit = t.jit };
     }
 
     pub fn run(t: *TestMachine, budget: u64) Stop {
@@ -352,9 +559,9 @@ test Bus {
     try std.testing.expect(bus.write(pl011_base, .b32, 'A'));
     try std.testing.expectEqualStrings("A", t.out.buffered());
     try std.testing.expectEqual(null, bus.read(pl011_base + Pl011.size - 2, .b32));
-    try std.testing.expectEqual(null, bus.fetch(pl011_base));
-    try std.testing.expectEqual(null, bus.fetch(ram_base + 2));
-    try std.testing.expectEqual(0xdead_beef, bus.fetch(ram_base + 4092));
+    try std.testing.expectEqual(null, bus.codeAt(pl011_base));
+    try std.testing.expectEqual(4, bus.codeAt(ram_base + 4092).?.len);
+    try std.testing.expectEqual(null, bus.readRam(pl011_base));
 }
 
 fn runBare(image: []const u8) !*TestMachine {
@@ -378,7 +585,25 @@ test "arith.elf passes" {
     try std.testing.expectEqual(0, t.state.regs[0]);
 }
 
-test "run stops at the budget and at undefined instructions" {
+test "mmu.elf runs an EL0 task with the MMU on" {
+    const t = try runBare(@embedFile("mmu.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("mmu on\nhello from el0\nel0 data\nmmu ok\n", t.out.buffered());
+}
+
+test "faults.elf takes the expected exceptions" {
+    const t = try runBare(@embedFile("faults.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("faults ok\n", t.out.buffered());
+}
+
+test "tlb.elf sees its remappings after TLB maintenance" {
+    const t = try runBare(@embedFile("tlb.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("tlb ok\n", t.out.buffered());
+}
+
+test "run stops at the budget, at bus errors and at exception loops" {
     const t = try TestMachine.create(std.testing.allocator, 4096);
     defer t.destroy(std.testing.allocator);
     // 0: add x0, x0, #1; b 0
@@ -389,12 +614,20 @@ test "run stops at the budget and at undefined instructions" {
     try std.testing.expectEqual(10, t.state.insns);
     try std.testing.expectEqual(ram_base, t.state.pc);
 
-    // add x0, x0, #1; udf #0
+    // add x0, x0, #1; udf #0: an Unknown reason exception to VBAR_EL1 (0) + 0x200, where there
+    // is nothing to fetch.
     std.mem.writeInt(u32, t.ram[4..8], 0x00000000, .little);
     t.cache.reset();
-    try std.testing.expectEqual(Stop{ .undefined_instruction = ram_base + 4 }, t.run(10));
+    try std.testing.expectEqual(Stop{ .bus_error = .{ .pc = 0x200, .addr = 0x200 } }, t.run(10));
     try std.testing.expectEqual(6, t.state.regs[0]);
-    try std.testing.expectEqual(ram_base + 4, t.state.pc);
+    try std.testing.expectEqual(ram_base + 4, t.state.get(.elr_el1));
+    try std.testing.expectEqual(0x0200_0000, t.state.get(.esr_el1));
+    try std.testing.expectEqual(11, t.state.insns);
+
+    // With the vectors in RAM full of `udf #0`, the vector itself takes the exception again.
+    t.state = .{ .pc = ram_base };
+    t.state.set(.vbar_el1, ram_base + 0x800);
+    try std.testing.expectEqual(Stop{ .exception_loop = ram_base + 0xa00 }, t.run(10));
 
     // Falling off the end of RAM.
     t.state.pc = ram_base + 4096;
