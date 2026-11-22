@@ -1,67 +1,110 @@
 //! A64 decoder: splits guest code into basic blocks and lowers each instruction to IR.
 //!
 //! The top-level encoding groups are dispatched here (Arm ARM C4.1). Data processing is in
-//! lower_int.zig, loads and stores in lower_mem.zig; branches and hints are here because they
-//! decide where a block ends.
+//! lower_int.zig, loads and stores in lower_mem.zig, the system instruction space (hints,
+//! barriers, MRS/MSR, SYS, exception generation, ERET) in lower_sys.zig; branches are here
+//! because they decide where a block ends.
 
 const std = @import("std");
 const ir = @import("../../ir/ir.zig");
-const Bus = @import("../../vm/machine.zig").Bus;
+const State = @import("../state.zig").State;
+const sysreg = @import("../sysreg.zig");
 const lower_int = @import("lower_int.zig");
 const lower_mem = @import("lower_mem.zig");
+const lower_sys = @import("lower_sys.zig");
 
 pub const Error = error{Undefined};
 
-const page_size = 4096;
+pub const page_size = 4096;
 
-/// Lowers the block starting at `b.pc`. Fails only if not even its first instruction can be
-/// fetched. Blocks don't cross 4 KiB pages, so a later MMU can map whole blocks.
-pub fn translate(b: *ir.Builder, bus: *const Bus) error{FetchFault}!void {
-    return translateUpTo(b, bus, ir.max_block_insns);
+/// What the lowering of a block depends on besides its bytes. It is part of the block cache key,
+/// so a block only runs in the context it was translated for.
+pub const Context = packed struct(u16) {
+    /// PSTATE.EL and PSTATE.SP.
+    el: u1 = 1,
+    spsel: u1 = 1,
+    /// SCTLR_EL1.M and .A: how JIT code accesses memory.
+    mmu: bool = false,
+    align_check: bool = false,
+    /// SCTLR_EL1's EL0 trap controls.
+    uct: bool = false,
+    uci: bool = false,
+    dze: bool = false,
+    uma: bool = false,
+    _: u8 = 0,
+
+    pub fn of(s: *const State) Context {
+        const v = s.get(.sctlr_el1);
+        return .{
+            .el = @intCast(s.el),
+            .spsel = @intCast(s.spsel),
+            .mmu = v & sysreg.sctlr_m != 0,
+            .align_check = v & sysreg.sctlr_a != 0,
+            .uct = v & sysreg.sctlr_uct != 0,
+            .uci = v & sysreg.sctlr_uci != 0,
+            .dze = v & sysreg.sctlr_dze != 0,
+            .uma = v & sysreg.sctlr_uma != 0,
+        };
+    }
+
+    /// The SCTLR_EL1 EL0 trap controls as SCTLR_EL1 bits.
+    pub fn sctlr(c: Context) u64 {
+        var v: u64 = 0;
+        if (c.uct) v |= sysreg.sctlr_uct;
+        if (c.uci) v |= sysreg.sctlr_uci;
+        if (c.dze) v |= sysreg.sctlr_dze;
+        if (c.uma) v |= sysreg.sctlr_uma;
+        return v;
+    }
+};
+
+/// Lowers the block starting at `b.pc`, whose instructions are `code` (the rest of its page,
+/// so blocks never cross a page: a page is the unit of translation and invalidation).
+pub fn translate(b: *ir.Builder, code: []const u8, ctx: Context) void {
+    translateUpTo(b, code, ctx, ir.max_block_insns);
 }
 
 /// Lowers only the instruction at `b.pc`, as a block that continues after it.
-pub fn translateOne(b: *ir.Builder, bus: *const Bus) error{FetchFault}!void {
-    return translateUpTo(b, bus, 1);
+pub fn translateOne(b: *ir.Builder, code: []const u8, ctx: Context) void {
+    translateUpTo(b, code, ctx, 1);
 }
 
-fn translateUpTo(b: *ir.Builder, bus: *const Bus, max_insns: u32) error{FetchFault}!void {
+fn translateUpTo(b: *ir.Builder, code: []const u8, ctx: Context, max_insns: u32) void {
+    std.debug.assert(code.len >= 4 and code.len <= page_size - b.pc % page_size);
     var pc = b.pc;
+    var at: usize = 0;
     while (true) {
-        const insn = bus.fetch(pc) orelse {
-            if (pc == b.pc) return error.FetchFault;
-            b.exit = .{ .jump = pc };
-            return;
-        };
+        const insn = std.mem.readInt(u32, code[at..][0..4], .little);
         const mark = b.len;
-        lower(b, insn, pc) catch {
+        lower(b, insn, pc, ctx) catch {
             b.len = mark;
             b.exit = .{ .undefined = pc };
             return;
         };
         b.insns += 1;
         pc += 4;
+        at += 4;
         if (b.exit != null) return;
-        if (b.insns == max_insns or pc % page_size == 0 or !b.hasRoom()) {
+        if (b.insns == max_insns or at + 4 > code.len or !b.hasRoom()) {
             b.exit = .{ .jump = pc };
             return;
         }
     }
 }
 
-/// Lowers one instruction. Branches set `b.exit`.
-pub fn lower(b: *ir.Builder, insn: u32, pc: u64) Error!void {
+/// Lowers one instruction. Branches and instructions that need the engine set `b.exit`.
+pub fn lower(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
     const op0: u4 = @truncate(insn >> 25);
     return switch (op0) {
         0b1000, 0b1001 => lower_int.dataImm(b, insn, pc),
-        0b1010, 0b1011 => branchSys(b, insn, pc),
+        0b1010, 0b1011 => branchSys(b, insn, pc, ctx),
         0b0101, 0b1101 => lower_int.dataReg(b, insn),
         0b0100, 0b0110, 0b1100, 0b1110 => lower_mem.loadStore(b, insn, pc),
         else => error.Undefined, // reserved, SVE, SIMD/FP data processing
     };
 }
 
-fn branchSys(b: *ir.Builder, insn: u32, pc: u64) Error!void {
+fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
     if (insn >> 26 & 0x1f == 0b00101) { // B, BL
         if (insn >> 31 == 1) setX(b, 30, b.imm(pc + 4));
         b.exit = .{ .jump = pc +% offset(insn, 0, 26) };
@@ -88,14 +131,15 @@ fn branchSys(b: *ir.Builder, insn: u32, pc: u64) Error!void {
         const target = getX(b, @truncate(insn >> 5));
         if (opc == 1) setX(b, 30, b.imm(pc + 4)); // BLR
         b.exit = .{ .indirect = target };
-    } else if (insn & 0xffff_f01f == 0xd503_201f) {
-        // HINT space (NOP, YIELD, WFE, WFI, SEV, BTI, ...): all no-ops for now.
-    } else if (insn & 0xffff_f09f == 0xd503_309f and insn >> 5 & 7 != 7) {
-        // DSB, DMB (op2 = 10x) and ISB (op2 = 110): memory is coherent and sequential here, so
-        // they are no-ops. ISB ends the block, so code written before it is translated afresh.
-        if (insn >> 5 & 7 == 6) b.exit = .{ .jump = pc + 4 };
+    } else if (insn == lower_sys.eret) {
+        if (ctx.el == 0) return error.Undefined;
+        b.exit = .{ .system = .{ .pc = pc, .insn = insn } };
+    } else if (insn >> 24 == 0xd4) {
+        try lower_sys.exceptionGeneration(b, insn, pc, ctx);
+    } else if (insn >> 22 == 0b1101010100) {
+        try lower_sys.system(b, insn, pc, ctx);
     } else {
-        return error.Undefined; // exceptions, system instructions (later stages)
+        return error.Undefined;
     }
 }
 

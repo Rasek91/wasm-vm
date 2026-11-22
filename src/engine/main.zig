@@ -15,6 +15,8 @@ const state = @import("cpu/state.zig");
 const elf = @import("boot/elf.zig");
 const BlockCache = @import("ir/block_cache.zig").BlockCache;
 const Jit = @import("jit/module.zig").Jit;
+const Tlb = @import("cpu/tlb.zig").Tlb;
+const exception = @import("cpu/exception.zig");
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -50,11 +52,12 @@ pub const Status = enum(u32) {
 };
 
 /// Everything JS drives: the machine, vCPU 0, its JIT and the PL011 output not yet drained.
-/// Stage 5c gives every vCPU worker its own slot, block cache, JIT and stack.
+/// Stage 5c gives every vCPU worker its own slot, block cache, TLB, JIT and stack.
 pub const Vm = struct {
     machine: machine.Machine,
     cpu: state.Slot align(state.stride),
     cache: BlockCache,
+    tlb: Tlb,
     jit: Jit,
     jit_on: bool,
     /// Check mode's reference interpreter, if on.
@@ -77,6 +80,7 @@ pub const Vm = struct {
     fn reset(vm: *Vm, pc: u64) void {
         vm.cpu = .{ .state = .{ .pc = pc } };
         vm.cache.reset();
+        vm.tlb = .{};
         @memset(vm.machine.code.pages, 0);
         vm.jit.stats = .{};
         if (vm.check) |c| c.reset(&vm.machine, &vm.cpu.state);
@@ -88,7 +92,7 @@ pub const Vm = struct {
     }
 
     pub fn vcpu(vm: *Vm) machine.Vcpu {
-        return .{ .state = &vm.cpu.state, .cache = &vm.cache, .jit = if (vm.jit_on) &vm.jit else null };
+        return .{ .state = &vm.cpu.state, .cache = &vm.cache, .tlb = &vm.tlb, .jit = if (vm.jit_on) &vm.jit else null };
     }
 
     pub fn run(vm: *Vm, budget: u64) machine.Stop {
@@ -210,7 +214,7 @@ export fn vm_load_elf(len: u32) u32 {
 }
 
 /// Runs vCPU 0 for about `budget` guest instructions and returns why it stopped: the tag of
-/// `machine.Stop` (0 budget, 1 self_loop, 2 undefined_instruction, 3 bus_error, 4 divergence).
+/// `machine.Stop` (0 budget, 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence).
 export fn vm_run(budget: u32) u32 {
     return @intFromEnum(std.meta.activeTag(instance.run(budget)));
 }
@@ -223,6 +227,19 @@ export fn vm_pc() u64 {
 /// Guest instructions executed since `vm_init` or `vm_load_elf`.
 export fn vm_insns() u64 {
     return instance.cpu.state.insns;
+}
+
+/// vCPU 0's exception state, for the page's status line when it stops: 0 PSTATE (in the SPSR
+/// format), 1 ELR_EL1, 2 ESR_EL1, 3 FAR_EL1.
+export fn vm_debug(index: u32) u64 {
+    const s = &instance.cpu.state;
+    return switch (index) {
+        0 => exception.pstate(s),
+        1 => s.get(.elr_el1),
+        2 => s.get(.esr_el1),
+        3 => s.get(.far_el1),
+        else => 0,
+    };
 }
 
 /// Counters since `vm_load_elf`, by index (mirrored in web/vm.js): 0 instructions run by JIT
@@ -264,7 +281,7 @@ export fn vm_uart_take() u32 {
 comptime {
     // web/vm.js names the stop reasons by these numbers.
     const tags = std.meta.tags(std.meta.Tag(machine.Stop));
-    for (.{ "budget", "self_loop", "undefined_instruction", "bus_error", "divergence" }, tags) |name, tag| {
+    for (.{ "budget", "self_loop", "exception_loop", "bus_error", "divergence" }, tags) |name, tag| {
         std.debug.assert(std.mem.eql(u8, name, @tagName(tag)));
     }
 }
@@ -272,6 +289,11 @@ comptime {
 test {
     _ = @import("boot/elf.zig");
     _ = @import("cpu/a64/decode.zig");
+    _ = @import("cpu/a64/lower_sys.zig");
+    _ = @import("cpu/exception.zig");
+    _ = @import("cpu/mmu.zig");
+    _ = @import("cpu/sysreg.zig");
+    _ = @import("cpu/tlb.zig");
     _ = @import("cpu/a64/lower_int.zig");
     _ = @import("cpu/a64/lower_mem.zig");
     _ = @import("cpu/a64/tests.zig");

@@ -13,15 +13,19 @@ const Machine = machine.Machine;
 const State = @import("../cpu/state.zig").State;
 const Reg = @import("../cpu/state.zig").Reg;
 const BlockCache = @import("../ir/block_cache.zig").BlockCache;
+const Tlb = @import("../cpu/tlb.zig").Tlb;
+const Context = @import("../cpu/a64/decode.zig").Context;
+const sysreg = @import("../cpu/sysreg.zig");
 const interp = @import("../ir/interp.zig");
 
 const full_compare_insns = 64 << 20;
 
 pub const Check = struct {
-    /// The reference machine: its own RAM, code map, block cache and PL011 output.
+    /// The reference machine: its own RAM, code map, block cache, TLB and PL011 output.
     machine: Machine,
     state: State,
     cache: BlockCache,
+    tlb: Tlb,
     log: machine.PageLog,
     uart_buffer: [64 << 10]u8,
     uart_out: std.Io.Writer,
@@ -47,6 +51,7 @@ pub const Check = struct {
         @memset(c.machine.code.pages, 0);
         c.state = s.*;
         c.cache.reset();
+        c.tlb = .{};
         c.log.clear();
         c.uart_out.end = 0;
         c.report.end = 0;
@@ -67,11 +72,13 @@ pub const Check = struct {
     pub fn run(c: *Check, m: *Machine, cpu: machine.Vcpu, budget: u64) machine.Stop {
         const end = cpu.state.insns +| budget;
         while (cpu.state.insns < end) {
-            const pc = cpu.state.pc;
-            const jit = cpu.jit != null and if (cpu.cache.lookup(pc)) |e| e.region != 0 else false;
-            const before = cpu.state.insns;
+            const s = cpu.state;
+            const pc = s.pc;
+            const jit = cpu.jit != null and
+                if (cpu.cache.lookup(pc, @bitCast(Context.of(s)), sysreg.asid(s))) |e| e.region != 0 else false;
+            const before = s.insns;
             const stop = m.step(cpu, end);
-            c.follow(cpu.state.insns - before);
+            c.follow(s.insns, s.pc);
             const full = stop != null or cpu.state.insns >= c.next_full_compare;
             if (full) c.next_full_compare = cpu.state.insns + full_compare_insns;
             if (!c.same(m, cpu.state, full)) {
@@ -85,20 +92,29 @@ pub const Check = struct {
         return .budget;
     }
 
-    /// Executes `n` instructions on the reference.
-    fn follow(c: *Check, n: u64) void {
+    /// Brings the reference to instruction count `target` at `pc`: whole blocks while they fit,
+    /// then single instructions, which may also take exceptions without completing (the vCPU
+    /// may have done that last).
+    fn follow(c: *Check, target: u64, pc: u64) void {
         const s = &c.state;
-        const target = s.insns + n;
-        const cpu: machine.Vcpu = .{ .state = s, .cache = &c.cache };
-        while (s.insns < target) {
-            const e = c.machine.entryAt(&c.cache, s.pc) orelse return;
-            if (e.block.insns > 0 and s.insns + e.block.insns <= target) {
+        const cpu: machine.Vcpu = .{ .state = s, .cache = &c.cache, .tlb = &c.tlb };
+        var idle: u32 = 0;
+        while (s.insns < target or (s.insns == target and s.pc != pc)) {
+            const before = s.insns;
+            const whole = if (s.insns < target) switch (c.machine.entryAt(cpu, s.pc)) {
+                .entry => |e| if (e.block.insns > 0 and s.insns + e.block.insns <= target) e else null,
+                else => null,
+            } else null;
+            if (whole) |e| {
                 s.insns += e.block.insns;
-                const stop = interp.exec(&e.block, s, &c.machine.bus, &c.cache.values);
+                const stop = interp.exec(&e.block, &c.machine, cpu);
                 const self_loop = e.block.isSelfLoop();
                 c.machine.invalidate(&c.cache);
                 if (stop != null or self_loop) return;
             } else if (c.machine.single(cpu) != null) return;
+            // Exceptions that complete nothing (an exception loop) end it too.
+            idle = if (s.insns == before) idle + 1 else 0;
+            if (idle > 4) return;
         }
     }
 
@@ -110,17 +126,17 @@ pub const Check = struct {
         for (s.regs, ref.regs, 0..) |got, want, r| {
             if (got == want) continue;
             const reg: Reg = @enumFromInt(r);
-            switch (reg) {
-                .sp => w.writeAll("sp") catch {},
-                .nzcv => w.writeAll("nzcv") catch {},
-                else => w.print("x{d}", .{r}) catch {},
+            if (r < 31) {
+                w.print("x{d}", .{r}) catch {};
+            } else {
+                w.writeAll(@tagName(reg)) catch {};
             }
             w.print(" = 0x{x}, the interpreter has 0x{x}", .{ got, want }) catch {};
             return false;
         }
-        if (s.pc != ref.pc or s.insns != ref.insns) {
-            w.print("pc 0x{x} after {d} instructions, the interpreter is at 0x{x} after {d}", .{
-                s.pc, s.insns, ref.pc, ref.insns,
+        if (s.pc != ref.pc or s.insns != ref.insns or s.el != ref.el or s.spsel != ref.spsel or s.il != ref.il) {
+            w.print("pc 0x{x} at EL{d}{s} after {d} instructions, the interpreter is at 0x{x} at EL{d}{s} after {d}", .{
+                s.pc, s.el, if (s.spsel == 1) "h" else "t", s.insns, ref.pc, ref.el, if (ref.spsel == 1) "h" else "t", ref.insns,
             }) catch {};
             return false;
         }

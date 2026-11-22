@@ -5,7 +5,7 @@
 // BigInt), the same in both builds, so this file doesn't care which one it runs.
 import { Jit } from './jit.js';
 
-export const STOP = ['budget', 'self_loop', 'undefined_instruction', 'bus_error', 'divergence']; // machine.Stop
+export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram']; // main.zig Status
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow']; // main.zig vm_stat
 
@@ -49,6 +49,12 @@ export async function createVm({ module, memory, mem, enginePages, ramPages, jit
 
     pc: () => vm.vm_pc(),
     insns: () => Number(vm.vm_insns()),
+
+    // The exception state (main.zig vm_debug), as hex strings.
+    exception() {
+      const hex = (i) => `0x${vm.vm_debug(i).toString(16)}`;
+      return { pstate: hex(0), elr: hex(1), esr: hex(2), far: hex(3) };
+    },
 
     stats() {
       const s = Object.fromEntries(STATS.map((name, i) => [name, Number(vm.vm_stat(i))]));

@@ -83,14 +83,18 @@ async function main() {
         status(`running · ${data.insns.toLocaleString()} instructions · ${mips(data.insns, data.ms).toLocaleString()} MIPS`);
         break;
       case 'stopped': {
-        const where = `${data.reason} at 0x${data.pc.toString(16)}`;
+        let where = `${data.reason} at 0x${data.pc.toString(16)}`;
+        if (data.reason !== 'self_loop' && data.reason !== 'divergence') {
+          const e = data.exception;
+          where += ` (PSTATE ${e.pstate} ELR ${e.elr} ESR ${e.esr} FAR ${e.far})`;
+        }
         if (data.reason === 'divergence') {
           status(`divergence: ${data.report} · ${summary(data)}`, true);
         } else {
           status(`${where} · ${summary(data)}${check ? ' · check passed' : ''}`, data.reason !== 'self_loop');
         }
         finish({ reason: data.reason, pc: `0x${data.pc.toString(16)}`, insns: data.insns, ms: data.ms,
-          mips: mips(data.insns, data.ms), stats: data.stats, report: data.report });
+          mips: mips(data.insns, data.ms), stats: data.stats, report: data.report, exception: data.exception });
         break;
       }
       case 'error':

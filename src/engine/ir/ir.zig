@@ -1,23 +1,25 @@
-//! The intermediate representation that the A64 decoder lowers to and that the interpreter (and
-//! later the wasm JIT) executes.
+//! The intermediate representation that the A64 decoder lowers to and that the interpreter and
+//! the wasm JIT execute.
 //!
 //! Design:
 //! - One `Block` per guest basic block: straight-line `ops` followed by one `Exit`. A block ends
-//!   at a branch, before an undefined instruction, at a 4 KiB page boundary, or after
-//!   `max_block_insns` instructions. PC only changes at the exit, so no op reads or writes it;
+//!   at a branch, before an undefined instruction, after an instruction the engine performs
+//!   (`Exit.system`), at a 4 KiB page boundary, or after `max_block_insns` instructions. PC only changes at the exit, so no op reads or writes it;
 //!   PC-relative values are constants.
 //! - Ops are in SSA form by position: op `i` defines value `i` (a u64), and operands (`Ref`) name
 //!   earlier ops of the same block. Ops without a result (`set`, `store`) define an unused value.
-//! - Guest state is only touched by `get`/`set` of a `Reg` (X0–X30, SP, NZCV). The flags are an
-//!   ordinary register holding NZCV in its PSTATE bit positions, written by an explicit `set`
-//!   after a flag op (`nzcv_adc`, `nzcv_logic`). A JIT can keep every `Reg` in a wasm local and
-//!   write back only the dirty ones at exits.
+//! - Guest state is only touched by `get`/`set` of a `Reg` (X0–X30, SP, NZCV and the system
+//!   registers without side effects). The flags are an ordinary register holding NZCV in its
+//!   PSTATE bit positions, written by an explicit `set` after a flag op (`nzcv_adc`,
+//!   `nzcv_logic`). A JIT can keep every `Reg` in a wasm local and write back only the dirty
+//!   ones at exits.
 //! - XZR does not exist here: the decoder turns reads of XZR into `imm 0` and drops writes.
 //! - `width = .w` gives an op 32-bit semantics: it only looks at the low 32 bits of its operands
 //!   where that matters (shifts, division, flags, ...) and zero-extends its result.
 //! - Memory ops carry the index of their guest instruction, so a faulting access can report the
 //!   exact guest PC. All `set`s of an instruction come after its loads, so the guest state is
-//!   precise at every fault.
+//!   precise at every fault, which then becomes an exception. Addresses are virtual; how they
+//!   translate depends on the context the block was lowered in (a64/decode.zig `Context`).
 
 const std = @import("std");
 const Reg = @import("../cpu/state.zig").Reg;
@@ -65,8 +67,9 @@ pub const Ext = struct { a: Ref, from: Size, width: Width = .x };
 pub const Set = struct { reg: Reg, v: Ref };
 pub const Test = struct { nzcv: Ref, cond: Cond };
 pub const Select = struct { c: Ref, t: Ref, f: Ref, width: Width = .x };
-pub const Load = struct { addr: Ref, size: Size, signed: bool = false, width: Width = .x, insn: u8 };
-pub const Store = struct { addr: Ref, v: Ref, size: Size, insn: u8 };
+/// Memory accesses use the permissions of the block's EL, or EL0's if `unpriv` (LDTR/STTR).
+pub const Load = struct { addr: Ref, size: Size, signed: bool = false, width: Width = .x, unpriv: bool = false, insn: u8 };
+pub const Store = struct { addr: Ref, v: Ref, size: Size, unpriv: bool = false, insn: u8 };
 
 pub const Op = union(enum) {
     /// A constant.
@@ -131,8 +134,13 @@ pub const Exit = union(enum) {
     branch: struct { cond: Ref, nonzero: u64, zero: u64 },
     /// Continue at the address in this value (BR/BLR/RET).
     indirect: Ref,
-    /// The instruction at this PC is unallocated or not supported yet.
+    /// The instruction at this PC is unallocated or not supported yet: it takes an Unknown
+    /// reason exception.
     undefined: u64,
+    /// The instruction at `pc` (the last of the block) needs the engine: exception generation,
+    /// ERET, system register writes that change the execution context, TLB maintenance, ...
+    /// (a64/lower_sys.zig `execute`). It counts as part of the block.
+    system: struct { pc: u64, insn: u32 },
 };
 
 pub const Block = struct {
@@ -215,11 +223,20 @@ pub const Builder = struct {
 
     /// A load by the guest instruction being lowered.
     pub fn load(b: *Builder, addr: Ref, size: Size, signed: bool, width: Width) Ref {
-        return b.emit(.{ .load = .{ .addr = addr, .size = size, .signed = signed, .width = width, .insn = b.insnIndex() } });
+        return b.loadAs(addr, size, signed, width, false);
     }
 
     pub fn store(b: *Builder, addr: Ref, v: Ref, size: Size) void {
-        _ = b.emit(.{ .store = .{ .addr = addr, .v = v, .size = size, .insn = b.insnIndex() } });
+        b.storeAs(addr, v, size, false);
+    }
+
+    /// A load with EL0's permissions if `unpriv`.
+    pub fn loadAs(b: *Builder, addr: Ref, size: Size, signed: bool, width: Width, unpriv: bool) Ref {
+        return b.emit(.{ .load = .{ .addr = addr, .size = size, .signed = signed, .width = width, .unpriv = unpriv, .insn = b.insnIndex() } });
+    }
+
+    pub fn storeAs(b: *Builder, addr: Ref, v: Ref, size: Size, unpriv: bool) void {
+        _ = b.emit(.{ .store = .{ .addr = addr, .v = v, .size = size, .unpriv = unpriv, .insn = b.insnIndex() } });
     }
 
     fn insnIndex(b: *const Builder) u8 {

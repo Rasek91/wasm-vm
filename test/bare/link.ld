@@ -8,6 +8,7 @@ SECTIONS
     .rodata : { *(.rodata*) }
     /* Data on pages of its own: a write to a page with code drops its translations. */
     . = ALIGN(4096);
+    data_start = .;
     .data : { *(.data*) }
     .bss : { *(.bss*) *(COMMON) }
     . = ALIGN(16);
