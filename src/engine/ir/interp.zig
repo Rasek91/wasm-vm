@@ -6,9 +6,9 @@ const State = @import("../cpu/state.zig").State;
 const machine = @import("../vm/machine.zig");
 
 /// Executes one block on `state` and sets `state.pc` to its successor. On a stop, `state.pc` is
-/// the PC of the instruction that stopped (and everything before it has been executed).
-pub fn exec(block: *const ir.Block, state: *State, bus: *const machine.Bus) ?machine.Stop {
-    var v: [ir.max_block_ops]u64 = undefined;
+/// the PC of the instruction that stopped (and everything before it has been executed). `v` is
+/// scratch space.
+pub fn exec(block: *const ir.Block, state: *State, bus: *const machine.Bus, v: *ir.Values) ?machine.Stop {
     for (block.ops, 0..) |op, i| {
         v[i] = switch (op) {
             .imm => |x| x,

@@ -45,12 +45,18 @@ pub fn build(b: *std.Build) void {
     _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
-    for ([_][]const u8{ "hello.S", "arith.zig" }) |source| {
+    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig" }) |source| {
         const bare = addBare(b, source);
         const elf_name = b.fmt("{s}.elf", .{bare.name});
         engine_tests.addAnonymousImport(elf_name, .{ .root_source_file = bare.getEmittedBin() });
         b.getInstallStep().dependOn(&b.addInstallFileWithDir(bare.getEmittedBin(), .{ .custom = "bare" }, elf_name).step);
     }
+
+    // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
+    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine in node");
+    const node = b.addSystemCommand(&.{ "node", "test/node/bare.mjs", b.install_path });
+    node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&node.step);
 }
 
 /// Adds the tests of the module rooted at `path` to `test_step` and returns that module.
@@ -124,6 +130,8 @@ fn addEngine(b: *std.Build, memory: Memory, optimize: std.builtin.OptimizeMode, 
     engine.import_memory = true;
     engine.shared_memory = true;
     engine.max_memory = max_memory;
+    // JS creates the funcref table too, and the JIT's modules add their functions to it.
+    engine.import_table = true;
 
     b.getInstallStep().dependOn(&b.addInstallArtifact(engine, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },

@@ -1,0 +1,370 @@
+//! A wasm validator for the modules the JIT emits, for the host tests (which can't load wasm,
+//! and node can't load memory64). It checks the module shape module.zig produces and type-checks
+//! the function body like the spec's validation algorithm, for the opcodes in `emit.Op`.
+
+const std = @import("std");
+const emit = @import("emit.zig");
+const Op = emit.Op;
+
+pub const Error = error{
+    Truncated,
+    BadHeader,
+    BadSection,
+    BadType,
+    BadImport,
+    BadElement,
+    BadCode,
+    BadLocal,
+    BadMemarg,
+    BadLabel,
+    UnknownOpcode,
+    TypeMismatch,
+    StackHeight,
+    TrailingBytes,
+};
+
+const T = enum { i32, i64, unknown };
+
+const Reader = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+
+    fn byte(r: *Reader) Error!u8 {
+        if (r.pos >= r.bytes.len) return error.Truncated;
+        r.pos += 1;
+        return r.bytes[r.pos - 1];
+    }
+
+    fn expect(r: *Reader, s: []const u8, err: Error) Error!void {
+        for (s) |c| if (try r.byte() != c) return err;
+    }
+
+    fn uleb(r: *Reader, comptime U: type) Error!U {
+        var v: u64 = 0;
+        var shift: u7 = 0;
+        while (true) {
+            const b = try r.byte();
+            if (shift >= @bitSizeOf(U)) return error.BadCode;
+            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            shift += 7;
+            if (b & 0x80 == 0) break;
+        }
+        return std.math.cast(U, v) orelse error.BadCode;
+    }
+
+    fn sleb(r: *Reader, bits: u7) Error!void {
+        var shift: u7 = 0;
+        while (true) {
+            const b = try r.byte();
+            shift += 7;
+            if (b & 0x80 == 0) break;
+            if (shift >= bits + 7) return error.BadCode;
+        }
+    }
+
+    /// A section with the given id; returns a reader over its contents.
+    fn section(r: *Reader, id: u8) Error!Reader {
+        if (try r.byte() != id) return error.BadSection;
+        const len = try r.uleb(u32);
+        if (r.bytes.len - r.pos < len) return error.Truncated;
+        const s: Reader = .{ .bytes = r.bytes[r.pos..][0..len] };
+        r.pos += len;
+        return s;
+    }
+
+    fn done(r: *const Reader) Error!void {
+        if (r.pos != r.bytes.len) return error.TrailingBytes;
+    }
+};
+
+fn valType(b: u8) Error!T {
+    return switch (b) {
+        0x7f => .i32,
+        0x7e => .i64,
+        else => error.BadType,
+    };
+}
+
+/// Validates a JIT module for the given memory size.
+pub fn module(bytes: []const u8, memory64: bool) Error!void {
+    const addr: T = if (memory64) .i64 else .i32;
+    var r: Reader = .{ .bytes = bytes };
+    try r.expect("\x00asm\x01\x00\x00\x00", error.BadHeader);
+
+    var types = try r.section(1);
+    try types.expect(&.{ 1, 0x60, 3 }, error.BadType);
+    const params = [3]T{ try valType(try types.byte()), try valType(try types.byte()), try valType(try types.byte()) };
+    if (params[0] != addr or params[1] != .i64 or params[2] != .i32) return error.BadType;
+    try types.expect(&.{ 1, 0x7f }, error.BadType);
+    try types.done();
+
+    var imports = try r.section(2);
+    try imports.expect(&.{ 2, 1, 'e', 1, 'm', 0x02 }, error.BadImport);
+    if (try imports.byte() != @as(u8, if (memory64) 0x07 else 0x03)) return error.BadImport;
+    _ = try imports.uleb(u64);
+    const max_pages = try imports.uleb(u64);
+    if (max_pages > @as(u64, if (memory64) 262144 else 65536)) return error.BadImport;
+    try imports.expect(&.{ 1, 'e', 1, 't', 0x01, 0x70 }, error.BadImport);
+    if (try imports.byte() != @as(u8, if (memory64) 0x04 else 0x00)) return error.BadImport;
+    _ = try imports.uleb(u64);
+    try imports.done();
+
+    var functions = try r.section(3);
+    try functions.expect(&.{ 1, 0 }, error.BadSection);
+    try functions.done();
+
+    var elements = try r.section(9);
+    try elements.expect(&.{ 1, 0 }, error.BadElement);
+    if (try elements.byte() != @intFromEnum(if (memory64) Op.i64_const else Op.i32_const)) return error.BadElement;
+    try elements.sleb(if (memory64) 64 else 32);
+    try elements.expect(&.{ @intFromEnum(Op.end), 1, 0 }, error.BadElement);
+    try elements.done();
+
+    var code = try r.section(10);
+    try code.expect(&.{1}, error.BadCode);
+    const size = try code.uleb(u32);
+    if (code.bytes.len - code.pos != size) return error.BadCode;
+    var body: Reader = .{ .bytes = code.bytes[code.pos..] };
+    try function(&body, params, memory64);
+    try r.done();
+}
+
+const Frame = struct {
+    op: Op,
+    result: ?T,
+    height: usize,
+    unreachable_: bool = false,
+};
+
+const Checker = struct {
+    stack: [256]T = undefined,
+    height: usize = 0,
+    frames: [128]Frame = undefined,
+    depth: usize = 0,
+
+    fn top(c: *Checker) *Frame {
+        return &c.frames[c.depth - 1];
+    }
+
+    fn push(c: *Checker, t: T) Error!void {
+        if (c.height == c.stack.len) return error.StackHeight;
+        c.stack[c.height] = t;
+        c.height += 1;
+    }
+
+    fn pop(c: *Checker, want: T) Error!T {
+        const f = c.top();
+        if (c.height == f.height) {
+            if (f.unreachable_) return want;
+            return error.StackHeight;
+        }
+        c.height -= 1;
+        const t = c.stack[c.height];
+        if (t != want and t != .unknown and want != .unknown) return error.TypeMismatch;
+        return if (t == .unknown) want else t;
+    }
+
+    fn open(c: *Checker, op: Op, result: ?T) Error!void {
+        if (c.depth == c.frames.len) return error.StackHeight;
+        c.frames[c.depth] = .{ .op = op, .result = result, .height = c.height };
+        c.depth += 1;
+    }
+
+    /// Pops the frame's results and checks the stack is back at its height.
+    fn closeCheck(c: *Checker) Error!void {
+        const f = c.top();
+        if (f.result) |t| _ = try c.pop(t);
+        if (c.height != f.height) return error.StackHeight;
+    }
+
+    fn setUnreachable(c: *Checker) void {
+        c.height = c.top().height;
+        c.top().unreachable_ = true;
+    }
+
+    fn label(c: *Checker, depth: u32) Error!?T {
+        if (depth >= c.depth) return error.BadLabel;
+        const f = c.frames[c.depth - 1 - depth];
+        return if (f.op == .loop) null else f.result;
+    }
+
+    fn unary(c: *Checker, in: T, out: T) Error!void {
+        _ = try c.pop(in);
+        try c.push(out);
+    }
+
+    fn binary(c: *Checker, in: T, out: T) Error!void {
+        _ = try c.pop(in);
+        _ = try c.pop(in);
+        try c.push(out);
+    }
+};
+
+fn blockType(b: u8) Error!?T {
+    if (b == emit.void_block) return null;
+    return try valType(b);
+}
+
+fn memarg(r: *Reader, natural: u8, memory64: bool) Error!void {
+    if (try r.byte() > natural) return error.BadMemarg;
+    const offset = r.uleb(u64) catch return error.BadMemarg;
+    if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
+}
+
+fn function(r: *Reader, params: [3]T, memory64: bool) Error!void {
+    const addr: T = if (memory64) .i64 else .i32;
+    var locals: [8192]T = undefined;
+    var n_locals: usize = params.len;
+    @memcpy(locals[0..params.len], &params);
+    const groups = try r.uleb(u32);
+    for (0..groups) |_| {
+        const count = try r.uleb(u32);
+        const t = try valType(try r.byte());
+        if (locals.len - n_locals < count) return error.BadLocal;
+        @memset(locals[n_locals..][0..count], t);
+        n_locals += count;
+    }
+
+    var c: Checker = .{};
+    try c.open(.block, .i32); // the function's own frame
+    while (c.depth > 0) {
+        const op: Op = @enumFromInt(try r.byte());
+        switch (op) {
+            .@"unreachable" => c.setUnreachable(),
+            .block, .loop, .@"if" => {
+                const result = try blockType(try r.byte());
+                if (op == .@"if") _ = try c.pop(.i32);
+                try c.open(op, result);
+            },
+            .@"else" => {
+                if (c.top().op != .@"if") return error.BadCode;
+                try c.closeCheck();
+                c.top().op = .@"else";
+                c.top().unreachable_ = false;
+            },
+            .end => {
+                try c.closeCheck();
+                const f = c.top().*;
+                if (f.op == .@"if" and f.result != null) return error.TypeMismatch; // no else
+                c.depth -= 1;
+                if (f.result) |t| try c.push(t);
+            },
+            .br => {
+                if (try c.label(try r.uleb(u32))) |t| _ = try c.pop(t);
+                c.setUnreachable();
+            },
+            .br_if => {
+                const result = try c.label(try r.uleb(u32));
+                _ = try c.pop(.i32);
+                if (result) |t| {
+                    _ = try c.pop(t);
+                    try c.push(t);
+                }
+            },
+            .br_table => {
+                const n = try r.uleb(u32);
+                for (0..n + 1) |_| {
+                    if (try c.label(try r.uleb(u32)) != null) return error.BadLabel;
+                }
+                _ = try c.pop(.i32);
+                c.setUnreachable();
+            },
+            .@"return" => {
+                _ = try c.pop(.i32);
+                c.setUnreachable();
+            },
+            .drop => _ = try c.pop(.unknown),
+            .select => {
+                _ = try c.pop(.i32);
+                const t = try c.pop(.unknown);
+                _ = try c.pop(t);
+                try c.push(t);
+            },
+            .local_get, .local_set, .local_tee => {
+                const i = try r.uleb(u32);
+                if (i >= n_locals) return error.BadLocal;
+                const t = locals[i];
+                if (op == .local_get) try c.push(t) else _ = try c.pop(t);
+                if (op == .local_tee) try c.push(t);
+            },
+            .i32_load, .i32_load8_u => {
+                try memarg(r, if (op == .i32_load) 2 else 0, memory64);
+                try c.unary(addr, .i32);
+            },
+            .i64_load, .i64_load8_s, .i64_load8_u, .i64_load16_s, .i64_load16_u, .i64_load32_s, .i64_load32_u => {
+                const natural: u8 = switch (op) {
+                    .i64_load => 3,
+                    .i64_load8_s, .i64_load8_u => 0,
+                    .i64_load16_s, .i64_load16_u => 1,
+                    else => 2,
+                };
+                try memarg(r, natural, memory64);
+                try c.unary(addr, .i64);
+            },
+            .i64_store, .i64_store8, .i64_store16, .i64_store32 => {
+                const natural: u8 = switch (op) {
+                    .i64_store => 3,
+                    .i64_store8 => 0,
+                    .i64_store16 => 1,
+                    else => 2,
+                };
+                try memarg(r, natural, memory64);
+                _ = try c.pop(.i64);
+                _ = try c.pop(addr);
+            },
+            .i32_const => {
+                try r.sleb(32);
+                try c.push(.i32);
+            },
+            .i64_const => {
+                try r.sleb(64);
+                try c.push(.i64);
+            },
+            .i32_eqz, .i32_clz => try c.unary(.i32, .i32),
+            .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u => try c.binary(.i32, .i32),
+            .i32_add, .i32_sub, .i32_div_s, .i32_div_u, .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotr => try c.binary(.i32, .i32),
+            .i64_eqz => try c.unary(.i64, .i32),
+            .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u => try c.binary(.i64, .i32),
+            .i64_clz, .i64_extend8_s, .i64_extend16_s, .i64_extend32_s => try c.unary(.i64, .i64),
+            .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotr => try c.binary(.i64, .i64),
+            .i32_wrap_i64 => try c.unary(.i64, .i32),
+            .i64_extend_i32_u => try c.unary(.i32, .i64),
+            _ => return error.UnknownOpcode,
+        }
+    }
+    try r.done();
+}
+
+test "the validator rejects broken bodies" {
+    const header = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x08\x01\x60\x03\x7f\x7e\x7f\x01\x7f" ++
+        "\x02\x13\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01t\x01\x70\x00\x00" ++
+        "\x03\x02\x01\x00" ++
+        "\x09\x07\x01\x00\x41\x10\x0b\x01\x00";
+    const Case = struct { body: []const u8, err: ?Error };
+    const cases = [_]Case{
+        .{ .body = "\x00\x41\x00\x0b", .err = null }, // i32.const 0
+        .{ .body = "\x00\x42\x00\x0b", .err = error.TypeMismatch }, // i64 result
+        .{ .body = "\x00\x0b", .err = error.StackHeight }, // nothing returned
+        .{ .body = "\x00\x41\x00\x41\x00\x0b", .err = error.StackHeight }, // one too many
+        .{ .body = "\x00\x02\x40\x0c\x02\x0b\x41\x00\x0b", .err = error.BadLabel },
+        .{ .body = "\x00\x02\x40\x0c\x00\x1a\x0b\x41\x00\x0b", .err = null }, // a pop after br
+        .{ .body = "\x00\x02\x40\x0c\x00\x42\x00\x0b\x41\x00\x0b", .err = error.StackHeight }, // a push after br
+        .{ .body = "\x00\x20\x03\x0b", .err = error.BadLocal },
+        .{ .body = "\x01\x01\x7e\x20\x03\x0b", .err = error.TypeMismatch },
+        .{ .body = "\x00\x41\x00\x29\x04\x00\xa7\x0b", .err = error.BadMemarg }, // align 16 for i64.load
+        .{ .body = "\x00\x41\x00\x29\x03\x00\xa7\x0b", .err = null },
+        .{ .body = "\x00\xfc\x0b", .err = error.UnknownOpcode },
+        .{ .body = "\x00\x41\x00\x0b\x0b", .err = error.TrailingBytes },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var buf: [128]u8 = undefined;
+        const code = try std.fmt.bufPrint(&buf, "\x0a{c}\x01{c}{s}", .{ @as(u8, @intCast(case.body.len + 2)), @as(u8, @intCast(case.body.len)), case.body });
+        var full: [256]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&full, "{s}{s}", .{ header, code });
+        if (case.err) |err| {
+            try std.testing.expectError(err, module(bytes, false));
+        } else try module(bytes, false);
+    }
+}

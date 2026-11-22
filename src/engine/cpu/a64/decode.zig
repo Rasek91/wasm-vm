@@ -17,6 +17,15 @@ const page_size = 4096;
 /// Lowers the block starting at `b.pc`. Fails only if not even its first instruction can be
 /// fetched. Blocks don't cross 4 KiB pages, so a later MMU can map whole blocks.
 pub fn translate(b: *ir.Builder, bus: *const Bus) error{FetchFault}!void {
+    return translateUpTo(b, bus, ir.max_block_insns);
+}
+
+/// Lowers only the instruction at `b.pc`, as a block that continues after it.
+pub fn translateOne(b: *ir.Builder, bus: *const Bus) error{FetchFault}!void {
+    return translateUpTo(b, bus, 1);
+}
+
+fn translateUpTo(b: *ir.Builder, bus: *const Bus, max_insns: u32) error{FetchFault}!void {
     var pc = b.pc;
     while (true) {
         const insn = bus.fetch(pc) orelse {
@@ -33,7 +42,7 @@ pub fn translate(b: *ir.Builder, bus: *const Bus) error{FetchFault}!void {
         b.insns += 1;
         pc += 4;
         if (b.exit != null) return;
-        if (b.insns == ir.max_block_insns or pc % page_size == 0 or !b.hasRoom()) {
+        if (b.insns == max_insns or pc % page_size == 0 or !b.hasRoom()) {
             b.exit = .{ .jump = pc };
             return;
         }
@@ -81,6 +90,10 @@ fn branchSys(b: *ir.Builder, insn: u32, pc: u64) Error!void {
         b.exit = .{ .indirect = target };
     } else if (insn & 0xffff_f01f == 0xd503_201f) {
         // HINT space (NOP, YIELD, WFE, WFI, SEV, BTI, ...): all no-ops for now.
+    } else if (insn & 0xffff_f09f == 0xd503_309f and insn >> 5 & 7 != 7) {
+        // DSB, DMB (op2 = 10x) and ISB (op2 = 110): memory is coherent and sequential here, so
+        // they are no-ops. ISB ends the block, so code written before it is translated afresh.
+        if (insn >> 5 & 7 == 6) b.exit = .{ .jump = pc + 4 };
     } else {
         return error.Undefined; // exceptions, system instructions (later stages)
     }

@@ -256,6 +256,7 @@ const program_cases = [_]ProgramCase{
     .{ .text = "mov x0, #0; mov x1, #10; 1: add x0, x0, x1; subs x1, x1, #1; b.ne 1b", .code = &.{ 0xd280_0000, 0xd280_0141, 0x8b01_0000, 0xf100_0421, 0x54ff_ffc1 }, .out = &.{ .{ .x(0), 0x37 }, .{ .x(1), 0x0 }, .{ .nzcv, 0b0110 << 28 } } },
     .{ .text = "adr x0, .; adr x1, .+12; adrp x2, #0x1000; adrp x3, #-0x1000", .code = &.{ 0x1000_0000, 0x1000_0061, 0xb000_0002, 0xf0ff_ffe3 }, .out = &.{ .{ .x(0), 0x4000_0000 }, .{ .x(1), 0x4000_0010 }, .{ .x(2), 0x4000_1000 }, .{ .x(3), 0x3fff_f000 } } },
     .{ .text = "nop; yield; wfi; mov x0, #3", .code = &.{ 0xd503_201f, 0xd503_203f, 0xd503_207f, 0xd280_0060 }, .out = &.{.{ .x(0), 0x3 }} },
+    .{ .text = "dsb ish; dmb ish; isb; mov x0, #3", .code = &.{ 0xd503_3b9f, 0xd503_3bbf, 0xd503_3fdf, 0xd280_0060 }, .out = &.{.{ .x(0), 0x3 }} },
     // loads
     .{ .text = "ldr x0, [x2]", .code = &.{0xf940_0040}, .in = &.{.{ .x(2), 0x4000_8000 }}, .out = &.{.{ .x(0), 0x8786_8584_8382_8180 }} },
     .{ .text = "ldr w0, [x2, #4]", .code = &.{0xb940_0440}, .in = &.{.{ .x(2), 0x4000_8000 }}, .out = &.{.{ .x(0), 0x8786_8584 }} },
@@ -340,7 +341,8 @@ const undefined_cases = [_]struct { u32, []const u8 }{
     .{ 0xd420_0000, "brk #0" },
     .{ 0xd53b_4200, "mrs x0, nzcv" },
     .{ 0xd51b_4200, "msr nzcv, x0" },
-    .{ 0xd503_3bbf, "dmb ish" },
+    .{ 0xd503_3f5f, "clrex" },
+    .{ 0xd503_30ff, "sb" },
     .{ 0x1e62_2820, "fadd d0, d1, d2" },
     .{ 0xc85f_7c20, "ldxr x0, [x1]" },
     .{ 0xf840_0820, "ldtr x0, [x1]" },
@@ -423,7 +425,7 @@ test "blocks end after max_block_insns and at page boundaries" {
 
     try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000));
     try std.testing.expectEqual(104, t.state.regs[0]);
-    try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base).?.insns);
-    try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088).?.insns);
-    try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096).?.insns); // add, add, b .
+    try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base).?.block.insns);
+    try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088).?.block.insns);
+    try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096).?.block.insns); // add, add, b .
 }

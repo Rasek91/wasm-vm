@@ -1,17 +1,22 @@
 //! The JS bridge: wasm exports that let a worker set up the machine on the shared memory, load a
-//! bare ELF, run vCPU 0 in budget slices and drain the PL011 output.
+//! bare ELF, run vCPU 0 in budget slices and drain the PL011 output, and the one import the JIT
+//! needs (`jit_compile`, web/jit.js).
 //!
 //! The interface is 32-bit on purpose (u32 page numbers, offsets and lengths), so the same JS
-//! drives the wasm32 and the wasm64 build. Only the u64 counters (`vm_pc`, `vm_insns`) are
-//! i64 results, which JS sees as a BigInt in both builds.
+//! drives the wasm32 and the wasm64 build. Only the u64 counters (`vm_pc`, `vm_insns`,
+//! `vm_stat`) are i64 results, which JS sees as a BigInt in both builds.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const machine = @import("vm/machine.zig");
+const Check = @import("vm/check.zig").Check;
 const state = @import("cpu/state.zig");
 const elf = @import("boot/elf.zig");
 const BlockCache = @import("ir/block_cache.zig").BlockCache;
+const Jit = @import("jit/module.zig").Jit;
+
+const is_wasm = builtin.target.cpu.arch.isWasm();
 
 /// The engine version as `major << 16 | minor << 8 | patch`, so JS reads it from one i32.
 export fn version() u32 {
@@ -24,7 +29,7 @@ fn pack(v: std.SemanticVersion) u32 {
         @as(u8, @intCast(v.patch));
 }
 
-/// Result codes of `vm_init` and `vm_load_elf` (mirrored in web/worker.js).
+/// Result codes of `vm_init`, `vm_check_init` and `vm_load_elf` (mirrored in web/vm.js).
 pub const Status = enum(u32) {
     ok,
     /// The guest RAM pages overlap the engine's own data or lie outside the memory.
@@ -44,28 +49,37 @@ pub const Status = enum(u32) {
     }
 };
 
-/// Everything JS drives: the machine, vCPU 0 and the PL011 output not yet drained.
-/// Stage 5c gives every vCPU worker its own slot, block cache and stack.
+/// Everything JS drives: the machine, vCPU 0, its JIT and the PL011 output not yet drained.
+/// Stage 5c gives every vCPU worker its own slot, block cache, JIT and stack.
 pub const Vm = struct {
     machine: machine.Machine,
     cpu: state.Slot align(state.stride),
     cache: BlockCache,
-    insns: u64,
+    jit: Jit,
+    jit_on: bool,
+    /// Check mode's reference interpreter, if on.
+    check: ?*Check,
     uart_buffer: [64 << 10]u8,
     uart_out: std.Io.Writer,
 
-    /// Sets up the machine on `ram` in place (`vm` must not move afterwards).
-    pub fn init(vm: *Vm, ram: []u8) void {
+    /// Sets up the machine on `ram` in place (`vm` must not move afterwards), with the JIT and
+    /// check mode off. `code_pages` needs `machine.CodeMap.len(ram.len)` bytes.
+    pub fn init(vm: *Vm, ram: []u8, code_pages: []u8) void {
         vm.uart_out = .fixed(&vm.uart_buffer);
-        vm.machine.init(ram, &vm.uart_out);
+        vm.machine.init(ram, code_pages, &vm.uart_out);
+        vm.jit_on = false;
+        vm.check = null;
         vm.reset(machine.ram_base);
     }
 
-    /// Clears vCPU 0, its block cache and the instruction count, and points the PC at `pc`.
+    /// Clears vCPU 0, its block cache, the code map and the counters, and points the PC at
+    /// `pc`.
     fn reset(vm: *Vm, pc: u64) void {
         vm.cpu = .{ .state = .{ .pc = pc } };
         vm.cache.reset();
-        vm.insns = 0;
+        @memset(vm.machine.code.pages, 0);
+        vm.jit.stats = .{};
+        if (vm.check) |c| c.reset(&vm.machine, &vm.cpu.state);
     }
 
     /// Copies a bare ELF into RAM and resets vCPU 0 to its entry point.
@@ -73,14 +87,20 @@ pub const Vm = struct {
         vm.reset(try vm.machine.loadElf(image));
     }
 
+    pub fn vcpu(vm: *Vm) machine.Vcpu {
+        return .{ .state = &vm.cpu.state, .cache = &vm.cache, .jit = if (vm.jit_on) &vm.jit else null };
+    }
+
     pub fn run(vm: *Vm, budget: u64) machine.Stop {
-        return vm.machine.run(.{ .state = &vm.cpu.state, .cache = &vm.cache, .insns = &vm.insns }, budget);
+        if (vm.check) |c| return c.run(&vm.machine, vm.vcpu(), budget);
+        return vm.machine.run(vm.vcpu(), budget);
     }
 
     /// The PL011 output since the last call. Valid until the next `run`.
     pub fn takeUart(vm: *Vm) []const u8 {
         const out = vm.uart_out.buffered();
         vm.uart_out.end = 0;
+        if (vm.check) |c| c.takeUart();
         return out;
     }
 };
@@ -88,26 +108,88 @@ pub const Vm = struct {
 // The one VM, driven by the one worker. Like all engine statics it lives in the shared memory, so
 // with more vCPU workers (stage 5c) every instance would see the same one.
 var instance: Vm = undefined;
+var check_instance: Check = undefined;
 var elf_buffer: [1 << 20]u8 = undefined;
+/// The free memory between the engine's data and the guest RAM, handed out by `vm_init` and
+/// `vm_check_init` (code maps).
+var heap: []u8 = &.{};
 
 const wasm_page = 64 << 10;
 
+/// Imported from web/jit.js: compiles the wasm module at [ptr, ptr + len), whose element
+/// segment places its function at `table_index`, and instantiates it. 1 on success.
+extern "env" fn jit_compile(ptr: u32, len: u32, table_index: u32) u32;
+
+fn install(bytes: []const u8, table_index: u32) bool {
+    if (!is_wasm) return false;
+    return jit_compile(@intCast(@intFromPtr(bytes.ptr)), @intCast(bytes.len), table_index) == 1;
+}
+
 /// Uses the wasm pages [ram_page, ram_page + ram_pages) as guest RAM and resets vCPU 0 to the
-/// start of RAM. Returns a `Status`.
+/// start of RAM. The JIT and check mode start off. Returns a `Status`.
 export fn vm_init(ram_page: u32, ram_pages: u32) u32 {
-    if (!ramFits(ram_page, ram_pages)) return @intFromEnum(Status.bad_ram);
-    const ram: [*]u8 = @ptrFromInt(@as(usize, ram_page) * wasm_page);
-    instance.init(ram[0 .. @as(usize, ram_pages) * wasm_page]);
+    if (!inMemory(ram_page, ram_pages)) return @intFromEnum(Status.bad_ram);
+    heap = engineHeap(ram_page) orelse return @intFromEnum(Status.bad_ram);
+    const ram = pages(ram_page, ram_pages);
+    const code_pages = alloc(machine.CodeMap.len(ram.len)) orelse return @intFromEnum(Status.bad_ram);
+    instance.init(ram, code_pages);
     return @intFromEnum(Status.ok);
 }
 
-/// Whether the pages are above the engine's own data and stack (`__heap_base`) and inside
-/// the memory.
-fn ramFits(first: usize, len: usize) bool {
+/// Turns on the JIT: regions go to the funcref table from slot `table_base` on, and a block is
+/// compiled after `threshold` interpreted runs.
+export fn vm_jit_init(table_base: u32, threshold: u32) void {
+    instance.jit.init(install, table_base, threshold);
+    instance.jit_on = true;
+}
+
+/// Turns on check mode, with the reference machine's RAM at [shadow_page, shadow_page + the
+/// RAM's pages). Call after `vm_init`. Returns a `Status`.
+export fn vm_check_init(shadow_page: u32) u32 {
+    const ram = instance.machine.bus.ram;
+    const n: u32 = @intCast(ram.len / wasm_page);
+    const ram_page: u32 = @intCast(@intFromPtr(ram.ptr) / wasm_page);
+    if (!inMemory(shadow_page, n) or shadow_page < ram_page + n and ram_page < shadow_page + n)
+        return @intFromEnum(Status.bad_ram);
+    const code_pages = alloc(machine.CodeMap.len(ram.len)) orelse return @intFromEnum(Status.bad_ram);
+    check_instance.init(pages(shadow_page, n), code_pages, &instance.uart_out);
+    instance.check = &check_instance;
+    check_instance.reset(&instance.machine, &instance.cpu.state);
+    return @intFromEnum(Status.ok);
+}
+
+fn pages(first: u32, n: u32) []u8 {
+    const p: [*]u8 = @ptrFromInt(@as(usize, first) * wasm_page);
+    return p[0 .. @as(usize, n) * wasm_page];
+}
+
+/// Whether the pages lie inside the memory and above the engine's own data and stack
+/// (`__heap_base`).
+fn inMemory(first: usize, len: usize) bool {
     if (first == 0 or len == 0) return false;
-    if (!builtin.target.cpu.arch.isWasm()) return true;
-    const heap_base = @intFromPtr(@extern(*const u8, .{ .name = "__heap_base" }));
-    return first * wasm_page >= heap_base and first + len <= @wasmMemorySize(0);
+    if (!is_wasm) return true;
+    return first * wasm_page >= heapBase() and first + len <= @wasmMemorySize(0);
+}
+
+fn heapBase() usize {
+    return @intFromPtr(@extern(*const u8, .{ .name = "__heap_base" }));
+}
+
+/// The memory from `__heap_base` to the RAM.
+fn engineHeap(ram_page: u32) ?[]u8 {
+    if (!is_wasm) return null;
+    const start = std.mem.alignForward(usize, heapBase(), 16);
+    const end = @as(usize, ram_page) * wasm_page;
+    if (end < start) return null;
+    const p: [*]u8 = @ptrFromInt(start);
+    return p[0 .. end - start];
+}
+
+fn alloc(len: usize) ?[]u8 {
+    const n = std.mem.alignForward(usize, len, 16);
+    if (n > heap.len) return null;
+    defer heap = heap[n..];
+    return heap[0..len];
 }
 
 /// Where JS copies an ELF image before `vm_load_elf`, and how many bytes fit there.
@@ -128,7 +210,7 @@ export fn vm_load_elf(len: u32) u32 {
 }
 
 /// Runs vCPU 0 for about `budget` guest instructions and returns why it stopped: the tag of
-/// `machine.Stop` (0 budget, 1 self_loop, 2 undefined_instruction, 3 bus_error).
+/// `machine.Stop` (0 budget, 1 self_loop, 2 undefined_instruction, 3 bus_error, 4 divergence).
 export fn vm_run(budget: u32) u32 {
     return @intFromEnum(std.meta.activeTag(instance.run(budget)));
 }
@@ -140,7 +222,32 @@ export fn vm_pc() u64 {
 
 /// Guest instructions executed since `vm_init` or `vm_load_elf`.
 export fn vm_insns() u64 {
-    return instance.insns;
+    return instance.cpu.state.insns;
+}
+
+/// Counters since `vm_load_elf`, by index (mirrored in web/vm.js): 0 instructions run by JIT
+/// code, 1 regions compiled, 2 blocks in them, 3 module bytes, 4 failed compiles, 5 slow exits.
+export fn vm_stat(index: u32) u64 {
+    const s = instance.jit.stats;
+    return switch (index) {
+        0 => s.insns,
+        1 => s.regions,
+        2 => s.blocks,
+        3 => s.bytes,
+        4 => s.failed,
+        5 => s.slow,
+        else => 0,
+    };
+}
+
+/// Check mode: where the text of a divergence is, and its length (0 if there is none).
+export fn vm_check_report() u32 {
+    return @intCast(@intFromPtr(&check_instance.report_buffer));
+}
+
+export fn vm_check_report_len() u32 {
+    const c = instance.check orelse return 0;
+    return @intCast(c.text().len);
 }
 
 /// Where the PL011 output is buffered.
@@ -155,9 +262,9 @@ export fn vm_uart_take() u32 {
 }
 
 comptime {
-    // web/worker.js names the stop reasons by these numbers.
+    // web/vm.js names the stop reasons by these numbers.
     const tags = std.meta.tags(std.meta.Tag(machine.Stop));
-    for (.{ "budget", "self_loop", "undefined_instruction", "bus_error" }, tags) |name, tag| {
+    for (.{ "budget", "self_loop", "undefined_instruction", "bus_error", "divergence" }, tags) |name, tag| {
         std.debug.assert(std.mem.eql(u8, name, @tagName(tag)));
     }
 }
@@ -172,6 +279,10 @@ test {
     _ = @import("ir/block_cache.zig");
     _ = @import("ir/interp.zig");
     _ = @import("ir/ir.zig");
+    _ = @import("jit/emit.zig");
+    _ = @import("jit/module.zig");
+    _ = @import("jit/validate.zig");
+    _ = @import("vm/check.zig");
     _ = machine;
 }
 
@@ -192,7 +303,9 @@ test Vm {
     defer gpa.destroy(t);
     const ram = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(ram);
-    t.init(ram);
+    const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
+    defer gpa.free(code_pages);
+    t.init(ram, code_pages);
 
     // The worker's loop: load from a buffer, run in small slices, drain the UART after each.
     try t.loadElf(@embedFile("hello.elf"));
@@ -207,12 +320,12 @@ test Vm {
     try std.testing.expectEqual(machine.Stop.self_loop, stop);
     try std.testing.expectEqualStrings("hello\n", out.items);
     try std.testing.expect(slices > 1);
-    try std.testing.expect(t.insns >= 10 * slices);
+    try std.testing.expect(t.cpu.state.insns >= 10 * slices);
     try std.testing.expectEqualStrings("", t.takeUart());
 
     // Loading again starts over.
     try t.loadElf(@embedFile("hello.elf"));
-    try std.testing.expectEqual(0, t.insns);
+    try std.testing.expectEqual(0, t.cpu.state.insns);
     try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000));
     try std.testing.expectEqualStrings("hello\n", t.takeUart());
 
@@ -221,6 +334,6 @@ test Vm {
 
 test Status {
     try std.testing.expectEqual(Status.invalid_elf, Status.of(error.InvalidElf));
-    try std.testing.expect(!ramFits(0, 1));
-    try std.testing.expect(!ramFits(1, 0));
+    try std.testing.expect(!inMemory(0, 1));
+    try std.testing.expect(!inMemory(1, 0));
 }

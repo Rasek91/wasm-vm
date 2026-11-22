@@ -1,0 +1,1372 @@
+//! IR → wasm: the encoder for wasm bytes and the code of one region function.
+//!
+//! A region is a batch of IR blocks compiled into one wasm function
+//! `(state: addr, limit: i64, entry: i32) -> i32` (`addr` is i32 or i64 by the memory size):
+//! - Guest registers live in wasm locals: the prologue loads every register the region touches
+//!   from `state`, and the epilogue stores the ones it writes, with `state.pc` and
+//!   `state.insns`.
+//! - The blocks are laid out in order inside a dispatch loop (`loop { block { ... br_table } }`),
+//!   so `entry` starts at any block. An edge to a later block is a plain `br` (or falls through
+//!   to the next one); an edge back to an earlier block (or itself) goes through the
+//!   `br_table`, after checking that `state.insns` has not reached `limit`. Every loop
+//!   therefore returns to the dispatcher regularly, which V8 needs to tier up (no OSR).
+//! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target.
+//! - Memory accesses go straight to guest RAM in the shared memory. Anything else (MMIO, an
+//!   address outside RAM, or a store to a page that holds translated code) returns 1
+//!   (`Exit.slow`) with the state precise at the start of that instruction, and the dispatcher
+//!   interprets it. Stores check the code map (vm/machine.zig `CodeMap`) for that.
+//! - Within a block, values are wasm locals by IR index. Register reads that the block does not
+//!   overwrite later are used in place, and a register read after a write in the same block
+//!   reuses the written value. A condition on flags set by a compare in the same block becomes
+//!   a direct integer compare.
+//! - Flags are lazy: a flag op whose value only goes to NZCV (and to such conditions) just
+//!   records its operands and kind in the `flags_*` locals. NZCV is computed from them when
+//!   something reads it as a value: a later block, or the epilogue, so `state` is always exact
+//!   when the region returns.
+
+const std = @import("std");
+const ir = @import("../ir/ir.zig");
+const State = @import("../cpu/state.zig").State;
+const Reg = @import("../cpu/state.zig").Reg;
+
+/// Wasm opcodes used by the JIT (and checked by validate.zig).
+pub const Op = enum(u8) {
+    @"unreachable" = 0x00,
+    block = 0x02,
+    loop = 0x03,
+    @"if" = 0x04,
+    @"else" = 0x05,
+    end = 0x0b,
+    br = 0x0c,
+    br_if = 0x0d,
+    br_table = 0x0e,
+    @"return" = 0x0f,
+    drop = 0x1a,
+    select = 0x1b,
+    local_get = 0x20,
+    local_set = 0x21,
+    local_tee = 0x22,
+    i32_load = 0x28,
+    i64_load = 0x29,
+    i32_load8_u = 0x2d,
+    i64_load8_s = 0x30,
+    i64_load8_u = 0x31,
+    i64_load16_s = 0x32,
+    i64_load16_u = 0x33,
+    i64_load32_s = 0x34,
+    i64_load32_u = 0x35,
+    i64_store = 0x37,
+    i64_store8 = 0x3c,
+    i64_store16 = 0x3d,
+    i64_store32 = 0x3e,
+    i32_const = 0x41,
+    i64_const = 0x42,
+    i32_eqz = 0x45,
+    i32_eq = 0x46,
+    i32_ne = 0x47,
+    i32_lt_s = 0x48,
+    i32_lt_u = 0x49,
+    i32_gt_s = 0x4a,
+    i32_gt_u = 0x4b,
+    i32_le_s = 0x4c,
+    i32_le_u = 0x4d,
+    i32_ge_s = 0x4e,
+    i32_ge_u = 0x4f,
+    i64_eqz = 0x50,
+    i64_eq = 0x51,
+    i64_ne = 0x52,
+    i64_lt_s = 0x53,
+    i64_lt_u = 0x54,
+    i64_gt_s = 0x55,
+    i64_gt_u = 0x56,
+    i64_le_s = 0x57,
+    i64_le_u = 0x58,
+    i64_ge_s = 0x59,
+    i64_ge_u = 0x5a,
+    i32_clz = 0x67,
+    i32_add = 0x6a,
+    i32_sub = 0x6b,
+    i32_div_s = 0x6d,
+    i32_div_u = 0x6e,
+    i32_and = 0x71,
+    i32_or = 0x72,
+    i32_xor = 0x73,
+    i32_shl = 0x74,
+    i32_shr_s = 0x75,
+    i32_shr_u = 0x76,
+    i32_rotr = 0x78,
+    i64_clz = 0x79,
+    i64_add = 0x7c,
+    i64_sub = 0x7d,
+    i64_mul = 0x7e,
+    i64_div_s = 0x7f,
+    i64_div_u = 0x80,
+    i64_and = 0x83,
+    i64_or = 0x84,
+    i64_xor = 0x85,
+    i64_shl = 0x86,
+    i64_shr_s = 0x87,
+    i64_shr_u = 0x88,
+    i64_rotr = 0x8a,
+    i32_wrap_i64 = 0xa7,
+    i64_extend_i32_u = 0xad,
+    i64_extend8_s = 0xc2,
+    i64_extend16_s = 0xc3,
+    i64_extend32_s = 0xc4,
+    _,
+};
+
+pub const ValType = enum(u8) { i32 = 0x7f, i64 = 0x7e, _ };
+/// The block type of a structured instruction without results.
+pub const void_block = 0x40;
+
+/// Appends wasm bytes to a fixed buffer. Running out of space sets `overflow` and drops the
+/// rest, so callers check once at the end.
+pub const Writer = struct {
+    buf: []u8,
+    len: usize = 0,
+    overflow: bool = false,
+
+    pub fn bytes(w: *Writer, s: []const u8) void {
+        if (w.buf.len - w.len < s.len) {
+            w.overflow = true;
+            return;
+        }
+        @memcpy(w.buf[w.len..][0..s.len], s);
+        w.len += s.len;
+    }
+
+    pub fn byte(w: *Writer, b: u8) void {
+        w.bytes(&.{b});
+    }
+
+    pub fn uleb(w: *Writer, v: u64) void {
+        var x = v;
+        while (true) {
+            const b: u8 = @truncate(x & 0x7f);
+            x >>= 7;
+            if (x == 0) return w.byte(b);
+            w.byte(b | 0x80);
+        }
+    }
+
+    pub fn sleb(w: *Writer, v: i64) void {
+        var x = v;
+        while (true) {
+            const b: u8 = @truncate(@as(u64, @bitCast(x)) & 0x7f);
+            x >>= 7;
+            if ((x == 0 and b & 0x40 == 0) or (x == -1 and b & 0x40 != 0)) return w.byte(b);
+            w.byte(b | 0x80);
+        }
+    }
+
+    /// Reserves a 5-byte LEB for the size of what follows; `patch` fills it in.
+    pub fn reserve(w: *Writer) usize {
+        const at = w.len;
+        w.bytes(&.{ 0, 0, 0, 0, 0 });
+        return at;
+    }
+
+    pub fn patch(w: *Writer, at: usize) void {
+        if (w.overflow) return;
+        var v: u32 = @intCast(w.len - at - 5);
+        for (0..5) |k| {
+            w.buf[at + k] = @as(u8, @truncate(v & 0x7f)) | if (k < 4) @as(u8, 0x80) else 0;
+            v >>= 7;
+        }
+    }
+
+    pub fn op(w: *Writer, o: Op) void {
+        w.byte(@intFromEnum(o));
+    }
+
+    pub fn i32Const(w: *Writer, v: u32) void {
+        w.op(.i32_const);
+        w.sleb(@as(i32, @bitCast(v)));
+    }
+
+    pub fn i64Const(w: *Writer, v: u64) void {
+        w.op(.i64_const);
+        w.sleb(@bitCast(v));
+    }
+
+    pub fn local(w: *Writer, o: Op, index: u32) void {
+        w.op(o);
+        w.uleb(index);
+    }
+
+    /// A load or store with a memarg (alignment as log2, offset; a u64 with memory64).
+    pub fn mem(w: *Writer, o: Op, align_log2: u8, offset: u64) void {
+        w.op(o);
+        w.byte(align_log2);
+        w.uleb(offset);
+    }
+
+    pub fn written(w: *const Writer) []const u8 {
+        return w.buf[0..w.len];
+    }
+};
+
+/// Where the JIT finds things in the wasm memory, and the address width.
+pub const Layout = struct {
+    memory64: bool,
+    /// Wasm address of guest RAM (the guest-physical `ram_base`).
+    ram: u64,
+    ram_len: u64,
+    /// Guest-physical address of the first RAM byte.
+    ram_base: u64,
+    /// Wasm address of `CodeMap.pages`.
+    code_map: u64,
+
+    pub fn addrType(l: Layout) ValType {
+        return if (l.memory64) .i64 else .i32;
+    }
+};
+
+/// The region function's result (mirrored by `jit/module.zig`).
+pub const Exit = enum(u32) {
+    /// `state.pc` is the next block to run.
+    next = 0,
+    /// The instruction at `state.pc` must be interpreted.
+    slow = 1,
+};
+
+// Local indices of a region function.
+const l_state = 0;
+const l_limit = 1;
+const l_entry = 2;
+fn regLocal(r: u32) u32 {
+    return 3 + r;
+}
+const l_insns = 3 + Reg.count;
+const l_pc = l_insns + 1;
+const l_off = l_insns + 2;
+/// The operands of the lazy flags (a, b, c of `nzcv_adc`, a of `nzcv_logic`).
+const l_flags = l_insns + 3;
+const n_scratch = 7;
+const l_scratch = l_insns + 6;
+const l_values = l_scratch + n_scratch;
+/// i64 locals before the values: the registers, insns, pc, off, the flag operands and the
+/// scratch.
+const n_fixed_i64 = Reg.count + 6 + n_scratch;
+
+/// What the lazy flags are (the i32 local `l_flags_kind`): NZCV holds them already, or they
+/// are those of a flag op on the `l_flags` operands.
+const FlagsKind = enum(u32) { nzcv, adc_x, adc_w, logic_x, logic_w };
+
+/// Per-op state while emitting one block, kept by the caller (one entry per IR op).
+pub const Scratch = struct {
+    vals: [ir.max_block_ops]Val,
+    /// The op whose computation a value is (follows register forwarding), for fusing.
+    origin: [ir.max_block_ops]ir.Ref,
+    /// Register reads that have to be copied, because the block writes the register later.
+    copy: [ir.max_block_ops]bool,
+    /// Flag ops that are only recorded (lazy flags), not computed.
+    lazy: [ir.max_block_ops]bool,
+};
+
+/// How to push a value.
+const Val = union(enum) {
+    imm: u64,
+    /// A register local that the block does not write again.
+    reg: u8,
+    /// The value's own local.
+    local,
+};
+
+const m32 = 0xffff_ffff;
+
+/// Emits the code entry (size, locals, body) of the region function for `blocks`.
+pub fn function(w: *Writer, layout: Layout, blocks: []const *const ir.Block, scratch: *Scratch) void {
+    std.debug.assert(blocks.len > 0);
+    var max_ops: u32 = 0;
+    var touched: u64 = 0;
+    var written: u64 = 0;
+    for (blocks) |b| {
+        max_ops = @max(max_ops, @as(u32, @intCast(b.ops.len)));
+        for (b.ops) |op| switch (op) {
+            .get => |r| touched |= bit(r),
+            .set => |o| written |= bit(o.reg),
+            else => {},
+        };
+    }
+    touched |= written;
+
+    const size_at = w.reserve();
+    // Locals: the fixed i64s and one i64 per value, then kind, cur and the flags kind (i32).
+    w.uleb(2);
+    w.uleb(n_fixed_i64 + max_ops);
+    w.byte(@intFromEnum(ValType.i64));
+    w.uleb(3);
+    w.byte(@intFromEnum(ValType.i32));
+    var f: Fn = .{
+        .w = w,
+        .layout = layout,
+        .blocks = blocks,
+        .scratch = scratch,
+        .l_kind = l_values + max_ops,
+        .l_cur = l_values + max_ops + 1,
+        .l_flags_kind = l_values + max_ops + 2,
+    };
+    f.body(touched, written);
+    w.op(.end);
+    w.patch(size_at);
+}
+
+fn bit(r: Reg) u64 {
+    return @as(u64, 1) << @intCast(@intFromEnum(r));
+}
+
+const state_regs = @offsetOf(State, "regs");
+const state_pc = @offsetOf(State, "pc");
+const state_insns = @offsetOf(State, "insns");
+
+const Fn = struct {
+    w: *Writer,
+    layout: Layout,
+    blocks: []const *const ir.Block,
+    scratch: *Scratch,
+    l_kind: u32,
+    l_cur: u32,
+    l_flags_kind: u32,
+    /// Open structured instructions inside the function body.
+    depth: u32 = 0,
+    /// The block being emitted.
+    index: u32 = 0,
+    block: *const ir.Block = undefined,
+    /// The level of the `loop` around a block that branches to itself, if it does.
+    self_loop: ?u32 = null,
+    /// The value each register holds, if the current block wrote it.
+    known: [Reg.count]?ir.Ref = undefined,
+
+    // Label levels (`depth` right after opening them).
+    const exit_level = 1;
+    const loop_level = 2;
+    fn blockLevel(f: *const Fn, j: usize) u32 {
+        return @intCast(2 + f.blocks.len - j);
+    }
+
+    fn br(f: *Fn, level: u32) void {
+        f.w.op(.br);
+        f.w.uleb(f.depth - level);
+    }
+
+    fn open(f: *Fn, o: Op, block_type: u8) void {
+        f.w.op(o);
+        f.w.byte(block_type);
+        f.depth += 1;
+    }
+
+    fn close(f: *Fn) void {
+        f.w.op(.end);
+        f.depth -= 1;
+    }
+
+    fn body(f: *Fn, touched: u64, written: u64) void {
+        const w = f.w;
+        for (0..Reg.count) |r| if (touched >> @intCast(r) & 1 != 0) {
+            w.local(.local_get, l_state);
+            w.mem(.i64_load, 3, state_regs + 8 * r);
+            w.local(.local_set, regLocal(@intCast(r)));
+        };
+        w.local(.local_get, l_state);
+        w.mem(.i64_load, 3, state_insns);
+        w.local(.local_set, l_insns);
+        w.local(.local_get, l_entry);
+        w.local(.local_set, f.l_cur);
+
+        f.open(.block, void_block); // exit
+        f.open(.loop, void_block); // dispatch
+        for (0..f.blocks.len) |_| f.open(.block, void_block);
+        w.local(.local_get, f.l_cur);
+        w.op(.br_table);
+        w.uleb(f.blocks.len);
+        for (0..f.blocks.len) |j| w.uleb(j);
+        w.uleb(0);
+        for (f.blocks, 0..) |b, i| {
+            f.close();
+            f.index = @intCast(i);
+            f.block = b;
+            f.emitBlock();
+        }
+        f.close(); // loop
+        f.close(); // exit
+
+        if (written & bit(.nzcv) != 0) f.materializeFlags();
+        for (0..Reg.count) |r| if (written >> @intCast(r) & 1 != 0) {
+            w.local(.local_get, l_state);
+            w.local(.local_get, regLocal(@intCast(r)));
+            w.mem(.i64_store, 3, state_regs + 8 * r);
+        };
+        w.local(.local_get, l_state);
+        w.local(.local_get, l_pc);
+        w.mem(.i64_store, 3, state_pc);
+        w.local(.local_get, l_state);
+        w.local(.local_get, l_insns);
+        w.mem(.i64_store, 3, state_insns);
+        w.local(.local_get, f.l_kind);
+    }
+
+    fn emitBlock(f: *Fn) void {
+        const w = f.w;
+        const b = f.block;
+        const s = f.scratch;
+        // A block that branches to itself loops in place, without the dispatch.
+        f.self_loop = null;
+        const loops = switch (b.exit) {
+            .jump => |pc| pc == b.pc,
+            .branch => |branch| branch.nonzero == b.pc or branch.zero == b.pc,
+            .indirect, .undefined => false,
+        };
+        if (loops) {
+            f.open(.loop, void_block);
+            f.self_loop = f.depth;
+        }
+        w.local(.local_get, l_insns);
+        w.i64Const(b.insns);
+        w.op(.i64_add);
+        w.local(.local_set, l_insns);
+
+        // Register reads followed by a write of the same register in this block are copied.
+        var later: u64 = 0;
+        var k = b.ops.len;
+        while (k > 0) {
+            k -= 1;
+            switch (b.ops[k]) {
+                .get => |r| s.copy[k] = later & bit(r) != 0,
+                .set => |o| later |= bit(o.reg),
+                else => {},
+            }
+        }
+        f.analyzeFlags();
+        f.known = @splat(null);
+        for (b.ops, 0..) |op, i| f.emitOp(@intCast(i), op);
+        f.emitExit();
+        if (loops) f.close();
+    }
+
+    /// Finds the flag ops of the block whose value only goes to NZCV and to conditions that
+    /// `fusedCond` handles: those can be lazy. Also fills `origin` as `emitOp` will.
+    fn analyzeFlags(f: *Fn) void {
+        const s = f.scratch;
+        const ops = f.block.ops;
+        f.known = @splat(null);
+        for (ops, 0..) |op, k| {
+            s.origin[k] = @intCast(k);
+            s.lazy[k] = op == .nzcv_adc or op == .nzcv_logic;
+            switch (op) {
+                .get => |r| if (f.known[@intFromEnum(r)]) |v| {
+                    s.origin[k] = s.origin[v];
+                },
+                .set => |o| f.known[@intFromEnum(o.reg)] = o.v,
+                else => {},
+            }
+        }
+        for (ops) |op| {
+            var buf: [3]ir.Ref = undefined;
+            for (operands(op, &buf)) |ref| {
+                const d = s.origin[ref];
+                if (!s.lazy[d]) continue;
+                const ok = switch (op) {
+                    .set => |o| o.reg == .nzcv,
+                    .cond => |o| f.fusable(o.cond, ops[d]),
+                    else => false,
+                };
+                if (!ok) s.lazy[d] = false;
+            }
+        }
+        switch (f.block.exit) {
+            .branch => |b| s.lazy[s.origin[b.cond]] = false,
+            .indirect => |r| s.lazy[s.origin[r]] = false,
+            .jump, .undefined => {},
+        }
+    }
+
+    /// Computes NZCV from the lazy flags, if they are lazy.
+    fn materializeFlags(f: *Fn) void {
+        const w = f.w;
+        w.local(.local_get, f.l_flags_kind);
+        f.open(.@"if", void_block);
+        w.local(.local_get, f.l_flags_kind);
+        w.i32Const(@intFromEnum(FlagsKind.logic_x));
+        w.op(.i32_lt_u);
+        f.open(.@"if", @intFromEnum(ValType.i64));
+        for ([_]ir.Width{ .x, .w }, 0..) |width, i| {
+            if (i == 0) {
+                w.local(.local_get, f.l_flags_kind);
+                w.i32Const(@intFromEnum(FlagsKind.adc_x));
+                w.op(.i32_eq);
+                f.open(.@"if", @intFromEnum(ValType.i64));
+            } else w.op(.@"else");
+            for (0..3) |j| {
+                w.local(.local_get, l_flags + @as(u32, @intCast(j)));
+                if (j < 2) f.mask(width);
+                w.local(.local_set, l_scratch + @as(u32, @intCast(j)));
+            }
+            f.adcFlags(width);
+        }
+        f.close();
+        w.op(.@"else");
+        for ([_]ir.Width{ .x, .w }, 0..) |width, i| {
+            if (i == 0) {
+                w.local(.local_get, f.l_flags_kind);
+                w.i32Const(@intFromEnum(FlagsKind.logic_x));
+                w.op(.i32_eq);
+                f.open(.@"if", @intFromEnum(ValType.i64));
+            } else w.op(.@"else");
+            w.local(.local_get, l_flags);
+            w.local(.local_set, l_scratch);
+            f.logicFlags(width);
+        }
+        f.close();
+        f.close();
+        w.local(.local_set, regLocal(@intFromEnum(Reg.nzcv)));
+        w.i32Const(@intFromEnum(FlagsKind.nzcv));
+        w.local(.local_set, f.l_flags_kind);
+        f.close();
+    }
+    fn push(f: *Fn, ref: ir.Ref) void {
+        switch (f.scratch.vals[ref]) {
+            .imm => |v| f.w.i64Const(v),
+            .reg => |r| f.w.local(.local_get, regLocal(r)),
+            .local => f.w.local(.local_get, l_values + f.scratch.origin[ref]),
+        }
+    }
+
+    /// Stores the i64 on the stack as value `k`.
+    fn result(f: *Fn, k: ir.Ref) void {
+        f.w.local(.local_set, l_values + k);
+        f.scratch.vals[k] = .local;
+        f.scratch.origin[k] = k;
+    }
+
+    fn mask(f: *Fn, width: ir.Width) void {
+        if (width == .w) {
+            f.w.i64Const(m32);
+            f.w.op(.i64_and);
+        }
+    }
+
+    fn opAt(f: *const Fn, ref: ir.Ref) ir.Op {
+        return f.block.ops[f.scratch.origin[ref]];
+    }
+
+    fn emitOp(f: *Fn, k: ir.Ref, op: ir.Op) void {
+        const w = f.w;
+        const s = f.scratch;
+        switch (op) {
+            .imm => |v| {
+                s.vals[k] = .{ .imm = v };
+                s.origin[k] = k;
+            },
+            .get => |r| {
+                if (f.known[@intFromEnum(r)]) |v| {
+                    s.vals[k] = s.vals[v];
+                    s.origin[k] = s.origin[v];
+                    return;
+                }
+                if (r == .nzcv) f.materializeFlags();
+                if (s.copy[k]) {
+                    w.local(.local_get, regLocal(@intFromEnum(r)));
+                    f.result(k);
+                } else {
+                    s.vals[k] = .{ .reg = @intFromEnum(r) };
+                    s.origin[k] = k;
+                }
+            },
+            .set => |o| {
+                f.known[@intFromEnum(o.reg)] = o.v;
+                if (o.reg == .nzcv) return f.setFlags(o.v);
+                f.push(o.v);
+                w.local(.local_set, regLocal(@intFromEnum(o.reg)));
+            },
+
+            .add => |o| f.bin(k, o, .i64_add),
+            .sub => |o| f.bin(k, o, .i64_sub),
+            .mul => |o| f.bin(k, o, .i64_mul),
+            .@"and" => |o| f.bin(k, o, .i64_and),
+            .@"or" => |o| f.bin(k, o, .i64_or),
+            .xor => |o| f.bin(k, o, .i64_xor),
+            .shl => |o| {
+                f.push(o.a);
+                f.push(o.b);
+                if (o.width == .w) {
+                    w.i64Const(31);
+                    w.op(.i64_and);
+                }
+                w.op(.i64_shl);
+                f.mask(o.width);
+                f.result(k);
+            },
+            .lshr => |o| {
+                f.push(o.a);
+                f.mask(o.width);
+                f.push(o.b);
+                if (o.width == .w) {
+                    w.i64Const(31);
+                    w.op(.i64_and);
+                }
+                w.op(.i64_shr_u);
+                f.result(k);
+            },
+            .ashr => |o| f.shift32(k, o, .i64_shr_s, .i32_shr_s),
+            .ror => |o| f.shift32(k, o, .i64_rotr, .i32_rotr),
+            .udiv => |o| f.div(k, o, false),
+            .sdiv => |o| f.div(k, o, true),
+            .umulh => |o| f.mulh(k, o, false),
+            .smulh => |o| f.mulh(k, o, true),
+
+            .not => |o| {
+                f.push(o.a);
+                w.i64Const(std.math.maxInt(u64));
+                w.op(.i64_xor);
+                f.mask(o.width);
+                f.result(k);
+            },
+            .clz => |o| {
+                f.push(o.a);
+                if (o.width == .w) {
+                    w.op(.i32_wrap_i64);
+                    w.op(.i32_clz);
+                    w.op(.i64_extend_i32_u);
+                } else w.op(.i64_clz);
+                f.result(k);
+            },
+            .cls => |o| {
+                // clz(a ^ (a >> 1)) - 1, with an arithmetic shift.
+                if (o.width == .w) {
+                    f.push(o.a);
+                    w.op(.i32_wrap_i64);
+                    f.push(o.a);
+                    w.op(.i32_wrap_i64);
+                    w.i32Const(1);
+                    w.op(.i32_shr_s);
+                    w.op(.i32_xor);
+                    w.op(.i32_clz);
+                    w.i32Const(1);
+                    w.op(.i32_sub);
+                    w.op(.i64_extend_i32_u);
+                } else {
+                    f.push(o.a);
+                    f.push(o.a);
+                    w.i64Const(1);
+                    w.op(.i64_shr_s);
+                    w.op(.i64_xor);
+                    w.op(.i64_clz);
+                    w.i64Const(1);
+                    w.op(.i64_sub);
+                }
+                f.result(k);
+            },
+            .rbit => |o| {
+                f.push(o.a);
+                f.mask(o.width);
+                w.local(.local_set, l_scratch);
+                const shift: u6 = if (o.width == .w) 32 else 0;
+                f.swapBits(1, @as(u64, 0x5555_5555_5555_5555) >> shift);
+                f.swapBits(2, @as(u64, 0x3333_3333_3333_3333) >> shift);
+                f.swapBits(4, @as(u64, 0x0f0f_0f0f_0f0f_0f0f) >> shift);
+                f.byteSwap(o.width, false);
+                f.result(k);
+            },
+            .rev => |o| {
+                f.push(o.a);
+                f.mask(o.width);
+                w.local(.local_set, l_scratch);
+                f.byteSwap(o.width, false);
+                f.result(k);
+            },
+            .rev16 => |o| {
+                f.push(o.a);
+                w.i64Const(8);
+                w.op(.i64_shr_u);
+                w.i64Const(0x00ff_00ff_00ff_00ff);
+                w.op(.i64_and);
+                f.push(o.a);
+                w.i64Const(8);
+                w.op(.i64_shl);
+                w.i64Const(0xff00_ff00_ff00_ff00);
+                w.op(.i64_and);
+                w.op(.i64_or);
+                f.mask(o.width);
+                f.result(k);
+            },
+            .rev32 => |o| {
+                f.push(o.a);
+                w.local(.local_set, l_scratch);
+                f.byteSwap(.x, true);
+                f.mask(o.width);
+                f.result(k);
+            },
+            .sext => |o| {
+                f.push(o.a);
+                switch (o.from) {
+                    .b8 => w.op(.i64_extend8_s),
+                    .b16 => w.op(.i64_extend16_s),
+                    .b32 => w.op(.i64_extend32_s),
+                    .b64 => {},
+                }
+                f.mask(o.width);
+                f.result(k);
+            },
+            .zext => |o| {
+                f.push(o.a);
+                if (o.from != .b64) {
+                    w.i64Const((@as(u64, 1) << @intCast(o.from.bits())) - 1);
+                    w.op(.i64_and);
+                }
+                f.mask(o.width);
+                f.result(k);
+            },
+
+            .adc => |o| {
+                f.push(o.a);
+                f.push(o.b);
+                w.op(.i64_add);
+                f.push(o.c);
+                w.op(.i64_add);
+                f.mask(o.width);
+                f.result(k);
+            },
+            .nzcv_adc => |o| {
+                s.origin[k] = k;
+                if (s.lazy[k]) return;
+                f.push(o.a);
+                if (o.width == .w) f.mask(.w);
+                w.local(.local_set, l_scratch);
+                f.push(o.b);
+                if (o.width == .w) f.mask(.w);
+                w.local(.local_set, l_scratch + 1);
+                f.push(o.c);
+                w.local(.local_set, l_scratch + 2);
+                f.adcFlags(o.width);
+                f.result(k);
+            },
+            .nzcv_logic => |o| {
+                s.origin[k] = k;
+                if (s.lazy[k]) return;
+                f.push(o.a);
+                w.local(.local_set, l_scratch);
+                f.logicFlags(o.width);
+                f.result(k);
+            },
+            .cond => |o| {
+                if (!f.fusedCond(o)) f.cond(o);
+                f.result(k);
+            },
+            .select => |o| {
+                f.push(o.t);
+                f.push(o.f);
+                f.push(o.c);
+                w.i64Const(0);
+                w.op(.i64_ne);
+                w.op(.select);
+                f.mask(o.width);
+                f.result(k);
+            },
+
+            .load => |o| {
+                f.address(o.addr, o.size, o.insn, false);
+                const loads = [4][2]Op{
+                    .{ .i64_load8_u, .i64_load8_s },
+                    .{ .i64_load16_u, .i64_load16_s },
+                    .{ .i64_load32_u, .i64_load32_s },
+                    .{ .i64_load, .i64_load },
+                };
+                w.mem(loads[@intFromEnum(o.size)][@intFromBool(o.signed)], 0, f.layout.ram);
+                if (o.signed) f.mask(o.width);
+                f.result(k);
+            },
+            .store => |o| {
+                f.address(o.addr, o.size, o.insn, true);
+                f.push(o.v);
+                const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
+                w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
+            },
+        }
+    }
+
+    fn bin(f: *Fn, k: ir.Ref, o: ir.Bin, wasm_op: Op) void {
+        f.push(o.a);
+        f.push(o.b);
+        f.w.op(wasm_op);
+        f.mask(o.width);
+        f.result(k);
+    }
+
+    /// ASR and ROR: the 32-bit forms need the 32-bit wasm op.
+    fn shift32(f: *Fn, k: ir.Ref, o: ir.Bin, op64: Op, op32: Op) void {
+        const w = f.w;
+        f.push(o.a);
+        if (o.width == .w) {
+            w.op(.i32_wrap_i64);
+            f.push(o.b);
+            w.op(.i32_wrap_i64);
+            w.op(op32);
+            w.op(.i64_extend_i32_u);
+        } else {
+            f.push(o.b);
+            w.op(op64);
+        }
+        f.result(k);
+    }
+
+    /// UDIV/SDIV: x / 0 = 0 and INT_MIN / -1 = INT_MIN, where wasm would trap.
+    fn div(f: *Fn, k: ir.Ref, o: ir.Bin, signed: bool) void {
+        const w = f.w;
+        const w32 = o.width == .w;
+        f.push(o.b);
+        if (w32) {
+            w.op(.i32_wrap_i64);
+            w.op(.i32_eqz);
+        } else w.op(.i64_eqz);
+        f.open(.@"if", @intFromEnum(ValType.i64));
+        w.i64Const(0);
+        w.op(.@"else");
+        if (signed) {
+            f.push(o.b);
+            if (w32) {
+                w.op(.i32_wrap_i64);
+                w.i32Const(m32);
+                w.op(.i32_eq);
+            } else {
+                w.i64Const(std.math.maxInt(u64));
+                w.op(.i64_eq);
+            }
+            f.open(.@"if", @intFromEnum(ValType.i64));
+            if (w32) {
+                w.i32Const(0);
+                f.push(o.a);
+                w.op(.i32_wrap_i64);
+                w.op(.i32_sub);
+                w.op(.i64_extend_i32_u);
+            } else {
+                w.i64Const(0);
+                f.push(o.a);
+                w.op(.i64_sub);
+            }
+            w.op(.@"else");
+        }
+        f.push(o.a);
+        if (w32) w.op(.i32_wrap_i64);
+        f.push(o.b);
+        if (w32) {
+            w.op(.i32_wrap_i64);
+            w.op(if (signed) .i32_div_s else .i32_div_u);
+            w.op(.i64_extend_i32_u);
+        } else w.op(if (signed) .i64_div_s else .i64_div_u);
+        if (signed) f.close();
+        f.close();
+        f.result(k);
+    }
+
+    /// The high 64 bits of the 128-bit product, from 32-bit halves.
+    fn mulh(f: *Fn, k: ir.Ref, o: ir.Bin, signed: bool) void {
+        const w = f.w;
+        const a = l_scratch;
+        const b = l_scratch + 1;
+        const a_lo = l_scratch + 2;
+        const a_hi = l_scratch + 3;
+        const b_lo = l_scratch + 4;
+        const b_hi = l_scratch + 5;
+        const mid = l_scratch + 6;
+        f.push(o.a);
+        w.local(.local_set, a);
+        f.push(o.b);
+        w.local(.local_set, b);
+        for ([_][2]u32{ .{ a, a_lo }, .{ b, b_lo } }) |p| {
+            w.local(.local_get, p[0]);
+            w.i64Const(m32);
+            w.op(.i64_and);
+            w.local(.local_set, p[1]);
+            w.local(.local_get, p[0]);
+            w.i64Const(32);
+            w.op(.i64_shr_u);
+            w.local(.local_set, p[1] + 1);
+        }
+        // mid = a_hi * b_lo + (a_lo * b_lo >> 32)
+        w.local(.local_get, a_hi);
+        w.local(.local_get, b_lo);
+        w.op(.i64_mul);
+        w.local(.local_get, a_lo);
+        w.local(.local_get, b_lo);
+        w.op(.i64_mul);
+        w.i64Const(32);
+        w.op(.i64_shr_u);
+        w.op(.i64_add);
+        w.local(.local_set, mid);
+        // a_lo = a_lo * b_hi + (mid & m32)
+        w.local(.local_get, a_lo);
+        w.local(.local_get, b_hi);
+        w.op(.i64_mul);
+        w.local(.local_get, mid);
+        w.i64Const(m32);
+        w.op(.i64_and);
+        w.op(.i64_add);
+        w.local(.local_set, a_lo);
+        // a_hi * b_hi + (mid >> 32) + (a_lo >> 32)
+        w.local(.local_get, a_hi);
+        w.local(.local_get, b_hi);
+        w.op(.i64_mul);
+        w.local(.local_get, mid);
+        w.i64Const(32);
+        w.op(.i64_shr_u);
+        w.op(.i64_add);
+        w.local(.local_get, a_lo);
+        w.i64Const(32);
+        w.op(.i64_shr_u);
+        w.op(.i64_add);
+        if (signed) {
+            // - (a < 0 ? b : 0) - (b < 0 ? a : 0)
+            for ([_][2]u32{ .{ a, b }, .{ b, a } }) |p| {
+                w.local(.local_get, p[0]);
+                w.i64Const(63);
+                w.op(.i64_shr_s);
+                w.local(.local_get, p[1]);
+                w.op(.i64_and);
+                w.op(.i64_sub);
+            }
+        }
+        f.result(k);
+    }
+
+    /// scratch = ((scratch >> n) & m) | ((scratch & m) << n)
+    fn swapBits(f: *Fn, n: u6, m: u64) void {
+        const w = f.w;
+        w.local(.local_get, l_scratch);
+        w.i64Const(n);
+        w.op(.i64_shr_u);
+        w.i64Const(m);
+        w.op(.i64_and);
+        w.local(.local_get, l_scratch);
+        w.i64Const(m);
+        w.op(.i64_and);
+        w.i64Const(n);
+        w.op(.i64_shl);
+        w.op(.i64_or);
+        w.local(.local_set, l_scratch);
+    }
+
+    /// Pushes the scratch with its bytes reversed (of the low 32 bits for `.w`). `words`
+    /// reverses the bytes of each 32-bit half instead (REV32).
+    fn byteSwap(f: *Fn, width: ir.Width, words: bool) void {
+        const w = f.w;
+        if (width == .w) {
+            f.swapBits(8, 0x00ff_00ff);
+            w.local(.local_get, l_scratch);
+            w.op(.i32_wrap_i64);
+            w.i32Const(16);
+            w.op(.i32_rotr);
+            w.op(.i64_extend_i32_u);
+            return;
+        }
+        f.swapBits(8, 0x00ff_00ff_00ff_00ff);
+        f.swapBits(16, 0x0000_ffff_0000_ffff);
+        w.local(.local_get, l_scratch);
+        if (!words) {
+            w.i64Const(32);
+            w.op(.i64_rotr);
+        }
+    }
+
+    /// Writes NZCV with the flag op or value `v`: lazily if `v` is a lazy flag op.
+    fn setFlags(f: *Fn, v: ir.Ref) void {
+        const w = f.w;
+        const s = f.scratch;
+        const d = s.origin[v];
+        if (!s.lazy[d]) {
+            f.push(v);
+            w.local(.local_set, regLocal(@intFromEnum(Reg.nzcv)));
+            w.i32Const(@intFromEnum(FlagsKind.nzcv));
+            w.local(.local_set, f.l_flags_kind);
+            return;
+        }
+        const kind: FlagsKind = switch (f.block.ops[d]) {
+            .nzcv_adc => |o| blk: {
+                for ([_]ir.Ref{ o.a, o.b, o.c }, 0..) |ref, j| {
+                    f.push(ref);
+                    w.local(.local_set, l_flags + @as(u32, @intCast(j)));
+                }
+                break :blk if (o.width == .x) .adc_x else .adc_w;
+            },
+            .nzcv_logic => |o| blk: {
+                f.push(o.a);
+                w.local(.local_set, l_flags);
+                break :blk if (o.width == .x) .logic_x else .logic_w;
+            },
+            else => unreachable,
+        };
+        w.i32Const(@intFromEnum(kind));
+        w.local(.local_set, f.l_flags_kind);
+    }
+
+    /// Pushes the NZCV of a logical result in the scratch: N and Z, C = V = 0.
+    fn logicFlags(f: *Fn, width: ir.Width) void {
+        const w = f.w;
+        w.local(.local_get, l_scratch);
+        if (width == .w) {
+            w.i64Const(1 << 31);
+            w.op(.i64_and);
+            w.local(.local_get, l_scratch);
+            w.i64Const(m32);
+            w.op(.i64_and);
+        } else {
+            w.i64Const(63);
+            w.op(.i64_shr_u);
+            w.i64Const(31);
+            w.op(.i64_shl);
+            w.local(.local_get, l_scratch);
+        }
+        w.op(.i64_eqz);
+        w.op(.i64_extend_i32_u);
+        w.i64Const(30);
+        w.op(.i64_shl);
+        w.op(.i64_or);
+    }
+
+    /// Pushes the NZCV of a + b + c, with a, b and c (0 or 1) in the first three scratch
+    /// locals (a and b masked to 32 bits for `.w`).
+    fn adcFlags(f: *Fn, width: ir.Width) void {
+        const w = f.w;
+        const a = l_scratch;
+        const b = l_scratch + 1;
+        const c = l_scratch + 2;
+        const r = l_scratch + 3;
+        w.local(.local_get, a);
+        w.local(.local_get, b);
+        w.op(.i64_add);
+        w.local(.local_get, c);
+        w.op(.i64_add);
+        if (width == .w) {
+            // The 33-bit sum is in c; its carry is bit 32.
+            w.local(.local_tee, c);
+            w.i64Const(m32);
+            w.op(.i64_and);
+            w.local(.local_tee, r);
+            w.i64Const(1 << 31);
+            w.op(.i64_and);
+            w.local(.local_get, r);
+            w.op(.i64_eqz);
+            w.op(.i64_extend_i32_u);
+            w.i64Const(30);
+            w.op(.i64_shl);
+            w.op(.i64_or);
+            w.local(.local_get, c);
+            w.i64Const(32);
+            w.op(.i64_shr_u);
+            w.i64Const(29);
+            w.op(.i64_shl);
+            w.op(.i64_or);
+        } else {
+            w.local(.local_tee, r);
+            w.i64Const(63);
+            w.op(.i64_shr_u);
+            w.i64Const(31);
+            w.op(.i64_shl);
+            w.local(.local_get, r);
+            w.op(.i64_eqz);
+            w.op(.i64_extend_i32_u);
+            w.i64Const(30);
+            w.op(.i64_shl);
+            w.op(.i64_or);
+            // C = r < a, or r == a with a carry in.
+            w.local(.local_get, r);
+            w.local(.local_get, a);
+            w.op(.i64_lt_u);
+            w.local(.local_get, r);
+            w.local(.local_get, a);
+            w.op(.i64_eq);
+            w.local(.local_get, c);
+            w.op(.i32_wrap_i64);
+            w.op(.i32_and);
+            w.op(.i32_or);
+            w.op(.i64_extend_i32_u);
+            w.i64Const(29);
+            w.op(.i64_shl);
+            w.op(.i64_or);
+        }
+        // V = the sign bit of (a ^ r) & (b ^ r).
+        w.local(.local_get, a);
+        w.local(.local_get, r);
+        w.op(.i64_xor);
+        w.local(.local_get, b);
+        w.local(.local_get, r);
+        w.op(.i64_xor);
+        w.op(.i64_and);
+        w.i64Const(if (width == .w) 31 else 63);
+        w.op(.i64_shr_u);
+        w.i64Const(1);
+        w.op(.i64_and);
+        w.i64Const(28);
+        w.op(.i64_shl);
+        w.op(.i64_or);
+    }
+
+    /// ConditionHolds() on an NZCV value, as 0 or 1.
+    fn cond(f: *Fn, o: ir.Test) void {
+        const w = f.w;
+        const c4 = @intFromEnum(o.cond);
+        const Bit = struct {
+            /// Pushes NZCV bit `n` (31 = N ... 28 = V) in bit 0, with garbage above.
+            fn at(e: *Fn, nzcv: ir.Ref, n: u6) void {
+                e.push(nzcv);
+                e.w.i64Const(n);
+                e.w.op(.i64_shr_u);
+            }
+        };
+        switch (c4 >> 1) {
+            0 => Bit.at(f, o.nzcv, 30), // Z
+            1 => Bit.at(f, o.nzcv, 29), // C
+            2 => Bit.at(f, o.nzcv, 31), // N
+            3 => Bit.at(f, o.nzcv, 28), // V
+            4 => { // C and not Z
+                Bit.at(f, o.nzcv, 29);
+                Bit.at(f, o.nzcv, 30);
+                w.i64Const(std.math.maxInt(u64));
+                w.op(.i64_xor);
+                w.op(.i64_and);
+            },
+            5 => { // N == V
+                Bit.at(f, o.nzcv, 31);
+                Bit.at(f, o.nzcv, 28);
+                w.op(.i64_xor);
+                w.i64Const(1);
+                w.op(.i64_xor);
+            },
+            6 => { // not Z and N == V
+                Bit.at(f, o.nzcv, 30);
+                Bit.at(f, o.nzcv, 31);
+                Bit.at(f, o.nzcv, 28);
+                w.op(.i64_xor);
+                w.op(.i64_or);
+                w.i64Const(1);
+                w.op(.i64_xor);
+            },
+            7 => {
+                w.i64Const(1);
+                return;
+            },
+            else => unreachable,
+        }
+        w.i64Const(1);
+        w.op(.i64_and);
+        if (c4 & 1 == 1) {
+            w.i64Const(1);
+            w.op(.i64_xor);
+        }
+    }
+
+    /// How `fusedCond` computes a condition without NZCV.
+    const Fusion = union(enum) {
+        /// a <op> b at the width (b = 0 if null).
+        compare: struct { a: ir.Ref, b: ?ir.Ref, width: ir.Width, ops: [2]Op },
+        constant: u64,
+    };
+
+    /// The shortcut for condition `cond` on the flags of the op `flags`, if there is one: for a
+    /// compare (SUBS/CMP: a + ~y + 1) or a logical op (ANDS/TST).
+    fn fusion(f: *const Fn, c4: ir.Cond, flags: ir.Op) ?Fusion {
+        switch (flags) {
+            .nzcv_adc => |adc| {
+                const c = f.opAt(adc.c);
+                if (c != .imm or c.imm != 1) return null;
+                const not = f.opAt(adc.b);
+                if (not != .not or not.not.width != .x) return null;
+                const ops: [2]Op = switch (c4) {
+                    .eq => .{ .i64_eq, .i32_eq },
+                    .ne => .{ .i64_ne, .i32_ne },
+                    .hs => .{ .i64_ge_u, .i32_ge_u },
+                    .lo => .{ .i64_lt_u, .i32_lt_u },
+                    .hi => .{ .i64_gt_u, .i32_gt_u },
+                    .ls => .{ .i64_le_u, .i32_le_u },
+                    .ge => .{ .i64_ge_s, .i32_ge_s },
+                    .lt => .{ .i64_lt_s, .i32_lt_s },
+                    .gt => .{ .i64_gt_s, .i32_gt_s },
+                    .le => .{ .i64_le_s, .i32_le_s },
+                    else => return null,
+                };
+                return .{ .compare = .{ .a = adc.a, .b = not.not.a, .width = adc.width, .ops = ops } };
+            },
+            .nzcv_logic => |logic| {
+                // N and Z from a, C = V = 0.
+                const ops: [2]Op = switch (c4) {
+                    .eq => .{ .i64_eq, .i32_eq },
+                    .ne => .{ .i64_ne, .i32_ne },
+                    .mi, .lt => .{ .i64_lt_s, .i32_lt_s },
+                    .pl, .ge => .{ .i64_ge_s, .i32_ge_s },
+                    .gt => .{ .i64_gt_s, .i32_gt_s },
+                    .le => .{ .i64_le_s, .i32_le_s },
+                    .hs, .hi, .vs => return .{ .constant = 0 },
+                    .lo, .ls, .vc => return .{ .constant = 1 },
+                    .al, .nv => return null,
+                };
+                return .{ .compare = .{ .a = logic.a, .b = null, .width = logic.width, .ops = ops } };
+            },
+            else => return null,
+        }
+    }
+
+    fn fusable(f: *const Fn, c4: ir.Cond, flags: ir.Op) bool {
+        return f.fusion(c4, flags) != null;
+    }
+
+    /// Pushes a condition on flags set earlier in this block as a direct compare of the flag
+    /// op's operands. False if there is no such shortcut.
+    fn fusedCond(f: *Fn, o: ir.Test) bool {
+        switch (f.fusion(o.cond, f.opAt(o.nzcv)) orelse return false) {
+            .compare => |c| {
+                f.compare(c.a, c.b, c.width, c.ops);
+                f.w.op(.i64_extend_i32_u);
+            },
+            .constant => |v| f.w.i64Const(v),
+        }
+        return true;
+    }
+
+    /// Pushes `a <op> b` (b = 0 if null) at the given width, as an i32.
+    fn compare(f: *Fn, a: ir.Ref, b: ?ir.Ref, width: ir.Width, ops: [2]Op) void {
+        const w = f.w;
+        f.push(a);
+        if (width == .w) w.op(.i32_wrap_i64);
+        if (b) |y| {
+            f.push(y);
+            if (width == .w) w.op(.i32_wrap_i64);
+        } else if (width == .w) w.i32Const(0) else w.i64Const(0);
+        w.op(ops[@intFromEnum(width)]);
+    }
+
+    /// Pushes the wasm address of a guest RAM access (the RAM offset; the memarg adds the
+    /// base), after leaving through the slow exit if it is not plain RAM.
+    fn address(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8, store: bool) void {
+        const w = f.w;
+        const l = f.layout;
+        f.push(addr);
+        w.i64Const(l.ram_base);
+        w.op(.i64_sub);
+        w.local(.local_tee, l_off);
+        w.i64Const(l.ram_len - size.bytes());
+        w.op(.i64_gt_u);
+        f.open(.@"if", void_block);
+        f.slowExit(insn);
+        f.close();
+        if (store) {
+            // A store to a page with translated code: the interpreter does it and invalidates.
+            // An unaligned store may reach into the next page too.
+            f.codeMapAt(0);
+            if (size != .b8) {
+                f.codeMapAt(size.bytes() - 1);
+                w.op(.i32_or);
+            }
+            f.open(.@"if", void_block);
+            f.slowExit(insn);
+            f.close();
+        }
+        w.local(.local_get, l_off);
+        if (!l.memory64) w.op(.i32_wrap_i64);
+    }
+
+    /// Pushes the code map byte of the page of RAM offset `off` + `delta`.
+    fn codeMapAt(f: *Fn, delta: u64) void {
+        const w = f.w;
+        w.local(.local_get, l_off);
+        if (delta != 0) {
+            w.i64Const(delta);
+            w.op(.i64_add);
+        }
+        w.i64Const(12);
+        w.op(.i64_shr_u);
+        if (!f.layout.memory64) w.op(.i32_wrap_i64);
+        w.mem(.i32_load8_u, 0, f.layout.code_map);
+    }
+
+    fn slowExit(f: *Fn, insn: u8) void {
+        const w = f.w;
+        w.i64Const(f.block.pc + 4 * @as(u64, insn));
+        w.local(.local_set, l_pc);
+        w.i32Const(@intFromEnum(Exit.slow));
+        w.local(.local_set, f.l_kind);
+        w.local(.local_get, l_insns);
+        w.i64Const(f.block.insns - insn);
+        w.op(.i64_sub);
+        w.local(.local_set, l_insns);
+        f.br(exit_level);
+    }
+
+    /// Leaves the region with `state.pc` = `pc`.
+    fn exitTo(f: *Fn, pc: u64) void {
+        f.w.i64Const(pc);
+        f.w.local(.local_set, l_pc);
+        f.br(exit_level);
+    }
+
+    fn indexOf(f: *const Fn, pc: u64) ?u32 {
+        for (f.blocks, 0..) |b, j| {
+            if (b.pc == pc) return @intCast(j);
+        }
+        return null;
+    }
+
+    /// Continues at `pc`: inside the region if it is one of its blocks.
+    fn goto(f: *Fn, pc: u64, can_fall_through: bool) void {
+        const w = f.w;
+        const j = f.indexOf(pc) orelse return f.exitTo(pc);
+        if (j > f.index) {
+            if (can_fall_through and j == f.index + 1) return;
+            return f.br(f.blockLevel(j));
+        }
+        // A back edge: leave if the budget is used up, else loop or dispatch.
+        w.local(.local_get, l_insns);
+        w.local(.local_get, l_limit);
+        w.op(.i64_ge_u);
+        f.open(.@"if", void_block);
+        f.exitTo(pc);
+        f.close();
+        if (j == f.index) if (f.self_loop) |level| return f.br(level);
+        w.i32Const(j);
+        w.local(.local_set, f.l_cur);
+        f.br(loop_level);
+    }
+
+    fn emitExit(f: *Fn) void {
+        const w = f.w;
+        switch (f.block.exit) {
+            .jump => |pc| f.goto(pc, true),
+            .branch => |b| {
+                f.push(b.cond);
+                w.i64Const(0);
+                w.op(.i64_ne);
+                f.open(.@"if", void_block);
+                f.goto(b.nonzero, false);
+                f.close();
+                f.goto(b.zero, true);
+            },
+            .indirect => |r| {
+                f.push(r);
+                w.local(.local_set, l_pc);
+                f.br(exit_level);
+            },
+            .undefined => |pc| f.exitTo(pc),
+        }
+    }
+};
+
+/// The values an op reads (at most three, stored in `buf`).
+fn operands(op: ir.Op, buf: *[3]ir.Ref) []const ir.Ref {
+    const n: usize = switch (op) {
+        .imm, .get => 0,
+        .set => |o| put(buf, .{o.v}),
+        inline .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .lshr, .ashr, .ror, .udiv, .sdiv, .umulh, .smulh => |o| put(buf, .{ o.a, o.b }),
+        inline .not, .clz, .cls, .rbit, .rev, .rev16, .rev32, .sext, .zext, .nzcv_logic => |o| put(buf, .{o.a}),
+        inline .adc, .nzcv_adc => |o| put(buf, .{ o.a, o.b, o.c }),
+        .cond => |o| put(buf, .{o.nzcv}),
+        .select => |o| put(buf, .{ o.c, o.t, o.f }),
+        .load => |o| put(buf, .{o.addr}),
+        .store => |o| put(buf, .{ o.addr, o.v }),
+    };
+    return buf[0..n];
+}
+
+fn put(buf: *[3]ir.Ref, refs: anytype) usize {
+    inline for (refs, 0..) |r, i| buf[i] = r;
+    return refs.len;
+}

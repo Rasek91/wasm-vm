@@ -12,6 +12,9 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.16.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: zig fmt --check .
       - run: zig build
       - run: zig build -Dmemory=32
@@ -19,3 +22,4 @@ jobs:
       - run: zig build test --summary all
       - name: node --check web/*.js
         run: for f in web/*.js; do node --input-type=module --check < "$f"; done
+      - run: zig build test-node

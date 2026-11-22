@@ -32,6 +32,10 @@ pub const max_insn_ops = 24;
 /// The most ops in one block.
 pub const max_block_ops = max_block_insns * max_insn_ops;
 
+/// The values of a block's ops while the interpreter runs it. Kept per vCPU by the caller, since
+/// a local array of this size would be filled with 0xaa on every call in safe builds.
+pub const Values = [max_block_ops]u64;
+
 pub const Width = enum(u1) { x, w };
 
 /// Memory access size.

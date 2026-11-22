@@ -22,9 +22,14 @@ pub const Reg = enum(u8) {
     }
 };
 
+/// JIT code reads and writes the fields at fixed offsets (jit/emit.zig), so the layout is part of
+/// the JIT ABI.
 pub const State = extern struct {
     regs: [Reg.count]u64 = @splat(0),
     pc: u64 = 0,
+    /// Not architectural: the guest instructions this vCPU has executed. It lives here so JIT
+    /// code can count without calling back into the engine.
+    insns: u64 = 0,
 
     pub fn get(s: *const State, r: Reg) u64 {
         return s.regs[@intFromEnum(r)];
