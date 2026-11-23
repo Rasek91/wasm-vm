@@ -4,8 +4,13 @@
 //! Design:
 //! - One `Block` per guest basic block: straight-line `ops` followed by one `Exit`. A block ends
 //!   at a branch, before an undefined instruction, after an instruction the engine performs
-//!   (`Exit.system`), at a 4 KiB page boundary, or after `max_block_insns` instructions. PC only changes at the exit, so no op reads or writes it;
-//!   PC-relative values are constants.
+//!   (`Exit.system`), at a 4 KiB page boundary, or after `max_block_insns` instructions. PC only
+//!   changes at the exit, so no op reads or writes it.
+//! - Blocks are position independent: the same code runs at every VA it is mapped at (shared
+//!   libraries and executables at a different base in every process, ASLR). The PC-relative
+//!   values a block uses (`pcrel` ops, the exits' targets, the PCs of its instructions) are
+//!   given for the block at `Block.pc`, where it was translated; running it at `Block.pc + d`
+//!   moves them all by `d`.
 //! - Ops are in SSA form by position: op `i` defines value `i` (a u64), and operands (`Ref`) name
 //!   earlier ops of the same block. Ops without a result (`set`, `store`) define an unused value.
 //! - Guest state is only touched by `get`/`set` of a `Reg` (X0–X30, SP, NZCV and the system
@@ -72,6 +77,9 @@ pub const Select = struct { c: Ref, t: Ref, f: Ref, width: Width = .x };
 /// Memory accesses use the permissions of the block's EL, or EL0's if `unpriv` (LDTR/STTR).
 pub const Load = struct { addr: Ref, size: Size, signed: bool = false, width: Width = .x, unpriv: bool = false, insn: u8 };
 pub const Store = struct { addr: Ref, v: Ref, size: Size, unpriv: bool = false, insn: u8 };
+/// A store-exclusive of one register (cpu/exclusive.zig): `mark` and `expected` are the
+/// exclusive monitor's address and value.
+pub const StoreExcl = struct { addr: Ref, mark: Ref, expected: Ref, v: Ref, size: Size, insn: u8 };
 /// A load or store of SIMD&FP register `reg` (cpu/state.zig `State.v`): `bytes` is 1, 2, 4, 8
 /// or 16. Loads clear the rest of the register.
 pub const VMem = struct { addr: Ref, reg: u8, bytes: u8, insn: u8 };
@@ -83,6 +91,9 @@ pub const Simd = struct { insn: u32, a: Ref, aux: u8 = 0 };
 pub const Op = union(enum) {
     /// A constant.
     imm: u64,
+    /// A PC-relative constant (ADR, ADRP, BL's return address, literal addresses): this value
+    /// when the block runs at `Block.pc`, moved with the block otherwise.
+    pcrel: u64,
     /// Reads a guest register.
     get: Reg,
     /// Writes a guest register.
@@ -132,6 +143,10 @@ pub const Op = union(enum) {
     /// Loads `size` bytes (little-endian) and zero- or sign-extends them.
     load: Load,
     store: Store,
+    /// STXR, STLXR: an alignment fault unless `addr` is aligned to `size`; then, if `addr` is
+    /// `mark` and memory still holds `expected` there, stores `v`, as one atomic
+    /// compare-exchange (a full barrier). Its value is 0 if it stored, else 1.
+    store_excl: StoreExcl,
     vload: VMem,
     vstore: VMem,
     simd: Simd,
@@ -140,13 +155,15 @@ pub const Op = union(enum) {
 };
 
 /// What happens after the ops of a block. Every variant names its successor statically except
-/// `indirect`, so a JIT can find and compile the static successors of a block.
+/// `indirect`, so a JIT can find and compile the static successors of a block. The PCs are
+/// those of the block at `Block.pc` (they move with it).
 pub const Exit = union(enum) {
     /// Continue at this guest PC (direct branch or fall-through).
     jump: u64,
     /// Continue at `nonzero` if the value `cond` is non-zero, else at `zero`.
     branch: struct { cond: Ref, nonzero: u64, zero: u64 },
-    /// Continue at the address in this value (BR/BLR/RET).
+    /// Continue at the address in this value (BR/BLR/RET). One to a `pcrel` value (ISB, DAIF
+    /// writes) always goes through the engine's dispatcher.
     indirect: Ref,
     /// The instruction at this PC is unallocated or not supported yet: it takes an Unknown
     /// reason exception.
@@ -168,6 +185,20 @@ pub const Block = struct {
     /// True for `b .`: a block that does nothing but jump to itself.
     pub fn isSelfLoop(block: *const Block) bool {
         return block.ops.len == 0 and block.exit == .jump and block.exit.jump == block.pc;
+    }
+
+    /// Where the callee returns to if the block ends with a call (BL, BLR: X30 is set to the
+    /// PC after the block), given for the block at `pc`.
+    pub fn returnSite(block: *const Block) ?u64 {
+        const end = block.pc +% 4 * @as(u64, block.insns);
+        for (block.ops) |op| switch (op) {
+            .set => |s| if (s.reg == Reg.x(30)) switch (block.ops[s.v]) {
+                .pcrel => |v| if (v == end) return end,
+                else => {},
+            },
+            else => {},
+        };
+        return null;
     }
 };
 
@@ -201,6 +232,11 @@ pub const Builder = struct {
 
     pub fn imm(b: *Builder, v: u64) Ref {
         return b.emit(.{ .imm = v });
+    }
+
+    /// A PC-relative constant: `v` for the block at `b.pc`.
+    pub fn pcRel(b: *Builder, v: u64) Ref {
+        return b.emit(.{ .pcrel = v });
     }
 
     pub fn get(b: *Builder, reg: Reg) Ref {
@@ -251,6 +287,10 @@ pub const Builder = struct {
 
     pub fn storeAs(b: *Builder, addr: Ref, v: Ref, size: Size, unpriv: bool) void {
         _ = b.emit(.{ .store = .{ .addr = addr, .v = v, .size = size, .unpriv = unpriv, .insn = b.insnIndex() } });
+    }
+
+    pub fn storeExcl(b: *Builder, addr: Ref, mark: Ref, expected: Ref, v: Ref, size: Size) Ref {
+        return b.emit(.{ .store_excl = .{ .addr = addr, .mark = mark, .expected = expected, .v = v, .size = size, .insn = b.insnIndex() } });
     }
 
     pub fn vload(b: *Builder, addr: Ref, reg: u8, bytes: u8) void {

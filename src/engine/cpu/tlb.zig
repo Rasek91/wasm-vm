@@ -17,8 +17,9 @@
 //! front of it keeps stale entries until the TLBI, the same on both (vm/machine.zig `fastPa`).
 //!
 //! In front of it, `State.fast_tlb` holds the "plain RAM, may read/write" answers per EL for
-//! the JIT's inline lookups (cpu/state.zig). It is not ASID-tagged: it is dropped whenever the
-//! regime or the ASID changes and on every TLBI.
+//! the JIT's inline lookups (cpu/state.zig). It is not ASID-tagged, so its upper half holds
+//! global pages only: an ASID or TTBR0 change and TLBI by ASID drop its lower half, TLBI by VA
+//! the pages of that mapping, and a regime change or TLBI of everything all of it.
 
 const std = @import("std");
 

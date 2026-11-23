@@ -11,8 +11,8 @@ const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'seg
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
-const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbiDrops',
-  'droppedBlocks']; // main.zig vm_stat
+const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
+  'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses']; // main.zig vm_stat
 
 // The engine's part of the memory: its data, stack and code maps (32 MiB), and per vCPU its state,
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB). vm_init fails if it outgrows this.

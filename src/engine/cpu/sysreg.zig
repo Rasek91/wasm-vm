@@ -236,8 +236,10 @@ pub fn read(s: *const State, e: Enc, i: Info) Error!u64 {
 /// What a write changed, for the engine.
 pub const Effect = enum {
     none,
-    /// The translation regime changed (SCTLR, TCR, TTBRs): drop the fast TLB.
+    /// The translation regime changed (SCTLR, TCR, the table of TTBR1): drop the fast TLB.
     regime,
+    /// TTBR0 or the ASID in TTBR1 changed: drop the lower half of the fast TLB.
+    user_regime,
     /// A timer changed: update its interrupt line and the deadline.
     timer,
 };
@@ -248,8 +250,14 @@ pub fn write(s: *State, e: Enc, i: Info, v: u64) Error!Effect {
         .reg => |r| {
             const old = s.get(r);
             s.set(r, (v & i.mask) | i.res1);
-            const regime = r == .sctlr_el1 or r == .tcr_el1 or r == .ttbr0_el1 or r == .ttbr1_el1;
-            return if (regime and old != s.get(r)) .regime else .none;
+            const new = s.get(r);
+            if (old == new) return .none;
+            return switch (r) {
+                .sctlr_el1, .tcr_el1 => .regime,
+                .ttbr0_el1 => .user_regime,
+                .ttbr1_el1 => if ((old ^ new) & ~ttbr_asid == 0) .user_regime else .regime,
+                else => .none,
+            };
         },
         .constant => return .none,
         .special => switch (e) {
@@ -267,11 +275,14 @@ pub fn write(s: *State, e: Enc, i: Info, v: u64) Error!Effect {
     return .none;
 }
 
+/// The ASID field of TTBR0/TTBR1.
+const ttbr_asid: u64 = 0xffff << 48;
+
 /// The current ASID (from TTBR0 or TTBR1 by TCR_EL1.A1; 8 bits unless TCR_EL1.AS).
 pub fn asid(s: *const State) u16 {
     const tcr = s.get(.tcr_el1);
     const ttbr = if (tcr & tcr_a1 != 0) s.get(.ttbr1_el1) else s.get(.ttbr0_el1);
-    const a: u16 = @truncate(ttbr >> 48);
+    const a: u16 = @truncate((ttbr & ttbr_asid) >> 48);
     return if (tcr & tcr_as != 0) a else a & 0xff;
 }
 
@@ -295,6 +306,13 @@ test "access checks and write masks" {
     try std.testing.expectEqual(Effect.regime, try write(&s, enc(3, 0, 1, 0, 0), sctlr, ~@as(u64, 0)));
     try std.testing.expectEqual(sctlr_mask | sctlr_res1, s.get(.sctlr_el1));
     try std.testing.expectEqual(Effect.none, try write(&s, enc(3, 0, 1, 0, 0), sctlr, ~@as(u64, 0)));
+    // TTBR0, or only the ASID of TTBR1: the lower half; the table of TTBR1: everything.
+    const ttbr0 = info(enc(3, 0, 2, 0, 0)).?;
+    const ttbr1 = info(enc(3, 0, 2, 0, 1)).?;
+    try std.testing.expectEqual(Effect.user_regime, try write(&s, enc(3, 0, 2, 0, 0), ttbr0, 0x4000_1000));
+    try std.testing.expectEqual(Effect.regime, try write(&s, enc(3, 0, 2, 0, 1), ttbr1, 0x4000_2000));
+    try std.testing.expectEqual(Effect.user_regime, try write(&s, enc(3, 0, 2, 0, 1), ttbr1, 0x4000_2000 | 7 << 48));
+    try std.testing.expectEqual(Effect.none, try write(&s, enc(3, 0, 2, 0, 1), ttbr1, 0x4000_2000 | 7 << 48));
 
     s.el = 0;
     s.spsel = 0;

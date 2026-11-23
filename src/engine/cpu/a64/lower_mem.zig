@@ -81,7 +81,7 @@ pub fn plus(b: *ir.Builder, base: ir.Ref, offset: u64) ir.Ref {
 /// LDR (literal), LDRSW (literal), PRFM (literal).
 fn literal(b: *ir.Builder, i: Literal, pc: u64) Error!void {
     const offset: u64 = @bitCast(@as(i64, @as(i19, @bitCast(i.imm19))) * 4);
-    const addr = b.imm(pc +% offset);
+    const addr = b.pcRel(pc +% offset);
     switch (i.opc) {
         0b00 => setX(b, i.rt, b.load(addr, .b32, false, .x)),
         0b01 => setX(b, i.rt, b.load(addr, .b64, false, .x)),

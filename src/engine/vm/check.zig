@@ -110,6 +110,7 @@ pub const Check = struct {
 
     /// Runs like `Machine.run`, comparing after every step.
     pub fn run(c: *Check, m: *Machine, cpu: machine.Vcpu, budget: u64) machine.Stop {
+        m.chain = false;
         const end = cpu.state.insns +| budget;
         while (cpu.state.insns < end) {
             const s = cpu.state;
@@ -119,7 +120,7 @@ pub const Check = struct {
             m.poll(cpu);
             const pc = s.pc;
             const jit = cpu.jit != null and
-                if (cpu.cache.lookup(pc, @bitCast(Context.of(s)), sysreg.asid(s))) |e| e.region != 0 else false;
+                if (cpu.cache.peek(pc, @bitCast(Context.of(s)), sysreg.asid(s))) |e| e.region != 0 else false;
             const before = s.insns;
             const stop = m.step(cpu, end);
             c.real_trace.step(.{
@@ -157,7 +158,7 @@ pub const Check = struct {
             const before = s.insns;
             const from = s.pc;
             const whole = if (s.insns < target) switch (c.machine.entryAt(cpu, s.pc)) {
-                .entry => |e| if (e.block.insns > 0 and s.insns + e.block.insns <= target) e else null,
+                .found => |f| if (f.entry.block.insns > 0 and s.insns + f.entry.block.insns <= target) f.entry else null,
                 else => null,
             } else null;
             if (whole) |e| {

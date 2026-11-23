@@ -2,11 +2,13 @@
 //! DC), exception generation (SVC, HVC, BRK) and ERET.
 //!
 //! What can run inline is lowered to IR: hints and barriers (nothing, or the end of the block
-//! for ISB), MRS/MSR of plain registers (`get`/`set`, cpu/sysreg.zig), MSR DAIFSet, cache
-//! maintenance (nothing: guest RAM is coherent and the code map catches code writes) and DC ZVA
-//! (stores). Everything else ends the block with `Exit.system`, which `execute` performs in the
-//! engine with the full checks, including the EL0 traps of SCTLR_EL1 (EC 0x18) and CNTKCTL_EL1.
-//! The engine also performs the store-exclusives (cpu/exclusive.zig), HVC as a PSCI call when
+//! for ISB), MRS/MSR of plain registers (`get`/`set`, cpu/sysreg.zig), MSR DAIFSet, MSR DAIF
+//! and DAIFClr (which end the block and leave JIT code, so the dispatcher takes an interrupt
+//! they unmasked before the next instruction), cache maintenance (nothing: guest RAM is
+//! coherent and the code map catches code writes) and DC ZVA (stores). Everything else ends
+//! the block with `Exit.system`, which `execute` performs in the engine with the full checks,
+//! including the EL0 traps of SCTLR_EL1 (EC 0x18) and CNTKCTL_EL1. The engine also performs
+//! the store-exclusive pairs (cpu/exclusive.zig), HVC as a PSCI call when
 //! the machine has PSCI (dev/psci.zig), writes of the timer registers (dev/timer.zig) and WFI,
 //! which ends the run with `idle` when no interrupt is pending. WFE, SEV and SEVL are NOPs.
 //!
@@ -81,7 +83,7 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
                         4, 5 => b.fence(), // DSB, DMB
                         // ISB: leave JIT code too (an indirect exit), so the engine sees what
                         // other vCPUs queued before it goes on (code they rewrote).
-                        6 => b.exit = .{ .indirect = b.imm(pc + 4) },
+                        6 => b.exit = .{ .indirect = b.pcRel(pc + 4) },
                         else => return error.Undefined,
                     }
                 },
@@ -102,8 +104,17 @@ fn pstateField(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!v
         .daif_set => if (ctx.el == 0 and !ctx.uma) engine(b, insn, pc) else {
             b.set(.daif, b.bin(.@"or", b.get(.daif), b.imm(@as(u64, i.crm) << 6), .x));
         },
-        .daif_clr => engine(b, insn, pc),
+        .daif_clr => if (ctx.el == 0 and !ctx.uma) engine(b, insn, pc) else {
+            writeDaif(b, b.bin(.@"and", b.get(.daif), b.imm(~(@as(u64, i.crm) << 6)), .x), pc);
+        },
     }
+}
+
+/// Writes DAIF and ends the block with an indirect exit to the next instruction, which leaves
+/// JIT code: the dispatcher takes an interrupt that is now unmasked before it goes on.
+fn writeDaif(b: *ir.Builder, v: ir.Ref, pc: u64) void {
+    b.set(.daif, v);
+    b.exit = .{ .indirect = b.pcRel(pc + 4) };
 }
 
 const PstateOp = enum { spsel, daif_set, daif_clr };
@@ -225,6 +236,7 @@ fn mrsMsr(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!void {
         };
         setX(b, i.rt, v);
     } else { // MSR
+        if (e == sysreg.enc(3, 3, 4, 2, 1)) return writeDaif(b, b.bin(.@"and", getX(b, i.rt), b.imm(state.daif_all), .x), pc);
         if (info.engine_write) return engine(b, insn, pc);
         switch (info.storage) {
             .reg => |r| {
@@ -353,6 +365,7 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
                 switch (effect) {
                     .none => {},
                     .regime => s.fast_tlb.flush(),
+                    .user_regime => s.fast_tlb.flushLower(),
                     .timer => m.updateTimers(cpu),
                 }
             }

@@ -116,7 +116,7 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
 
 fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
     if (insn >> 26 & 0x1f == 0b00101) { // B, BL
-        if (insn >> 31 == 1) setX(b, 30, b.imm(pc + 4));
+        if (insn >> 31 == 1) setX(b, 30, b.pcRel(pc + 4));
         b.exit = .{ .jump = pc +% offset(insn, 0, 26) };
     } else if (insn >> 24 == 0x54) { // B.cond
         if (insn & 0x10 != 0) return error.Undefined; // BC.cond (FEAT_HBC)
@@ -139,7 +139,7 @@ fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
         const opc = insn >> 21 & 3;
         if (opc == 3) return error.Undefined;
         const target = getX(b, @truncate(insn >> 5));
-        if (opc == 1) setX(b, 30, b.imm(pc + 4)); // BLR
+        if (opc == 1) setX(b, 30, b.pcRel(pc + 4)); // BLR
         b.exit = .{ .indirect = target };
     } else if (insn == lower_sys.eret) {
         if (ctx.el == 0) return error.Undefined;
