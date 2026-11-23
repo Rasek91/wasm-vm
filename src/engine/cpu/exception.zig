@@ -6,9 +6,9 @@
 //! vector: VBAR_EL1 + 0x000 (from EL1 with SP_EL0), 0x200 (from EL1 with SP_EL1) or 0x400 (from
 //! EL0), plus 0x80 per kind (synchronous, IRQ, FIQ, SError).
 //!
-//! Interrupts are level-triggered lines in `State.irq` that the interrupt controller (stage 5b)
-//! sets; the dispatcher calls `pendingInterrupt` between blocks and `takeInterrupt` if one is
-//! unmasked.
+//! Interrupts are level-triggered lines in `State.irq` that the interrupt controller
+//! (dev/gic.zig) sets; the dispatcher calls `pendingInterrupt` between dispatch steps and
+//! `takeInterrupt` if one is unmasked.
 
 const std = @import("std");
 const state = @import("state.zig");
@@ -60,13 +60,15 @@ fn bank(el: u8, spsel: u8) state.Reg {
     return if (el == 0 or spsel == 0) .sp_el0 else .sp_el1;
 }
 
-/// Takes an exception of `kind` to EL1, returning to `return_pc` later.
+/// Takes an exception of `kind` to EL1, returning to `return_pc` later. It clears the exclusive
+/// monitor, as an implementation may.
 pub fn enter(s: *State, kind: Kind, return_pc: u64) void {
     const offset: u64 = if (s.el == 0) 0x400 else if (s.spsel == 1) 0x200 else 0;
     s.set(.spsr_el1, pstate(s));
     s.set(.elr_el1, return_pc);
     selectSp(s, 1, 1);
     s.set(.daif, state.daif_all);
+    s.set(.excl_addr, state.excl_none);
     s.il = 0;
     s.pc = s.get(.vbar_el1) + offset + 0x80 * @as(u64, @intFromEnum(kind));
 }
@@ -125,6 +127,8 @@ pub fn eret(s: *State) void {
     const illegal = m >> 4 != 0 or el > 1 or (el == 0 and m & 1 != 0) or m & 2 != 0;
     s.set(.nzcv, spsr & 0xf000_0000);
     s.set(.daif, spsr & state.daif_all);
+    // An exception return clears the exclusive monitor (cpu/exclusive.zig).
+    s.set(.excl_addr, state.excl_none);
     if (illegal) {
         s.il = 1;
     } else {

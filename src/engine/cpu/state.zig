@@ -4,6 +4,7 @@
 //! so each vCPU worker can run its own `State` on the shared memory.
 
 const std = @import("std");
+const Timer = @import("../dev/timer.zig").Timer;
 
 /// Registers as the IR names them. X0–X30 come first, so `regs[n]` is Xn. After them come SP,
 /// NZCV and the system registers that are plain storage: the decoder lowers MRS/MSR of those to
@@ -38,6 +39,12 @@ pub const Reg = enum(u8) {
     csselr_el1,
     fpcr,
     fpsr,
+    cntkctl_el1,
+    /// The exclusive monitor (cpu/exclusive.zig): the address the last load-exclusive marked
+    /// (`excl_none` if none) and the value(s) it loaded.
+    excl_addr,
+    excl_lo,
+    excl_hi,
     /// Read-only: the vCPU's affinity (set at reset).
     mpidr_el1,
     _,
@@ -58,6 +65,9 @@ pub const daif_a = 1 << 8;
 pub const daif_i = 1 << 7;
 pub const daif_f = 1 << 6;
 pub const daif_all = daif_d | daif_a | daif_i | daif_f;
+
+/// `Reg.excl_addr` when no address is marked for exclusive access.
+pub const excl_none = std.math.maxInt(u64);
 
 /// The JIT's per-EL lookup tables in front of the TLB, filled by interpreted accesses that
 /// translate to plain RAM (vm/machine.zig): direct-mapped by VA page, they answer "is this page
@@ -105,9 +115,11 @@ pub const State = extern struct {
     il: u8 = 0,
     _pad: u8 = 0,
     /// Pending interrupt lines (bit 0 IRQ, bit 1 FIQ), raised by the interrupt controller
-    /// (stage 5b) and checked between blocks. May be written by other threads.
+    /// (dev/gic.zig) and checked between dispatch steps. May be written by other threads.
     irq: u32 = 0,
     fast_tlb: FastTlb align(64) = .{},
+    /// The generic timer and the vCPU's view of the system counter. Only the engine uses it.
+    timer: Timer = .{},
 
     pub fn get(s: *const State, r: Reg) u64 {
         return s.regs[@intFromEnum(r)];
@@ -123,6 +135,7 @@ const reset_regs = blk: {
     var r: [Reg.count]u64 = @splat(0);
     r[@intFromEnum(Reg.daif)] = daif_all;
     r[@intFromEnum(Reg.sctlr_el1)] = @import("sysreg.zig").sctlr_res1;
+    r[@intFromEnum(Reg.excl_addr)] = excl_none;
     r[@intFromEnum(Reg.mpidr_el1)] = 1 << 31;
     break :blk r;
 };

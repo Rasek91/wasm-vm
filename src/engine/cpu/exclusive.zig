@@ -1,0 +1,132 @@
+//! Load/store exclusive (LDXR/STXR and their acquire/release and pair forms) and load-acquire /
+//! store-release (LDAR/STLR), the ARMv8.0 synchronization primitives. Linux needs them even on
+//! one CPU: every atomic, spinlock and refcount is an LDXR/STXR loop.
+//!
+//! The exclusive monitor is part of the vCPU state (`Reg.excl_*`): a load-exclusive marks its
+//! address and remembers the value(s) it loaded, and lowers to plain IR (loads and `set`s), so
+//! it stays inside JIT regions. A store-exclusive ends the block and runs in the engine
+//! (`store`): it succeeds if the address is still marked and memory still holds the loaded
+//! value(s), like a compare-and-swap, and always clears the mark. CLREX, exception entry and
+//! exception return clear the mark too. Comparing values is what QEMU does as well; it makes
+//! the SMP version (stage 5c) an atomic compare-exchange on guest RAM.
+//!
+//! Ordering: one vCPU sees its own accesses in order, so acquire/release are plain accesses.
+//! Not modeled: the alignment fault of a misaligned load-exclusive or load-acquire (Linux never
+//! does one); misaligned store-exclusives do fault.
+
+const std = @import("std");
+const ir = @import("../ir/ir.zig");
+const decode = @import("a64/decode.zig");
+const state = @import("state.zig");
+const exception = @import("exception.zig");
+const machine = @import("../vm/machine.zig");
+
+/// The load/store exclusive class (insn[29:24] = 0b001000).
+const Excl = packed struct(u32) { rt: u5, rn: u5, rt2: u5, o0: bool, rs: u5, o1: bool, l: bool, o2: bool, fixed: u6, size: u2 };
+
+/// Lowers the load/store exclusive class.
+pub fn lower(b: *ir.Builder, insn: u32, pc: u64) decode.Error!void {
+    const i: Excl = @bitCast(insn);
+    if (i.fixed != 0b001000) return error.Undefined;
+    const size: ir.Size = @enumFromInt(i.size);
+    if (i.o2) {
+        // LDAR, STLR. With o0 = 0 they are LDLAR/STLLR (LORegions) and with o1 = 1 CAS: v8.1.
+        if (i.o1 or !i.o0) return error.Undefined;
+        const addr = decode.getXSp(b, i.rn);
+        if (i.l) decode.setX(b, i.rt, b.load(addr, size, false, .x)) else b.store(addr, decode.getX(b, i.rt), size);
+        return;
+    }
+    if (i.o1 and i.size < 2) return error.Undefined; // CASP (v8.1)
+    if (!i.l) {
+        b.exit = .{ .system = .{ .pc = pc, .insn = insn } };
+        return;
+    }
+    const addr = decode.getXSp(b, i.rn);
+    if (i.o1) { // LDXP, LDAXP
+        const e = pairElement(i.size);
+        const lo = b.load(addr, e, false, .x);
+        const hi = b.load(b.bin(.add, addr, b.imm(e.bytes()), .x), e, false, .x);
+        decode.setX(b, i.rt, lo);
+        decode.setX(b, i.rt2, hi);
+        b.set(.excl_lo, lo);
+        b.set(.excl_hi, hi);
+    } else { // LDXR, LDAXR
+        const v = b.load(addr, size, false, .x);
+        decode.setX(b, i.rt, v);
+        b.set(.excl_lo, v);
+    }
+    b.set(.excl_addr, addr);
+}
+
+fn pairElement(size: u2) ir.Size {
+    return if (size == 3) .b64 else .b32;
+}
+
+/// STXR, STLXR, STXP, STLXP: what `store` performs.
+pub fn isStore(insn: u32) bool {
+    return insn & 0x3fc0_0000 == 0x0800_0000 and (insn >> 21 & 1 == 0 or insn >> 31 == 1);
+}
+
+/// Performs a store-exclusive at `state.pc` (an `Exit.system` instruction).
+pub fn store(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
+    const s = cpu.state;
+    const pc = s.pc;
+    const i: Excl = @bitCast(insn);
+    const addr = if (i.rn == 31) s.get(.sp) else s.regs[i.rn];
+    const e: ir.Size = if (i.o1) pairElement(i.size) else @enumFromInt(i.size);
+    const n: usize = if (i.o1) 2 else 1;
+    if (addr % (e.bytes() * n) != 0) {
+        exception.takeAbort(s, .{ .kind = .alignment }, addr, .write, pc);
+        return null;
+    }
+    var status: u64 = 1;
+    if (s.get(.excl_addr) == addr) {
+        const expected = [2]u64{ s.get(.excl_lo), s.get(.excl_hi) };
+        const values = [2]u64{ xt(s, i.rt), xt(s, i.rt2) };
+        var same = true;
+        for (0..n) |k| {
+            const at = addr + k * e.bytes();
+            switch (m.load(cpu, at, e, false)) {
+                .ok => |v| same = same and v == expected[k],
+                .fault => |f| return abort(s, f, at, pc),
+                .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+            }
+        }
+        if (same) {
+            for (0..n) |k| {
+                const at = addr + k * e.bytes();
+                switch (m.store(cpu, at, e, values[k], false)) {
+                    .ok => {},
+                    .fault => |f| return abort(s, f, at, pc),
+                    .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+                }
+            }
+            status = 0;
+        }
+    }
+    s.set(.excl_addr, state.excl_none);
+    if (i.rs != 31) s.regs[i.rs] = status;
+    s.pc = pc + 4;
+    return null;
+}
+
+fn xt(s: *const state.State, r: u5) u64 {
+    return if (r == 31) 0 else s.regs[r];
+}
+
+fn abort(s: *state.State, f: @import("mmu.zig").Fault, va: u64, pc: u64) ?machine.Stop {
+    exception.takeAbort(s, f, va, .write, pc);
+    return null;
+}
+
+test isStore {
+    // Encodings from llvm-mc.
+    try std.testing.expect(isStore(0xc802_7c20)); // stxr w2, x0, [x1]
+    try std.testing.expect(isStore(0x8802_fc20)); // stlxr w2, w0, [x1]
+    try std.testing.expect(isStore(0x0802_7c20)); // stxrb w2, w0, [x1]
+    try std.testing.expect(isStore(0xc822_0c20)); // stxp w2, x0, x3, [x1]
+    try std.testing.expect(isStore(0x8822_8c20)); // stlxp w2, w0, w3, [x1]
+    try std.testing.expect(!isStore(0xc85f_7c20)); // ldxr x0, [x1]
+    try std.testing.expect(!isStore(0xc89f_fc20)); // stlr x0, [x1]
+    try std.testing.expect(!isStore(0x0822_7c20)); // casp (v8.1): size 0 with o1
+}

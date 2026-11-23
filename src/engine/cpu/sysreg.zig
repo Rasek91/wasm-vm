@@ -13,6 +13,7 @@ const state = @import("state.zig");
 const State = state.State;
 const Reg = state.Reg;
 const exception = @import("exception.zig");
+const timer = @import("../dev/timer.zig");
 
 /// A system register encoding: op0:op1:CRn:CRm:op2, which is exactly bits 20:5 of MRS/MSR.
 pub const Enc = u16;
@@ -45,6 +46,9 @@ pub const El0 = enum {
     uct,
     /// Reads and writes trap unless SCTLR_EL1.UMA is set.
     uma,
+    /// The counter and timer registers: CNTKCTL_EL1 decides (dev/timer.zig `el0Allowed`), so
+    /// the engine checks EL0 accesses.
+    timer,
 };
 
 pub const Info = struct {
@@ -85,11 +89,14 @@ const tcr_mask = 0x77_ffff_ffbf;
 const spsr_mask = 0xf030_03df;
 
 // The guest CPU, as the ID registers describe it: ARMv8.0-A, AArch64 only at EL0 and EL1 (no
-// EL2/EL3), FP and AdvSIMD, 4K granule only, 48-bit PA, 16-bit ASIDs, no PMU, two breakpoints
-// and watchpoints (the debug registers read as zero and ignore writes).
+// EL2/EL3), 4K granule only, 48-bit PA, 16-bit ASIDs, no PMU, two breakpoints and watchpoints
+// (the debug registers read as zero and ignore writes). No FP and AdvSIMD yet (stage 6): their
+// instructions are UNDEFINED, and Linux runs without them (no FP context to switch).
 /// Implementer 0 (software), architecture "see the ID registers", part 0x057.
 pub const midr = 0x000f_0570;
-const id_aa64pfr0 = 0x11; // EL0 and EL1 AArch64 only; FP and AdvSIMD implemented (0)
+/// EL0 and EL1 AArch64 only; FP and AdvSIMD not implemented (0xf); CSV2 and CSV3: no speculation
+/// across contexts or past faults, so Linux needs no Spectre-v2 or Meltdown (KPTI) mitigation.
+const id_aa64pfr0 = 0x1100_0000_00ff_0011;
 const id_aa64dfr0 = 0x0010_1006; // ARMv8 debug, no PMU, 2 BRPs, 2 WRPs, 1 context comparator
 const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
@@ -136,6 +143,12 @@ pub fn info(e: Enc) ?Info {
         enc(3, 0, 13, 0, 4) => .{ .storage = .{ .reg = .tpidr_el1 } },
         enc(3, 3, 13, 0, 2) => .{ .storage = .{ .reg = .tpidr_el0 }, .el0 = .rw },
         enc(3, 3, 13, 0, 3) => .{ .storage = .{ .reg = .tpidrro_el0 }, .el0 = .ro },
+        // The generic timer. CNTFRQ_EL0 is only writable at the highest EL, EL1 here; writes
+        // are ignored (the frequency is fixed).
+        timer.cntfrq => .{ .storage = .{ .constant = timer.frequency }, .el0 = .timer },
+        timer.cntkctl => .{ .storage = .{ .reg = .cntkctl_el1 }, .mask = 0x3ff },
+        timer.cntpct, timer.cntvct => .{ .storage = .special, .write = false, .el0 = .timer },
+        timer.cntp_tval, timer.cntp_ctl, timer.cntp_cval, timer.cntv_tval, timer.cntv_ctl, timer.cntv_cval => .{ .storage = .special, .el0 = .timer, .engine_write = true },
         enc(3, 3, 0, 0, 1) => .{ .storage = .{ .constant = ctr }, .write = false, .el0 = .uct },
         enc(3, 3, 0, 0, 7) => .{ .storage = .{ .constant = dczid }, .write = false, .el0 = .ro },
         enc(3, 1, 0, 0, 0) => .{ .storage = .special, .write = false }, // CCSIDR
@@ -196,6 +209,7 @@ pub fn check(i: Info, is_write: bool, el: u8, sctlr: u64) Error!void {
         .ro => if (is_write) return error.Undefined,
         .uct => if (sctlr & sctlr_uct == 0) return error.Trap,
         .uma => if (sctlr & sctlr_uma == 0) return error.Trap,
+        .timer => {},
     }
 }
 
@@ -213,7 +227,7 @@ pub fn read(s: *const State, e: Enc, i: Info) Error!u64 {
                 break :blk @as(u64, lines & 1) << 7 | @as(u64, lines >> 1 & 1) << 6;
             },
             enc(3, 1, 0, 0, 0) => if (s.get(.csselr_el1) >> 1 == 0) ccsidr else 0,
-            else => unreachable,
+            else => timer.read(s, e),
         },
     };
 }
@@ -223,6 +237,8 @@ pub const Effect = enum {
     none,
     /// The translation regime changed (SCTLR, TCR, TTBRs): drop the fast TLB.
     regime,
+    /// A timer changed: update its interrupt line and the deadline.
+    timer,
 };
 
 /// Performs MSR. The access must have passed `check`.
@@ -241,7 +257,10 @@ pub fn write(s: *State, e: Enc, i: Info, v: u64) Error!Effect {
                 s.set(.sp_el0, v);
             },
             enc(3, 0, 4, 2, 0) => exception.selectSp(s, @intCast(s.el), @intCast(v & 1)),
-            else => unreachable,
+            else => {
+                timer.write(s, e, v);
+                return .timer;
+            },
         },
     }
     return .none;

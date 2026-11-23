@@ -6,6 +6,7 @@ const serve = @import("serve.zig");
 const usage =
     \\usage: wasm-vm --version
     \\       wasm-vm serve [--root <dir>] [--addr <ip>] [--port <port>] [--bare <file.elf>]
+    \\                     [--kernel <file>] [--initrd <file>]
     \\
 ;
 

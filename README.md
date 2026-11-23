@@ -2,19 +2,29 @@
 Run virtual machines in your browser.
 
 ## Run
+Boot an arm64 Linux kernel (an `Image`, `Image.gz` or EFI zboot `vmlinuz`, e.g. Alpine's
+`netboot/vmlinuz-virt`; the stage 5b tests used Linux 6.18 from Alpine v3.24):
+```sh
+zig build && zig-out/bin/wasm-vm serve --kernel vmlinuz-virt [--initrd initramfs]
+```
+or a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
 ```
 The bare test programs in `test/bare` are installed in `zig-out/bare`: `mmu.elf`, `faults.elf`
-and `tlb.elf` exercise exceptions, EL0 and the MMU, `bench.elf` and `benchmmu.elf` measure
-speed with the MMU off and on.
+and `tlb.elf` exercise exceptions, EL0 and the MMU, `excl.elf`, `gic.elf` and `timer.elf` the
+exclusives, the GIC and the timers, `boot.img` boots like a kernel and tests the boot protocol
+and PSCI, and `bench.elf` and `benchmmu.elf` measure speed with the MMU off and on.
 Then open http://localhost:8080. Options:
 
+- `?kernel=<url>`, `?initrd=<url>`, `?append=<command line>` (default
+  `console=ttyAMA0 earlycon`), or `?bare=<url>`: what to run instead of what `serve` provides
+- `?ram=<MiB>`: guest RAM (default 256)
 - `?mem=64`: the Memory64 engine
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
   divergence
-- `?threshold=<n>`: interpreted runs before a block is compiled (default 32)
+- `?threshold=<n>`: interpreted runs before a block is compiled (default 512)
 
 ## Test
 ```sh

@@ -1,9 +1,10 @@
 // The JIT's host side: the engine's funcref table and `jit_compile`, which turns the wasm module
 // the engine emitted into a function in that table.
 //
-// Every JIT module imports the shared memory and the table (`e.m`, `e.t`) and places its one
-// function at the slot the engine chose with an active element segment, so instantiating it is
-// all there is to do. Compilation is synchronous: the vCPU worker may block, and for small
+// Every JIT module imports the shared memory (`e.m`) and exports its one function (`f`), which
+// goes into the table slot the engine chose. (An active element segment would need the table as
+// an import, and V8 keeps every instance that imports a table alive with it: a leak, and
+// instantiation gets slower with every module.) Compilation is synchronous: the vCPU worker may block, and for small
 // modules `new WebAssembly.Module` beats the async API (stage 1 spike). V8 compiles the function
 // lazily on its first call.
 //
@@ -59,7 +60,8 @@ export class Jit {
       }
       // slice(): copy the bytes out of the shared memory.
       const bytes = new Uint8Array(this.memory.buffer, ptr, len).slice();
-      new WebAssembly.Instance(new WebAssembly.Module(bytes), { e: { m: this.memory, t: this.table } });
+      const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { e: { m: this.memory } });
+      this.table.set(this.index(index), instance.exports.f);
       this.modules++;
       return 1;
     } catch (e) {

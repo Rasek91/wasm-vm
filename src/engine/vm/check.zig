@@ -6,6 +6,11 @@
 //! match: the registers, PC and instruction count, the PL011 output, and the RAM pages the
 //! reference wrote. All of RAM is compared every `full_compare_insns` instructions and at
 //! every stop, which catches stray JIT writes too.
+//!
+//! The reference machine has its own devices (GIC, PL011), which see the same accesses, and
+//! its own copy of the vCPU's timers and counter, synced to the same host time; the counter is
+//! a function of the instruction count between syncs (dev/timer.zig), so both sides see the
+//! same time and take the same interrupts at the same instructions.
 
 const std = @import("std");
 const machine = @import("machine.zig");
@@ -39,16 +44,20 @@ pub const Check = struct {
     pub fn init(c: *Check, ram: []u8, code_pages: []u8, real_uart: *std.Io.Writer) void {
         c.uart_out = .fixed(&c.uart_buffer);
         c.machine.init(ram, code_pages, &c.uart_out);
+        c.state = .{};
+        c.machine.attach(&c.state);
         c.log = .{};
         c.machine.bus.log = &c.log;
         c.real_uart = real_uart;
         c.report = .fixed(&c.report_buffer);
     }
 
-    /// Starts over from the vCPU's current state and RAM.
+    /// Starts over from the vCPU's current state, RAM and devices.
     pub fn reset(c: *Check, m: *const Machine, s: *const State) void {
         @memcpy(c.machine.bus.ram, m.bus.ram);
         @memset(c.machine.code.pages, 0);
+        c.machine.copyDevices(m);
+        c.machine.psci = m.psci;
         c.state = s.*;
         c.cache.reset();
         c.tlb = .{};
@@ -66,6 +75,15 @@ pub const Check = struct {
     /// Drops the reference's PL011 output (when the vCPU's was drained).
     pub fn takeUart(c: *Check) void {
         c.uart_out.end = 0;
+    }
+
+    /// Syncs the reference's counter to the host time, as the vCPU's.
+    pub fn syncTime(c: *Check, now: u64) void {
+        c.machine.syncTime(c.vcpu(), now);
+    }
+
+    fn vcpu(c: *Check) machine.Vcpu {
+        return .{ .state = &c.state, .cache = &c.cache, .tlb = &c.tlb };
     }
 
     /// Runs like `Machine.run`, comparing after every step.
@@ -97,7 +115,9 @@ pub const Check = struct {
     /// may have done that last).
     fn follow(c: *Check, target: u64, pc: u64) void {
         const s = &c.state;
-        const cpu: machine.Vcpu = .{ .state = s, .cache = &c.cache, .tlb = &c.tlb };
+        const cpu = c.vcpu();
+        // The vCPU's step started with this too.
+        c.machine.poll(cpu);
         var idle: u32 = 0;
         while (s.insns < target or (s.insns == target and s.pc != pc)) {
             const before = s.insns;
