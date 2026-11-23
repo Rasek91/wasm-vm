@@ -31,8 +31,8 @@ pub const max_region_blocks = 64;
 pub const max_region_ops = 8192;
 pub const max_module_bytes = 256 << 10;
 
-/// The region function as the engine calls it: `(state, limit, entry) -> emit.Exit`.
-const RegionFn = *const fn (state: *State, limit: u64, entry: u32) callconv(.c) u32;
+/// The region function as the engine calls it: `(state, entry) -> emit.Exit`.
+const RegionFn = *const fn (state: *State, entry: u32) callconv(.c) u32;
 
 /// Counters for the page's status line.
 pub const Stats = struct {
@@ -73,12 +73,12 @@ pub const Jit = struct {
     }
 
     /// Runs region `region` from its block `entry` until it leaves or `state.insns` reaches
-    /// `limit` at a back edge.
-    pub fn call(jit: *Jit, region: u16, entry: u16, state: *State, limit: u64) emit.Exit {
+    /// `state.limit` at a back edge.
+    pub fn call(jit: *Jit, region: u16, entry: u16, state: *State) emit.Exit {
         if (!is_wasm) unreachable; // the host tests never install a region
         const f: RegionFn = @ptrFromInt(jit.table_base + @as(usize, region));
         const before = state.insns;
-        const exit: emit.Exit = @enumFromInt(f(state, limit, entry));
+        const exit: emit.Exit = @enumFromInt(f(state, entry));
         jit.stats.insns += state.insns - before;
         if (exit == .slow) jit.stats.slow += 1;
         return exit;
@@ -152,10 +152,10 @@ pub const Jit = struct {
         const addr = jit.layout(m).addrType();
         w.bytes("\x00asm\x01\x00\x00\x00");
 
-        // Types: (func (param addr i64 i32) (result i32))
+        // Types: (func (param addr i32) (result i32))
         w.byte(1);
         var at = w.reserve();
-        w.bytes(&.{ 1, 0x60, 3, @intFromEnum(addr), @intFromEnum(emit.ValType.i64), @intFromEnum(emit.ValType.i32), 1, @intFromEnum(emit.ValType.i32) });
+        w.bytes(&.{ 1, 0x60, 2, @intFromEnum(addr), @intFromEnum(emit.ValType.i32), 1, @intFromEnum(emit.ValType.i32) });
         w.patch(at);
 
         // Imports: e.m, the shared memory (limits: max | shared | memory64).

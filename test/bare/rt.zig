@@ -2,7 +2,9 @@
 //! tlb.zig, excl.zig, gic.zig, timer.zig): startup, the exception vectors, the PL011, the
 //! GICv2, system register access and page tables.
 //!
-//! `_start` passes X0-X3 on to `main` (boot.zig reads its boot arguments there).
+//! `_start` passes X0-X3 on to `main` (boot.zig reads its boot arguments there). Other vCPUs
+//! start at `secondary_entry` (PSCI CPU_ON, `cpuOn`) with their stack top as the context ID, and
+//! call the root file's `pub fn secondary() void`.
 //!
 //! The vectors save the interrupted context in a `Frame` on the EL1 stack and call the root
 //! file's `pub fn exception(f: *Frame, vector: u64) void` with the vector index (0–15: current
@@ -31,6 +33,14 @@ comptime {
         \\   msr vbar_el1, x9
         \\   bl main
         \\ 1: b 1b
+        \\
+        \\ .global secondary_entry
+        \\ secondary_entry:
+        \\   mov sp, x0
+        \\   ldr x9, =vectors
+        \\   msr vbar_el1, x9
+        \\   bl rt_secondary
+        \\ 2: b 2b
         \\
         \\ .section .text.vectors, "ax"
         \\ .balign 2048
@@ -123,6 +133,10 @@ comptime {
 
 export fn rt_exception(f: *Frame, vector: u64) callconv(.c) void {
     root.exception(f, vector);
+}
+
+export fn rt_secondary() callconv(.c) void {
+    if (@hasDecl(root, "secondary")) root.secondary();
 }
 
 // Exception classes.
@@ -227,6 +241,50 @@ pub inline fn disableIrqs() void {
 
 pub inline fn wfi() void {
     asm volatile ("wfi" ::: .{ .memory = true });
+}
+
+pub inline fn dmb() void {
+    asm volatile ("dmb ish" ::: .{ .memory = true });
+}
+
+// SMP: PSCI over HVC (the engine has PSCI for bare programs when there is more than one vCPU).
+
+pub const psci_cpu_off = 0x8400_0002;
+pub const psci_cpu_on = 0xc400_0003;
+pub const psci_affinity_info = 0xc400_0004;
+pub const psci_system_off = 0x8400_0008;
+pub const psci_success = 0;
+pub const psci_invalid_parameters = -2;
+pub const psci_already_on = -4;
+pub const psci_on_pending = -5;
+pub const affinity_on = 0;
+pub const affinity_off = 1;
+
+pub fn psci(function: u64, a1: u64, a2: u64, a3: u64) i64 {
+    return asm volatile ("hvc #0"
+        : [ret] "={x0}" (-> i64),
+        : [f] "{x0}" (function),
+          [a1] "{x1}" (a1),
+          [a2] "{x2}" (a2),
+          [a3] "{x3}" (a3),
+        : .{ .memory = true });
+}
+
+extern fn secondary_entry() void;
+
+/// Starts vCPU `cpu` at the root file's `secondary` on the stack that ends at `stack_top`.
+pub fn cpuOn(cpu: u64, stack_top: u64) i64 {
+    return psci(psci_cpu_on, cpu, @intFromPtr(&secondary_entry), stack_top);
+}
+
+/// This vCPU's number (MPIDR_EL1.Aff0).
+pub fn cpuIndex() u32 {
+    return @truncate(read("mpidr_el1") & 0xff);
+}
+
+/// The number of vCPUs (GICD_TYPER.CPUNumber + 1).
+pub fn cpuCount() u32 {
+    return (gicd(gicd_typer).* >> 5 & 7) + 1;
 }
 
 // The GICv2: distributor and CPU interface registers (32-bit, by byte offset).

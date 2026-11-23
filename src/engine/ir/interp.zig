@@ -7,6 +7,7 @@ const machine = @import("../vm/machine.zig");
 const exception = @import("../cpu/exception.zig");
 const mmu = @import("../cpu/mmu.zig");
 const lower_sys = @import("../cpu/a64/lower_sys.zig");
+const smp = @import("../cpu/smp.zig");
 
 /// Executes one block on the vCPU and sets `state.pc` to its successor, or to the exception
 /// vector if an instruction took an exception (the instructions before it have been executed,
@@ -105,6 +106,10 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                     .fault => |f| return abort(block, state, o.insn, v[o.addr], f, .write),
                     .bus_error => |pa| return busError(block, state, o.insn, pa),
                 }
+                break :blk 0;
+            },
+            .fence => blk: {
+                smp.fence();
                 break :blk 0;
             },
         };

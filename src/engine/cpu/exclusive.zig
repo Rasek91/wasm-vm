@@ -6,11 +6,17 @@
 //! address and remembers the value(s) it loaded, and lowers to plain IR (loads and `set`s), so
 //! it stays inside JIT regions. A store-exclusive ends the block and runs in the engine
 //! (`store`): it succeeds if the address is still marked and memory still holds the loaded
-//! value(s), like a compare-and-swap, and always clears the mark. CLREX, exception entry and
-//! exception return clear the mark too. Comparing values is what QEMU does as well; it makes
-//! the SMP version (stage 5c) an atomic compare-exchange on guest RAM.
+//! value(s), and always clears the mark. CLREX, exception entry and exception return clear the
+//! mark too. Comparing values is what QEMU does as well (it can't see an A-B-A change, which
+//! LDXR/STXR loops don't care about). On RAM the compare and the store are one atomic
+//! compare-exchange (vm/machine.zig `storeExclusive`), which acts as the global monitor between
+//! vCPUs: of several vCPUs racing on one location exactly one succeeds. A pair of 64-bit
+//! registers is compared and stored under a machine-wide lock instead (wasm has no 128-bit
+//! atomics), which is atomic against other store-exclusive pairs.
 //!
-//! Ordering: one vCPU sees its own accesses in order, so acquire/release are plain accesses.
+//! Ordering: LDAR, LDAXR and LDAXP are followed by a fence, STLR has one before and after it,
+//! and the compare-exchange is a full barrier itself, so acquire and release (RCsc) hold
+//! between vCPUs whatever the host's memory model.
 //! Not modeled: the alignment fault of a misaligned load-exclusive or load-acquire (Linux never
 //! does one); misaligned store-exclusives do fault.
 
@@ -33,7 +39,14 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64) decode.Error!void {
         // LDAR, STLR. With o0 = 0 they are LDLAR/STLLR (LORegions) and with o1 = 1 CAS: v8.1.
         if (i.o1 or !i.o0) return error.Undefined;
         const addr = decode.getXSp(b, i.rn);
-        if (i.l) decode.setX(b, i.rt, b.load(addr, size, false, .x)) else b.store(addr, decode.getX(b, i.rt), size);
+        if (i.l) {
+            decode.setX(b, i.rt, b.load(addr, size, false, .x));
+            b.fence();
+        } else {
+            b.fence();
+            b.store(addr, decode.getX(b, i.rt), size);
+            b.fence();
+        }
         return;
     }
     if (i.o1 and i.size < 2) return error.Undefined; // CASP (v8.1)
@@ -56,6 +69,7 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64) decode.Error!void {
         b.set(.excl_lo, v);
     }
     b.set(.excl_addr, addr);
+    if (i.o0) b.fence(); // LDAXR, LDAXP
 }
 
 fn pairElement(size: u2) ir.Size {
@@ -83,25 +97,32 @@ pub fn store(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
     if (s.get(.excl_addr) == addr) {
         const expected = [2]u64{ s.get(.excl_lo), s.get(.excl_hi) };
         const values = [2]u64{ xt(s, i.rt), xt(s, i.rt2) };
-        var same = true;
-        for (0..n) |k| {
-            const at = addr + k * e.bytes();
-            switch (m.load(cpu, at, e, false)) {
-                .ok => |v| same = same and v == expected[k],
-                .fault => |f| return abort(s, f, at, pc),
-                .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
-            }
-        }
-        if (same) {
-            for (0..n) |k| {
-                const at = addr + k * e.bytes();
-                switch (m.store(cpu, at, e, values[k], false)) {
-                    .ok => {},
-                    .fault => |f| return abort(s, f, at, pc),
-                    .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+        switch (m.storeExclusive(cpu, addr, e, @intCast(n), expected, values)) {
+            .stored => |stored| status = @intFromBool(!stored),
+            .fault => |f| return abort(s, f, addr, pc),
+            .not_ram => {
+                // A device: no atomicity to be had, compare and store.
+                var same = true;
+                for (0..n) |k| {
+                    const at = addr + k * e.bytes();
+                    switch (m.load(cpu, at, e, false)) {
+                        .ok => |v| same = same and v == expected[k],
+                        .fault => |f| return abort(s, f, at, pc),
+                        .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+                    }
                 }
-            }
-            status = 0;
+                if (same) {
+                    for (0..n) |k| {
+                        const at = addr + k * e.bytes();
+                        switch (m.store(cpu, at, e, values[k], false)) {
+                            .ok => {},
+                            .fault => |f| return abort(s, f, at, pc),
+                            .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
+                        }
+                    }
+                    status = 0;
+                }
+            },
         }
     }
     s.set(.excl_addr, state.excl_none);

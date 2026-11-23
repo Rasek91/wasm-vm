@@ -2,11 +2,17 @@
 //! PL011, and the run loop that ties decoder, block cache, interpreter and JIT together, with
 //! the MMU, exceptions, interrupts and the generic timer in between.
 //!
-//! Sharing: a `Machine` is set up once; while vCPUs run, only its devices and the code map
-//! change. Everything else a vCPU mutates is in its `Vcpu` (the timers are in its `State`).
-//! Devices are responsible for their own synchronization (one vCPU so far: stage 5c adds a lock
-//! to the GIC). The code map is machine-wide but only written by the single vCPU so far (stage
-//! 5c makes it shared).
+//! Sharing: a `Machine` is set up once and shared by all vCPUs, each run by its own worker
+//! (thread) on the shared memory. Everything a vCPU mutates by itself is in its `Vcpu` (the
+//! timers are in its `State`). What vCPUs share:
+//! - RAM: plain accesses, single-copy atomic when aligned; store-exclusives are atomic
+//!   compare-exchanges (cpu/exclusive.zig); DMB/DSB and acquire/release are fences.
+//! - The devices: every MMIO access, and every change of an interrupt line, holds the bus's
+//!   device lock.
+//! - The code map: a write to a page with translated code queues the invalidation of that page
+//!   for every vCPU (`Mailbox.postCode`); each drops its blocks before its next dispatch step.
+//! - Each vCPU's `Mailbox` (cpu/smp.zig): PSCI power state, TLB maintenance broadcast by
+//!   TLBI ...IS, kicks and wakeups. A vCPU handles its mailbox before every dispatch step.
 //!
 //! Interrupts and time: before every dispatch step the vCPU's timers are brought up to date if
 //! their deadline (an instruction count, dev/timer.zig) has passed, and a pending, unmasked
@@ -36,6 +42,8 @@ const gic = @import("../dev/gic.zig");
 const Gic = gic.Gic;
 const timer = @import("../dev/timer.zig");
 const elf = @import("../boot/elf.zig");
+const smp = @import("../cpu/smp.zig");
+const psci = @import("../dev/psci.zig");
 
 /// Guest-physical memory map (QEMU-virt-like).
 pub const gic_dist_base: u64 = 0x0800_0000;
@@ -63,42 +71,36 @@ pub fn cpuIndexOf(s: *const State) u32 {
 pub const page_size = 1 << block_cache.page_shift;
 
 /// Which RAM pages hold translated code, so that writes to them (self-modifying code, or a page
-/// reused for new code) can drop the stale translations.
+/// reused for new code) can drop the stale translations, on every vCPU.
 pub const CodeMap = struct {
-    /// One byte per 4 KiB page of RAM: 1 if a block was translated from it. JIT code checks it
-    /// before every store (jit/emit.zig), so only `0` and `1` are allowed.
+    /// One byte per 4 KiB page of RAM: 1 if a vCPU may have translated a block from it. JIT
+    /// code checks it before every store (jit/emit.zig), so only `0` and `1` are allowed.
     pages: []u8,
-    /// Guest page numbers of code pages written since the last `invalidate`.
-    dirty: [max_dirty]u64 = undefined,
-    n_dirty: u32 = 0,
-    /// More code pages were written than `dirty` holds: drop all translations.
-    overflow: bool = false,
-
-    const max_dirty = 8;
+    /// Who gets told about writes to code pages.
+    cpus: []smp.Mailbox = &.{},
 
     /// The size of `pages` for `ram_len` bytes of RAM.
     pub fn len(ram_len: usize) usize {
         return std.math.divCeil(usize, ram_len, page_size) catch unreachable;
     }
 
+    /// Marks the page before its code is read, so a write after the read is noticed.
     pub fn markCode(m: *CodeMap, ram_offset: u64) void {
-        m.pages[@intCast(ram_offset >> block_cache.page_shift)] = 1;
+        const p = &m.pages[@intCast(ram_offset >> block_cache.page_shift)];
+        if (@atomicLoad(u8, p, .monotonic) == 0) @atomicStore(u8, p, 1, .seq_cst);
     }
 
-    /// Records a write of `n` bytes at `ram_offset`. A code page is unmarked right away and
-    /// remembered until the vCPU drops its blocks after the current block.
+    /// Records a write of `n` bytes at `ram_offset` (after it happened). A code page is
+    /// unmarked and every vCPU is told to drop its blocks of it, the writer after the current
+    /// block, the others before their next.
     fn noteWrite(m: *CodeMap, ram_offset: u64, n: u8) void {
         const first = ram_offset >> block_cache.page_shift;
         const last = (ram_offset + n - 1) >> block_cache.page_shift;
         for (@intCast(first)..@intCast(last + 1)) |page| {
-            if (m.pages[page] == 0) continue;
-            m.pages[page] = 0;
-            if (m.n_dirty == max_dirty) {
-                m.overflow = true;
-            } else {
-                m.dirty[m.n_dirty] = (ram_base >> block_cache.page_shift) + page;
-                m.n_dirty += 1;
-            }
+            if (@atomicLoad(u8, &m.pages[page], .seq_cst) == 0) continue;
+            // One writer wins and tells everybody.
+            if (@cmpxchgStrong(u8, &m.pages[page], 1, 0, .seq_cst, .seq_cst) != null) continue;
+            for (m.cpus) |*c| c.postCode((ram_base >> block_cache.page_shift) + page);
         }
     }
 };
@@ -137,9 +139,11 @@ pub const Bus = struct {
     code: *CodeMap,
     /// Check mode records the reference interpreter's RAM writes here.
     log: ?*PageLog = null,
+    /// Held for every device access (and by everything else that changes device state).
+    lock: smp.Lock = .{},
 
     /// Reads `size` bytes (little-endian) for vCPU `cpu`, or null if nothing is mapped there.
-    pub fn read(bus: *const Bus, addr: u64, size: ir.Size, cpu: u32) ?u64 {
+    pub fn read(bus: *Bus, addr: u64, size: ir.Size, cpu: u32) ?u64 {
         if (bus.ramBytes(addr, size.bytes())) |p| return switch (size) {
             .b8 => p[0],
             .b16 => std.mem.readInt(u16, p[0..2], .little),
@@ -147,24 +151,61 @@ pub const Bus = struct {
             .b64 => std.mem.readInt(u64, p[0..8], .little),
         };
         const dev = bus.device(addr, size) orelse return null;
+        bus.lock.acquire();
+        defer bus.lock.release();
         return dev.read(dev.ctx, cpu, addr - dev.base, size);
     }
 
     /// Writes the low `size` bytes of `value` for vCPU `cpu`; false if nothing is mapped there.
-    pub fn write(bus: *const Bus, addr: u64, size: ir.Size, value: u64, cpu: u32) bool {
+    pub fn write(bus: *Bus, addr: u64, size: ir.Size, value: u64, cpu: u32) bool {
         if (bus.ramBytes(addr, size.bytes())) |p| {
-            bus.code.noteWrite(addr - ram_base, size.bytes());
-            if (bus.log) |log| log.note(addr - ram_base, size.bytes());
             switch (size) {
                 .b8 => p[0] = @truncate(value),
                 .b16 => std.mem.writeInt(u16, p[0..2], @truncate(value), .little),
                 .b32 => std.mem.writeInt(u32, p[0..4], @truncate(value), .little),
                 .b64 => std.mem.writeInt(u64, p[0..8], value, .little),
             }
+            bus.noteWrite(addr, size.bytes());
             return true;
         }
         const dev = bus.device(addr, size) orelse return false;
+        bus.lock.acquire();
+        defer bus.lock.release();
         dev.write(dev.ctx, cpu, addr - dev.base, size, value);
+        return true;
+    }
+
+    fn noteWrite(bus: *const Bus, addr: u64, n: u8) void {
+        bus.code.noteWrite(addr - ram_base, n);
+        if (bus.log) |log| log.note(addr - ram_base, n);
+    }
+
+    /// Atomically replaces the `size` bytes at the aligned RAM address `addr` with `new` if they
+    /// hold `expected`; whether it did. Null if `addr` is not RAM.
+    pub fn compareExchange(bus: *Bus, addr: u64, size: ir.Size, expected: u64, new: u64) ?bool {
+        const p = bus.ramBytes(addr, size.bytes()) orelse return null;
+        const swapped = switch (size) {
+            .b64 => smp.cmpxchg64(@ptrCast(@alignCast(p)), expected, new),
+            inline else => |z| blk: {
+                const T = std.meta.Int(.unsigned, z.bits());
+                const ptr: *T = @ptrCast(@alignCast(p));
+                break :blk @cmpxchgStrong(T, ptr, @truncate(expected), @truncate(new), .seq_cst, .seq_cst) == null;
+            },
+        };
+        if (swapped) bus.noteWrite(addr, size.bytes());
+        return swapped;
+    }
+
+    /// An aligned atomic RAM load (null if not RAM) and store (false if not RAM).
+    pub fn loadAtomic(bus: *const Bus, addr: u64) ?u64 {
+        const p = bus.ramBytes(addr, 8) orelse return null;
+        return smp.load64(@ptrCast(@alignCast(p)));
+    }
+
+    pub fn storeAtomic(bus: *Bus, addr: u64, value: u64) bool {
+        const p = bus.ramBytes(addr, 8) orelse return false;
+        smp.store64(@ptrCast(@alignCast(p)), value);
+        bus.noteWrite(addr, 8);
         return true;
     }
 
@@ -259,48 +300,72 @@ pub const Machine = struct {
     uart: Pl011,
     devices: [3]Device,
     code: CodeMap,
-    /// HVC #0 at EL1 calls PSCI (dev/psci.zig). Off for bare ELF programs, where HVC is
-    /// UNDEFINED (no EL2), on for Linux.
+    /// HVC #0 at EL1 calls PSCI (dev/psci.zig). On for Linux; for bare ELF programs only with
+    /// more than one vCPU (so they can start the others), else HVC is UNDEFINED (no EL2).
     psci: bool,
     /// vCPUs on the board (MPIDR Aff0 0 to n_cpus - 1).
     n_cpus: u32,
+    /// What each vCPU is told by the others (cpu/smp.zig).
+    cpus: [smp.max_cpus]smp.Mailbox,
+    /// Nonzero once SYSTEM_OFF (1) or SYSTEM_RESET (2) stopped the whole machine.
+    halted: u32,
+    /// Serializes store-exclusive pairs of 64-bit registers (wasm has no 128-bit atomics).
+    pair_lock: smp.Lock,
 
-    /// Sets up the machine in place (the bus and devices point into `m`, so it must not move
-    /// afterwards). `code_pages` needs `CodeMap.len(ram.len)` bytes. vCPUs `attach` their
-    /// interrupt input.
-    pub fn init(m: *Machine, ram: []u8, code_pages: []u8, uart_out: *std.Io.Writer) void {
+    /// Sets up the machine with `n_cpus` vCPUs in place (the bus and devices point into `m`, so
+    /// it must not move afterwards). `code_pages` needs `CodeMap.len(ram.len)` bytes. vCPUs
+    /// `attach` their state.
+    pub fn init(m: *Machine, ram: []u8, code_pages: []u8, uart_out: *std.Io.Writer, n_cpus: u32) void {
         std.debug.assert(code_pages.len >= CodeMap.len(ram.len));
+        std.debug.assert(n_cpus >= 1 and n_cpus <= smp.max_cpus);
         @memset(code_pages, 0);
-        m.n_cpus = 1;
-        m.gic = .{ .n_cpus = @intCast(m.n_cpus) };
+        m.n_cpus = n_cpus;
+        m.gic = .{ .n_cpus = @intCast(n_cpus), .wake = .{ .ctx = m, .f = wakeCpu } };
         m.uart = .{ .out = uart_out, .gic = &m.gic, .irq = pl011_irq };
         m.devices = .{
             .{ .base = gic_dist_base, .size = gic.dist_size, .ctx = &m.gic, .read = distRead, .write = distWrite },
             .{ .base = gic_cpu_base, .size = gic.cpu_size, .ctx = &m.gic, .read = cpuRead, .write = cpuWrite },
             m.uart.device(pl011_base),
         };
-        m.code = .{ .pages = code_pages };
+        m.cpus = @splat(.{});
+        m.code = .{ .pages = code_pages, .cpus = m.cpus[0..n_cpus] };
         m.bus = .{ .ram = ram, .devices = &m.devices, .code = &m.code };
         m.psci = false;
+        m.pair_lock = .{};
+        m.resetCpus();
     }
 
-    /// Connects the vCPU with state `s` (by its MPIDR) to the GIC.
+    /// Connects the vCPU with state `s` (by its MPIDR) to the GIC and its mailbox.
     pub fn attach(m: *Machine, s: *State) void {
-        m.gic.attach(cpuIndexOf(s), &s.irq);
+        const index = cpuIndexOf(s);
+        m.cpus[index].state = s;
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        m.gic.attach(index, &s.irq);
     }
 
     /// Puts the devices back into their reset state.
     pub fn resetDevices(m: *Machine) void {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
         m.gic.reset();
         m.uart.reset();
+    }
+
+    /// vCPU 0 on, the others off, nothing queued, not halted.
+    pub fn resetCpus(m: *Machine) void {
+        for (&m.cpus, 0..) |*c, i| c.reset(if (i == 0) .on else .off);
+        @atomicStore(u32, &m.halted, 0, .seq_cst);
     }
 
     /// Copies the state of `other`'s devices (check mode's reference machine), keeping this
     /// machine's own connections.
     pub fn copyDevices(m: *Machine, other: *const Machine) void {
         const outputs = m.gic.outputs;
+        const wake = m.gic.wake;
         m.gic = other.gic;
         m.gic.outputs = outputs;
+        m.gic.wake = wake;
         m.uart.regs = other.uart.regs;
         m.gic.update();
     }
@@ -309,6 +374,15 @@ pub const Machine = struct {
     pub fn cpuIndex(m: *const Machine, mpidr: u64) ?u32 {
         if (mpidr & 0xff_00ff_ff00 != 0 or mpidr & 0xff >= m.n_cpus) return null;
         return @intCast(mpidr & 0xff);
+    }
+
+    pub fn mailbox(m: *Machine, s: *const State) *smp.Mailbox {
+        return &m.cpus[cpuIndexOf(s)];
+    }
+
+    fn wakeCpu(ctx: *anyopaque, cpu: u32) void {
+        const m: *Machine = @ptrCast(@alignCast(ctx));
+        m.cpus[cpu].kick(smp.event_irq, true);
     }
 
     fn distRead(ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size) u64 {
@@ -343,8 +417,10 @@ pub const Machine = struct {
     pub fn updateTimers(m: *Machine, cpu: Vcpu) void {
         const s = cpu.state;
         const index = cpuIndexOf(s);
+        m.bus.lock.acquire();
         m.gic.setLevel(index, timer.ppi_phys, timer.level(s, .phys));
         m.gic.setLevel(index, timer.ppi_virt, timer.level(s, .virt));
+        m.bus.lock.release();
         s.timer.deadline = timer.deadline(s);
     }
 
@@ -360,6 +436,188 @@ pub const Machine = struct {
         return elf.load(m.bus.ram, ram_base, image);
     }
 
+    // The vCPU's side of SMP: run slices, its mailbox, PSCI.
+
+    /// Starts a run slice of the vCPU at host time `now` (its worker is about to run it).
+    /// Returns a stop instead if it can't run: the machine halted, or the vCPU is off (`idle`:
+    /// its worker sleeps until CPU_ON). Call `leave` after the slice either way.
+    pub fn enter(m: *Machine, cpu: Vcpu, now: u64) ?Stop {
+        const mb = m.mailbox(cpu.state);
+        @atomicStore(u32, &mb.wake, 0, .seq_cst);
+        @atomicStore(u32, &mb.running, 1, .seq_cst);
+        if (m.haltStop()) |stop| return stop;
+        switch (@atomicLoad(smp.Power, &mb.power, .seq_cst)) {
+            .off => return .idle,
+            .pending => m.powerOn(cpu),
+            .on => {},
+        }
+        // Catch up with what happened while the vCPU didn't run.
+        if (m.handleEvents(cpu)) |stop| return stop;
+        m.syncTime(cpu, now);
+        return null;
+    }
+
+    /// Ends a run slice: the vCPU doesn't execute guest code until the next `enter`.
+    pub fn leave(m: *Machine, cpu: Vcpu) void {
+        @atomicStore(u32, &m.mailbox(cpu.state).running, 0, .seq_cst);
+    }
+
+    fn haltStop(m: *const Machine) ?Stop {
+        return switch (@atomicLoad(u32, &m.halted, .seq_cst)) {
+            0 => null,
+            1 => .poweroff,
+            else => .reset,
+        };
+    }
+
+    /// Stops every vCPU with `stop` (`poweroff` or `reset`).
+    pub fn halt(m: *Machine, stop: Stop) void {
+        const code: u32 = if (stop == .poweroff) 1 else 2;
+        _ = @cmpxchgStrong(u32, &m.halted, 0, code, .seq_cst, .seq_cst);
+        for (m.cpus[0..m.n_cpus]) |*c| c.kick(smp.event_halt, true);
+    }
+
+    /// Handles what other vCPUs asked of this one: invalidations, and the machine's halt.
+    pub fn handleEvents(m: *Machine, cpu: Vcpu) ?Stop {
+        const mb = m.mailbox(cpu.state);
+        const events = @atomicRmw(u32, &mb.events, .Xchg, 0, .seq_cst);
+        if (events & smp.event_halt != 0) if (m.haltStop()) |stop| return stop;
+        m.catchUp(cpu);
+        return null;
+    }
+
+    pub fn eventsPending(m: *Machine, cpu: Vcpu) bool {
+        return @atomicLoad(u32, &m.mailbox(cpu.state).events, .seq_cst) != 0;
+    }
+
+    /// Does the queued invalidations: TLB maintenance broadcast by other vCPUs, and the blocks
+    /// of code pages that were written (also by this vCPU).
+    pub fn catchUp(m: *Machine, cpu: Vcpu) void {
+        const mb = m.mailbox(cpu.state);
+        const work = mb.take();
+        if (work.empty()) return;
+        if (work.flush_all) {
+            flush(cpu, .all);
+        } else for (work.flushes[0..work.n_flushes]) |what| flush(cpu, what);
+        if (work.code_all) {
+            cpu.cache.reset();
+        } else for (work.code[0..work.n_code]) |page| cpu.cache.invalidatePage(page);
+        mb.finish(work.ticket);
+    }
+
+    /// TLB maintenance on this vCPU: its TLB, its blocks and its fast TLB (not ASID-tagged, so
+    /// it goes entirely).
+    pub fn flush(cpu: Vcpu, what: block_cache.Translations) void {
+        switch (what) {
+            .all => cpu.tlb.flushAll(),
+            .asid => |asid| cpu.tlb.flushAsid(asid),
+            .va => |x| cpu.tlb.flushVa(x.va, x.asid),
+        }
+        cpu.cache.invalidateTranslations(what);
+        cpu.state.fast_tlb.flush();
+    }
+
+    /// TLB maintenance on every vCPU (TLBI ...IS): done here, then on the others, and waits
+    /// until every other vCPU that runs guest code has done it.
+    pub fn flushAll(m: *Machine, cpu: Vcpu, what: block_cache.Translations) void {
+        flush(cpu, what);
+        const self = cpuIndexOf(cpu.state);
+        var tickets: [smp.max_cpus]u32 = undefined;
+        for (m.cpus[0..m.n_cpus], 0..) |*c, i| {
+            if (i != self) tickets[i] = c.postFlush(what);
+        }
+        for (m.cpus[0..m.n_cpus], 0..) |*c, i| {
+            if (i == self) continue;
+            var spins: u32 = 0;
+            while (!c.caughtUp(tickets[i])) : (spins += 1) {
+                // Another vCPU may be waiting for this one in turn.
+                if (m.eventsPending(cpu)) m.catchUp(cpu);
+                if (spins < 1000) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    smp.wait(&c.done, @atomicLoad(u32, &c.done, .seq_cst), 50_000);
+                }
+            }
+        }
+    }
+
+    /// Sets the instruction count at which JIT regions leave, unless that would hide a kick.
+    fn setLimit(m: *Machine, cpu: Vcpu, limit: u64) void {
+        const s = cpu.state;
+        if (smp.load64(&s.limit) == limit) return;
+        smp.store64(&s.limit, limit);
+        if (m.eventsPending(cpu)) smp.store64(&s.limit, 0);
+    }
+
+    /// PSCI CPU_ON: starts vCPU `index` at `entry` with X0 = `context` (a PSCI return code).
+    pub fn cpuOn(m: *Machine, index: u32, entry: u64, context: u64) i64 {
+        const mb = &m.cpus[index];
+        mb.lock.acquire();
+        const power = @atomicLoad(smp.Power, &mb.power, .seq_cst);
+        if (power == .off) {
+            mb.entry = entry;
+            mb.context = context;
+            @atomicStore(smp.Power, &mb.power, .pending, .seq_cst);
+        }
+        mb.lock.release();
+        return switch (power) {
+            .on => psci.already_on,
+            .pending => psci.on_pending,
+            .off => blk: {
+                mb.kick(smp.event_power, true);
+                break :blk psci.success;
+            },
+        };
+    }
+
+    /// PSCI CPU_OFF of the vCPU: it stops (`idle`) until a CPU_ON. The last vCPU to go off
+    /// powers the machine off.
+    pub fn cpuOff(m: *Machine, cpu: Vcpu) Stop {
+        @atomicStore(smp.Power, &m.mailbox(cpu.state).power, .off, .seq_cst);
+        for (m.cpus[0..m.n_cpus]) |*c| {
+            if (@atomicLoad(smp.Power, &c.power, .seq_cst) != .off) return .idle;
+        }
+        m.halt(.poweroff);
+        return .poweroff;
+    }
+
+    /// PSCI AFFINITY_INFO of vCPU `index`.
+    pub fn affinity(m: *const Machine, index: u32) smp.Power {
+        return @atomicLoad(smp.Power, &m.cpus[index].power, .seq_cst);
+    }
+
+    /// Resets the vCPU to start at the entry point CPU_ON gave it: EL1h, MMU off, everything
+    /// masked, nothing translated.
+    fn powerOn(m: *Machine, cpu: Vcpu) void {
+        const index = cpuIndexOf(cpu.state);
+        const mb = &m.cpus[index];
+        mb.lock.acquire();
+        const entry = mb.entry;
+        const context = mb.context;
+        @atomicStore(smp.Power, &mb.power, .on, .seq_cst);
+        mb.lock.release();
+        // Whatever was queued is moot now.
+        mb.finish(mb.take().ticket);
+        // The instruction counter keeps counting (for the host's statistics).
+        const insns = cpu.state.insns;
+        m.resetCpu(cpu, index, entry, context);
+        cpu.state.insns = insns;
+    }
+
+    /// Puts vCPU `index` into its reset state at `pc` with X0 = `x0`.
+    pub fn resetCpu(m: *Machine, cpu: Vcpu, index: u32, pc: u64, x0: u64) void {
+        const s = cpu.state;
+        s.* = .{ .pc = pc };
+        s.regs[0] = x0;
+        s.set(.mpidr_el1, s.get(.mpidr_el1) | index);
+        cpu.cache.reset();
+        cpu.tlb.* = .{};
+        // Its interrupt output was cleared with the state.
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        m.gic.update();
+    }
+
     /// Runs `cpu` for about `budget` guest instructions (whole blocks, so it may overshoot by
     /// less than one block, or one JIT region).
     pub fn run(m: *Machine, cpu: Vcpu, budget: u64) Stop {
@@ -370,20 +628,22 @@ pub const Machine = struct {
         return .budget;
     }
 
-    /// One dispatch: timers and interrupts are polled first; then the JIT region that covers
-    /// the block at the PC runs (until `end` instructions or the next timer deadline at most),
-    /// or else the interpreted block.
+    /// One dispatch: the mailbox, timers and interrupts are looked at first; then the JIT
+    /// region that covers the block at the PC runs (until `end` instructions or the next timer
+    /// deadline at most, or a kick), or else the interpreted block.
     pub fn step(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
         const s = cpu.state;
+        if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |stop| return stop;
         m.poll(cpu);
+        m.setLimit(cpu, @min(end, s.timer.deadline));
         const pc = s.pc;
         const insns = s.insns;
-        const stop = m.dispatch(cpu, @min(end, s.timer.deadline));
+        const stop = m.dispatch(cpu);
         if (stop == null and s.pc == pc and s.insns == insns) return .{ .exception_loop = pc };
         return stop;
     }
 
-    fn dispatch(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
+    fn dispatch(m: *Machine, cpu: Vcpu) ?Stop {
         const s = cpu.state;
         const pc = s.pc;
         if (s.il != 0) {
@@ -403,7 +663,7 @@ pub const Machine = struct {
             .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
         };
         if (cpu.jit) |jit| {
-            if (e.region != 0) return switch (jit.call(e.region - 1, e.region_entry, s, end)) {
+            if (e.region != 0) return switch (jit.call(e.region - 1, e.region_entry, s)) {
                 .next => null,
                 // The instruction at the PC needs the interpreter: MMIO, a code page, outside
                 // RAM, a TLB miss, or an instruction for the engine.
@@ -415,10 +675,10 @@ pub const Machine = struct {
         const generation = cpu.cache.generation;
         const stop = interp.exec(&e.block, m, cpu);
         const self_loop = e.block.isSelfLoop();
-        if (m.code.n_dirty != 0 or m.code.overflow) {
-            m.invalidate(cpu.cache);
-        } else if (cpu.jit) |jit| {
-            // Not if the block dropped translations (TLBI): `e` may be gone.
+        // The block may have written code (its own blocks of it go now) or been kicked.
+        if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
+        if (cpu.jit) |jit| {
+            // Not if blocks were dropped (code writes, TLBI): `e` may be gone.
             if (stop == null and !self_loop and generation == cpu.cache.generation) jit.hit(m, cpu, e);
         }
         if (stop) |x| return x;
@@ -452,7 +712,7 @@ pub const Machine = struct {
         const block = b.block();
         s.insns += block.insns;
         const stop = interp.exec(&block, m, cpu);
-        m.invalidate(cpu.cache);
+        if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
         if (stop) |x| return x;
         if (block.isSelfLoop()) return .self_loop;
         return null;
@@ -490,9 +750,9 @@ pub const Machine = struct {
             .abort => |f| return .{ .abort = f },
             .bus_error => |pa| return .{ .bus_error = pa },
         };
+        m.code.markCode(code.pa - ram_base);
         var b = cpu.cache.builder(pc);
         decode.translate(&b, code.bytes, ctx);
-        m.code.markCode(code.pa - ram_base);
         return .{ .entry = cpu.cache.insert(&b, .{
             .ctx = @bitCast(ctx),
             .asid = asid,
@@ -501,18 +761,6 @@ pub const Machine = struct {
             .shift = code.map.shift,
             .ppage = code.pa >> block_cache.page_shift,
         }) };
-    }
-
-    /// Drops the translations of the code pages written since the last call.
-    pub fn invalidate(m: *Machine, cache: *BlockCache) void {
-        if (m.code.overflow) {
-            cache.reset();
-            @memset(m.code.pages, 0);
-        } else {
-            for (m.code.dirty[0..m.code.n_dirty]) |page| cache.invalidatePage(page);
-        }
-        m.code.n_dirty = 0;
-        m.code.overflow = false;
     }
 
     /// Reads `size` bytes at `va` for the vCPU, with EL0's permissions if `unpriv`.
@@ -562,6 +810,40 @@ pub const Machine = struct {
         return if (m.bus.write(pa, size, value, index)) .{ .ok = 0 } else .{ .bus_error = pa };
     }
 
+    /// The result of `storeExclusive`.
+    pub const Exclusive = union(enum) {
+        /// Whether memory still held the expected values, and so took the new ones.
+        stored: bool,
+        fault: mmu.Fault,
+        /// Not RAM: the caller does it the slow way.
+        not_ram,
+    };
+
+    /// The atomic part of a store-exclusive of `n` (1 or 2) elements of `size` at the aligned
+    /// `va`: stores `values` if memory still holds `expected` (cpu/exclusive.zig).
+    pub fn storeExclusive(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, n: u2, expected: [2]u64, values: [2]u64) Exclusive {
+        const s = cpu.state;
+        const pa = if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) va else switch (m.translateData(cpu, va, size, .write, false)) {
+            .ok => |pa| pa,
+            .fault => |f| return .{ .fault = f },
+            .split => unreachable, // aligned
+        };
+        if (!m.bus.isRam(pa)) return .not_ram;
+        if (n == 1) return .{ .stored = m.bus.compareExchange(pa, size, expected[0], values[0]).? };
+        if (size == .b32) {
+            const old = expected[0] | expected[1] << 32;
+            const new = values[0] & 0xffff_ffff | values[1] << 32;
+            return .{ .stored = m.bus.compareExchange(pa, .b64, old, new).? };
+        }
+        // 128 bits: under a lock against the other pairs, each half atomic on its own.
+        m.pair_lock.acquire();
+        defer m.pair_lock.release();
+        if (m.bus.loadAtomic(pa).? != expected[0] or m.bus.loadAtomic(pa + 8).? != expected[1]) return .{ .stored = false };
+        _ = m.bus.storeAtomic(pa, values[0]);
+        _ = m.bus.storeAtomic(pa + 8, values[1]);
+        return .{ .stored = true };
+    }
+
     const DataTranslation = union(enum) {
         ok: u64,
         fault: mmu.Fault,
@@ -602,13 +884,26 @@ pub const Machine = struct {
     }
 };
 
-/// A machine with its own RAM and one vCPU, for tests.
+/// A vCPU of a `TestMachine` other than vCPU 0.
+pub const TestCpu = struct {
+    state: State,
+    cache: BlockCache,
+    tlb: Tlb,
+
+    pub fn vcpu(c: *TestCpu) Vcpu {
+        return .{ .state = &c.state, .cache = &c.cache, .tlb = &c.tlb };
+    }
+};
+
+/// A machine with its own RAM and one vCPU (or more, `createSmp`), for tests.
 pub const TestMachine = struct {
     machine: Machine,
     state: State,
     cache: BlockCache,
     tlb: Tlb,
     jit: ?*Jit = null,
+    /// vCPUs 1 and up.
+    others: []*TestCpu,
     ram: []u8,
     code_pages: []u8,
     out_buffer: [4096]u8,
@@ -617,16 +912,31 @@ pub const TestMachine = struct {
     now: u64,
 
     pub fn create(gpa: std.mem.Allocator, ram_size: usize) !*TestMachine {
+        return createSmp(gpa, ram_size, 1);
+    }
+
+    pub fn createSmp(gpa: std.mem.Allocator, ram_size: usize, n_cpus: u32) !*TestMachine {
         const t = try gpa.create(TestMachine);
         errdefer gpa.destroy(t);
         t.ram = try gpa.alloc(u8, ram_size);
         errdefer gpa.free(t.ram);
         @memset(t.ram, 0);
         t.code_pages = try gpa.alloc(u8, CodeMap.len(ram_size));
+        errdefer gpa.free(t.code_pages);
+        t.others = try gpa.alloc(*TestCpu, n_cpus - 1);
+        errdefer gpa.free(t.others);
+        for (t.others, 0..) |*c, i| {
+            errdefer for (t.others[0..i]) |o| gpa.destroy(o);
+            c.* = try gpa.create(TestCpu);
+        }
         t.out = .fixed(&t.out_buffer);
-        t.machine.init(t.ram, t.code_pages, &t.out);
+        t.machine.init(t.ram, t.code_pages, &t.out, n_cpus);
         t.state = .{ .pc = ram_base };
         t.machine.attach(&t.state);
+        for (t.others, 1..) |c, i| {
+            t.machine.resetCpu(c.vcpu(), @intCast(i), 0, 0);
+            t.machine.attach(&c.state);
+        }
         t.now = 0;
         t.cache.reset();
         t.tlb = .{};
@@ -635,6 +945,8 @@ pub const TestMachine = struct {
     }
 
     pub fn destroy(t: *TestMachine, gpa: std.mem.Allocator) void {
+        for (t.others) |c| gpa.destroy(c);
+        gpa.free(t.others);
         gpa.free(t.code_pages);
         gpa.free(t.ram);
         gpa.destroy(t);
@@ -644,6 +956,8 @@ pub const TestMachine = struct {
     pub fn load(t: *TestMachine, image: []const u8) !void {
         t.state = .{ .pc = try t.machine.loadElf(image) };
         t.machine.resetDevices();
+        t.machine.resetCpus();
+        t.machine.psci = t.machine.n_cpus > 1;
         t.cache.reset();
         t.tlb = .{};
         @memset(t.code_pages, 0);
@@ -676,6 +990,46 @@ pub const TestMachine = struct {
             }
         }
         return .{ .budget, idles };
+    }
+
+    /// Runs every vCPU on a thread of its own, the way the vCPU workers do (interpreter only),
+    /// until vCPU 0 stops for another reason than `budget` or `idle` (then the machine halts),
+    /// or has run `max_insns`. Returns vCPU 0's stop and the instructions of all vCPUs.
+    pub fn runThreads(t: *TestMachine, max_insns: u64) !struct { Stop, u64 } {
+        const Worker = struct {
+            fn run(tm: *TestMachine, cpu: Vcpu, limit: u64, stop: *Stop) void {
+                var now: u64 = 0;
+                while (true) {
+                    const s = tm.machine.enter(cpu, now) orelse tm.machine.run(cpu, 10_000);
+                    tm.machine.leave(cpu);
+                    now += timer.frequency / 10_000;
+                    switch (s) {
+                        .budget => {},
+                        .idle => std.Thread.yield() catch {},
+                        else => {
+                            stop.* = s;
+                            break;
+                        },
+                    }
+                    if (cpuIndexOf(cpu.state) == 0 and cpu.state.insns >= limit) {
+                        stop.* = .budget;
+                        break;
+                    }
+                }
+                if (cpuIndexOf(cpu.state) == 0) tm.machine.halt(.poweroff);
+            }
+        };
+        var stops: [smp.max_cpus]Stop = @splat(.budget);
+        var threads: [smp.max_cpus]std.Thread = undefined;
+        const n = 1 + t.others.len;
+        for (0..n) |i| {
+            const cpu = if (i == 0) t.vcpu() else t.others[i - 1].vcpu();
+            threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ t, cpu, max_insns, &stops[i] });
+        }
+        for (threads[0..n]) |th| th.join();
+        var insns = t.state.insns;
+        for (t.others) |c| insns += c.state.insns;
+        return .{ stops[0], insns };
     }
 };
 
@@ -765,6 +1119,33 @@ test "timer.elf gets its interrupts, also from WFI" {
     try std.testing.expectEqual(Stop.self_loop, stop);
     try std.testing.expectEqualStrings("timer ok\n", t.out.buffered());
     try std.testing.expect(idles >= 2);
+}
+
+/// Runs a bare SMP program on `n_cpus` vCPUs, one thread each, with X0 = `x0`.
+fn runSmp(image: []const u8, n_cpus: u32, x0: u64) !*TestMachine {
+    const t = try TestMachine.createSmp(std.testing.allocator, 1 << 20, n_cpus);
+    errdefer t.destroy(std.testing.allocator);
+    try t.load(image);
+    t.state.regs[0] = x0;
+    const stop, _ = try t.runThreads(2_000_000_000);
+    try std.testing.expectEqual(Stop.self_loop, stop);
+    return t;
+}
+
+test "spin.elf: atomics and a ticket lock on 1, 2 and 4 vCPUs" {
+    for ([_]u32{ 1, 2, 4 }) |n| {
+        const t = try runSmp(@embedFile("spin.elf"), n, 20);
+        defer t.destroy(std.testing.allocator);
+        try std.testing.expectEqualStrings("spin ok\n", t.out.buffered());
+    }
+}
+
+test "ipi.elf: PSCI, SGIs, code and TLB invalidation across vCPUs" {
+    for ([_]u32{ 1, 4 }) |n| {
+        const t = try runSmp(@embedFile("ipi.elf"), n, 0);
+        defer t.destroy(std.testing.allocator);
+        try std.testing.expectEqualStrings("ipi ok\n", t.out.buffered());
+    }
 }
 
 test "run stops at the budget, at bus errors and at exception loops" {

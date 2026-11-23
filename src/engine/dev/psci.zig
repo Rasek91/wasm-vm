@@ -3,9 +3,11 @@
 //! `psci` on) instead of being UNDEFINED. Function ID in W0, arguments in X1–X3, result in X0,
 //! as SMCCC says; the other registers are preserved.
 //!
-//! One vCPU so far: CPU_ON names a CPU that is already on or doesn't exist (stage 5c powers
-//! the others on), CPU_OFF of the only CPU halts the machine, and CPU_SUSPEND is a standby that
-//! returns at once (Linux doesn't use it without idle states in the DT).
+//! CPU_ON powers another vCPU on (its worker wakes up and starts it at the entry point, see
+//! vm/machine.zig `cpuOn`), CPU_OFF stops the calling vCPU until the next CPU_ON (the last one
+//! to go off powers the machine off), AFFINITY_INFO reports a vCPU's power state, and
+//! SYSTEM_OFF and SYSTEM_RESET stop every vCPU. CPU_SUSPEND is a standby that returns at once
+//! (Linux doesn't use it without idle states in the DT).
 
 const std = @import("std");
 const machine = @import("../vm/machine.zig");
@@ -31,28 +33,43 @@ pub const not_supported = -1;
 pub const invalid_parameters = -2;
 pub const denied = -3;
 pub const already_on = -4;
+pub const on_pending = -5;
 
 /// PSCI 1.0.
 const psci_version = 0x0001_0000;
 /// MIGRATE_INFO_TYPE: no Trusted OS that would need migrating.
 const no_trusted_os = 2;
 
-/// Handles HVC #`imm` at EL1 (the PC is already past it). Stops the machine for SYSTEM_OFF,
-/// SYSTEM_RESET and CPU_OFF.
+/// Handles HVC #`imm` at EL1 (the PC is already past it). Stops the vCPU for CPU_OFF and the
+/// machine for SYSTEM_OFF and SYSTEM_RESET.
 pub fn call(m: *machine.Machine, cpu: machine.Vcpu, imm: u16) ?machine.Stop {
     const s = cpu.state;
-    const result: i64 = if (imm != 0) not_supported else switch (@as(u32, @truncate(s.regs[0]))) {
+    const function: u32 = @truncate(s.regs[0]);
+    // The 32-bit calling convention passes W registers.
+    const arg = [3]u64{ s.regs[1], s.regs[2], s.regs[3] };
+    const narrow = function >> 30 & 1 == 0;
+    const x1 = if (narrow) arg[0] & 0xffff_ffff else arg[0];
+    const result: i64 = if (imm != 0) not_supported else switch (function) {
         version => psci_version,
         cpu_suspend32, cpu_suspend64 => success,
-        cpu_off => return .poweroff,
-        cpu_on32, cpu_on64 => if (m.cpuIndex(s.regs[1])) |i|
-            (if (i == machine.cpuIndexOf(s)) already_on else invalid_parameters)
+        cpu_off => return m.cpuOff(cpu),
+        cpu_on32, cpu_on64 => if (m.cpuIndex(x1)) |i|
+            m.cpuOn(i, if (narrow) arg[1] & 0xffff_ffff else arg[1], if (narrow) arg[2] & 0xffff_ffff else arg[2])
         else
             invalid_parameters,
-        affinity_info32, affinity_info64 => if (s.regs[2] == 0 and m.cpuIndex(s.regs[1]) != null) 0 else invalid_parameters,
+        affinity_info32, affinity_info64 => if (arg[1] == 0 and m.cpuIndex(x1) != null)
+            @intFromEnum(m.affinity(m.cpuIndex(x1).?))
+        else
+            invalid_parameters,
         migrate_info_type => no_trusted_os,
-        system_off => return .poweroff,
-        system_reset => return .reset,
+        system_off => {
+            m.halt(.poweroff);
+            return .poweroff;
+        },
+        system_reset => {
+            m.halt(.reset);
+            return .reset;
+        },
         features => if (supported(@truncate(s.regs[1]))) success else not_supported,
         else => not_supported,
     };
@@ -97,6 +114,57 @@ test call {
     try std.testing.expectEqual(not_supported, @as(i64, @bitCast(s.regs[0])));
     s.regs[0] = system_off;
     try std.testing.expectEqual(machine.Stop.poweroff, call(&t.machine, t.vcpu(), 0));
+    try std.testing.expectEqual(machine.Stop.poweroff, t.machine.enter(t.vcpu(), 0));
+    t.machine.resetCpus();
     s.regs[0] = system_reset;
     try std.testing.expectEqual(machine.Stop.reset, call(&t.machine, t.vcpu(), 0));
+    t.machine.resetCpus();
+    // CPU_OFF of the only vCPU powers the machine off.
+    s.regs[0] = cpu_off;
+    try std.testing.expectEqual(machine.Stop.poweroff, call(&t.machine, t.vcpu(), 0));
+}
+
+test "CPU_ON, AFFINITY_INFO and CPU_OFF with two vCPUs" {
+    const t = try machine.TestMachine.createSmp(std.testing.allocator, 4096, 2);
+    defer t.destroy(std.testing.allocator);
+    const s = &t.state;
+    const second = t.others[0];
+    const Case = struct { x0: u64, x1: u64 = 0, x2: u64 = 0, x3: u64 = 0, result: i64 };
+    for ([_]Case{
+        .{ .x0 = affinity_info64, .x1 = 1, .result = 1 }, // off
+        .{ .x0 = cpu_on64, .x1 = 2, .result = invalid_parameters },
+        .{ .x0 = cpu_on64, .x1 = 1, .x2 = machine.ram_base + 0x100, .x3 = 0x1234, .result = success },
+        .{ .x0 = affinity_info64, .x1 = 1, .result = 2 }, // pending
+        .{ .x0 = cpu_on64, .x1 = 1, .result = on_pending },
+        .{ .x0 = affinity_info64, .x1 = 0, .result = 0 },
+    }) |c| {
+        s.regs[0] = c.x0;
+        s.regs[1] = c.x1;
+        s.regs[2] = c.x2;
+        s.regs[3] = c.x3;
+        try std.testing.expectEqual(null, call(&t.machine, t.vcpu(), 0));
+        try std.testing.expectEqual(c.result, @as(i64, @bitCast(s.regs[0])));
+    }
+    // The second vCPU's worker picks it up: reset to the entry with X0 = the context ID.
+    try std.testing.expectEqual(1, t.machine.cpus[1].wake);
+    try std.testing.expectEqual(null, t.machine.enter(second.vcpu(), 0));
+    t.machine.leave(second.vcpu());
+    try std.testing.expectEqual(machine.ram_base + 0x100, second.state.pc);
+    try std.testing.expectEqual(0x1234, second.state.regs[0]);
+    try std.testing.expectEqual((1 << 31) | 1, second.state.get(.mpidr_el1));
+    s.regs[0] = affinity_info64;
+    s.regs[1] = 1;
+    _ = call(&t.machine, t.vcpu(), 0);
+    try std.testing.expectEqual(0, s.regs[0]);
+    s.regs[0] = cpu_on32;
+    _ = call(&t.machine, t.vcpu(), 0);
+    try std.testing.expectEqual(already_on, @as(i64, @bitCast(s.regs[0])));
+
+    // CPU_OFF: the vCPU stops (`idle` until a CPU_ON); the last one powers the machine off.
+    second.state.regs[0] = cpu_off;
+    try std.testing.expectEqual(machine.Stop.idle, call(&t.machine, second.vcpu(), 0));
+    try std.testing.expectEqual(machine.Stop.idle, t.machine.enter(second.vcpu(), 0));
+    s.regs[0] = cpu_off;
+    try std.testing.expectEqual(machine.Stop.poweroff, call(&t.machine, t.vcpu(), 0));
+    try std.testing.expectEqual(machine.Stop.poweroff, t.machine.enter(second.vcpu(), 0));
 }

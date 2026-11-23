@@ -8,8 +8,8 @@
 // modules `new WebAssembly.Module` beats the async API (stage 1 spike). V8 compiles the function
 // lazily on its first call.
 //
-// Works in a worker and in node (test/node/bare.mjs). The table is per worker: with SMP every
-// vCPU worker needs its own Jit (stage 5c).
+// Works in a worker and in node (test/node/bare.mjs). The table is per worker: every vCPU worker
+// has its own Jit, and the engine compiles each vCPU's regions for it alone.
 
 export class Jit {
   constructor(memory, mem) {

@@ -123,6 +123,8 @@ pub const Op = union(enum) {
     /// Loads `size` bytes (little-endian) and zero- or sign-extends them.
     load: Load,
     store: Store,
+    /// A full memory barrier between the vCPUs (DMB, DSB, acquire/release ordering).
+    fence,
 };
 
 /// What happens after the ops of a block. Every variant names its successor statically except
@@ -237,6 +239,10 @@ pub const Builder = struct {
 
     pub fn storeAs(b: *Builder, addr: Ref, v: Ref, size: Size, unpriv: bool) void {
         _ = b.emit(.{ .store = .{ .addr = addr, .v = v, .size = size, .unpriv = unpriv, .insn = b.insnIndex() } });
+    }
+
+    pub fn fence(b: *Builder) void {
+        _ = b.emit(.fence);
     }
 
     fn insnIndex(b: *const Builder) u8 {

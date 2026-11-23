@@ -92,9 +92,9 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
     try r.expect("\x00asm\x01\x00\x00\x00", error.BadHeader);
 
     var types = try r.section(1);
-    try types.expect(&.{ 1, 0x60, 3 }, error.BadType);
-    const params = [3]T{ try valType(try types.byte()), try valType(try types.byte()), try valType(try types.byte()) };
-    if (params[0] != addr or params[1] != .i64 or params[2] != .i32) return error.BadType;
+    try types.expect(&.{ 1, 0x60, 2 }, error.BadType);
+    const params = [2]T{ try valType(try types.byte()), try valType(try types.byte()) };
+    if (params[0] != addr or params[1] != .i32) return error.BadType;
     try types.expect(&.{ 1, 0x7f }, error.BadType);
     try types.done();
 
@@ -205,7 +205,7 @@ fn memarg(r: *Reader, natural: u8, memory64: bool) Error!void {
     if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
 }
 
-fn function(r: *Reader, params: [3]T, memory64: bool) Error!void {
+fn function(r: *Reader, params: [2]T, memory64: bool) Error!void {
     const addr: T = if (memory64) .i64 else .i32;
     var locals: [8192]T = undefined;
     var n_locals: usize = params.len;
@@ -323,6 +323,17 @@ fn function(r: *Reader, params: [3]T, memory64: bool) Error!void {
             .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotr => try c.binary(.i64, .i64),
             .i32_wrap_i64 => try c.unary(.i64, .i32),
             .i64_extend_i32_u => try c.unary(.i32, .i64),
+            .atomic => switch (@as(emit.AtomicOp, @enumFromInt(try r.uleb(u8)))) {
+                .fence => if (try r.byte() != 0) return error.BadCode,
+                .i64_load => {
+                    // Atomic accesses must give the natural alignment.
+                    if (try r.byte() != 3) return error.BadMemarg;
+                    const offset = r.uleb(u64) catch return error.BadMemarg;
+                    if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
+                    try c.unary(addr, .i64);
+                },
+                _ => return error.UnknownOpcode,
+            },
             _ => return error.UnknownOpcode,
         }
     }
@@ -331,7 +342,7 @@ fn function(r: *Reader, params: [3]T, memory64: bool) Error!void {
 
 test "the validator rejects broken bodies" {
     const header = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x08\x01\x60\x03\x7f\x7e\x7f\x01\x7f" ++
+        "\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f" ++
         "\x02\x0b\x01\x01e\x01m\x02\x03\x00\x80\x80\x04" ++
         "\x03\x02\x01\x00" ++
         "\x07\x05\x01\x01f\x00\x00";
@@ -344,11 +355,14 @@ test "the validator rejects broken bodies" {
         .{ .body = "\x00\x02\x40\x0c\x02\x0b\x41\x00\x0b", .err = error.BadLabel },
         .{ .body = "\x00\x02\x40\x0c\x00\x1a\x0b\x41\x00\x0b", .err = null }, // a pop after br
         .{ .body = "\x00\x02\x40\x0c\x00\x42\x00\x0b\x41\x00\x0b", .err = error.StackHeight }, // a push after br
-        .{ .body = "\x00\x20\x03\x0b", .err = error.BadLocal },
-        .{ .body = "\x01\x01\x7e\x20\x03\x0b", .err = error.TypeMismatch },
+        .{ .body = "\x00\x20\x02\x0b", .err = error.BadLocal },
+        .{ .body = "\x01\x01\x7e\x20\x02\x0b", .err = error.TypeMismatch },
         .{ .body = "\x00\x41\x00\x29\x04\x00\xa7\x0b", .err = error.BadMemarg }, // align 16 for i64.load
         .{ .body = "\x00\x41\x00\x29\x03\x00\xa7\x0b", .err = null },
         .{ .body = "\x00\xfc\x0b", .err = error.UnknownOpcode },
+        .{ .body = "\x00\xfe\x03\x00\x41\x00\x0b", .err = null }, // atomic.fence
+        .{ .body = "\x00\x41\x00\xfe\x11\x03\x08\xa7\x0b", .err = null }, // i64.atomic.load
+        .{ .body = "\x00\x41\x00\xfe\x11\x00\x08\xa7\x0b", .err = error.BadMemarg }, // unaligned
         .{ .body = "\x00\x41\x00\x0b\x0b", .err = error.TrailingBytes },
     };
     for (cases, 0..) |case, i| {
