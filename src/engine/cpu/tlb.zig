@@ -6,6 +6,16 @@
 //! of it. VAs are kept sign-extended from bit 55, which is how TLBI names them and how the top
 //! byte is ignored (TBI).
 //!
+//! An entry is used only while the final descriptor it came from still holds the same value in
+//! RAM (one read instead of a walk); otherwise the tables are walked again. So the TLB never
+//! answers differently from the tables: when the guest changes a descriptor, the old
+//! translation is gone at once, as if its entry had been evicted then, rather than at the TLBI
+//! that follows. That window is real: fork write-protects the parent's pages first and
+//! flushes its TLB entries only when it is done, and other threads of the parent may run in
+//! between. Which entries a TLB holds then doesn't matter, and check mode's two machines,
+//! whose TLBs fill and evict in different orders, agree (vm/check.zig). Only the fast TLB in
+//! front of it keeps stale entries until the TLBI, the same on both (vm/machine.zig `fastPa`).
+//!
 //! In front of it, `State.fast_tlb` holds the "plain RAM, may read/write" answers per EL for
 //! the JIT's inline lookups (cpu/state.zig). It is not ASID-tagged: it is dropped whenever the
 //! regime or the ASID changes and on every TLBI.
@@ -29,6 +39,10 @@ pub const Entry = struct {
     pxn: bool = false,
     /// The MAIR_EL1 attribute byte of the mapping.
     attr: u8 = 0,
+    /// The final descriptor of the walk and its PA: a hit is used only while the descriptor
+    /// still holds this value (see the module comment).
+    desc: u64 = 0,
+    desc_pa: u64 = 0,
 
     const invalid: u64 = 1;
 
@@ -63,6 +77,18 @@ pub const Tlb = struct {
     pub fn lookup(t: *Tlb, va: u64, asid: u16) ?*const Entry {
         for (&t.set[setOf(va)]) |*e| {
             if (e.matches(va, asid)) return e;
+        }
+        return null;
+    }
+
+    /// The entry for the page of `va` under `asid`, if it is still current: its descriptor
+    /// in RAM (read by `readRam`) still holds the value it was made from. A stale entry is
+    /// dropped.
+    pub fn lookupCurrent(t: *Tlb, va: u64, asid: u16, ctx: anytype, comptime readRam: fn (@TypeOf(ctx), u64) ?u64) ?*const Entry {
+        for (&t.set[setOf(va)]) |*e| {
+            if (!e.matches(va, asid)) continue;
+            if (readRam(ctx, e.desc_pa) == e.desc) return e;
+            e.va = Entry.invalid;
         }
         return null;
     }

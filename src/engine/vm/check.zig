@@ -347,3 +347,76 @@ test Check {
     try std.testing.expectEqual(machine.Stop.divergence, c.run(&t.machine, t.vcpu(), 1000));
     try std.testing.expect(std.mem.startsWith(u8, c.text(), "RAM at 0x40008000 is 0x01"));
 }
+
+test "TLBs holding different entries don't make the sides diverge" {
+    // The guest write-protects a page it just read (as fork does) and writes it before any
+    // TLBI. The vCPU's TLB has dropped the page's entry and the reference's has not (their
+    // TLBs fill in different orders), which is legal: the TLB is consulted only while the
+    // descriptor is unchanged, and the fast TLBs (identical on both sides) decide the rest.
+    const gpa = std.testing.allocator;
+    const t = try machine.TestMachine.create(gpa, 1 << 20);
+    defer t.destroy(gpa);
+    const c = try gpa.create(Check);
+    defer gpa.destroy(c);
+    const ram = try gpa.alloc(u8, t.ram.len);
+    defer gpa.free(ram);
+    const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
+    defer gpa.free(code_pages);
+    c.init(&t.machine, ram, code_pages, &t.out);
+
+    const base = machine.ram_base;
+    const page = 1 << 12;
+    const desc = 3 | 1 << 10; // a page (table at level 1 and 2), AF; Normal (MAIR index 0), EL1 RW
+    const read_only = 1 << 7;
+    const data = base + 2 * page;
+    const l1 = 3 * page;
+    const l2 = 4 * page;
+    const l3 = 5 * page;
+    // When the msr switches to ASID 1 (the pages are global), it drops the fast TLBs, so the
+    // write goes to the TLBs and faults; when it writes TTBR0's value again, a fast TLB entry
+    // from the read, stale now, lets the write through.
+    for ([_]u64{ 1 << 48, 0 }, [_]bool{ true, false }) |asid, faults| {
+        @memset(t.ram, 0);
+        const code = [_]u32{
+            0xf9400001, // ldr x1, [x0]
+            0xf9000062, // str x2, [x3]: write-protect the data page
+            0xd5182004, // msr ttbr0_el1, x4
+            0xf9000001, // str x1, [x0]
+            0x14000000, // b .
+        };
+        for (code, 0..) |insn, i| std.mem.writeInt(u32, t.ram[4 * i ..][0..4], insn, .little);
+        // The vectors (one page up): all `b .`.
+        for (0..page / 4) |i| std.mem.writeInt(u32, t.ram[page + 4 * i ..][0..4], 0x14000000, .little);
+        std.mem.writeInt(u64, t.ram[l1 + 8 ..][0..8], base + l2 | 3, .little);
+        std.mem.writeInt(u64, t.ram[l2..][0..8], base + l3 | 3, .little);
+        for (0..8) |i| std.mem.writeInt(u64, t.ram[l3 + 8 * i ..][0..8], base + page * i | desc, .little);
+        t.state = .{ .pc = base };
+        t.state.set(.vbar_el1, base + page);
+        t.state.set(.mair_el1, 0xff);
+        t.state.set(.tcr_el1, 25 | sysreg.tcr_epd1); // 39-bit VAs from TTBR0, walks from level 1
+        t.state.set(.ttbr0_el1, base + l1);
+        t.state.set(.sctlr_el1, sysreg.sctlr_res1 | sysreg.sctlr_m);
+        t.state.regs[0] = data;
+        t.state.regs[2] = data | desc | read_only;
+        t.state.regs[3] = base + l3 + 8 * 2;
+        t.state.regs[4] = base + l1 | asid;
+        t.cache.reset();
+        t.tlb = .{};
+        @memset(t.code_pages, 0);
+        c.reset(&t.machine, &t.state);
+
+        try std.testing.expectEqual(machine.Stop.budget, c.run(&t.machine, t.vcpu(), 3));
+        try std.testing.expectEqual(3, t.state.insns);
+        t.tlb.flushAll();
+        try std.testing.expectEqual(machine.Stop.self_loop, c.run(&t.machine, t.vcpu(), 100));
+        try std.testing.expectEqualStrings("", c.text());
+        if (faults) {
+            // A permission fault at level 3, on a write, to the vector for the current EL.
+            try std.testing.expectEqual(0x9600_004f, t.state.get(.esr_el1));
+            try std.testing.expectEqual(base + page + 0x200, t.state.pc);
+        } else {
+            try std.testing.expectEqual(0, t.state.get(.esr_el1));
+            try std.testing.expectEqual(base + 4 * 4, t.state.pc);
+        }
+    }
+}

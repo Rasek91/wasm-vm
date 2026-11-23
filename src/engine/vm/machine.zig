@@ -833,6 +833,9 @@ pub const Machine = struct {
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
             return .{ .access = if (m.bus.read(va, size, index)) |v| .{ .ok = v } else .{ .bus_error = va }, .pa = va };
         }
+        if (fastPa(s, va, size, unpriv, false)) |pa| {
+            return .{ .access = if (m.bus.read(pa, size, index)) |v| .{ .ok = v } else .{ .bus_error = pa }, .pa = pa };
+        }
         const pa = switch (m.translateData(cpu, va, size, .read, unpriv)) {
             .ok => |pa| pa,
             .fault => |f| return .{ .access = .{ .fault = f }, .pa = null },
@@ -872,6 +875,9 @@ pub const Machine = struct {
         const s = cpu.state;
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
             return .{ .access = if (m.bus.write(va, size, value, index)) .{ .ok = 0 } else .{ .bus_error = va }, .pa = va };
+        }
+        if (fastPa(s, va, size, unpriv, true)) |pa| {
+            return .{ .access = if (m.bus.write(pa, size, value, index)) .{ .ok = 0 } else .{ .bus_error = pa }, .pa = pa };
         }
         const pa = switch (m.translateData(cpu, va, size, .write, unpriv)) {
             .ok => |pa| pa,
@@ -921,6 +927,22 @@ pub const Machine = struct {
         _ = m.bus.storeAtomic(pa, values[0]);
         _ = m.bus.storeAtomic(pa + 8, values[1]);
         return .{ .stored = true };
+    }
+
+    /// The PA of a data access that the fast TLB answers, looked up exactly as JIT code does
+    /// (jit/emit.zig `tlbAddress`): the entry of the VA's page, of the EL whose permissions
+    /// apply, must carry the page of the access's last byte as its read (write) tag. So
+    /// interpreted accesses use the fast TLB the way JIT code does, and fill it only on a miss
+    /// (`translateData`): its contents then depend only on the accesses made, not on which of
+    /// them JIT code made, and check mode's two machines keep the same fast TLB, stale entries
+    /// included (vm/check.zig).
+    fn fastPa(s: *const State, va: u64, size: ir.Size, unpriv: bool, write: bool) ?u64 {
+        if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) != sysreg.sctlr_m) return null;
+        const el: u1 = if (unpriv) 0 else @intCast(s.el);
+        const e = &s.fast_tlb.el[el][FastTlb.index(va)];
+        const tag = if (write) e.write else e.read;
+        if (tag != (va +% (size.bytes() - 1)) & ~@as(u64, page_size - 1)) return null;
+        return ram_base +% e.addend +% va;
     }
 
     const DataTranslation = union(enum) {
