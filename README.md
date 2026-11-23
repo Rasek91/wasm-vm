@@ -7,7 +7,10 @@ Boot an arm64 Linux kernel (an `Image`, `Image.gz` or EFI zboot `vmlinuz`, e.g. 
 ```sh
 zig build && zig-out/bin/wasm-vm serve --kernel vmlinuz-virt [--initrd initramfs]
 ```
-or a bare test program:
+With Alpine's `netboot/initramfs-virt` it ends at a shell (after looking for boot media for a
+while): the terminal takes keyboard input, which goes to the guest's PL011.
+
+Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
 ```
@@ -15,7 +18,8 @@ The bare test programs in `test/bare` are installed in `zig-out/bare`: `mmu.elf`
 and `tlb.elf` exercise exceptions, EL0 and the MMU, `excl.elf`, `gic.elf` and `timer.elf` the
 exclusives, the GIC and the timers, `spin.elf` (an atomics and spinlock stress test) and
 `ipi.elf` (PSCI CPU_ON, IPIs, cross-vCPU code and TLB invalidation) are for `?smp=4`,
-`boot.img` boots like a kernel and tests the boot protocol and PSCI, and `bench.elf` and
+`boot.img` boots like a kernel and tests the boot protocol and PSCI, `simd.elf` tests FP and
+AdvSIMD, `uart.elf` echoes a line typed into the terminal, and `bench.elf` and
 `benchmmu.elf` measure speed with the MMU off and on.
 Then open http://localhost:8080. Options:
 

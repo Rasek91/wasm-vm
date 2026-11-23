@@ -1,6 +1,7 @@
 //! The JS bridge: wasm exports that let the vCPU workers set up the machine on the shared memory,
 //! load a bare ELF or boot a Linux kernel, run their vCPU in budget slices on the host's clock
 //! and drain the PL011 output, and the one import the JIT needs (`jit_compile`, web/jit.js).
+//! JIT code imports `vm_simd` back.
 //!
 //! Every vCPU runs on a worker of its own, each with its own instance of this module on the one
 //! shared memory. Statics are therefore shared by all instances: per-vCPU things are indexed by
@@ -28,6 +29,8 @@ const BlockCache = @import("ir/block_cache.zig").BlockCache;
 const Jit = @import("jit/module.zig").Jit;
 const Tlb = @import("cpu/tlb.zig").Tlb;
 const exception = @import("cpu/exception.zig");
+const simd = @import("cpu/a64/simd.zig");
+const Pl011 = @import("dev/pl011.zig").Pl011;
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -204,6 +207,14 @@ pub const Vm = struct {
         return vm.machine.run(v, budget);
     }
 
+    /// Queues terminal input for the PL011 (on both machines in check mode, so they stay in
+    /// step); returns how many bytes it took.
+    pub fn uartInput(vm: *Vm, bytes: []const u8) usize {
+        const n = vm.machine.uartInput(bytes);
+        if (vm.check) |c| std.debug.assert(c.machine.uartInput(bytes[0..n]) == n);
+        return n;
+    }
+
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
     /// until its next call.
     pub fn takeUart(vm: *Vm, cpu: u32) []const u8 {
@@ -293,6 +304,12 @@ export fn vm_jit_init(cpu: u32, table_base: u32, threshold: u32) void {
     const c = instance.cpus[cpu];
     c.jit.init(install, table_base, threshold);
     c.jit_on = true;
+}
+
+/// Performs an FP/AdvSIMD instruction for JIT code (cpu/a64/simd.zig `exec`): every region
+/// module imports this as `e.s` (jit/module.zig).
+export fn vm_simd(s: *state.State, insn: u32, aux: u32, a: u64) u64 {
+    return simd.exec(s, insn, @truncate(aux), a);
 }
 
 /// Turns on check mode (one vCPU only), with the reference machine's RAM at [shadow_page,
@@ -496,6 +513,19 @@ export fn vm_check_report_len() u32 {
     return @intCast(c.text().len);
 }
 
+/// Where JS puts terminal input for `vm_uart_input`.
+var input_buffer: [Pl011.rx_capacity]u8 = undefined;
+
+export fn vm_uart_input_buffer() u32 {
+    return @intCast(@intFromPtr(&input_buffer));
+}
+
+/// Queues the first `len` bytes of the input buffer for the PL011's receive FIFO; returns how
+/// many it took (the rest has to wait until the guest read some).
+export fn vm_uart_input(len: u32) u32 {
+    return @intCast(instance.uartInput(input_buffer[0..@min(len, input_buffer.len)]));
+}
+
 /// Takes the PL011 output since the last take (by any vCPU) into vCPU `cpu`'s buffer at
 /// `vm_uart_buffer(cpu)` and returns its length; `vm_uart_at(cpu)` is where it starts in the
 /// whole output. JS copies the bytes out before the vCPU's next `vm_run`.
@@ -529,6 +559,9 @@ test {
     _ = @import("vm/dtb.zig");
     _ = @import("cpu/a64/decode.zig");
     _ = @import("cpu/a64/lower_sys.zig");
+    _ = @import("cpu/a64/lower_fp.zig");
+    _ = @import("cpu/a64/simd.zig");
+    _ = @import("cpu/fp.zig");
     _ = @import("cpu/exception.zig");
     _ = @import("cpu/mmu.zig");
     _ = @import("cpu/sysreg.zig");
@@ -536,11 +569,13 @@ test {
     _ = @import("cpu/a64/lower_int.zig");
     _ = @import("cpu/a64/lower_mem.zig");
     _ = @import("cpu/a64/tests.zig");
+    _ = @import("cpu/a64/tests_simd.zig");
     _ = @import("dev/pl011.zig");
     _ = @import("ir/block_cache.zig");
     _ = @import("ir/interp.zig");
     _ = @import("ir/ir.zig");
     _ = @import("jit/emit.zig");
+    _ = @import("jit/emit_simd.zig");
     _ = @import("jit/module.zig");
     _ = @import("jit/validate.zig");
     _ = @import("vm/check.zig");

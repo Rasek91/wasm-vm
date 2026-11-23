@@ -36,10 +36,14 @@ async function main() {
     excl: 'excl ok\n',
     gic: 'gic ok\n',
     timer: 'timer ok\n',
+    simd: /^simd ok [0-9a-f]{16}\n$/,
+    uart: 'uart ready\nuart got hello\nuart ok\n',
     spin: 'spin ok\n',
     ipi: 'ipi ok\n',
     boot: 'boot ok console=ttyAMA0 boot-test\n',
   };
+  // Typed into the PL011 once the program waits in WFI.
+  const inputs = { uart: 'hello\n' };
   const smp = { spin: 'spin ok\n', ipi: 'ipi ok\n' };
   const modes = {
     interpreter: { jit: false, check: false, threshold: 0 },
@@ -67,7 +71,7 @@ async function main() {
         vm.load(readFileSync(join(out, 'bare', `${name}.elf`)));
       }
       const t0 = performance.now();
-      const { stop, output, idles } = await runLoop(vm, () => performance.now(), () => {});
+      const { stop, output, idles } = await runLoop(vm, () => performance.now(), () => {}, inputs[name]);
       const ms = performance.now() - t0;
       const stats = vm.stats();
       const ok = stop === (kernel ? 'poweroff' : 'self_loop') && matches(want, output) && stats.failed === 0 &&
@@ -107,8 +111,10 @@ function matches(want, output) {
 }
 
 // Runs a vCPU until it stops for another reason than the budget or WFI, sleeping through WFI.
-async function runLoop(vm, now, uart) {
+// `input` goes to the PL011 at the first WFI.
+async function runLoop(vm, now, uart, input = '') {
   let output = '';
+  let pending = new TextEncoder().encode(input);
   let stop;
   let idles = 0;
   for (;;) {
@@ -118,6 +124,10 @@ async function runLoop(vm, now, uart) {
     if (bytes.length > 0) uart(bytes, at);
     if (stop === 'idle') {
       idles++;
+      if (pending.length > 0) {
+        pending = pending.subarray(vm.input(pending));
+        continue;
+      }
       const wait = vm.idleMs();
       await vm.sleep(wait < 0 ? 100 : Math.min(wait, 100));
     } else if (stop !== 'budget' || vm.insns() >= MAX_INSNS) {

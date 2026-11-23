@@ -34,6 +34,7 @@ const machine = @import("../../vm/machine.zig");
 const timer = @import("../../dev/timer.zig");
 const psci = @import("../../dev/psci.zig");
 const exclusive = @import("../exclusive.zig");
+const lower_fp = @import("lower_fp.zig");
 
 pub const eret = 0xd69f_03e0;
 
@@ -203,6 +204,13 @@ fn mrsMsr(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!void {
     };
     // EL0's access to the timer depends on CNTKCTL_EL1, which the context doesn't capture.
     if (ctx.el == 0 and info.el0 == .timer) return engine(b, insn, pc);
+    // FPCR and FPSR: FP instructions (trapped by CPACR_EL1.FPEN), which access them where the
+    // other FP instructions do (cpu/a64/simd.zig).
+    if (lower_fp.isStatusRegister(insn)) {
+        if (!ctx.fp) return lower_fp.trap(b, insn, pc);
+        if (i.l) setX(b, i.rt, b.simd(insn, b.imm(0), 0)) else _ = b.simd(insn, getX(b, i.rt), 0);
+        return;
+    }
     if (i.l) { // MRS
         const v = switch (info.storage) {
             .reg => |r| b.get(r),
@@ -234,6 +242,9 @@ fn mrsMsr(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!void {
 
 // The engine side.
 
+/// The ISS of an FP access trap from AArch64: CV = 1, COND = 0b1110.
+const fp_access_iss = 0x1e0_0000;
+
 fn xt(s: *const State, rt: u5) u64 {
     return if (rt == 31) 0 else s.regs[rt];
 }
@@ -257,6 +268,13 @@ fn trap(s: *State, i: Sys) ?machine.Stop {
 pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
     const s = cpu.state;
     const pc = s.pc;
+    if (lower_fp.isTrapped(insn)) {
+        // FP is disabled (CPACR_EL1.FPEN), unless that changed since the block was translated:
+        // then the instruction is translated again.
+        if (Context.of(s).fp) return null;
+        exception.takeSync(s, .fp_access, fp_access_iss, pc);
+        return null;
+    }
     if (insn == eret) {
         if (s.el == 0) return undefinedInstruction(s);
         exception.eret(s);

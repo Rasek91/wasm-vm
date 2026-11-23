@@ -90,13 +90,14 @@ const spsr_mask = 0xf030_03df;
 
 // The guest CPU, as the ID registers describe it: ARMv8.0-A, AArch64 only at EL0 and EL1 (no
 // EL2/EL3), 4K granule only, 48-bit PA, 16-bit ASIDs, no PMU, two breakpoints and watchpoints
-// (the debug registers read as zero and ignore writes). No FP and AdvSIMD yet (stage 6): their
-// instructions are UNDEFINED, and Linux runs without them (no FP context to switch).
+// (the debug registers read as zero and ignore writes). FP and AdvSIMD without the
+// half-precision arithmetic (FEAT_FP16) and without the optional instructions of ISAR0/ISAR1
+// (AES, SHA, CRC32, atomics, ...): cpu/a64/simd.zig.
 /// Implementer 0 (software), architecture "see the ID registers", part 0x057.
 pub const midr = 0x000f_0570;
-/// EL0 and EL1 AArch64 only; FP and AdvSIMD not implemented (0xf); CSV2 and CSV3: no speculation
+/// EL0 and EL1 AArch64 only; FP and AdvSIMD implemented (0); CSV2 and CSV3: no speculation
 /// across contexts or past faults, so Linux needs no Spectre-v2 or Meltdown (KPTI) mitigation.
-const id_aa64pfr0 = 0x1100_0000_00ff_0011;
+const id_aa64pfr0 = 0x1100_0000_0000_0011;
 const id_aa64dfr0 = 0x0010_1006; // ARMv8 debug, no PMU, 2 BRPs, 2 WRPs, 1 context comparator
 const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
@@ -117,7 +118,7 @@ pub fn info(e: Enc) ?Info {
         enc(3, 0, 0, 0, 6) => .{ .storage = .{ .constant = 0 }, .write = false }, // REVIDR
         enc(3, 0, 1, 0, 0) => .{ .storage = .{ .reg = .sctlr_el1 }, .mask = sctlr_mask, .res1 = sctlr_res1, .engine_write = true },
         enc(3, 0, 1, 0, 1) => .{ .storage = .{ .constant = 0 } }, // ACTLR: RAZ/WI
-        enc(3, 0, 1, 0, 2) => .{ .storage = .{ .reg = .cpacr_el1 }, .mask = 0x1030_0000 }, // FPEN, TTA
+        enc(3, 0, 1, 0, 2) => .{ .storage = .{ .reg = .cpacr_el1 }, .mask = 0x1030_0000, .engine_write = true }, // FPEN, TTA
         enc(3, 0, 2, 0, 0) => .{ .storage = .{ .reg = .ttbr0_el1 }, .mask = ~@as(u64, 1), .engine_write = true },
         enc(3, 0, 2, 0, 1) => .{ .storage = .{ .reg = .ttbr1_el1 }, .mask = ~@as(u64, 1), .engine_write = true },
         enc(3, 0, 2, 0, 2) => .{ .storage = .{ .reg = .tcr_el1 }, .mask = tcr_mask, .engine_write = true },

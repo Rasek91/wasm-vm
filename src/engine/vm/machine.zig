@@ -367,7 +367,17 @@ pub const Machine = struct {
         m.gic.outputs = outputs;
         m.gic.wake = wake;
         m.uart.regs = other.uart.regs;
+        m.uart.rx = other.uart.rx;
+        m.uart.rx_head = other.uart.rx_head;
+        m.uart.rx_len = other.uart.rx_len;
         m.gic.update();
+    }
+
+    /// Queues input for the PL011; returns how many bytes fit into its receive FIFO.
+    pub fn uartInput(m: *Machine, bytes: []const u8) usize {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        return m.uart.receive(bytes);
     }
 
     /// The vCPU index of the CPU an MPIDR value (as PSCI takes it) names, if it exists.
@@ -867,7 +877,7 @@ pub const Machine = struct {
         if (va % page_size + n > page_size) {
             const next = switch (mmu.translate(&m.bus, s, cpu.tlb, va + n - 1, kind, el)) {
                 .ok => |next| next,
-                .fault => |f| return .{ .fault = f },
+                .fault => |f| return .{ .fault = .{ .kind = f.kind, .level = f.level, .next_page = true } },
             };
             return .{ .split = .{ map.pa, next.pa } };
         }
@@ -1081,6 +1091,15 @@ test "arith.elf passes" {
     try std.testing.expectEqual(0, t.state.regs[0]);
 }
 
+test "simd.elf passes" {
+    const t = try runBare(@embedFile("simd.elf"));
+    defer t.destroy(std.testing.allocator);
+    const out = t.out.buffered();
+    if (!std.mem.startsWith(u8, out, "simd ok ")) std.debug.print("{s}", .{out});
+    try std.testing.expect(std.mem.startsWith(u8, out, "simd ok "));
+    try std.testing.expectEqual(0, t.state.regs[0]);
+}
+
 test "mmu.elf runs an EL0 task with the MMU on" {
     const t = try runBare(@embedFile("mmu.elf"));
     defer t.destroy(std.testing.allocator);
@@ -1119,6 +1138,19 @@ test "timer.elf gets its interrupts, also from WFI" {
     try std.testing.expectEqual(Stop.self_loop, stop);
     try std.testing.expectEqualStrings("timer ok\n", t.out.buffered());
     try std.testing.expect(idles >= 2);
+}
+
+test "uart.elf receives a line through the PL011's RX interrupt" {
+    const t = try TestMachine.create(std.testing.allocator, 1 << 20);
+    defer t.destroy(std.testing.allocator);
+    try t.load(@embedFile("uart.elf"));
+    // It asks for the line and waits for it in WFI.
+    try std.testing.expectEqual(Stop.idle, t.run(10_000_000));
+    try std.testing.expectEqualStrings("uart ready\n", t.out.buffered());
+    try std.testing.expectEqual(6, t.machine.uartInput("hello\n"));
+    const stop, _ = t.runTimed(10_000, 100_000_000);
+    try std.testing.expectEqual(Stop.self_loop, stop);
+    try std.testing.expectEqualStrings("uart ready\nuart got hello\nuart ok\n", t.out.buffered());
 }
 
 /// Runs a bare SMP program on `n_cpus` vCPUs, one thread each, with X0 = `x0`.

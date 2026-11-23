@@ -3,9 +3,9 @@
 //!
 //! After every dispatch step of the vCPU, the reference executes the same number of
 //! instructions (whole blocks where they fit, then single instructions), and then these must
-//! match: the registers, PC and instruction count, the PL011 output, and the RAM pages the
-//! reference wrote. All of RAM is compared every `full_compare_insns` instructions and at
-//! every stop, which catches stray JIT writes too.
+//! match: the registers (V0–V31 too), PC and instruction count, the PL011 output, and the RAM
+//! pages the reference wrote. All of RAM is compared every `full_compare_insns` instructions
+//! and at every stop, which catches stray JIT writes too.
 //!
 //! The reference machine has its own devices (GIC, PL011), which see the same accesses, and
 //! its own copy of the vCPU's timers and counter, synced to the same host time; the counter is
@@ -152,6 +152,11 @@ pub const Check = struct {
                 w.writeAll(@tagName(reg)) catch {};
             }
             w.print(" = 0x{x}, the interpreter has 0x{x}", .{ got, want }) catch {};
+            return false;
+        }
+        for (s.v[0..32], ref.v[0..32], 0..) |got, want, r| {
+            if (got == want) continue;
+            w.print("v{d} = 0x{x:0>32}, the interpreter has 0x{x:0>32}", .{ r, got, want }) catch {};
             return false;
         }
         if (s.pc != ref.pc or s.insns != ref.insns or s.el != ref.el or s.spsel != ref.spsel or s.il != ref.il) {

@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
     _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
-    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig" }) |source| {
+    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig", "simd.zig", "uart.zig" }) |source| {
         const bare = addBare(b, source, "link.ld");
         const elf_name = b.fmt("{s}.elf", .{bare.name});
         engine_tests.addAnonymousImport(elf_name, .{ .root_source_file = bare.getEmittedBin() });
@@ -84,13 +84,15 @@ fn addTest(
 }
 
 /// Cross-builds a bare-metal aarch64 test program from test/bare/ (assembly or Zig), linked by
-/// `linker_script` (from test/bare/). FP/SIMD is off: the vCPU doesn't have it.
+/// `linker_script` (from test/bare/). FP/SIMD is off (their startup code doesn't enable it),
+/// except in simd.zig.
 fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Build.Step.Compile {
+    const fp = std.mem.eql(u8, source, "simd.zig");
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
         .os_tag = .freestanding,
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic },
-        .cpu_features_sub = std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),
+        .cpu_features_sub = if (fp) .empty else std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),
     });
     const path = b.path(b.fmt("test/bare/{s}", .{source}));
     const is_zig = std.mem.endsWith(u8, source, ".zig");

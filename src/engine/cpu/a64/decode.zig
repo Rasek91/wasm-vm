@@ -1,8 +1,9 @@
 //! A64 decoder: splits guest code into basic blocks and lowers each instruction to IR.
 //!
 //! The top-level encoding groups are dispatched here (Arm ARM C4.1). Data processing is in
-//! lower_int.zig, loads and stores in lower_mem.zig, the system instruction space (hints,
-//! barriers, MRS/MSR, SYS, exception generation, ERET) in lower_sys.zig; branches are here
+//! lower_int.zig, loads and stores in lower_mem.zig, FP and AdvSIMD (their data processing,
+//! loads and stores) in lower_fp.zig, the system instruction space (hints, barriers, MRS/MSR,
+//! SYS, exception generation, ERET) in lower_sys.zig; branches are here
 //! because they decide where a block ends.
 
 const std = @import("std");
@@ -12,6 +13,7 @@ const sysreg = @import("../sysreg.zig");
 const lower_int = @import("lower_int.zig");
 const lower_mem = @import("lower_mem.zig");
 const lower_sys = @import("lower_sys.zig");
+const lower_fp = @import("lower_fp.zig");
 
 pub const Error = error{Undefined};
 
@@ -31,10 +33,13 @@ pub const Context = packed struct(u16) {
     uci: bool = false,
     dze: bool = false,
     uma: bool = false,
-    _: u8 = 0,
+    /// CPACR_EL1.FPEN lets the EL use FP and AdvSIMD; otherwise their instructions trap.
+    fp: bool = false,
+    _: u7 = 0,
 
     pub fn of(s: *const State) Context {
         const v = s.get(.sctlr_el1);
+        const fpen = s.get(.cpacr_el1) >> 20 & 3;
         return .{
             .el = @intCast(s.el),
             .spsel = @intCast(s.spsel),
@@ -44,6 +49,7 @@ pub const Context = packed struct(u16) {
             .uci = v & sysreg.sctlr_uci != 0,
             .dze = v & sysreg.sctlr_dze != 0,
             .uma = v & sysreg.sctlr_uma != 0,
+            .fp = fpen == 3 or (fpen == 1 and s.el == 1),
         };
     }
 
@@ -99,8 +105,12 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
         0b1000, 0b1001 => lower_int.dataImm(b, insn, pc),
         0b1010, 0b1011 => branchSys(b, insn, pc, ctx),
         0b0101, 0b1101 => lower_int.dataReg(b, insn),
-        0b0100, 0b0110, 0b1100, 0b1110 => lower_mem.loadStore(b, insn, pc),
-        else => error.Undefined, // reserved, SVE, SIMD/FP data processing
+        0b0100, 0b0110, 0b1100, 0b1110 => if (insn >> 26 & 1 == 1)
+            lower_fp.loadStore(b, insn, pc, ctx)
+        else
+            lower_mem.loadStore(b, insn, pc),
+        0b0111, 0b1111 => lower_fp.dataProcessing(b, insn, pc, ctx),
+        else => error.Undefined, // reserved, SVE
     };
 }
 

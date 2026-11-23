@@ -3,6 +3,7 @@
 //! Every form computes its address first, then does its accesses, then writes registers, so a
 //! faulting access leaves the guest registers untouched.
 
+const std = @import("std");
 const ir = @import("../../ir/ir.zig");
 const decode = @import("decode.zig");
 const exclusive = @import("../exclusive.zig");
@@ -24,7 +25,7 @@ const Mode = enum(u2) { no_allocate, post_index, offset, pre_index };
 
 /// Loads and stores (op0 = x1x0).
 pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64) Error!void {
-    if (insn >> 26 & 1 == 1) return error.Undefined; // SIMD/FP registers
+    std.debug.assert(insn >> 26 & 1 == 0); // SIMD&FP registers: lower_fp.zig
     return switch (insn >> 27 & 7) {
         0b001 => if (insn >> 24 & 7 == 0) exclusive.lower(b, insn, pc) else error.Undefined,
         0b011 => if (insn >> 24 & 3 == 0) literal(b, @bitCast(insn), pc) else error.Undefined,
@@ -73,7 +74,7 @@ fn transferAs(b: *ir.Builder, a: Access, rt: u5, addr: ir.Ref, unpriv: bool) voi
     }
 }
 
-fn plus(b: *ir.Builder, base: ir.Ref, offset: u64) ir.Ref {
+pub fn plus(b: *ir.Builder, base: ir.Ref, offset: u64) ir.Ref {
     return if (offset == 0) base else b.bin(.add, base, b.imm(offset), .x);
 }
 

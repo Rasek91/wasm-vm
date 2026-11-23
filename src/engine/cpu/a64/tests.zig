@@ -336,14 +336,17 @@ test "branches, loads and stores, SP and XZR" {
 }
 
 const undefined_cases = [_]struct { u32, []const u8 }{
-    // Not implemented yet (FP/SIMD, ...), not in ARMv8.0, or not without EL2/EL3.
+    // Not implemented (Crypto, FP16), not in ARMv8.0, or not without EL2/EL3.
     .{ 0xd400_0002, "hvc #0" }, // no PSCI handler in the test machine
     .{ 0xd400_0003, "smc #0" },
     .{ 0xd503_30ff, "sb" },
-    .{ 0x1e62_2820, "fadd d0, d1, d2" },
+    .{ 0x1ee2_2820, "fadd h0, h1, h2 (FP16)" },
+    .{ 0x4e28_4820, "aese v0.16b, v1.16b (Crypto)" },
+    .{ 0x4e82_9420, "sdot v0.4s, v1.16b, v2.16b (v8.2)" },
     .{ 0xc8a0_7c41, "cas x0, x1, [x2] (v8.1)" },
     .{ 0x089f_7c20, "stllrb w0, [x1] (v8.1)" },
-    .{ 0x3dc0_0020, "ldr q0, [x1]" },
+    .{ 0x7dc0_0020, "ldr h0 with opc = 11" },
+    .{ 0x2ee2_8420, "sub v0.1d, v1.1d, v2.1d (size = 3, Q = 0)" },
     .{ 0xd53c_1000, "mrs x0, sctlr_el2" },
     .{ 0xd508_8720 | 4 << 16, "tlbi vae2, x0" },
     .{ 0xd503_201f | 1 << 21, "sysl (hint space with L = 1)" },
