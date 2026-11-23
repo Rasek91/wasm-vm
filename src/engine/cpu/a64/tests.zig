@@ -256,7 +256,7 @@ const program_cases = [_]ProgramCase{
     .{ .text = "adr x30, 1f; ret; mov x0, #1; 1: nop", .code = &.{ 0x1000_007e, 0xd65f_03c0, 0xd280_0020, 0xd503_201f }, .out = &.{ .{ .x(0), 0xdead_beef_dead_beef }, .{ .x(30), 0x4000_000c } } },
     .{ .text = "mov x0, #0; mov x1, #10; 1: add x0, x0, x1; subs x1, x1, #1; b.ne 1b", .code = &.{ 0xd280_0000, 0xd280_0141, 0x8b01_0000, 0xf100_0421, 0x54ff_ffc1 }, .out = &.{ .{ .x(0), 0x37 }, .{ .x(1), 0x0 }, .{ .nzcv, 0b0110 << 28 } } },
     .{ .text = "adr x0, .; adr x1, .+12; adrp x2, #0x1000; adrp x3, #-0x1000", .code = &.{ 0x1000_0000, 0x1000_0061, 0xb000_0002, 0xf0ff_ffe3 }, .out = &.{ .{ .x(0), 0x4000_0000 }, .{ .x(1), 0x4000_0010 }, .{ .x(2), 0x4000_1000 }, .{ .x(3), 0x3fff_f000 } } },
-    .{ .text = "nop; yield; wfi; mov x0, #3", .code = &.{ 0xd503_201f, 0xd503_203f, 0xd503_207f, 0xd280_0060 }, .out = &.{.{ .x(0), 0x3 }} },
+    .{ .text = "nop; yield; wfe; sev; mov x0, #3", .code = &.{ 0xd503_201f, 0xd503_203f, 0xd503_205f, 0xd503_209f, 0xd280_0060 }, .out = &.{.{ .x(0), 0x3 }} },
     .{ .text = "dsb ish; dmb ish; isb; mov x0, #3", .code = &.{ 0xd503_3b9f, 0xd503_3bbf, 0xd503_3fdf, 0xd280_0060 }, .out = &.{.{ .x(0), 0x3 }} },
     // loads
     .{ .text = "ldr x0, [x2]", .code = &.{0xf940_0040}, .in = &.{.{ .x(2), 0x4000_8000 }}, .out = &.{.{ .x(0), 0x8786_8584_8382_8180 }} },
@@ -336,12 +336,13 @@ test "branches, loads and stores, SP and XZR" {
 }
 
 const undefined_cases = [_]struct { u32, []const u8 }{
-    // Not implemented yet (FP/SIMD, exclusives, ...), or not without EL2/EL3.
+    // Not implemented yet (FP/SIMD, ...), not in ARMv8.0, or not without EL2/EL3.
     .{ 0xd400_0002, "hvc #0" }, // no PSCI handler in the test machine
     .{ 0xd400_0003, "smc #0" },
     .{ 0xd503_30ff, "sb" },
     .{ 0x1e62_2820, "fadd d0, d1, d2" },
-    .{ 0xc85f_7c20, "ldxr x0, [x1]" },
+    .{ 0xc8a0_7c41, "cas x0, x1, [x2] (v8.1)" },
+    .{ 0x089f_7c20, "stllrb w0, [x1] (v8.1)" },
     .{ 0x3dc0_0020, "ldr q0, [x1]" },
     .{ 0xd53c_1000, "mrs x0, sctlr_el2" },
     .{ 0xd508_8720 | 4 << 16, "tlbi vae2, x0" },

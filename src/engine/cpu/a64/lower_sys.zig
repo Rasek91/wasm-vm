@@ -5,7 +5,10 @@
 //! for ISB), MRS/MSR of plain registers (`get`/`set`, cpu/sysreg.zig), MSR DAIFSet, cache
 //! maintenance (nothing: guest RAM is coherent and the code map catches code writes) and DC ZVA
 //! (stores). Everything else ends the block with `Exit.system`, which `execute` performs in the
-//! engine with the full checks, including the EL0 traps of SCTLR_EL1 (EC 0x18).
+//! engine with the full checks, including the EL0 traps of SCTLR_EL1 (EC 0x18) and CNTKCTL_EL1.
+//! The engine also performs the store-exclusives (cpu/exclusive.zig), HVC as a PSCI call when
+//! the machine has PSCI (dev/psci.zig), writes of the timer registers (dev/timer.zig) and WFI,
+//! which ends the run with `idle` when no interrupt is pending. WFE, SEV and SEVL are NOPs.
 //!
 //! Barriers: one vCPU sees its own accesses in order, and TLB maintenance takes effect when the
 //! TLBI executes, so DSB and DMB have nothing to wait for (stage 5c maps them to wasm fences for
@@ -25,6 +28,9 @@ const exception = @import("../exception.zig");
 const mmu = @import("../mmu.zig");
 const tlb = @import("../tlb.zig");
 const machine = @import("../../vm/machine.zig");
+const timer = @import("../../dev/timer.zig");
+const psci = @import("../../dev/psci.zig");
+const exclusive = @import("../exclusive.zig");
 
 pub const eret = 0xd69f_03e0;
 
@@ -57,13 +63,18 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
         0 => {
             if (i.l) return error.Undefined;
             switch (i.crn) {
-                // HINT (NOP, YIELD, WFE, WFI, SEV, BTI, PAC hints, ...): no-ops for now; WFI
-                // becomes a wait for the interrupt controller in stage 5b.
-                2 => if (i.op1 != 3) return error.Undefined,
+                // HINT (NOP, YIELD, WFE, WFI, SEV, BTI, PAC hints, ...): no-ops, except WFI,
+                // which waits for an interrupt in the engine. WFE is a no-op: a vCPU spinning
+                // on it polls, and the timer's event stream isn't needed to wake it.
+                2 => {
+                    if (i.op1 != 3) return error.Undefined;
+                    if (isWfi(insn)) engine(b, insn, pc);
+                },
                 3 => {
                     if (i.op1 != 3) return error.Undefined;
                     switch (i.op2) {
-                        2, 4, 5 => {}, // CLREX (no exclusives yet), DSB, DMB
+                        2 => b.set(.excl_addr, b.imm(state.excl_none)), // CLREX
+                        4, 5 => {}, // DSB, DMB
                         6 => b.exit = .{ .jump = pc + 4 }, // ISB
                         else => return error.Undefined,
                     }
@@ -90,6 +101,11 @@ fn pstateField(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!v
 }
 
 const PstateOp = enum { spsel, daif_set, daif_clr };
+
+/// WFI (HINT #3; also accepts any Rt, which the encoding ignores).
+fn isWfi(insn: u32) bool {
+    return insn & 0xffff_ffe0 == 0xd503_2060;
+}
 
 fn pstateOp(i: Sys) ?PstateOp {
     if (i.rt != 31) return null;
@@ -160,11 +176,12 @@ fn sys(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!void {
         .maintenance_el1, .maintenance_uci => {},
         .dc_zva => {
             // Zero the aligned 64-byte block: eight stores, the first of which faults if any
-            // would (they are all on one page).
-            const base = b.bin(.@"and", getX(b, i.rt), b.imm(~@as(u64, sysreg.dc_zva_bytes - 1)), .x);
+            // would (they are all on one page). 20 ops: it must fit `ir.max_insn_ops`.
+            var addr = b.bin(.@"and", getX(b, i.rt), b.imm(~@as(u64, sysreg.dc_zva_bytes - 1)), .x);
             const zero = b.imm(0);
+            const eight = b.imm(8);
             for (0..sysreg.dc_zva_bytes / 8) |k| {
-                const addr = if (k == 0) base else b.bin(.add, base, b.imm(8 * k), .x);
+                if (k != 0) addr = b.bin(.add, addr, eight, .x);
                 b.store(addr, zero, .b64);
             }
         },
@@ -179,6 +196,8 @@ fn mrsMsr(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!void {
         error.Undefined => return error.Undefined,
         error.Trap => return engine(b, insn, pc),
     };
+    // EL0's access to the timer depends on CNTKCTL_EL1, which the context doesn't capture.
+    if (ctx.el == 0 and info.el0 == .timer) return engine(b, insn, pc);
     if (i.l) { // MRS
         const v = switch (info.storage) {
             .reg => |r| b.get(r),
@@ -214,34 +233,29 @@ fn xt(s: *const State, rt: u5) u64 {
     return if (rt == 31) 0 else s.regs[rt];
 }
 
-fn undefinedInstruction(s: *State) void {
+fn undefinedInstruction(s: *State) ?machine.Stop {
     exception.takeSync(s, .unknown, 0, s.pc);
-}
-
-/// A trap of an MSR, MRS or system instruction to EL1 (EC 0x18).
-fn trap(s: *State, i: Sys) void {
-    const iss = @as(u25, i.op0) << 20 | @as(u25, i.op2) << 17 | @as(u25, i.op1) << 14 |
-        @as(u25, i.crn) << 10 | @as(u25, i.rt) << 5 | @as(u25, i.crm) << 1 | @intFromBool(i.l);
-    exception.takeSync(s, .sys, iss, s.pc);
-}
-
-/// Performs the `Exit.system` instruction `insn` at `state.pc`: it continues at the next
-/// instruction or takes an exception. Only a bus error (DC ZVA) stops.
-pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
-    var addr: u64 = 0;
-    run(m, cpu, insn, &addr) catch |err| switch (err) {
-        error.BusError => return .{ .bus_error = .{ .pc = cpu.state.pc, .addr = addr } },
-    };
     return null;
 }
 
-/// On `error.BusError`, `bus_addr` is the physical address.
-fn run(m: *machine.Machine, cpu: machine.Vcpu, insn: u32, bus_addr: *u64) error{BusError}!void {
+/// A trap of an MSR, MRS or system instruction to EL1 (EC 0x18).
+fn trap(s: *State, i: Sys) ?machine.Stop {
+    const iss = @as(u25, i.op0) << 20 | @as(u25, i.op2) << 17 | @as(u25, i.op1) << 14 |
+        @as(u25, i.crn) << 10 | @as(u25, i.rt) << 5 | @as(u25, i.crm) << 1 | @intFromBool(i.l);
+    exception.takeSync(s, .sys, iss, s.pc);
+    return null;
+}
+
+/// Performs the `Exit.system` instruction `insn` at `state.pc`: it continues at the next
+/// instruction or takes an exception. It stops for a bus error (DC ZVA, STXR), a WFI with no
+/// interrupt pending (`Stop.idle`: the vCPU continues after the WFI) and PSCI's power-offs.
+pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
     const s = cpu.state;
     const pc = s.pc;
     if (insn == eret) {
         if (s.el == 0) return undefinedInstruction(s);
-        return exception.eret(s);
+        exception.eret(s);
+        return null;
     }
     if (insn >> 24 == 0xd4) {
         const imm: u16 = @truncate(insn >> 5);
@@ -249,26 +263,27 @@ fn run(m: *machine.Machine, cpu: machine.Vcpu, insn: u32, bus_addr: *u64) error{
             0 => switch (insn & 3) {
                 1 => exception.takeSync(s, .svc, imm, pc + 4),
                 2 => {
-                    // HVC goes to the engine's handler (PSCI, stage 5b); without one it is
+                    // PSCI handles HVC when the machine has it (Linux boots); otherwise HVC is
                     // UNDEFINED, as it is without EL2.
-                    const handler = m.hvc orelse return undefinedInstruction(s);
-                    if (s.el == 0) return undefinedInstruction(s);
-                    handler(m, s, imm);
+                    if (!m.psci or s.el == 0) return undefinedInstruction(s);
                     s.pc = pc + 4;
+                    return psci.call(m, cpu, imm);
                 },
-                else => undefinedInstruction(s),
+                else => return undefinedInstruction(s),
             },
             1 => exception.takeSync(s, .brk, imm, pc),
-            else => undefinedInstruction(s),
+            else => return undefinedInstruction(s),
         }
-        return;
+        return null;
     }
+    if (exclusive.isStore(insn)) return exclusive.store(m, cpu, insn);
     if (insn >> 22 != 0b1101010100) return undefinedInstruction(s);
     const i: Sys = @bitCast(insn);
     const sctlr = s.get(.sctlr_el1);
     s.pc = pc + 4;
     switch (i.op0) {
         0 => {
+            if (isWfi(insn)) return wait(m, cpu);
             const op = pstateOp(i) orelse return undo(s, pc, undefinedInstruction);
             if (i.crn != 4 or i.l) return undo(s, pc, undefinedInstruction);
             if (s.el == 0 and (op == .spsel or sctlr & sysreg.sctlr_uma == 0)) {
@@ -291,7 +306,7 @@ fn run(m: *machine.Machine, cpu: machine.Vcpu, insn: u32, bus_addr: *u64) error{
                     return trap(s, i);
                 }
             }
-            try sysOperation(m, cpu, op, xt(s, i.rt), pc, bus_addr);
+            return sysOperation(m, cpu, op, xt(s, i.rt), pc);
         },
         2, 3 => {
             const e = sysreg.encOf(insn);
@@ -303,24 +318,43 @@ fn run(m: *machine.Machine, cpu: machine.Vcpu, insn: u32, bus_addr: *u64) error{
                     error.Trap => trap(s, i),
                 };
             };
+            if (s.el == 0 and info.el0 == .timer and !timer.el0Allowed(s, e)) {
+                s.pc = pc;
+                return trap(s, i);
+            }
             if (i.l) {
                 const v = sysreg.read(s, e, info) catch return undo(s, pc, undefinedInstruction);
                 if (i.rt != 31) s.regs[i.rt] = v;
             } else {
                 const effect = sysreg.write(s, e, info, xt(s, i.rt)) catch return undo(s, pc, undefinedInstruction);
-                if (effect == .regime) s.fast_tlb.flush();
+                switch (effect) {
+                    .none => {},
+                    .regime => s.fast_tlb.flush(),
+                    .timer => m.updateTimers(cpu),
+                }
             }
         },
     }
+    return null;
+}
+
+/// WFI: the vCPU waits until an interrupt is pending at its CPU interface, whether or not
+/// PSTATE masks it. With none pending yet, the run returns `idle` (the PC is already past the
+/// WFI), so the host can sleep until the next timer deadline or an interrupt from outside.
+fn wait(m: *machine.Machine, cpu: machine.Vcpu) ?machine.Stop {
+    m.updateTimers(cpu);
+    if (@atomicLoad(u32, &cpu.state.irq, .monotonic) != 0) return null;
+    timer.markIdle(cpu.state);
+    return .idle;
 }
 
 /// Takes `exception` for the instruction at `pc` after all.
-fn undo(s: *State, pc: u64, comptime take: fn (*State) void) void {
+fn undo(s: *State, pc: u64, comptime take: fn (*State) ?machine.Stop) ?machine.Stop {
     s.pc = pc;
-    take(s);
+    return take(s);
 }
 
-fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc: u64, bus_addr: *u64) error{BusError}!void {
+fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc: u64) ?machine.Stop {
     const s = cpu.state;
     const as16 = s.get(.tcr_el1) & sysreg.tcr_as != 0;
     const asid: u16 = @truncate(if (as16) arg >> 48 else arg >> 48 & 0xff);
@@ -347,28 +381,31 @@ fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc:
             const write = op == .at_s1e1w or op == .at_s1e0w;
             const el: u1 = if (op == .at_s1e0r or op == .at_s1e0w) 0 else 1;
             s.set(.par_el1, mmu.at(&m.bus, s, cpu.tlb, arg, write, el));
-            return;
+            return null;
         },
-        .maintenance_el1, .maintenance_uci => return,
+        .maintenance_el1, .maintenance_uci => return null,
         .dc_zva => {
             // Normally lowered inline (as stores); here for completeness.
             const base = arg & ~@as(u64, sysreg.dc_zva_bytes - 1);
             for (0..sysreg.dc_zva_bytes / 8) |k| {
                 switch (m.store(cpu, base + 8 * k, .b64, 0, false)) {
                     .ok => {},
-                    .fault => |f| return exception.takeAbort(s, f, base + 8 * k, .write, pc),
+                    .fault => |f| {
+                        exception.takeAbort(s, f, base + 8 * k, .write, pc);
+                        return null;
+                    },
                     .bus_error => |pa| {
                         s.pc = pc;
-                        bus_addr.* = pa;
-                        return error.BusError;
+                        return .{ .bus_error = .{ .pc = pc, .addr = pa } };
                     },
                 }
             }
-            return;
+            return null;
         },
     }
     // TLB maintenance: the fast TLB is not ASID-tagged, so it goes entirely.
     s.fast_tlb.flush();
+    return null;
 }
 
 test sysOp {
@@ -393,4 +430,17 @@ test sysOp {
     try std.testing.expectEqual(false, sysAllowedAtEl0(.maintenance_uci, 0));
     try std.testing.expectEqual(true, sysAllowedAtEl0(.dc_zva, sysreg.sctlr_dze));
     try std.testing.expectEqual(null, sysAllowedAtEl0(.tlbi_all, ~@as(u64, 0)));
+}
+
+test "DC ZVA fits into one instruction's ops" {
+    var storage: [ir.max_insn_ops]ir.Op = undefined;
+    var b: ir.Builder = .init(0, &storage);
+    const s: State = .{};
+    var code: [4]u8 = undefined;
+    std.mem.writeInt(u32, &code, 0xd50b_7420, .little); // dc zva, x0
+    decode.translateOne(&b, &code, .of(&s));
+    try std.testing.expectEqual(1, b.block().insns);
+    var stores: u32 = 0;
+    for (b.block().ops) |op| stores += @intFromBool(op == .store);
+    try std.testing.expectEqual(8, stores);
 }

@@ -2,15 +2,16 @@
 //! emits one wasm module per region and has the host (web/jit.js) compile it into the engine's
 //! funcref table, where the dispatcher calls it with `call_indirect`.
 //!
-//! Module layout (one region function, no exports):
-//! - imports `e.m` (the shared memory: i64 addresses for memory64) and `e.t` (the engine's
-//!   funcref table: a table64 for memory64);
-//! - an active element segment places the function at its table slot, `table_base` + region
-//!   id, so the host never calls `table.set`.
+//! Module layout (one region function):
+//! - imports `e.m` (the shared memory: i64 addresses for memory64);
+//! - exports the function as `f`, which the host puts into its table slot, `table_base` +
+//!   region id. (Not an active element segment with the table imported: V8 keeps every
+//!   instance that imports a table alive as long as the table, and registering one gets slower
+//!   with each, so a long run would leak memory and slow down.)
 //!
 //! The region id comes from the block cache, which drops all regions on `reset`; the table
-//! slots are then reused by the next modules. Instantiating a module into a used slot just
-//! replaces the old function.
+//! slots are then reused by the next modules. Setting a used slot just replaces the old
+//! function, which can then be collected.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -48,7 +49,7 @@ pub const Stats = struct {
 };
 
 pub const Jit = struct {
-    /// Compiles a module and instantiates it, which places its function at `table_index`.
+    /// Compiles a module, instantiates it and puts its function into slot `table_index`.
     /// False if that failed.
     install: *const fn (bytes: []const u8, table_index: u32) bool,
     /// The first table slot for regions.
@@ -105,9 +106,9 @@ pub const Jit = struct {
         }
         region.grow(m, cpu);
 
-        const id = cache.addRegion().?;
+        const id = cache.addRegion(region.pages[0..region.n_pages]).?;
         const table_index = jit.table_base + id;
-        const bytes = jit.module(m, region.blocks(), table_index, regime(@bitCast(entry.key.ctx))) orelse {
+        const bytes = jit.module(m, region.blocks(), regime(@bitCast(entry.key.ctx))) orelse {
             cache.n_regions -= 1;
             entry.no_jit = true;
             return;
@@ -146,7 +147,7 @@ pub const Jit = struct {
     }
 
     /// Emits the module of a region into `buffer`. Null if it does not fit.
-    pub fn module(jit: *Jit, m: *const machine.Machine, blocks: []const *const ir.Block, table_index: u32, r: emit.Regime) ?[]const u8 {
+    pub fn module(jit: *Jit, m: *const machine.Machine, blocks: []const *const ir.Block, r: emit.Regime) ?[]const u8 {
         var w: emit.Writer = .{ .buf = &jit.buffer };
         const addr = jit.layout(m).addrType();
         w.bytes("\x00asm\x01\x00\x00\x00");
@@ -157,17 +158,14 @@ pub const Jit = struct {
         w.bytes(&.{ 1, 0x60, 3, @intFromEnum(addr), @intFromEnum(emit.ValType.i64), @intFromEnum(emit.ValType.i32), 1, @intFromEnum(emit.ValType.i32) });
         w.patch(at);
 
-        // Imports: e.m, the shared memory (limits: max | shared | memory64), and e.t, the table.
+        // Imports: e.m, the shared memory (limits: max | shared | memory64).
         w.byte(2);
         at = w.reserve();
-        w.uleb(2);
+        w.uleb(1);
         w.bytes(&.{ 1, 'e', 1, 'm', 0x02 });
         w.byte(if (jit.memory64) 0x07 else 0x03);
         w.uleb(0);
         w.uleb(jit.max_pages);
-        w.bytes(&.{ 1, 'e', 1, 't', 0x01, 0x70 });
-        w.byte(if (jit.memory64) 0x04 else 0x00);
-        w.uleb(0);
         w.patch(at);
 
         // Functions.
@@ -176,13 +174,10 @@ pub const Jit = struct {
         w.bytes(&.{ 1, 0 });
         w.patch(at);
 
-        // Elements: active, table 0, at `table_index`, function 0.
-        w.byte(9);
+        // Exports: function 0 as "f".
+        w.byte(7);
         at = w.reserve();
-        w.bytes(&.{ 1, 0 });
-        if (jit.memory64) w.i64Const(table_index) else w.i32Const(table_index);
-        w.op(.end);
-        w.bytes(&.{ 1, 0 });
+        w.bytes(&.{ 1, 1, 'f', 0x00, 0 });
         w.patch(at);
 
         // Code.
@@ -277,7 +272,8 @@ test "regions of the bare programs are valid modules" {
     const gpa = std.testing.allocator;
     const images = [_][]const u8{
         @embedFile("hello.elf"), @embedFile("arith.elf"),  @embedFile("smc.elf"), @embedFile("edge.elf"),
-        @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"),
+        @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"), @embedFile("excl.elf"),
+        @embedFile("gic.elf"),   @embedFile("timer.elf"),
     };
     for (images) |image| {
         for ([_]bool{ false, true }) |memory64| {
@@ -301,7 +297,7 @@ test "regions of the bare programs are valid modules" {
             jit.max_pages = if (memory64) 262144 else 65536;
             t.jit = jit;
             t.state.pc = try t.machine.loadElf(image);
-            try std.testing.expectEqual(machine.Stop.self_loop, t.run(100_000_000));
+            try std.testing.expectEqual(machine.Stop.self_loop, t.runTimed(100_000, 100_000_000)[0]);
             try std.testing.expect(Host.modules > 0);
             try std.testing.expectEqual(Host.modules, jit.stats.failed);
         }

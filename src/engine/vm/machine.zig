@@ -1,10 +1,18 @@
-//! The guest machine: RAM, the MMIO bus and the run loop that ties decoder, block cache,
-//! interpreter and JIT together, with the MMU and exceptions in between.
+//! The guest machine ("wasm-vm virt", QEMU-virt-like): RAM, the MMIO bus with the GICv2 and the
+//! PL011, and the run loop that ties decoder, block cache, interpreter and JIT together, with
+//! the MMU, exceptions, interrupts and the generic timer in between.
 //!
-//! Sharing: a `Machine` is set up once and is read-only while vCPUs run, so all vCPUs can use
-//! the same one. Everything a vCPU mutates is in its `Vcpu`. Devices are responsible for their
-//! own synchronization (the PL011 is only used by a single vCPU so far). The code map is
-//! machine-wide but only written by the single vCPU so far (stage 5c makes it shared).
+//! Sharing: a `Machine` is set up once; while vCPUs run, only its devices and the code map
+//! change. Everything else a vCPU mutates is in its `Vcpu` (the timers are in its `State`).
+//! Devices are responsible for their own synchronization (one vCPU so far: stage 5c adds a lock
+//! to the GIC). The code map is machine-wide but only written by the single vCPU so far (stage
+//! 5c makes it shared).
+//!
+//! Interrupts and time: before every dispatch step the vCPU's timers are brought up to date if
+//! their deadline (an instruction count, dev/timer.zig) has passed, and a pending, unmasked
+//! interrupt is taken. JIT regions run at most until that deadline, so a timer interrupt is
+//! taken within one region's straight-line run of it. Devices raise their lines at the GIC,
+//! which sets `State.irq`.
 //!
 //! Guest faults (translation, permission, alignment, undefined instructions, ...) become
 //! exceptions to EL1. Only physical accesses that hit neither RAM nor a device stop the vCPU
@@ -24,20 +32,33 @@ const exception = @import("../cpu/exception.zig");
 const mmu = @import("../cpu/mmu.zig");
 const Tlb = @import("../cpu/tlb.zig").Tlb;
 const Pl011 = @import("../dev/pl011.zig").Pl011;
+const gic = @import("../dev/gic.zig");
+const Gic = gic.Gic;
+const timer = @import("../dev/timer.zig");
 const elf = @import("../boot/elf.zig");
 
 /// Guest-physical memory map (QEMU-virt-like).
-pub const ram_base: u64 = 0x4000_0000;
+pub const gic_dist_base: u64 = 0x0800_0000;
+pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
+pub const ram_base: u64 = 0x4000_0000;
+/// The PL011's interrupt: SPI 1.
+pub const pl011_irq = gic.spi_base + 1;
 
-/// A memory-mapped device. `offset` is relative to `base`.
+/// A memory-mapped device. `offset` is relative to `base`; `cpu` is the index of the vCPU that
+/// accesses it (for banked registers).
 pub const Device = struct {
     base: u64,
     size: u64,
     ctx: *anyopaque,
-    read: *const fn (ctx: *anyopaque, offset: u64, size: ir.Size) u64,
-    write: *const fn (ctx: *anyopaque, offset: u64, size: ir.Size, value: u64) void,
+    read: *const fn (ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size) u64,
+    write: *const fn (ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size, value: u64) void,
 };
+
+/// The vCPU index of the vCPU with this MPIDR_EL1 (Aff0; the other affinity levels are 0).
+pub fn cpuIndexOf(s: *const State) u32 {
+    return @truncate(s.get(.mpidr_el1) & 0xff);
+}
 
 pub const page_size = 1 << block_cache.page_shift;
 
@@ -117,8 +138,8 @@ pub const Bus = struct {
     /// Check mode records the reference interpreter's RAM writes here.
     log: ?*PageLog = null,
 
-    /// Reads `size` bytes (little-endian), or null if nothing is mapped there.
-    pub fn read(bus: *const Bus, addr: u64, size: ir.Size) ?u64 {
+    /// Reads `size` bytes (little-endian) for vCPU `cpu`, or null if nothing is mapped there.
+    pub fn read(bus: *const Bus, addr: u64, size: ir.Size, cpu: u32) ?u64 {
         if (bus.ramBytes(addr, size.bytes())) |p| return switch (size) {
             .b8 => p[0],
             .b16 => std.mem.readInt(u16, p[0..2], .little),
@@ -126,11 +147,11 @@ pub const Bus = struct {
             .b64 => std.mem.readInt(u64, p[0..8], .little),
         };
         const dev = bus.device(addr, size) orelse return null;
-        return dev.read(dev.ctx, addr - dev.base, size);
+        return dev.read(dev.ctx, cpu, addr - dev.base, size);
     }
 
-    /// Writes the low `size` bytes of `value`; false if nothing is mapped there.
-    pub fn write(bus: *const Bus, addr: u64, size: ir.Size, value: u64) bool {
+    /// Writes the low `size` bytes of `value` for vCPU `cpu`; false if nothing is mapped there.
+    pub fn write(bus: *const Bus, addr: u64, size: ir.Size, value: u64, cpu: u32) bool {
         if (bus.ramBytes(addr, size.bytes())) |p| {
             bus.code.noteWrite(addr - ram_base, size.bytes());
             if (bus.log) |log| log.note(addr - ram_base, size.bytes());
@@ -143,7 +164,7 @@ pub const Bus = struct {
             return true;
         }
         const dev = bus.device(addr, size) orelse return false;
-        dev.write(dev.ctx, addr - dev.base, size, value);
+        dev.write(dev.ctx, cpu, addr - dev.base, size, value);
         return true;
     }
 
@@ -192,6 +213,14 @@ pub const Stop = union(enum) {
     bus_error: struct { pc: u64, addr: u64 },
     /// Check mode only: the JIT and the interpreter disagree (vm/check.zig has the details).
     divergence,
+    /// The vCPU executed WFI with no interrupt pending: nothing to do until the next timer
+    /// deadline (dev/timer.zig `ticksToNext`) or an interrupt from outside. The PC is past the
+    /// WFI, so running again just continues.
+    idle,
+    /// PSCI SYSTEM_OFF (or CPU_OFF of the only vCPU).
+    poweroff,
+    /// PSCI SYSTEM_RESET.
+    reset,
 };
 
 /// Everything one vCPU owns and mutates. Nothing in it is shared with other vCPUs.
@@ -226,22 +255,104 @@ pub const Lookup = union(enum) {
 
 pub const Machine = struct {
     bus: Bus,
+    gic: Gic,
     uart: Pl011,
-    devices: [1]Device,
+    devices: [3]Device,
     code: CodeMap,
-    /// Handles HVC at EL1 (PSCI, stage 5b) with the immediate; null makes HVC UNDEFINED.
-    hvc: ?*const fn (m: *Machine, s: *State, imm: u16) void = null,
+    /// HVC #0 at EL1 calls PSCI (dev/psci.zig). Off for bare ELF programs, where HVC is
+    /// UNDEFINED (no EL2), on for Linux.
+    psci: bool,
+    /// vCPUs on the board (MPIDR Aff0 0 to n_cpus - 1).
+    n_cpus: u32,
 
-    /// Sets up the machine in place (the bus points into `m`, so it must not move afterwards).
-    /// `code_pages` needs `CodeMap.len(ram.len)` bytes.
+    /// Sets up the machine in place (the bus and devices point into `m`, so it must not move
+    /// afterwards). `code_pages` needs `CodeMap.len(ram.len)` bytes. vCPUs `attach` their
+    /// interrupt input.
     pub fn init(m: *Machine, ram: []u8, code_pages: []u8, uart_out: *std.Io.Writer) void {
         std.debug.assert(code_pages.len >= CodeMap.len(ram.len));
         @memset(code_pages, 0);
-        m.uart = .{ .out = uart_out };
-        m.devices = .{m.uart.device(pl011_base)};
+        m.n_cpus = 1;
+        m.gic = .{ .n_cpus = @intCast(m.n_cpus) };
+        m.uart = .{ .out = uart_out, .gic = &m.gic, .irq = pl011_irq };
+        m.devices = .{
+            .{ .base = gic_dist_base, .size = gic.dist_size, .ctx = &m.gic, .read = distRead, .write = distWrite },
+            .{ .base = gic_cpu_base, .size = gic.cpu_size, .ctx = &m.gic, .read = cpuRead, .write = cpuWrite },
+            m.uart.device(pl011_base),
+        };
         m.code = .{ .pages = code_pages };
         m.bus = .{ .ram = ram, .devices = &m.devices, .code = &m.code };
-        m.hvc = null;
+        m.psci = false;
+    }
+
+    /// Connects the vCPU with state `s` (by its MPIDR) to the GIC.
+    pub fn attach(m: *Machine, s: *State) void {
+        m.gic.attach(cpuIndexOf(s), &s.irq);
+    }
+
+    /// Puts the devices back into their reset state.
+    pub fn resetDevices(m: *Machine) void {
+        m.gic.reset();
+        m.uart.reset();
+    }
+
+    /// Copies the state of `other`'s devices (check mode's reference machine), keeping this
+    /// machine's own connections.
+    pub fn copyDevices(m: *Machine, other: *const Machine) void {
+        const outputs = m.gic.outputs;
+        m.gic = other.gic;
+        m.gic.outputs = outputs;
+        m.uart.regs = other.uart.regs;
+        m.gic.update();
+    }
+
+    /// The vCPU index of the CPU an MPIDR value (as PSCI takes it) names, if it exists.
+    pub fn cpuIndex(m: *const Machine, mpidr: u64) ?u32 {
+        if (mpidr & 0xff_00ff_ff00 != 0 or mpidr & 0xff >= m.n_cpus) return null;
+        return @intCast(mpidr & 0xff);
+    }
+
+    fn distRead(ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size) u64 {
+        const g: *Gic = @ptrCast(@alignCast(ctx));
+        return g.distRead(cpu, offset, size);
+    }
+
+    fn distWrite(ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size, value: u64) void {
+        const g: *Gic = @ptrCast(@alignCast(ctx));
+        g.distWrite(cpu, offset, size, value);
+    }
+
+    fn cpuRead(ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size) u64 {
+        const g: *Gic = @ptrCast(@alignCast(ctx));
+        return g.cpuRead(cpu, offset, size);
+    }
+
+    fn cpuWrite(ctx: *anyopaque, cpu: u32, offset: u64, size: ir.Size, value: u64) void {
+        const g: *Gic = @ptrCast(@alignCast(ctx));
+        g.cpuWrite(cpu, offset, size, value);
+    }
+
+    /// Brings the vCPU's counter up to the host time `now` (in counter ticks) and its timers
+    /// with it. Called before every run slice.
+    pub fn syncTime(m: *Machine, cpu: Vcpu, now: u64) void {
+        timer.sync(cpu.state, now);
+        m.updateTimers(cpu);
+    }
+
+    /// Sets the vCPU's timer interrupt lines from the timers' state and computes the next
+    /// deadline.
+    pub fn updateTimers(m: *Machine, cpu: Vcpu) void {
+        const s = cpu.state;
+        const index = cpuIndexOf(s);
+        m.gic.setLevel(index, timer.ppi_phys, timer.level(s, .phys));
+        m.gic.setLevel(index, timer.ppi_virt, timer.level(s, .virt));
+        s.timer.deadline = timer.deadline(s);
+    }
+
+    /// Updates the timers if their deadline has passed and takes a pending, unmasked interrupt.
+    pub fn poll(m: *Machine, cpu: Vcpu) void {
+        const s = cpu.state;
+        if (s.insns >= s.timer.deadline) m.updateTimers(cpu);
+        if (exception.pendingInterrupt(s)) |kind| exception.takeInterrupt(s, kind);
     }
 
     /// Copies a bare ELF image into RAM and returns its entry point.
@@ -259,14 +370,15 @@ pub const Machine = struct {
         return .budget;
     }
 
-    /// One dispatch: a pending interrupt is taken first; then the JIT region that covers the
-    /// block at the PC runs (until `end` instructions at most), or else the interpreted block.
+    /// One dispatch: timers and interrupts are polled first; then the JIT region that covers
+    /// the block at the PC runs (until `end` instructions or the next timer deadline at most),
+    /// or else the interpreted block.
     pub fn step(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
         const s = cpu.state;
-        if (exception.pendingInterrupt(s)) |kind| exception.takeInterrupt(s, kind);
+        m.poll(cpu);
         const pc = s.pc;
         const insns = s.insns;
-        const stop = m.dispatch(cpu, end);
+        const stop = m.dispatch(cpu, @min(end, s.timer.deadline));
         if (stop == null and s.pc == pc and s.insns == insns) return .{ .exception_loop = pc };
         return stop;
     }
@@ -406,8 +518,9 @@ pub const Machine = struct {
     /// Reads `size` bytes at `va` for the vCPU, with EL0's permissions if `unpriv`.
     pub fn load(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, unpriv: bool) Access {
         const s = cpu.state;
+        const index = cpuIndexOf(s);
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
-            return if (m.bus.read(va, size)) |v| .{ .ok = v } else .{ .bus_error = va };
+            return if (m.bus.read(va, size, index)) |v| .{ .ok = v } else .{ .bus_error = va };
         }
         const pa = switch (m.translateData(cpu, va, size, .read, unpriv)) {
             .ok => |pa| pa,
@@ -418,20 +531,21 @@ pub const Machine = struct {
                 var v: u64 = 0;
                 for (0..size.bytes()) |k| {
                     const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
-                    const byte = m.bus.read(at, .b8) orelse return .{ .bus_error = at };
+                    const byte = m.bus.read(at, .b8, index) orelse return .{ .bus_error = at };
                     v |= byte << @intCast(8 * k);
                 }
                 return .{ .ok = v };
             },
         };
-        return if (m.bus.read(pa, size)) |v| .{ .ok = v } else .{ .bus_error = pa };
+        return if (m.bus.read(pa, size, index)) |v| .{ .ok = v } else .{ .bus_error = pa };
     }
 
     /// Writes the low `size` bytes of `value` at `va` for the vCPU.
     pub fn store(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, value: u64, unpriv: bool) Access {
         const s = cpu.state;
+        const index = cpuIndexOf(s);
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
-            return if (m.bus.write(va, size, value)) .{ .ok = 0 } else .{ .bus_error = va };
+            return if (m.bus.write(va, size, value, index)) .{ .ok = 0 } else .{ .bus_error = va };
         }
         const pa = switch (m.translateData(cpu, va, size, .write, unpriv)) {
             .ok => |pa| pa,
@@ -440,12 +554,12 @@ pub const Machine = struct {
                 const first = page_size - va % page_size;
                 for (0..size.bytes()) |k| {
                     const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
-                    if (!m.bus.write(at, .b8, value >> @intCast(8 * k))) return .{ .bus_error = at };
+                    if (!m.bus.write(at, .b8, value >> @intCast(8 * k), index)) return .{ .bus_error = at };
                 }
                 return .{ .ok = 0 };
             },
         };
-        return if (m.bus.write(pa, size, value)) .{ .ok = 0 } else .{ .bus_error = pa };
+        return if (m.bus.write(pa, size, value, index)) .{ .ok = 0 } else .{ .bus_error = pa };
     }
 
     const DataTranslation = union(enum) {
@@ -497,8 +611,10 @@ pub const TestMachine = struct {
     jit: ?*Jit = null,
     ram: []u8,
     code_pages: []u8,
-    out_buffer: [256]u8,
+    out_buffer: [4096]u8,
     out: std.Io.Writer,
+    /// The host time for `runTimed`, in counter ticks.
+    now: u64,
 
     pub fn create(gpa: std.mem.Allocator, ram_size: usize) !*TestMachine {
         const t = try gpa.create(TestMachine);
@@ -510,6 +626,8 @@ pub const TestMachine = struct {
         t.out = .fixed(&t.out_buffer);
         t.machine.init(t.ram, t.code_pages, &t.out);
         t.state = .{ .pc = ram_base };
+        t.machine.attach(&t.state);
+        t.now = 0;
         t.cache.reset();
         t.tlb = .{};
         t.jit = null;
@@ -525,6 +643,7 @@ pub const TestMachine = struct {
     /// Loads a bare ELF and starts over at its entry point.
     pub fn load(t: *TestMachine, image: []const u8) !void {
         t.state = .{ .pc = try t.machine.loadElf(image) };
+        t.machine.resetDevices();
         t.cache.reset();
         t.tlb = .{};
         @memset(t.code_pages, 0);
@@ -538,6 +657,26 @@ pub const TestMachine = struct {
     pub fn run(t: *TestMachine, budget: u64) Stop {
         return t.machine.run(t.vcpu(), budget);
     }
+
+    /// Runs like the host does: in slices of `slice` instructions, each 1 ms of host time
+    /// later, sleeping through `idle` until the next timer deadline. Returns the first other
+    /// stop, or `budget` after `max_insns`.
+    pub fn runTimed(t: *TestMachine, slice: u64, max_insns: u64) struct { Stop, u32 } {
+        var idles: u32 = 0;
+        while (t.state.insns < max_insns) {
+            t.machine.syncTime(t.vcpu(), t.now);
+            const stop = t.run(slice);
+            switch (stop) {
+                .budget => t.now += timer.frequency / 1000,
+                .idle => {
+                    idles += 1;
+                    t.now += @max(timer.ticksToNext(&t.state) orelse timer.frequency / 1000, 1);
+                },
+                else => return .{ stop, idles },
+            }
+        }
+        return .{ .budget, idles };
+    }
 };
 
 test Bus {
@@ -545,20 +684,23 @@ test Bus {
     defer t.destroy(std.testing.allocator);
     const bus = &t.machine.bus;
 
-    try std.testing.expect(bus.write(ram_base + 1, .b64, 0x1122_3344_5566_7788));
-    try std.testing.expectEqual(0x2233_4455_6677_8800, bus.read(ram_base, .b64));
-    try std.testing.expectEqual(0x88, bus.read(ram_base + 1, .b8));
-    try std.testing.expectEqual(0x7788, bus.read(ram_base + 1, .b16));
+    try std.testing.expect(bus.write(ram_base + 1, .b64, 0x1122_3344_5566_7788, 0));
+    try std.testing.expectEqual(0x2233_4455_6677_8800, bus.read(ram_base, .b64, 0));
+    try std.testing.expectEqual(0x88, bus.read(ram_base + 1, .b8, 0));
+    try std.testing.expectEqual(0x7788, bus.read(ram_base + 1, .b16, 0));
     // The last bytes of RAM, and accesses that run past its end or start below it.
-    try std.testing.expect(bus.write(ram_base + 4092, .b32, 0xdead_beef));
-    try std.testing.expectEqual(0xdead_beef, bus.read(ram_base + 4092, .b32));
-    try std.testing.expectEqual(null, bus.read(ram_base + 4093, .b32));
-    try std.testing.expectEqual(null, bus.read(ram_base - 1, .b16));
-    try std.testing.expect(!bus.write(0, .b8, 0));
-    // MMIO.
-    try std.testing.expect(bus.write(pl011_base, .b32, 'A'));
+    try std.testing.expect(bus.write(ram_base + 4092, .b32, 0xdead_beef, 0));
+    try std.testing.expectEqual(0xdead_beef, bus.read(ram_base + 4092, .b32, 0));
+    try std.testing.expectEqual(null, bus.read(ram_base + 4093, .b32, 0));
+    try std.testing.expectEqual(null, bus.read(ram_base - 1, .b16, 0));
+    try std.testing.expect(!bus.write(0, .b8, 0, 0));
+    // MMIO: the PL011, the GIC's two parts, and a hole.
+    try std.testing.expect(bus.write(pl011_base, .b32, 'A', 0));
     try std.testing.expectEqualStrings("A", t.out.buffered());
-    try std.testing.expectEqual(null, bus.read(pl011_base + Pl011.size - 2, .b32));
+    try std.testing.expectEqual(null, bus.read(pl011_base + Pl011.size - 2, .b32, 0));
+    try std.testing.expectEqual(0x0200_143b, bus.read(gic_dist_base + 8, .b32, 0));
+    try std.testing.expectEqual(0x0202_143b, bus.read(gic_cpu_base + 0xfc, .b32, 0));
+    try std.testing.expectEqual(null, bus.read(0x0a00_0000, .b32, 0));
     try std.testing.expectEqual(null, bus.codeAt(pl011_base));
     try std.testing.expectEqual(4, bus.codeAt(ram_base + 4092).?.len);
     try std.testing.expectEqual(null, bus.readRam(pl011_base));
@@ -601,6 +743,28 @@ test "tlb.elf sees its remappings after TLB maintenance" {
     const t = try runBare(@embedFile("tlb.elf"));
     defer t.destroy(std.testing.allocator);
     try std.testing.expectEqualStrings("tlb ok\n", t.out.buffered());
+}
+
+test "excl.elf passes" {
+    const t = try runBare(@embedFile("excl.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("excl ok\n", t.out.buffered());
+}
+
+test "gic.elf passes" {
+    const t = try runBare(@embedFile("gic.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("gic ok\n", t.out.buffered());
+}
+
+test "timer.elf gets its interrupts, also from WFI" {
+    const t = try TestMachine.create(std.testing.allocator, 1 << 20);
+    defer t.destroy(std.testing.allocator);
+    try t.load(@embedFile("timer.elf"));
+    const stop, const idles = t.runTimed(10_000, 100_000_000);
+    try std.testing.expectEqual(Stop.self_loop, stop);
+    try std.testing.expectEqualStrings("timer ok\n", t.out.buffered());
+    try std.testing.expect(idles >= 2);
 }
 
 test "run stops at the budget, at bus errors and at exception loops" {

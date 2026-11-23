@@ -17,7 +17,10 @@
 //! A JIT region is one wasm function that runs a batch of blocks (jit/module.zig). Every block
 //! that is part of a region points at it with its entry index into the function, so the
 //! dispatcher can enter the region at any of its blocks. All blocks of a region share their
-//! context and address space, so entering at any of them is valid whenever that one is.
+//! context and address space, so entering at any of them is valid whenever that one is. A block
+//! can be part of several regions (a region copies the code of the blocks it grows into) but
+//! points at one, so a region also lists the physical pages of its blocks' code, and dropping a
+//! block drops every region with code on its page.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -56,14 +59,15 @@ pub const Translations = union(enum) {
 };
 
 pub const BlockCache = struct {
-    pub const max_blocks = 8192;
-    pub const max_ops = 128 * 1024;
+    pub const max_blocks = 65535;
+    pub const max_ops = 1024 * 1024;
     /// Region ids are table slots (jit/module.zig), so this also bounds the JIT's table use.
     pub const max_regions = 4096;
     /// A region spans at most this many guest pages, so invalidation stays cheap to track.
     pub const max_region_pages = 4;
-    /// Open addressing with linear probing; twice `max_blocks` keeps the probes short.
-    const map_len = 2 * max_blocks;
+    /// Open addressing with linear probing; at least twice `max_blocks` keeps the probes short.
+    /// A power of two, for the multiplicative hash.
+    const map_len = std.math.ceilPowerOfTwoAssert(usize, 2 * max_blocks);
     const hash_shift: u6 = 64 - @ctz(@as(u64, map_len));
 
     pub const Entry = struct {
@@ -92,6 +96,9 @@ pub const BlockCache = struct {
 
     pub const Region = struct {
         live: bool,
+        /// The physical pages of its blocks' code.
+        pages: [max_region_pages]u64,
+        n_pages: u8,
     };
 
     /// Entry index + 1 per slot, 0 = empty.
@@ -106,6 +113,18 @@ pub const BlockCache = struct {
     n_regions: u32,
     /// Changes whenever blocks are dropped.
     generation: u32,
+    counters: Counters,
+
+    /// Why blocks were dropped (for vm_stat). The owner zeroes them.
+    pub const Counters = struct {
+        /// Everything dropped: full, or out of region ids.
+        resets: u64 = 0,
+        /// Invalidations that dropped blocks: by writes to code, by TLB maintenance.
+        code_writes: u64 = 0,
+        tlbi: u64 = 0,
+        /// Blocks dropped by invalidations.
+        dropped: u64 = 0,
+    };
 
     /// Drops every block and region. Also initializes a fresh cache.
     pub fn reset(c: *BlockCache) void {
@@ -114,6 +133,7 @@ pub const BlockCache = struct {
         c.n_ops = 0;
         c.n_regions = 0;
         c.generation +%= 1;
+        c.counters.resets +%= 1;
     }
 
     /// The block at `pc` for context `ctx` and ASID `asid`.
@@ -154,19 +174,20 @@ pub const BlockCache = struct {
         c.map[i] = @intCast(index + 1);
     }
 
-    /// Registers a region and returns its id, or null if all ids are taken (the caller resets
-    /// the cache).
-    pub fn addRegion(c: *BlockCache) ?u16 {
+    /// Registers a region with code on the physical `pages` and returns its id, or null if all
+    /// ids are taken (the caller resets the cache).
+    pub fn addRegion(c: *BlockCache, pages: []const u64) ?u16 {
         if (c.n_regions == max_regions) return null;
         const id = c.n_regions;
-        c.regions[id] = .{ .live = true };
+        c.regions[id] = .{ .live = true, .pages = undefined, .n_pages = @intCast(pages.len) };
+        @memcpy(c.regions[id].pages[0..pages.len], pages);
         c.n_regions += 1;
         return @intCast(id);
     }
 
     /// Drops every block whose code is on the physical page `ppage` (the guest wrote to it).
     pub fn invalidatePage(c: *BlockCache, ppage: u64) void {
-        c.invalidate(ppage, struct {
+        c.invalidate(ppage, &c.counters.code_writes, struct {
             fn f(page: u64, e: *const Entry) bool {
                 return e.key.ppage == page;
             }
@@ -175,7 +196,7 @@ pub const BlockCache = struct {
 
     /// Drops the blocks whose translation TLB maintenance invalidates.
     pub fn invalidateTranslations(c: *BlockCache, what: Translations) void {
-        c.invalidate(what, struct {
+        c.invalidate(what, &c.counters.tlbi, struct {
             fn f(w: Translations, e: *const Entry) bool {
                 const k = e.key;
                 if (!k.translated) return false;
@@ -189,17 +210,36 @@ pub const BlockCache = struct {
         }.f);
     }
 
-    /// Drops the blocks `matches` selects and every region that contains one. Blocks of a
-    /// dropped region that stay go back to the interpreter.
-    fn invalidate(c: *BlockCache, arg: anytype, comptime matches: fn (@TypeOf(arg), *const Entry) bool) void {
-        var any = false;
+    /// Drops the blocks `matches` selects and every region that contains one (every region with
+    /// code on the page of one). Blocks of a dropped region that stay go back to the
+    /// interpreter.
+    fn invalidate(c: *BlockCache, arg: anytype, counter: *u64, comptime matches: fn (@TypeOf(arg), *const Entry) bool) void {
+        var dropped: u64 = 0;
+        // The pages of the dropped blocks (all regions go if there are too many).
+        var pages: [16]u64 = undefined;
+        var n_pages: usize = 0;
+        var all_regions = false;
         for (c.entries[0..c.n_blocks]) |*e| {
             if (!e.live or !matches(arg, e)) continue;
             e.live = false;
-            any = true;
-            if (e.region != 0) c.regions[e.region - 1].live = false;
+            dropped += 1;
+            if (std.mem.indexOfScalar(u64, pages[0..n_pages], e.key.ppage) != null) continue;
+            if (n_pages == pages.len) {
+                all_regions = true;
+            } else {
+                pages[n_pages] = e.key.ppage;
+                n_pages += 1;
+            }
         }
-        if (!any) return;
+        if (dropped == 0) return;
+        for (c.regions[0..c.n_regions]) |*r| {
+            if (!r.live) continue;
+            for (r.pages[0..r.n_pages]) |page| {
+                if (all_regions or std.mem.indexOfScalar(u64, pages[0..n_pages], page) != null) r.live = false;
+            }
+        }
+        counter.* +%= 1;
+        c.counters.dropped +%= dropped;
         c.generation +%= 1;
         @memset(&c.map, 0);
         for (c.entries[0..c.n_blocks], 0..) |*e, i| {
@@ -265,9 +305,11 @@ test "invalidatePage drops the page's blocks and the regions that contain them" 
         b.insns = 1;
         _ = c.insert(&b, physical(pc));
     }
-    // Region 0 covers pages 0x40000 and 0x40001, region 1 only page 0x40002.
-    const r0 = c.addRegion().?;
-    const r1 = c.addRegion().?;
+    // Region 0 covers pages 0x40000 and 0x40001, region 1 only page 0x40002, and region 2
+    // (pointed at by no block) copied the code of the block on page 0x40000 too.
+    const r0 = c.addRegion(&.{ 0x40000, 0x40001 }).?;
+    const r1 = c.addRegion(&.{0x40002}).?;
+    const r2 = c.addRegion(&.{ 0x40002, 0x40000 }).?;
     for (pcs[0..3], 0..) |pc, i| {
         const e = c.lookup(pc, 0, 0).?;
         e.region = r0 + 1;
@@ -283,7 +325,7 @@ test "invalidatePage drops the page's blocks and the regions that contain them" 
     // The block on page 0x40001 stays, but its region is gone.
     try std.testing.expectEqual(0, c.lookup(pcs[2], 0, 0).?.region);
     try std.testing.expectEqual(r1 + 1, c.lookup(pcs[3], 0, 0).?.region);
-    try std.testing.expect(!c.regions[r0].live and c.regions[r1].live);
+    try std.testing.expect(!c.regions[r0].live and c.regions[r1].live and !c.regions[r2].live);
 
     // The page can be translated again.
     var b = c.builder(pcs[0]);

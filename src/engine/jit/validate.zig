@@ -12,7 +12,7 @@ pub const Error = error{
     BadSection,
     BadType,
     BadImport,
-    BadElement,
+    BadExport,
     BadCode,
     BadLocal,
     BadMemarg,
@@ -99,26 +99,20 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
     try types.done();
 
     var imports = try r.section(2);
-    try imports.expect(&.{ 2, 1, 'e', 1, 'm', 0x02 }, error.BadImport);
+    try imports.expect(&.{ 1, 1, 'e', 1, 'm', 0x02 }, error.BadImport);
     if (try imports.byte() != @as(u8, if (memory64) 0x07 else 0x03)) return error.BadImport;
     _ = try imports.uleb(u64);
     const max_pages = try imports.uleb(u64);
     if (max_pages > @as(u64, if (memory64) 262144 else 65536)) return error.BadImport;
-    try imports.expect(&.{ 1, 'e', 1, 't', 0x01, 0x70 }, error.BadImport);
-    if (try imports.byte() != @as(u8, if (memory64) 0x04 else 0x00)) return error.BadImport;
-    _ = try imports.uleb(u64);
     try imports.done();
 
     var functions = try r.section(3);
     try functions.expect(&.{ 1, 0 }, error.BadSection);
     try functions.done();
 
-    var elements = try r.section(9);
-    try elements.expect(&.{ 1, 0 }, error.BadElement);
-    if (try elements.byte() != @intFromEnum(if (memory64) Op.i64_const else Op.i32_const)) return error.BadElement;
-    try elements.sleb(if (memory64) 64 else 32);
-    try elements.expect(&.{ @intFromEnum(Op.end), 1, 0 }, error.BadElement);
-    try elements.done();
+    var exports = try r.section(7);
+    try exports.expect(&.{ 1, 1, 'f', 0x00, 0 }, error.BadExport);
+    try exports.done();
 
     var code = try r.section(10);
     try code.expect(&.{1}, error.BadCode);
@@ -338,9 +332,9 @@ fn function(r: *Reader, params: [3]T, memory64: bool) Error!void {
 test "the validator rejects broken bodies" {
     const header = "\x00asm\x01\x00\x00\x00" ++
         "\x01\x08\x01\x60\x03\x7f\x7e\x7f\x01\x7f" ++
-        "\x02\x13\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01t\x01\x70\x00\x00" ++
+        "\x02\x0b\x01\x01e\x01m\x02\x03\x00\x80\x80\x04" ++
         "\x03\x02\x01\x00" ++
-        "\x09\x07\x01\x00\x41\x10\x0b\x01\x00";
+        "\x07\x05\x01\x01f\x00\x00";
     const Case = struct { body: []const u8, err: ?Error };
     const cases = [_]Case{
         .{ .body = "\x00\x41\x00\x0b", .err = null }, // i32.const 0

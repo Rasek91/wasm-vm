@@ -5,9 +5,12 @@
 // BigInt), the same in both builds, so this file doesn't care which one it runs.
 import { Jit } from './jit.js';
 
-export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence']; // machine.Stop
-const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram']; // main.zig Status
-const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow']; // main.zig vm_stat
+export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
+const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
+  'unsupported_compression', 'bad_compression', 'no_kernel']; // main.zig Status
+const WASM_PAGE = 65536;
+const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbiDrops',
+  'droppedBlocks']; // main.zig vm_stat
 
 // Memory layout in wasm pages: the engine (its data, stack and heap) first, then the guest RAM,
 // then (check mode) the reference interpreter's copy of it.
@@ -35,11 +38,43 @@ export async function createVm({ module, memory, mem, enginePages, ramPages, jit
       expect('vm_load_elf', vm.vm_load_elf(elf.length));
     },
 
-    // Runs about `budget` instructions; returns the stop reason's name.
-    run(budget) {
-      const stop = vm.vm_run(budget);
+    // Copies an arm64 Linux kernel (Image, Image.gz or EFI zboot) into the top of guest RAM and
+    // unpacks it.
+    loadKernel(file) {
+      const page = vm.vm_kernel_buffer(file.length) >>> 0;
+      if (page === 0) throw new Error(`the kernel has ${file.length} bytes: too large for the guest RAM`);
+      new Uint8Array(memory.buffer, page * WASM_PAGE, file.length).set(file);
+      expect('vm_load_kernel', vm.vm_load_kernel(file.length));
+    },
+
+    // Copies an initrd into guest RAM after the kernel (after loadKernel, before boot).
+    loadInitrd(file) {
+      const page = vm.vm_initrd_buffer(file.length) >>> 0;
+      if (page === 0) throw new Error(`the initrd has ${file.length} bytes: no room in the guest RAM`);
+      new Uint8Array(memory.buffer, page * WASM_PAGE, file.length).set(file);
+      expect('vm_set_initrd', vm.vm_set_initrd(file.length));
+    },
+
+    // Generates the device tree (with the command line and an RNG seed) and resets the vCPU to
+    // the kernel's entry.
+    boot(cmdline, seed) {
+      const bytes = new TextEncoder().encode(cmdline);
+      if (bytes.length + seed.length > vm.vm_boot_capacity() >>> 0) throw new Error('the command line is too long');
+      const buffer = new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length + seed.length);
+      buffer.set(bytes);
+      buffer.set(seed, bytes.length);
+      expect('vm_boot', vm.vm_boot(bytes.length, seed.length));
+    },
+
+    // Runs about `budget` instructions at host time `nowMs` (performance.now()); returns the stop
+    // reason's name.
+    run(budget, nowMs) {
+      const stop = vm.vm_run(budget, nowMs);
       return STOP[stop] ?? `stop ${stop}`;
     },
+
+    // After an 'idle' stop: milliseconds until the next timer interrupt, or -1 if none is armed.
+    idleMs: () => vm.vm_idle_ms(),
 
     // The PL011 output since the last call, copied out of the shared memory.
     takeUart() {

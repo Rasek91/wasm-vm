@@ -1,5 +1,8 @@
-//! Runtime of the bare programs that use exceptions and the MMU (mmu.zig, faults.zig, tlb.zig):
-//! startup, the exception vectors, the PL011, system register access and page tables.
+//! Runtime of the bare programs that use exceptions, interrupts and the MMU (mmu.zig, faults.zig,
+//! tlb.zig, excl.zig, gic.zig, timer.zig): startup, the exception vectors, the PL011, the
+//! GICv2, system register access and page tables.
+//!
+//! `_start` passes X0-X3 on to `main` (boot.zig reads its boot arguments there).
 //!
 //! The vectors save the interrupted context in a `Frame` on the EL1 stack and call the root
 //! file's `pub fn exception(f: *Frame, vector: u64) void` with the vector index (0–15: current
@@ -22,10 +25,10 @@ comptime {
         \\ .section .text.boot, "ax"
         \\ .global _start
         \\ _start:
-        \\   ldr x0, =stack_top
-        \\   mov sp, x0
-        \\   ldr x0, =vectors
-        \\   msr vbar_el1, x0
+        \\   ldr x9, =stack_top
+        \\   mov sp, x9
+        \\   ldr x9, =vectors
+        \\   msr vbar_el1, x9
         \\   bl main
         \\ 1: b 1b
         \\
@@ -135,6 +138,7 @@ pub const ec_brk = 0x3c;
 
 // Vectors.
 pub const sync_el1 = 4;
+pub const irq_el1 = 5;
 pub const sync_el0 = 8;
 
 pub fn print(s: []const u8) void {
@@ -211,6 +215,62 @@ pub inline fn at(comptime op: []const u8, va: u64) u64 {
         : [a] "r" (va),
         : .{ .memory = true });
     return read("par_el1");
+}
+
+pub inline fn enableIrqs() void {
+    asm volatile ("msr daifclr, #2" ::: .{ .memory = true });
+}
+
+pub inline fn disableIrqs() void {
+    asm volatile ("msr daifset, #2" ::: .{ .memory = true });
+}
+
+pub inline fn wfi() void {
+    asm volatile ("wfi" ::: .{ .memory = true });
+}
+
+// The GICv2: distributor and CPU interface registers (32-bit, by byte offset).
+
+pub const gicd_base = 0x0800_0000;
+pub const gicc_base = 0x0801_0000;
+pub const gicd_ctlr = 0x000;
+pub const gicd_typer = 0x004;
+pub const gicd_isenabler = 0x100;
+pub const gicd_icenabler = 0x180;
+pub const gicd_ispendr = 0x200;
+pub const gicd_icpendr = 0x280;
+pub const gicd_ipriorityr = 0x400;
+pub const gicd_itargetsr = 0x800;
+pub const gicd_icfgr = 0xc00;
+pub const gicd_sgir = 0xf00;
+pub const gicc_ctlr = 0x00;
+pub const gicc_pmr = 0x04;
+pub const gicc_iar = 0x0c;
+pub const gicc_eoir = 0x10;
+pub const gicc_rpr = 0x14;
+pub const gicc_hppir = 0x18;
+pub const spurious = 1023;
+
+pub fn gicd(offset: u32) *volatile u32 {
+    return @ptrFromInt(gicd_base + offset);
+}
+
+pub fn gicc(offset: u32) *volatile u32 {
+    return @ptrFromInt(gicc_base + offset);
+}
+
+/// Enables both parts of the GIC with all priorities unmasked.
+pub fn gicInit() void {
+    gicd(gicd_ctlr).* = 1;
+    gicc(gicc_pmr).* = 0xf0;
+    gicc(gicc_ctlr).* = 1;
+}
+
+/// Enables interrupt `id` at `priority`, targeting CPU 0.
+pub fn gicEnable(id: u32, priority: u8) void {
+    @as(*volatile u8, @ptrFromInt(gicd_base + gicd_ipriorityr + id)).* = priority;
+    if (id >= 32) @as(*volatile u8, @ptrFromInt(gicd_base + gicd_itargetsr + id)).* = 1;
+    gicd(gicd_isenabler + id / 32 * 4).* = @as(u32, 1) << @intCast(id % 32);
 }
 
 /// Continues at EL0 at `pc` with stack `sp` and nothing masked. Exceptions come back at EL1.

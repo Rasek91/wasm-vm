@@ -45,12 +45,17 @@ pub fn build(b: *std.Build) void {
     _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
-    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig" }) |source| {
-        const bare = addBare(b, source);
+    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig" }) |source| {
+        const bare = addBare(b, source, "link.ld");
         const elf_name = b.fmt("{s}.elf", .{bare.name});
         engine_tests.addAnonymousImport(elf_name, .{ .root_source_file = bare.getEmittedBin() });
         b.getInstallStep().dependOn(&b.addInstallFileWithDir(bare.getEmittedBin(), .{ .custom = "bare" }, elf_name).step);
     }
+    // boot.zig is booted like a Linux kernel: a raw Image, zig-out/bare/boot.img.
+    const boot = addBare(b, "boot.zig", "image.ld");
+    const boot_img = boot.addObjCopy(.{ .format = .bin }).getOutput();
+    engine_tests.addAnonymousImport("boot.img", .{ .root_source_file = boot_img });
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(boot_img, .{ .custom = "bare" }, "boot.img").step);
 
     // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
     const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine in node");
@@ -78,9 +83,9 @@ fn addTest(
     return module;
 }
 
-/// Cross-builds a bare-metal aarch64 test program from test/bare/ (assembly or Zig), linked at
-/// the start of guest RAM. FP/SIMD is off because the interpreter only does integer code so far.
-fn addBare(b: *std.Build, source: []const u8) *std.Build.Step.Compile {
+/// Cross-builds a bare-metal aarch64 test program from test/bare/ (assembly or Zig), linked by
+/// `linker_script` (from test/bare/). FP/SIMD is off: the vCPU doesn't have it.
+fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Build.Step.Compile {
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
         .os_tag = .freestanding,
@@ -99,7 +104,7 @@ fn addBare(b: *std.Build, source: []const u8) *std.Build.Step.Compile {
         .name = source[0..std.mem.indexOfScalar(u8, source, '.').?],
         .root_module = module,
     });
-    exe.setLinkerScript(b.path("test/bare/link.ld"));
+    exe.setLinkerScript(b.path(b.fmt("test/bare/{s}", .{linker_script})));
     exe.entry = .{ .symbol_name = "_start" };
     exe.bundle_compiler_rt = false;
     return exe;

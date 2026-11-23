@@ -1,10 +1,11 @@
 //! The JS bridge: wasm exports that let a worker set up the machine on the shared memory, load a
-//! bare ELF, run vCPU 0 in budget slices and drain the PL011 output, and the one import the JIT
-//! needs (`jit_compile`, web/jit.js).
+//! bare ELF or boot a Linux kernel, run vCPU 0 in budget slices on the host's clock and drain
+//! the PL011 output, and the one import the JIT needs (`jit_compile`, web/jit.js).
 //!
 //! The interface is 32-bit on purpose (u32 page numbers, offsets and lengths), so the same JS
 //! drives the wasm32 and the wasm64 build. Only the u64 counters (`vm_pc`, `vm_insns`,
-//! `vm_stat`) are i64 results, which JS sees as a BigInt in both builds.
+//! `vm_stat`) are i64 results, which JS sees as a BigInt in both builds, and times are f64
+//! milliseconds.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,6 +14,9 @@ const machine = @import("vm/machine.zig");
 const Check = @import("vm/check.zig").Check;
 const state = @import("cpu/state.zig");
 const elf = @import("boot/elf.zig");
+const image = @import("boot/image.zig");
+const dtb = @import("vm/dtb.zig");
+const timer = @import("dev/timer.zig");
 const BlockCache = @import("ir/block_cache.zig").BlockCache;
 const Jit = @import("jit/module.zig").Jit;
 const Tlb = @import("cpu/tlb.zig").Tlb;
@@ -31,7 +35,8 @@ fn pack(v: std.SemanticVersion) u32 {
         @as(u8, @intCast(v.patch));
 }
 
-/// Result codes of `vm_init`, `vm_check_init` and `vm_load_elf` (mirrored in web/vm.js).
+/// Result codes of `vm_init`, `vm_check_init`, `vm_load_elf`, `vm_load_kernel`, `vm_set_initrd`
+/// and `vm_boot` (mirrored in web/vm.js).
 pub const Status = enum(u32) {
     ok,
     /// The guest RAM pages overlap the engine's own data or lie outside the memory.
@@ -41,12 +46,27 @@ pub const Status = enum(u32) {
     invalid_elf,
     not_aarch64,
     segment_outside_ram,
+    /// Not an arm64 Image, Image.gz or EFI zboot image.
+    not_a_kernel,
+    unsupported_compression,
+    bad_compression,
+    /// `vm_boot` before a kernel was loaded.
+    no_kernel,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
             error.InvalidElf => .invalid_elf,
             error.NotAarch64 => .not_aarch64,
             error.SegmentOutsideRam => .segment_outside_ram,
+        };
+    }
+
+    fn ofImage(err: image.Error) Status {
+        return switch (err) {
+            error.NotAKernel => .not_a_kernel,
+            error.UnsupportedCompression => .unsupported_compression,
+            error.BadCompression => .bad_compression,
+            error.TooLarge => .too_large,
         };
     }
 };
@@ -64,6 +84,10 @@ pub const Vm = struct {
     check: ?*Check,
     uart_buffer: [64 << 10]u8,
     uart_out: std.Io.Writer,
+    /// The kernel loaded by `loadKernel`, and the initrd (RAM offsets).
+    kernel: ?image.Kernel,
+    initrd: ?[2]usize,
+    dtb_builder: dtb.Builder,
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards), with the JIT and
     /// check mode off. `code_pages` needs `machine.CodeMap.len(ram.len)` bytes.
@@ -72,31 +96,67 @@ pub const Vm = struct {
         vm.machine.init(ram, code_pages, &vm.uart_out);
         vm.jit_on = false;
         vm.check = null;
-        vm.reset(machine.ram_base);
+        vm.kernel = null;
+        vm.initrd = null;
+        vm.reset(machine.ram_base, 0);
     }
 
-    /// Clears vCPU 0, its block cache, the code map and the counters, and points the PC at
-    /// `pc`.
-    fn reset(vm: *Vm, pc: u64) void {
+    /// Clears vCPU 0 (with X0 = `x0`), its block cache, the code map, the devices and the
+    /// counters, and points the PC at `pc`.
+    fn reset(vm: *Vm, pc: u64, x0: u64) void {
         vm.cpu = .{ .state = .{ .pc = pc } };
+        vm.cpu.state.regs[0] = x0;
+        vm.machine.attach(&vm.cpu.state);
+        vm.machine.resetDevices();
         vm.cache.reset();
         vm.tlb = .{};
         @memset(vm.machine.code.pages, 0);
         vm.jit.stats = .{};
+        vm.cache.counters = .{};
         if (vm.check) |c| c.reset(&vm.machine, &vm.cpu.state);
     }
 
-    /// Copies a bare ELF into RAM and resets vCPU 0 to its entry point.
-    pub fn loadElf(vm: *Vm, image: []const u8) elf.Error!void {
-        vm.reset(try vm.machine.loadElf(image));
+    /// Copies a bare ELF into RAM and resets vCPU 0 to its entry point. HVC stays UNDEFINED.
+    pub fn loadElf(vm: *Vm, file: []const u8) elf.Error!void {
+        vm.machine.psci = false;
+        vm.reset(try vm.machine.loadElf(file), 0);
+    }
+
+    /// Unpacks the kernel file the host staged at RAM offset `at` (`image.stageOffset`).
+    pub fn loadKernel(vm: *Vm, at: usize, len: usize) image.Error!void {
+        vm.kernel = null;
+        vm.initrd = null;
+        vm.kernel = try image.load(vm.machine.bus.ram, at, len);
+    }
+
+    /// Generates the device tree and resets vCPU 0 to the kernel's entry, with PSCI on.
+    pub fn boot(vm: *Vm, cmdline: []const u8, seed: []const u8) (dtb.Error || error{NoKernel})!void {
+        const kernel = vm.kernel orelse return error.NoKernel;
+        const ram = vm.machine.bus.ram;
+        const initrd: ?[2]u64 = if (vm.initrd) |r| .{ machine.ram_base + r[0], machine.ram_base + r[1] } else null;
+        _ = try dtb.generate(&vm.dtb_builder, .{
+            .ram_size = ram.len,
+            .n_cpus = vm.machine.n_cpus,
+            .bootargs = cmdline,
+            .initrd = initrd,
+            .seed = seed,
+        }, ram[0..image.dtb_max]);
+        vm.machine.psci = true;
+        vm.reset(machine.ram_base + kernel.entry, machine.ram_base);
     }
 
     pub fn vcpu(vm: *Vm) machine.Vcpu {
         return .{ .state = &vm.cpu.state, .cache = &vm.cache, .tlb = &vm.tlb, .jit = if (vm.jit_on) &vm.jit else null };
     }
 
-    pub fn run(vm: *Vm, budget: u64) machine.Stop {
-        if (vm.check) |c| return c.run(&vm.machine, vm.vcpu(), budget);
+    /// Runs about `budget` instructions, with the counter synced to the host time `now` (in
+    /// counter ticks) first.
+    pub fn run(vm: *Vm, budget: u64, now: u64) machine.Stop {
+        vm.machine.syncTime(vm.vcpu(), now);
+        if (vm.check) |c| {
+            c.syncTime(now);
+            return c.run(&vm.machine, vm.vcpu(), budget);
+        }
         return vm.machine.run(vm.vcpu(), budget);
     }
 
@@ -114,6 +174,8 @@ pub const Vm = struct {
 var instance: Vm = undefined;
 var check_instance: Check = undefined;
 var elf_buffer: [1 << 20]u8 = undefined;
+/// Where JS puts the kernel command line and the RNG seed for `vm_boot`.
+var boot_buffer: [4096]u8 = undefined;
 /// The free memory between the engine's data and the guest RAM, handed out by `vm_init` and
 /// `vm_check_init` (code maps).
 var heap: []u8 = &.{};
@@ -213,10 +275,74 @@ export fn vm_load_elf(len: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
-/// Runs vCPU 0 for about `budget` guest instructions and returns why it stopped: the tag of
-/// `machine.Stop` (0 budget, 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence).
-export fn vm_run(budget: u32) u32 {
-    return @intFromEnum(std.meta.activeTag(instance.run(budget)));
+/// The wasm page where JS copies a kernel file of `len` bytes (at the top of guest RAM), or 0
+/// if it doesn't fit.
+export fn vm_kernel_buffer(len: u32) u32 {
+    const at = image.stageOffset(instance.machine.bus.ram.len, len) orelse return 0;
+    return ramPage(at);
+}
+
+fn ramPage(offset: usize) u32 {
+    return @intCast((@intFromPtr(instance.machine.bus.ram.ptr) + offset) / wasm_page);
+}
+
+/// Unpacks the kernel file of `len` bytes at `vm_kernel_buffer(len)`. Returns a `Status`.
+export fn vm_load_kernel(len: u32) u32 {
+    const at = image.stageOffset(instance.machine.bus.ram.len, len) orelse return @intFromEnum(Status.too_large);
+    instance.loadKernel(at, len) catch |err| return @intFromEnum(Status.ofImage(err));
+    return @intFromEnum(Status.ok);
+}
+
+/// The wasm page where JS copies an initrd of `len` bytes (after the kernel), or 0 if there is
+/// no kernel or no room.
+export fn vm_initrd_buffer(len: u32) u32 {
+    const kernel = instance.kernel orelse return 0;
+    const at = image.initrdOffset(kernel);
+    if (at + len > instance.machine.bus.ram.len) return 0;
+    return ramPage(at);
+}
+
+/// Declares the `len` bytes at `vm_initrd_buffer(len)` the initrd. Returns a `Status`.
+export fn vm_set_initrd(len: u32) u32 {
+    if (vm_initrd_buffer(len) == 0) return @intFromEnum(Status.too_large);
+    const at = image.initrdOffset(instance.kernel.?);
+    instance.initrd = .{ at, at + len };
+    return @intFromEnum(Status.ok);
+}
+
+/// Where JS writes the command line and then the RNG seed for `vm_boot`, and how much fits.
+export fn vm_boot_buffer() u32 {
+    return @intCast(@intFromPtr(&boot_buffer));
+}
+
+export fn vm_boot_capacity() u32 {
+    return boot_buffer.len;
+}
+
+/// Boots the loaded kernel with the command line and seed in the boot buffer. Returns a
+/// `Status`.
+export fn vm_boot(cmdline_len: u32, seed_len: u32) u32 {
+    if (@as(u64, cmdline_len) + seed_len > boot_buffer.len) return @intFromEnum(Status.too_large);
+    instance.boot(boot_buffer[0..cmdline_len], boot_buffer[cmdline_len..][0..seed_len]) catch |err| return @intFromEnum(switch (err) {
+        error.NoKernel => Status.no_kernel,
+        error.NoSpace => Status.too_large,
+    });
+    return @intFromEnum(Status.ok);
+}
+
+/// Runs vCPU 0 for about `budget` guest instructions at host time `now_ms` (any monotonic
+/// clock in milliseconds) and returns why it stopped: the tag of `machine.Stop` (0 budget,
+/// 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence, 5 idle, 6 poweroff, 7 reset).
+export fn vm_run(budget: u32, now_ms: f64) u32 {
+    const now: u64 = @intFromFloat(@max(now_ms, 0) * (timer.frequency / 1000));
+    return @intFromEnum(std.meta.activeTag(instance.run(budget, now)));
+}
+
+/// After an `idle` stop: the milliseconds until the next timer fires, or -1 if no timer is
+/// armed (only an interrupt from outside can wake the vCPU).
+export fn vm_idle_ms() f64 {
+    const ticks = timer.ticksToNext(&instance.cpu.state) orelse return -1;
+    return @as(f64, @floatFromInt(ticks)) / (timer.frequency / 1000);
 }
 
 /// vCPU 0's PC: the next instruction, or the one that stopped the last `vm_run`.
@@ -253,6 +379,10 @@ export fn vm_stat(index: u32) u64 {
         3 => s.bytes,
         4 => s.failed,
         5 => s.slow,
+        6 => instance.cache.counters.resets,
+        7 => instance.cache.counters.code_writes,
+        8 => instance.cache.counters.tlbi,
+        9 => instance.cache.counters.dropped,
         else => 0,
     };
 }
@@ -281,13 +411,19 @@ export fn vm_uart_take() u32 {
 comptime {
     // web/vm.js names the stop reasons by these numbers.
     const tags = std.meta.tags(std.meta.Tag(machine.Stop));
-    for (.{ "budget", "self_loop", "exception_loop", "bus_error", "divergence" }, tags) |name, tag| {
+    for (.{ "budget", "self_loop", "exception_loop", "bus_error", "divergence", "idle", "poweroff", "reset" }, tags) |name, tag| {
         std.debug.assert(std.mem.eql(u8, name, @tagName(tag)));
     }
 }
 
 test {
     _ = @import("boot/elf.zig");
+    _ = @import("boot/image.zig");
+    _ = @import("cpu/exclusive.zig");
+    _ = @import("dev/gic.zig");
+    _ = @import("dev/psci.zig");
+    _ = @import("dev/timer.zig");
+    _ = @import("vm/dtb.zig");
     _ = @import("cpu/a64/decode.zig");
     _ = @import("cpu/a64/lower_sys.zig");
     _ = @import("cpu/exception.zig");
@@ -335,7 +471,7 @@ test Vm {
     defer out.deinit(gpa);
     var slices: u32 = 0;
     const stop = while (true) : (slices += 1) {
-        const stop = t.run(10);
+        const stop = t.run(10, 0);
         try out.appendSlice(gpa, t.takeUart());
         if (stop != .budget) break stop;
     };
@@ -348,10 +484,36 @@ test Vm {
     // Loading again starts over.
     try t.loadElf(@embedFile("hello.elf"));
     try std.testing.expectEqual(0, t.cpu.state.insns);
-    try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000));
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000, 0));
     try std.testing.expectEqualStrings("hello\n", t.takeUart());
 
     try std.testing.expectError(error.InvalidElf, t.loadElf("not an elf"));
+}
+
+test "Vm boots boot.img like a Linux kernel" {
+    const gpa = std.testing.allocator;
+    const t = try gpa.create(Vm);
+    defer gpa.destroy(t);
+    const ram = try gpa.alloc(u8, 8 << 20);
+    defer gpa.free(ram);
+    const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
+    defer gpa.free(code_pages);
+    t.init(ram, code_pages);
+
+    // What the host does: stage the file at the top of RAM, unpack it, boot.
+    const file = @embedFile("boot.img");
+    const at = image.stageOffset(ram.len, file.len).?;
+    @memcpy(ram[at..][0..file.len], file);
+    try t.loadKernel(at, file.len);
+    try t.boot("console=ttyAMA0 boot-test", "seed");
+    try std.testing.expectEqual(machine.ram_base + image.kernel_offset, t.cpu.state.pc);
+    try std.testing.expectEqual(machine.Stop.poweroff, t.run(1_000_000, 0));
+    try std.testing.expectEqualStrings("boot ok console=ttyAMA0 boot-test\n", t.takeUart());
+
+    // Bare ELFs get no PSCI: HVC is UNDEFINED again.
+    try t.loadElf(@embedFile("hello.elf"));
+    try std.testing.expect(!t.machine.psci);
+    try std.testing.expectError(error.NotAKernel, t.loadKernel(at, 100));
 }
 
 test Status {

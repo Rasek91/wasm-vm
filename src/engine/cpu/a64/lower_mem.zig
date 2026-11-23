@@ -5,6 +5,7 @@
 
 const ir = @import("../../ir/ir.zig");
 const decode = @import("decode.zig");
+const exclusive = @import("../exclusive.zig");
 const extended = @import("lower_int.zig").extended;
 const Error = decode.Error;
 const getX = decode.getX;
@@ -25,6 +26,7 @@ const Mode = enum(u2) { no_allocate, post_index, offset, pre_index };
 pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64) Error!void {
     if (insn >> 26 & 1 == 1) return error.Undefined; // SIMD/FP registers
     return switch (insn >> 27 & 7) {
+        0b001 => if (insn >> 24 & 7 == 0) exclusive.lower(b, insn, pc) else error.Undefined,
         0b011 => if (insn >> 24 & 3 == 0) literal(b, @bitCast(insn), pc) else error.Undefined,
         0b101 => pair(b, @bitCast(insn)),
         0b111 => if (insn >> 24 & 1 == 1)
@@ -35,7 +37,7 @@ pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64) Error!void {
             regOffset(b, @bitCast(insn))
         else
             error.Undefined, // atomics, PAC loads
-        else => error.Undefined, // exclusives, LDAPR/STLR, memory tags, ...
+        else => error.Undefined, // LDAPR/STLUR, memory tags, ...
     };
 }
 
