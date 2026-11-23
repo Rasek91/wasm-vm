@@ -32,7 +32,7 @@ async function fetchBytes(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, enginePages, ramPages, jit,
+async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, seed, enginePages, ramPages, jit,
   threshold, check, timeOrigin }) {
   const vm = await createVm({ module, memory, mem, cpu, nCpus, enginePages, ramPages, jit, threshold, check });
   // The guest's counter runs on the page's clock, the same for every vCPU.
@@ -44,7 +44,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       const t0 = performance.now();
       vm.loadKernel(await fetchBytes(kernel));
       if (initrd) vm.loadInitrd(await fetchBytes(initrd));
-      vm.boot(append, crypto.getRandomValues(new Uint8Array(64)));
+      vm.boot(append, seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed));
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
     } else {
       vm.load(await fetchBytes(bare));
@@ -98,6 +98,13 @@ function run(vm, clock, now, port) {
     postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), ...progress, stats: vm.stats(), report: vm.report(),
       exception: vm.exception() });
   }
+}
+
+// The kernel's RNG seed from a number (?seed=): the number's 4 bytes, then zeros.
+function seedBytes(seed) {
+  const bytes = new Uint8Array(64);
+  new DataView(bytes.buffer).setUint32(0, seed, true);
+  return bytes;
 }
 
 function drainUart(vm) {

@@ -8,9 +8,16 @@
 //! and at every stop, which catches stray JIT writes too.
 //!
 //! The reference machine has its own devices (GIC, PL011), which see the same accesses, and
-//! its own copy of the vCPU's timers and counter, synced to the same host time; the counter is
-//! a function of the instruction count between syncs (dev/timer.zig), so both sides see the
-//! same time and take the same interrupts at the same instructions.
+//! its own copy of the vCPU's timers and counter. Both counters ignore the host's clock and
+//! follow the instruction count (dev/timer.zig `syncVirtual`), so both sides see the same time
+//! and take the same interrupts at the same instructions, and a check run replays exactly: the
+//! same kernel, initrd, command line, seed and terminal input give the same run, divergence
+//! included.
+//!
+//! A divergence report ends with what led up to it on both sides (vm/trace.zig): the last
+//! dispatch steps and interrupts, and the last interpreted memory accesses with the PA each
+//! went to. JIT code's own accesses aren't recorded; for each of the reference's accesses the
+//! report shows where the vCPU's fast TLB (which JIT code uses) maps that VA now.
 
 const std = @import("std");
 const machine = @import("machine.zig");
@@ -22,6 +29,11 @@ const Tlb = @import("../cpu/tlb.zig").Tlb;
 const Context = @import("../cpu/a64/decode.zig").Context;
 const sysreg = @import("../cpu/sysreg.zig");
 const interp = @import("../ir/interp.zig");
+const trace = @import("trace.zig");
+const Trace = trace.Trace;
+const FastTlb = @import("../cpu/state.zig").FastTlb;
+const mmu = @import("../cpu/mmu.zig");
+const tlb = @import("../cpu/tlb.zig");
 
 const full_compare_insns = 64 << 20;
 
@@ -37,13 +49,21 @@ pub const Check = struct {
     /// The vCPU's PL011 output since the last drain.
     real_uart: *std.Io.Writer,
     next_full_compare: u64,
-    report_buffer: [1024]u8,
+    report_buffer: [16 << 10]u8,
     report: std.Io.Writer,
+    /// What each side did last: the vCPU (`real`) and the reference.
+    real_trace: Trace,
+    trace: Trace,
 
-    /// Sets up the reference machine on `ram` (as large as the vCPU's) in place.
-    pub fn init(c: *Check, ram: []u8, code_pages: []u8, real_uart: *std.Io.Writer) void {
+    /// Sets up the reference machine on `ram` (as large as the vCPU's) in place, and puts the
+    /// vCPU's machine `real` on the virtual clock too.
+    pub fn init(c: *Check, real: *Machine, ram: []u8, code_pages: []u8, real_uart: *std.Io.Writer) void {
         c.uart_out = .fixed(&c.uart_buffer);
         c.machine.init(ram, code_pages, &c.uart_out, 1);
+        c.machine.virtual_time = true;
+        c.machine.trace = &c.trace;
+        real.virtual_time = true;
+        real.trace = &c.real_trace;
         c.state = .{};
         c.machine.attach(&c.state);
         c.log = .{};
@@ -64,6 +84,8 @@ pub const Check = struct {
         c.log.clear();
         c.uart_out.end = 0;
         c.report.end = 0;
+        c.real_trace.clear();
+        c.trace.clear();
         c.next_full_compare = s.insns + full_compare_insns;
     }
 
@@ -77,7 +99,7 @@ pub const Check = struct {
         c.uart_out.end = 0;
     }
 
-    /// Syncs the reference's counter to the host time, as the vCPU's.
+    /// Syncs the reference's counter like the vCPU's (`now` is ignored: virtual time).
     pub fn syncTime(c: *Check, now: u64) void {
         c.machine.syncTime(c.vcpu(), now);
     }
@@ -91,11 +113,22 @@ pub const Check = struct {
         const end = cpu.state.insns +| budget;
         while (cpu.state.insns < end) {
             const s = cpu.state;
+            // What `step` starts with, so the step is recorded from where it really starts
+            // (after an interrupt, at the vector): then `step` finds nothing more to do there.
+            if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |stop| return stop;
+            m.poll(cpu);
             const pc = s.pc;
             const jit = cpu.jit != null and
                 if (cpu.cache.lookup(pc, @bitCast(Context.of(s)), sysreg.asid(s))) |e| e.region != 0 else false;
             const before = s.insns;
             const stop = m.step(cpu, end);
+            c.real_trace.step(.{
+                .kind = if (jit) .jit else .block,
+                .pc = pc,
+                .insns = before,
+                .to_pc = s.pc,
+                .to_insns = s.insns,
+            });
             c.follow(s.insns, s.pc);
             const full = stop != null or cpu.state.insns >= c.next_full_compare;
             if (full) c.next_full_compare = cpu.state.insns + full_compare_insns;
@@ -103,6 +136,7 @@ pub const Check = struct {
                 c.report.print(" (after the {s} at 0x{x}, {d} instructions)", .{
                     if (jit) "JIT region" else "interpreted block", pc, before,
                 }) catch {};
+                c.history(m, cpu) catch {};
                 return .divergence;
             }
             if (stop) |x| return x;
@@ -121,6 +155,7 @@ pub const Check = struct {
         var idle: u32 = 0;
         while (s.insns < target or (s.insns == target and s.pc != pc)) {
             const before = s.insns;
+            const from = s.pc;
             const whole = if (s.insns < target) switch (c.machine.entryAt(cpu, s.pc)) {
                 .entry => |e| if (e.block.insns > 0 and s.insns + e.block.insns <= target) e else null,
                 else => null,
@@ -130,8 +165,13 @@ pub const Check = struct {
                 const stop = interp.exec(&e.block, &c.machine, cpu);
                 const self_loop = e.block.isSelfLoop();
                 if (c.machine.eventsPending(cpu)) _ = c.machine.handleEvents(cpu);
+                c.trace.step(.{ .kind = .block, .pc = from, .insns = before, .to_pc = s.pc, .to_insns = s.insns });
                 if (stop != null or self_loop) return;
-            } else if (c.machine.single(cpu) != null) return;
+            } else {
+                const stop = c.machine.single(cpu);
+                c.trace.step(.{ .kind = .single, .pc = from, .insns = before, .to_pc = s.pc, .to_insns = s.insns });
+                if (stop != null) return;
+            }
             // Exceptions that complete nothing (an exception loop) end it too.
             idle = if (s.insns == before) idle + 1 else 0;
             if (idle > 4) return;
@@ -174,11 +214,91 @@ pub const Check = struct {
         const real = m.bus.ram;
         const reference = c.machine.bus.ram;
         if (full or c.log.overflow) return c.sameRam(real, reference, 0, real.len);
-        for (c.log.pages[0..c.log.n]) |page| {
+        for (0..c.log.n) |i| {
+            const page = c.log.offset(i);
             const len = @min(machine.page_size, real.len - page);
             if (!c.sameRam(real, reference, @intCast(page), len)) return false;
         }
         return true;
+    }
+
+    /// Appends what led to the divergence to the report: both sides' last steps, their last
+    /// interpreted accesses next to where the vCPU's fast TLB maps those VAs, and how each
+    /// side's TLB and tables translate the VAs of the last accesses and faults.
+    fn history(c: *Check, m: *Machine, cpu: machine.Vcpu) std.Io.Writer.Error!void {
+        const w = &c.report;
+        const real = cpu.state;
+        for ([_]struct { []const u8, *const Trace }{ .{ "vCPU", &c.real_trace }, .{ "interpreter", &c.trace } }) |side| {
+            try w.print("\n{s}'s last steps:", .{side[0]});
+            var it = side[1].steps.iterator();
+            while (it.next()) |e| {
+                try w.writeAll("\n  ");
+                try trace.printStep(w, e);
+            }
+        }
+        for ([_]struct { []const u8, *const Trace }{ .{ "vCPU", &c.real_trace }, .{ "interpreter", &c.trace } }) |side| {
+            try w.print("\n{s}'s last interpreted accesses (VA -> PA, then the vCPU's fast TLB):", .{side[0]});
+            var it = side[1].accesses.iterator();
+            while (it.next()) |e| {
+                try w.print("\n  {s}{d} 0x{x} -> 0x{x} = 0x{x} at EL{d} @{d}; fast TLB: ", .{
+                    @tagName(e.kind), e.size, e.pc, e.to_pc, e.to_insns, e.el, e.insns,
+                });
+                const entry = &real.fast_tlb.el[e.el & 1][FastTlb.index(e.pc)];
+                const page = e.pc & ~@as(u64, machine.page_size - 1);
+                const tag = if (e.kind == .load) entry.read else entry.write;
+                if (tag == page) {
+                    try w.print("0x{x}", .{machine.ram_base +% entry.addend +% e.pc});
+                } else {
+                    try w.writeAll("-");
+                }
+            }
+        }
+        var vas: [4]u64 = undefined;
+        var n: usize = 0;
+        for ([_]?u64{
+            lastAccess(&c.real_trace), lastAccess(&c.trace), real.get(.far_el1), c.state.get(.far_el1),
+        }) |candidate| {
+            const va = candidate orelse continue;
+            for (vas[0..n]) |v| {
+                if (v >> 12 == va >> 12) break;
+            } else {
+                vas[n] = va;
+                n += 1;
+            }
+        }
+        for (vas[0..n]) |va| {
+            try w.print("\nVA 0x{x} (last accesses, FAR):", .{va});
+            for ([_]struct { []const u8, *const Machine, *const State, *Tlb }{
+                .{ "vCPU", m, real, cpu.tlb },
+                .{ "interpreter", &c.machine, &c.state, &c.tlb },
+            }) |side| {
+                try w.print("\n  {s}: ", .{side[0]});
+                const p = mmu.probe(&side[1].bus, side[2], side[3], va) orelse {
+                    try w.writeAll("not translated");
+                    continue;
+                };
+                try w.writeAll("TLB ");
+                if (p.cached) |e| try printEntry(w, &e) else try w.writeAll("-");
+                try w.writeAll(", tables ");
+                switch (p.walked) {
+                    .entry => |e| try printEntry(w, &e),
+                    .fault => |f| try w.print("{s} fault at level {d}", .{ @tagName(f.kind), f.level }),
+                }
+            }
+        }
+    }
+
+    fn lastAccess(t: *const Trace) ?u64 {
+        if (t.accesses.n == 0) return null;
+        var it = t.accesses.iterator();
+        var last: ?u64 = null;
+        while (it.next()) |e| last = e.pc;
+        return last;
+    }
+
+    fn printEntry(w: *std.Io.Writer, e: *const tlb.Entry) std.Io.Writer.Error!void {
+        try w.print("PA 0x{x} AP {d}{s}", .{ e.pa, e.ap, if (e.global) " global" else "" });
+        if (!e.global) try w.print(" ASID {d}", .{e.asid});
     }
 
     fn sameRam(c: *Check, real: []const u8, reference: []const u8, start: usize, len: usize) bool {
@@ -201,7 +321,7 @@ test Check {
     defer gpa.free(ram);
     const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
     defer gpa.free(code_pages);
-    c.init(ram, code_pages, &t.out);
+    c.init(&t.machine, ram, code_pages, &t.out);
 
     // Without a JIT both sides agree, including the smc test's code writes.
     try t.load(@embedFile("smc.elf"));
@@ -216,6 +336,9 @@ test Check {
     t.state.regs[3] = 1;
     try std.testing.expectEqual(machine.Stop.divergence, c.run(&t.machine, t.vcpu(), 1000));
     try std.testing.expect(std.mem.startsWith(u8, c.text(), "x3 = 0x1, the interpreter has 0x0"));
+    // With what led up to it on both sides.
+    try std.testing.expect(std.mem.indexOf(u8, c.text(), "\nvCPU's last steps:\n  block 0x40000000 @0 -> ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c.text(), "\ninterpreter's last steps:\n  block 0x40000000 @0 -> ") != null);
 
     // So is a RAM write.
     try t.load(@embedFile("hello.elf"));

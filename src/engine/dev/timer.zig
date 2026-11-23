@@ -8,6 +8,7 @@
 //! vCPU runs, the counter is a pure function of its state, which keeps check mode's reference
 //! interpreter in step; it never goes backwards; and the instruction count at which a timer
 //! fires is known in advance (`deadline`), so the run loop and JIT regions stop right there.
+//! Check mode doesn't follow the host's clock at all (`syncVirtual`), so its runs replay.
 //!
 //! The registers live in `State.timer`: every vCPU has its own timers. MRS and MSR of them go
 //! through the engine (`Exit.system`, cpu/sysreg.zig), which calls `read`, `write` and then
@@ -91,6 +92,23 @@ pub fn sync(s: *State, now: u64) void {
         }
     }
     t.base = @max(now, current);
+    t.base_insns = s.insns;
+    t.host = now;
+    t.host_insns = s.insns;
+    t.synced = 1;
+    t.idled = 0;
+}
+
+/// Check mode's clock (vm/check.zig), instead of `sync`: the counter follows the instruction
+/// count alone, at the rate it has (the initial one after a reset), and after a WFI it skips
+/// ahead to the next timer, as if the vCPU had slept until then. So the counter, and with it
+/// every timer interrupt, is a function of the instructions run, whatever the host's clock
+/// does, and a check run replays exactly.
+pub fn syncVirtual(s: *State) void {
+    const t = &s.timer;
+    var now = count(s);
+    if (t.idled != 0) now +%= ticksToNext(s) orelse 0;
+    t.base = now;
     t.base_insns = s.insns;
     t.host = now;
     t.host_insns = s.insns;
@@ -217,6 +235,30 @@ test "the counter extrapolates between syncs and never goes backwards" {
     sync(&s, 20_000_000);
     try std.testing.expectEqual(rate, s.timer.rate);
     try std.testing.expectEqual(20_000_000, count(&s));
+}
+
+test "the virtual counter follows the instructions and skips WFI to the next timer" {
+    var s: State = .{};
+    syncVirtual(&s);
+    try std.testing.expectEqual(0, count(&s));
+    s.insns = 1_000_000;
+    syncVirtual(&s);
+    try std.testing.expectEqual(625_000, count(&s));
+    try std.testing.expectEqual(initial_rate, s.timer.rate);
+    // A WFI with CNTV due in 1000 ticks: the next sync jumps there, once.
+    write(&s, cntv_tval, 1000);
+    write(&s, cntv_ctl, ctl_enable);
+    markIdle(&s);
+    syncVirtual(&s);
+    try std.testing.expectEqual(626_000, count(&s));
+    try std.testing.expect(level(&s, .virt));
+    syncVirtual(&s);
+    try std.testing.expectEqual(626_000, count(&s));
+    // Without an armed timer, a WFI doesn't move the counter.
+    write(&s, cntv_ctl, 0);
+    markIdle(&s);
+    syncVirtual(&s);
+    try std.testing.expectEqual(626_000, count(&s));
 }
 
 test "timer registers, conditions and deadlines" {
