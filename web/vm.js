@@ -1,5 +1,6 @@
 // One vCPU's engine instance on the shared memory, without the browser around it: used by the
-// worker and by test/node/bare.mjs.
+// vCPU workers and by test/node/bare.mjs. Every vCPU has an instance of its own (in its own
+// worker); vCPU 0's sets the machine up, loads and boots, the others only run.
 //
 // Engine exports return u32 (a signed i32 in JS: `>>> 0` makes offsets unsigned) or u64 (a
 // BigInt), the same in both builds, so this file doesn't care which one it runs.
@@ -7,29 +8,43 @@ import { Jit } from './jit.js';
 
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
-  'unsupported_compression', 'bad_compression', 'no_kernel']; // main.zig Status
+  'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus']; // main.zig Status
 const WASM_PAGE = 65536;
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbiDrops',
   'droppedBlocks']; // main.zig vm_stat
 
-// Memory layout in wasm pages: the engine (its data, stack and heap) first, then the guest RAM,
-// then (check mode) the reference interpreter's copy of it.
-export function layout(enginePages, ramPages, check) {
+// The engine's part of the memory: its data, stack and code maps (32 MiB), and per vCPU its state,
+// block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB). vm_init fails if it outgrows this.
+const ENGINE_BASE_PAGES = 512;
+const ENGINE_CPU_PAGES = 512;
+
+// Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
+// reference interpreter's copy of it.
+export function layout(ramPages, check, nCpus = 1) {
+  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES;
   return { enginePages, ramPages, pages: enginePages + ramPages * (check ? 2 : 1) };
 }
 
-// Options: module (the engine's WebAssembly.Module), memory, mem ('32' or '64'), enginePages,
-// ramPages, jit (bool), threshold (interpreted runs before a block is compiled), check (bool).
-export async function createVm({ module, memory, mem, enginePages, ramPages, jit, threshold, check }) {
+// Options: module (the engine's WebAssembly.Module), memory, mem ('32' or '64'), cpu (this
+// instance's vCPU), nCpus, enginePages, ramPages, jit (bool), threshold (interpreted runs before
+// a block is compiled), check (bool). vCPU 0's instance sets the machine up: create it first.
+export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, enginePages, ramPages, jit, threshold, check }) {
   const host = new Jit(memory, mem);
   const instance = await WebAssembly.instantiate(module, { env: { memory, ...host.imports() } });
   const vm = instance.exports;
-  expect('vm_init', vm.vm_init(enginePages, ramPages));
-  if (jit) vm.vm_jit_init(host.reserve(), threshold);
-  if (check) expect('vm_check_init', vm.vm_check_init(enginePages + ramPages));
+  if (cpu === 0) {
+    expect('vm_init', vm.vm_init(enginePages, ramPages, nCpus));
+    if (check) expect('vm_check_init', vm.vm_check_init(enginePages + ramPages));
+  } else {
+    // Before anything else: off the stack vCPU 0's instance uses.
+    vm.vm_set_stack(cpu);
+  }
+  if (jit) vm.vm_jit_init(cpu, host.reserve(), threshold);
+  const wake = new Int32Array(memory.buffer, vm.vm_wake(cpu) >>> 0, 1);
 
   return {
     jit: host,
+    cpu,
 
     load(elf) {
       const capacity = vm.vm_elf_capacity() >>> 0;
@@ -66,33 +81,53 @@ export async function createVm({ module, memory, mem, enginePages, ramPages, jit
       expect('vm_boot', vm.vm_boot(bytes.length, seed.length));
     },
 
-    // Runs about `budget` instructions at host time `nowMs` (performance.now()); returns the stop
-    // reason's name.
+    // Runs this vCPU for about `budget` instructions at host time `nowMs` (milliseconds on a clock
+    // all vCPUs share); returns the stop reason's name.
     run(budget, nowMs) {
-      const stop = vm.vm_run(budget, nowMs);
+      const stop = vm.vm_run(cpu, budget, nowMs);
       return STOP[stop] ?? `stop ${stop}`;
     },
 
-    // After an 'idle' stop: milliseconds until the next timer interrupt, or -1 if none is armed.
-    idleMs: () => vm.vm_idle_ms(),
+    // After an 'idle' stop: milliseconds until the vCPU's next timer interrupt, or -1 if none is
+    // armed or the vCPU is off.
+    idleMs: () => vm.vm_idle_ms(cpu),
 
-    // The PL011 output since the last call, copied out of the shared memory.
-    takeUart() {
-      const len = vm.vm_uart_take();
-      return new Uint8Array(memory.buffer, vm.vm_uart_buffer() >>> 0, len).slice();
+    // After an 'idle' stop: sleeps until an interrupt, a CPU_ON or the machine's halt wakes the
+    // vCPU (the engine sets the wake word to 1), or `ms` have passed. Without Atomics.waitAsync,
+    // just the timer.
+    async sleep(ms) {
+      if (Atomics.waitAsync) {
+        const { async, value } = Atomics.waitAsync(wake, 0, 0, ms);
+        if (!async) return;
+        // The timer too: node doesn't keep its event loop alive for a waitAsync alone.
+        let timer;
+        await Promise.race([value, new Promise((resolve) => (timer = setTimeout(resolve, ms + 1)))]);
+        clearTimeout(timer);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      }
     },
 
-    pc: () => vm.vm_pc(),
-    insns: () => Number(vm.vm_insns()),
+    // The PL011 output since the last take (of any vCPU), copied out of the shared memory, and
+    // where it starts in the whole output: vCPUs take it in turns, so the host puts the chunks
+    // in order by `at`.
+    takeUart() {
+      const len = vm.vm_uart_take(cpu);
+      const bytes = new Uint8Array(memory.buffer, vm.vm_uart_buffer(cpu) >>> 0, len).slice();
+      return { bytes, at: Number(vm.vm_uart_at(cpu)) };
+    },
+
+    pc: () => vm.vm_pc(cpu),
+    insns: () => Number(vm.vm_insns(cpu)),
 
     // The exception state (main.zig vm_debug), as hex strings.
     exception() {
-      const hex = (i) => `0x${vm.vm_debug(i).toString(16)}`;
+      const hex = (i) => `0x${vm.vm_debug(cpu, i).toString(16)}`;
       return { pstate: hex(0), elr: hex(1), esr: hex(2), far: hex(3) };
     },
 
     stats() {
-      const s = Object.fromEntries(STATS.map((name, i) => [name, Number(vm.vm_stat(i))]));
+      const s = Object.fromEntries(STATS.map((name, i) => [name, Number(vm.vm_stat(cpu, i))]));
       return { ...s, modules: host.modules, compileMs: host.ms, compileError: host.lastError };
     },
 

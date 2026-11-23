@@ -117,6 +117,10 @@ pub const State = extern struct {
     /// Pending interrupt lines (bit 0 IRQ, bit 1 FIQ), raised by the interrupt controller
     /// (dev/gic.zig) and checked between dispatch steps. May be written by other threads.
     irq: u32 = 0,
+    /// JIT regions leave at a back edge once `insns` has reached this (atomic). The engine sets
+    /// it to the end of the run slice or the next timer deadline; other vCPUs set it to 0 to
+    /// make a running region leave soon (cpu/smp.zig `Mailbox.kick`).
+    limit: u64 = 0,
     fast_tlb: FastTlb align(64) = .{},
     /// The generic timer and the vCPU's view of the system counter. Only the engine uses it.
     timer: Timer = .{},

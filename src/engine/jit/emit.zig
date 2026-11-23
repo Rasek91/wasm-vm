@@ -1,15 +1,16 @@
 //! IR → wasm: the encoder for wasm bytes and the code of one region function.
 //!
 //! A region is a batch of IR blocks compiled into one wasm function
-//! `(state: addr, limit: i64, entry: i32) -> i32` (`addr` is i32 or i64 by the memory size):
+//! `(state: addr, entry: i32) -> i32` (`addr` is i32 or i64 by the memory size):
 //! - Guest registers live in wasm locals: the prologue loads every register the region touches
 //!   from `state`, and the epilogue stores the ones it writes, with `state.pc` and
 //!   `state.insns`.
 //! - The blocks are laid out in order inside a dispatch loop (`loop { block { ... br_table } }`),
 //!   so `entry` starts at any block. An edge to a later block is a plain `br` (or falls through
 //!   to the next one); an edge back to an earlier block (or itself) goes through the
-//!   `br_table`, after checking that `state.insns` has not reached `limit`. Every loop
-//!   therefore returns to the dispatcher regularly, which V8 needs to tier up (no OSR).
+//!   `br_table`, after checking that `state.insns` has not reached `state.limit` (an atomic
+//!   load: other vCPUs set it to 0 to make the region leave). Every loop therefore returns to
+//!   the dispatcher regularly, which V8 needs to tier up (no OSR), and soon when kicked.
 //! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target.
 //! - Memory accesses go straight to guest RAM in the shared memory. With the MMU off the address
 //!   is physical; with it on (or alignment checks on), the region does an inline lookup in the
@@ -20,6 +21,7 @@
 //!   instruction, and the dispatcher interprets it: faults become exceptions there. Stores check
 //!   the code map (vm/machine.zig `CodeMap`) for that.
 //! - Instructions the engine performs (`ir.Exit.system`) leave the same way.
+//! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
 //! - Within a block, values are wasm locals by IR index. Register reads that the block does not
 //!   overwrite later are used in place, and a register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
@@ -119,6 +121,15 @@ pub const Op = enum(u8) {
     i64_extend8_s = 0xc2,
     i64_extend16_s = 0xc3,
     i64_extend32_s = 0xc4,
+    /// The prefix of the threads proposal's instructions (`AtomicOp`).
+    atomic = 0xfe,
+    _,
+};
+
+/// Instructions after the `atomic` prefix.
+pub const AtomicOp = enum(u8) {
+    fence = 0x03,
+    i64_load = 0x11,
     _,
 };
 
@@ -208,6 +219,13 @@ pub const Writer = struct {
         w.uleb(offset);
     }
 
+    /// An instruction of the threads proposal: the prefix and the opcode (a memarg follows
+    /// for accesses, a zero byte for `fence`).
+    pub fn atomic(w: *Writer, o: AtomicOp) void {
+        w.op(.atomic);
+        w.uleb(@intFromEnum(o));
+    }
+
     pub fn written(w: *const Writer) []const u8 {
         return w.buf[0..w.len];
     }
@@ -247,12 +265,11 @@ pub const Exit = enum(u32) {
 
 // Local indices of a region function.
 const l_state = 0;
-const l_limit = 1;
-const l_entry = 2;
+const l_entry = 1;
 fn regLocal(r: u32) u32 {
-    return 3 + r;
+    return 2 + r;
 }
-const l_insns = 3 + Reg.count;
+const l_insns = 2 + Reg.count;
 const l_pc = l_insns + 1;
 const l_off = l_insns + 2;
 /// The operands of the lazy flags (a, b, c of `nzcv_adc`, a of `nzcv_logic`).
@@ -339,6 +356,7 @@ fn bit(r: Reg) u64 {
 const state_regs = @offsetOf(State, "regs");
 const state_pc = @offsetOf(State, "pc");
 const state_insns = @offsetOf(State, "insns");
+const state_limit = @offsetOf(State, "limit");
 const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
 const Fn = struct {
@@ -804,6 +822,10 @@ const Fn = struct {
                 f.push(o.v);
                 const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
                 w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
+            },
+            .fence => {
+                w.atomic(.fence);
+                w.byte(0);
             },
         }
     }
@@ -1390,7 +1412,10 @@ const Fn = struct {
         }
         // A back edge: leave if the budget is used up, else loop or dispatch.
         w.local(.local_get, l_insns);
-        w.local(.local_get, l_limit);
+        w.local(.local_get, l_state);
+        w.atomic(.i64_load);
+        w.byte(3);
+        w.uleb(state_limit);
         w.op(.i64_ge_u);
         f.open(.@"if", void_block);
         f.exitTo(pc);
@@ -1429,7 +1454,7 @@ const Fn = struct {
 /// The values an op reads (at most three, stored in `buf`).
 fn operands(op: ir.Op, buf: *[3]ir.Ref) []const ir.Ref {
     const n: usize = switch (op) {
-        .imm, .get => 0,
+        .imm, .get, .fence => 0,
         .set => |o| put(buf, .{o.v}),
         inline .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .lshr, .ashr, .ror, .udiv, .sdiv, .umulh, .smulh => |o| put(buf, .{ o.a, o.b }),
         inline .not, .clz, .cls, .rbit, .rev, .rev16, .rev32, .sext, .zext, .nzcv_logic => |o| put(buf, .{o.a}),

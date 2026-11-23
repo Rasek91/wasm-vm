@@ -15,9 +15,10 @@
 //! only the priority drop with GICC_CTLR.EOImodeNS, and GICC_DIR deactivates). The output is
 //! recomputed after every change, so it is always current.
 //!
-//! Devices drive their lines with `setLevel`; the banked registers are per CPU from the start,
-//! so SMP (stage 5c) only adds vCPUs. Not thread-safe yet: with several vCPU workers the GIC
-//! needs a lock (5c).
+//! Devices drive their lines with `setLevel`. Not thread-safe by itself: the machine serializes
+//! every access to it (vm/machine.zig, the bus's device lock), from whichever vCPU worker. When a
+//! CPU's output rises, `wake` tells the machine, which makes that vCPU notice (an IPI, or an
+//! interrupt for a vCPU that sleeps in WFI).
 
 const std = @import("std");
 const Size = @import("../ir/ir.zig").Size;
@@ -75,12 +76,20 @@ pub const Gic = struct {
     cpus: [max_cpus]Cpu = @splat(.{}),
     /// Each CPU's interrupt lines (`State.irq`), if attached.
     outputs: [max_cpus]?*u32 = @splat(null),
+    /// Called when a CPU's IRQ output rises.
+    wake: ?Wake = null,
+
+    pub const Wake = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, cpu: u32) void,
+    };
 
     /// Back to the reset state; the outputs stay attached (and go low).
     pub fn reset(g: *Gic) void {
         const outputs = g.outputs;
         const n = g.n_cpus;
-        g.* = .{ .n_cpus = n, .outputs = outputs };
+        const wake = g.wake;
+        g.* = .{ .n_cpus = n, .outputs = outputs, .wake = wake };
         g.update();
     }
 
@@ -174,9 +183,10 @@ pub const Gic = struct {
         for (g.outputs[0..g.n_cpus], 0..) |out, cpu| {
             const irq = out orelse continue;
             if (g.signaled(@intCast(cpu)) != null) {
-                _ = @atomicRmw(u32, irq, .Or, 1, .monotonic);
+                const old = @atomicRmw(u32, irq, .Or, 1, .seq_cst);
+                if (old & 1 == 0) if (g.wake) |w| w.f(w.ctx, @intCast(cpu));
             } else {
-                _ = @atomicRmw(u32, irq, .And, ~@as(u32, 1), .monotonic);
+                _ = @atomicRmw(u32, irq, .And, ~@as(u32, 1), .seq_cst);
             }
         }
     }

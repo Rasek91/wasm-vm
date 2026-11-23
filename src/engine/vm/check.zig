@@ -43,7 +43,7 @@ pub const Check = struct {
     /// Sets up the reference machine on `ram` (as large as the vCPU's) in place.
     pub fn init(c: *Check, ram: []u8, code_pages: []u8, real_uart: *std.Io.Writer) void {
         c.uart_out = .fixed(&c.uart_buffer);
-        c.machine.init(ram, code_pages, &c.uart_out);
+        c.machine.init(ram, code_pages, &c.uart_out, 1);
         c.state = .{};
         c.machine.attach(&c.state);
         c.log = .{};
@@ -129,7 +129,7 @@ pub const Check = struct {
                 s.insns += e.block.insns;
                 const stop = interp.exec(&e.block, &c.machine, cpu);
                 const self_loop = e.block.isSelfLoop();
-                c.machine.invalidate(&c.cache);
+                if (c.machine.eventsPending(cpu)) _ = c.machine.handleEvents(cpu);
                 if (stop != null or self_loop) return;
             } else if (c.machine.single(cpu) != null) return;
             // Exceptions that complete nothing (an exception loop) end it too.

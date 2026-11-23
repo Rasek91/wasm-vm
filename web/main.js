@@ -1,4 +1,5 @@
-// The page: xterm.js on the main thread, the engine in one Worker on a shared WebAssembly.Memory.
+// The page: xterm.js on the main thread, the engine in one Worker per vCPU on a shared
+// WebAssembly.Memory.
 //
 // URL options:
 //   ?kernel=<url>    an arm64 Linux kernel to boot: Image, Image.gz or EFI zboot (vmlinuz); the
@@ -7,22 +8,20 @@
 //   ?append=<text>   the kernel command line (default: console=ttyAMA0 earlycon)
 //   ?bare=<url>      a bare aarch64 ELF instead (default: bare.elf, from `wasm-vm serve --bare`)
 //   ?ram=<MiB>       guest RAM (default 256)
+//   ?smp=<n>         vCPUs, 1 to 8 (default 1), each on a worker of its own
 //   ?mem=32|64       the engine build (default 32)
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
 //   ?check=1         check mode: a reference interpreter runs in lockstep and the run stops at the
-//                    first divergence
+//                    first divergence (one vCPU only)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 512, 1 in check mode)
 //
-// While it runs, `window.vmLive` holds the output and progress; when the guest stops,
-// `window.vmResult` holds the outcome (for headless tests).
+// While it runs, `window.vmLive` holds the output and progress; when the guest stops (vCPU 0
+// stops, or any vCPU fails), `window.vmResult` holds the outcome (for headless tests).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 
-// The first 64 MiB of the memory belong to the engine (its data, stack and heap; the engine needs
-// about 48 MiB now, mostly two block caches, and vm_init fails if it ever outgrows this). Guest
-// RAM follows.
-const ENGINE_PAGES = 1024;
 const DEFAULT_RAM_MIB = 256;
+const MAX_CPUS = 8; // smp.max_cpus
 const DEFAULT_APPEND = 'console=ttyAMA0 earlycon';
 // The builds' maximum memory (build.zig): 4 GiB for wasm32, the 16 GiB Memory64 cap for wasm64.
 const MAX_PAGES = { 32: 65536, 64: 262144 };
@@ -34,12 +33,14 @@ const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
 const threshold = Number(params.get('threshold') ?? (check ? 1 : 512));
 const ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
-const build = `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}`;
+const nCpus = Number(params.get('smp') ?? 1);
+const build = `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 const statusLine = document.getElementById('status');
 const term = new Terminal({ convertEol: true, disableStdin: true }); // bare programs print bare \n
 term.open(document.getElementById('terminal'));
 let output = '';
 const decoder = new TextDecoder();
+let workers = [];
 
 function status(text, error = false) {
   statusLine.textContent = `${build} · ${text}`;
@@ -47,6 +48,8 @@ function status(text, error = false) {
 }
 
 function finish(result) {
+  for (const w of workers) w.terminate();
+  workers = [];
   window.vmResult = { done: true, output, ...result };
 }
 
@@ -61,8 +64,15 @@ function mips(insns, ms) {
   return ms > 0 ? Math.round(insns / ms / 1000) : 0;
 }
 
-function summary({ insns, ms, stats }) {
-  const parts = [`${insns.toLocaleString()} instructions`, `${mips(insns, ms).toLocaleString()} MIPS`];
+// The vCPUs' MIPS added up.
+function totalMips(cpus) {
+  return cpus.reduce((sum, c) => sum + mips(c.insns, c.ms), 0);
+}
+
+function summary({ insns, ms, stats }, cpus) {
+  const total = cpus.reduce((sum, c) => sum + c.insns, 0);
+  const parts = [`${total.toLocaleString()} instructions`, `${totalMips(cpus).toLocaleString()} MIPS`];
+  if (cpus.length > 1) parts.push(`vCPU 0 ${insns.toLocaleString()} instructions in ${Math.round(ms)} ms`);
   if (jit) {
     const share = insns > 0 ? Math.round((100 * stats.jitInsns) / insns) : 0;
     parts.push(`JIT ${share}% · ${stats.regions} regions (${stats.blocks} blocks) in ${Math.round(stats.compileMs)} ms`);
@@ -80,6 +90,8 @@ async function main() {
     throw new Error('the page is not cross-origin isolated: serve it with COOP/COEP headers (wasm-vm serve)');
   }
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
+  if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
+  if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
   const ramPages = ramMiB * 16;
   let bare = params.get('bare');
   let kernel = params.get('kernel');
@@ -92,58 +104,111 @@ async function main() {
   const append = params.get('append') ?? DEFAULT_APPEND;
   const absolute = (url) => (url ? new URL(url, location.href).href : null);
 
-  const { pages } = layout(ENGINE_PAGES, ramPages, check);
+  const { pages, enginePages } = layout(ramPages, check, nCpus);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
-  const worker = new Worker('worker.js', { type: 'module' });
+  const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
+  const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
+    append, enginePages, ramPages, jit, threshold, check, timeOrigin: performance.timeOrigin };
+
+  // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
+  const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
+  let uartAt = 0;
+  const uartPending = new Map();
+  const uart = (bytes, at) => {
+    uartPending.set(at, bytes);
+    for (let next; (next = uartPending.get(uartAt)); uartAt += next.length) {
+      uartPending.delete(uartAt);
+      output += decoder.decode(next, { stream: true });
+      term.write(next);
+    }
+  };
   let shown = 0;
-  worker.onmessage = ({ data }) => {
+  const live = () => {
+    const c = cpus[0];
+    window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
+      mips: totalMips(cpus), cpus };
+  };
+  // Ends the run once the output is complete: another vCPU may not have posted what it took
+  // before the stopping vCPU's last output yet (give it a second).
+  let finishing = false;
+  const settle = (result, deadline = performance.now() + 1000) => {
+    finishing = true;
+    if (uartPending.size > 0 && performance.now() < deadline) {
+      setTimeout(() => settle(result, deadline), 10);
+      return;
+    }
+    // A gap that never filled: show what came after it anyway.
+    for (const at of [...uartPending.keys()].sort((x, y) => x - y)) {
+      output += decoder.decode(uartPending.get(at), { stream: true });
+      term.write(uartPending.get(at));
+    }
+    finish({ ...result, output });
+  };
+  const onmessage = ({ data }) => {
+    if (finishing && data.type !== 'uart') return;
     switch (data.type) {
-      case 'uart': {
-        output += decoder.decode(data.bytes, { stream: true });
-        term.write(data.bytes);
+      case 'uart':
+        uart(data.bytes, data.at);
         break;
-      }
       case 'booting':
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);
         break;
-      case 'running':
-        window.vmLive = { output, insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs,
-          idles: data.idles, mips: mips(data.insns, data.ms) };
+      case 'ready':
+        // vCPU 0 has set the machine up: start the others.
+        if (data.cpu === 0) for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
+        break;
+      case 'running': {
+        cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles };
+        live();
         if (performance.now() - shown < STATUS_MS) break;
         shown = performance.now();
-        status(`running · ${data.insns.toLocaleString()} instructions · ${mips(data.insns, data.ms).toLocaleString()} MIPS` +
-          ` · ${(data.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * data.idleMs) / Math.max(data.wallMs, 1))}% idle`);
+        const total = cpus.reduce((sum, c) => sum + c.insns, 0);
+        const c = cpus[0];
+        status(`running · ${total.toLocaleString()} instructions · ${totalMips(cpus).toLocaleString()} MIPS` +
+          ` · ${(c.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * c.idleMs) / Math.max(c.wallMs, 1))}% idle`);
         break;
+      }
       case 'stopped': {
-        let where = `${data.reason} at 0x${data.pc.toString(16)}`;
-        if (!CLEAN_STOPS.includes(data.reason) && data.reason !== 'divergence') {
+        cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
+          reason: data.reason };
+        const clean = CLEAN_STOPS.includes(data.reason);
+        // The guest is done when vCPU 0 stops; another vCPU only ends it by failing.
+        if (data.cpu !== 0 && clean) break;
+        let where = `${data.reason} at 0x${data.pc.toString(16)}${nCpus > 1 ? ` on vCPU ${data.cpu}` : ''}`;
+        if (!clean && data.reason !== 'divergence') {
           const e = data.exception;
           where += ` (PSTATE ${e.pstate} ELR ${e.elr} ESR ${e.esr} FAR ${e.far})`;
         }
         if (data.reason === 'divergence') {
-          status(`divergence: ${data.report} · ${summary(data)}`, true);
+          status(`divergence: ${data.report} · ${summary(data, cpus)}`, true);
         } else {
-          status(`${where} · ${summary(data)}${check ? ' · check passed' : ''}`, !CLEAN_STOPS.includes(data.reason));
+          status(`${where} · ${summary(data, cpus)}${check ? ' · check passed' : ''}`, !clean);
         }
-        finish({ reason: data.reason, pc: `0x${data.pc.toString(16)}`, insns: data.insns, ms: data.ms, wallMs: data.wallMs,
-          idleMs: data.idleMs, idles: data.idles,
-          mips: mips(data.insns, data.ms), stats: data.stats, report: data.report, exception: data.exception });
+        live();
+        settle({ reason: data.reason, cpu: data.cpu, pc: `0x${data.pc.toString(16)}`, insns: data.insns, ms: data.ms,
+          wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles, mips: totalMips(cpus), cpus, stats: data.stats,
+          report: data.report, exception: data.exception });
         break;
       }
       case 'error':
-        status(data.message, true);
+        status(`vCPU ${data.cpu}: ${data.message}`, true);
         finish({ error: data.message });
         break;
     }
   };
-  worker.onerror = (e) => {
-    status(`worker: ${e.message}`, true);
-    finish({ error: e.message });
+  const spawn = (cpu) => {
+    const worker = new Worker('worker.js', { type: 'module' });
+    worker.onmessage = onmessage;
+    worker.onerror = (e) => {
+      status(`worker ${cpu}: ${e.message}`, true);
+      finish({ error: e.message });
+    };
+    workers.push(worker);
+    worker.postMessage({ ...options, cpu });
   };
   status(kernel ? `loading ${kernel}` : `running ${bare}`);
-  worker.postMessage({ memory, mem, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd), append,
-    enginePages: ENGINE_PAGES, ramPages, jit, threshold, check });
+  spawn(0);
 }
 
 main().catch((e) => {

@@ -1,11 +1,17 @@
-//! The JS bridge: wasm exports that let a worker set up the machine on the shared memory, load a
-//! bare ELF or boot a Linux kernel, run vCPU 0 in budget slices on the host's clock and drain
-//! the PL011 output, and the one import the JIT needs (`jit_compile`, web/jit.js).
+//! The JS bridge: wasm exports that let the vCPU workers set up the machine on the shared memory,
+//! load a bare ELF or boot a Linux kernel, run their vCPU in budget slices on the host's clock
+//! and drain the PL011 output, and the one import the JIT needs (`jit_compile`, web/jit.js).
+//!
+//! Every vCPU runs on a worker of its own, each with its own instance of this module on the one
+//! shared memory. Statics are therefore shared by all instances: per-vCPU things are indexed by
+//! the vCPU (`cpu`), which every per-vCPU export takes. Worker 0 sets the machine up
+//! (`vm_init`, `vm_load_elf` or `vm_boot`); the other workers then move their shadow stack
+//! (`vm_set_stack`) before anything else.
 //!
 //! The interface is 32-bit on purpose (u32 page numbers, offsets and lengths), so the same JS
 //! drives the wasm32 and the wasm64 build. Only the u64 counters (`vm_pc`, `vm_insns`,
-//! `vm_stat`) are i64 results, which JS sees as a BigInt in both builds, and times are f64
-//! milliseconds.
+//! `vm_stat`, `vm_uart_at`) are i64 results, which JS sees as a BigInt in both builds, and
+//! times are f64 milliseconds.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,6 +19,7 @@ const build_options = @import("build_options");
 const machine = @import("vm/machine.zig");
 const Check = @import("vm/check.zig").Check;
 const state = @import("cpu/state.zig");
+const smp = @import("cpu/smp.zig");
 const elf = @import("boot/elf.zig");
 const image = @import("boot/image.zig");
 const dtb = @import("vm/dtb.zig");
@@ -39,7 +46,8 @@ fn pack(v: std.SemanticVersion) u32 {
 /// and `vm_boot` (mirrored in web/vm.js).
 pub const Status = enum(u32) {
     ok,
-    /// The guest RAM pages overlap the engine's own data or lie outside the memory.
+    /// The guest RAM pages overlap the engine's own data, lie outside the memory, or leave too
+    /// little room for the vCPUs below them.
     bad_ram,
     /// The ELF is longer than `vm_elf_capacity`.
     too_large,
@@ -52,6 +60,10 @@ pub const Status = enum(u32) {
     bad_compression,
     /// `vm_boot` before a kernel was loaded.
     no_kernel,
+    /// Check mode runs one vCPU only.
+    check_smp,
+    /// 1 to `smp.max_cpus` vCPUs.
+    bad_cpus,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
@@ -71,54 +83,80 @@ pub const Status = enum(u32) {
     }
 };
 
-/// Everything JS drives: the machine, vCPU 0, its JIT and the PL011 output not yet drained.
-/// Stage 5c gives every vCPU worker its own slot, block cache, TLB, JIT and stack.
-pub const Vm = struct {
-    machine: machine.Machine,
-    cpu: state.Slot align(state.stride),
+const uart_capacity = 64 << 10;
+
+/// One vCPU and what only its worker touches: its state, block cache, TLB and JIT, and the
+/// PL011 output it took last.
+pub const Cpu = struct {
+    slot: state.Slot align(state.stride),
     cache: BlockCache,
     tlb: Tlb,
     jit: Jit,
     jit_on: bool,
-    /// Check mode's reference interpreter, if on.
+    uart: [uart_capacity]u8,
+    /// Where `uart` starts in the whole PL011 output (vCPUs drain it in turns).
+    uart_at: u64,
+
+    pub fn vcpu(c: *Cpu) machine.Vcpu {
+        return .{ .state = &c.slot.state, .cache = &c.cache, .tlb = &c.tlb, .jit = if (c.jit_on) &c.jit else null };
+    }
+};
+
+/// Everything JS drives: the machine, its vCPUs and the PL011 output not yet drained.
+pub const Vm = struct {
+    machine: machine.Machine,
+    cpus: [smp.max_cpus]*Cpu,
+    n_cpus: u32,
+    /// Check mode's reference interpreter, if on (one vCPU only).
     check: ?*Check,
-    uart_buffer: [64 << 10]u8,
+    uart_buffer: [uart_capacity]u8,
     uart_out: std.Io.Writer,
+    /// PL011 bytes drained so far.
+    uart_taken: u64,
     /// The kernel loaded by `loadKernel`, and the initrd (RAM offsets).
     kernel: ?image.Kernel,
     initrd: ?[2]usize,
     dtb_builder: dtb.Builder,
 
-    /// Sets up the machine on `ram` in place (`vm` must not move afterwards), with the JIT and
-    /// check mode off. `code_pages` needs `machine.CodeMap.len(ram.len)` bytes.
-    pub fn init(vm: *Vm, ram: []u8, code_pages: []u8) void {
+    /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
+    /// entry of `cpus`, with the JIT and check mode off. `code_pages` needs
+    /// `machine.CodeMap.len(ram.len)` bytes.
+    pub fn init(vm: *Vm, ram: []u8, code_pages: []u8, cpus: []const *Cpu) void {
         vm.uart_out = .fixed(&vm.uart_buffer);
-        vm.machine.init(ram, code_pages, &vm.uart_out);
-        vm.jit_on = false;
+        vm.uart_taken = 0;
+        vm.n_cpus = @intCast(cpus.len);
+        vm.machine.init(ram, code_pages, &vm.uart_out, vm.n_cpus);
+        for (cpus, 0..) |c, i| {
+            vm.cpus[i] = c;
+            c.jit_on = false;
+            c.uart_at = 0;
+            vm.machine.resetCpu(c.vcpu(), @intCast(i), 0, 0);
+            vm.machine.attach(&c.slot.state);
+        }
         vm.check = null;
         vm.kernel = null;
         vm.initrd = null;
         vm.reset(machine.ram_base, 0);
     }
 
-    /// Clears vCPU 0 (with X0 = `x0`), its block cache, the code map, the devices and the
-    /// counters, and points the PC at `pc`.
+    /// Resets every vCPU, the code map, the devices and the counters; vCPU 0 starts at `pc`
+    /// with X0 = `x0`, the others are off.
     fn reset(vm: *Vm, pc: u64, x0: u64) void {
-        vm.cpu = .{ .state = .{ .pc = pc } };
-        vm.cpu.state.regs[0] = x0;
-        vm.machine.attach(&vm.cpu.state);
+        for (vm.cpus[0..vm.n_cpus], 0..) |c, i| {
+            vm.machine.resetCpu(c.vcpu(), @intCast(i), if (i == 0) pc else 0, if (i == 0) x0 else 0);
+            c.jit.stats = .{};
+            c.cache.counters = .{};
+        }
+        vm.machine.resetCpus();
         vm.machine.resetDevices();
-        vm.cache.reset();
-        vm.tlb = .{};
         @memset(vm.machine.code.pages, 0);
-        vm.jit.stats = .{};
-        vm.cache.counters = .{};
-        if (vm.check) |c| c.reset(&vm.machine, &vm.cpu.state);
+        if (vm.check) |c| c.reset(&vm.machine, &vm.cpus[0].slot.state);
     }
 
-    /// Copies a bare ELF into RAM and resets vCPU 0 to its entry point. HVC stays UNDEFINED.
+    /// Copies a bare ELF into RAM and resets vCPU 0 to its entry point. HVC is PSCI only with
+    /// more than one vCPU (to start the others), else UNDEFINED.
     pub fn loadElf(vm: *Vm, file: []const u8) elf.Error!void {
-        vm.machine.psci = false;
+        vm.machine.psci = vm.n_cpus > 1;
         vm.reset(try vm.machine.loadElf(file), 0);
     }
 
@@ -145,42 +183,65 @@ pub const Vm = struct {
         vm.reset(machine.ram_base + kernel.entry, machine.ram_base);
     }
 
-    pub fn vcpu(vm: *Vm) machine.Vcpu {
-        return .{ .state = &vm.cpu.state, .cache = &vm.cache, .tlb = &vm.tlb, .jit = if (vm.jit_on) &vm.jit else null };
+    pub fn vcpu(vm: *Vm, cpu: u32) machine.Vcpu {
+        return vm.cpus[cpu].vcpu();
     }
 
-    /// Runs about `budget` instructions, with the counter synced to the host time `now` (in
-    /// counter ticks) first.
-    pub fn run(vm: *Vm, budget: u64, now: u64) machine.Stop {
-        vm.machine.syncTime(vm.vcpu(), now);
+    pub fn cpuState(vm: *Vm, cpu: u32) *state.State {
+        return &vm.cpus[cpu].slot.state;
+    }
+
+    /// Runs vCPU `cpu` for about `budget` instructions, with its counter synced to the host
+    /// time `now` (in counter ticks) first. On its worker only.
+    pub fn run(vm: *Vm, cpu: u32, budget: u64, now: u64) machine.Stop {
+        const v = vm.vcpu(cpu);
+        defer vm.machine.leave(v);
+        if (vm.machine.enter(v, now)) |stop| return stop;
         if (vm.check) |c| {
             c.syncTime(now);
-            return c.run(&vm.machine, vm.vcpu(), budget);
+            return c.run(&vm.machine, v, budget);
         }
-        return vm.machine.run(vm.vcpu(), budget);
+        return vm.machine.run(v, budget);
     }
 
-    /// The PL011 output since the last call. Valid until the next `run`.
-    pub fn takeUart(vm: *Vm) []const u8 {
+    /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
+    /// until its next call.
+    pub fn takeUart(vm: *Vm, cpu: u32) []const u8 {
+        const c = vm.cpus[cpu];
+        vm.machine.bus.lock.acquire();
+        defer vm.machine.bus.lock.release();
         const out = vm.uart_out.buffered();
+        @memcpy(c.uart[0..out.len], out);
+        c.uart_at = vm.uart_taken;
+        vm.uart_taken += out.len;
         vm.uart_out.end = 0;
-        if (vm.check) |c| c.takeUart();
-        return out;
+        if (vm.check) |ch| ch.takeUart();
+        return c.uart[0..out.len];
     }
 };
 
-// The one VM, driven by the one worker. Like all engine statics it lives in the shared memory, so
-// with more vCPU workers (stage 5c) every instance would see the same one.
+// The one VM. Like all engine statics it lives in the shared memory, so every vCPU worker's
+// instance sees the same one.
 var instance: Vm = undefined;
 var check_instance: Check = undefined;
 var elf_buffer: [1 << 20]u8 = undefined;
 /// Where JS puts the kernel command line and the RNG seed for `vm_boot`.
 var boot_buffer: [4096]u8 = undefined;
 /// The free memory between the engine's data and the guest RAM, handed out by `vm_init` and
-/// `vm_check_init` (code maps).
+/// `vm_check_init` (vCPUs, stacks, code maps).
 var heap: []u8 = &.{};
+/// The top of each vCPU worker's shadow stack (vCPU 0 keeps the one the linker made).
+var stack_tops: [smp.max_cpus]usize = @splat(0);
 
 const wasm_page = 64 << 10;
+/// The shadow stack of each vCPU worker but the first (as large as the linker's default).
+const stack_size = 1 << 20;
+/// What `vm_init` takes from the engine heap per vCPU (web/vm.js `layout` reserves this much).
+pub const cpu_heap_bytes = 32 << 20;
+
+comptime {
+    std.debug.assert(@sizeOf(Cpu) + stack_size + state.stride <= cpu_heap_bytes);
+}
 
 /// Imported from web/jit.js: compiles the wasm module at [ptr, ptr + len), whose element
 /// segment places its function at `table_index`, and instantiates it. 1 on success.
@@ -191,36 +252,62 @@ fn install(bytes: []const u8, table_index: u32) bool {
     return jit_compile(@intCast(@intFromPtr(bytes.ptr)), @intCast(bytes.len), table_index) == 1;
 }
 
-/// Uses the wasm pages [ram_page, ram_page + ram_pages) as guest RAM and resets vCPU 0 to the
-/// start of RAM. The JIT and check mode start off. Returns a `Status`.
-export fn vm_init(ram_page: u32, ram_pages: u32) u32 {
+/// Uses the wasm pages [ram_page, ram_page + ram_pages) as guest RAM for a machine with
+/// `n_cpus` vCPUs and resets vCPU 0 to the start of RAM. The JIT and check mode start off.
+/// Returns a `Status`.
+export fn vm_init(ram_page: u32, ram_pages: u32, n_cpus: u32) u32 {
+    if (n_cpus < 1 or n_cpus > smp.max_cpus) return @intFromEnum(Status.bad_cpus);
     if (!inMemory(ram_page, ram_pages)) return @intFromEnum(Status.bad_ram);
     heap = engineHeap(ram_page) orelse return @intFromEnum(Status.bad_ram);
     const ram = pages(ram_page, ram_pages);
-    const code_pages = alloc(machine.CodeMap.len(ram.len)) orelse return @intFromEnum(Status.bad_ram);
-    instance.init(ram, code_pages);
+    const code_pages = alloc(machine.CodeMap.len(ram.len), 16) orelse return @intFromEnum(Status.bad_ram);
+    var cpus: [smp.max_cpus]*Cpu = undefined;
+    for (0..n_cpus) |i| {
+        const bytes = alloc(@sizeOf(Cpu), @alignOf(Cpu)) orelse return @intFromEnum(Status.bad_ram);
+        cpus[i] = @ptrCast(@alignCast(bytes.ptr));
+        if (i == 0) continue;
+        const stack = alloc(stack_size, 16) orelse return @intFromEnum(Status.bad_ram);
+        stack_tops[i] = @intFromPtr(stack.ptr) + stack.len;
+    }
+    instance.init(ram, code_pages, cpus[0..n_cpus]);
     return @intFromEnum(Status.ok);
 }
 
-/// Turns on the JIT: regions go to the funcref table from slot `table_base` on, and a block is
-/// compiled after `threshold` interpreted runs.
-export fn vm_jit_init(table_base: u32, threshold: u32) void {
-    instance.jit.init(install, table_base, threshold);
-    instance.jit_on = true;
+/// Moves the calling instance's shadow stack to vCPU `cpu`'s own (after `vm_init`). Every
+/// worker but vCPU 0's calls this first: instances share the memory, but each starts with the
+/// same `__stack_pointer`. It must not have a stack frame itself.
+export fn vm_set_stack(cpu: u32) void {
+    if (!is_wasm) return;
+    const top = stack_tops[cpu % smp.max_cpus];
+    asm volatile (
+        \\local.get %[top]
+        \\global.set __stack_pointer
+        :
+        : [top] "r" (top),
+    );
 }
 
-/// Turns on check mode, with the reference machine's RAM at [shadow_page, shadow_page + the
-/// RAM's pages). Call after `vm_init`. Returns a `Status`.
+/// Turns on the JIT of vCPU `cpu` (in its worker): regions go to the worker's funcref table
+/// from slot `table_base` on, and a block is compiled after `threshold` interpreted runs.
+export fn vm_jit_init(cpu: u32, table_base: u32, threshold: u32) void {
+    const c = instance.cpus[cpu];
+    c.jit.init(install, table_base, threshold);
+    c.jit_on = true;
+}
+
+/// Turns on check mode (one vCPU only), with the reference machine's RAM at [shadow_page,
+/// shadow_page + the RAM's pages). Call after `vm_init`. Returns a `Status`.
 export fn vm_check_init(shadow_page: u32) u32 {
+    if (instance.n_cpus != 1) return @intFromEnum(Status.check_smp);
     const ram = instance.machine.bus.ram;
     const n: u32 = @intCast(ram.len / wasm_page);
     const ram_page: u32 = @intCast(@intFromPtr(ram.ptr) / wasm_page);
     if (!inMemory(shadow_page, n) or shadow_page < ram_page + n and ram_page < shadow_page + n)
         return @intFromEnum(Status.bad_ram);
-    const code_pages = alloc(machine.CodeMap.len(ram.len)) orelse return @intFromEnum(Status.bad_ram);
+    const code_pages = alloc(machine.CodeMap.len(ram.len), 16) orelse return @intFromEnum(Status.bad_ram);
     check_instance.init(pages(shadow_page, n), code_pages, &instance.uart_out);
     instance.check = &check_instance;
-    check_instance.reset(&instance.machine, &instance.cpu.state);
+    check_instance.reset(&instance.machine, instance.cpuState(0));
     return @intFromEnum(Status.ok);
 }
 
@@ -251,11 +338,12 @@ fn engineHeap(ram_page: u32) ?[]u8 {
     return p[0 .. end - start];
 }
 
-fn alloc(len: usize) ?[]u8 {
+fn alloc(len: usize, alignment: usize) ?[]u8 {
+    const skip = std.mem.alignForward(usize, @intFromPtr(heap.ptr), alignment) - @intFromPtr(heap.ptr);
     const n = std.mem.alignForward(usize, len, 16);
-    if (n > heap.len) return null;
-    defer heap = heap[n..];
-    return heap[0..len];
+    if (skip + n > heap.len) return null;
+    defer heap = heap[skip + n ..];
+    return heap[skip..][0..len];
 }
 
 /// Where JS copies an ELF image before `vm_load_elf`, and how many bytes fit there.
@@ -330,35 +418,43 @@ export fn vm_boot(cmdline_len: u32, seed_len: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
-/// Runs vCPU 0 for about `budget` guest instructions at host time `now_ms` (any monotonic
-/// clock in milliseconds) and returns why it stopped: the tag of `machine.Stop` (0 budget,
-/// 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence, 5 idle, 6 poweroff, 7 reset).
-export fn vm_run(budget: u32, now_ms: f64) u32 {
+/// Runs vCPU `cpu` (on its worker) for about `budget` guest instructions at host time `now_ms`
+/// (milliseconds on a clock all workers share) and returns why it stopped: the tag of
+/// `machine.Stop` (0 budget, 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence, 5 idle,
+/// 6 poweroff, 7 reset). After `idle` the worker sleeps on `vm_wake(cpu)` for `vm_idle_ms(cpu)`.
+export fn vm_run(cpu: u32, budget: u32, now_ms: f64) u32 {
     const now: u64 = @intFromFloat(@max(now_ms, 0) * (timer.frequency / 1000));
-    return @intFromEnum(std.meta.activeTag(instance.run(budget, now)));
+    return @intFromEnum(std.meta.activeTag(instance.run(cpu, budget, now)));
 }
 
-/// After an `idle` stop: the milliseconds until the next timer fires, or -1 if no timer is
-/// armed (only an interrupt from outside can wake the vCPU).
-export fn vm_idle_ms() f64 {
-    const ticks = timer.ticksToNext(&instance.cpu.state) orelse return -1;
+/// After an `idle` stop: the milliseconds until the vCPU's next timer fires, or -1 if no timer
+/// is armed or the vCPU is off (only a wakeup from outside can make it run).
+export fn vm_idle_ms(cpu: u32) f64 {
+    if (instance.machine.affinity(cpu) == .off) return -1;
+    const ticks = timer.ticksToNext(instance.cpuState(cpu)) orelse return -1;
     return @as(f64, @floatFromInt(ticks)) / (timer.frequency / 1000);
 }
 
-/// vCPU 0's PC: the next instruction, or the one that stopped the last `vm_run`.
-export fn vm_pc() u64 {
-    return instance.cpu.state.pc;
+/// The word the worker of vCPU `cpu` sleeps on (`Atomics.wait` while it is 0): set to 1 for
+/// an interrupt, a CPU_ON or the machine's halt.
+export fn vm_wake(cpu: u32) u32 {
+    return @intCast(@intFromPtr(&instance.machine.cpus[cpu].wake));
 }
 
-/// Guest instructions executed since `vm_init` or `vm_load_elf`.
-export fn vm_insns() u64 {
-    return instance.cpu.state.insns;
+/// The vCPU's PC: the next instruction, or the one that stopped the last `vm_run`.
+export fn vm_pc(cpu: u32) u64 {
+    return instance.cpuState(cpu).pc;
 }
 
-/// vCPU 0's exception state, for the page's status line when it stops: 0 PSTATE (in the SPSR
+/// Guest instructions the vCPU executed since `vm_init`, `vm_load_elf` or `vm_boot`.
+export fn vm_insns(cpu: u32) u64 {
+    return instance.cpuState(cpu).insns;
+}
+
+/// The vCPU's exception state, for the page's status line when it stops: 0 PSTATE (in the SPSR
 /// format), 1 ELR_EL1, 2 ESR_EL1, 3 FAR_EL1.
-export fn vm_debug(index: u32) u64 {
-    const s = &instance.cpu.state;
+export fn vm_debug(cpu: u32, index: u32) u64 {
+    const s = instance.cpuState(cpu);
     return switch (index) {
         0 => exception.pstate(s),
         1 => s.get(.elr_el1),
@@ -368,10 +464,13 @@ export fn vm_debug(index: u32) u64 {
     };
 }
 
-/// Counters since `vm_load_elf`, by index (mirrored in web/vm.js): 0 instructions run by JIT
-/// code, 1 regions compiled, 2 blocks in them, 3 module bytes, 4 failed compiles, 5 slow exits.
-export fn vm_stat(index: u32) u64 {
-    const s = instance.jit.stats;
+/// The vCPU's counters since `vm_load_elf`, by index (mirrored in web/vm.js): 0 instructions
+/// run by JIT code, 1 regions compiled, 2 blocks in them, 3 module bytes, 4 failed compiles,
+/// 5 slow exits, 6 block cache resets, 7 invalidations by code writes, 8 by TLB maintenance,
+/// 9 blocks dropped.
+export fn vm_stat(cpu: u32, index: u32) u64 {
+    const c = instance.cpus[cpu];
+    const s = c.jit.stats;
     return switch (index) {
         0 => s.insns,
         1 => s.regions,
@@ -379,10 +478,10 @@ export fn vm_stat(index: u32) u64 {
         3 => s.bytes,
         4 => s.failed,
         5 => s.slow,
-        6 => instance.cache.counters.resets,
-        7 => instance.cache.counters.code_writes,
-        8 => instance.cache.counters.tlbi,
-        9 => instance.cache.counters.dropped,
+        6 => c.cache.counters.resets,
+        7 => c.cache.counters.code_writes,
+        8 => c.cache.counters.tlbi,
+        9 => c.cache.counters.dropped,
         else => 0,
     };
 }
@@ -397,15 +496,19 @@ export fn vm_check_report_len() u32 {
     return @intCast(c.text().len);
 }
 
-/// Where the PL011 output is buffered.
-export fn vm_uart_buffer() u32 {
-    return @intCast(@intFromPtr(&instance.uart_buffer));
+/// Takes the PL011 output since the last take (by any vCPU) into vCPU `cpu`'s buffer at
+/// `vm_uart_buffer(cpu)` and returns its length; `vm_uart_at(cpu)` is where it starts in the
+/// whole output. JS copies the bytes out before the vCPU's next `vm_run`.
+export fn vm_uart_take(cpu: u32) u32 {
+    return @intCast(instance.takeUart(cpu).len);
 }
 
-/// The number of PL011 bytes at `vm_uart_buffer` since the last call. JS copies them out
-/// before the next `vm_run`.
-export fn vm_uart_take() u32 {
-    return @intCast(instance.takeUart().len);
+export fn vm_uart_buffer(cpu: u32) u32 {
+    return @intCast(@intFromPtr(&instance.cpus[cpu].uart));
+}
+
+export fn vm_uart_at(cpu: u32) u64 {
+    return instance.cpus[cpu].uart_at;
 }
 
 comptime {
@@ -455,15 +558,44 @@ test version {
     try std.testing.expectEqual(build_options.version.patch, v & 0xff);
 }
 
+/// A `Vm` with RAM and vCPUs from the test allocator.
+const TestVm = struct {
+    vm: *Vm,
+    ram: []u8,
+    code_pages: []u8,
+    cpus: []*Cpu,
+
+    fn create(gpa: std.mem.Allocator, ram_size: usize, n_cpus: u32) !TestVm {
+        const vm = try gpa.create(Vm);
+        errdefer gpa.destroy(vm);
+        const ram = try gpa.alloc(u8, ram_size);
+        errdefer gpa.free(ram);
+        const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
+        errdefer gpa.free(code_pages);
+        const cpus = try gpa.alloc(*Cpu, n_cpus);
+        errdefer gpa.free(cpus);
+        for (cpus, 0..) |*c, i| {
+            errdefer for (cpus[0..i]) |o| gpa.destroy(o);
+            c.* = try gpa.create(Cpu);
+        }
+        vm.init(ram, code_pages, cpus);
+        return .{ .vm = vm, .ram = ram, .code_pages = code_pages, .cpus = cpus };
+    }
+
+    fn destroy(t: TestVm, gpa: std.mem.Allocator) void {
+        for (t.cpus) |c| gpa.destroy(c);
+        gpa.free(t.cpus);
+        gpa.free(t.code_pages);
+        gpa.free(t.ram);
+        gpa.destroy(t.vm);
+    }
+};
+
 test Vm {
     const gpa = std.testing.allocator;
-    const t = try gpa.create(Vm);
-    defer gpa.destroy(t);
-    const ram = try gpa.alloc(u8, 1 << 20);
-    defer gpa.free(ram);
-    const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
-    defer gpa.free(code_pages);
-    t.init(ram, code_pages);
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
 
     // The worker's loop: load from a buffer, run in small slices, drain the UART after each.
     try t.loadElf(@embedFile("hello.elf"));
@@ -471,34 +603,32 @@ test Vm {
     defer out.deinit(gpa);
     var slices: u32 = 0;
     const stop = while (true) : (slices += 1) {
-        const stop = t.run(10, 0);
-        try out.appendSlice(gpa, t.takeUart());
+        const stop = t.run(0, 10, 0);
+        try out.appendSlice(gpa, t.takeUart(0));
         if (stop != .budget) break stop;
     };
     try std.testing.expectEqual(machine.Stop.self_loop, stop);
     try std.testing.expectEqualStrings("hello\n", out.items);
     try std.testing.expect(slices > 1);
-    try std.testing.expect(t.cpu.state.insns >= 10 * slices);
-    try std.testing.expectEqualStrings("", t.takeUart());
+    try std.testing.expect(t.cpuState(0).insns >= 10 * slices);
+    try std.testing.expectEqualStrings("", t.takeUart(0));
+    try std.testing.expectEqual(6, t.cpus[0].uart_at);
 
     // Loading again starts over.
     try t.loadElf(@embedFile("hello.elf"));
-    try std.testing.expectEqual(0, t.cpu.state.insns);
-    try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000, 0));
-    try std.testing.expectEqualStrings("hello\n", t.takeUart());
+    try std.testing.expectEqual(0, t.cpuState(0).insns);
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(0, 1000, 0));
+    try std.testing.expectEqualStrings("hello\n", t.takeUart(0));
 
     try std.testing.expectError(error.InvalidElf, t.loadElf("not an elf"));
 }
 
 test "Vm boots boot.img like a Linux kernel" {
     const gpa = std.testing.allocator;
-    const t = try gpa.create(Vm);
-    defer gpa.destroy(t);
-    const ram = try gpa.alloc(u8, 8 << 20);
-    defer gpa.free(ram);
-    const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
-    defer gpa.free(code_pages);
-    t.init(ram, code_pages);
+    const tv = try TestVm.create(gpa, 8 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const ram = tv.ram;
 
     // What the host does: stage the file at the top of RAM, unpack it, boot.
     const file = @embedFile("boot.img");
@@ -506,14 +636,28 @@ test "Vm boots boot.img like a Linux kernel" {
     @memcpy(ram[at..][0..file.len], file);
     try t.loadKernel(at, file.len);
     try t.boot("console=ttyAMA0 boot-test", "seed");
-    try std.testing.expectEqual(machine.ram_base + image.kernel_offset, t.cpu.state.pc);
-    try std.testing.expectEqual(machine.Stop.poweroff, t.run(1_000_000, 0));
-    try std.testing.expectEqualStrings("boot ok console=ttyAMA0 boot-test\n", t.takeUart());
+    try std.testing.expectEqual(machine.ram_base + image.kernel_offset, t.cpuState(0).pc);
+    try std.testing.expectEqual(machine.Stop.poweroff, t.run(0, 1_000_000, 0));
+    try std.testing.expectEqualStrings("boot ok console=ttyAMA0 boot-test\n", t.takeUart(0));
 
-    // Bare ELFs get no PSCI: HVC is UNDEFINED again.
+    // Bare ELFs on one vCPU get no PSCI: HVC is UNDEFINED again.
     try t.loadElf(@embedFile("hello.elf"));
     try std.testing.expect(!t.machine.psci);
     try std.testing.expectError(error.NotAKernel, t.loadKernel(at, 100));
+}
+
+test "Vm with four vCPUs: the others start off, PSCI is on for bare ELFs" {
+    const gpa = std.testing.allocator;
+    const tv = try TestVm.create(gpa, 1 << 20, 4);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    try t.loadElf(@embedFile("hello.elf"));
+    try std.testing.expect(t.machine.psci);
+    try std.testing.expectEqual(machine.Stop.idle, t.run(3, 1000, 0));
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(0, 1000, 0));
+    try std.testing.expectEqual(3, machine.cpuIndexOf(t.cpuState(3)));
+    try std.testing.expectEqualStrings("hello\n", t.takeUart(2));
+    try std.testing.expectEqual(0, t.cpus[2].uart_at);
 }
 
 test Status {

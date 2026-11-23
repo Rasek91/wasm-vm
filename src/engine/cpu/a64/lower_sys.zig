@@ -10,9 +10,11 @@
 //! the machine has PSCI (dev/psci.zig), writes of the timer registers (dev/timer.zig) and WFI,
 //! which ends the run with `idle` when no interrupt is pending. WFE, SEV and SEVL are NOPs.
 //!
-//! Barriers: one vCPU sees its own accesses in order, and TLB maintenance takes effect when the
-//! TLBI executes, so DSB and DMB have nothing to wait for (stage 5c maps them to wasm fences for
-//! SMP). ISB ends the block, so the next instruction is translated in the new context.
+//! Barriers: DSB and DMB are full fences between the vCPUs (wasm `atomic.fence`). TLB
+//! maintenance is complete when the TLBI finishes: a TLBI ...IS waits until the other vCPUs have
+//! done it too (vm/machine.zig `flushAll`), so DSB has nothing more to wait for. ISB ends the
+//! block and leaves JIT code, so the next instruction is translated in the new context, after
+//! the vCPU dropped its blocks of code that another vCPU rewrote (and announced with a DSB).
 
 const std = @import("std");
 const ir = @import("../../ir/ir.zig");
@@ -27,6 +29,7 @@ const sysreg = @import("../sysreg.zig");
 const exception = @import("../exception.zig");
 const mmu = @import("../mmu.zig");
 const tlb = @import("../tlb.zig");
+const block_cache = @import("../../ir/block_cache.zig");
 const machine = @import("../../vm/machine.zig");
 const timer = @import("../../dev/timer.zig");
 const psci = @import("../../dev/psci.zig");
@@ -74,8 +77,10 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
                     if (i.op1 != 3) return error.Undefined;
                     switch (i.op2) {
                         2 => b.set(.excl_addr, b.imm(state.excl_none)), // CLREX
-                        4, 5 => {}, // DSB, DMB
-                        6 => b.exit = .{ .jump = pc + 4 }, // ISB
+                        4, 5 => b.fence(), // DSB, DMB
+                        // ISB: leave JIT code too (an indirect exit), so the engine sees what
+                        // other vCPUs queued before it goes on (code they rewrote).
+                        6 => b.exit = .{ .indirect = b.imm(pc + 4) },
                         else => return error.Undefined,
                     }
                 },
@@ -306,7 +311,7 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
                     return trap(s, i);
                 }
             }
-            return sysOperation(m, cpu, op, xt(s, i.rt), pc);
+            return sysOperation(m, cpu, op, xt(s, i.rt), pc, i.crm == 3);
         },
         2, 3 => {
             const e = sysreg.encOf(insn);
@@ -354,29 +359,18 @@ fn undo(s: *State, pc: u64, comptime take: fn (*State) ?machine.Stop) ?machine.S
     return take(s);
 }
 
-fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc: u64) ?machine.Stop {
+/// Performs a SYS instruction. `shareable`: a TLBI ...IS (CRm 3), for every vCPU.
+fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc: u64, shareable: bool) ?machine.Stop {
     const s = cpu.state;
     const as16 = s.get(.tcr_el1) & sysreg.tcr_as != 0;
     const asid: u16 = @truncate(if (as16) arg >> 48 else arg >> 48 & 0xff);
     // TLBI names the page by VA[55:12] in bits 43:0.
     const va = tlb.normalize((arg & ((1 << 44) - 1)) << 12);
-    switch (op) {
-        .tlbi_all => {
-            cpu.tlb.flushAll();
-            cpu.cache.invalidateTranslations(.all);
-        },
-        .tlbi_va => {
-            cpu.tlb.flushVa(va, asid);
-            cpu.cache.invalidateTranslations(.{ .va = .{ .va = va, .asid = asid } });
-        },
-        .tlbi_asid => {
-            cpu.tlb.flushAsid(asid);
-            cpu.cache.invalidateTranslations(.{ .asid = asid });
-        },
-        .tlbi_va_all_asids => {
-            cpu.tlb.flushVa(va, null);
-            cpu.cache.invalidateTranslations(.{ .va = .{ .va = va, .asid = null } });
-        },
+    const what: block_cache.Translations = switch (op) {
+        .tlbi_all => .all,
+        .tlbi_va => .{ .va = .{ .va = va, .asid = asid } },
+        .tlbi_asid => .{ .asid = asid },
+        .tlbi_va_all_asids => .{ .va = .{ .va = va, .asid = null } },
         .at_s1e1r, .at_s1e1w, .at_s1e0r, .at_s1e0w => {
             const write = op == .at_s1e1w or op == .at_s1e0w;
             const el: u1 = if (op == .at_s1e0r or op == .at_s1e0w) 0 else 1;
@@ -402,9 +396,8 @@ fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc:
             }
             return null;
         },
-    }
-    // TLB maintenance: the fast TLB is not ASID-tagged, so it goes entirely.
-    s.fast_tlb.flush();
+    };
+    if (shareable) m.flushAll(cpu, what) else machine.Machine.flush(cpu, what);
     return null;
 }
 
