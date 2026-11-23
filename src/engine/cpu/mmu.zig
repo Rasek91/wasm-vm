@@ -80,7 +80,7 @@ pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Acces
     const h = halfOf(s, va) orelse return .{ .fault = .{ .kind = .translation } };
     const page = tlb.normalize(va) & ~@as(u64, 0xfff);
     const asid = sysreg.asid(s);
-    const entry = t.lookup(page, asid) orelse blk: {
+    const entry = t.lookupCurrent(page, asid, bus, Bus.readRam) orelse blk: {
         const e = switch (walk(bus, s, va, h.upper, h.inputsize)) {
             .entry => |e| e,
             .fault => |f| return .{ .fault = f },
@@ -197,6 +197,8 @@ fn walk(bus: *const Bus, s: *const State, va: u64, upper: bool, inputsize: u7) W
             .uxn = uxn or desc >> 54 & 1 != 0,
             .pxn = pxn or desc >> 53 & 1 != 0,
             .attr = @truncate(s.get(.mair_el1) >> (8 * @as(u6, attr_index))),
+            .desc = desc,
+            .desc_pa = table + 8 * index,
         } };
     }
 }
@@ -290,11 +292,20 @@ test "4-level walk, block mappings and the TTBR1 half" {
     t.state.set(.ttbr1_el1, l0);
     try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 1).ok.pa);
 
-    // The walks were cached: changing the tables doesn't matter until a TLBI.
+    // A cached walk is used while its final descriptor holds the same value: a change to it
+    // shows at once, TLBI or not.
+    const block = 0x4020_0000 | valid | desc_af | attr_normal | desc_ng;
+    p.put(l2, 1, block | ap_ro);
+    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, 1).fault);
     p.put(l2, 1, 0);
+    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).fault);
+    // Table descriptors above it are cached until a TLBI.
+    p.put(l2, 1, block);
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, 1).ok.pa);
+    p.put(l1, 0, 0);
     try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).ok.pa);
     tl.flushVa(0x20_0000, 5);
-    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 1 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).fault);
     // The global 1 GiB block is still cached for every ASID.
     t.state.set(.ttbr0_el1, l0 | 6 << 48);
     try std.testing.expect(tl.lookup(0x4567_8000, 6) != null);
