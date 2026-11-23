@@ -9,17 +9,23 @@ const mmu = @import("../cpu/mmu.zig");
 const lower_sys = @import("../cpu/a64/lower_sys.zig");
 const smp = @import("../cpu/smp.zig");
 const simd = @import("../cpu/a64/simd.zig");
+const exclusive = @import("../cpu/exclusive.zig");
 
-/// Executes one block on the vCPU and sets `state.pc` to its successor, or to the exception
-/// vector if an instruction took an exception (the instructions before it have been executed,
-/// and `state.insns`, which the caller advanced by the whole block, is corrected). On a stop,
+/// Executes one block on the vCPU at `state.pc` (the block may have been translated at another
+/// VA: ir.zig) and sets `state.pc` to its successor, or to the exception vector if an
+/// instruction took an exception (the instructions before it have been executed, and
+/// `state.insns`, which the caller advanced by the whole block, is corrected). On a stop,
 /// `state.pc` is the PC of the instruction that stopped.
 pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?machine.Stop {
     const state = cpu.state;
     const v = &cpu.cache.values;
+    const start = state.pc;
+    // How far the block runs from where it was translated.
+    const delta = start -% block.pc;
     for (block.ops, 0..) |op, i| {
         v[i] = switch (op) {
             .imm => |x| x,
+            .pcrel => |x| x +% delta,
             .get => |r| state.get(r),
             .set => |o| blk: {
                 state.set(o.reg, v[o.v]);
@@ -96,18 +102,23 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
             .load => |o| blk: {
                 const x = switch (m.load(cpu, v[o.addr], o.size, o.unpriv)) {
                     .ok => |x| x,
-                    .fault => |f| return abort(block, state, o.insn, v[o.addr], f, .read),
-                    .bus_error => |pa| return busError(block, state, o.insn, pa),
+                    .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .read),
+                    .bus_error => |pa| return busError(block, state, start, o.insn, pa),
                 };
                 break :blk trunc(o.width, if (o.signed) signExtend(x, o.size) else x);
             },
             .store => |o| blk: {
                 switch (m.store(cpu, v[o.addr], o.size, v[o.v], o.unpriv)) {
                     .ok => {},
-                    .fault => |f| return abort(block, state, o.insn, v[o.addr], f, .write),
-                    .bus_error => |pa| return busError(block, state, o.insn, pa),
+                    .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
+                    .bus_error => |pa| return busError(block, state, start, o.insn, pa),
                 }
                 break :blk 0;
+            },
+            .store_excl => |o| switch (exclusive.storeOne(m, cpu, v[o.addr], v[o.mark], v[o.expected], v[o.v], o.size)) {
+                .ok => |status| status,
+                .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
+                .bus_error => |pa| return busError(block, state, start, o.insn, pa),
             },
             .vload => |o| blk: {
                 // Both halves of a 16-byte load before the register changes.
@@ -117,8 +128,8 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                     const va = v[o.addr] +% 8 * h;
                     halves[h] = switch (m.load(cpu, va, size, false)) {
                         .ok => |x| x,
-                        .fault => |f| return abort(block, state, o.insn, va, f, .read),
-                        .bus_error => |pa| return busError(block, state, o.insn, pa),
+                        .fault => |f| return abort(block, state, start, o.insn, va, f, .read),
+                        .bus_error => |pa| return busError(block, state, start, o.insn, pa),
                     };
                 }
                 state.v[o.reg] = @as(u128, halves[1]) << 64 | halves[0];
@@ -131,8 +142,8 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                     const va = v[o.addr] +% 8 * h;
                     switch (m.store(cpu, va, size, @truncate(x >> @intCast(64 * h)), false)) {
                         .ok => {},
-                        .fault => |f| return abort(block, state, o.insn, va, f, .write),
-                        .bus_error => |pa| return busError(block, state, o.insn, pa),
+                        .fault => |f| return abort(block, state, start, o.insn, va, f, .write),
+                        .bus_error => |pa| return busError(block, state, start, o.insn, pa),
                     }
                 }
                 break :blk 0;
@@ -145,33 +156,33 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
         };
     }
     switch (block.exit) {
-        .jump => |pc| state.pc = pc,
-        .branch => |br| state.pc = if (v[br.cond] != 0) br.nonzero else br.zero,
+        .jump => |pc| state.pc = pc +% delta,
+        .branch => |br| state.pc = (if (v[br.cond] != 0) br.nonzero else br.zero) +% delta,
         .indirect => |r| state.pc = v[r],
-        .undefined => |pc| exception.takeSync(state, .unknown, 0, pc),
+        .undefined => |pc| exception.takeSync(state, .unknown, 0, pc +% delta),
         .system => |sys| {
-            state.pc = sys.pc;
+            state.pc = sys.pc +% delta;
             return lower_sys.execute(m, cpu, sys.insn);
         },
     }
     return null;
 }
 
-/// Instruction `insn` of the block did not complete: neither it nor the rest of the block
-/// counts.
-fn unwind(block: *const ir.Block, state: *State, insn: u8) u64 {
+/// Instruction `insn` of the block, which started at `start`, did not complete: neither it nor
+/// the rest of the block counts. Returns its PC.
+fn unwind(block: *const ir.Block, state: *State, start: u64, insn: u8) u64 {
     state.insns -= block.insns - insn;
-    return block.pc + 4 * @as(u64, insn);
+    return start +% 4 * @as(u64, insn);
 }
 
-fn abort(block: *const ir.Block, state: *State, insn: u8, va: u64, fault: mmu.Fault, kind: exception.AbortKind) ?machine.Stop {
-    const pc = unwind(block, state, insn);
+fn abort(block: *const ir.Block, state: *State, start: u64, insn: u8, va: u64, fault: mmu.Fault, kind: exception.AbortKind) ?machine.Stop {
+    const pc = unwind(block, state, start, insn);
     exception.takeAbort(state, fault, va, kind, pc);
     return null;
 }
 
-fn busError(block: *const ir.Block, state: *State, insn: u8, pa: u64) machine.Stop {
-    state.pc = unwind(block, state, insn);
+fn busError(block: *const ir.Block, state: *State, start: u64, insn: u8, pa: u64) machine.Stop {
+    state.pc = unwind(block, state, start, insn);
     return .{ .bus_error = .{ .pc = state.pc, .addr = pa } };
 }
 

@@ -81,14 +81,14 @@ function run(vm, clock, now, port) {
   const progress = { cpu: vm.cpu, insns: vm.insns(), ms: clock.ms, idleMs: clock.idleMs, idles: clock.idles,
     wallMs: end - clock.started };
   if (stop === 'budget') {
-    postMessage({ type: 'running', ...progress });
+    postMessage({ type: 'running', ...progress, stats: vm.stats() });
     port.postMessage(null);
   } else if (stop === 'idle') {
     // WFI (or off): sleep until woken or the next timer interrupt is due.
     const wait = vm.idleMs();
     const ms = Math.min(wait < 0 ? MAX_IDLE_MS : wait, MAX_IDLE_MS);
     clock.idles++;
-    postMessage({ type: 'running', ...progress });
+    postMessage({ type: 'running', ...progress, stats: vm.stats() });
     const asleep = performance.now();
     vm.sleep(ms).then(() => {
       clock.idleMs += performance.now() - asleep;

@@ -11,6 +11,8 @@
 //!   device lock.
 //! - The code map: a write to a page with translated code queues the invalidation of that page
 //!   for every vCPU (`Mailbox.postCode`); each drops its blocks before its next dispatch step.
+//!   Blocks are keyed by the physical address of their code (ir/block_cache.zig), so this is
+//!   what keeps them current; TLB maintenance only drops the VA → block lookups.
 //! - Each vCPU's `Mailbox` (cpu/smp.zig): PSCI power state, TLB maintenance broadcast by
 //!   TLBI ...IS, kicks and wakeups. A vCPU handles its mailbox before every dispatch step.
 //!
@@ -311,7 +313,7 @@ pub const Access = union(enum) {
 
 /// The result of finding or translating the block at a PC.
 pub const Lookup = union(enum) {
-    entry: *BlockCache.Entry,
+    found: BlockCache.Found,
     pc_alignment,
     /// The instruction fetch faults.
     abort: mmu.Fault,
@@ -341,6 +343,9 @@ pub const Machine = struct {
     /// Check mode: what this machine's vCPU did last (interrupts and interpreted accesses;
     /// vm/check.zig records the steps).
     trace: ?*Trace,
+    /// A dispatch goes from one JIT region straight into the next while it can (check mode
+    /// turns it off, to compare after every region).
+    chain: bool,
 
     /// Sets up the machine with `n_cpus` vCPUs in place (the bus and devices point into `m`, so
     /// it must not move afterwards). `code_pages` needs `CodeMap.len(ram.len)` bytes. vCPUs
@@ -364,6 +369,7 @@ pub const Machine = struct {
         m.pair_lock = .{};
         m.virtual_time = false;
         m.trace = null;
+        m.chain = true;
         m.resetCpus();
     }
 
@@ -550,16 +556,25 @@ pub const Machine = struct {
         mb.finish(work.ticket);
     }
 
-    /// TLB maintenance on this vCPU: its TLB, its blocks and its fast TLB (not ASID-tagged, so
-    /// it goes entirely).
+    /// TLB maintenance on this vCPU: its TLB, its jump cache (VA → block, the blocks stay) and
+    /// its fast TLB (not ASID-tagged, but only its lower half has non-global pages).
     pub fn flush(cpu: Vcpu, what: block_cache.Translations) void {
+        const fast = &cpu.state.fast_tlb;
         switch (what) {
-            .all => cpu.tlb.flushAll(),
-            .asid => |asid| cpu.tlb.flushAsid(asid),
-            .va => |x| cpu.tlb.flushVa(x.va, x.asid),
+            .all => {
+                cpu.tlb.flushAll();
+                fast.flush();
+            },
+            .asid => |asid| {
+                cpu.tlb.flushAsid(asid);
+                fast.flushLower();
+            },
+            .va => |x| {
+                cpu.tlb.flushVa(x.va, x.asid);
+                fast.flushVa(x.va);
+            },
         }
-        cpu.cache.invalidateTranslations(what);
-        cpu.state.fast_tlb.flush();
+        cpu.cache.flushJumps(what);
     }
 
     /// TLB maintenance on every vCPU (TLBI ...IS): done here, then on the others, and waits
@@ -695,8 +710,8 @@ pub const Machine = struct {
             exception.takeSync(s, .illegal_state, 0, pc);
             return null;
         }
-        const e = switch (m.entryAt(cpu, pc)) {
-            .entry => |e| e,
+        const found = switch (m.entryAt(cpu, pc)) {
+            .found => |f| f,
             .pc_alignment => {
                 exception.takePcAlignment(s, pc);
                 return null;
@@ -707,14 +722,33 @@ pub const Machine = struct {
             },
             .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
         };
+        const e = found.entry;
         if (cpu.jit) |jit| {
-            if (e.region != 0) return switch (jit.call(e.region - 1, e.region_entry, s)) {
-                .next => null,
-                // The instruction at the PC needs the interpreter: MMIO, a code page, outside
-                // RAM, a TLB miss, or an instruction for the engine.
-                .slow => m.single(cpu),
-            };
+            var call = m.regionCall(cpu, pc, found) orelse return m.interpret(cpu, e, pc);
+            while (true) {
+                switch (jit.call(call, s)) {
+                    .next => {},
+                    // The instruction at the PC needs the interpreter: MMIO, a code page,
+                    // outside RAM, a TLB miss, or an instruction for the engine.
+                    .slow => return m.single(cpu),
+                }
+                // On to the region of the next block while nothing else needs a look: only
+                // instructions that leave through the slow exit change the context or the
+                // ASID, the region stopped at the limit (the budget, the next timer deadline,
+                // or a kick), and no interrupt is deliverable (DAIF writes leave regions).
+                if (!m.chain or s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
+                if (exception.pendingInterrupt(s) != null) return null;
+                const ctx: decode.Context = .of(s);
+                const next = cpu.cache.findJump(s.pc, @bitCast(ctx), sysreg.asid(s)) orelse return null;
+                call = m.regionCall(cpu, s.pc, next) orelse return null;
+            }
         }
+        return m.interpret(cpu, e, pc);
+    }
+
+    /// Interprets block `e` at `pc` (and counts it for the JIT).
+    fn interpret(m: *Machine, cpu: Vcpu, e: *BlockCache.Entry, pc: u64) ?Stop {
+        const s = cpu.state;
 
         s.insns += e.block.insns;
         const generation = cpu.cache.generation;
@@ -724,7 +758,7 @@ pub const Machine = struct {
         if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
         if (cpu.jit) |jit| {
             // Not if blocks were dropped (code writes, TLBI): `e` may be gone.
-            if (stop == null and !self_loop and generation == cpu.cache.generation) jit.hit(m, cpu, e);
+            if (stop == null and !self_loop and generation == cpu.cache.generation) jit.hit(m, cpu, e, pc);
         }
         if (stop) |x| return x;
         if (self_loop) return .self_loop;
@@ -782,30 +816,65 @@ pub const Machine = struct {
         return .{ .code = .{ .bytes = bytes, .pa = pa, .map = map } };
     }
 
-    /// The cached block at `pc` for the vCPU's current context, translating it on a miss.
+    /// The block at `pc` for the vCPU's current context: through the jump cache, else the
+    /// block of the physical address the fetch translates to, translated on a miss.
     /// Translating takes no exception: the caller decides what a fault means.
     pub fn entryAt(m: *Machine, cpu: Vcpu, pc: u64) Lookup {
         if (pc % 4 != 0) return .pc_alignment;
         const s = cpu.state;
         const ctx: decode.Context = .of(s);
         const asid = sysreg.asid(s);
-        if (cpu.cache.lookup(pc, @bitCast(ctx), asid)) |e| return .{ .entry = e };
+        const cache = cpu.cache;
+        if (cache.findJump(pc, @bitCast(ctx), asid)) |f| return .{ .found = f };
+        cache.counters.jump_misses +%= 1;
         const code = switch (m.fetch(cpu, pc)) {
             .code => |c| c,
             .abort => |f| return .{ .abort = f },
             .bus_error => |pa| return .{ .bus_error = pa },
         };
-        m.code.markCode(code.pa - ram_base);
-        var b = cpu.cache.builder(pc);
-        decode.translate(&b, code.bytes, ctx);
-        return .{ .entry = cpu.cache.insert(&b, .{
-            .ctx = @bitCast(ctx),
-            .asid = asid,
-            .global = !ctx.mmu or code.map.global,
-            .translated = ctx.mmu,
-            .shift = code.map.shift,
-            .ppage = code.pa >> block_cache.page_shift,
-        }) };
+        const e = cache.lookup(code.pa, @bitCast(ctx)) orelse blk: {
+            m.code.markCode(code.pa - ram_base);
+            var b = cache.builder(pc);
+            decode.translate(&b, code.bytes, ctx);
+            break :blk cache.insert(&b, code.pa, @bitCast(ctx));
+        };
+        return .{ .found = cache.fillJump(pc, @bitCast(ctx), asid, !ctx.mmu or code.map.global, code.map.shift, e) };
+    }
+
+    /// How to run the block `found` at `pc` in its JIT region, if it has one. The region runs its
+    /// blocks at `pc` minus where the block is in the region's frame (`Call.delta`), and enters a
+    /// block on another of its pages only if that page is mapped there too (`Call.mask`), as an
+    /// executable page for the current EL. The jump cache entry keeps the answer until TLB
+    /// maintenance drops it, or changes the mask.
+    fn regionCall(m: *Machine, cpu: Vcpu, pc: u64, found: BlockCache.Found) ?Jit.Call {
+        const cache = cpu.cache;
+        const e = found.entry;
+        const id = cache.regionOf(e) orelse return null;
+        const r = &cache.regions[id];
+        const j = found.jump;
+        if (j.region != e.region or j.region_serial != e.region_serial or (r.n_pages > 1 and j.mask_epoch != cache.mask_epoch)) {
+            const s = cpu.state;
+            const k = r.pageOf(e.ppage()).?;
+            const delta = ((pc >> block_cache.page_shift) -% r.vpages[k]) << block_cache.page_shift;
+            var mask: u8 = @as(u8, 1) << @intCast(k);
+            var global = j.global;
+            for (r.pages[0..r.n_pages], r.vpages[0..r.n_pages], 0..) |ppage, vpage, i| {
+                if (i == k) continue;
+                const va = (vpage << block_cache.page_shift) +% delta;
+                // (Regions don't span the VA halves: see jit/module.zig.)
+                if ((va ^ pc) >> 55 & 1 != 0) continue;
+                const map = switch (mmu.translate(&m.bus, s, cpu.tlb, va, .fetch, @intCast(s.el))) {
+                    .ok => |map| map,
+                    .fault => continue,
+                };
+                if (map.pa != ppage << block_cache.page_shift) continue;
+                mask |= @as(u8, 1) << @intCast(i);
+                global = global and map.global;
+            }
+            cache.setJumpRegion(j, e, delta, mask, global, sysreg.asid(s));
+        }
+        r.used = true;
+        return .{ .region = id, .entry = e.region_entry, .delta = j.delta, .mask = j.mask };
     }
 
     /// Reads `size` bytes at `va` for the vCPU, with EL0's permissions if `unpriv`.
@@ -907,7 +976,9 @@ pub const Machine = struct {
     /// `va`: stores `values` if memory still holds `expected` (cpu/exclusive.zig).
     pub fn storeExclusive(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, n: u2, expected: [2]u64, values: [2]u64) Exclusive {
         const s = cpu.state;
-        const pa = if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) va else switch (m.translateData(cpu, va, size, .write, false)) {
+        // Through the fast TLB first, as JIT code does for single registers (jit/emit.zig
+        // `storeExcl`), so both find the same translation (`fastPa`).
+        const pa = if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) va else if (fastPa(s, va, size, false, true)) |pa| pa else switch (m.translateData(cpu, va, size, .write, false)) {
             .ok => |pa| pa,
             .fault => |f| return .{ .fault = f },
             .split => unreachable, // aligned
@@ -972,13 +1043,15 @@ pub const Machine = struct {
             };
             return .{ .split = .{ map.pa, next.pa } };
         }
-        // Plain RAM goes to the fast TLB, for the JIT.
-        if (sctlr & (sysreg.sctlr_m | sysreg.sctlr_a) == sysreg.sctlr_m and !map.device() and m.bus.isRam(map.pa)) {
+        // Plain RAM goes to the fast TLB, for the JIT (in the upper half, global pages only).
+        const fast = sctlr & (sysreg.sctlr_m | sysreg.sctlr_a) == sysreg.sctlr_m and (map.global or va >> 55 & 1 == 0);
+        if (fast and !map.device() and m.bus.isRam(map.pa)) {
             const page = va & ~@as(u64, page_size - 1);
             s.fast_tlb.el[el][FastTlb.index(va)] = .{
                 .read = if (map.readable) page else FastTlb.invalid,
                 .write = if (map.writable) page else FastTlb.invalid,
                 .addend = (map.pa - ram_base) -% page,
+                .span = ~((@as(u64, 1) << map.shift) - 1),
             };
         }
         return .{ .ok = map.pa | va % page_size };
@@ -1207,6 +1280,12 @@ test "tlb.elf sees its remappings after TLB maintenance" {
     const t = try runBare(@embedFile("tlb.elf"));
     defer t.destroy(std.testing.allocator);
     try std.testing.expectEqualStrings("tlb ok\n", t.out.buffered());
+}
+
+test "phys.elf runs the right code after ASID switches and remappings" {
+    const t = try runBare(@embedFile("phys.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("phys ok\n", t.out.buffered());
 }
 
 test "excl.elf passes" {

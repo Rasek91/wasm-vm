@@ -18,8 +18,9 @@
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 512, 1 in check mode)
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
-// holds the output and progress; when the guest stops (vCPU 0 stops, or any vCPU fails),
-// `window.vmResult` holds the outcome (for headless tests).
+// holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`);
+// when the guest stops (vCPU 0 stops, or any vCPU fails), `window.vmResult` holds the outcome
+// (for headless tests).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 
@@ -166,7 +167,8 @@ async function main() {
         if (data.cpu === 0) for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
         break;
       case 'running': {
-        cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles };
+        cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
+          stats: data.stats };
         live();
         if (performance.now() - shown < STATUS_MS) break;
         shown = performance.now();
@@ -178,7 +180,7 @@ async function main() {
       }
       case 'stopped': {
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
-          reason: data.reason };
+          stats: data.stats, reason: data.reason };
         const clean = CLEAN_STOPS.includes(data.reason);
         // The guest is done when vCPU 0 stops; another vCPU only ends it by failing.
         if (data.cpu !== 0 && clean) break;

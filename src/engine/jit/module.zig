@@ -10,16 +10,21 @@
 //!   instance that imports a table alive as long as the table, and registering one gets slower
 //!   with each, so a long run would leak memory and slow down.)
 //!
-//! The region id comes from the block cache, which drops all regions on `reset`; the table
-//! slots are then reused by the next modules. Setting a used slot just replaces the old
-//! function, which can then be collected.
+//! The region id comes from the block cache, which reuses the ids of dropped regions (and, when
+//! all are taken, of regions that didn't run for a while); the table slot is then reused by the
+//! next module. Setting a used slot just replaces the old function, which can then be collected.
+//!
+//! A region is compiled for the VAs its blocks have when it is compiled, its frame, and the
+//! dispatcher enters it with the distance of the actual VAs from the frame (`Call.delta`): the
+//! same region serves the code at every VA it is mapped at (ir/block_cache.zig).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const emit = @import("emit.zig");
 const ir = @import("../ir/ir.zig");
 const State = @import("../cpu/state.zig").State;
-const BlockCache = @import("../ir/block_cache.zig").BlockCache;
+const block_cache = @import("../ir/block_cache.zig");
+const BlockCache = block_cache.BlockCache;
 const machine = @import("../vm/machine.zig");
 const Context = @import("../cpu/a64/decode.zig").Context;
 const sysreg = @import("../cpu/sysreg.zig");
@@ -32,8 +37,8 @@ pub const max_region_blocks = 64;
 pub const max_region_ops = 8192;
 pub const max_module_bytes = 256 << 10;
 
-/// The region function as the engine calls it: `(state, entry) -> emit.Exit`.
-const RegionFn = *const fn (state: *State, entry: u32) callconv(.c) u32;
+/// The region function as the engine calls it: `(state, entry, delta, mask) -> emit.Exit`.
+const RegionFn = *const fn (state: *State, entry: u32, delta: u64, mask: u32) callconv(.c) u32;
 
 /// Counters for the page's status line.
 pub const Stats = struct {
@@ -73,60 +78,70 @@ pub const Jit = struct {
         jit.stats = .{};
     }
 
-    /// Runs region `region` from its block `entry` until it leaves or `state.insns` reaches
+    /// How the dispatcher enters a region (vm/machine.zig `regionCall`).
+    pub const Call = struct {
+        region: u16,
+        /// The block it starts at.
+        entry: u16,
+        /// The distance of the VAs from the region's frame.
+        delta: u64,
+        /// The region's pages that are mapped at that distance (a bit per page).
+        mask: u8,
+    };
+
+    /// Runs a region from block `c.entry` until it leaves or `state.insns` reaches
     /// `state.limit` at a back edge.
-    pub fn call(jit: *Jit, region: u16, entry: u16, state: *State) emit.Exit {
+    pub fn call(jit: *Jit, c: Call, state: *State) emit.Exit {
         if (!is_wasm) unreachable; // the host tests never install a region
-        const f: RegionFn = @ptrFromInt(jit.table_base + @as(usize, region));
+        const f: RegionFn = @ptrFromInt(jit.table_base + @as(usize, c.region));
         const before = state.insns;
-        const exit: emit.Exit = @enumFromInt(f(state, entry));
+        const exit: emit.Exit = @enumFromInt(f(state, c.entry, c.delta, c.mask));
         jit.stats.insns += state.insns - before;
         if (exit == .slow) jit.stats.slow += 1;
         return exit;
     }
 
-    /// Counts an interpreted execution of `e` and compiles a region from it once it is hot.
-    /// The vCPU is in the block's context (it just ran it).
-    pub fn hit(jit: *Jit, m: *machine.Machine, cpu: machine.Vcpu, e: *BlockCache.Entry) void {
-        if (e.no_jit or e.region != 0) return;
+    /// Counts an interpreted execution of `e`, which just ran at `pc`, and compiles a region
+    /// from it once it is hot.
+    pub fn hit(jit: *Jit, m: *machine.Machine, cpu: machine.Vcpu, e: *BlockCache.Entry, pc: u64) void {
+        if (e.no_jit or cpu.cache.regionOf(e) != null) return;
         e.hits += 1;
-        if (e.hits >= jit.threshold) jit.compile(m, cpu, e);
+        if (e.hits >= jit.threshold) jit.compile(m, cpu, e, pc);
     }
 
-    fn compile(jit: *Jit, m: *machine.Machine, cpu: machine.Vcpu, entry: *BlockCache.Entry) void {
+    fn compile(jit: *Jit, m: *machine.Machine, cpu: machine.Vcpu, entry: *BlockCache.Entry, pc: u64) void {
         const cache = cpu.cache;
-        if (cache.n_regions == BlockCache.max_regions) {
-            // Out of table slots: start over, the hot code comes back soon.
-            cache.reset();
-            return;
-        }
         var region: Region = .{};
-        if (!region.add(entry)) {
+        if (!region.add(entry, pc)) {
             entry.no_jit = true;
             return;
         }
-        region.grow(m, cpu);
+        // Its successors are where they are in the block's context: unless it left that (an
+        // exception, ERET, ...), the region grows.
+        if (@as(u16, @bitCast(Context.of(cpu.state))) == entry.ctx) region.grow(m, cpu);
 
-        const id = cache.addRegion(region.pages[0..region.n_pages]).?;
-        const table_index = jit.table_base + id;
-        const bytes = jit.module(m, region.blocks(), regime(@bitCast(entry.key.ctx))) orelse {
-            cache.n_regions -= 1;
+        const id = cache.allocRegion();
+        const bytes = jit.module(m, region.blocks(), regime(@bitCast(entry.ctx))) orelse {
+            cache.releaseRegion(id);
             entry.no_jit = true;
             return;
         };
-        if (!jit.install(bytes, table_index)) {
-            cache.n_regions -= 1;
+        if (!jit.install(bytes, jit.table_base + id)) {
+            cache.releaseRegion(id);
             entry.no_jit = true;
             jit.stats.failed += 1;
             return;
         }
+        cache.commitRegion(id, region.pages[0..region.n_pages], region.vpages[0..region.n_pages]);
         jit.stats.regions += 1;
         jit.stats.blocks += region.n;
         jit.stats.bytes += bytes.len;
+        const serial = cache.regions[id].serial;
         for (region.entries[0..region.n], 0..) |e, i| {
-            if (i != 0 and e.region != 0) continue;
+            if (i != 0 and cache.regionOf(e) != null) continue;
             e.region = id + 1;
             e.region_entry = @intCast(i);
+            e.region_serial = serial;
         }
     }
 
@@ -148,18 +163,18 @@ pub const Jit = struct {
     }
 
     /// Emits the module of a region into `buffer`. Null if it does not fit.
-    pub fn module(jit: *Jit, m: *const machine.Machine, blocks: []const *const ir.Block, r: emit.Regime) ?[]const u8 {
+    pub fn module(jit: *Jit, m: *const machine.Machine, blocks: []const emit.RegionBlock, r: emit.Regime) ?[]const u8 {
         var w: emit.Writer = .{ .buf = &jit.buffer };
         const addr = jit.layout(m).addrType();
         w.bytes("\x00asm\x01\x00\x00\x00");
 
-        // Types: the region, (func (param addr i32) (result i32)), and the FP/AdvSIMD helper,
-        // (func (param addr i32 i32 i64) (result i64)).
+        // Types: the region, (func (param addr i32 i64 i32) (result i32)) (state, entry, delta,
+        // mask), and the FP/AdvSIMD helper, (func (param addr i32 i32 i64) (result i64)).
         const i32_: u8 = @intFromEnum(emit.ValType.i32);
         const i64_: u8 = @intFromEnum(emit.ValType.i64);
         w.byte(1);
         var at = w.reserve();
-        w.bytes(&.{ 2, 0x60, 2, @intFromEnum(addr), i32_, 1, i32_ });
+        w.bytes(&.{ 2, 0x60, 4, @intFromEnum(addr), i32_, i64_, i32_, 1, i32_ });
         w.bytes(&.{ 0x60, 4, @intFromEnum(addr), i32_, i32_, i64_, 1, i64_ });
         w.patch(at);
 
@@ -199,76 +214,94 @@ pub const Jit = struct {
     }
 };
 
-/// The blocks of a region being collected.
+/// The blocks of a region being collected, at the VAs they have in the region's frame.
 const Region = struct {
     entries: [max_region_blocks]*BlockCache.Entry = undefined,
-    ptrs: [max_region_blocks]*const ir.Block = undefined,
+    list: [max_region_blocks]emit.RegionBlock = undefined,
     n: u32 = 0,
     ops: u32 = 0,
+    /// The pages of the blocks: physical, and the VA pages they are at in the frame.
     pages: [BlockCache.max_region_pages]u64 = undefined,
+    vpages: [BlockCache.max_region_pages]u64 = undefined,
     n_pages: u8 = 0,
 
-    fn blocks(r: *const Region) []const *const ir.Block {
-        return r.ptrs[0..r.n];
+    fn blocks(r: *const Region) []const emit.RegionBlock {
+        return r.list[0..r.n];
     }
 
     fn contains(r: *const Region, pc: u64) bool {
-        for (r.ptrs[0..r.n]) |b| {
+        for (r.list[0..r.n]) |b| {
             if (b.pc == pc) return true;
         }
         return false;
     }
 
-    /// Adds `e` if the JIT can run it and it fits. All blocks of a region run in the same
-    /// context and address space (block_cache.zig).
-    fn add(r: *Region, e: *BlockCache.Entry) bool {
+    /// Adds `e` at VA `pc` if the JIT can run it and it fits. All blocks of a region run in
+    /// the same context and VA half, and each of its physical pages is at one VA page (so a
+    /// block is in it once).
+    fn add(r: *Region, e: *BlockCache.Entry, pc: u64) bool {
         const b = &e.block;
         if (e.no_jit or b.insns == 0 or b.isSelfLoop()) return false;
         if (r.n == max_region_blocks or r.ops + b.ops.len > max_region_ops) return false;
-        if (r.n > 0 and !e.sameSpace(r.entries[0])) return false;
-        const page = e.key.ppage;
-        if (std.mem.indexOfScalar(u64, r.pages[0..r.n_pages], page) == null) {
+        if (r.n > 0 and (e.ctx != r.entries[0].ctx or (pc ^ r.list[0].pc) >> 55 & 1 != 0)) return false;
+        const ppage = e.ppage();
+        const vpage = pc >> block_cache.page_shift;
+        const page: u8 = for (r.pages[0..r.n_pages], r.vpages[0..r.n_pages], 0..) |p, v, k| {
+            if (p == ppage and v == vpage) break @intCast(k);
+            if (p == ppage or v == vpage) return false;
+        } else blk: {
             if (r.n_pages == BlockCache.max_region_pages) return false;
-            r.pages[r.n_pages] = page;
+            r.pages[r.n_pages] = ppage;
+            r.vpages[r.n_pages] = vpage;
             r.n_pages += 1;
-        }
+            break :blk r.n_pages - 1;
+        };
         r.entries[r.n] = e;
-        r.ptrs[r.n] = b;
+        r.list[r.n] = .{ .block = b, .pc = pc, .page = page };
         r.n += 1;
         r.ops += @intCast(b.ops.len);
         return true;
     }
 
-    /// Adds the static successors of the blocks, breadth first, translating them as needed
-    /// (but never so many that the cache would reset).
+    /// Adds the static successors of the blocks and the return sites of their calls, breadth
+    /// first, translating them as needed (but never so many that the cache would drop blocks).
     fn grow(r: *Region, m: *machine.Machine, cpu: machine.Vcpu) void {
         const cache = cpu.cache;
         const ctx: u16 = @bitCast(Context.of(cpu.state));
         const asid = sysreg.asid(cpu.state);
         var i: u32 = 0;
         while (i < r.n and r.n < max_region_blocks) : (i += 1) {
-            var next: [2]u64 = undefined;
-            const succ: []const u64 = switch (r.ptrs[i].exit) {
-                .jump => |pc| blk: {
-                    next[0] = pc;
-                    break :blk next[0..1];
+            const b = r.list[i].block;
+            // The block's targets are given for it at `b.pc`: move them to where it is.
+            const delta = r.list[i].pc -% b.pc;
+            var next: [3]u64 = undefined;
+            var n: usize = 0;
+            switch (b.exit) {
+                .jump => |pc| {
+                    next[n] = pc +% delta;
+                    n += 1;
                 },
-                .branch => |br| blk: {
-                    next = .{ br.nonzero, br.zero };
-                    break :blk &next;
+                .branch => |br| {
+                    next[n..][0..2].* = .{ br.nonzero +% delta, br.zero +% delta };
+                    n += 2;
                 },
-                .indirect, .undefined, .system => &.{},
-            };
-            for (succ) |pc| {
+                .indirect, .undefined, .system => {},
+            }
+            // After a call, its return site (returns to it stay in the region: jit/emit.zig).
+            if (b.returnSite()) |pc| {
+                next[n] = pc +% delta;
+                n += 1;
+            }
+            for (next[0..n]) |pc| {
                 if (r.contains(pc)) continue;
-                const e = cache.lookup(pc, ctx, asid) orelse blk: {
+                const e = if (cache.findJump(pc, ctx, asid)) |f| f.entry else blk: {
                     if (!cache.hasRoom()) continue;
                     break :blk switch (m.entryAt(cpu, pc)) {
-                        .entry => |e| e,
+                        .found => |f| f.entry,
                         else => continue,
                     };
                 };
-                _ = r.add(e);
+                _ = r.add(e, pc);
             }
         }
     }
@@ -280,7 +313,7 @@ test "regions of the bare programs are valid modules" {
     const images = [_][]const u8{
         @embedFile("hello.elf"), @embedFile("arith.elf"),  @embedFile("smc.elf"),  @embedFile("edge.elf"),
         @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"),  @embedFile("excl.elf"),
-        @embedFile("gic.elf"),   @embedFile("timer.elf"),  @embedFile("simd.elf"),
+        @embedFile("gic.elf"),   @embedFile("timer.elf"),  @embedFile("simd.elf"), @embedFile("phys.elf"),
     };
     for (images) |image| {
         for ([_]bool{ false, true }) |memory64| {

@@ -494,7 +494,7 @@ test "blocks end after max_block_insns and at page boundaries" {
     try std.testing.expectEqual(machine.Stop.self_loop, t.run(1000));
     try std.testing.expectEqual(104, t.state.regs[0]);
     const ctx: u16 = @bitCast(decode.Context.of(&t.state));
-    try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base, ctx, 0).?.block.insns);
-    try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088, ctx, 0).?.block.insns);
-    try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096, ctx, 0).?.block.insns); // add, add, b .
+    try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base, ctx).?.block.insns);
+    try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088, ctx).?.block.insns);
+    try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096, ctx).?.block.insns); // add, add, b .
 }

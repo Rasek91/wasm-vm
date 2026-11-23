@@ -4,9 +4,10 @@
 //!
 //! The exclusive monitor is part of the vCPU state (`Reg.excl_*`): a load-exclusive marks its
 //! address and remembers the value(s) it loaded, and lowers to plain IR (loads and `set`s), so
-//! it stays inside JIT regions. A store-exclusive ends the block and runs in the engine
-//! (`store`): it succeeds if the address is still marked and memory still holds the loaded
-//! value(s), and always clears the mark. CLREX, exception entry and exception return clear the
+//! it stays inside JIT regions. A store-exclusive succeeds if the address is still marked and
+//! memory still holds the loaded value(s), and always clears the mark: one of a register is an
+//! IR op (`store_excl`, `storeOne` in the interpreter, a compare-exchange in JIT code), one of
+//! a pair ends the block and runs in the engine (`store`). CLREX, exception entry and exception return clear the
 //! mark too. Comparing values is what QEMU does as well (it can't see an A-B-A change, which
 //! LDXR/STXR loops don't care about). On RAM the compare and the store are one atomic
 //! compare-exchange (vm/machine.zig `storeExclusive`), which acts as the global monitor between
@@ -50,8 +51,14 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64) decode.Error!void {
         return;
     }
     if (i.o1 and i.size < 2) return error.Undefined; // CASP (v8.1)
-    if (!i.l) {
+    if (!i.l and i.o1) {
         b.exit = .{ .system = .{ .pc = pc, .insn = insn } };
+        return;
+    }
+    if (!i.l) { // STXR, STLXR
+        const status = b.storeExcl(decode.getXSp(b, i.rn), b.get(.excl_addr), b.get(.excl_lo), decode.getX(b, i.rt), size);
+        b.set(.excl_addr, b.imm(state.excl_none));
+        decode.setX(b, i.rs, status);
         return;
     }
     const addr = decode.getXSp(b, i.rn);
@@ -81,7 +88,29 @@ pub fn isStore(insn: u32) bool {
     return insn & 0x3fc0_0000 == 0x0800_0000 and (insn >> 21 & 1 == 0 or insn >> 31 == 1);
 }
 
-/// Performs a store-exclusive at `state.pc` (an `Exit.system` instruction).
+/// Performs the `store_excl` op of the interpreter: 0 if it stored, 1 if not.
+pub fn storeOne(m: *machine.Machine, cpu: machine.Vcpu, addr: u64, mark: u64, expected: u64, v: u64, size: ir.Size) machine.Access {
+    if (addr % size.bytes() != 0) return .{ .fault = .{ .kind = .alignment } };
+    if (mark != addr) return .{ .ok = 1 };
+    switch (m.storeExclusive(cpu, addr, size, 1, .{ expected, 0 }, .{ v, 0 })) {
+        .stored => |stored| return .{ .ok = @intFromBool(!stored) },
+        .fault => |f| return .{ .fault = f },
+        .not_ram => {
+            // A device: no atomicity to be had, compare and store.
+            switch (m.load(cpu, addr, size, false)) {
+                .ok => |old| if (old != expected) return .{ .ok = 1 },
+                else => |x| return x,
+            }
+            return switch (m.store(cpu, addr, size, v, false)) {
+                .ok => .{ .ok = 0 },
+                .fault => |f| .{ .fault = f },
+                .bus_error => |pa| .{ .bus_error = pa },
+            };
+        },
+    }
+}
+
+/// Performs a store-exclusive pair at `state.pc` (an `Exit.system` instruction).
 pub fn store(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
     const s = cpu.state;
     const pc = s.pc;

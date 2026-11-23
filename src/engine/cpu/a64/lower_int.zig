@@ -63,7 +63,7 @@ pub fn dataReg(b: *ir.Builder, insn: u32) Error!void {
 fn pcRel(b: *ir.Builder, i: PcRel, pc: u64) Error!void {
     const imm: u64 = @bitCast(@as(i64, @as(i21, @bitCast(@as(u21, i.immhi) << 2 | i.immlo))));
     const v = if (i.page) (pc & ~@as(u64, 0xfff)) +% (imm << 12) else pc +% imm;
-    setX(b, i.rd, b.imm(v));
+    setX(b, i.rd, b.pcRel(v));
 }
 
 fn addSubImm(b: *ir.Builder, i: AddSubImm) Error!void {

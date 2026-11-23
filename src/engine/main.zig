@@ -485,8 +485,9 @@ export fn vm_debug(cpu: u32, index: u32) u64 {
 
 /// The vCPU's counters since `vm_load_elf`, by index (mirrored in web/vm.js): 0 instructions
 /// run by JIT code, 1 regions compiled, 2 blocks in them, 3 module bytes, 4 failed compiles,
-/// 5 slow exits, 6 block cache resets, 7 invalidations by code writes, 8 by TLB maintenance,
-/// 9 blocks dropped.
+/// 5 slow exits, 6 block cache resets, 7 invalidations by code writes, 8 TLB maintenance
+/// (jump cache flushes), 9 blocks dropped, 10 evictions, 11 regions evicted, 12 jump cache
+/// misses.
 export fn vm_stat(cpu: u32, index: u32) u64 {
     const c = instance.cpus[cpu];
     const s = c.jit.stats;
@@ -501,6 +502,9 @@ export fn vm_stat(cpu: u32, index: u32) u64 {
         7 => c.cache.counters.code_writes,
         8 => c.cache.counters.tlbi,
         9 => c.cache.counters.dropped,
+        10 => c.cache.counters.evictions,
+        11 => c.cache.counters.region_evictions,
+        12 => c.cache.counters.jump_misses,
         else => 0,
     };
 }

@@ -1,7 +1,12 @@
 //! IR → wasm: the encoder for wasm bytes and the code of one region function.
 //!
 //! A region is a batch of IR blocks compiled into one wasm function
-//! `(state: addr, entry: i32) -> i32` (`addr` is i32 or i64 by the memory size):
+//! `(state: addr, entry: i32, delta: i64, mask: i32) -> i32` (`addr` is i32 or i64 by the
+//! memory size):
+//! - The region is compiled for the VAs its blocks had then (its frame: `RegionBlock.pc`) and
+//!   runs them `delta` from there (ir/block_cache.zig): every PC it computes is a frame PC plus
+//!   `delta`. An edge to a block on another of the region's pages is taken only if that page's
+//!   bit is set in `mask` (it is mapped at `delta` too), else it leaves the region.
 //! - Guest registers live in wasm locals: the prologue loads every register the region touches
 //!   from `state`, and the epilogue stores the ones it writes, with `state.pc` and
 //!   `state.insns`.
@@ -11,7 +16,11 @@
 //!   `br_table`, after checking that `state.insns` has not reached `state.limit` (an atomic
 //!   load: other vCPUs set it to 0 to make the region leave). Every loop therefore returns to
 //!   the dispatcher regularly, which V8 needs to tier up (no OSR), and soon when kicked.
-//! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target.
+//! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target. An
+//!   indirect branch first compares its target with the return sites of the region's calls
+//!   (jit/module.zig grows regions to them), so a return to a caller in the region stays in it.
+//! - A store-exclusive of one register is an atomic compare-exchange on guest RAM where the
+//!   exclusive monitor's address matches (cpu/exclusive.zig).
 //! - Memory accesses go straight to guest RAM in the shared memory. With the MMU off the address
 //!   is physical; with it on (or alignment checks on), the region does an inline lookup in the
 //!   vCPU's fast TLB (cpu/state.zig `FastTlb`, of the EL whose permissions apply), which only
@@ -20,7 +29,7 @@
 //!   holds translated code) returns 1 (`Exit.slow`) with the state precise at the start of that
 //!   instruction, and the dispatcher interprets it: faults become exceptions there. Stores check
 //!   the code map (vm/machine.zig `CodeMap`) for that.
-//! - Instructions the engine performs (`ir.Exit.system`) leave the same way.
+//! - Instructions the engine performs (`ir.Exit.system`) and undefined ones leave the same way.
 //! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
 //! - The SIMD&FP registers are never in locals: `vload`/`vstore` copy between guest RAM and
 //!   `state.v`, and `simd` ops call the engine's helper (imported function 0, jit/module.zig),
@@ -137,6 +146,10 @@ pub const Op = enum(u8) {
 pub const AtomicOp = enum(u8) {
     fence = 0x03,
     i64_load = 0x11,
+    i64_rmw_cmpxchg = 0x49,
+    i64_rmw8_cmpxchg_u = 0x4c,
+    i64_rmw16_cmpxchg_u = 0x4d,
+    i64_rmw32_cmpxchg_u = 0x4e,
     _,
 };
 
@@ -270,13 +283,16 @@ pub const Exit = enum(u32) {
     slow = 1,
 };
 
-// Local indices of a region function.
+// Local indices of a region function: the parameters, then the locals.
 const l_state = 0;
 const l_entry = 1;
+const l_delta = 2;
+const l_mask = 3;
+const n_params = 4;
 fn regLocal(r: u32) u32 {
-    return 2 + r;
+    return n_params + r;
 }
-const l_insns = 2 + Reg.count;
+const l_insns = n_params + Reg.count;
 const l_pc = l_insns + 1;
 const l_off = l_insns + 2;
 /// The operands of the lazy flags (a, b, c of `nzcv_adc`, a of `nzcv_logic`).
@@ -314,13 +330,22 @@ const Val = union(enum) {
 
 const m32 = 0xffff_ffff;
 
+/// A block of a region: its IR, its VA in the region's frame, and the index of its page among
+/// the region's pages (a bit of `mask`).
+pub const RegionBlock = struct {
+    block: *const ir.Block,
+    pc: u64,
+    page: u8,
+};
+
 /// Emits the code entry (size, locals, body) of the region function for `blocks`.
-pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const *const ir.Block, scratch: *Scratch) void {
+pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const RegionBlock, scratch: *Scratch) void {
     std.debug.assert(blocks.len > 0);
     var max_ops: u32 = 0;
     var touched: u64 = 0;
     var written: u64 = 0;
-    for (blocks) |b| {
+    for (blocks) |rb| {
+        const b = rb.block;
         max_ops = @max(max_ops, @as(u32, @intCast(b.ops.len)));
         for (b.ops) |op| switch (op) {
             .get => |r| touched |= bit(r),
@@ -371,7 +396,7 @@ const Fn = struct {
     w: *Writer,
     layout: Layout,
     regime: Regime,
-    blocks: []const *const ir.Block,
+    blocks: []const RegionBlock,
     scratch: *Scratch,
     l_kind: u32,
     l_cur: u32,
@@ -382,10 +407,16 @@ const Fn = struct {
     /// The block being emitted.
     index: u32 = 0,
     block: *const ir.Block = undefined,
+    /// Where the block is in the region's frame, and its page there.
+    frame: u64 = 0,
+    page: u8 = 0,
     /// The level of the `loop` around a block that branches to itself, if it does.
     self_loop: ?u32 = null,
     /// The value each register holds, if the current block wrote it.
     known: [Reg.count]?ir.Ref = undefined,
+
+    /// The most return sites an indirect branch compares its target with.
+    const max_return_sites = 8;
 
     // Label levels (`depth` right after opening them).
     const exit_level = 1;
@@ -431,10 +462,12 @@ const Fn = struct {
         w.uleb(f.blocks.len);
         for (0..f.blocks.len) |j| w.uleb(j);
         w.uleb(0);
-        for (f.blocks, 0..) |b, i| {
+        for (f.blocks, 0..) |rb, i| {
             f.close();
             f.index = @intCast(i);
-            f.block = b;
+            f.block = rb.block;
+            f.frame = rb.pc;
+            f.page = rb.page;
             f.emitBlock();
         }
         f.close(); // loop
@@ -511,7 +544,7 @@ const Fn = struct {
             }
         }
         for (ops) |op| {
-            var buf: [3]ir.Ref = undefined;
+            var buf: [4]ir.Ref = undefined;
             for (operands(op, &buf)) |ref| {
                 const d = s.origin[ref];
                 if (!s.lazy[d]) continue;
@@ -606,6 +639,10 @@ const Fn = struct {
             .imm => |v| {
                 s.vals[k] = .{ .imm = v };
                 s.origin[k] = k;
+            },
+            .pcrel => |v| {
+                f.pushPc(v);
+                f.result(k);
             },
             .get => |r| {
                 if (f.known[@intFromEnum(r)]) |v| {
@@ -831,6 +868,7 @@ const Fn = struct {
                 const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
                 w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
             },
+            .store_excl => |o| f.storeExcl(k, o),
             // SIMD&FP registers stay in `state`: the address goes to a local, then each half is
             // copied between RAM and the register (after the checks: no partial transfers).
             .vload => |o| {
@@ -910,6 +948,46 @@ const Fn = struct {
             f.push(o.b);
             w.op(op64);
         }
+        f.result(k);
+    }
+
+    /// STXR/STLXR: an atomic compare-exchange where the address is marked. A misaligned one
+    /// (an alignment fault) and the usual reasons of a store take the slow exit.
+    fn storeExcl(f: *Fn, k: ir.Ref, o: ir.StoreExcl) void {
+        const w = f.w;
+        const bytes = o.size.bytes();
+        if (bytes > 1) {
+            f.push(o.addr);
+            w.i64Const(bytes - 1);
+            w.op(.i64_and);
+            w.op(.i64_eqz);
+            w.op(.i32_eqz);
+            f.open(.@"if", void_block);
+            f.slowExit(o.insn);
+            f.close();
+        }
+        f.push(o.mark);
+        f.push(o.addr);
+        w.op(.i64_ne);
+        f.open(.@"if", @intFromEnum(ValType.i64));
+        w.i64Const(1);
+        w.op(.@"else");
+        f.address(o.addr, bytes, o.insn, true, false);
+        f.push(o.expected);
+        f.push(o.v);
+        const ops = [4]AtomicOp{ .i64_rmw8_cmpxchg_u, .i64_rmw16_cmpxchg_u, .i64_rmw32_cmpxchg_u, .i64_rmw_cmpxchg };
+        w.atomic(ops[@intFromEnum(o.size)]);
+        w.byte(@intFromEnum(o.size));
+        w.uleb(f.layout.ram);
+        // The old value (zero-extended) against the expected one (as wide as the access).
+        f.push(o.expected);
+        if (bytes < 8) {
+            w.i64Const((@as(u64, 1) << @intCast(8 * @as(u32, bytes))) - 1);
+            w.op(.i64_and);
+        }
+        w.op(.i64_ne);
+        w.op(.i64_extend_i32_u);
+        f.close();
         f.result(k);
     }
 
@@ -1433,9 +1511,22 @@ const Fn = struct {
         w.mem(.i32_load8_u, 0, f.layout.code_map);
     }
 
+    /// Pushes the PC `pc` of the block at `Block.pc` where the block runs: in the frame,
+    /// plus `delta`.
+    fn pushPc(f: *Fn, pc: u64) void {
+        f.w.i64Const(f.inFrame(pc));
+        f.w.local(.local_get, l_delta);
+        f.w.op(.i64_add);
+    }
+
+    /// Where a PC of the current block (as given for it at `Block.pc`) is in the frame.
+    fn inFrame(f: *const Fn, pc: u64) u64 {
+        return pc -% f.block.pc +% f.frame;
+    }
+
     fn slowExit(f: *Fn, insn: u8) void {
         const w = f.w;
-        w.i64Const(f.block.pc + 4 * @as(u64, insn));
+        f.pushPc(f.block.pc +% 4 * @as(u64, insn));
         w.local(.local_set, l_pc);
         w.i32Const(@intFromEnum(Exit.slow));
         w.local(.local_set, f.l_kind);
@@ -1446,13 +1537,36 @@ const Fn = struct {
         f.br(exit_level);
     }
 
-    /// Leaves the region with `state.pc` = `pc`.
+    /// Leaves the region with `state.pc` = `pc` (a PC of the current block).
     fn exitTo(f: *Fn, pc: u64) void {
-        f.w.i64Const(pc);
+        f.pushPc(pc);
         f.w.local(.local_set, l_pc);
         f.br(exit_level);
     }
 
+    /// An indirect branch to a return site of the region (a RET to a call of the region)
+    /// continues there; else it leaves the region.
+    fn returns(f: *Fn, target: ir.Ref) void {
+        const w = f.w;
+        var n: u32 = 0;
+        for (f.blocks) |rb| {
+            const site = rb.block.returnSite() orelse continue;
+            const pc = site -% rb.block.pc +% rb.pc;
+            if (f.indexOf(pc) == null) continue;
+            if (n == max_return_sites) break;
+            n += 1;
+            f.push(target);
+            w.local(.local_get, l_delta);
+            w.op(.i64_sub);
+            w.i64Const(pc);
+            w.op(.i64_eq);
+            f.open(.@"if", void_block);
+            f.goto(pc -% f.frame +% f.block.pc, false);
+            f.close();
+        }
+    }
+
+    /// The block at frame VA `pc`.
     fn indexOf(f: *const Fn, pc: u64) ?u32 {
         for (f.blocks, 0..) |b, j| {
             if (b.pc == pc) return @intCast(j);
@@ -1460,10 +1574,21 @@ const Fn = struct {
         return null;
     }
 
-    /// Continues at `pc`: inside the region if it is one of its blocks.
+    /// Continues at `pc` (a PC of the current block): inside the region if it is one of its
+    /// blocks and that block's page is mapped where the region runs.
     fn goto(f: *Fn, pc: u64, can_fall_through: bool) void {
         const w = f.w;
-        const j = f.indexOf(pc) orelse return f.exitTo(pc);
+        const j = f.indexOf(f.inFrame(pc)) orelse return f.exitTo(pc);
+        const page = f.blocks[j].page;
+        if (page != f.page) {
+            w.local(.local_get, l_mask);
+            w.i32Const(@as(u32, 1) << @intCast(page));
+            w.op(.i32_and);
+            w.op(.i32_eqz);
+            f.open(.@"if", void_block);
+            f.exitTo(pc);
+            f.close();
+        }
         if (j > f.index) {
             if (can_fall_through and j == f.index + 1) return;
             return f.br(f.blockLevel(j));
@@ -1498,21 +1623,27 @@ const Fn = struct {
                 f.goto(b.zero, true);
             },
             .indirect => |r| {
+                if (f.block.ops[r] != .pcrel) f.returns(r);
                 f.push(r);
                 w.local(.local_set, l_pc);
                 f.br(exit_level);
             },
-            .undefined => |pc| f.exitTo(pc),
+            // It follows the block's instructions: the dispatcher takes its exception right
+            // away, in the same step (as the interpreter does in check mode's reference).
+            .undefined => |pc| {
+                std.debug.assert(pc == f.block.pc +% 4 * @as(u64, f.block.insns));
+                f.slowExit(@intCast(f.block.insns));
+            },
             // The last instruction is the engine's: leave before it.
             .system => f.slowExit(@intCast(f.block.insns - 1)),
         }
     }
 };
 
-/// The values an op reads (at most three, stored in `buf`).
-fn operands(op: ir.Op, buf: *[3]ir.Ref) []const ir.Ref {
+/// The values an op reads (at most four, stored in `buf`).
+fn operands(op: ir.Op, buf: *[4]ir.Ref) []const ir.Ref {
     const n: usize = switch (op) {
-        .imm, .get, .fence => 0,
+        .imm, .pcrel, .get, .fence => 0,
         .set => |o| put(buf, .{o.v}),
         inline .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .lshr, .ashr, .ror, .udiv, .sdiv, .umulh, .smulh => |o| put(buf, .{ o.a, o.b }),
         inline .not, .clz, .cls, .rbit, .rev, .rev16, .rev32, .sext, .zext, .nzcv_logic => |o| put(buf, .{o.a}),
@@ -1521,13 +1652,14 @@ fn operands(op: ir.Op, buf: *[3]ir.Ref) []const ir.Ref {
         .select => |o| put(buf, .{ o.c, o.t, o.f }),
         .load => |o| put(buf, .{o.addr}),
         .store => |o| put(buf, .{ o.addr, o.v }),
+        .store_excl => |o| put(buf, .{ o.addr, o.mark, o.expected, o.v }),
         .vload, .vstore => |o| put(buf, .{o.addr}),
         .simd => |o| put(buf, .{o.a}),
     };
     return buf[0..n];
 }
 
-fn put(buf: *[3]ir.Ref, refs: anytype) usize {
+fn put(buf: *[4]ir.Ref, refs: anytype) usize {
     inline for (refs, 0..) |r, i| buf[i] = r;
     return refs.len;
 }

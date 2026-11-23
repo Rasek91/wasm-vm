@@ -93,7 +93,7 @@ fn rn(insn: u32) u5 {
 fn literal(b: *ir.Builder, insn: u32, pc: u64) Error!void {
     const opc = insn >> 30;
     if (opc == 3) return error.Undefined;
-    const addr = b.imm(pc +% decode.offset(insn, 5, 19));
+    const addr = b.pcRel(pc +% decode.offset(insn, 5, 19));
     b.vload(addr, rt(insn), @as(u8, 4) << @intCast(opc));
 }
 

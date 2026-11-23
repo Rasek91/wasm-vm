@@ -73,9 +73,11 @@ pub const excl_none = std.math.maxInt(u64);
 
 /// The JIT's per-EL lookup tables in front of the TLB, filled by interpreted accesses that
 /// translate to plain RAM (vm/machine.zig): direct-mapped by VA page, they answer "is this page
-/// plain RAM that the EL may read (write), and where is it".
+/// plain RAM that the EL may read (write), and where is it". They aren't ASID-tagged: they hold
+/// upper half (TTBR1) pages only if their mapping is global, so a new ASID or TTBR0 only drops
+/// the lower half.
 pub const FastTlb = extern struct {
-    pub const entries = 256;
+    pub const entries = 1024;
     /// Tags never match a page address (whose low 12 bits are 0).
     pub const invalid: u64 = 1;
 
@@ -86,7 +88,14 @@ pub const FastTlb = extern struct {
         write: u64 = invalid,
         /// Added to a VA of the page, gives its offset into guest RAM.
         addend: u64 = 0,
-        _pad: u64 = 0,
+        /// Clears the offset into the mapping (page or block) the page is from, for TLBI by VA.
+        span: u64 = 0,
+
+        fn page(e: Entry) ?u64 {
+            if (e.read != invalid) return e.read;
+            if (e.write != invalid) return e.write;
+            return null;
+        }
     };
 
     /// By the EL whose permissions apply (LDTR/STTR at EL1 use EL0's).
@@ -98,6 +107,23 @@ pub const FastTlb = extern struct {
 
     pub fn flush(t: *FastTlb) void {
         t.el = @splat(@splat(.{}));
+    }
+
+    /// Drops the lower half (TTBR0) pages.
+    pub fn flushLower(t: *FastTlb) void {
+        for (&t.el) |*table| for (table) |*e| {
+            const page = e.page() orelse continue;
+            if (page >> 55 & 1 == 0) e.* = .{};
+        };
+    }
+
+    /// Drops the pages of the mapping that contains `va` (sign-extended from bit 55), whatever
+    /// their top byte (tagged addresses).
+    pub fn flushVa(t: *FastTlb, va: u64) void {
+        for (&t.el) |*table| for (table) |*e| {
+            const page = e.page() orelse continue;
+            if ((page ^ va) & e.span & 0x00ff_ffff_ffff_ffff == 0) e.* = .{};
+        };
     }
 };
 
@@ -151,8 +177,8 @@ const reset_regs = blk: {
 };
 
 /// vCPU states are placed this far apart: the stage 1 spike measured a 30% slowdown with
-/// 8 KiB, which went away with 16 KiB. The fast TLB takes 16 KiB of each.
-pub const stride = 32 << 10;
+/// 8 KiB, which went away with 16 KiB. The fast TLB takes 64 KiB of each.
+pub const stride = 128 << 10;
 
 /// One vCPU's state padded to `stride`. Use arrays of these, aligned to `stride`.
 pub const Slot = extern union {
@@ -163,4 +189,24 @@ pub const Slot = extern union {
 comptime {
     std.debug.assert(@sizeOf(Slot) == stride);
     std.debug.assert(Reg.count <= 64);
+}
+
+test FastTlb {
+    var t: FastTlb = .{};
+    const user: u64 = 0x40_0000;
+    const kernel: u64 = 0xffff_0000_4020_0000;
+    t.el[0][FastTlb.index(user)] = .{ .read = user, .write = user, .span = ~@as(u64, 0xfff) };
+    t.el[0][FastTlb.index(user + 0x1000)] = .{ .read = user + 0x1000, .span = ~@as(u64, 0xfff) };
+    // A page of a 2 MiB block.
+    t.el[1][FastTlb.index(kernel + 0x5000)] = .{ .read = kernel + 0x5000, .span = ~@as(u64, 0x1f_ffff) };
+    t.flushVa(user + 0x1234);
+    try std.testing.expectEqual(FastTlb.invalid, t.el[0][FastTlb.index(user + 0x1000)].read);
+    try std.testing.expectEqual(user, t.el[0][FastTlb.index(user)].read);
+    // TLBI of another page of the block drops it.
+    t.flushVa(kernel + 0x10_0000);
+    try std.testing.expectEqual(FastTlb.invalid, t.el[1][FastTlb.index(kernel + 0x5000)].read);
+    t.el[1][FastTlb.index(kernel)] = .{ .read = kernel, .span = ~@as(u64, 0xfff) };
+    t.flushLower();
+    try std.testing.expectEqual(FastTlb.invalid, t.el[0][FastTlb.index(user)].write);
+    try std.testing.expectEqual(kernel, t.el[1][FastTlb.index(kernel)].read);
 }

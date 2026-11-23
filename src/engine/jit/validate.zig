@@ -94,9 +94,10 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
 
     // Type 0: the region function; type 1: the helper.
     var types = try r.section(1);
-    try types.expect(&.{ 2, 0x60, 2 }, error.BadType);
-    const params = [2]T{ try valType(try types.byte()), try valType(try types.byte()) };
-    if (params[0] != addr or params[1] != .i32) return error.BadType;
+    try types.expect(&.{ 2, 0x60, 4 }, error.BadType);
+    var params: [4]T = undefined;
+    for (&params) |*t| t.* = try valType(try types.byte());
+    if (!std.mem.eql(T, &params, &.{ addr, .i32, .i64, .i32 })) return error.BadType;
     try types.expect(&.{ 1, 0x7f, 0x60, 4 }, error.BadType);
     if (try valType(try types.byte()) != addr) return error.BadType;
     try types.expect(&.{ 0x7f, 0x7f, 0x7e, 1, 0x7e }, error.BadType);
@@ -210,7 +211,7 @@ fn memarg(r: *Reader, natural: u8, memory64: bool) Error!void {
     if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
 }
 
-fn function(r: *Reader, params: [2]T, memory64: bool) Error!void {
+fn function(r: *Reader, params: [4]T, memory64: bool) Error!void {
     const addr: T = if (memory64) .i64 else .i32;
     var locals: [8192]T = undefined;
     var n_locals: usize = params.len;
@@ -347,6 +348,21 @@ fn function(r: *Reader, params: [2]T, memory64: bool) Error!void {
                     if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
                     try c.unary(addr, .i64);
                 },
+                .i64_rmw_cmpxchg, .i64_rmw8_cmpxchg_u, .i64_rmw16_cmpxchg_u, .i64_rmw32_cmpxchg_u => |o| {
+                    const natural: u8 = switch (o) {
+                        .i64_rmw8_cmpxchg_u => 0,
+                        .i64_rmw16_cmpxchg_u => 1,
+                        .i64_rmw32_cmpxchg_u => 2,
+                        else => 3,
+                    };
+                    if (try r.byte() != natural) return error.BadMemarg;
+                    const offset = r.uleb(u64) catch return error.BadMemarg;
+                    if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
+                    _ = try c.pop(.i64);
+                    _ = try c.pop(.i64);
+                    _ = try c.pop(addr);
+                    try c.push(.i64);
+                },
                 _ => return error.UnknownOpcode,
             },
             _ => return error.UnknownOpcode,
@@ -404,7 +420,7 @@ fn simdOp(r: *Reader, c: *Checker, addr: T, memory64: bool) Error!void {
 
 test "the validator rejects broken bodies" {
     const header = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x0f\x02\x60\x02\x7f\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e" ++
+        "\x01\x11\x02\x60\x04\x7f\x7f\x7e\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e" ++
         "\x02\x11\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01s\x00\x01" ++
         "\x03\x02\x01\x00" ++
         "\x07\x05\x01\x01f\x00\x01";
@@ -417,8 +433,8 @@ test "the validator rejects broken bodies" {
         .{ .body = "\x00\x02\x40\x0c\x02\x0b\x41\x00\x0b", .err = error.BadLabel },
         .{ .body = "\x00\x02\x40\x0c\x00\x1a\x0b\x41\x00\x0b", .err = null }, // a pop after br
         .{ .body = "\x00\x02\x40\x0c\x00\x42\x00\x0b\x41\x00\x0b", .err = error.StackHeight }, // a push after br
-        .{ .body = "\x00\x20\x02\x0b", .err = error.BadLocal },
-        .{ .body = "\x01\x01\x7e\x20\x02\x0b", .err = error.TypeMismatch },
+        .{ .body = "\x00\x20\x04\x0b", .err = error.BadLocal },
+        .{ .body = "\x01\x01\x7e\x20\x04\x0b", .err = error.TypeMismatch },
         .{ .body = "\x00\x41\x00\x29\x04\x00\xa7\x0b", .err = error.BadMemarg }, // align 16 for i64.load
         .{ .body = "\x00\x41\x00\x29\x03\x00\xa7\x0b", .err = null },
         .{ .body = "\x00\xfc\x0b", .err = error.UnknownOpcode },

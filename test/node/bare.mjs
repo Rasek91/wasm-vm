@@ -32,6 +32,7 @@ async function main() {
     mmu: 'mmu on\nhello from el0\nel0 data\nmmu ok\n',
     faults: 'faults ok\n',
     tlb: 'tlb ok\n',
+    phys: 'phys ok\n',
     benchmmu: /^benchmmu ok [0-9a-f]{16}\n$/,
     excl: 'excl ok\n',
     gic: 'gic ok\n',
