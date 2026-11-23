@@ -44,6 +44,7 @@ const timer = @import("../dev/timer.zig");
 const elf = @import("../boot/elf.zig");
 const smp = @import("../cpu/smp.zig");
 const psci = @import("../dev/psci.zig");
+const Trace = @import("trace.zig").Trace;
 
 /// Guest-physical memory map (QEMU-virt-like).
 pub const gic_dist_base: u64 = 0x0800_0000;
@@ -105,27 +106,50 @@ pub const CodeMap = struct {
     }
 };
 
-/// The RAM pages written through a bus, for check mode (vm/check.zig).
+/// The RAM pages written through a bus, for check mode (vm/check.zig): each page once, in the
+/// order of their first write since the last `clear`.
 pub const PageLog = struct {
-    /// RAM offsets of the pages, in order, without immediate repeats.
-    pages: [256]u64 = undefined,
+    /// Pages of RAM it can tell apart (4 GiB); writes above make it overflow.
+    const max_pages = 1 << 20;
+    /// RAM page numbers.
+    pages: [16 << 10]u32 = undefined,
     n: u32 = 0,
+    /// More pages were written than `pages` holds.
     overflow: bool = false,
+    /// One bit per RAM page: whether it is in `pages` (or would be, after an overflow).
+    seen: [max_pages / 64]u64 = @splat(0),
 
     fn note(log: *PageLog, ram_offset: u64, n: u8) void {
-        for ([_]u64{ ram_offset, ram_offset + n - 1 }) |offset| {
-            const page = offset >> block_cache.page_shift << block_cache.page_shift;
-            if (log.n > 0 and log.pages[log.n - 1] == page) continue;
+        const first = ram_offset >> block_cache.page_shift;
+        const last = (ram_offset + n - 1) >> block_cache.page_shift;
+        for (@intCast(first)..@intCast(last + 1)) |page| {
+            if (page >= max_pages) {
+                log.overflow = true;
+                continue;
+            }
+            const bit = @as(u64, 1) << @intCast(page % 64);
+            if (log.seen[page / 64] & bit != 0) continue;
+            log.seen[page / 64] |= bit;
             if (log.n == log.pages.len) {
                 log.overflow = true;
                 continue;
             }
-            log.pages[log.n] = page;
+            log.pages[log.n] = @intCast(page);
             log.n += 1;
         }
     }
 
+    /// The RAM offset of the `i`th page.
+    pub fn offset(log: *const PageLog, i: usize) u64 {
+        return @as(u64, log.pages[i]) << block_cache.page_shift;
+    }
+
     pub fn clear(log: *PageLog) void {
+        if (log.overflow) {
+            @memset(&log.seen, 0);
+        } else for (log.pages[0..log.n]) |page| {
+            log.seen[page / 64] = 0;
+        }
         log.n = 0;
         log.overflow = false;
     }
@@ -311,6 +335,12 @@ pub const Machine = struct {
     halted: u32,
     /// Serializes store-exclusive pairs of 64-bit registers (wasm has no 128-bit atomics).
     pair_lock: smp.Lock,
+    /// Check mode: the counters ignore the host's clock and follow the instruction counts
+    /// (dev/timer.zig `syncVirtual`), on both machines.
+    virtual_time: bool,
+    /// Check mode: what this machine's vCPU did last (interrupts and interpreted accesses;
+    /// vm/check.zig records the steps).
+    trace: ?*Trace,
 
     /// Sets up the machine with `n_cpus` vCPUs in place (the bus and devices point into `m`, so
     /// it must not move afterwards). `code_pages` needs `CodeMap.len(ram.len)` bytes. vCPUs
@@ -332,6 +362,8 @@ pub const Machine = struct {
         m.bus = .{ .ram = ram, .devices = &m.devices, .code = &m.code };
         m.psci = false;
         m.pair_lock = .{};
+        m.virtual_time = false;
+        m.trace = null;
         m.resetCpus();
     }
 
@@ -415,10 +447,10 @@ pub const Machine = struct {
         g.cpuWrite(cpu, offset, size, value);
     }
 
-    /// Brings the vCPU's counter up to the host time `now` (in counter ticks) and its timers
-    /// with it. Called before every run slice.
+    /// Brings the vCPU's counter up to the host time `now` (in counter ticks; ignored with
+    /// `virtual_time`) and its timers with it. Called before every run slice.
     pub fn syncTime(m: *Machine, cpu: Vcpu, now: u64) void {
-        timer.sync(cpu.state, now);
+        if (m.virtual_time) timer.syncVirtual(cpu.state) else timer.sync(cpu.state, now);
         m.updateTimers(cpu);
     }
 
@@ -438,7 +470,10 @@ pub const Machine = struct {
     pub fn poll(m: *Machine, cpu: Vcpu) void {
         const s = cpu.state;
         if (s.insns >= s.timer.deadline) m.updateTimers(cpu);
-        if (exception.pendingInterrupt(s)) |kind| exception.takeInterrupt(s, kind);
+        if (exception.pendingInterrupt(s)) |kind| {
+            if (m.trace) |t| t.step(.{ .kind = if (kind == .fiq) .fiq else .irq, .pc = s.pc, .insns = s.insns });
+            exception.takeInterrupt(s, kind);
+        }
     }
 
     /// Copies a bare ELF image into RAM and returns its entry point.
@@ -777,47 +812,80 @@ pub const Machine = struct {
     pub fn load(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, unpriv: bool) Access {
         const s = cpu.state;
         const index = cpuIndexOf(s);
+        const result = m.loadPa(cpu, va, size, unpriv, index);
+        if (m.trace) |t| if (result.pa) |pa| t.access(.{
+            .kind = .load,
+            .size = size.bytes(),
+            .el = if (unpriv) 0 else s.el,
+            .pc = va,
+            .insns = s.insns,
+            .to_pc = pa,
+            .to_insns = if (result.access == .ok) result.access.ok else 0,
+        });
+        return result.access;
+    }
+
+    /// A load and the PA it went to (the first byte's), if it got that far.
+    const PaAccess = struct { access: Access, pa: ?u64 };
+
+    fn loadPa(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, unpriv: bool, index: u32) PaAccess {
+        const s = cpu.state;
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
-            return if (m.bus.read(va, size, index)) |v| .{ .ok = v } else .{ .bus_error = va };
+            return .{ .access = if (m.bus.read(va, size, index)) |v| .{ .ok = v } else .{ .bus_error = va }, .pa = va };
         }
         const pa = switch (m.translateData(cpu, va, size, .read, unpriv)) {
             .ok => |pa| pa,
-            .fault => |f| return .{ .fault = f },
+            .fault => |f| return .{ .access = .{ .fault = f }, .pa = null },
             .split => |pages| {
                 // An unaligned access across two pages: byte by byte, both pages translated.
                 const first = page_size - va % page_size;
                 var v: u64 = 0;
+                const pa = pages[0] | va % page_size;
                 for (0..size.bytes()) |k| {
                     const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
-                    const byte = m.bus.read(at, .b8, index) orelse return .{ .bus_error = at };
+                    const byte = m.bus.read(at, .b8, index) orelse return .{ .access = .{ .bus_error = at }, .pa = pa };
                     v |= byte << @intCast(8 * k);
                 }
-                return .{ .ok = v };
+                return .{ .access = .{ .ok = v }, .pa = pa };
             },
         };
-        return if (m.bus.read(pa, size, index)) |v| .{ .ok = v } else .{ .bus_error = pa };
+        return .{ .access = if (m.bus.read(pa, size, index)) |v| .{ .ok = v } else .{ .bus_error = pa }, .pa = pa };
     }
 
     /// Writes the low `size` bytes of `value` at `va` for the vCPU.
     pub fn store(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, value: u64, unpriv: bool) Access {
         const s = cpu.state;
-        const index = cpuIndexOf(s);
+        const result = m.storePa(cpu, va, size, value, unpriv, cpuIndexOf(s));
+        if (m.trace) |t| if (result.pa) |pa| t.access(.{
+            .kind = .store,
+            .size = size.bytes(),
+            .el = if (unpriv) 0 else s.el,
+            .pc = va,
+            .insns = s.insns,
+            .to_pc = pa,
+            .to_insns = value,
+        });
+        return result.access;
+    }
+
+    fn storePa(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, value: u64, unpriv: bool, index: u32) PaAccess {
+        const s = cpu.state;
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) {
-            return if (m.bus.write(va, size, value, index)) .{ .ok = 0 } else .{ .bus_error = va };
+            return .{ .access = if (m.bus.write(va, size, value, index)) .{ .ok = 0 } else .{ .bus_error = va }, .pa = va };
         }
         const pa = switch (m.translateData(cpu, va, size, .write, unpriv)) {
             .ok => |pa| pa,
-            .fault => |f| return .{ .fault = f },
+            .fault => |f| return .{ .access = .{ .fault = f }, .pa = null },
             .split => |pages| {
                 const first = page_size - va % page_size;
                 for (0..size.bytes()) |k| {
                     const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
-                    if (!m.bus.write(at, .b8, value >> @intCast(8 * k), index)) return .{ .bus_error = at };
+                    if (!m.bus.write(at, .b8, value >> @intCast(8 * k), index)) return .{ .access = .{ .bus_error = at }, .pa = pages[0] | va % page_size };
                 }
-                return .{ .ok = 0 };
+                return .{ .access = .{ .ok = 0 }, .pa = pages[0] | va % page_size };
             },
         };
-        return if (m.bus.write(pa, size, value, index)) .{ .ok = 0 } else .{ .bus_error = pa };
+        return .{ .access = if (m.bus.write(pa, size, value, index)) .{ .ok = 0 } else .{ .bus_error = pa }, .pa = pa };
     }
 
     /// The result of `storeExclusive`.
@@ -839,6 +907,7 @@ pub const Machine = struct {
             .split => unreachable, // aligned
         };
         if (!m.bus.isRam(pa)) return .not_ram;
+        if (m.trace) |t| t.access(.{ .kind = .store, .size = size.bytes() * @as(u8, n), .el = s.el, .pc = va, .insns = s.insns, .to_pc = pa, .to_insns = values[0] });
         if (n == 1) return .{ .stored = m.bus.compareExchange(pa, size, expected[0], values[0]).? };
         if (size == .b32) {
             const old = expected[0] | expected[1] << 32;

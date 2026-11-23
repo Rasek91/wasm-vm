@@ -77,21 +77,11 @@ pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Acces
     const sctlr = s.get(.sctlr_el1);
     if (sctlr & sysreg.sctlr_m == 0) return .{ .ok = .{ .pa = va & ~@as(u64, 0xfff) } };
 
-    const tcr = s.get(.tcr_el1);
-    const upper = va >> 55 & 1 != 0;
-    const tbi = tcr & @as(u64, if (upper) sysreg.tcr_tbi1 else sysreg.tcr_tbi0) != 0;
-    const tsz: u6 = @truncate(if (upper) tcr >> 16 else tcr);
-    const inputsize: u7 = 64 - @as(u7, std.math.clamp(tsz, 16, 39));
-    // The bits above the input size (up to bit 55 with TBI, else 63) must all equal bit 55.
-    const top: u7 = if (tbi) 56 else 64;
-    const high: u64 = if (top == 64) ~@as(u64, 0) << @intCast(inputsize) else (@as(u64, 1) << @intCast(top)) - (@as(u64, 1) << @intCast(inputsize));
-    if (va & high != if (upper) high else 0) return .{ .fault = .{ .kind = .translation } };
-    if (tcr & @as(u64, if (upper) sysreg.tcr_epd1 else sysreg.tcr_epd0) != 0) return .{ .fault = .{ .kind = .translation } };
-
+    const h = halfOf(s, va) orelse return .{ .fault = .{ .kind = .translation } };
     const page = tlb.normalize(va) & ~@as(u64, 0xfff);
     const asid = sysreg.asid(s);
     const entry = t.lookup(page, asid) orelse blk: {
-        const e = switch (walk(bus, s, va, upper, inputsize)) {
+        const e = switch (walk(bus, s, va, h.upper, h.inputsize)) {
             .entry => |e| e,
             .fault => |f| return .{ .fault = f },
         };
@@ -102,6 +92,36 @@ pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Acces
         break :blk t.lookup(page, asid).?;
     };
     return check(entry, kind, el, sctlr);
+}
+
+/// Which half of the VA space `va` is in, and its size; null if it is in neither (a
+/// translation fault).
+const Half = struct { upper: bool, inputsize: u7 };
+
+fn halfOf(s: *const State, va: u64) ?Half {
+    const tcr = s.get(.tcr_el1);
+    const upper = va >> 55 & 1 != 0;
+    const tbi = tcr & @as(u64, if (upper) sysreg.tcr_tbi1 else sysreg.tcr_tbi0) != 0;
+    const tsz: u6 = @truncate(if (upper) tcr >> 16 else tcr);
+    const inputsize: u7 = 64 - @as(u7, std.math.clamp(tsz, 16, 39));
+    // The bits above the input size (up to bit 55 with TBI, else 63) must all equal bit 55.
+    const top: u7 = if (tbi) 56 else 64;
+    const high: u64 = if (top == 64) ~@as(u64, 0) << @intCast(inputsize) else (@as(u64, 1) << @intCast(top)) - (@as(u64, 1) << @intCast(inputsize));
+    if (va & high != if (upper) high else 0) return null;
+    if (tcr & @as(u64, if (upper) sysreg.tcr_epd1 else sysreg.tcr_epd0) != 0) return null;
+    return .{ .upper = upper, .inputsize = inputsize };
+}
+
+/// What translating `va` finds now, without changing the TLB: the TLB's entry for it (if
+/// any) and what a walk of the tables gives. Null with the MMU off or outside both halves.
+/// For check mode's divergence reports.
+pub const Probe = struct { cached: ?tlb.Entry, walked: Walk };
+
+pub fn probe(bus: *const Bus, s: *const State, t: *Tlb, va: u64) ?Probe {
+    if (s.get(.sctlr_el1) & sysreg.sctlr_m == 0) return null;
+    const h = halfOf(s, va) orelse return null;
+    const cached = t.lookup(tlb.normalize(va) & ~@as(u64, 0xfff), sysreg.asid(s));
+    return .{ .cached = if (cached) |e| e.* else null, .walked = walk(bus, s, va, h.upper, h.inputsize) };
 }
 
 /// Applies the permissions of a TLB entry to an access.
@@ -130,7 +150,7 @@ fn check(e: *const tlb.Entry, kind: Access, el: u1, sctlr: u64) Result {
     return .{ .ok = m };
 }
 
-const Walk = union(enum) {
+pub const Walk = union(enum) {
     entry: tlb.Entry,
     fault: Fault,
 };

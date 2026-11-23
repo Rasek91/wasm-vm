@@ -12,7 +12,9 @@
 //   ?mem=32|64       the engine build (default 32)
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
 //   ?check=1         check mode: a reference interpreter runs in lockstep and the run stops at the
-//                    first divergence (one vCPU only)
+//                    first divergence (one vCPU only). The guest's clock follows the instructions,
+//                    not the host's time, so a run replays exactly (with the same terminal input).
+//   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 512, 1 in check mode)
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
@@ -35,6 +37,7 @@ const check = params.get('check') === '1';
 const threshold = Number(params.get('threshold') ?? (check ? 1 : 512));
 const ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 const nCpus = Number(params.get('smp') ?? 1);
+const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
 const build = `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 const statusLine = document.getElementById('status');
 const term = new Terminal({ convertEol: true }); // bare programs print bare \n
@@ -95,6 +98,7 @@ async function main() {
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
   if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
   if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
+  if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   const ramPages = ramMiB * 16;
   let bare = params.get('bare');
   let kernel = params.get('kernel');
@@ -112,7 +116,7 @@ async function main() {
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
-    append, enginePages, ramPages, jit, threshold, check, timeOrigin: performance.timeOrigin };
+    append, seed, enginePages, ramPages, jit, threshold, check, timeOrigin: performance.timeOrigin };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));

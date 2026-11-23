@@ -98,6 +98,9 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // vCPU (the engine sets the wake word to 1), or `ms` have passed. Without Atomics.waitAsync,
     // just the timer.
     async sleep(ms) {
+      // Check mode has nothing to wait for (virtual time: vm_idle_ms is 0), but the host's
+      // event loop still gets its turn (terminal input, timers).
+      if (ms <= 0) return new Promise((resolve) => setTimeout(resolve, 0));
       if (Atomics.waitAsync) {
         const { async, value } = Atomics.waitAsync(wake, 0, 0, ms);
         if (!async) return;

@@ -322,7 +322,7 @@ export fn vm_check_init(shadow_page: u32) u32 {
     if (!inMemory(shadow_page, n) or shadow_page < ram_page + n and ram_page < shadow_page + n)
         return @intFromEnum(Status.bad_ram);
     const code_pages = alloc(machine.CodeMap.len(ram.len), 16) orelse return @intFromEnum(Status.bad_ram);
-    check_instance.init(pages(shadow_page, n), code_pages, &instance.uart_out);
+    check_instance.init(&instance.machine, pages(shadow_page, n), code_pages, &instance.uart_out);
     instance.check = &check_instance;
     check_instance.reset(&instance.machine, instance.cpuState(0));
     return @intFromEnum(Status.ok);
@@ -445,10 +445,12 @@ export fn vm_run(cpu: u32, budget: u32, now_ms: f64) u32 {
 }
 
 /// After an `idle` stop: the milliseconds until the vCPU's next timer fires, or -1 if no timer
-/// is armed or the vCPU is off (only a wakeup from outside can make it run).
+/// is armed or the vCPU is off (only a wakeup from outside can make it run). In check mode
+/// the next run skips to the timer (virtual time), so there's nothing to wait for: 0.
 export fn vm_idle_ms(cpu: u32) f64 {
     if (instance.machine.affinity(cpu) == .off) return -1;
     const ticks = timer.ticksToNext(instance.cpuState(cpu)) orelse return -1;
+    if (instance.machine.virtual_time) return 0;
     return @as(f64, @floatFromInt(ticks)) / (timer.frequency / 1000);
 }
 
@@ -579,6 +581,7 @@ test {
     _ = @import("jit/module.zig");
     _ = @import("jit/validate.zig");
     _ = @import("vm/check.zig");
+    _ = @import("vm/trace.zig");
     _ = machine;
 }
 
