@@ -22,6 +22,9 @@
 //!   the code map (vm/machine.zig `CodeMap`) for that.
 //! - Instructions the engine performs (`ir.Exit.system`) leave the same way.
 //! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
+//! - The SIMD&FP registers are never in locals: `vload`/`vstore` copy between guest RAM and
+//!   `state.v`, and `simd` ops call the engine's helper (imported function 0, jit/module.zig),
+//!   or are wasm SIMD for the integer and bitwise vector instructions of jit/emit_simd.zig.
 //! - Within a block, values are wasm locals by IR index. Register reads that the block does not
 //!   overwrite later are used in place, and a register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
@@ -36,6 +39,7 @@ const ir = @import("../ir/ir.zig");
 const State = @import("../cpu/state.zig").State;
 const FastTlb = @import("../cpu/state.zig").FastTlb;
 const Reg = @import("../cpu/state.zig").Reg;
+const emit_simd = @import("emit_simd.zig");
 
 /// Wasm opcodes used by the JIT (and checked by validate.zig).
 pub const Op = enum(u8) {
@@ -49,6 +53,7 @@ pub const Op = enum(u8) {
     br_if = 0x0d,
     br_table = 0x0e,
     @"return" = 0x0f,
+    call = 0x10,
     drop = 0x1a,
     select = 0x1b,
     local_get = 0x20,
@@ -121,6 +126,8 @@ pub const Op = enum(u8) {
     i64_extend8_s = 0xc2,
     i64_extend16_s = 0xc3,
     i64_extend32_s = 0xc4,
+    /// The prefix of the SIMD instructions (jit/emit_simd.zig `Op`).
+    simd = 0xfd,
     /// The prefix of the threads proposal's instructions (`AtomicOp`).
     atomic = 0xfe,
     _,
@@ -357,6 +364,7 @@ const state_regs = @offsetOf(State, "regs");
 const state_pc = @offsetOf(State, "pc");
 const state_insns = @offsetOf(State, "insns");
 const state_limit = @offsetOf(State, "limit");
+const state_v = @offsetOf(State, "v");
 const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
 const Fn = struct {
@@ -806,7 +814,7 @@ const Fn = struct {
             },
 
             .load => |o| {
-                f.address(o.addr, o.size, o.insn, false, o.unpriv);
+                f.address(o.addr, o.size.bytes(), o.insn, false, o.unpriv);
                 const loads = [4][2]Op{
                     .{ .i64_load8_u, .i64_load8_s },
                     .{ .i64_load16_u, .i64_load16_s },
@@ -818,10 +826,60 @@ const Fn = struct {
                 f.result(k);
             },
             .store => |o| {
-                f.address(o.addr, o.size, o.insn, true, o.unpriv);
+                f.address(o.addr, o.size.bytes(), o.insn, true, o.unpriv);
                 f.push(o.v);
                 const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
                 w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
+            },
+            // SIMD&FP registers stay in `state`: the address goes to a local, then each half is
+            // copied between RAM and the register (after the checks: no partial transfers).
+            .vload => |o| {
+                f.address(o.addr, o.bytes, o.insn, false, false);
+                w.local(.local_set, f.l_entry_addr);
+                const at = state_v + 16 * @as(u64, o.reg);
+                const loads = [4]Op{ .i64_load8_u, .i64_load16_u, .i64_load32_u, .i64_load };
+                w.local(.local_get, l_state);
+                w.local(.local_get, f.l_entry_addr);
+                w.mem(loads[@min(std.math.log2_int(u8, o.bytes), 3)], 0, f.layout.ram);
+                w.mem(.i64_store, 3, at);
+                w.local(.local_get, l_state);
+                if (o.bytes == 16) {
+                    w.local(.local_get, f.l_entry_addr);
+                    w.mem(.i64_load, 0, f.layout.ram + 8);
+                } else w.i64Const(0);
+                w.mem(.i64_store, 3, at + 8);
+            },
+            .vstore => |o| {
+                f.address(o.addr, o.bytes, o.insn, true, false);
+                w.local(.local_set, f.l_entry_addr);
+                const at = state_v + 16 * @as(u64, o.reg);
+                const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
+                w.local(.local_get, f.l_entry_addr);
+                w.local(.local_get, l_state);
+                w.mem(.i64_load, 3, at);
+                w.mem(stores[@min(std.math.log2_int(u8, o.bytes), 3)], 0, f.layout.ram);
+                if (o.bytes == 16) {
+                    w.local(.local_get, f.l_entry_addr);
+                    w.local(.local_get, l_state);
+                    w.mem(.i64_load, 3, at + 8);
+                    w.mem(.i64_store, 0, f.layout.ram + 8);
+                }
+            },
+            // The engine's helper (imported function 0): it only touches what no local holds.
+            // Some vector instructions are wasm SIMD instead (they have no result).
+            .simd => |o| {
+                if (emit_simd.emitInline(w, l_state, o.insn)) {
+                    s.vals[k] = .{ .imm = 0 };
+                    s.origin[k] = k;
+                    return;
+                }
+                w.local(.local_get, l_state);
+                w.i32Const(o.insn);
+                w.i32Const(o.aux);
+                f.push(o.a);
+                w.op(.call);
+                w.uleb(0);
+                f.result(k);
             },
             .fence => {
                 w.atomic(.fence);
@@ -1281,15 +1339,15 @@ const Fn = struct {
 
     /// Pushes the wasm address of a guest RAM access (the RAM offset; the memarg adds the
     /// base), after leaving through the slow exit if it is not plain RAM.
-    fn address(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8, store: bool, unpriv: bool) void {
+    fn address(f: *Fn, addr: ir.Ref, bytes: u8, insn: u8, store: bool, unpriv: bool) void {
         const w = f.w;
         const l = f.layout;
-        if (f.regime.tlb) return f.tlbAddress(addr, size, insn, store, unpriv);
+        if (f.regime.tlb) return f.tlbAddress(addr, bytes, insn, store, unpriv);
         f.push(addr);
         w.i64Const(l.ram_base);
         w.op(.i64_sub);
         w.local(.local_tee, l_off);
-        w.i64Const(l.ram_len - size.bytes());
+        w.i64Const(l.ram_len - bytes);
         w.op(.i64_gt_u);
         f.open(.@"if", void_block);
         f.slowExit(insn);
@@ -1298,8 +1356,8 @@ const Fn = struct {
             // A store to a page with translated code: the interpreter does it and invalidates.
             // An unaligned store may reach into the next page too.
             f.codeMapAt(0);
-            if (size != .b8) {
-                f.codeMapAt(size.bytes() - 1);
+            if (bytes != 1) {
+                f.codeMapAt(bytes - 1);
                 w.op(.i32_or);
             }
             f.open(.@"if", void_block);
@@ -1313,7 +1371,7 @@ const Fn = struct {
     /// `address` through the fast TLB: the entry for the VA's page must have the page as its
     /// read (write) tag; the access must not cross into the next page, so the tag is compared
     /// with the page of its last byte.
-    fn tlbAddress(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8, store: bool, unpriv: bool) void {
+    fn tlbAddress(f: *Fn, addr: ir.Ref, bytes: u8, insn: u8, store: bool, unpriv: bool) void {
         const w = f.w;
         const l = f.layout;
         const addr_add: Op = if (l.memory64) .i64_add else .i32_add;
@@ -1335,8 +1393,8 @@ const Fn = struct {
         w.local(.local_tee, f.l_entry_addr);
         w.mem(.i64_load, 3, table + @as(u64, if (store) @offsetOf(FastTlb.Entry, "write") else @offsetOf(FastTlb.Entry, "read")));
         w.local(.local_get, va);
-        if (size != .b8) {
-            w.i64Const(size.bytes() - 1);
+        if (bytes != 1) {
+            w.i64Const(bytes - 1);
             w.op(.i64_add);
         }
         w.i64Const(~@as(u64, 0xfff));
@@ -1463,6 +1521,8 @@ fn operands(op: ir.Op, buf: *[3]ir.Ref) []const ir.Ref {
         .select => |o| put(buf, .{ o.c, o.t, o.f }),
         .load => |o| put(buf, .{o.addr}),
         .store => |o| put(buf, .{ o.addr, o.v }),
+        .vload, .vstore => |o| put(buf, .{o.addr}),
+        .simd => |o| put(buf, .{o.a}),
     };
     return buf[0..n];
 }

@@ -1,6 +1,7 @@
 //! Bare-metal exception test: with the MMU on, provokes synchronous exceptions at EL1 and at
-//! EL0 (translation, permission, access flag and alignment faults, instruction aborts,
-//! undefined and trapped instructions, BRK, HVC without a hypervisor, a misaligned PC) and
+//! EL0 (translation, also across a page boundary, permission, access flag and alignment
+//! faults, instruction aborts, undefined and trapped instructions, BRK, HVC without a
+//! hypervisor, a misaligned PC) and
 //! checks the vector, ESR_EL1, ELR_EL1 and FAR_EL1 of each. The handler steps over the
 //! faulting instruction, or fixes the cause and retries it. It prints `faults ok` or
 //! `faults FAIL <case>...` on the PL011 and spins on `b .`.
@@ -41,6 +42,7 @@ const uart_unaligned = 0x0900_0002;
 
 // Fault status codes (level 3 unless stated).
 const translation_l1 = 0b000101;
+const translation_l3 = 0b000111;
 const access_flag = 0b001011;
 const permission = 0b001111;
 const alignment = 0b100001;
@@ -90,6 +92,9 @@ fn el1() void {
     t.resume_mode = .skip;
     expect(before, cur, 0x25, access_flag, lazy_va);
     check(v == 0x1a2b and lazy_desc.* & rt.af != 0);
+    // A load that crosses into an unmapped page: FAR points into that page (the first byte
+    // of it), so an OS maps the right page in.
+    expect(load(lazy_va + 0xffe), cur, 0x25, translation_l3, lazy_va + 0x1000);
 
     // Instructions: UDF, BRK, HVC (no hypervisor: UNDEFINED), an MSR to an EL2 register.
     expect(insn(".word 0"), cur, 0x00, 0, null);

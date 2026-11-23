@@ -18,6 +18,8 @@ const Fault = @import("mmu.zig").Fault;
 /// Exception classes (ESR_ELx.EC).
 pub const Class = enum(u6) {
     unknown = 0x00,
+    /// An FP/AdvSIMD instruction trapped by CPACR_EL1.FPEN.
+    fp_access = 0x07,
     illegal_state = 0x0e,
     svc = 0x15,
     hvc = 0x16,
@@ -92,7 +94,7 @@ pub fn takeAbort(s: *State, fault: Fault, va: u64, kind: AbortKind, pc: u64) voi
     };
     // ISV = 0: no instruction syndrome. WnR (bit 6) for writes.
     const iss: u25 = @as(u25, fault.status()) | @as(u25, @intFromBool(kind == .write)) << 6;
-    s.set(.far_el1, va);
+    s.set(.far_el1, if (fault.next_page) (va | 0xfff) +% 1 else va);
     takeSync(s, ec, iss, pc);
 }
 

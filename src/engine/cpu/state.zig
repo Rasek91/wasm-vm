@@ -37,6 +37,8 @@ pub const Reg = enum(u8) {
     tpidr_el1,
     mdscr_el1,
     csselr_el1,
+    /// Only `simd` ops access FPCR and FPSR (not `get`/`set`): FP instructions update FPSR in
+    /// `State` behind the JIT's back.
     fpcr,
     fpsr,
     cntkctl_el1,
@@ -121,6 +123,10 @@ pub const State = extern struct {
     /// it to the end of the run slice or the next timer deadline; other vCPUs set it to 0 to
     /// make a running region leave soon (cpu/smp.zig `Mailbox.kick`).
     limit: u64 = 0,
+    /// The SIMD&FP registers V0–V31 (lane 0 in the low bits), then scratch registers for the
+    /// structure loads and stores (cpu/a64/simd.zig). Only `vload`, `vstore` and `simd` ops
+    /// touch them (ir/ir.zig), never JIT locals.
+    v: [32 + 4]u128 align(16) = @splat(0),
     fast_tlb: FastTlb align(64) = .{},
     /// The generic timer and the vCPU's view of the system counter. Only the engine uses it.
     timer: Timer = .{},

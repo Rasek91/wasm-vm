@@ -8,6 +8,7 @@ const exception = @import("../cpu/exception.zig");
 const mmu = @import("../cpu/mmu.zig");
 const lower_sys = @import("../cpu/a64/lower_sys.zig");
 const smp = @import("../cpu/smp.zig");
+const simd = @import("../cpu/a64/simd.zig");
 
 /// Executes one block on the vCPU and sets `state.pc` to its successor, or to the exception
 /// vector if an instruction took an exception (the instructions before it have been executed,
@@ -108,6 +109,35 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 }
                 break :blk 0;
             },
+            .vload => |o| blk: {
+                // Both halves of a 16-byte load before the register changes.
+                var halves: [2]u64 = .{ 0, 0 };
+                for (0..(o.bytes + 7) / 8) |h| {
+                    const size: ir.Size = if (o.bytes >= 8) .b64 else @enumFromInt(std.math.log2_int(u8, o.bytes));
+                    const va = v[o.addr] +% 8 * h;
+                    halves[h] = switch (m.load(cpu, va, size, false)) {
+                        .ok => |x| x,
+                        .fault => |f| return abort(block, state, o.insn, va, f, .read),
+                        .bus_error => |pa| return busError(block, state, o.insn, pa),
+                    };
+                }
+                state.v[o.reg] = @as(u128, halves[1]) << 64 | halves[0];
+                break :blk 0;
+            },
+            .vstore => |o| blk: {
+                const x = state.v[o.reg];
+                for (0..(o.bytes + 7) / 8) |h| {
+                    const size: ir.Size = if (o.bytes >= 8) .b64 else @enumFromInt(std.math.log2_int(u8, o.bytes));
+                    const va = v[o.addr] +% 8 * h;
+                    switch (m.store(cpu, va, size, @truncate(x >> @intCast(64 * h)), false)) {
+                        .ok => {},
+                        .fault => |f| return abort(block, state, o.insn, va, f, .write),
+                        .bus_error => |pa| return busError(block, state, o.insn, pa),
+                    }
+                }
+                break :blk 0;
+            },
+            .simd => |o| simd.exec(state, o.insn, o.aux, v[o.a]),
             .fence => blk: {
                 smp.fence();
                 break :blk 0;

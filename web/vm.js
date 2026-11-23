@@ -10,6 +10,7 @@ export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'dive
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus']; // main.zig Status
 const WASM_PAGE = 65536;
+const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbiDrops',
   'droppedBlocks']; // main.zig vm_stat
 
@@ -32,6 +33,7 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
   const host = new Jit(memory, mem);
   const instance = await WebAssembly.instantiate(module, { env: { memory, ...host.imports() } });
   const vm = instance.exports;
+  host.link(vm);
   if (cpu === 0) {
     expect('vm_init', vm.vm_init(enginePages, ramPages, nCpus));
     if (check) expect('vm_check_init', vm.vm_check_init(enginePages + ramPages));
@@ -115,6 +117,14 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       const len = vm.vm_uart_take(cpu);
       const bytes = new Uint8Array(memory.buffer, vm.vm_uart_buffer(cpu) >>> 0, len).slice();
       return { bytes, at: Number(vm.vm_uart_at(cpu)) };
+    },
+
+    // Queues terminal input for the PL011's receive FIFO; returns how many bytes it took (the
+    // rest has to be offered again once the guest has read some).
+    input(bytes) {
+      const n = Math.min(bytes.length, INPUT_CAPACITY);
+      new Uint8Array(memory.buffer, vm.vm_uart_input_buffer() >>> 0, n).set(bytes.subarray(0, n));
+      return vm.vm_uart_input(n) >>> 0;
     },
 
     pc: () => vm.vm_pc(cpu),

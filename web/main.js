@@ -15,8 +15,9 @@
 //                    first divergence (one vCPU only)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 512, 1 in check mode)
 //
-// While it runs, `window.vmLive` holds the output and progress; when the guest stops (vCPU 0
-// stops, or any vCPU fails), `window.vmResult` holds the outcome (for headless tests).
+// Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
+// holds the output and progress; when the guest stops (vCPU 0 stops, or any vCPU fails),
+// `window.vmResult` holds the outcome (for headless tests).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 
@@ -36,8 +37,10 @@ const ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 const nCpus = Number(params.get('smp') ?? 1);
 const build = `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 const statusLine = document.getElementById('status');
-const term = new Terminal({ convertEol: true, disableStdin: true }); // bare programs print bare \n
+const term = new Terminal({ convertEol: true }); // bare programs print bare \n
 term.open(document.getElementById('terminal'));
+term.focus();
+const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
@@ -207,6 +210,9 @@ async function main() {
     workers.push(worker);
     worker.postMessage({ ...options, cpu });
   };
+  // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
+  term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(text) }));
+  term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
   status(kernel ? `loading ${kernel}` : `running ${bare}`);
   spawn(0);
 }

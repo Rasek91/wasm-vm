@@ -13,6 +13,8 @@
 //!   PSTATE bit positions, written by an explicit `set` after a flag op (`nzcv_adc`,
 //!   `nzcv_logic`). A JIT can keep every `Reg` in a wasm local and write back only the dirty
 //!   ones at exits.
+//! - The SIMD&FP registers, FPCR and FPSR are the exception: only `vload`, `vstore` and `simd`
+//!   touch them, in `State` (never through `get`/`set`), so they need no write-back.
 //! - XZR does not exist here: the decoder turns reads of XZR into `imm 0` and drops writes.
 //! - `width = .w` gives an op 32-bit semantics: it only looks at the low 32 bits of its operands
 //!   where that matters (shifts, division, flags, ...) and zero-extends its result.
@@ -70,6 +72,13 @@ pub const Select = struct { c: Ref, t: Ref, f: Ref, width: Width = .x };
 /// Memory accesses use the permissions of the block's EL, or EL0's if `unpriv` (LDTR/STTR).
 pub const Load = struct { addr: Ref, size: Size, signed: bool = false, width: Width = .x, unpriv: bool = false, insn: u8 };
 pub const Store = struct { addr: Ref, v: Ref, size: Size, unpriv: bool = false, insn: u8 };
+/// A load or store of SIMD&FP register `reg` (cpu/state.zig `State.v`): `bytes` is 1, 2, 4, 8
+/// or 16. Loads clear the rest of the register.
+pub const VMem = struct { addr: Ref, reg: u8, bytes: u8, insn: u8 };
+/// An FP/AdvSIMD instruction, performed by cpu/a64/simd.zig `exec` on the SIMD&FP registers,
+/// FPCR and FPSR, with `a` as its general-purpose operand; its value is the general-purpose
+/// result. `aux` is the element of a structure load or store.
+pub const Simd = struct { insn: u32, a: Ref, aux: u8 = 0 };
 
 pub const Op = union(enum) {
     /// A constant.
@@ -123,6 +132,9 @@ pub const Op = union(enum) {
     /// Loads `size` bytes (little-endian) and zero- or sign-extends them.
     load: Load,
     store: Store,
+    vload: VMem,
+    vstore: VMem,
+    simd: Simd,
     /// A full memory barrier between the vCPUs (DMB, DSB, acquire/release ordering).
     fence,
 };
@@ -239,6 +251,18 @@ pub const Builder = struct {
 
     pub fn storeAs(b: *Builder, addr: Ref, v: Ref, size: Size, unpriv: bool) void {
         _ = b.emit(.{ .store = .{ .addr = addr, .v = v, .size = size, .unpriv = unpriv, .insn = b.insnIndex() } });
+    }
+
+    pub fn vload(b: *Builder, addr: Ref, reg: u8, bytes: u8) void {
+        _ = b.emit(.{ .vload = .{ .addr = addr, .reg = reg, .bytes = bytes, .insn = b.insnIndex() } });
+    }
+
+    pub fn vstore(b: *Builder, addr: Ref, reg: u8, bytes: u8) void {
+        _ = b.emit(.{ .vstore = .{ .addr = addr, .reg = reg, .bytes = bytes, .insn = b.insnIndex() } });
+    }
+
+    pub fn simd(b: *Builder, insn: u32, a: Ref, aux: u8) Ref {
+        return b.emit(.{ .simd = .{ .insn = insn, .a = a, .aux = aux } });
     }
 
     pub fn fence(b: *Builder) void {

@@ -5,6 +5,7 @@
 const std = @import("std");
 const emit = @import("emit.zig");
 const Op = emit.Op;
+const SimdOp = @import("emit_simd.zig").Op;
 
 pub const Error = error{
     Truncated,
@@ -23,7 +24,7 @@ pub const Error = error{
     TrailingBytes,
 };
 
-const T = enum { i32, i64, unknown };
+const T = enum { i32, i64, v128, unknown };
 
 const Reader = struct {
     bytes: []const u8,
@@ -91,19 +92,23 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
     var r: Reader = .{ .bytes = bytes };
     try r.expect("\x00asm\x01\x00\x00\x00", error.BadHeader);
 
+    // Type 0: the region function; type 1: the helper.
     var types = try r.section(1);
-    try types.expect(&.{ 1, 0x60, 2 }, error.BadType);
+    try types.expect(&.{ 2, 0x60, 2 }, error.BadType);
     const params = [2]T{ try valType(try types.byte()), try valType(try types.byte()) };
     if (params[0] != addr or params[1] != .i32) return error.BadType;
-    try types.expect(&.{ 1, 0x7f }, error.BadType);
+    try types.expect(&.{ 1, 0x7f, 0x60, 4 }, error.BadType);
+    if (try valType(try types.byte()) != addr) return error.BadType;
+    try types.expect(&.{ 0x7f, 0x7f, 0x7e, 1, 0x7e }, error.BadType);
     try types.done();
 
     var imports = try r.section(2);
-    try imports.expect(&.{ 1, 1, 'e', 1, 'm', 0x02 }, error.BadImport);
+    try imports.expect(&.{ 2, 1, 'e', 1, 'm', 0x02 }, error.BadImport);
     if (try imports.byte() != @as(u8, if (memory64) 0x07 else 0x03)) return error.BadImport;
     _ = try imports.uleb(u64);
     const max_pages = try imports.uleb(u64);
     if (max_pages > @as(u64, if (memory64) 262144 else 65536)) return error.BadImport;
+    try imports.expect(&.{ 1, 'e', 1, 's', 0x00, 1 }, error.BadImport);
     try imports.done();
 
     var functions = try r.section(3);
@@ -111,7 +116,7 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
     try functions.done();
 
     var exports = try r.section(7);
-    try exports.expect(&.{ 1, 1, 'f', 0x00, 0 }, error.BadExport);
+    try exports.expect(&.{ 1, 1, 'f', 0x00, 1 }, error.BadExport);
     try exports.done();
 
     var code = try r.section(10);
@@ -267,6 +272,15 @@ fn function(r: *Reader, params: [2]T, memory64: bool) Error!void {
                 _ = try c.pop(.i32);
                 c.setUnreachable();
             },
+            .call => {
+                // Only the helper, function 0: (addr i32 i32 i64) -> i64.
+                if (try r.uleb(u32) != 0) return error.BadCode;
+                _ = try c.pop(.i64);
+                _ = try c.pop(.i32);
+                _ = try c.pop(.i32);
+                _ = try c.pop(addr);
+                try c.push(.i64);
+            },
             .drop => _ = try c.pop(.unknown),
             .select => {
                 _ = try c.pop(.i32);
@@ -323,6 +337,7 @@ fn function(r: *Reader, params: [2]T, memory64: bool) Error!void {
             .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotr => try c.binary(.i64, .i64),
             .i32_wrap_i64 => try c.unary(.i64, .i32),
             .i64_extend_i32_u => try c.unary(.i32, .i64),
+            .simd => try simdOp(r, &c, addr, memory64),
             .atomic => switch (@as(emit.AtomicOp, @enumFromInt(try r.uleb(u8)))) {
                 .fence => if (try r.byte() != 0) return error.BadCode,
                 .i64_load => {
@@ -340,12 +355,59 @@ fn function(r: *Reader, params: [2]T, memory64: bool) Error!void {
     try r.done();
 }
 
+fn simdOp(r: *Reader, c: *Checker, addr: T, memory64: bool) Error!void {
+    const op: SimdOp = @enumFromInt(try r.uleb(u32));
+    switch (op) {
+        .v128_load => {
+            try memarg(r, 4, memory64);
+            try c.unary(addr, .v128);
+        },
+        .v128_store => {
+            try memarg(r, 4, memory64);
+            _ = try c.pop(.v128);
+            _ = try c.pop(addr);
+        },
+        .v128_const => {
+            for (0..16) |_| _ = try r.byte();
+            try c.push(.v128);
+        },
+        .i8x16_shuffle => {
+            for (0..16) |_| if (try r.byte() >= 32) return error.BadCode;
+            try c.binary(.v128, .v128);
+        },
+        .i8x16_splat, .i16x8_splat, .i32x4_splat => try c.unary(.i32, .v128),
+        .i64x2_splat => try c.unary(.i64, .v128),
+        .i8x16_extract_lane_u, .i16x8_extract_lane_u, .i32x4_extract_lane, .i64x2_extract_lane => {
+            const lanes: u8 = switch (op) {
+                .i8x16_extract_lane_u => 16,
+                .i16x8_extract_lane_u => 8,
+                .i32x4_extract_lane => 4,
+                else => 2,
+            };
+            if (try r.byte() >= lanes) return error.BadCode;
+            try c.unary(.v128, if (op == .i64x2_extract_lane) .i64 else .i32);
+        },
+        .v128_not, .i8x16_abs, .i8x16_neg, .i8x16_popcnt, .i16x8_abs, .i16x8_neg, .i32x4_abs, .i32x4_neg, .i64x2_abs, .i64x2_neg => try c.unary(.v128, .v128),
+        .v128_bitselect => {
+            _ = try c.pop(.v128);
+            try c.binary(.v128, .v128);
+        },
+        .i8x16_shl, .i8x16_shr_s, .i8x16_shr_u, .i16x8_shl, .i16x8_shr_s, .i16x8_shr_u, .i32x4_shl, .i32x4_shr_s, .i32x4_shr_u, .i64x2_shl, .i64x2_shr_s, .i64x2_shr_u => {
+            _ = try c.pop(.i32);
+            try c.unary(.v128, .v128);
+        },
+        _ => return error.UnknownOpcode,
+        // The binary operations.
+        else => try c.binary(.v128, .v128),
+    }
+}
+
 test "the validator rejects broken bodies" {
     const header = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f" ++
-        "\x02\x0b\x01\x01e\x01m\x02\x03\x00\x80\x80\x04" ++
+        "\x01\x0f\x02\x60\x02\x7f\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e" ++
+        "\x02\x11\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01s\x00\x01" ++
         "\x03\x02\x01\x00" ++
-        "\x07\x05\x01\x01f\x00\x00";
+        "\x07\x05\x01\x01f\x00\x01";
     const Case = struct { body: []const u8, err: ?Error };
     const cases = [_]Case{
         .{ .body = "\x00\x41\x00\x0b", .err = null }, // i32.const 0
@@ -364,6 +426,9 @@ test "the validator rejects broken bodies" {
         .{ .body = "\x00\x41\x00\xfe\x11\x03\x08\xa7\x0b", .err = null }, // i64.atomic.load
         .{ .body = "\x00\x41\x00\xfe\x11\x00\x08\xa7\x0b", .err = error.BadMemarg }, // unaligned
         .{ .body = "\x00\x41\x00\x0b\x0b", .err = error.TrailingBytes },
+        .{ .body = "\x00\x41\x00\x41\x00\x41\x00\x42\x00\x10\x00\xa7\x0b", .err = null }, // call
+        .{ .body = "\x00\x41\x00\x41\x00\x41\x00\x41\x00\x10\x00\xa7\x0b", .err = error.TypeMismatch },
+        .{ .body = "\x00\x41\x00\x41\x00\x41\x00\x42\x00\x10\x01\xa7\x0b", .err = error.BadCode },
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});

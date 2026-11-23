@@ -19,6 +19,9 @@ const Bus = @import("../vm/machine.zig").Bus;
 pub const Fault = struct {
     kind: Kind,
     level: u2 = 0,
+    /// The access crosses into the next page, and the fault is there: FAR gets the first
+    /// address of that page (an address that faulted), so the OS faults in the right page.
+    next_page: bool = false,
 
     pub const Kind = enum { address_size, translation, access_flag, permission, alignment, walk_abort };
 

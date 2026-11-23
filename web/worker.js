@@ -1,7 +1,7 @@
 // One vCPU worker: instantiates the engine on the shared memory and runs its vCPU in budget slices
 // on the host's clock. vCPU 0's worker also sets the machine up and loads a bare ELF or boots a
 // Linux kernel; the page starts the other vCPUs' workers once it has. PL011 output, progress and
-// the stop reason go to the main thread.
+// the stop reason go to the main thread; terminal input comes from it, to vCPU 0's worker.
 import { createVm } from './vm.js';
 
 // Guest instructions per vm_run. Small enough that a guest printing in a loop (at least a store
@@ -10,7 +10,19 @@ const BUDGET = 100_000;
 const SLICE_MS = 20; // return to the event loop this often
 const MAX_IDLE_MS = 100; // WFI without an armed timer, or powered off: look again this often
 
+// Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
+let input = new Uint8Array(0);
+let feed = () => {};
+
 onmessage = ({ data }) => {
+  if (data.type === 'input') {
+    const joined = new Uint8Array(input.length + data.bytes.length);
+    joined.set(input);
+    joined.set(data.bytes, input.length);
+    input = joined;
+    feed();
+    return;
+  }
   start(data).catch((e) => postMessage({ type: 'error', cpu: data.cpu, message: e.message }));
 };
 
@@ -40,6 +52,11 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
   }
   postMessage({ type: 'ready', cpu });
   clock.started = performance.now();
+  // Offers the pending input to the PL011: when it arrives (which wakes a vCPU waiting for the
+  // interrupt) and after every slice, while the guest hasn't read enough to take it all.
+  feed = () => {
+    if (input.length > 0) input = input.subarray(vm.input(input));
+  };
 
   // Yield through a MessageChannel: setTimeout(0) is clamped to 4 ms when nested.
   const channel = new MessageChannel();
@@ -56,6 +73,7 @@ function run(vm, clock, now, port) {
   do {
     stop = vm.run(BUDGET, now());
     drainUart(vm);
+    feed();
   } while (stop === 'budget' && performance.now() < deadline);
   const end = performance.now();
   clock.ms += end - start;

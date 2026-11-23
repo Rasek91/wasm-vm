@@ -3,7 +3,8 @@
 //! funcref table, where the dispatcher calls it with `call_indirect`.
 //!
 //! Module layout (one region function):
-//! - imports `e.m` (the shared memory: i64 addresses for memory64);
+//! - imports `e.m` (the shared memory: i64 addresses for memory64) and `e.s`, the engine's
+//!   `vm_simd` (main.zig), which performs FP/AdvSIMD instructions (cpu/a64/simd.zig `exec`);
 //! - exports the function as `f`, which the host puts into its table slot, `table_base` +
 //!   region id. (Not an active element segment with the table imported: V8 keeps every
 //!   instance that imports a table alive as long as the table, and registering one gets slower
@@ -152,20 +153,26 @@ pub const Jit = struct {
         const addr = jit.layout(m).addrType();
         w.bytes("\x00asm\x01\x00\x00\x00");
 
-        // Types: (func (param addr i32) (result i32))
+        // Types: the region, (func (param addr i32) (result i32)), and the FP/AdvSIMD helper,
+        // (func (param addr i32 i32 i64) (result i64)).
+        const i32_: u8 = @intFromEnum(emit.ValType.i32);
+        const i64_: u8 = @intFromEnum(emit.ValType.i64);
         w.byte(1);
         var at = w.reserve();
-        w.bytes(&.{ 1, 0x60, 2, @intFromEnum(addr), @intFromEnum(emit.ValType.i32), 1, @intFromEnum(emit.ValType.i32) });
+        w.bytes(&.{ 2, 0x60, 2, @intFromEnum(addr), i32_, 1, i32_ });
+        w.bytes(&.{ 0x60, 4, @intFromEnum(addr), i32_, i32_, i64_, 1, i64_ });
         w.patch(at);
 
-        // Imports: e.m, the shared memory (limits: max | shared | memory64).
+        // Imports: e.m, the shared memory (limits: max | shared | memory64), and e.s, the helper
+        // (function 0).
         w.byte(2);
         at = w.reserve();
-        w.uleb(1);
+        w.uleb(2);
         w.bytes(&.{ 1, 'e', 1, 'm', 0x02 });
         w.byte(if (jit.memory64) 0x07 else 0x03);
         w.uleb(0);
         w.uleb(jit.max_pages);
+        w.bytes(&.{ 1, 'e', 1, 's', 0x00, 1 });
         w.patch(at);
 
         // Functions.
@@ -174,10 +181,10 @@ pub const Jit = struct {
         w.bytes(&.{ 1, 0 });
         w.patch(at);
 
-        // Exports: function 0 as "f".
+        // Exports: the region function (function 1) as "f".
         w.byte(7);
         at = w.reserve();
-        w.bytes(&.{ 1, 1, 'f', 0x00, 0 });
+        w.bytes(&.{ 1, 1, 'f', 0x00, 1 });
         w.patch(at);
 
         // Code.
@@ -271,9 +278,9 @@ test "regions of the bare programs are valid modules" {
     const validate = @import("validate.zig");
     const gpa = std.testing.allocator;
     const images = [_][]const u8{
-        @embedFile("hello.elf"), @embedFile("arith.elf"),  @embedFile("smc.elf"), @embedFile("edge.elf"),
-        @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"), @embedFile("excl.elf"),
-        @embedFile("gic.elf"),   @embedFile("timer.elf"),
+        @embedFile("hello.elf"), @embedFile("arith.elf"),  @embedFile("smc.elf"),  @embedFile("edge.elf"),
+        @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"),  @embedFile("excl.elf"),
+        @embedFile("gic.elf"),   @embedFile("timer.elf"),  @embedFile("simd.elf"),
     };
     for (images) |image| {
         for ([_]bool{ false, true }) |memory64| {
