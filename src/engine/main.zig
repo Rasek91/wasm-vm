@@ -306,10 +306,10 @@ export fn vm_jit_init(cpu: u32, table_base: u32, threshold: u32) void {
     c.jit_on = true;
 }
 
-/// Performs an FP/AdvSIMD instruction for JIT code (cpu/a64/simd.zig `exec`): every region
+/// Performs an FP/AdvSIMD instruction for JIT code (cpu/a64/simd.zig `execFast`): every region
 /// module imports this as `e.s` (jit/module.zig).
 export fn vm_simd(s: *state.State, insn: u32, aux: u32, a: u64) u64 {
-    return simd.exec(s, insn, @truncate(aux), a);
+    return simd.execFast(s, insn, @truncate(aux), a);
 }
 
 /// Turns on check mode (one vCPU only), with the reference machine's RAM at [shadow_page,
@@ -567,6 +567,7 @@ test {
     _ = @import("cpu/a64/lower_sys.zig");
     _ = @import("cpu/a64/lower_fp.zig");
     _ = @import("cpu/a64/simd.zig");
+    _ = @import("cpu/fp_fast.zig");
     _ = @import("cpu/fp.zig");
     _ = @import("cpu/exception.zig");
     _ = @import("cpu/mmu.zig");

@@ -5,8 +5,9 @@
 //! give, the FPCR rounding modes, flush-to-zero and the FPSR flags, is checked against fixed
 //! values. The program enables FP (CPACR_EL1.FPEN), prints `simd ok <checksum>` or
 //! `simd FAIL <case>...` on the PL011, and spins on `b .`. The checksum comes from a vector
-//! loop over a buffer, so the same output in every mode also compares the JIT with the
-//! interpreter.
+//! loop over a buffer, and from FP and AdvSIMD instructions run on edge-case operands with their
+//! FPSR flags (`sweep`), so the same output in every mode also compares the JIT with the
+//! interpreter. `fastPath` checks the JIT's inline FP (and its fallbacks) against fixed values.
 
 const std = @import("std");
 
@@ -36,9 +37,12 @@ export fn main() u32 {
     rounding();
     status();
     vectors();
+    fastPath();
     var sum = checksum();
     // Often enough for the JIT to compile them (and run them in wasm SIMD where it can).
     for (0..40) |round| sum ^= instructions(round);
+    for (0..sweep_rounds) |round| sum ^= sweep(round);
+    setFpcr(0);
     if (failures == 0) {
         print("simd ok ");
         printHex(sum);
@@ -346,4 +350,323 @@ fn checksum() u64 {
     for (words) |word| fsum += @as(@Vector(2, f64), @floatFromInt(@as(@Vector(2, u32), .{ word[0], word[3] }))) * @as(@Vector(2, f64), @splat(0.125));
     const h: u64 = @as(u64, acc[0]) << 32 | (acc[1] ^ acc[2] ^ acc[3]);
     return h ^ @as(u64, @bitCast(fsum[0] + fsum[1]));
+}
+
+/// The registers an instruction of `run` reads: V1, V2, V0 (also the result), X0 and NZCV.
+const In = extern struct { v1: u128, v2: u128, v0: u128, x0: u64, nzcv: u64 };
+/// What it leaves: V0, FPSR (cleared before), NZCV and X0.
+const Out = extern struct { v0: u128, fpsr: u64, nzcv: u64, x0: u64, pad: u64 = 0 };
+
+/// Runs one instruction on `in` (a function of its own per instruction, called in loops: the JIT
+/// compiles it).
+fn run(comptime text: []const u8, in_: *const In) Out {
+    var out: Out align(16) = undefined;
+    asm volatile (
+        \\ ldp q1, q2, [%[in]]
+        \\ ldr q0, [%[in], #32]
+        \\ ldp x0, x9, [%[in], #48]
+        \\ msr nzcv, x9
+        \\ msr fpsr, xzr
+        \\
+    ++ text ++
+        \\
+        \\ str q0, [%[out]]
+        \\ mrs x9, fpsr
+        \\ str x9, [%[out], #16]
+        \\ mrs x9, nzcv
+        \\ stp x9, x0, [%[out], #24]
+        :
+        : [in] "r" (in_),
+          [out] "r" (&out),
+        : .{ .v0 = true, .v1 = true, .v2 = true, .x0 = true, .x9 = true, .nzcv = true, .fpsr = true, .memory = true });
+    return out;
+}
+
+const f32_values = [_]u32{
+    0x3f80_0000, 0x4040_0000, 0x3eaa_aaab, 0x0080_0000, 0x0000_0001, 0x007f_ffff, 0x7f7f_ffff, 0x7f80_0000,
+    0x7fc0_1234, 0x7f80_0001, 0x8000_0000, 0x0000_0000, 0x3f80_0001, 0x3380_0000, 0x4b80_0000, 0x4b80_0001,
+    0x3f00_0000, 0x5f00_0000, 0x4f80_0000, 0xcf00_0000, 0x3fc0_0000, 0xc020_0000, 0x2000_0000, 0x0c00_0000,
+    0x7200_0000, 0x3380_0001, 0x3f7f_fffe, 0xbf80_0000, 0x1f80_0000, 0x4eff_ffff, 0x3dcc_cccd, 0xc2f6_e979,
+};
+const f64_values = [_]u64{
+    0x3ff0_0000_0000_0000, 0x4008_0000_0000_0000, 0x3fd5_5555_5555_5555, 0x0010_0000_0000_0000,
+    0x0000_0000_0000_0001, 0x000f_ffff_ffff_ffff, 0x7fef_ffff_ffff_ffff, 0x7ff0_0000_0000_0000,
+    0x7ff8_0000_0000_1234, 0x7ff0_0000_0000_0001, 0x8000_0000_0000_0000, 0x0000_0000_0000_0000,
+    0x3ff0_0000_0000_0001, 0x3ca0_0000_0000_0000, 0x4340_0000_0000_0000, 0x4340_0000_0000_0001,
+    0x3fe0_0000_0000_0000, 0x43e0_0000_0000_0000, 0x43f0_0000_0000_0000, 0xc3e0_0000_0000_0000,
+    0x3ff8_0000_0000_0000, 0xc004_0000_0000_0000, 0x3c00_0000_0000_0000, 0x1e00_0000_0000_0000,
+    0x7e00_0000_0000_0000, 0x5fe0_0000_0000_0000, 0x2000_0000_0000_0000, 0xbff0_0000_0000_0000,
+    0x4330_0000_0000_0000, 0x4320_0000_0000_0000, 0x3fb9_9999_9999_999a, 0x41df_ffff_ffc0_0000,
+};
+const int_values = [_]u64{
+    0,                  1,                     0xffff_ffff_ffff_ffff, 0x20_0000_0000_0001,
+    0x100_0001,         0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 123456789,
+    0x7_ffff_ffff_ffff, 0xfff8_0000_0000_0000, 0x10_0000_0000_0000,   0xffff_ffff,
+    0x8000_0000,        3,                     0x8_0000_0000_0001,    0xffff_ffff_8000_0000,
+};
+
+const sweep_rounds = 64;
+
+/// The operands of round `r`: single precision values in the even rounds, double precision in
+/// the odd ones, each lane a different edge case.
+fn operands(r: usize) In {
+    var in_: In = undefined;
+    const k = r / 2;
+    var regs: [3]u128 = .{ 0, 0, 0 };
+    for (&regs, [_]usize{ 1, 3, 5 }, [_]usize{ 7, 5, 3 }, 0..) |*v, mul_, step, j| {
+        if (r % 2 == 0) {
+            for (0..4) |i| v.* |= @as(u128, f32_values[(k * mul_ + i * step + j) % f32_values.len]) << @intCast(32 * i);
+        } else {
+            for (0..2) |i| v.* |= @as(u128, f64_values[(k * mul_ + i * (step + 6) + j) % f64_values.len]) << @intCast(64 * i);
+        }
+    }
+    in_.v1 = regs[0];
+    in_.v2 = regs[1];
+    in_.v0 = regs[2];
+    in_.x0 = int_values[r % int_values.len];
+    in_.nzcv = @as(u64, r % 16) << 28;
+    return in_;
+}
+
+/// FPCR for round `r`: mostly the fast path's (round to nearest), sometimes not (the JIT's
+/// guard must then take the helper).
+fn fpcrOf(r: usize) u64 {
+    return switch (r % 16) {
+        3 => 3 << 22, // round towards zero
+        7 => 1 << 25, // default NaN (the fast path still applies)
+        11 => 1 << 22, // round towards plus infinity
+        13 => 1 << 24, // flush to zero
+        else => 0,
+    };
+}
+
+/// FP and the further inlined AdvSIMD instructions, hashed with their FPSR flags, NZCV and X0.
+const sweep_insns = [_][]const u8{
+    "fadd s0, s1, s2",             "fadd d0, d1, d2",              "fsub s0, s1, s2",              "fsub d0, d1, d2",
+    "fmul s0, s1, s2",             "fmul d0, d1, d2",              "fdiv s0, s1, s2",              "fdiv d0, d1, d2",
+    "fnmul s0, s1, s2",            "fnmul d0, d1, d2",             "fsqrt s0, s1",                 "fsqrt d0, d1",
+    "fmadd s0, s1, s2, s0",        "fmsub s0, s1, s2, s0",         "fnmadd s0, s1, s2, s0",        "fnmsub s0, s1, s2, s0",
+    "fmadd d0, d1, d2, d0",        "fmax s0, s1, s2",              "fmin d0, d1, d2",              "fmaxnm d0, d1, d2",
+    "fminnm s0, s1, s2",           "fcmp s1, s2",                  "fcmpe d1, d2",                 "fcmp d1, #0.0",
+    "fcmpe s1, #0.0",              "fcsel d0, d1, d2, ne",         "fcsel s0, s1, s2, ge",         "fcvt d0, s1",
+    "fcvt s0, d1",                 "scvtf s0, x0",                 "scvtf d0, x0",                 "ucvtf s0, x0",
+    "ucvtf d0, x0",                "scvtf d0, w0",                 "ucvtf s0, w0",                 "scvtf s0, w0",
+    "ucvtf d0, w0",                "fcvtzs x0, d1",                "fcvtzu x0, d1",                "fcvtzs w0, s1",
+    "fcvtzu w0, s1",               "fcvtzs w0, d1",                "fcvtzu x0, s1",                "fcvtzs x0, s1",
+    "fcvtzu w0, d1",               "fmov x0, d1",                  "fmov d0, x0",                  "fmov s0, w0",
+    "fmov w0, s1",                 "fmov v0.d[1], x0",             "fmov x0, v1.d[1]",             "fmov d0, d1",
+    "fmov s0, s1",                 "fabs s0, s1",                  "fabs d0, d1",                  "fneg s0, s1",
+    "fneg d0, d1",                 "fmov s0, #1.5",                "fmov d0, #-0.125",             "fadd v0.4s, v1.4s, v2.4s",
+    "fadd v0.2s, v1.2s, v2.2s",    "fadd v0.2d, v1.2d, v2.2d",     "fsub v0.4s, v1.4s, v2.4s",     "fsub v0.2d, v1.2d, v2.2d",
+    "fmul v0.4s, v1.4s, v2.4s",    "fmul v0.2s, v1.2s, v2.2s",     "fmul v0.2d, v1.2d, v2.2d",     "fmulx v0.4s, v1.4s, v2.4s",
+    "fdiv v0.4s, v1.4s, v2.4s",    "fdiv v0.2d, v1.2d, v2.2d",     "fsqrt v0.4s, v1.4s",           "fsqrt v0.2d, v1.2d",
+    "fmla v0.4s, v1.4s, v2.4s",    "fmla v0.2s, v1.2s, v2.2s",     "fmls v0.4s, v1.4s, v2.4s",     "fmla v0.2d, v1.2d, v2.2d",
+    "fmla v0.4s, v1.4s, v2.s[1]",  "fmls v0.2s, v1.2s, v2.s[3]",   "fmul v0.4s, v1.4s, v2.s[2]",   "fmul v0.2d, v1.2d, v2.d[1]",
+    "scvtf v0.4s, v1.4s",          "ucvtf v0.4s, v1.4s",           "scvtf v0.2d, v1.2d",           "ucvtf v0.2d, v1.2d",
+    "ucvtf v0.2s, v1.2s",          "fcvtzs v0.4s, v1.4s",          "fcvtzu v0.4s, v1.4s",          "fcvtzs v0.2d, v1.2d",
+    "fcvtzu v0.2d, v1.2d",         "fabs v0.4s, v1.4s",            "fneg v0.2d, v1.2d",            "fneg v0.2s, v1.2s",
+    "fcmeq v0.4s, v1.4s, v2.4s",   "fcmge v0.2d, v1.2d, v2.2d",    "fcmgt v0.4s, v1.4s, v2.4s",    "facge v0.4s, v1.4s, v2.4s",
+    "facgt v0.2d, v1.2d, v2.2d",   "fcmeq v0.4s, v1.4s, #0.0",     "fcmge v0.2d, v1.2d, #0.0",     "fcmgt v0.4s, v1.4s, #0.0",
+    "fcmle v0.2s, v1.2s, #0.0",    "fcmlt v0.2d, v1.2d, #0.0",     "faddp v0.4s, v1.4s, v2.4s",    "faddp v0.2d, v1.2d, v2.2d",
+    "faddp v0.2s, v1.2s, v2.2s",   "fmax v0.4s, v1.4s, v2.4s",     "fmin v0.2d, v1.2d, v2.2d",     "fmaxnm v0.4s, v1.4s, v2.4s",
+    "fminnm v0.2d, v1.2d, v2.2d",  "umull v0.2d, v1.2s, v2.2s",    "smull2 v0.4s, v1.8h, v2.8h",   "umull v0.8h, v1.8b, v2.8b",
+    "smlal v0.2d, v1.2s, v2.2s",   "umlal2 v0.8h, v1.16b, v2.16b", "smlsl v0.4s, v1.4h, v2.4h",    "umlsl2 v0.2d, v1.4s, v2.4s",
+    "uaddl v0.8h, v1.8b, v2.8b",   "saddl2 v0.4s, v1.8h, v2.8h",   "usubl v0.2d, v1.2s, v2.2s",    "ssubl2 v0.8h, v1.16b, v2.16b",
+    "uaddw v0.4s, v1.4s, v2.4h",   "saddw2 v0.2d, v1.2d, v2.4s",   "usubw2 v0.8h, v1.8h, v2.16b",  "ssubw v0.4s, v1.4s, v2.4h",
+    "xtn v0.8b, v1.8h",            "xtn2 v0.4s, v1.2d",            "xtn v0.4h, v1.4s",             "sxtl v0.8h, v1.8b",
+    "uxtl2 v0.4s, v1.8h",          "sshll v0.2d, v1.2s, #5",       "ushll2 v0.8h, v1.16b, #7",     "mla v0.8h, v1.8h, v2.8h",
+    "mls v0.4s, v1.4s, v2.4s",     "mla v0.2s, v1.2s, v2.2s",      "mla v0.16b, v1.16b, v2.16b",   "mul v0.8h, v1.8h, v2.h[5]",
+    "mul v0.4s, v1.4s, v2.s[3]",   "mla v0.4h, v1.4h, v2.h[7]",    "mls v0.4s, v1.4s, v2.s[1]",    "uaba v0.16b, v1.16b, v2.16b",
+    "saba v0.8h, v1.8h, v2.8h",    "uabd v0.4s, v1.4s, v2.4s",     "sabd v0.2s, v1.2s, v2.2s",     "usra v0.4s, v1.4s, #4",
+    "ssra v0.16b, v1.16b, #8",     "usra v0.2d, v1.2d, #64",       "ssra v0.2d, v1.2d, #3",        "sli v0.8h, v1.8h, #13",
+    "sli v0.2d, v1.2d, #0",        "sri v0.4s, v1.4s, #32",        "sri v0.16b, v1.16b, #3",       "shrn v0.8b, v1.8h, #4",
+    "shrn2 v0.4s, v1.2d, #32",     "addv b0, v1.16b",              "addv h0, v1.8h",               "addv s0, v1.4s",
+    "smaxv b0, v1.8b",             "umaxv h0, v1.4h",              "sminv s0, v1.4s",              "uminv b0, v1.16b",
+    "addp v0.16b, v1.16b, v2.16b", "addp v0.2d, v1.2d, v2.2d",     "addp v0.4h, v1.4h, v2.4h",     "smaxp v0.4s, v1.4s, v2.4s",
+    "uminp v0.8b, v1.8b, v2.8b",   "uqadd v0.8h, v1.8h, v2.8h",    "sqadd v0.16b, v1.16b, v2.16b", "uqsub v0.8b, v1.8b, v2.8b",
+    "sqsub v0.4h, v1.4h, v2.4h",   "sqadd v0.4s, v1.4s, v2.4s",    "cmeq v0.8h, v1.8h, #0",        "cmge v0.16b, v1.16b, #0",
+    "cmgt v0.4s, v1.4s, #0",       "cmle v0.2d, v1.2d, #0",        "cmlt v0.8b, v1.8b, #0",        "rev16 v0.16b, v1.16b",
+    "rev32 v0.8h, v1.8h",          "rev64 v0.4s, v1.4s",           "rev64 v0.8b, v1.8b",           "urhadd v0.16b, v1.16b, v2.16b",
+    "urhadd v0.4h, v1.4h, v2.4h",  "uaddlp v0.8h, v1.16b",         "saddlp v0.2s, v1.4h",          "uadalp v0.4s, v1.8h",
+    "sadalp v0.4h, v1.8b",         "dup v0.16b, w0",               "dup v0.2d, x0",                "dup v0.4h, w0",
+    "umov w0, v1.b[5]",            "umov w0, v1.h[6]",             "mov w0, v1.s[3]",              "mov x0, v1.d[1]",
+    "smov x0, v1.h[3]",            "smov w0, v1.b[9]",             "smov x0, v1.s[2]",             "mov v0.s[3], w0",
+    "mov v0.b[7], w0",             "mov v0.d[1], x0",              "mov v0.d[1], v1.d[0]",         "mov v0.b[7], v1.b[13]",
+    "mov v0.h[2], v1.h[6]",        "mov d0, v1.d[1]",              "mov s0, v1.s[2]",              "mov b0, v1.b[3]",
+    "mov h0, v1.h[5]",
+};
+
+const sweep_inputs = blk: {
+    @setEvalBranchQuota(100_000);
+    var all: [sweep_rounds]In = undefined;
+    for (&all, 0..) |*in_, r| in_.* = operands(r);
+    break :blk all;
+};
+
+fn sweep(r: usize) u64 {
+    const in_ = sweep_inputs[r];
+    setFpcr(fpcrOf(r));
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (sweep_insns) |text| {
+        const out = run(text, &in_);
+        for ([_]u64{ @truncate(out.v0), @truncate(out.v0 >> 64), out.fpsr, out.nzcv, out.x0 }) |v|
+            h = (h ^ v) *% 0x100_0000_01b3;
+    }
+    return h;
+}
+
+/// Splats a single (or double) precision value to all lanes.
+fn s4(v: u32) u128 {
+    return @as(u128, v) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+}
+
+fn d2(v: u64) u128 {
+    return @as(u128, v) << 64 | v;
+}
+
+fn bitsOf(x: anytype) std.meta.Int(.unsigned, @bitSizeOf(@TypeOf(x))) {
+    return @bitCast(x);
+}
+
+/// Runs `text` often enough for the JIT to compile it (each call a new region run), then checks
+/// V0's low `bits` bits (or X0) and FPSR of the last run.
+fn expect(comptime text: []const u8, in_: In, comptime what: enum { v0, x0 }, comptime bits: u8, want: u128, want_fpsr: u64) void {
+    var out: Out = undefined;
+    for (0..64) |_| out = run(text, &in_);
+    const mask: u128 = comptime if (bits == 128) std.math.maxInt(u128) else (@as(u128, 1) << bits) - 1;
+    check(if (what == .v0) out.v0 & mask else @as(u128, out.x0), want);
+    check(out.fpsr, want_fpsr);
+}
+
+const ixc = 0x10;
+const qc = 0x800_0000;
+
+/// The JIT's inline FP: exact and inexact results at the boundaries of what it does inline, and
+/// what it leaves to the helper (overflow, underflow, NaNs, division by zero, another rounding
+/// mode), with the FPSR flags.
+fn fastPath() void {
+    setFpcr(0);
+    const one32: u32 = 0x3f80_0000;
+    const z: In = .{ .v1 = 0, .v2 = 0, .v0 = 0, .x0 = 0, .nzcv = 0 };
+    var in_ = z;
+    // Ties: 1 + 2^-24 rounds to even (1), (1 + 2^-23) + 2^-24 rounds up; both inexact.
+    in_.v1 = one32;
+    in_.v2 = 0x3380_0000;
+    expect("fadd s0, s1, s2", in_, .v0, 32, one32, ixc);
+    in_.v1 = 0x3f80_0001;
+    expect("fadd s0, s1, s2", in_, .v0, 32, 0x3f80_0002, ixc);
+    // Exact sums and products raise nothing; 1/3 is inexact.
+    in_.v1 = 0x3fc0_0000;
+    in_.v2 = 0x4000_0000;
+    expect("fmul s0, s1, s2", in_, .v0, 32, 0x4040_0000, 0);
+    expect("fadd s0, s1, s2", in_, .v0, 32, 0x4060_0000, 0);
+    in_.v1 = one32;
+    in_.v2 = 0x4040_0000;
+    expect("fdiv s0, s1, s2", in_, .v0, 32, 0x3eaa_aaab, ixc);
+    in_.v1 = d2(0x3ff0_0000_0000_0000);
+    in_.v2 = d2(0x4008_0000_0000_0000);
+    expect("fdiv v0.2d, v1.2d, v2.2d", in_, .v0, 128, d2(bitsOf(@as(f64, 1.0 / 3.0))), ixc);
+    expect("fdiv d0, d2, d1", in_, .v0, 64, 0x4008_0000_0000_0000, 0);
+    // Double precision products: exact, and inexact by one bit (Dekker's error).
+    in_.v1 = 0x3ff0_0000_0000_0001;
+    in_.v2 = 0x3ff0_0000_0000_0001;
+    expect("fmul d0, d1, d2", in_, .v0, 64, 0x3ff0_0000_0000_0002, ixc);
+    in_.v2 = 0x4000_0000_0000_0000;
+    expect("fmul d0, d1, d2", in_, .v0, 64, 0x4000_0000_0000_0001, 0);
+    // Square roots: exact and not.
+    in_.v1 = s4(0x4110_0000); // 9
+    expect("fsqrt v0.4s, v1.4s", in_, .v0, 128, s4(0x4040_0000), 0);
+    in_.v1 = 0x4000_0000_0000_0000; // 2
+    expect("fsqrt d0, d1", in_, .v0, 64, bitsOf(@as(f64, std.math.sqrt2)), ixc);
+    // Overflow and underflow (the helper).
+    in_.v1 = s4(0x7100_0000); // 2^99
+    in_.v2 = s4(0x7100_0000);
+    expect("fmul v0.4s, v1.4s, v2.4s", in_, .v0, 128, s4(0x7f80_0000), 0x14);
+    in_.v1 = 0x0e00_0000; // 2^-99
+    in_.v2 = 0x0e00_0000;
+    expect("fmul s0, s1, s2", in_, .v0, 32, 0, 0x18);
+    // A denormal result that is exact raises nothing; one that isn't underflows.
+    in_.v1 = 0x0080_0000; // the smallest normal
+    in_.v2 = 0x3f00_0000; // 0.5
+    expect("fmul s0, s1, s2", in_, .v0, 32, 0x0040_0000, 0);
+    in_.v1 = 0x0080_0001;
+    expect("fmul s0, s1, s2", in_, .v0, 32, 0x0040_0000, 0x18);
+    // Rounded up to the smallest normal: tiny before rounding, so underflow (UFC) too.
+    in_.v1 = 0x00ff_ffff;
+    expect("fmul s0, s1, s2", in_, .v0, 32, 0x0080_0000, 0x18);
+    // A NaN lane: the others are still computed, NaNs propagate; a signalling one is invalid.
+    in_.v1 = 0x7fc0_1234_4000_0000_3f80_0000_3f80_0000;
+    in_.v2 = s4(one32);
+    expect("fadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x7fc0_1234_4040_0000_4000_0000_4000_0000, 0);
+    in_.v1 = 0x7f80_0001_4000_0000_3f80_0000_3f80_0000;
+    expect("fadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x7fc0_0001_4040_0000_4000_0000_4000_0000, 0x01);
+    // A denormal lane in an exact sum.
+    in_.v1 = 0x0000_0001_4000_0000_3f80_0000_0000_0003;
+    in_.v2 = 0x0000_0001_0000_0000_0000_0000_0000_0001;
+    expect("fadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x0000_0002_4000_0000_3f80_0000_0000_0004, 0);
+    // Division by zero and invalid operations.
+    in_.v1 = one32;
+    in_.v2 = 0;
+    expect("fdiv s0, s1, s2", in_, .v0, 32, 0x7f80_0000, 0x02);
+    in_.v1 = 0xbf80_0000;
+    expect("fsqrt s0, s1", in_, .v0, 32, 0x7fc0_0000, 0x01);
+    // The single precision multiply-add near a tie (the double rounding case goes to the helper).
+    in_ = z;
+    in_.v1 = 0x3380_0001;
+    in_.v2 = 0x3f7f_fffe;
+    in_.v0 = one32;
+    expect("fmadd s0, s1, s2, s0", in_, .v0, 32, bitsOf(@mulAdd(f32, @bitCast(@as(u32, 0x3380_0001)), @bitCast(@as(u32, 0x3f7f_fffe)), 1)), ixc);
+    in_.v1 = s4(0x3fc0_0000);
+    in_.v2 = s4(0x4000_0000);
+    in_.v0 = s4(one32);
+    expect("fmla v0.4s, v1.4s, v2.4s", in_, .v0, 128, s4(0x4080_0000), 0);
+    // Conversions: inexact, exact, saturated.
+    in_ = z;
+    in_.v1 = 0xc020_0000; // -2.5
+    expect("fcvtzs x0, s1", in_, .x0, 64, @as(u64, @bitCast(@as(i64, -2))), ixc);
+    in_.v1 = 0x4340_0000_0000_0000; // 2^53
+    expect("fcvtzu x0, d1", in_, .x0, 64, 1 << 53, 0);
+    in_.v1 = 0x7e00_0000_0000_0000;
+    expect("fcvtzs w0, d1", in_, .x0, 64, 0x7fff_ffff, 0x01);
+    in_.x0 = 0x100_0001; // 2^24 + 1
+    expect("scvtf s0, x0", in_, .v0, 32, 0x4b80_0000, ixc);
+    expect("ucvtf d0, w0", in_, .v0, 64, bitsOf(@as(f64, 0x100_0001)), 0);
+    in_.x0 = 0x20_0000_0000_0001; // 2^53 + 1 (beyond the inline conversion)
+    expect("scvtf d0, x0", in_, .v0, 64, 0x4340_0000_0000_0000, ixc);
+    in_.v1 = s4(0x0100_0001);
+    expect("ucvtf v0.4s, v1.4s", in_, .v0, 128, s4(0x4b80_0000), ixc);
+    in_.v1 = 0x4000_0000_0000_0000_3ff8_0000_0000_0000;
+    expect("fcvt s0, d1", in_, .v0, 32, 0x3fc0_0000, 0);
+    in_.v1 = 0x3fb9_9999_9999_999a;
+    expect("fcvt s0, d1", in_, .v0, 32, 0x3dcc_cccd, ixc);
+    // Compares: NZCV, and unordered.
+    in_.v1 = 0x3ff0_0000_0000_0000;
+    in_.v2 = 0x4000_0000_0000_0000;
+    expect("fcmp d1, d2\n mrs x0, nzcv", in_, .x0, 64, 0x8000_0000, 0);
+    in_.v2 = 0x7ff8_0000_0000_0000;
+    expect("fcmpe d1, d2\n mrs x0, nzcv", in_, .x0, 64, 0x3000_0000, 0x01);
+    // Another rounding mode: the helper, with its own result.
+    setFpcr(1 << 22);
+    in_ = z;
+    in_.v1 = one32;
+    in_.v2 = 0x3380_0000;
+    expect("fadd s0, s1, s2", in_, .v0, 32, 0x3f80_0001, ixc);
+    setFpcr(0);
+    // FPSR is cumulative: an exact operation keeps the inexact flag.
+    expect("fadd s0, s1, s2\n fadd s3, s2, s2", in_, .v0, 32, one32, ixc);
+    // Saturation sets QC, and only then.
+    in_.v1 = s4(0xffff_0001);
+    in_.v2 = s4(0x0001_0001);
+    expect("uqadd v0.8h, v1.8h, v2.8h", in_, .v0, 128, s4(0xffff_0002), qc);
+    expect("sqadd v0.8h, v1.8h, v2.8h", in_, .v0, 128, s4(0x0000_0002), 0);
+    in_.v1 = s4(0x7f7f_7f80);
+    in_.v2 = s4(0x0101_7f80);
+    expect("sqadd v0.8b, v1.8b, v2.8b", in_, .v0, 128, 0x7f7f_7f80_7f7f_7f80, qc);
+    expect("uqsub v0.16b, v1.16b, v2.16b", in_, .v0, 128, s4(0x7e7e_0000), 0);
+    expect("uqsub v0.16b, v2.16b, v1.16b", in_, .v0, 128, 0, qc);
+    in_.v1 = s4(0x0001_0001);
+    expect("uqsub v0.8h, v2.8h, v1.8h", in_, .v0, 128, s4(0x0100_7f7f), 0);
+    // The destination one of the operands.
+    expect("uqsub v1.16b, v1.16b, v2.16b\n mov v0.16b, v1.16b", in_, .v0, 128, 0, qc);
+    expect("sqadd v2.8h, v1.8h, v2.8h\n mov v0.16b, v2.16b", in_, .v0, 128, s4(0x0102_7f81), 0);
 }

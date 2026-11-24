@@ -1,19 +1,28 @@
 //! AdvSIMD instructions that the JIT emits as wasm SIMD (simd128) instead of calling the
-//! engine's helper: the integer and bitwise vector instructions that map exactly onto a wasm
-//! operation, on V registers in `state.v` (they never live in locals). Everything here leaves
-//! FPSR alone (no saturation, no FP), and cpu/a64/simd.zig stays the reference: check mode
-//! compares the two.
+//! engine's helper: the integer, bitwise and data movement instructions that map exactly onto a
+//! few wasm operations, on V registers in `state.v` (they never live in locals). FP arithmetic
+//! is jit/emit_fp.zig. cpu/a64/simd.zig stays the reference: check mode compares the two.
 //!
-//! A 64-bit vector (Q = 0) is computed on the whole register and then has its upper half
-//! cleared, which is what the architecture does to the destination.
+//! Each instruction becomes a `Program`: a short sequence of wasm stack operations that computes
+//! the new value of Vd (stored with the bits the instruction clears cleared: the upper half for
+//! 64-bit vectors, everything above the element for scalars), or the general-purpose result.
+//! Saturating additions and subtractions also raise FPSR.QC if any lane saturated, which they
+//! find by comparing with the wrapping result.
 
 const std = @import("std");
 const emit = @import("emit.zig");
+const emit_fp = @import("emit_fp.zig");
+const ir = @import("../ir/ir.zig");
 const simd = @import("../cpu/a64/simd.zig");
-const State = @import("../cpu/state.zig").State;
+const fp = @import("../cpu/fp.zig");
+const state_mod = @import("../cpu/state.zig");
+const State = state_mod.State;
+const Reg = state_mod.Reg;
 
 const Writer = emit.Writer;
-const state_v = @offsetOf(State, "v");
+pub const state_v = @offsetOf(State, "v");
+pub const state_fpcr = @offsetOf(State, "regs") + 8 * @as(u32, @intFromEnum(Reg.fpcr));
+pub const state_fpsr = @offsetOf(State, "regs") + 8 * @as(u32, @intFromEnum(Reg.fpsr));
 
 /// Opcodes after the 0xfd prefix (validate.zig knows their types).
 pub const Op = enum(u32) {
@@ -26,57 +35,115 @@ pub const Op = enum(u32) {
     i16x8_splat = 0x10,
     i32x4_splat = 0x11,
     i64x2_splat = 0x12,
+    i8x16_extract_lane_s = 0x15,
     i8x16_extract_lane_u = 0x16,
+    i8x16_replace_lane = 0x17,
+    i16x8_extract_lane_s = 0x18,
     i16x8_extract_lane_u = 0x19,
+    i16x8_replace_lane = 0x1a,
     i32x4_extract_lane = 0x1b,
+    i32x4_replace_lane = 0x1c,
     i64x2_extract_lane = 0x1d,
+    i64x2_replace_lane = 0x1e,
     i8x16_eq = 0x23,
+    i8x16_ne = 0x24,
+    i8x16_lt_s = 0x25,
     i8x16_gt_s = 0x27,
     i8x16_gt_u = 0x28,
+    i8x16_le_s = 0x29,
     i8x16_ge_s = 0x2b,
     i8x16_ge_u = 0x2c,
     i16x8_eq = 0x2d,
+    i16x8_ne = 0x2e,
+    i16x8_lt_s = 0x2f,
     i16x8_gt_s = 0x31,
     i16x8_gt_u = 0x32,
+    i16x8_le_s = 0x33,
     i16x8_ge_s = 0x35,
     i16x8_ge_u = 0x36,
     i32x4_eq = 0x37,
+    i32x4_ne = 0x38,
+    i32x4_lt_s = 0x39,
     i32x4_gt_s = 0x3b,
     i32x4_gt_u = 0x3c,
+    i32x4_le_s = 0x3d,
     i32x4_ge_s = 0x3f,
     i32x4_ge_u = 0x40,
+    f32x4_eq = 0x41,
+    f32x4_ne = 0x42,
+    f32x4_lt = 0x43,
+    f32x4_gt = 0x44,
+    f32x4_le = 0x45,
+    f32x4_ge = 0x46,
+    f64x2_eq = 0x47,
+    f64x2_ne = 0x48,
+    f64x2_lt = 0x49,
+    f64x2_gt = 0x4a,
+    f64x2_le = 0x4b,
+    f64x2_ge = 0x4c,
     v128_not = 0x4d,
     v128_and = 0x4e,
     v128_andnot = 0x4f,
     v128_or = 0x50,
     v128_xor = 0x51,
     v128_bitselect = 0x52,
+    v128_any_true = 0x53,
+    f32x4_demote_f64x2_zero = 0x5e,
+    f64x2_promote_low_f32x4 = 0x5f,
     i8x16_abs = 0x60,
     i8x16_neg = 0x61,
     i8x16_popcnt = 0x62,
+    f32x4_trunc = 0x69,
     i8x16_shl = 0x6b,
     i8x16_shr_s = 0x6c,
     i8x16_shr_u = 0x6d,
     i8x16_add = 0x6e,
+    i8x16_add_sat_s = 0x6f,
+    i8x16_add_sat_u = 0x70,
     i8x16_sub = 0x71,
+    i8x16_sub_sat_s = 0x72,
+    i8x16_sub_sat_u = 0x73,
     i8x16_min_s = 0x76,
     i8x16_min_u = 0x77,
     i8x16_max_s = 0x78,
     i8x16_max_u = 0x79,
+    f64x2_trunc = 0x7a,
+    i8x16_avgr_u = 0x7b,
+    i16x8_extadd_pairwise_i8x16_s = 0x7c,
+    i16x8_extadd_pairwise_i8x16_u = 0x7d,
+    i32x4_extadd_pairwise_i16x8_s = 0x7e,
+    i32x4_extadd_pairwise_i16x8_u = 0x7f,
     i16x8_abs = 0x80,
     i16x8_neg = 0x81,
+    i16x8_extend_low_i8x16_s = 0x87,
+    i16x8_extend_high_i8x16_s = 0x88,
+    i16x8_extend_low_i8x16_u = 0x89,
+    i16x8_extend_high_i8x16_u = 0x8a,
     i16x8_shl = 0x8b,
     i16x8_shr_s = 0x8c,
     i16x8_shr_u = 0x8d,
     i16x8_add = 0x8e,
+    i16x8_add_sat_s = 0x8f,
+    i16x8_add_sat_u = 0x90,
     i16x8_sub = 0x91,
+    i16x8_sub_sat_s = 0x92,
+    i16x8_sub_sat_u = 0x93,
     i16x8_mul = 0x95,
     i16x8_min_s = 0x96,
     i16x8_min_u = 0x97,
     i16x8_max_s = 0x98,
     i16x8_max_u = 0x99,
+    i16x8_avgr_u = 0x9b,
+    i16x8_extmul_low_i8x16_s = 0x9c,
+    i16x8_extmul_high_i8x16_s = 0x9d,
+    i16x8_extmul_low_i8x16_u = 0x9e,
+    i16x8_extmul_high_i8x16_u = 0x9f,
     i32x4_abs = 0xa0,
     i32x4_neg = 0xa1,
+    i32x4_extend_low_i16x8_s = 0xa7,
+    i32x4_extend_high_i16x8_s = 0xa8,
+    i32x4_extend_low_i16x8_u = 0xa9,
+    i32x4_extend_high_i16x8_u = 0xaa,
     i32x4_shl = 0xab,
     i32x4_shr_s = 0xac,
     i32x4_shr_u = 0xad,
@@ -87,16 +154,58 @@ pub const Op = enum(u32) {
     i32x4_min_u = 0xb7,
     i32x4_max_s = 0xb8,
     i32x4_max_u = 0xb9,
+    i32x4_extmul_low_i16x8_s = 0xbc,
+    i32x4_extmul_high_i16x8_s = 0xbd,
+    i32x4_extmul_low_i16x8_u = 0xbe,
+    i32x4_extmul_high_i16x8_u = 0xbf,
     i64x2_abs = 0xc0,
     i64x2_neg = 0xc1,
+    i64x2_extend_low_i32x4_s = 0xc7,
+    i64x2_extend_high_i32x4_s = 0xc8,
+    i64x2_extend_low_i32x4_u = 0xc9,
+    i64x2_extend_high_i32x4_u = 0xca,
     i64x2_shl = 0xcb,
     i64x2_shr_s = 0xcc,
     i64x2_shr_u = 0xcd,
     i64x2_add = 0xce,
     i64x2_sub = 0xd1,
+    i64x2_mul = 0xd5,
     i64x2_eq = 0xd6,
+    i64x2_ne = 0xd7,
+    i64x2_lt_s = 0xd8,
     i64x2_gt_s = 0xd9,
+    i64x2_le_s = 0xda,
     i64x2_ge_s = 0xdb,
+    i64x2_extmul_low_i32x4_s = 0xdc,
+    i64x2_extmul_high_i32x4_s = 0xdd,
+    i64x2_extmul_low_i32x4_u = 0xde,
+    i64x2_extmul_high_i32x4_u = 0xdf,
+    f32x4_abs = 0xe0,
+    f32x4_neg = 0xe1,
+    f32x4_sqrt = 0xe3,
+    f32x4_add = 0xe4,
+    f32x4_sub = 0xe5,
+    f32x4_mul = 0xe6,
+    f32x4_div = 0xe7,
+    f32x4_min = 0xe8,
+    f32x4_max = 0xe9,
+    f64x2_abs = 0xec,
+    f64x2_neg = 0xed,
+    f64x2_sqrt = 0xef,
+    f64x2_add = 0xf0,
+    f64x2_sub = 0xf1,
+    f64x2_mul = 0xf2,
+    f64x2_div = 0xf3,
+    f64x2_min = 0xf4,
+    f64x2_max = 0xf5,
+    i32x4_trunc_sat_f32x4_s = 0xf8,
+    i32x4_trunc_sat_f32x4_u = 0xf9,
+    f32x4_convert_i32x4_s = 0xfa,
+    f32x4_convert_i32x4_u = 0xfb,
+    i32x4_trunc_sat_f64x2_s_zero = 0xfc,
+    i32x4_trunc_sat_f64x2_u_zero = 0xfd,
+    f64x2_convert_low_i32x4_s = 0xfe,
+    f64x2_convert_low_i32x4_u = 0xff,
     _,
 };
 
@@ -107,10 +216,13 @@ const add: Sized = .{ .i8x16_add, .i16x8_add, .i32x4_add, .i64x2_add };
 const sub: Sized = .{ .i8x16_sub, .i16x8_sub, .i32x4_sub, .i64x2_sub };
 const mul: Sized = .{ null, .i16x8_mul, .i32x4_mul, null };
 const eq: Sized = .{ .i8x16_eq, .i16x8_eq, .i32x4_eq, .i64x2_eq };
+const ne: Sized = .{ .i8x16_ne, .i16x8_ne, .i32x4_ne, .i64x2_ne };
 const gt_s: Sized = .{ .i8x16_gt_s, .i16x8_gt_s, .i32x4_gt_s, .i64x2_gt_s };
 const gt_u: Sized = .{ .i8x16_gt_u, .i16x8_gt_u, .i32x4_gt_u, null };
 const ge_s: Sized = .{ .i8x16_ge_s, .i16x8_ge_s, .i32x4_ge_s, .i64x2_ge_s };
 const ge_u: Sized = .{ .i8x16_ge_u, .i16x8_ge_u, .i32x4_ge_u, null };
+const lt_s: Sized = .{ .i8x16_lt_s, .i16x8_lt_s, .i32x4_lt_s, .i64x2_lt_s };
+const le_s: Sized = .{ .i8x16_le_s, .i16x8_le_s, .i32x4_le_s, .i64x2_le_s };
 const max_s: Sized = .{ .i8x16_max_s, .i16x8_max_s, .i32x4_max_s, null };
 const max_u: Sized = .{ .i8x16_max_u, .i16x8_max_u, .i32x4_max_u, null };
 const min_s: Sized = .{ .i8x16_min_s, .i16x8_min_s, .i32x4_min_s, null };
@@ -120,124 +232,266 @@ const neg: Sized = .{ .i8x16_neg, .i16x8_neg, .i32x4_neg, .i64x2_neg };
 const shl: Sized = .{ .i8x16_shl, .i16x8_shl, .i32x4_shl, .i64x2_shl };
 const shr_s: Sized = .{ .i8x16_shr_s, .i16x8_shr_s, .i32x4_shr_s, .i64x2_shr_s };
 const shr_u: Sized = .{ .i8x16_shr_u, .i16x8_shr_u, .i32x4_shr_u, .i64x2_shr_u };
+const add_sat_s: Sized = .{ .i8x16_add_sat_s, .i16x8_add_sat_s, null, null };
+const add_sat_u: Sized = .{ .i8x16_add_sat_u, .i16x8_add_sat_u, null, null };
+const sub_sat_s: Sized = .{ .i8x16_sub_sat_s, .i16x8_sub_sat_s, null, null };
+const sub_sat_u: Sized = .{ .i8x16_sub_sat_u, .i16x8_sub_sat_u, null, null };
+const avgr_u: Sized = .{ .i8x16_avgr_u, .i16x8_avgr_u, null, null };
 const splat: [4]Op = .{ .i8x16_splat, .i16x8_splat, .i32x4_splat, .i64x2_splat };
-const extract: [4]Op = .{ .i8x16_extract_lane_u, .i16x8_extract_lane_u, .i32x4_extract_lane, .i64x2_extract_lane };
+const extract_u: [4]Op = .{ .i8x16_extract_lane_u, .i16x8_extract_lane_u, .i32x4_extract_lane, .i64x2_extract_lane };
+const replace: [4]Op = .{ .i8x16_replace_lane, .i16x8_replace_lane, .i32x4_replace_lane, .i64x2_replace_lane };
+// Widening, by the narrow element size (8, 16, 32 bits).
+const extend_low_s: [3]Op = .{ .i16x8_extend_low_i8x16_s, .i32x4_extend_low_i16x8_s, .i64x2_extend_low_i32x4_s };
+const extend_high_s: [3]Op = .{ .i16x8_extend_high_i8x16_s, .i32x4_extend_high_i16x8_s, .i64x2_extend_high_i32x4_s };
+const extend_low_u: [3]Op = .{ .i16x8_extend_low_i8x16_u, .i32x4_extend_low_i16x8_u, .i64x2_extend_low_i32x4_u };
+const extend_high_u: [3]Op = .{ .i16x8_extend_high_i8x16_u, .i32x4_extend_high_i16x8_u, .i64x2_extend_high_i32x4_u };
+const extmul_low_s: [3]Op = .{ .i16x8_extmul_low_i8x16_s, .i32x4_extmul_low_i16x8_s, .i64x2_extmul_low_i32x4_s };
+const extmul_high_s: [3]Op = .{ .i16x8_extmul_high_i8x16_s, .i32x4_extmul_high_i16x8_s, .i64x2_extmul_high_i32x4_s };
+const extmul_low_u: [3]Op = .{ .i16x8_extmul_low_i8x16_u, .i32x4_extmul_low_i16x8_u, .i64x2_extmul_low_i32x4_u };
+const extmul_high_u: [3]Op = .{ .i16x8_extmul_high_i8x16_u, .i32x4_extmul_high_i16x8_u, .i64x2_extmul_high_i32x4_u };
 
-/// What an inlined instruction computes (into Vd).
-const Plan = union(enum) {
-    /// op(Vn, Vm)
-    binary: struct { op: Op, n: u5, m: u5 },
-    /// op(Vn, ~Vm) for ORN, as `binary` but with Vm inverted.
-    or_not: struct { n: u5, m: u5 },
-    /// bitselect(Va, Vb, Vc): Va where Vc has ones, Vb elsewhere.
-    select: struct { a: u5, b: u5, c: u5 },
-    /// op(Vn)
-    unary: struct { op: Op, n: u5 },
-    /// op(Vn, amount) for the shifts by immediate.
-    shift: struct { op: Op, n: u5, amount: u32 },
-    constant: u128,
-    /// Vd | c (ORR immediate) or Vd & c (BIC immediate, c inverted).
-    with_constant: struct { op: Op, c: u128 },
-    /// Bytes of Vn:Vm (shuffle lane indices 0–31).
-    shuffle: struct { n: u5, m: u5, lanes: [16]u8 },
-    /// TBL with one table register.
-    swizzle: struct { n: u5, m: u5 },
-    /// DUP (element): lane `index` of Vn in every lane.
-    dup: struct { n: u5, size: u2, index: u32 },
-};
+/// The most bytes the inline code of one instruction takes (tested in jit/emit_fp.zig).
+pub const max_inline_bytes = 2048;
 
-/// Emits `insn` as wasm SIMD on the V registers of the state in local `l_state`, if it is one
-/// of the instructions done here; returns false (having emitted nothing) otherwise.
-pub fn emitInline(w: *Writer, l_state: u32, insn: u32) bool {
-    const plan = planOf(insn) orelse return false;
-    const q = insn >> 30 & 1 == 1;
-    const d: u5 = @truncate(insn);
-    w.local(.local_get, l_state);
-    switch (plan) {
-        .binary => |b| {
-            load(w, l_state, b.n);
-            load(w, l_state, b.m);
-            op(w, b.op);
-        },
-        .or_not => |b| {
-            load(w, l_state, b.n);
-            load(w, l_state, b.m);
-            op(w, .v128_not);
-            op(w, .v128_or);
-        },
-        .select => |s| {
-            load(w, l_state, s.a);
-            load(w, l_state, s.b);
-            load(w, l_state, s.c);
-            op(w, .v128_bitselect);
-        },
-        .unary => |u| {
-            load(w, l_state, u.n);
-            op(w, u.op);
-        },
-        .shift => |s| {
-            load(w, l_state, s.n);
-            w.i32Const(s.amount);
-            op(w, s.op);
-        },
-        .constant => |c| constant(w, c),
-        .with_constant => |c| {
-            load(w, l_state, d);
-            constant(w, c.c);
-            op(w, c.op);
-        },
-        .shuffle => |s| {
-            load(w, l_state, s.n);
-            load(w, l_state, s.m);
-            op(w, .i8x16_shuffle);
-            w.bytes(&s.lanes);
-        },
-        .swizzle => |s| {
-            load(w, l_state, s.n);
-            load(w, l_state, s.m);
-            op(w, .i8x16_swizzle);
-        },
-        .dup => |s| {
-            load(w, l_state, s.n);
-            op(w, extract[s.size]);
-            w.byte(@intCast(s.index));
-            op(w, splat[s.size]);
-        },
-    }
-    if (!q) {
-        constant(w, std.math.maxInt(u64));
-        op(w, .v128_and);
-    }
-    op(w, .v128_store);
-    w.byte(4);
-    w.uleb(state_v + 16 * @as(u64, d));
-    return true;
+const all: u128 = std.math.maxInt(u128);
+const low64: u128 = std.math.maxInt(u64);
+
+/// The low `bits` bits.
+pub fn lowBits(bits: u32) u128 {
+    return if (bits >= 128) all else (@as(u128, 1) << @intCast(bits)) - 1;
 }
 
-fn op(w: *Writer, o: Op) void {
+/// The bits of Vd that a vector instruction keeps: all, or the low half for Q = 0.
+fn keepOf(q: bool) u128 {
+    return if (q) all else low64;
+}
+
+/// `v` in every lane of `esize` bits.
+pub fn replicate(v: u64, esize: u32) u128 {
+    var r: u128 = 0;
+    var i: u32 = 0;
+    while (i < 128) : (i += esize) r |= @as(u128, v & @as(u64, @truncate(lowBits(esize)))) << @intCast(i);
+    return r;
+}
+
+const Step = union(enum) {
+    /// Pushes V register n.
+    reg: u5,
+    /// Pushes / sets (keeping it on the stack) v128 scratch local i.
+    get: u8,
+    tee: u8,
+    op: Op,
+    /// An extract or replace lane instruction and its lane.
+    lane: struct { op: Op, index: u8 },
+    /// i8x16.shuffle of the two vectors on the stack.
+    shuffle: [16]u8,
+    constant: u128,
+    /// i32.const, i64.const.
+    imm32: u32,
+    imm64: u64,
+    /// A plain wasm instruction.
+    wasm: emit.Op,
+    /// Pushes the general-purpose operand (an i64), as an i32 if `wrap`.
+    gpr: bool,
+};
+
+const max_steps = 24;
+
+const Program = struct {
+    steps: [max_steps]Step = undefined,
+    len: u8 = 0,
+    out: Out,
+    /// Saturating instructions: QC is raised if `wrap` (the wrapping operation of Vn and Vm)
+    /// differs from the result in a lane (`ne`).
+    qc: ?struct { wrap: Op, ne: Op, n: u5, m: u5 } = null,
+
+    const Out = union(enum) {
+        /// The result goes to Vd, its bits outside the mask cleared.
+        v: u128,
+        /// The result is the general-purpose value (an i64).
+        gpr,
+    };
+
+    fn init(keep: u128) Program {
+        return .{ .out = .{ .v = keep } };
+    }
+
+    fn step(p: *Program, s: Step) void {
+        p.steps[p.len] = s;
+        p.len += 1;
+    }
+
+    fn reg(p: *Program, n: u5) void {
+        p.step(.{ .reg = n });
+    }
+
+    fn op(p: *Program, o: Op) void {
+        p.step(.{ .op = o });
+    }
+
+    fn lane(p: *Program, o: Op, index: u32) void {
+        p.step(.{ .lane = .{ .op = o, .index = @intCast(index) } });
+    }
+
+    fn shuffle(p: *Program, lanes: [16]u8) void {
+        p.step(.{ .shuffle = lanes });
+    }
+
+    fn constant(p: *Program, c: u128) void {
+        p.step(.{ .constant = c });
+    }
+
+    fn imm32(p: *Program, v: u32) void {
+        p.step(.{ .imm32 = v });
+    }
+
+    fn imm64(p: *Program, v: u64) void {
+        p.step(.{ .imm64 = v });
+    }
+
+    fn wasm(p: *Program, o: emit.Op) void {
+        p.step(.{ .wasm = o });
+    }
+
+    fn gpr(p: *Program, wrap: bool) void {
+        p.step(.{ .gpr = wrap });
+    }
+};
+
+/// Emits `simd` op `k`: inline wasm where this file or jit/emit_fp.zig knows the instruction,
+/// else a call of the engine's helper.
+pub fn emitOp(f: anytype, k: ir.Ref, o: ir.Simd) void {
+    // Inline code is larger than a call (up to `max_inline_bytes` an instruction): only in the
+    // first half of the module's buffer, so that a region of FP code still fits.
+    if (simd.isDataProcessing(o.insn) and f.w.len + max_inline_bytes < f.w.buf.len / 2) {
+        if (emit_fp.emitInline(f, k, o)) return;
+        if (programOf(o.insn)) |p| return run(f, k, o, &p);
+    }
+    f.helper(o);
+    f.result(k);
+}
+
+fn run(f: anytype, k: ir.Ref, o: ir.Simd, p: *const Program) void {
+    const w: *Writer = f.w;
+    switch (p.out) {
+        .gpr => {
+            steps(f, o, p);
+            f.result(k);
+        },
+        .v => |keep| {
+            const d: u5 = @truncate(o.insn);
+            const result = f.vlocal(emit.n_vscratch - 1);
+            if (p.qc) |qc| {
+                // The result first: Vd may be Vn or Vm, which the QC check reads.
+                steps(f, o, p);
+                w.local(.local_set, result);
+                // FPSR |= any lane differs from the wrapping result << 27.
+                w.local(.local_get, emit.state_local);
+                loadFpsr(w);
+                w.local(.local_get, result);
+                loadV(w, qc.n);
+                loadV(w, qc.m);
+                op(w, qc.wrap);
+                op(w, qc.ne);
+                if (keep != all) {
+                    constant(w, keep);
+                    op(w, .v128_and);
+                }
+                op(w, .v128_any_true);
+                w.op(.i64_extend_i32_u);
+                w.i64Const(27);
+                w.op(.i64_shl);
+                w.op(.i64_or);
+                storeFpsr(w);
+                w.local(.local_get, emit.state_local);
+                w.local(.local_get, result);
+            } else {
+                w.local(.local_get, emit.state_local);
+                steps(f, o, p);
+            }
+            if (keep != all) {
+                constant(w, keep);
+                op(w, .v128_and);
+            }
+            storeV(w, d);
+            f.noResult(k);
+        },
+    }
+}
+
+fn steps(f: anytype, o: ir.Simd, p: *const Program) void {
+    const w: *Writer = f.w;
+    for (p.steps[0..p.len]) |s| switch (s) {
+        .reg => |n| loadV(w, n),
+        .get => |i| w.local(.local_get, f.vlocal(i)),
+        .tee => |i| w.local(.local_tee, f.vlocal(i)),
+        .op => |x| op(w, x),
+        .lane => |l| {
+            op(w, l.op);
+            w.byte(l.index);
+        },
+        .shuffle => |lanes| {
+            op(w, .i8x16_shuffle);
+            w.bytes(&lanes);
+        },
+        .constant => |c| constant(w, c),
+        .imm32 => |v| w.i32Const(v),
+        .imm64 => |v| w.i64Const(v),
+        .wasm => |x| w.op(x),
+        .gpr => |wrap| {
+            f.push(o.a);
+            if (wrap) w.op(.i32_wrap_i64);
+        },
+    };
+}
+
+pub fn op(w: *Writer, o: Op) void {
     w.op(.simd);
     w.uleb(@intFromEnum(o));
 }
 
-fn load(w: *Writer, l_state: u32, n: u5) void {
-    w.local(.local_get, l_state);
+/// Pushes Vn (the state local must not be on top: it is pushed here).
+pub fn loadV(w: *Writer, n: u5) void {
+    w.local(.local_get, emit.state_local);
     op(w, .v128_load);
     w.byte(4);
     w.uleb(state_v + 16 * @as(u64, n));
 }
 
-fn constant(w: *Writer, c: u128) void {
+/// Stores the v128 on top into Vd (the state local is below it).
+pub fn storeV(w: *Writer, d: u5) void {
+    op(w, .v128_store);
+    w.byte(4);
+    w.uleb(state_v + 16 * @as(u64, d));
+}
+
+pub fn loadFpsr(w: *Writer) void {
+    w.local(.local_get, emit.state_local);
+    w.mem(.i64_load, 3, state_fpsr);
+}
+
+/// Stores the i64 on top into FPSR (the state local is below it).
+pub fn storeFpsr(w: *Writer) void {
+    w.mem(.i64_store, 3, state_fpsr);
+}
+
+pub fn constant(w: *Writer, c: u128) void {
     op(w, .v128_const);
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, c, .little);
     w.bytes(&bytes);
 }
 
-/// How to emit `insn`, or null if it isn't inlined. Only encodings `simd.classify` accepts
-/// reach here.
-fn planOf(insn: u32) ?Plan {
-    // Vector forms only: bit 31 = 0, bit 28 = 0, op0 = x111.
-    if (insn >> 31 != 0 or insn >> 25 & 0xf != 0b0111) return null;
+/// The program that computes `insn`, or null if it isn't inlined. Only encodings
+/// `simd.classify` accepts reach here.
+fn programOf(insn: u32) ?Program {
+    // AdvSIMD only: bit 31 = 0, op0 = x111; bit 28 set is the scalar forms (bit 30 set; scalar
+    // FP otherwise, jit/emit_fp.zig).
+    if (insn >> 31 != 0 or insn >> 25 & 7 != 0b111) return null;
+    if (insn >> 28 & 1 == 1) {
+        if (insn >> 30 & 1 == 0) return null;
+        return scalarCopy(insn);
+    }
     const q = insn >> 30 & 1 == 1;
     const u = insn >> 29 & 1 == 1;
     const size: u2 = @truncate(insn >> 22);
@@ -245,20 +499,15 @@ fn planOf(insn: u32) ?Plan {
     const m: u5 = @truncate(insn >> 16);
     const d: u5 = @truncate(insn);
     if (insn >> 24 & 1 == 1) {
-        if (insn >> 10 & 1 == 0 or insn >> 23 & 1 == 1) return null; // by element
+        if (insn >> 10 & 1 == 0) return indexed(insn, q, u, size, n, d);
+        if (insn >> 23 & 1 == 1) return null;
         if (insn >> 19 & 0xf == 0) return modifiedImmediate(insn);
         return shiftImmediate(insn);
     }
     if (insn >> 21 & 1 == 0) {
         if (insn >> 15 & 1 == 1) return null;
-        if (insn >> 21 & 7 == 0 and insn >> 10 & 1 == 1) {
-            // DUP (element): op = 0, imm4 = 0000.
-            if (u or insn >> 11 & 0xf != 0) return null;
-            const imm5 = insn >> 16 & 0x1f;
-            if (imm5 & 0xf == 0) return null;
-            const es: u2 = @intCast(@ctz(imm5));
-            return .{ .dup = .{ .n = n, .size = es, .index = imm5 >> (@as(u5, es) + 1) } };
-        }
+        if (insn >> 21 & 7 == 0 and insn >> 10 & 1 == 1) return copy(insn, q, n, d);
+        var p: Program = .init(keepOf(q));
         if (u) {
             if (insn >> 22 & 3 != 0 or insn >> 10 & 1 != 0) return null;
             // EXT: bytes imm4.. of Vn:Vm (of the low halves if Q = 0).
@@ -268,60 +517,432 @@ fn planOf(insn: u32) ?Plan {
                 const j: u32 = imm4 + @as(u32, @intCast(k));
                 l.* = if (q) @intCast(j) else if (j < 8) @intCast(j) else @intCast(j - 8 + 16);
             }
-            return .{ .shuffle = .{ .n = n, .m = m, .lanes = lanes } };
+            p.reg(n);
+            p.reg(m);
+            p.shuffle(lanes);
+            return p;
         }
         if (insn >> 10 & 3 == 0 and insn >> 22 & 3 == 0) {
             // TBL with one register (len = 0, op = 0).
             if (insn >> 12 & 0xf != 0) return null;
-            return .{ .swizzle = .{ .n = n, .m = m } };
+            p.reg(n);
+            p.reg(m);
+            p.op(.i8x16_swizzle);
+            return p;
         }
         if (insn >> 10 & 3 == 0b10) return permute(insn, q, size, n, m);
         return null;
     }
-    if (insn >> 10 & 1 == 1) {
-        // Three same.
-        const opcode = insn >> 11 & 0x1f;
-        if (opcode == 0b00011) {
-            return switch (@as(u3, @intFromBool(u)) << 2 | size) {
-                0b000 => .{ .binary = .{ .op = .v128_and, .n = n, .m = m } },
-                0b001 => .{ .binary = .{ .op = .v128_andnot, .n = n, .m = m } },
-                0b010 => .{ .binary = .{ .op = .v128_or, .n = n, .m = m } },
-                0b011 => .{ .or_not = .{ .n = n, .m = m } },
-                0b100 => .{ .binary = .{ .op = .v128_xor, .n = n, .m = m } },
-                0b101 => .{ .select = .{ .a = n, .b = m, .c = d } }, // BSL
-                0b110 => .{ .select = .{ .a = n, .b = d, .c = m } }, // BIT
-                0b111 => .{ .select = .{ .a = d, .b = n, .c = m } }, // BIF
-            };
-        }
-        const table: Sized = switch (opcode) {
-            0b10000 => if (u) sub else add,
-            0b10001 => if (u) eq else return null, // CMEQ (CMTST isn't one wasm op)
-            0b00110 => if (u) gt_u else gt_s,
-            0b00111 => if (u) ge_u else ge_s,
-            0b01100 => if (u) max_u else max_s,
-            0b01101 => if (u) min_u else min_s,
-            0b10011 => if (u) return null else mul,
-            else => return null,
-        };
-        return .{ .binary = .{ .op = table[size] orelse return null, .n = n, .m = m } };
-    }
-    if (insn >> 10 & 3 == 0b10 and insn >> 17 & 0x1f == 0b10000) {
-        // Two-register miscellaneous.
-        const opcode = insn >> 12 & 0x1f;
-        const o: Op = switch (@as(u32, @intFromBool(u)) << 5 | opcode) {
-            0b0_00101 => if (size == 0) .i8x16_popcnt else return null, // CNT
-            0b1_00101 => if (size == 0) .v128_not else return null, // NOT
-            0b0_01011 => abs[size] orelse return null,
-            0b1_01011 => neg[size] orelse return null,
-            else => return null,
-        };
-        return .{ .unary = .{ .op = o, .n = n } };
-    }
+    if (insn >> 10 & 1 == 1) return threeSame(insn, q, u, size, n, m, d);
+    if (insn >> 10 & 3 == 0) return threeDifferent(insn, q, u, size, n, m, d);
+    if (insn >> 10 & 3 == 0b10 and insn >> 17 & 0x1f == 0b10000) return twoRegMisc(insn, q, u, size, n, d);
+    if (insn >> 10 & 3 == 0b10 and insn >> 17 & 0x1f == 0b11000) return acrossLanes(insn, q, u, size, n);
     return null;
 }
 
+fn threeSame(insn: u32, q: bool, u: bool, size: u2, n: u5, m: u5, d: u5) ?Program {
+    const opcode = insn >> 11 & 0x1f;
+    var p: Program = .init(keepOf(q));
+    switch (opcode) {
+        0b00011 => {
+            switch (@as(u3, @intFromBool(u)) << 2 | size) {
+                0b000 => binary(&p, .v128_and, n, m),
+                0b001 => binary(&p, .v128_andnot, n, m),
+                0b010 => binary(&p, .v128_or, n, m),
+                0b011 => { // ORN
+                    p.reg(n);
+                    p.reg(m);
+                    p.op(.v128_not);
+                    p.op(.v128_or);
+                },
+                0b100 => binary(&p, .v128_xor, n, m),
+                0b101 => select(&p, n, m, d), // BSL
+                0b110 => select(&p, n, d, m), // BIT
+                0b111 => select(&p, d, n, m), // BIF
+            }
+            return p;
+        },
+        // SQADD, UQADD, SQSUB, UQSUB: QC by comparison with the wrapping result.
+        0b00001, 0b00101 => {
+            const is_add = opcode == 0b00001;
+            const table = if (is_add) (if (u) add_sat_u else add_sat_s) else if (u) sub_sat_u else sub_sat_s;
+            binary(&p, table[size] orelse return null, n, m);
+            p.qc = .{ .wrap = (if (is_add) add else sub)[size].?, .ne = ne[size].?, .n = n, .m = m };
+            return p;
+        },
+        0b00010 => {
+            if (!u) return null; // SRHADD
+            binary(&p, avgr_u[size] orelse return null, n, m); // URHADD
+            return p;
+        },
+        0b10001 => {
+            if (u) {
+                binary(&p, eq[size].?, n, m); // CMEQ
+                return p;
+            }
+            // CMTST: (Vn & Vm) != 0.
+            p.reg(n);
+            p.reg(m);
+            p.op(.v128_and);
+            p.constant(0);
+            p.op(eq[size].?);
+            p.op(.v128_not);
+            return p;
+        },
+        // SABD, UABD, SABA, UABA: max - min (plus Vd).
+        0b01110, 0b01111 => {
+            const max = (if (u) max_u else max_s)[size] orelse return null;
+            const min = (if (u) min_u else min_s)[size] orelse return null;
+            if (opcode == 0b01111) p.reg(d);
+            binary(&p, max, n, m);
+            binary(&p, min, n, m);
+            p.op(sub[size].?);
+            if (opcode == 0b01111) p.op(add[size].?);
+            return p;
+        },
+        // MLA, MLS.
+        0b10010 => {
+            const mul_op = mul[size] orelse return null;
+            p.reg(d);
+            binary(&p, mul_op, n, m);
+            p.op((if (u) sub else add)[size].?);
+            return p;
+        },
+        // ADDP, SMAXP, UMAXP, SMINP, UMINP: the even elements of Vn:Vm against the odd ones.
+        0b10111, 0b10100, 0b10101 => {
+            const o: Op = switch (opcode) {
+                0b10111 => if (u) return null else add[size].?,
+                0b10100 => (if (u) max_u else max_s)[size] orelse return null,
+                else => (if (u) min_u else min_s)[size] orelse return null,
+            };
+            const evens, const odds = pairs(q, size);
+            p.reg(n);
+            p.reg(m);
+            p.shuffle(evens);
+            p.reg(n);
+            p.reg(m);
+            p.shuffle(odds);
+            p.op(o);
+            return p;
+        },
+        else => {},
+    }
+    const table: Sized = switch (opcode) {
+        0b10000 => if (u) sub else add,
+        0b00110 => if (u) gt_u else gt_s,
+        0b00111 => if (u) ge_u else ge_s,
+        0b01100 => if (u) max_u else max_s,
+        0b01101 => if (u) min_u else min_s,
+        0b10011 => if (u) return null else mul,
+        else => return null,
+    };
+    binary(&p, table[size] orelse return null, n, m);
+    return p;
+}
+
+fn binary(p: *Program, o: Op, n: u5, m: u5) void {
+    p.reg(n);
+    p.reg(m);
+    p.op(o);
+}
+
+/// bitselect(Va, Vb, Vc): Va where Vc has ones, Vb elsewhere.
+fn select(p: *Program, a: u5, b: u5, c: u5) void {
+    p.reg(a);
+    p.reg(b);
+    p.reg(c);
+    p.op(.v128_bitselect);
+}
+
+/// The shuffles of Vn:Vm that give the first and the second elements of the pairs of a
+/// pairwise operation: the pairs of Vn, then those of Vm (of the low halves for Q = 0).
+pub fn pairs(q: bool, size: u2) struct { [16]u8, [16]u8 } {
+    const eb = @as(u32, 1) << size;
+    const count = (if (q) @as(u32, 16) else 8) / eb;
+    var evens: [16]u8 = undefined;
+    var odds: [16]u8 = undefined;
+    for (0..16) |k| {
+        const b: u32 = @intCast(k);
+        const i = b / eb;
+        if (i >= count) {
+            evens[k] = 0;
+            odds[k] = 0;
+            continue;
+        }
+        const from_m: u32 = if (i < count / 2) 0 else 16;
+        const j = 2 * (i % (count / 2));
+        evens[k] = @intCast(from_m + j * eb + b % eb);
+        odds[k] = @intCast(from_m + (j + 1) * eb + b % eb);
+    }
+    return .{ evens, odds };
+}
+
+/// Long, wide and multiply-long forms: SADDL, UADDL, SADDW, UADDW, SSUBL, USUBL, SSUBW, USUBW,
+/// SMULL, UMULL, SMLAL, UMLAL, SMLSL, UMLSL (and their "2" forms on the upper halves).
+fn threeDifferent(insn: u32, q: bool, u: bool, size: u2, n: u5, m: u5, d: u5) ?Program {
+    if (size == 3) return null;
+    const ext = if (q) (if (u) extend_high_u else extend_high_s) else if (u) extend_low_u else extend_low_s;
+    const extmul = if (q) (if (u) extmul_high_u else extmul_high_s) else if (u) extmul_low_u else extmul_low_s;
+    const wide = @as(u2, size) + 1;
+    var p: Program = .init(all);
+    switch (insn >> 12 & 0xf) {
+        0b0000, 0b0010 => { // ADDL, SUBL
+            p.reg(n);
+            p.op(ext[size]);
+            p.reg(m);
+            p.op(ext[size]);
+            p.op((if (insn >> 12 & 2 == 0) add else sub)[wide].?);
+        },
+        0b0001, 0b0011 => { // ADDW, SUBW
+            p.reg(n);
+            p.reg(m);
+            p.op(ext[size]);
+            p.op((if (insn >> 12 & 2 == 0) add else sub)[wide].?);
+        },
+        0b1100 => binary(&p, extmul[size], n, m), // MULL
+        0b1000, 0b1010 => { // MLAL, MLSL
+            p.reg(d);
+            binary(&p, extmul[size], n, m);
+            p.op((if (insn >> 12 & 2 == 0) add else sub)[wide].?);
+        },
+        else => return null,
+    }
+    return p;
+}
+
+fn twoRegMisc(insn: u32, q: bool, u: bool, size: u2, n: u5, d: u5) ?Program {
+    const opcode = insn >> 12 & 0x1f;
+    var p: Program = .init(keepOf(q));
+    switch (@as(u32, @intFromBool(u)) << 5 | opcode) {
+        0b0_00101 => if (size == 0) unary(&p, .i8x16_popcnt, n) else return null, // CNT
+        0b1_00101 => if (size == 0) unary(&p, .v128_not, n) else return null, // NOT
+        0b0_01011 => unary(&p, abs[size].?, n),
+        0b1_01011 => unary(&p, neg[size].?, n),
+        // REV64, REV16, REV32: the elements reversed within each container.
+        0b0_00000, 0b0_00001, 0b1_00000 => {
+            const container: u32 = switch (@as(u32, @intFromBool(u)) << 5 | opcode) {
+                0b0_00000 => 8,
+                0b0_00001 => 2,
+                else => 4,
+            };
+            const eb = @as(u32, 1) << size;
+            const per = container / eb;
+            var lanes: [16]u8 = undefined;
+            for (&lanes, 0..) |*l, k| {
+                const b: u32 = @intCast(k);
+                const e = b / eb;
+                const base = e - e % per;
+                l.* = @intCast((base + per - 1 - e % per) * eb + b % eb);
+            }
+            p.reg(n);
+            p.reg(n);
+            p.shuffle(lanes);
+        },
+        // Compares with zero: CMGT, CMGE, CMEQ, CMLE, CMLT.
+        0b0_01000, 0b1_01000, 0b0_01001, 0b1_01001, 0b0_01010 => {
+            const table: Sized = switch (@as(u32, @intFromBool(u)) << 5 | opcode) {
+                0b0_01000 => gt_s,
+                0b1_01000 => ge_s,
+                0b0_01001 => eq,
+                0b1_01001 => le_s,
+                else => lt_s,
+            };
+            p.reg(n);
+            p.constant(0);
+            p.op(table[size].?);
+        },
+        // XTN, XTN2: the low halves of the wide elements, into the lower or upper half.
+        0b0_10010 => {
+            p.reg(n);
+            p.reg(d);
+            p.shuffle(narrowLanes(q, size));
+        },
+        // SADDLP, UADDLP, SADALP, UADALP (8 and 16 bits).
+        0b0_00010, 0b1_00010, 0b0_00110, 0b1_00110 => {
+            const pairwise: [2]Op = if (u)
+                .{ .i16x8_extadd_pairwise_i8x16_u, .i32x4_extadd_pairwise_i16x8_u }
+            else
+                .{ .i16x8_extadd_pairwise_i8x16_s, .i32x4_extadd_pairwise_i16x8_s };
+            if (size >= 2) return null;
+            const accumulate = opcode == 0b00110;
+            if (accumulate) p.reg(d);
+            unary(&p, pairwise[size], n);
+            if (accumulate) p.op(add[@as(u3, size) + 1].?);
+        },
+        else => return null,
+    }
+    return p;
+}
+
+fn unary(p: *Program, o: Op, n: u5) void {
+    p.reg(n);
+    p.op(o);
+}
+
+/// The shuffle of (Vn, Vd) for a narrowing instruction with `size` the narrow element size:
+/// the low parts of Vn's wide elements into the lower half, or for the "2" forms (Q) into the
+/// upper half with Vd's lower half kept.
+pub fn narrowLanes(q: bool, size: u2) [16]u8 {
+    const eb = @as(u32, 1) << size;
+    var lanes: [16]u8 = undefined;
+    for (&lanes, 0..) |*l, k| {
+        const b: u32 = @intCast(k);
+        if (q and b < 8) {
+            l.* = @intCast(16 + b);
+        } else {
+            const i = (b % 8) / eb;
+            l.* = @intCast(2 * eb * i + b % eb);
+        }
+    }
+    return lanes;
+}
+
+/// ADDV, SMAXV, UMAXV, SMINV, UMINV: halving reductions of the lanes, the result in lane 0.
+fn acrossLanes(insn: u32, q: bool, u: bool, size: u2, n: u5) ?Program {
+    const o: Op = switch (insn >> 12 & 0x1f) {
+        0b11011 => if (u) return null else add[size].?,
+        0b01010 => (if (u) max_u else max_s)[size] orelse return null,
+        0b11010 => (if (u) min_u else min_s)[size] orelse return null,
+        else => return null,
+    };
+    const eb = @as(u32, 1) << size;
+    var p: Program = .init(lowBits(8 * eb));
+    p.reg(n);
+    var half = (if (q) @as(u32, 16) else 8) / eb / 2;
+    while (half >= 1) : (half /= 2) {
+        var lanes: [16]u8 = undefined;
+        for (&lanes, 0..) |*l, k| l.* = @intCast((k + half * eb) % 16);
+        p.step(.{ .tee = 0 });
+        p.step(.{ .get = 0 });
+        p.step(.{ .get = 0 });
+        p.shuffle(lanes);
+        p.op(o);
+    }
+    return p;
+}
+
+/// DUP, SMOV, UMOV, INS (general and element).
+fn copy(insn: u32, q: bool, n: u5, d: u5) ?Program {
+    const imm5 = insn >> 16 & 0x1f;
+    if (imm5 & 0xf == 0) return null;
+    const size: u2 = @intCast(@ctz(imm5));
+    const index = imm5 >> (@as(u5, size) + 1);
+    const imm4 = insn >> 11 & 0xf;
+    const eb = @as(u32, 1) << size;
+    var p: Program = .init(keepOf(q));
+    if (insn >> 29 & 1 == 1) {
+        // INS (element): Vd[index] = Vn[imm4 >> size].
+        const src = imm4 >> size;
+        var lanes: [16]u8 = undefined;
+        for (&lanes, 0..) |*l, k| {
+            const b: u32 = @intCast(k);
+            l.* = @intCast(if (b / eb == index) 16 + src * eb + b % eb else b);
+        }
+        p.reg(d);
+        p.reg(n);
+        p.shuffle(lanes);
+        return p;
+    }
+    switch (imm4) {
+        0b0000 => { // DUP (element)
+            p.reg(n);
+            p.lane(extract_u[size], index);
+            p.op(splat[size]);
+        },
+        0b0001 => { // DUP (general)
+            p.gpr(size != 3);
+            p.op(splat[size]);
+        },
+        0b0011 => { // INS (general)
+            p.reg(d);
+            p.gpr(size != 3);
+            p.lane(replace[size], index);
+        },
+        0b0111 => { // UMOV
+            p.out = .gpr;
+            p.reg(n);
+            p.lane(extract_u[size], index);
+            if (size != 3) p.wasm(.i64_extend_i32_u);
+        },
+        0b0101 => { // SMOV
+            p.out = .gpr;
+            p.reg(n);
+            p.lane(switch (size) {
+                0 => .i8x16_extract_lane_s,
+                1 => .i16x8_extract_lane_s,
+                else => .i32x4_extract_lane,
+            }, index);
+            p.wasm(.i64_extend_i32_s);
+            if (!q) {
+                p.imm64(0xffff_ffff);
+                p.wasm(.i64_and);
+            }
+        },
+        else => return null,
+    }
+    return p;
+}
+
+/// DUP (element, scalar): MOV Bd/Hd/Sd/Dd, Vn.T[i].
+fn scalarCopy(insn: u32) ?Program {
+    if (insn >> 24 & 1 != 0 or insn >> 21 & 7 != 0 or insn >> 15 & 1 != 0 or insn >> 10 & 1 != 1) return null;
+    if (insn >> 29 & 1 != 0 or insn >> 11 & 0xf != 0) return null;
+    const imm5 = insn >> 16 & 0x1f;
+    if (imm5 & 0xf == 0) return null;
+    const size: u2 = @intCast(@ctz(imm5));
+    const index = imm5 >> (@as(u5, size) + 1);
+    const eb = @as(u32, 1) << size;
+    const n: u5 = @truncate(insn >> 5);
+    var lanes: [16]u8 = @splat(0);
+    for (lanes[0..eb], 0..) |*l, j| l.* = @intCast(index * eb + j);
+    var p: Program = .init(lowBits(8 * eb));
+    p.reg(n);
+    p.reg(n);
+    p.shuffle(lanes);
+    return p;
+}
+
+/// MUL, MLA, MLS (by element; 16 and 32 bits).
+fn indexed(insn: u32, q: bool, u: bool, size: u2, n: u5, d: u5) ?Program {
+    const opcode = insn >> 12 & 0xf;
+    const kind: enum { mul, mla, mls } = switch (@as(u32, @intFromBool(u)) << 4 | opcode) {
+        0b0_1000 => .mul,
+        0b1_0000 => .mla,
+        0b1_0100 => .mls,
+        else => return null,
+    };
+    const h = insn >> 11 & 1;
+    const l = insn >> 21 & 1;
+    const mbit = insn >> 20 & 1;
+    var rm: u32 = insn >> 16 & 0xf;
+    const index = switch (size) {
+        1 => h << 2 | l << 1 | mbit,
+        2 => blk: {
+            rm |= mbit << 4;
+            break :blk h << 1 | l;
+        },
+        else => return null,
+    };
+    const eb = @as(u32, 1) << size;
+    var lanes: [16]u8 = undefined;
+    for (&lanes, 0..) |*x, k| x.* = @intCast(index * eb + k % eb);
+    var p: Program = .init(keepOf(q));
+    if (kind != .mul) p.reg(d);
+    p.reg(n);
+    p.reg(@intCast(rm));
+    p.reg(@intCast(rm));
+    p.shuffle(lanes);
+    p.op(mul[size].?);
+    switch (kind) {
+        .mul => {},
+        .mla => p.op(add[size].?),
+        .mls => p.op(sub[size].?),
+    }
+    return p;
+}
+
 /// UZP1/2, TRN1/2, ZIP1/2 as byte shuffles of Vn:Vm.
-fn permute(insn: u32, q: bool, size: u2, n: u5, m: u5) ?Plan {
+fn permute(insn: u32, q: bool, size: u2, n: u5, m: u5) ?Program {
     const opcode = insn >> 12 & 7;
     if (opcode & 3 == 0) return null;
     const ebytes = @as(u32, 1) << size;
@@ -360,47 +981,109 @@ fn permute(insn: u32, q: bool, size: u2, n: u5, m: u5) ?Plan {
         }
         lanes[k] = @intCast(j * ebytes + within + if (from_m) @as(u32, 16) else 0);
     }
-    return .{ .shuffle = .{ .n = n, .m = m, .lanes = lanes } };
+    var p: Program = .init(keepOf(q));
+    p.reg(n);
+    p.reg(m);
+    p.shuffle(lanes);
+    return p;
 }
 
 /// MOVI, MVNI, ORR and BIC (vector, immediate), FMOV (vector, immediate).
-fn modifiedImmediate(insn: u32) ?Plan {
+fn modifiedImmediate(insn: u32) ?Program {
     const op_bit = insn >> 29 & 1 == 1;
     const cmode = insn >> 12 & 0xf;
     if (insn >> 11 & 1 == 1) return null;
     const imm8 = (insn >> 16 & 7) << 5 | (insn >> 5 & 0x1f);
     const imm = simd.expandImm(op_bit, cmode, imm8);
     const c = @as(u128, imm) << 64 | imm;
-    return switch (cmode) {
-        0b0001, 0b0011, 0b0101, 0b0111, 0b1001, 0b1011 => if (op_bit)
-            .{ .with_constant = .{ .op = .v128_and, .c = ~c } }
-        else
-            .{ .with_constant = .{ .op = .v128_or, .c = c } },
-        else => .{ .constant = if (op_bit and cmode != 0b1110 and cmode != 0b1111) ~c else c },
-    };
+    var p: Program = .init(keepOf(insn >> 30 & 1 == 1));
+    switch (cmode) {
+        0b0001, 0b0011, 0b0101, 0b0111, 0b1001, 0b1011 => {
+            p.reg(@truncate(insn));
+            p.constant(if (op_bit) ~c else c);
+            p.op(if (op_bit) .v128_and else .v128_or);
+        },
+        else => p.constant(if (op_bit and cmode != 0b1110 and cmode != 0b1111) ~c else c),
+    }
+    return p;
 }
 
-/// SHL, SSHR, USHR (vector).
-fn shiftImmediate(insn: u32) ?Plan {
+/// SHL, SSHR, USHR, SSRA, USRA, SLI, SRI, SSHLL, USHLL (SXTL, UXTL), SHRN.
+fn shiftImmediate(insn: u32) ?Program {
+    const q = insn >> 30 & 1 == 1;
     const u = insn >> 29 & 1 == 1;
     const immh = insn >> 19 & 0xf;
     const immhb = insn >> 16 & 0x7f;
     const hb: u2 = @intCast(31 - @clz(immh));
     const esize = @as(u32, 8) << hb;
     const n: u5 = @truncate(insn >> 5);
+    const d: u5 = @truncate(insn);
+    const right = 2 * esize -% immhb;
+    const left = immhb -% esize;
+    var p: Program = .init(keepOf(q));
     switch (insn >> 11 & 0x1f) {
-        0b01010 => if (!u) return .{ .shift = .{ .op = shl[hb].?, .n = n, .amount = immhb - esize } },
-        0b00000 => {
-            const right = 2 * esize - immhb;
+        0b01010 => {
             if (u) {
-                if (right == esize) return .{ .constant = 0 };
-                return .{ .shift = .{ .op = shr_u[hb].?, .n = n, .amount = right } };
+                // SLI: Vn << left inserted into Vd (the bits below kept).
+                p.reg(n);
+                p.imm32(left);
+                p.op(shl[hb].?);
+                p.reg(d);
+                p.constant(replicate(@truncate(lowBits(esize) << @intCast(left)), esize));
+                p.op(.v128_bitselect);
+                return p;
             }
-            return .{ .shift = .{ .op = shr_s[hb].?, .n = n, .amount = @min(right, esize - 1) } };
+            p.reg(n);
+            p.imm32(left);
+            p.op(shl[hb].?);
         },
-        else => {},
+        0b01000 => {
+            if (!u) return null;
+            // SRI: Vn >> right inserted into Vd (the bits above kept).
+            p.reg(n);
+            p.imm32(right % esize);
+            p.op(shr_u[hb].?);
+            p.reg(d);
+            p.constant(if (right == esize) 0 else replicate(@truncate(lowBits(esize) >> @intCast(right)), esize));
+            p.op(.v128_bitselect);
+        },
+        0b00000, 0b00010 => {
+            const accumulate = insn >> 12 & 1 == 1;
+            if (accumulate) p.reg(d);
+            if (u and right == esize) {
+                // A shift by the element size gives zero (wasm takes the amount modulo it).
+                p.constant(0);
+            } else {
+                p.reg(n);
+                p.imm32(if (u) right else @min(right, esize - 1));
+                p.op((if (u) shr_u else shr_s)[hb].?);
+            }
+            if (accumulate) p.op(add[hb].?);
+        },
+        0b10100 => {
+            // SSHLL, USHLL: widen the lower (or upper) half, then shift.
+            if (hb == 3) return null;
+            p.out = .{ .v = all };
+            p.reg(n);
+            p.op((if (q) (if (u) extend_high_u else extend_high_s) else if (u) extend_low_u else extend_low_s)[hb]);
+            if (left != 0) {
+                p.imm32(left);
+                p.op(shl[@as(u3, hb) + 1].?);
+            }
+        },
+        0b10000 => {
+            // SHRN, SHRN2: the wide elements shifted right, narrowed.
+            if (u or hb == 3) return null;
+            p.out = .{ .v = keepOf(q) };
+            p.reg(n);
+            p.imm32(right);
+            p.op(shr_u[@as(u3, hb) + 1].?);
+            p.reg(d);
+            p.shuffle(narrowLanes(q, hb));
+        },
+        else => return null,
     }
-    return null;
+    return p;
 }
 
 test "inlining covers the common vector instructions" {
@@ -420,15 +1103,54 @@ test "inlining covers the common vector instructions" {
         0x4f48_5420, // shl v0.2d, v1.2d, #8
         0x4e20_5820, // cnt v0.16b, v1.16b
         0x4e0c_0420, // dup v0.4s, v1.s[1]
-    }) |insn| {
-        _ = try simd.classify(insn);
-        try std.testing.expect(planOf(insn) != null);
-    }
-    // Not inlined: saturating, FP, and with general-purpose operands.
-    for ([_]u32{
         0x6e22_2c20, // uqsub v0.16b, v1.16b, v2.16b
-        0x4e22_d420, // fadd v0.4s, v1.4s, v2.4s
         0x4e04_0c20, // dup v0.4s, w1
         0x0e0b_3c20, // umov w0, v1.b[5]
-    }) |insn| try std.testing.expect(planOf(insn) == null);
+        0x4e18_3c20, // mov x0, v1.d[1]
+        0x4e0c_2c20, // smov x0, v1.s[1]
+        0x4e1c_1c20, // mov v0.s[3], w1
+        0x6e18_0420, // mov v0.d[1], v1.d[0]
+        0x5e18_0420, // mov d0, v1.d[1]
+        0x2ea2_c020, // umull v0.2d, v1.2s, v2.2s
+        0x4e62_8020, // smlal2 v0.4s, v1.8h, v2.8h
+        0x2e22_0020, // uaddl v0.8h, v1.8b, v2.8b
+        0x0ea1_2820, // xtn v0.2s, v1.2d
+        0x4e61_2820, // xtn2 v0.8h, v1.4s
+        0x2f08_a420, // uxtl v0.8h, v1.8b
+        0x4f20_a420, // sshll2 v0.2d, v1.4s, #0
+        0x6f3c_1420, // usra v0.4s, v1.4s, #4
+        0x6f1d_5420, // sli v0.8h, v1.8h, #13
+        0x0f0c_8420, // shrn v0.8b, v1.8h, #4
+        0x4ea2_9420, // mla v0.4s, v1.4s, v2.4s
+        0x6e62_7c20, // uaba v0.8h, v1.8h, v2.8h
+        0x4e22_bc20, // addp v0.16b, v1.16b, v2.16b
+        0x4eb1_b820, // addv s0, v1.4s
+        0x6e30_a820, // umaxv b0, v1.16b
+        0x4e60_9820, // cmeq v0.8h, v1.8h, #0
+        0x6e20_0820, // rev32 v0.16b, v1.16b
+        0x4e22_8c20, // cmtst v0.16b, v1.16b, v2.16b
+        0x4f82_8020, // mul v0.4s, v1.4s, v2.s[0]
+        0x6e20_2820, // uaddlp v0.8h, v1.16b
+    }) |insn| {
+        errdefer std.debug.print("0x{x:0>8}\n", .{insn});
+        _ = try simd.classify(insn);
+        try std.testing.expect(programOf(insn) != null);
+    }
+    // Not inlined: no single wasm operation, or FP (jit/emit_fp.zig).
+    for ([_]u32{
+        0x4ea2_2c20, // sqsub v0.4s, v1.4s, v2.4s (32-bit saturation)
+        0x4e22_d420, // fadd v0.4s, v1.4s, v2.4s
+        0x4e22_9c20, // mul v0.16b, v1.16b, v2.16b
+    }) |insn| try std.testing.expect(programOf(insn) == null);
+}
+
+test "pair, narrowing and replication tables" {
+    const evens, const odds = pairs(true, 2);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27 }, &evens);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31 }, &odds);
+    const e8, _ = pairs(false, 0);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 2, 4, 6, 16, 18, 20, 22 }, e8[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 4, 5, 8, 9, 12, 13 }, narrowLanes(false, 1)[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 4, 5, 8, 9, 12, 13 }, &narrowLanes(true, 1));
+    try std.testing.expectEqual(0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff, replicate(0xff, 16));
 }

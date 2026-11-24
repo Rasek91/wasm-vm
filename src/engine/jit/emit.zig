@@ -32,8 +32,9 @@
 //! - Instructions the engine performs (`ir.Exit.system`) and undefined ones leave the same way.
 //! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
 //! - The SIMD&FP registers are never in locals: `vload`/`vstore` copy between guest RAM and
-//!   `state.v`, and `simd` ops call the engine's helper (imported function 0, jit/module.zig),
-//!   or are wasm SIMD for the integer and bitwise vector instructions of jit/emit_simd.zig.
+//!   `state.v`, and `simd` ops are wasm SIMD where jit/emit_simd.zig and jit/emit_fp.zig know
+//!   the instruction (FP under a check of FPCR and of the operands, else the helper), or call
+//!   the engine's helper (imported function 0, jit/module.zig).
 //! - Within a block, values are wasm locals by IR index. Register reads that the block does not
 //!   overwrite later are used in place, and a register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
@@ -131,6 +132,7 @@ pub const Op = enum(u8) {
     i64_shr_u = 0x88,
     i64_rotr = 0x8a,
     i32_wrap_i64 = 0xa7,
+    i64_extend_i32_s = 0xac,
     i64_extend_i32_u = 0xad,
     i64_extend8_s = 0xc2,
     i64_extend16_s = 0xc3,
@@ -153,7 +155,7 @@ pub const AtomicOp = enum(u8) {
     _,
 };
 
-pub const ValType = enum(u8) { i32 = 0x7f, i64 = 0x7e, _ };
+pub const ValType = enum(u8) { i32 = 0x7f, i64 = 0x7e, v128 = 0x7b, _ };
 /// The block type of a structured instruction without results.
 pub const void_block = 0x40;
 
@@ -285,6 +287,10 @@ pub const Exit = enum(u32) {
 
 // Local indices of a region function: the parameters, then the locals.
 const l_state = 0;
+/// The local holding the state pointer (for jit/emit_simd.zig).
+pub const state_local = l_state;
+/// The v128 locals of a region that has `simd` ops, scratch for jit/emit_simd.zig.
+pub const n_vscratch = 12;
 const l_entry = 1;
 const l_delta = 2;
 const l_mask = 3;
@@ -355,16 +361,26 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
     }
     touched |= written;
 
+    const has_simd = for (blocks) |rb| {
+        if (for (rb.block.ops) |op| {
+            if (op == .simd) break true;
+        } else false) break true;
+    } else false;
+
     const size_at = w.reserve();
     // Locals: the fixed i64s and one i64 per value, then kind, cur and the flags kind (i32),
-    // then the address of a fast TLB entry.
-    w.uleb(3);
+    // then the address of a fast TLB entry, then the v128 scratch if there are `simd` ops.
+    w.uleb(if (has_simd) 4 else 3);
     w.uleb(n_fixed_i64 + max_ops);
     w.byte(@intFromEnum(ValType.i64));
     w.uleb(3);
     w.byte(@intFromEnum(ValType.i32));
     w.uleb(1);
     w.byte(@intFromEnum(layout.addrType()));
+    if (has_simd) {
+        w.uleb(n_vscratch);
+        w.byte(@intFromEnum(ValType.v128));
+    }
     var f: Fn = .{
         .w = w,
         .layout = layout,
@@ -375,6 +391,7 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
         .l_cur = l_values + max_ops + 1,
         .l_flags_kind = l_values + max_ops + 2,
         .l_entry_addr = l_values + max_ops + 3,
+        .l_v128 = l_values + max_ops + 4,
     };
     f.body(touched, written);
     w.op(.end);
@@ -402,6 +419,8 @@ const Fn = struct {
     l_cur: u32,
     l_flags_kind: u32,
     l_entry_addr: u32,
+    /// The first v128 scratch local (if the region has `simd` ops).
+    l_v128: u32,
     /// Open structured instructions inside the function body.
     depth: u32 = 0,
     /// The block being emitted.
@@ -606,7 +625,7 @@ const Fn = struct {
         w.local(.local_set, f.l_flags_kind);
         f.close();
     }
-    fn push(f: *Fn, ref: ir.Ref) void {
+    pub fn push(f: *Fn, ref: ir.Ref) void {
         switch (f.scratch.vals[ref]) {
             .imm => |v| f.w.i64Const(v),
             .reg => |r| f.w.local(.local_get, regLocal(r)),
@@ -615,10 +634,40 @@ const Fn = struct {
     }
 
     /// Stores the i64 on the stack as value `k`.
-    fn result(f: *Fn, k: ir.Ref) void {
+    pub fn result(f: *Fn, k: ir.Ref) void {
         f.w.local(.local_set, l_values + k);
         f.scratch.vals[k] = .local;
         f.scratch.origin[k] = k;
+    }
+
+    // For jit/emit_simd.zig and jit/emit_fp.zig.
+
+    /// Op `k` has no (general-purpose) result.
+    pub fn noResult(f: *Fn, k: ir.Ref) void {
+        f.scratch.vals[k] = .{ .imm = 0 };
+        f.scratch.origin[k] = k;
+    }
+
+    /// Calls the engine's helper for `simd` op `o`, which pushes its i64 result.
+    pub fn helper(f: *Fn, o: ir.Simd) void {
+        const w = f.w;
+        w.local(.local_get, l_state);
+        w.i32Const(o.insn);
+        w.i32Const(o.aux);
+        f.push(o.a);
+        w.op(.call);
+        w.uleb(0);
+    }
+
+    /// v128 scratch local `i`.
+    pub fn vlocal(f: *const Fn, i: u32) u32 {
+        std.debug.assert(i < n_vscratch);
+        return f.l_v128 + i;
+    }
+
+    /// Pushes 1 if condition `c` holds for the NZCV value `nzcv`, else 0 (an i64).
+    pub fn condition(f: *Fn, nzcv: ir.Ref, c: ir.Cond) void {
+        f.cond(.{ .nzcv = nzcv, .cond = c });
     }
 
     fn mask(f: *Fn, width: ir.Width) void {
@@ -903,22 +952,9 @@ const Fn = struct {
                     w.mem(.i64_store, 0, f.layout.ram + 8);
                 }
             },
-            // The engine's helper (imported function 0): it only touches what no local holds.
-            // Some vector instructions are wasm SIMD instead (they have no result).
-            .simd => |o| {
-                if (emit_simd.emitInline(w, l_state, o.insn)) {
-                    s.vals[k] = .{ .imm = 0 };
-                    s.origin[k] = k;
-                    return;
-                }
-                w.local(.local_get, l_state);
-                w.i32Const(o.insn);
-                w.i32Const(o.aux);
-                f.push(o.a);
-                w.op(.call);
-                w.uleb(0);
-                f.result(k);
-            },
+            // Wasm SIMD where jit/emit_simd.zig knows the instruction, else the engine's helper
+            // (imported function 0): it only touches what no local holds.
+            .simd => |o| emit_simd.emitOp(f, k, o),
             .fence => {
                 w.atomic(.fence);
                 w.byte(0);

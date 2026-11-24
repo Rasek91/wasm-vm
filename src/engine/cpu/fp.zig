@@ -19,6 +19,7 @@
 //! - Exception traps are not implemented (FPCR's trap enables are RAZ/WI).
 
 const std = @import("std");
+const fast = @import("fp_fast.zig");
 
 // FPCR fields.
 pub const fpcr_ahp = 1 << 26;
@@ -55,6 +56,10 @@ pub const Env = struct {
     fpcr: u64,
     /// FPSR bits raised (or-ed into FPSR by the caller).
     flags: u32 = 0,
+    /// Single and double precision operations may use the host's floats where that gives the
+    /// same results and flags (cpu/fp_fast.zig): JIT code's helper sets it, the interpreter
+    /// (check mode's reference) doesn't.
+    fast: bool = false,
 
     /// FPCR.RMode.
     pub fn mode(e: *const Env) Rounding {
@@ -63,6 +68,11 @@ pub const Env = struct {
 
     fn fz(e: *const Env) bool {
         return e.fpcr & fpcr_fz != 0;
+    }
+
+    /// Whether `fp_fast.zig` may do a single or double precision operation.
+    fn useFast(e: *const Env, comptime T: type) bool {
+        return T != u16 and e.fast and fast.applies(e.fpcr);
     }
 };
 
@@ -339,6 +349,7 @@ pub fn sub(comptime T: type, a: T, b: T, env: *Env) T {
 }
 
 fn addSub(comptime T: type, a: T, b: T, negate: bool, env: *Env) T {
+    if (env.useFast(T)) if (fast.add(T, a, if (negate) neg(T, b) else b, env)) |r| return r;
     const x = unpack(T, a, env);
     var y = unpack(T, b, env);
     if (processNaNs(T, a, x, b, y, env)) |r| return r;
@@ -360,6 +371,8 @@ pub fn mulx(comptime T: type, a: T, b: T, env: *Env) T {
 }
 
 fn mulWith(comptime T: type, a: T, b: T, x_form: bool, env: *Env) T {
+    // (FMULX only differs for infinity times zero, which falls back.)
+    if (env.useFast(T)) if (fast.mul(T, a, b, env)) |r| return r;
     const x = unpack(T, a, env);
     const y = unpack(T, b, env);
     if (processNaNs(T, a, x, b, y, env)) |r| return r;
@@ -384,6 +397,7 @@ fn onePointFive(comptime T: type) T {
 }
 
 pub fn div(comptime T: type, a: T, b: T, env: *Env) T {
+    if (env.useFast(T)) if (fast.div(T, a, b, env)) |r| return r;
     const x = unpack(T, a, env);
     const y = unpack(T, b, env);
     if (processNaNs(T, a, x, b, y, env)) |r| return r;
@@ -405,6 +419,7 @@ pub fn div(comptime T: type, a: T, b: T, env: *Env) T {
 }
 
 pub fn sqrt(comptime T: type, a: T, env: *Env) T {
+    if (env.useFast(T)) if (fast.sqrt(T, a, env)) |r| return r;
     const x = unpack(T, a, env);
     if (x.isNaN()) return processNaN(T, a, x, env);
     if (x.kind == .zero) return zero(T, x.sign);
@@ -445,6 +460,7 @@ test isqrt {
 
 /// FPMulAdd: `addend + a * b`, rounded once.
 pub fn mulAdd(comptime T: type, addend: T, a: T, b: T, env: *Env) T {
+    if (env.useFast(T)) if (fast.mulAdd(T, addend, a, b, env)) |r| return r;
     const z = unpack(T, addend, env);
     const x = unpack(T, a, env);
     const y = unpack(T, b, env);
@@ -584,6 +600,7 @@ fn numOperands(comptime T: type, a: T, b: T, replacement: T, env: *Env) [2]T {
 
 /// FPConvert from format `S` to `D` (FCVT, FCVTL, FCVTN, FCVTXN with `.odd`).
 pub fn convert(comptime D: type, comptime S: type, x: S, env: *Env, mode: Rounding) D {
+    if (D != u16 and S != u16 and mode == .tie_even and env.useFast(D)) if (fast.convert(D, S, x, env)) |r| return r;
     const FD = Format(D);
     const FS = Format(S);
     const n = unpack(S, x, env);
@@ -615,6 +632,7 @@ pub fn convert(comptime D: type, comptime S: type, x: S, env: *Env, mode: Roundi
 /// FPToFixed: `x * 2^fbits` rounded to an integer of `bits` bits (signed or not), saturated.
 /// NaNs give 0; out-of-range values and NaNs raise IOC, other inexact results IXC.
 pub fn toFixed(comptime T: type, x: T, fbits: u8, unsigned: bool, bits: u8, env: *Env, mode: Rounding) u64 {
+    if (env.useFast(T)) if (fast.toFixed(T, x, fbits, unsigned, bits, env, mode)) |r| return r;
     const n = unpack(T, x, env);
     const max_mag: u128 = if (unsigned) (@as(u128, 1) << @intCast(bits)) - 1 else @as(u128, 1) << @intCast(bits - 1);
     switch (n.kind) {
@@ -673,6 +691,7 @@ fn saturate(sign: u1, unsigned: bool, bits: u8, env: *Env) u64 {
 
 /// FixedToFP: the integer `v` (the low `bits` bits; signed or not) divided by 2^fbits.
 pub fn fromFixed(comptime T: type, v: u64, is_signed: bool, bits: u8, fbits: u8, env: *Env, mode: Rounding) T {
+    if (mode == .tie_even and env.useFast(T)) if (fast.fromFixed(T, v, is_signed, bits, fbits, env)) |r| return r;
     const raw = if (bits == 64) v else v & 0xffff_ffff;
     var sign: u1 = 0;
     var mag = raw;
@@ -687,6 +706,7 @@ pub fn fromFixed(comptime T: type, v: u64, is_signed: bool, bits: u8, fbits: u8,
 /// FPRoundInt (FRINTN, FRINTP, FRINTM, FRINTZ, FRINTA, FRINTI, and FRINTX with `exact`, which
 /// raises IXC when the value changes).
 pub fn roundInt(comptime T: type, x: T, env: *Env, mode: Rounding, exact: bool) T {
+    if (env.useFast(T)) if (fast.roundInt(T, x, env, mode, exact)) |r| return r;
     const n = unpack(T, x, env);
     switch (n.kind) {
         .snan, .qnan => return processNaN(T, x, n, env),

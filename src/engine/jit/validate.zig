@@ -82,6 +82,7 @@ fn valType(b: u8) Error!T {
     return switch (b) {
         0x7f => .i32,
         0x7e => .i64,
+        0x7b => .v128,
         else => error.BadType,
     };
 }
@@ -337,7 +338,7 @@ fn function(r: *Reader, params: [4]T, memory64: bool) Error!void {
             .i64_clz, .i64_extend8_s, .i64_extend16_s, .i64_extend32_s => try c.unary(.i64, .i64),
             .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotr => try c.binary(.i64, .i64),
             .i32_wrap_i64 => try c.unary(.i64, .i32),
-            .i64_extend_i32_u => try c.unary(.i32, .i64),
+            .i64_extend_i32_u, .i64_extend_i32_s => try c.unary(.i32, .i64),
             .simd => try simdOp(r, &c, addr, memory64),
             .atomic => switch (@as(emit.AtomicOp, @enumFromInt(try r.uleb(u8)))) {
                 .fence => if (try r.byte() != 0) return error.BadCode,
@@ -393,17 +394,61 @@ fn simdOp(r: *Reader, c: *Checker, addr: T, memory64: bool) Error!void {
         },
         .i8x16_splat, .i16x8_splat, .i32x4_splat => try c.unary(.i32, .v128),
         .i64x2_splat => try c.unary(.i64, .v128),
-        .i8x16_extract_lane_u, .i16x8_extract_lane_u, .i32x4_extract_lane, .i64x2_extract_lane => {
-            const lanes: u8 = switch (op) {
-                .i8x16_extract_lane_u => 16,
-                .i16x8_extract_lane_u => 8,
-                .i32x4_extract_lane => 4,
-                else => 2,
-            };
-            if (try r.byte() >= lanes) return error.BadCode;
+        .i8x16_extract_lane_s, .i8x16_extract_lane_u, .i16x8_extract_lane_s, .i16x8_extract_lane_u, .i32x4_extract_lane, .i64x2_extract_lane => {
+            if (try r.byte() >= lanesOf(op)) return error.BadCode;
             try c.unary(.v128, if (op == .i64x2_extract_lane) .i64 else .i32);
         },
-        .v128_not, .i8x16_abs, .i8x16_neg, .i8x16_popcnt, .i16x8_abs, .i16x8_neg, .i32x4_abs, .i32x4_neg, .i64x2_abs, .i64x2_neg => try c.unary(.v128, .v128),
+        .i8x16_replace_lane, .i16x8_replace_lane, .i32x4_replace_lane, .i64x2_replace_lane => {
+            if (try r.byte() >= lanesOf(op)) return error.BadCode;
+            _ = try c.pop(if (op == .i64x2_replace_lane) .i64 else .i32);
+            try c.unary(.v128, .v128);
+        },
+        .v128_not,
+        .i8x16_abs,
+        .i8x16_neg,
+        .i8x16_popcnt,
+        .i16x8_abs,
+        .i16x8_neg,
+        .i32x4_abs,
+        .i32x4_neg,
+        .i64x2_abs,
+        .i64x2_neg,
+        .i16x8_extend_low_i8x16_s,
+        .i16x8_extend_high_i8x16_s,
+        .i16x8_extend_low_i8x16_u,
+        .i16x8_extend_high_i8x16_u,
+        .i32x4_extend_low_i16x8_s,
+        .i32x4_extend_high_i16x8_s,
+        .i32x4_extend_low_i16x8_u,
+        .i32x4_extend_high_i16x8_u,
+        .i64x2_extend_low_i32x4_s,
+        .i64x2_extend_high_i32x4_s,
+        .i64x2_extend_low_i32x4_u,
+        .i64x2_extend_high_i32x4_u,
+        .i16x8_extadd_pairwise_i8x16_s,
+        .i16x8_extadd_pairwise_i8x16_u,
+        .i32x4_extadd_pairwise_i16x8_s,
+        .i32x4_extadd_pairwise_i16x8_u,
+        .f32x4_abs,
+        .f32x4_neg,
+        .f32x4_sqrt,
+        .f32x4_trunc,
+        .f64x2_abs,
+        .f64x2_neg,
+        .f64x2_sqrt,
+        .f64x2_trunc,
+        .f32x4_demote_f64x2_zero,
+        .f64x2_promote_low_f32x4,
+        .i32x4_trunc_sat_f32x4_s,
+        .i32x4_trunc_sat_f32x4_u,
+        .f32x4_convert_i32x4_s,
+        .f32x4_convert_i32x4_u,
+        .i32x4_trunc_sat_f64x2_s_zero,
+        .i32x4_trunc_sat_f64x2_u_zero,
+        .f64x2_convert_low_i32x4_s,
+        .f64x2_convert_low_i32x4_u,
+        => try c.unary(.v128, .v128),
+        .v128_any_true => try c.unary(.v128, .i32),
         .v128_bitselect => {
             _ = try c.pop(.v128);
             try c.binary(.v128, .v128);
@@ -416,6 +461,15 @@ fn simdOp(r: *Reader, c: *Checker, addr: T, memory64: bool) Error!void {
         // The binary operations.
         else => try c.binary(.v128, .v128),
     }
+}
+
+fn lanesOf(op: SimdOp) u8 {
+    return switch (op) {
+        .i8x16_extract_lane_s, .i8x16_extract_lane_u, .i8x16_replace_lane => 16,
+        .i16x8_extract_lane_s, .i16x8_extract_lane_u, .i16x8_replace_lane => 8,
+        .i32x4_extract_lane, .i32x4_replace_lane => 4,
+        else => 2,
+    };
 }
 
 test "the validator rejects broken bodies" {
