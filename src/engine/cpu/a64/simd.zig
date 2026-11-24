@@ -56,8 +56,18 @@ pub fn classify(insn: u32) Error!Io {
 /// part of a structure load or store (`aux`: the element of the structure), with `a` as the
 /// general-purpose operand. Returns the general-purpose result.
 pub fn exec(s: *State, insn: u32, aux: u8, a: u64) u64 {
+    return execWith(s, insn, aux, a, false);
+}
+
+/// `exec` for JIT code: single and double precision arithmetic may use the host's floats
+/// where they give the same results and flags (cpu/fp_fast.zig).
+pub fn execFast(s: *State, insn: u32, aux: u8, a: u64) u64 {
+    return execWith(s, insn, aux, a, true);
+}
+
+inline fn execWith(s: *State, insn: u32, aux: u8, a: u64, fast: bool) u64 {
     if (insn >> 22 == 0b1101010100) return statusRegister(s, insn, a);
-    var c: Ctx = .{ .s = s, .insn = insn, .aux = aux, .a = a, .env = .{ .fpcr = s.get(.fpcr) } };
+    var c: Ctx = .{ .s = s, .insn = insn, .aux = aux, .a = a, .env = .{ .fpcr = s.get(.fpcr), .fast = fast } };
     if (isLoadStore(insn)) {
         structure(&c);
     } else {
@@ -480,7 +490,7 @@ fn fpImmediate(c: *Ctx) Error!void {
 }
 
 /// VFPExpandImm: the FP value an 8-bit immediate stands for.
-fn fpExpandImm(imm8: u32, esize: u32) u64 {
+pub fn fpExpandImm(imm8: u32, esize: u32) u64 {
     const sign: u64 = imm8 >> 7;
     const b6: u64 = imm8 >> 6 & 1;
     const low: u64 = imm8 & 0x3f; // imm8<5:0>: exponent low bits and fraction

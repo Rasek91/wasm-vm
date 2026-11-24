@@ -60,6 +60,8 @@ async function main() {
   };
 
   for (const [name, want] of Object.entries(programs)) {
+    // A checksum must be the same in every mode (the JIT's code against the interpreter).
+    let first;
     for (const [mode, options] of Object.entries(modes)) {
       const { pages, enginePages } = layout(ramPages, options.check);
       const memory = new WebAssembly.Memory(memoryDescriptor('32', pages, 65536));
@@ -75,7 +77,8 @@ async function main() {
       const { stop, output, idles } = await runLoop(vm, () => performance.now(), () => {}, inputs[name]);
       const ms = performance.now() - t0;
       const stats = vm.stats();
-      const ok = stop === (kernel ? 'poweroff' : 'self_loop') && matches(want, output) && stats.failed === 0 &&
+      first ??= output;
+      const ok = stop === (kernel ? 'poweroff' : 'self_loop') && matches(want, output) && output === first && stats.failed === 0 &&
         (!options.jit || stats.regions > 0 || ['hello', 'gic', 'ipi', 'boot'].includes(name)); // never hot
       const mips = Math.round(vm.insns() / ms / 1000);
       report(ok, name, mode, stop, output, `${idles ? `${idles} idles, ` : ''}` +
