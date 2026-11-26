@@ -1,7 +1,8 @@
 //! Check mode (`?check=1`): a reference interpreter runs in lockstep with the vCPU (JIT plus
 //! interpreter fallback) on a copy of the machine, and the run stops at the first difference.
 //!
-//! After every dispatch step of the vCPU, the reference executes the same number of
+//! After every dispatch step of the vCPU (an interpreted block or instruction, or JIT regions
+//! that go on from one to the next), the reference executes the same number of
 //! instructions (whole blocks where they fit, then single instructions), and then these must
 //! match: the registers (V0–V31 too), PC and instruction count, the PL011 output, and the RAM
 //! pages the reference wrote. All of RAM is compared every `full_compare_insns` instructions
@@ -108,9 +109,9 @@ pub const Check = struct {
         return .{ .state = &c.state, .cache = &c.cache, .tlb = &c.tlb };
     }
 
-    /// Runs like `Machine.run`, comparing after every step.
+    /// Runs like `Machine.run`, comparing after every step (which may run a chain of JIT
+    /// regions).
     pub fn run(c: *Check, m: *Machine, cpu: machine.Vcpu, budget: u64) machine.Stop {
-        m.chain = false;
         const end = cpu.state.insns +| budget;
         while (cpu.state.insns < end) {
             const s = cpu.state;
@@ -135,7 +136,7 @@ pub const Check = struct {
             if (full) c.next_full_compare = cpu.state.insns + full_compare_insns;
             if (!c.same(m, cpu.state, full)) {
                 c.report.print(" (after the {s} at 0x{x}, {d} instructions)", .{
-                    if (jit) "JIT region" else "interpreted block", pc, before,
+                    if (jit) "JIT regions" else "interpreted block", pc, before,
                 }) catch {};
                 c.history(m, cpu) catch {};
                 return .divergence;

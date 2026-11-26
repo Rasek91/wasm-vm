@@ -343,9 +343,6 @@ pub const Machine = struct {
     /// Check mode: what this machine's vCPU did last (interrupts and interpreted accesses;
     /// vm/check.zig records the steps).
     trace: ?*Trace,
-    /// A dispatch goes from one JIT region straight into the next while it can (check mode
-    /// turns it off, to compare after every region).
-    chain: bool,
 
     /// Sets up the machine with `n_cpus` vCPUs in place (the bus and devices point into `m`, so
     /// it must not move afterwards). `code_pages` needs `CodeMap.len(ram.len)` bytes. vCPUs
@@ -369,7 +366,6 @@ pub const Machine = struct {
         m.pair_lock = .{};
         m.virtual_time = false;
         m.trace = null;
-        m.chain = true;
         m.resetCpus();
     }
 
@@ -726,17 +722,20 @@ pub const Machine = struct {
         if (cpu.jit) |jit| {
             var call = m.regionCall(cpu, pc, found) orelse return m.interpret(cpu, e, pc);
             while (true) {
-                switch (jit.call(call, s)) {
+                // JIT code goes on through the links itself (`Jit.call`) and returns here when
+                // one is missing.
+                switch (jit.call(call, cpu.cache, s)) {
                     .next => {},
                     // The instruction at the PC needs the interpreter: MMIO, a code page,
                     // outside RAM, a TLB miss, or an instruction for the engine.
                     .slow => return m.single(cpu),
+                    _ => unreachable,
                 }
                 // On to the region of the next block while nothing else needs a look: only
                 // instructions that leave through the slow exit change the context or the
                 // ASID, the region stopped at the limit (the budget, the next timer deadline,
                 // or a kick), and no interrupt is deliverable (DAIF writes leave regions).
-                if (!m.chain or s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
+                if (s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
                 if (exception.pendingInterrupt(s) != null) return null;
                 const ctx: decode.Context = .of(s);
                 const next = cpu.cache.findJump(s.pc, @bitCast(ctx), sysreg.asid(s)) orelse return null;
@@ -845,15 +844,16 @@ pub const Machine = struct {
     /// blocks at `pc` minus where the block is in the region's frame (`Call.delta`), and enters a
     /// block on another of its pages only if that page is mapped there too (`Call.mask`), as an
     /// executable page for the current EL. The jump cache entry keeps the answer until TLB
-    /// maintenance drops it, or changes the mask.
+    /// maintenance drops it, or changes the mask. So does the link to it, which JIT code takes
+    /// to go on there without the dispatcher (ir/block_cache.zig).
     fn regionCall(m: *Machine, cpu: Vcpu, pc: u64, found: BlockCache.Found) ?Jit.Call {
         const cache = cpu.cache;
+        const s = cpu.state;
         const e = found.entry;
         const id = cache.regionOf(e) orelse return null;
         const r = &cache.regions[id];
         const j = found.jump;
         if (j.region != e.region or j.region_serial != e.region_serial or (r.n_pages > 1 and j.mask_epoch != cache.mask_epoch)) {
-            const s = cpu.state;
             const k = r.pageOf(e.ppage()).?;
             const delta = ((pc >> block_cache.page_shift) -% r.vpages[k]) << block_cache.page_shift;
             var mask: u8 = @as(u8, 1) << @intCast(k);
@@ -874,6 +874,8 @@ pub const Machine = struct {
             cache.setJumpRegion(j, e, delta, mask, global, sysreg.asid(s));
         }
         r.used = true;
+        cache.setLinkAsid(sysreg.asid(s));
+        cache.fillLink(pc, j.ctx, j.global, e, id, e.region_entry, j.delta, j.mask);
         return .{ .region = id, .entry = e.region_entry, .delta = j.delta, .mask = j.mask };
     }
 
@@ -1288,6 +1290,15 @@ test "phys.elf runs the right code after ASID switches and remappings" {
     try std.testing.expectEqualStrings("phys ok\n", t.out.buffered());
 }
 
+test "chain.elf runs the right code across regions, rewrites, remappings and ASID switches" {
+    const t = try TestMachine.create(std.testing.allocator, 1 << 20);
+    defer t.destroy(std.testing.allocator);
+    try t.load(@embedFile("chain.elf"));
+    const stop, _ = t.runTimed(10_000, 100_000_000);
+    try std.testing.expectEqual(Stop.self_loop, stop);
+    try std.testing.expectEqualStrings("chain ok\n", t.out.buffered());
+}
+
 test "excl.elf passes" {
     const t = try runBare(@embedFile("excl.elf"));
     defer t.destroy(std.testing.allocator);
@@ -1348,6 +1359,12 @@ test "ipi.elf: PSCI, SGIs, code and TLB invalidation across vCPUs" {
         defer t.destroy(std.testing.allocator);
         try std.testing.expectEqualStrings("ipi ok\n", t.out.buffered());
     }
+}
+
+test "chain.elf: a loop on vCPU 1 leaves for an SGI" {
+    const t = try runSmp(@embedFile("chain.elf"), 2, 0);
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("chain ok\n", t.out.buffered());
 }
 
 test "run stops at the budget, at bus errors and at exception loops" {

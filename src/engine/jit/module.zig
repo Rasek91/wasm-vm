@@ -52,6 +52,9 @@ pub const Stats = struct {
     insns: u64 = 0,
     /// Instructions handed to the interpreter by a slow exit.
     slow: u64 = 0,
+    /// Region functions called, and how many of those JIT code went on to through a link.
+    calls: u64 = 0,
+    links: u64 = 0,
 };
 
 pub const Jit = struct {
@@ -89,16 +92,32 @@ pub const Jit = struct {
         mask: u8,
     };
 
-    /// Runs a region from block `c.entry` until it leaves or `state.insns` reaches
-    /// `state.limit` at a back edge.
-    pub fn call(jit: *Jit, c: Call, state: *State) emit.Exit {
+    /// Runs a region from block `c.entry`, and the regions it goes on to through the links of
+    /// `cache`, until one leaves without a link or `state.insns` reaches `state.limit` at a
+    /// back edge or a link.
+    pub fn call(jit: *Jit, c: Call, cache: *BlockCache, state: *State) emit.Exit {
         if (!is_wasm) unreachable; // the host tests never install a region
-        const f: RegionFn = @ptrFromInt(jit.table_base + @as(usize, c.region));
         const before = state.insns;
-        const exit: emit.Exit = @enumFromInt(f(state, c.entry, c.delta, c.mask));
+        state.links = @intFromPtr(&cache.links);
+        var exit = jit.function(c.region)(state, c.entry, c.delta, c.mask);
+        var calls: u64 = 1;
+        while (exit >= emit.first_link) : (calls += 1) {
+            const l = &cache.links.table[exit - emit.first_link];
+            // For the clocks (`BlockCache.victim`, `BlockCache.evict`): the dispatcher didn't
+            // see it.
+            cache.regions[l.region].used = true;
+            cache.entries[l.block].used = true;
+            exit = jit.function(l.region)(state, l.entry, l.delta, l.mask);
+        }
+        jit.stats.calls += calls;
+        jit.stats.links += calls - 1;
         jit.stats.insns += state.insns - before;
-        if (exit == .slow) jit.stats.slow += 1;
-        return exit;
+        if (exit == @intFromEnum(emit.Exit.slow)) jit.stats.slow += 1;
+        return @enumFromInt(exit);
+    }
+
+    fn function(jit: *const Jit, id: u16) RegionFn {
+        return @ptrFromInt(jit.table_base + @as(usize, id));
     }
 
     /// Counts an interpreted execution of `e`, which just ran at `pc`, and compiles a region
@@ -159,13 +178,14 @@ pub const Jit = struct {
 
     /// How a region translated in `ctx` accesses memory.
     pub fn regime(ctx: Context) emit.Regime {
-        return .{ .tlb = ctx.mmu or ctx.align_check, .el = ctx.el };
+        return .{ .tlb = ctx.mmu or ctx.align_check, .el = ctx.el, .ctx = @bitCast(ctx) };
     }
 
     /// Emits the module of a region into `buffer`. Null if it does not fit.
     pub fn module(jit: *Jit, m: *const machine.Machine, blocks: []const emit.RegionBlock, r: emit.Regime) ?[]const u8 {
         var w: emit.Writer = .{ .buf = &jit.buffer };
-        const addr = jit.layout(m).addrType();
+        const l = jit.layout(m);
+        const addr = l.addrType();
         w.bytes("\x00asm\x01\x00\x00\x00");
 
         // Types: the region, (func (param addr i32 i64 i32) (result i32)) (state, entry, delta,
@@ -206,7 +226,7 @@ pub const Jit = struct {
         w.byte(10);
         at = w.reserve();
         w.uleb(1);
-        emit.function(&w, jit.layout(m), r, blocks, &jit.scratch);
+        emit.function(&w, l, r, blocks, &jit.scratch);
         w.patch(at);
 
         if (w.overflow) return null;
@@ -314,6 +334,7 @@ test "regions of the bare programs are valid modules" {
         @embedFile("hello.elf"), @embedFile("arith.elf"),  @embedFile("smc.elf"),  @embedFile("edge.elf"),
         @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"),  @embedFile("excl.elf"),
         @embedFile("gic.elf"),   @embedFile("timer.elf"),  @embedFile("simd.elf"), @embedFile("phys.elf"),
+        @embedFile("chain.elf"),
     };
     for (images) |image| {
         for ([_]bool{ false, true }) |memory64| {

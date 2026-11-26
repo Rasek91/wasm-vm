@@ -36,6 +36,16 @@
 //! clock). A block can be part of several regions (a region copies the code of the blocks it
 //! grows into) but points at one, so a region also lists the physical pages of its blocks'
 //! code, and dropping a page drops every region with code on it.
+//!
+//! Links: JIT code goes from one region straight on to the next through a direct-mapped table
+//! of VA → region entry (`Link`), which the dispatcher fills whenever it enters a region
+//! (jit/emit.zig `chain`). A link holds what the jump cache entry gave then: the region, the
+//! block's index in it, the distance and the page mask. It is valid while its tag is the
+//! current key of its EL (`Links.keys`) with its context. EL0's key has the ASID in it. EL1's
+//! doesn't: EL1 only gets links whose translations are all global (the kernel's), so they
+//! survive address space switches. A key also changes with everything that could make its
+//! links wrong (TLB maintenance that could reach them, dropped regions, moved blocks), which
+//! drops them all at once (`dropLinks`).
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -62,6 +72,9 @@ pub const BlockCache = struct {
     /// A region spans at most this many guest pages (`Jump.mask` has a bit per page).
     pub const max_region_pages = 4;
     pub const jump_len = 16384;
+    /// A power of two: JIT code hashes into it (`linkSlot`).
+    pub const links_len = 4096;
+    const link_shift: u6 = 64 - @ctz(@as(u64, links_len));
     /// Open addressing with linear probing; at least twice `max_blocks` keeps the probes short.
     /// A power of two, for the multiplicative hash.
     const map_len = std.math.ceilPowerOfTwoAssert(usize, 2 * max_blocks);
@@ -155,6 +168,31 @@ pub const BlockCache = struct {
     /// A block found by VA: its entry and its jump cache entry.
     pub const Found = struct { entry: *Entry, jump: *Jump };
 
+    /// How JIT code enters the region that runs the block at `va` (jit/emit.zig reads `va` and
+    /// `tag`, the engine the rest): as the dispatcher would, with the same distance and page
+    /// mask (`Jump`), in the context in the low 16 bits of `tag`, under the key of its EL
+    /// (`Links.keys`) in the rest.
+    pub const Link = extern struct {
+        va: u64 = Jump.invalid,
+        /// Never matches while unused: a key's epoch is never 0.
+        tag: u64 = 0,
+        delta: u64 = 0,
+        region: u16 = 0,
+        /// The block's index in the region, and in `entries` (to mark it used).
+        entry: u16 = 0,
+        block: u16 = 0,
+        mask: u8 = 0,
+        _pad: u8 = 0,
+    };
+
+    /// The links of a vCPU, where its JIT code finds them (`State.links`).
+    pub const Links = extern struct {
+        /// What the tags of the valid links of each EL are without their context: its
+        /// `link_epochs` << 32, for EL0 | the ASID << 16.
+        keys: [2]u64,
+        table: [links_len]Link,
+    };
+
     /// Entry index + 1 per slot, 0 = empty. Dead entries keep their slots until the next
     /// compaction or reset (there are never more than `max_blocks` in between).
     map: [map_len]u16,
@@ -171,6 +209,11 @@ pub const BlockCache = struct {
     /// pages without region code don't scan the regions.
     filter: [filter_len]u8,
     jumps: [jump_len]Jump,
+    links: Links,
+    /// Change whenever links of the EL may have become wrong (`dropLinks`); never 0.
+    link_epochs: [2]u32,
+    /// EL1 has links to lower half VAs (TLB maintenance of user VAs can reach them).
+    link_low: bool,
     /// The current epoch of each class of jump cache entries (non-global lower half, non-global
     /// upper half, global lower half, global upper half: `jumpClass`) by VA page bucket.
     epochs: [4][epoch_buckets + 1]u32,
@@ -220,6 +263,10 @@ pub const BlockCache = struct {
         c.epochs = @splat(@splat(1));
         c.asid_epochs = @splat(1);
         c.mask_epoch = 1;
+        @memset(&c.links.table, .{});
+        c.link_epochs = @splat(1);
+        c.links.keys = @splat(1 << 32);
+        c.link_low = false;
         c.n_blocks = 0;
         c.n_ops = 0;
         c.n_regions = 0;
@@ -364,6 +411,8 @@ pub const BlockCache = struct {
         @memset(&c.map, 0);
         @memset(&c.page_keys, 0);
         for (0..n) |i| c.link(@intCast(i));
+        // Links name blocks by index.
+        c.dropLinks(.{ true, true });
         c.generation +%= 1;
         c.counters.evictions +%= 1;
     }
@@ -459,6 +508,12 @@ pub const BlockCache = struct {
         }
         c.mask_epoch +%= 1;
         if (c.mask_epoch == 0) c.dropJumps();
+        // EL1's links are global: by ASID doesn't reach them, by VA only in their half.
+        c.dropLinks(switch (what) {
+            .all => .{ true, true },
+            .asid => .{ true, false },
+            .va => |x| .{ true, x.va >> 55 & 1 != 0 or c.link_low },
+        });
         c.counters.tlbi +%= 1;
     }
 
@@ -556,10 +611,68 @@ pub const BlockCache = struct {
     fn dropRegion(c: *BlockCache, id: u16) void {
         const r = &c.regions[id];
         r.live = false;
+        c.dropLinks(.{ true, true });
         for (r.pages[0..r.n_pages]) |p| {
             const f = &c.filter[filterSlot(p)];
             // A saturated count stays (its regions are found by scanning anyway).
             if (f.* != std.math.maxInt(u8)) f.* -= 1;
+        }
+    }
+
+    // Links.
+
+    /// The link slot of `va` in context `ctx` (jit/emit.zig `chain` computes the same).
+    pub fn linkSlot(va: u64, ctx: u16) usize {
+        const h = ((va >> 2) ^ @as(u64, ctx) << 40) *% 0x9e37_79b9_7f4a_7c15;
+        return @intCast(h >> link_shift);
+    }
+
+    /// Makes EL0's links valid for ASID `asid` (the dispatcher calls this before it enters a
+    /// region: only the engine changes the ASID).
+    pub fn setLinkAsid(c: *BlockCache, asid: u16) void {
+        c.links.keys[0] = @as(u64, c.link_epochs[0]) << 32 | @as(u64, asid) << 16;
+    }
+
+    /// Records that JIT code continues at `va` in context `ctx` by entering region `region` at
+    /// its block `entry` (block `e`), `delta` from its frame with the pages in `mask` mapped
+    /// there: what the jump cache answers now, for the current ASID (and any if `global`).
+    /// Only global translations make links for EL1.
+    pub fn fillLink(c: *BlockCache, va: u64, ctx: u16, global: bool, e: *const Entry, region: u16, entry: u16, delta: u64, mask: u8) void {
+        const el = ctx & 1;
+        if (el == 1 and !global) return;
+        if (el == 1 and va >> 55 & 1 == 0) c.link_low = true;
+        c.links.table[linkSlot(va, ctx)] = .{
+            .va = va,
+            .tag = c.links.keys[el] | ctx,
+            .delta = delta,
+            .region = region,
+            .entry = entry,
+            .block = @intCast((@intFromPtr(e) - @intFromPtr(&c.entries)) / @sizeOf(Entry)),
+            .mask = mask,
+        };
+    }
+
+    /// The link JIT code would take at `va` in context `ctx` (for the tests).
+    pub fn findLink(c: *const BlockCache, va: u64, ctx: u16) ?*const Link {
+        const l = &c.links.table[linkSlot(va, ctx)];
+        if (l.va != va or l.tag != c.links.keys[ctx & 1] | ctx) return null;
+        return l;
+    }
+
+    /// Invalidates the links of EL0 and/or EL1.
+    fn dropLinks(c: *BlockCache, els: [2]bool) void {
+        for (els, &c.link_epochs, &c.links.keys) |drop, *epoch, *key| {
+            if (!drop) continue;
+            epoch.* +%= 1;
+            key.* = @as(u64, epoch.*) << 32 | (key.* & 0xffff_ffff);
+        }
+        if (els[1]) c.link_low = false;
+        if (c.link_epochs[0] != 0 and c.link_epochs[1] != 0) return;
+        // Old tags could match again.
+        @memset(&c.links.table, .{});
+        for (&c.link_epochs, &c.links.keys) |*epoch, *key| {
+            if (epoch.* == 0) epoch.* = 1;
+            key.* = @as(u64, epoch.*) << 32 | (key.* & 0xffff_ffff);
         }
     }
 
@@ -771,4 +884,101 @@ test "jump cache: by VA, ASID and context; TLB maintenance by class" {
     try std.testing.expectEqual(null, c.findJump(0xffff_0000_4012_3000, 3, 5));
     c.flushJumps(.{ .asid = 4 });
     try std.testing.expectEqual(null, c.findJump(0xffff_0000_4012_3000, 3, 4));
+}
+
+test "links: by VA and context under the key of their EL; what drops them" {
+    const c = try std.testing.allocator.create(BlockCache);
+    defer std.testing.allocator.destroy(c);
+    c.reset();
+    c.counters = .{};
+
+    // Contexts: bit 0 is the EL.
+    const user = addBlock(c, 0x4100_0000, 0);
+    const kernel = addBlock(c, 0x4012_3000, 1);
+    const user_va = 0x40_0000;
+    const kernel_va = 0xffff_0000_4012_3000;
+    const fillUser = struct {
+        fn f(cache: *BlockCache, e: *const BlockCache.Entry) void {
+            cache.setLinkAsid(1);
+            cache.fillLink(user_va, 0, false, e, 3, 1, 0x100, 1);
+        }
+    }.f;
+    const fillKernel = struct {
+        fn f(cache: *BlockCache, e: *const BlockCache.Entry) void {
+            cache.fillLink(kernel_va, 1, true, e, 4, 0, 0, 3);
+        }
+    }.f;
+
+    // EL0's hold for the ASID they were made for.
+    fillUser(c, user);
+    const l = c.findLink(user_va, 0).?;
+    try std.testing.expectEqual(3, l.region);
+    try std.testing.expectEqual(1, l.entry);
+    try std.testing.expectEqual(0x100, l.delta);
+    try std.testing.expectEqual(1, l.mask);
+    try std.testing.expectEqual(user, &c.entries[l.block]);
+    try std.testing.expectEqual(null, c.findLink(user_va, 2)); // another context
+    c.setLinkAsid(2);
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    c.setLinkAsid(1);
+    try std.testing.expect(c.findLink(user_va, 0) != null);
+
+    // EL1 gets links of global translations only, which hold for any ASID.
+    c.fillLink(kernel_va, 1, false, kernel, 4, 0, 0, 3);
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    fillKernel(c, kernel);
+    c.setLinkAsid(7);
+    try std.testing.expect(c.findLink(kernel_va, 1) != null);
+
+    // TLBI by ASID or of a user VA drops EL0's links only, of a kernel VA both.
+    fillUser(c, user);
+    c.flushJumps(.{ .asid = 1 });
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expect(c.findLink(kernel_va, 1) != null);
+    fillUser(c, user);
+    c.flushJumps(.{ .va = .{ .va = user_va, .asid = 1 } });
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expect(c.findLink(kernel_va, 1) != null);
+    fillUser(c, user);
+    c.flushJumps(.{ .va = .{ .va = 0xffff_0000_4010_0000, .asid = null } });
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+
+    // Once EL1 has a link to a lower half VA (an identity mapping), a TLBI of a user VA drops
+    // EL1's links too, until they are dropped.
+    c.fillLink(0x4012_3000, 1, true, kernel, 4, 0, 0, 1);
+    fillKernel(c, kernel);
+    c.flushJumps(.{ .va = .{ .va = user_va, .asid = 1 } });
+    try std.testing.expectEqual(null, c.findLink(0x4012_3000, 1));
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    fillKernel(c, kernel);
+    c.flushJumps(.{ .va = .{ .va = user_va, .asid = 1 } });
+    try std.testing.expect(c.findLink(kernel_va, 1) != null);
+
+    // All TLB maintenance, dropped regions and evictions (blocks move) drop all.
+    fillUser(c, user);
+    c.flushJumps(.all);
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    const r = c.allocRegion();
+    c.commitRegion(r, &.{0x41000}, &.{0x400});
+    fillUser(c, user);
+    fillKernel(c, kernel);
+    c.invalidatePage(0x41000);
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    fillKernel(c, kernel);
+    c.evict();
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+
+    // A link from an epoch that comes round again (after 2^32 drops) doesn't match then.
+    c.reset();
+    const k = addBlock(c, 0x4012_3000, 1);
+    fillKernel(c, k);
+    c.link_epochs[1] = std.math.maxInt(u32);
+    c.dropLinks(.{ false, true });
+    try std.testing.expectEqual(1, c.link_epochs[1]);
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    fillKernel(c, k);
+    try std.testing.expect(c.findLink(kernel_va, 1) != null);
 }

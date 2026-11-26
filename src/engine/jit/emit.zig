@@ -19,6 +19,16 @@
 //! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target. An
 //!   indirect branch first compares its target with the return sites of the region's calls
 //!   (jit/module.zig grows regions to them), so a return to a caller in the region stays in it.
+//! - Before it returns `next`, the region looks the target up in the vCPU's links
+//!   (ir/block_cache.zig `Links`, at `state.links`), which say how the dispatcher entered the
+//!   region of that VA last. If the link is valid for the region's context and its EL's key (the
+//!   ASID at EL0, and an epoch), `state.insns` has not reached `state.limit` and no interrupt
+//!   line is raised, it returns `first_link` + the link's index instead, and the engine calls
+//!   that region right away (jit/module.zig `Jit.call`). These are a back edge's checks, so a
+//!   run of linked regions leaves for the budget, a timer deadline or a kick like a loop in one
+//!   region does, and for an interrupt the dispatcher may take. Modules have no per-vCPU
+//!   address in them: every vCPU's module of the same code is the same bytes, which V8
+//!   compiles once for all the workers.
 //! - A store-exclusive of one register is an atomic compare-exchange on guest RAM where the
 //!   exclusive monitor's address matches (cpu/exclusive.zig).
 //! - Memory accesses go straight to guest RAM in the shared memory. With the MMU off the address
@@ -50,6 +60,7 @@ const State = @import("../cpu/state.zig").State;
 const FastTlb = @import("../cpu/state.zig").FastTlb;
 const Reg = @import("../cpu/state.zig").Reg;
 const emit_simd = @import("emit_simd.zig");
+const BlockCache = @import("../ir/block_cache.zig").BlockCache;
 
 /// Wasm opcodes used by the JIT (and checked by validate.zig).
 pub const Op = enum(u8) {
@@ -275,6 +286,9 @@ pub const Regime = struct {
     tlb: bool = false,
     /// The EL whose fast TLB normal accesses use (LDTR/STTR use EL0's).
     el: u1 = 1,
+    /// The translation context of the blocks (a64/decode.zig `Context` as bits): the links
+    /// the region takes are for it.
+    ctx: u16 = 0,
 };
 
 /// The region function's result (mirrored by `jit/module.zig`).
@@ -283,7 +297,16 @@ pub const Exit = enum(u32) {
     next = 0,
     /// The instruction at `state.pc` must be interpreted.
     slow = 1,
+    /// `first_link` + i: `state.pc` is the next block to run, and link i
+    /// (`BlockCache.Links.table`) says how to enter its region.
+    _,
 };
+pub const first_link = 2;
+
+/// What the `kind` local holds when the region leaves: an `Exit`, or `next` without looking for
+/// a link (an indirect branch to the next instruction after a DAIF write or an ISB, which has
+/// to go through the dispatcher).
+const kind_unlinked = 2;
 
 // Local indices of a region function: the parameters, then the locals.
 const l_state = 0;
@@ -406,6 +429,8 @@ const state_regs = @offsetOf(State, "regs");
 const state_pc = @offsetOf(State, "pc");
 const state_insns = @offsetOf(State, "insns");
 const state_limit = @offsetOf(State, "limit");
+const state_irq = @offsetOf(State, "irq");
+const state_links = @offsetOf(State, "links");
 const state_v = @offsetOf(State, "v");
 const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
@@ -505,6 +530,77 @@ const Fn = struct {
         w.local(.local_get, l_insns);
         w.mem(.i64_store, 3, state_insns);
         w.local(.local_get, f.l_kind);
+        w.op(.i32_eqz);
+        f.open(.@"if", void_block);
+        f.chain();
+        f.close();
+        // `kind_unlinked` is `next` too.
+        w.local(.local_get, f.l_kind);
+        w.i32Const(1);
+        w.op(.i32_and);
+    }
+
+    /// Returns `first_link` + the index of the link to `pc` if the region can go on there:
+    /// see the file's comment.
+    fn chain(f: *Fn) void {
+        const w = f.w;
+        const l = f.layout;
+        const ctx: u64 = f.regime.ctx;
+        w.local(.local_get, l_insns);
+        w.local(.local_get, l_state);
+        w.atomic(.i64_load);
+        w.byte(3);
+        w.uleb(state_limit);
+        w.op(.i64_lt_u);
+        w.local(.local_get, l_state);
+        w.mem(.i32_load, 2, state_irq);
+        w.op(.i32_eqz);
+        w.op(.i32_and);
+        f.open(.@"if", void_block);
+        // The slot: block_cache.zig `linkSlot`.
+        w.local(.local_get, l_pc);
+        w.i64Const(2);
+        w.op(.i64_shr_u);
+        w.i64Const(ctx << 40);
+        w.op(.i64_xor);
+        w.i64Const(0x9e37_79b9_7f4a_7c15);
+        w.op(.i64_mul);
+        w.i64Const(64 - @ctz(@as(u64, BlockCache.links_len)));
+        w.op(.i64_shr_u);
+        w.op(.i32_wrap_i64);
+        w.local(.local_tee, f.l_cur);
+        w.i32Const(@ctz(@as(u32, @sizeOf(BlockCache.Link))));
+        w.op(.i32_shl);
+        if (l.memory64) w.op(.i64_extend_i32_u);
+        f.links();
+        w.op(if (l.memory64) .i64_add else .i32_add);
+        w.local(.local_set, f.l_entry_addr);
+        const table = @offsetOf(BlockCache.Links, "table");
+        w.local(.local_get, f.l_entry_addr);
+        w.mem(.i64_load, 3, table + @offsetOf(BlockCache.Link, "va"));
+        w.local(.local_get, l_pc);
+        w.op(.i64_eq);
+        w.local(.local_get, f.l_entry_addr);
+        w.mem(.i64_load, 3, table + @offsetOf(BlockCache.Link, "tag"));
+        f.links();
+        w.mem(.i64_load, 3, @offsetOf(BlockCache.Links, "keys") + 8 * (ctx & 1));
+        w.i64Const(ctx);
+        w.op(.i64_or);
+        w.op(.i64_eq);
+        w.op(.i32_and);
+        f.open(.@"if", void_block);
+        w.local(.local_get, f.l_cur);
+        w.i32Const(first_link);
+        w.op(.i32_add);
+        w.op(.@"return");
+        f.close();
+        f.close();
+    }
+
+    /// Pushes the address of the vCPU's links (`State.links`).
+    fn links(f: *Fn) void {
+        f.w.local(.local_get, l_state);
+        if (f.layout.memory64) f.w.mem(.i64_load, 3, state_links) else f.w.mem(.i32_load, 2, state_links);
     }
 
     fn emitBlock(f: *Fn) void {
@@ -1659,7 +1755,12 @@ const Fn = struct {
                 f.goto(b.zero, true);
             },
             .indirect => |r| {
-                if (f.block.ops[r] != .pcrel) f.returns(r);
+                if (f.block.ops[r] != .pcrel) {
+                    f.returns(r);
+                } else {
+                    w.i32Const(kind_unlinked);
+                    w.local(.local_set, f.l_kind);
+                }
                 f.push(r);
                 w.local(.local_set, l_pc);
                 f.br(exit_level);
