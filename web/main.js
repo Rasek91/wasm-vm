@@ -15,7 +15,8 @@
 //                    first divergence (one vCPU only). The guest's clock follows the instructions,
 //                    not the host's time, so a run replays exactly (with the same terminal input).
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
-//   ?threshold=<n>   interpreted runs before a block is compiled (default 512, 1 in check mode)
+//   ?threshold=<n>   interpreted runs before a block is compiled (default 1024 for a kernel, 512 for
+//                    a ?bare= program, which is short; 1 in check mode)
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`);
@@ -35,7 +36,7 @@ const params = new URLSearchParams(location.search);
 const mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
-const threshold = Number(params.get('threshold') ?? (check ? 1 : 512));
+const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
 const ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 const nCpus = Number(params.get('smp') ?? 1);
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;

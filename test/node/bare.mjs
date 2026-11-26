@@ -13,6 +13,7 @@ import { createVm, layout, memoryDescriptor } from '../../web/vm.js';
 
 const BUDGET = 100_000;
 const MAX_INSNS = 2e9;
+const MAX_OVERSHOOT = 1000;
 
 if (isMainThread) {
   await main();
@@ -33,6 +34,7 @@ async function main() {
     faults: 'faults ok\n',
     tlb: 'tlb ok\n',
     phys: 'phys ok\n',
+    chain: 'chain ok\n',
     benchmmu: /^benchmmu ok [0-9a-f]{16}\n$/,
     excl: 'excl ok\n',
     gic: 'gic ok\n',
@@ -45,7 +47,7 @@ async function main() {
   };
   // Typed into the PL011 once the program waits in WFI.
   const inputs = { uart: 'hello\n' };
-  const smp = { spin: 'spin ok\n', ipi: 'ipi ok\n' };
+  const smp = { spin: 'spin ok\n', ipi: 'ipi ok\n', chain: 'chain ok\n' };
   const modes = {
     interpreter: { jit: false, check: false, threshold: 0 },
     jit: { jit: true, check: false, threshold: 32 },
@@ -74,14 +76,17 @@ async function main() {
         vm.load(readFileSync(join(out, 'bare', `${name}.elf`)));
       }
       const t0 = performance.now();
-      const { stop, output, idles } = await runLoop(vm, () => performance.now(), () => {}, inputs[name]);
+      const { stop, output, idles, overshoot } = await runLoop(vm, () => performance.now(), () => {}, inputs[name]);
       const ms = performance.now() - t0;
       const stats = vm.stats();
       first ??= output;
+      // A run goes past its budget by less than a block or a pass through a JIT region (also
+      // when regions go on from one to the next).
       const ok = stop === (kernel ? 'poweroff' : 'self_loop') && matches(want, output) && output === first && stats.failed === 0 &&
+        overshoot < MAX_OVERSHOOT &&
         (!options.jit || stats.regions > 0 || ['hello', 'gic', 'ipi', 'boot'].includes(name)); // never hot
       const mips = Math.round(vm.insns() / ms / 1000);
-      report(ok, name, mode, stop, output, `${idles ? `${idles} idles, ` : ''}` +
+      report(ok, name, mode, stop, output, `${idles ? `${idles} idles, ` : ''}overshoot ${overshoot}, ` +
         `${vm.insns()} insns ${mips} MIPS, JIT ${stats.jitInsns} insns in ${stats.regions} regions` +
         `${stats.compileError ? ` (${stats.compileError})` : ''}${vm.report() ? `: ${vm.report()}` : ''}`);
     }
@@ -121,8 +126,11 @@ async function runLoop(vm, now, uart, input = '') {
   let pending = new TextEncoder().encode(input);
   let stop;
   let idles = 0;
+  let overshoot = 0;
   for (;;) {
+    const before = vm.insns();
     stop = vm.run(BUDGET, now());
+    overshoot = Math.max(overshoot, vm.insns() - before - BUDGET);
     const { bytes, at } = vm.takeUart();
     output += new TextDecoder().decode(bytes);
     if (bytes.length > 0) uart(bytes, at);
@@ -138,7 +146,7 @@ async function runLoop(vm, now, uart, input = '') {
       break;
     }
   }
-  return { stop, output, idles };
+  return { stop, output, idles, overshoot };
 }
 
 // One worker thread per vCPU, like web/worker.js: vCPU 0's loads the ELF, then the others start.

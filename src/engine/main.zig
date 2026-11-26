@@ -487,7 +487,7 @@ export fn vm_debug(cpu: u32, index: u32) u64 {
 /// run by JIT code, 1 regions compiled, 2 blocks in them, 3 module bytes, 4 failed compiles,
 /// 5 slow exits, 6 block cache resets, 7 invalidations by code writes, 8 TLB maintenance
 /// (jump cache flushes), 9 blocks dropped, 10 evictions, 11 regions evicted, 12 jump cache
-/// misses.
+/// misses, 13 region calls, 14 region calls through a link (without the dispatcher).
 export fn vm_stat(cpu: u32, index: u32) u64 {
     const c = instance.cpus[cpu];
     const s = c.jit.stats;
@@ -505,6 +505,8 @@ export fn vm_stat(cpu: u32, index: u32) u64 {
         10 => c.cache.counters.evictions,
         11 => c.cache.counters.region_evictions,
         12 => c.cache.counters.jump_misses,
+        13 => s.calls,
+        14 => s.links,
         else => 0,
     };
 }

@@ -149,6 +149,10 @@ pub const State = extern struct {
     /// it to the end of the run slice or the next timer deadline; other vCPUs set it to 0 to
     /// make a running region leave soon (cpu/smp.zig `Mailbox.kick`).
     limit: u64 = 0,
+    /// Not architectural: the wasm address of the vCPU's links (ir/block_cache.zig `Links`), for
+    /// JIT code. jit/module.zig `Jit.call` sets it: modules don't have it in them, so that every
+    /// vCPU's modules of the same code are the same bytes (V8 compiles those once).
+    links: u64 = 0,
     /// The SIMD&FP registers V0–V31 (lane 0 in the low bits), then scratch registers for the
     /// structure loads and stores (cpu/a64/simd.zig). Only `vload`, `vstore` and `simd` ops
     /// touch them (ir/ir.zig), never JIT locals.

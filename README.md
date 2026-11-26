@@ -31,7 +31,8 @@ Then open http://localhost:8080. Options:
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
   divergence (one vCPU only)
-- `?threshold=<n>`: interpreted runs before a block is compiled (default 512)
+- `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
+  `?bare=` program)
 
 ## Test
 ```sh
