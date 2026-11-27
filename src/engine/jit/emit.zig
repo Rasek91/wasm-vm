@@ -41,10 +41,18 @@
 //!   the code map (vm/machine.zig `CodeMap`) for that.
 //! - Instructions the engine performs (`ir.Exit.system`) and undefined ones leave the same way.
 //! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
-//! - The SIMD&FP registers are never in locals: `vload`/`vstore` copy between guest RAM and
-//!   `state.v`, and `simd` ops are wasm SIMD where jit/emit_simd.zig and jit/emit_fp.zig know
-//!   the instruction (FP under a check of FPCR and of the operands, else the helper), or call
-//!   the engine's helper (imported function 0, jit/module.zig).
+//! - `simd` ops are wasm SIMD where jit/emit_simd.zig and jit/emit_fp.zig know the instruction
+//!   (FP under a check of FPCR and of the operands, else the helper), or call the engine's helper
+//!   (imported function 0, jit/module.zig).
+//! - The SIMD&FP registers that the region's inline code reads are v128 locals (`VRegs`): the
+//!   prologue loads them from `state.v`, and every write goes to the local and through to
+//!   `state.v`, so `state.v` is exact at every exit, slow exit, link and helper call. After a
+//!   helper call the locals of the registers it may write (a64/simd.zig `writes`) are loaded
+//!   again.
+//! - FPCR's fast-path bits (round to nearest, no flush to zero) are read into a local at the
+//!   start, and again after the helper performs an MSR or MRS of FPCR or FPSR. The FPSR flags
+//!   the inline code raises (IXC, QC) are or'ed into v128 accumulators (any lane set raises the
+//!   flag) and folded into `state.fpsr` before such a helper call and in the epilogue.
 //! - Within a block, values are wasm locals by IR index. Register reads that the block does not
 //!   overwrite later are used in place, and a register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
@@ -60,6 +68,8 @@ const State = @import("../cpu/state.zig").State;
 const FastTlb = @import("../cpu/state.zig").FastTlb;
 const Reg = @import("../cpu/state.zig").Reg;
 const emit_simd = @import("emit_simd.zig");
+const simd = @import("../cpu/a64/simd.zig");
+const fp = @import("../cpu/fp.zig");
 const BlockCache = @import("../ir/block_cache.zig").BlockCache;
 
 /// Wasm opcodes used by the JIT (and checked by validate.zig).
@@ -314,6 +324,21 @@ const l_state = 0;
 pub const state_local = l_state;
 /// The v128 locals of a region that has `simd` ops, scratch for jit/emit_simd.zig.
 pub const n_vscratch = 12;
+/// The FPSR flags that inline code raises through accumulators (`Fn.raise`), and their bits.
+pub const Flag = enum(u1) {
+    ixc,
+    qc,
+
+    fn shift(flag: Flag) u6 {
+        return switch (flag) {
+            .ixc => 4,
+            .qc => 27,
+        };
+    }
+};
+const n_flags = 2;
+/// The SIMD&FP registers of `State.v` (V0-V31 and the scratch registers).
+const n_vregs = 32 + 4;
 const l_entry = 1;
 const l_delta = 2;
 const l_mask = 3;
@@ -340,6 +365,9 @@ const FlagsKind = enum(u32) { nzcv, adc_x, adc_w, logic_x, logic_w };
 /// Per-op state while emitting one block, kept by the caller (one entry per IR op).
 pub const Scratch = struct {
     vals: [ir.max_block_ops]Val,
+    /// The buffer that `VRegs.find` emits the inline code of a `simd` op into, to see which
+    /// registers it reads.
+    probe: [4 * emit_simd.max_inline_bytes]u8,
     /// The op whose computation a value is (follows register forwarding), for fusing.
     origin: [ir.max_block_ops]ir.Ref,
     /// Register reads that have to be copied, because the block writes the register later.
@@ -386,22 +414,25 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
 
     const has_simd = for (blocks) |rb| {
         if (for (rb.block.ops) |op| {
-            if (op == .simd) break true;
+            if (op == .simd or op == .vload or op == .vstore) break true;
         } else false) break true;
     } else false;
+    const l_v128 = l_values + max_ops + 5;
+    const vregs: VRegs = if (has_simd) .find(blocks, scratch, l_v128 + n_vscratch + n_flags) else .{};
 
     const size_at = w.reserve();
-    // Locals: the fixed i64s and one i64 per value, then kind, cur and the flags kind (i32),
-    // then the address of a fast TLB entry, then the v128 scratch if there are `simd` ops.
+    // Locals: the fixed i64s and one i64 per value, then kind, cur, the flags kind and the
+    // FPCR guard (i32), then the address of a fast TLB entry, then the v128 scratch, the flag
+    // accumulators and the V registers if there are SIMD&FP ops.
     w.uleb(if (has_simd) 4 else 3);
     w.uleb(n_fixed_i64 + max_ops);
     w.byte(@intFromEnum(ValType.i64));
-    w.uleb(3);
+    w.uleb(4);
     w.byte(@intFromEnum(ValType.i32));
     w.uleb(1);
     w.byte(@intFromEnum(layout.addrType()));
     if (has_simd) {
-        w.uleb(n_vscratch);
+        w.uleb(n_vscratch + n_flags + vregs.count);
         w.byte(@intFromEnum(ValType.v128));
     }
     var f: Fn = .{
@@ -413,8 +444,12 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
         .l_kind = l_values + max_ops,
         .l_cur = l_values + max_ops + 1,
         .l_flags_kind = l_values + max_ops + 2,
-        .l_entry_addr = l_values + max_ops + 3,
-        .l_v128 = l_values + max_ops + 4,
+        .l_fpcr_slow = l_values + max_ops + 3,
+        .l_entry_addr = l_values + max_ops + 4,
+        .l_v128 = l_v128,
+        .l_flags = l_v128 + n_vscratch,
+        .has_simd = has_simd,
+        .vregs = vregs,
     };
     f.body(touched, written);
     w.op(.end);
@@ -425,6 +460,37 @@ fn bit(r: Reg) u64 {
     return @as(u64, 1) << @intCast(@intFromEnum(r));
 }
 
+/// The SIMD&FP registers a region keeps in v128 locals: those its inline code reads.
+const VRegs = struct {
+    /// The local of each register, or `none`.
+    local: [n_vregs]u32 = @splat(none),
+    count: u32 = 0,
+
+    const none = std.math.maxInt(u32);
+
+    /// The registers that the `simd` ops (emitted as the region will, into the probe buffer)
+    /// and the `vstore`s of `blocks` read, as locals from `first` on.
+    fn find(blocks: []const RegionBlock, scratch: *Scratch, first: u32) VRegs {
+        var w: Writer = .{ .buf = &scratch.probe };
+        var probe: emit_simd.Probe = .{ .w = &w };
+        for (blocks) |rb| for (rb.block.ops, 0..) |op, k| switch (op) {
+            .simd => |o| {
+                w.len = 0;
+                emit_simd.emitOp(&probe, @intCast(k), o);
+                std.debug.assert(!w.overflow);
+            },
+            .vstore => |o| probe.reads |= @as(u64, 1) << @intCast(o.reg),
+            else => {},
+        };
+        var v: VRegs = .{};
+        for (0..n_vregs) |r| if (probe.reads >> @intCast(r) & 1 != 0) {
+            v.local[r] = first + v.count;
+            v.count += 1;
+        };
+        return v;
+    }
+};
+
 const state_regs = @offsetOf(State, "regs");
 const state_pc = @offsetOf(State, "pc");
 const state_insns = @offsetOf(State, "insns");
@@ -432,6 +498,11 @@ const state_limit = @offsetOf(State, "limit");
 const state_irq = @offsetOf(State, "irq");
 const state_links = @offsetOf(State, "links");
 const state_v = @offsetOf(State, "v");
+const state_fpcr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpcr));
+const state_fpsr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpsr));
+/// FPCR bits that must be clear for the inline FP's fast path: RMode and FZ
+/// (cpu/fp_fast.zig `applies`).
+const fpcr_slow: u64 = fp.fpcr_fz | 3 << fp.fpcr_rmode_shift;
 const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
 const Fn = struct {
@@ -443,9 +514,17 @@ const Fn = struct {
     l_kind: u32,
     l_cur: u32,
     l_flags_kind: u32,
+    /// Non-zero if FPCR rules out the inline FP's fast path.
+    l_fpcr_slow: u32,
     l_entry_addr: u32,
-    /// The first v128 scratch local (if the region has `simd` ops).
+    /// The first v128 scratch local (if the region has SIMD&FP ops).
     l_v128: u32,
+    /// The flag accumulators (`Flag`).
+    l_flags: u32,
+    has_simd: bool,
+    vregs: VRegs,
+    /// The flags that inline code raised.
+    raised: u2 = 0,
     /// Open structured instructions inside the function body.
     depth: u32 = 0,
     /// The block being emitted.
@@ -497,6 +576,10 @@ const Fn = struct {
         w.local(.local_set, l_insns);
         w.local(.local_get, l_entry);
         w.local(.local_set, f.l_cur);
+        if (f.has_simd) {
+            f.loadFpcr();
+            f.loadVRegs(simd.all_registers);
+        }
 
         f.open(.block, void_block); // exit
         f.open(.loop, void_block); // dispatch
@@ -518,6 +601,7 @@ const Fn = struct {
         f.close(); // exit
 
         if (written & bit(.nzcv) != 0) f.materializeFlags();
+        f.flushFlags(f.raised);
         for (0..Reg.count) |r| if (written >> @intCast(r) & 1 != 0) {
             w.local(.local_get, l_state);
             w.local(.local_get, regLocal(@intCast(r)));
@@ -744,15 +828,107 @@ const Fn = struct {
         f.scratch.origin[k] = k;
     }
 
-    /// Calls the engine's helper for `simd` op `o`, which pushes its i64 result.
+    /// Calls the engine's helper for `simd` op `o`, which pushes its i64 result. `state.v` is
+    /// exact already (registers are written through); the locals of what the helper writes
+    /// are loaded again after it. FPSR and FPCR are made exact for, and read again after, an
+    /// MRS or MSR of them.
     pub fn helper(f: *Fn, o: ir.Simd) void {
         const w = f.w;
+        const status = isStatusRegister(o.insn);
+        if (status) f.flushFlags(std.math.maxInt(u2));
         w.local(.local_get, l_state);
         w.i32Const(o.insn);
         w.i32Const(o.aux);
         f.push(o.a);
         w.op(.call);
         w.uleb(0);
+        if (status) f.loadFpcr();
+        f.loadVRegs(simd.writes(o.insn, o.aux));
+    }
+
+    fn isStatusRegister(insn: u32) bool {
+        return insn >> 22 == 0b1101010100;
+    }
+
+    /// Loads the locals of the cached registers in `regs` from `state.v`.
+    fn loadVRegs(f: *Fn, regs: u64) void {
+        const w = f.w;
+        for (f.vregs.local, 0..) |l, r| {
+            if (l == VRegs.none or regs >> @intCast(r) & 1 == 0) continue;
+            w.local(.local_get, l_state);
+            emit_simd.op(w, .v128_load);
+            w.byte(4);
+            w.uleb(state_v + 16 * r);
+            w.local(.local_set, l);
+        }
+    }
+
+    fn loadFpcr(f: *Fn) void {
+        const w = f.w;
+        w.local(.local_get, l_state);
+        w.mem(.i64_load, 3, state_fpcr);
+        w.i64Const(fpcr_slow);
+        w.op(.i64_and);
+        w.op(.i32_wrap_i64);
+        w.local(.local_set, f.l_fpcr_slow);
+    }
+
+    /// FPSR |= the flags in `which` that were raised; clears their accumulators. (Before an MRS
+    /// or MSR, all of them: blocks emitted later may run before it, through a back edge.)
+    fn flushFlags(f: *Fn, which: u2) void {
+        const w = f.w;
+        if (which == 0) return;
+        w.local(.local_get, l_state);
+        w.local(.local_get, l_state);
+        w.mem(.i64_load, 3, state_fpsr);
+        for ([_]Flag{ .ixc, .qc }) |flag| {
+            if (which >> @intFromEnum(flag) & 1 == 0) continue;
+            const l = f.l_flags + @intFromEnum(flag);
+            w.local(.local_get, l);
+            emit_simd.op(w, .v128_any_true);
+            w.op(.i64_extend_i32_u);
+            w.i64Const(flag.shift());
+            w.op(.i64_shl);
+            w.op(.i64_or);
+            emit_simd.constant(w, 0);
+            w.local(.local_set, l);
+        }
+        w.mem(.i64_store, 3, state_fpsr);
+    }
+
+    // The interface of jit/emit_simd.zig and jit/emit_fp.zig to the SIMD&FP state.
+
+    /// Pushes Vn.
+    pub fn getV(f: *Fn, n: u8) void {
+        const l = f.vregs.local[n];
+        if (l != VRegs.none) return f.w.local(.local_get, l);
+        f.w.local(.local_get, l_state);
+        emit_simd.op(f.w, .v128_load);
+        f.w.byte(4);
+        f.w.uleb(state_v + 16 * @as(u64, n));
+    }
+
+    /// Vd = the v128 on top (with the state local below it).
+    pub fn storeV(f: *Fn, d: u8) void {
+        const l = f.vregs.local[d];
+        if (l != VRegs.none) f.w.local(.local_tee, l);
+        emit_simd.op(f.w, .v128_store);
+        f.w.byte(4);
+        f.w.uleb(state_v + 16 * @as(u64, d));
+    }
+
+    /// Pushes non-zero (an i32) if FPCR rules out the inline FP's fast path.
+    pub fn fpcrSlow(f: *Fn) void {
+        f.w.local(.local_get, f.l_fpcr_slow);
+    }
+
+    /// Raises `flag` if any lane of the v128 mask on the stack is set (consumes it).
+    pub fn raise(f: *Fn, flag: Flag) void {
+        const l = f.l_flags + @intFromEnum(flag);
+        f.w.local(.local_get, l);
+        emit_simd.op(f.w, .v128_or);
+        f.w.local(.local_set, l);
+        f.raised |= @as(u2, 1) << @intFromEnum(flag);
     }
 
     /// v128 scratch local `i`.
@@ -1014,38 +1190,41 @@ const Fn = struct {
                 w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
             },
             .store_excl => |o| f.storeExcl(k, o),
-            // SIMD&FP registers stay in `state`: the address goes to a local, then each half is
-            // copied between RAM and the register (after the checks: no partial transfers).
+            // After the checks (no partial transfers): a load writes the register (its local
+            // and `state.v`), with the rest cleared; a store reads it.
             .vload => |o| {
                 f.address(o.addr, o.bytes, o.insn, false, false);
                 w.local(.local_set, f.l_entry_addr);
-                const at = state_v + 16 * @as(u64, o.reg);
-                const loads = [4]Op{ .i64_load8_u, .i64_load16_u, .i64_load32_u, .i64_load };
-                w.local(.local_get, l_state);
-                w.local(.local_get, f.l_entry_addr);
-                w.mem(loads[@min(std.math.log2_int(u8, o.bytes), 3)], 0, f.layout.ram);
-                w.mem(.i64_store, 3, at);
                 w.local(.local_get, l_state);
                 if (o.bytes == 16) {
                     w.local(.local_get, f.l_entry_addr);
-                    w.mem(.i64_load, 0, f.layout.ram + 8);
-                } else w.i64Const(0);
-                w.mem(.i64_store, 3, at + 8);
+                    emit_simd.op(w, .v128_load);
+                    w.byte(0);
+                    w.uleb(f.layout.ram);
+                } else {
+                    const loads = [4]Op{ .i64_load8_u, .i64_load16_u, .i64_load32_u, .i64_load };
+                    emit_simd.constant(w, 0);
+                    w.local(.local_get, f.l_entry_addr);
+                    w.mem(loads[std.math.log2_int(u8, o.bytes)], 0, f.layout.ram);
+                    emit_simd.op(w, .i64x2_replace_lane);
+                    w.byte(0);
+                }
+                f.storeV(o.reg);
             },
             .vstore => |o| {
                 f.address(o.addr, o.bytes, o.insn, true, false);
                 w.local(.local_set, f.l_entry_addr);
-                const at = state_v + 16 * @as(u64, o.reg);
-                const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
                 w.local(.local_get, f.l_entry_addr);
-                w.local(.local_get, l_state);
-                w.mem(.i64_load, 3, at);
-                w.mem(stores[@min(std.math.log2_int(u8, o.bytes), 3)], 0, f.layout.ram);
+                f.getV(o.reg);
                 if (o.bytes == 16) {
-                    w.local(.local_get, f.l_entry_addr);
-                    w.local(.local_get, l_state);
-                    w.mem(.i64_load, 3, at + 8);
-                    w.mem(.i64_store, 0, f.layout.ram + 8);
+                    emit_simd.op(w, .v128_store);
+                    w.byte(0);
+                    w.uleb(f.layout.ram);
+                } else {
+                    const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
+                    emit_simd.op(w, .i64x2_extract_lane);
+                    w.byte(0);
+                    w.mem(stores[std.math.log2_int(u8, o.bytes)], 0, f.layout.ram);
                 }
             },
             // Wasm SIMD where jit/emit_simd.zig knows the instruction, else the engine's helper

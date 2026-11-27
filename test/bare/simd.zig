@@ -442,58 +442,76 @@ fn fpcrOf(r: usize) u64 {
 
 /// FP and the further inlined AdvSIMD instructions, hashed with their FPSR flags, NZCV and X0.
 const sweep_insns = [_][]const u8{
-    "fadd s0, s1, s2",             "fadd d0, d1, d2",              "fsub s0, s1, s2",              "fsub d0, d1, d2",
-    "fmul s0, s1, s2",             "fmul d0, d1, d2",              "fdiv s0, s1, s2",              "fdiv d0, d1, d2",
-    "fnmul s0, s1, s2",            "fnmul d0, d1, d2",             "fsqrt s0, s1",                 "fsqrt d0, d1",
-    "fmadd s0, s1, s2, s0",        "fmsub s0, s1, s2, s0",         "fnmadd s0, s1, s2, s0",        "fnmsub s0, s1, s2, s0",
-    "fmadd d0, d1, d2, d0",        "fmax s0, s1, s2",              "fmin d0, d1, d2",              "fmaxnm d0, d1, d2",
-    "fminnm s0, s1, s2",           "fcmp s1, s2",                  "fcmpe d1, d2",                 "fcmp d1, #0.0",
-    "fcmpe s1, #0.0",              "fcsel d0, d1, d2, ne",         "fcsel s0, s1, s2, ge",         "fcvt d0, s1",
-    "fcvt s0, d1",                 "scvtf s0, x0",                 "scvtf d0, x0",                 "ucvtf s0, x0",
-    "ucvtf d0, x0",                "scvtf d0, w0",                 "ucvtf s0, w0",                 "scvtf s0, w0",
-    "ucvtf d0, w0",                "fcvtzs x0, d1",                "fcvtzu x0, d1",                "fcvtzs w0, s1",
-    "fcvtzu w0, s1",               "fcvtzs w0, d1",                "fcvtzu x0, s1",                "fcvtzs x0, s1",
-    "fcvtzu w0, d1",               "fmov x0, d1",                  "fmov d0, x0",                  "fmov s0, w0",
-    "fmov w0, s1",                 "fmov v0.d[1], x0",             "fmov x0, v1.d[1]",             "fmov d0, d1",
-    "fmov s0, s1",                 "fabs s0, s1",                  "fabs d0, d1",                  "fneg s0, s1",
-    "fneg d0, d1",                 "fmov s0, #1.5",                "fmov d0, #-0.125",             "fadd v0.4s, v1.4s, v2.4s",
-    "fadd v0.2s, v1.2s, v2.2s",    "fadd v0.2d, v1.2d, v2.2d",     "fsub v0.4s, v1.4s, v2.4s",     "fsub v0.2d, v1.2d, v2.2d",
-    "fmul v0.4s, v1.4s, v2.4s",    "fmul v0.2s, v1.2s, v2.2s",     "fmul v0.2d, v1.2d, v2.2d",     "fmulx v0.4s, v1.4s, v2.4s",
-    "fdiv v0.4s, v1.4s, v2.4s",    "fdiv v0.2d, v1.2d, v2.2d",     "fsqrt v0.4s, v1.4s",           "fsqrt v0.2d, v1.2d",
-    "fmla v0.4s, v1.4s, v2.4s",    "fmla v0.2s, v1.2s, v2.2s",     "fmls v0.4s, v1.4s, v2.4s",     "fmla v0.2d, v1.2d, v2.2d",
-    "fmla v0.4s, v1.4s, v2.s[1]",  "fmls v0.2s, v1.2s, v2.s[3]",   "fmul v0.4s, v1.4s, v2.s[2]",   "fmul v0.2d, v1.2d, v2.d[1]",
-    "scvtf v0.4s, v1.4s",          "ucvtf v0.4s, v1.4s",           "scvtf v0.2d, v1.2d",           "ucvtf v0.2d, v1.2d",
-    "ucvtf v0.2s, v1.2s",          "fcvtzs v0.4s, v1.4s",          "fcvtzu v0.4s, v1.4s",          "fcvtzs v0.2d, v1.2d",
-    "fcvtzu v0.2d, v1.2d",         "fabs v0.4s, v1.4s",            "fneg v0.2d, v1.2d",            "fneg v0.2s, v1.2s",
-    "fcmeq v0.4s, v1.4s, v2.4s",   "fcmge v0.2d, v1.2d, v2.2d",    "fcmgt v0.4s, v1.4s, v2.4s",    "facge v0.4s, v1.4s, v2.4s",
-    "facgt v0.2d, v1.2d, v2.2d",   "fcmeq v0.4s, v1.4s, #0.0",     "fcmge v0.2d, v1.2d, #0.0",     "fcmgt v0.4s, v1.4s, #0.0",
-    "fcmle v0.2s, v1.2s, #0.0",    "fcmlt v0.2d, v1.2d, #0.0",     "faddp v0.4s, v1.4s, v2.4s",    "faddp v0.2d, v1.2d, v2.2d",
-    "faddp v0.2s, v1.2s, v2.2s",   "fmax v0.4s, v1.4s, v2.4s",     "fmin v0.2d, v1.2d, v2.2d",     "fmaxnm v0.4s, v1.4s, v2.4s",
-    "fminnm v0.2d, v1.2d, v2.2d",  "umull v0.2d, v1.2s, v2.2s",    "smull2 v0.4s, v1.8h, v2.8h",   "umull v0.8h, v1.8b, v2.8b",
-    "smlal v0.2d, v1.2s, v2.2s",   "umlal2 v0.8h, v1.16b, v2.16b", "smlsl v0.4s, v1.4h, v2.4h",    "umlsl2 v0.2d, v1.4s, v2.4s",
-    "uaddl v0.8h, v1.8b, v2.8b",   "saddl2 v0.4s, v1.8h, v2.8h",   "usubl v0.2d, v1.2s, v2.2s",    "ssubl2 v0.8h, v1.16b, v2.16b",
-    "uaddw v0.4s, v1.4s, v2.4h",   "saddw2 v0.2d, v1.2d, v2.4s",   "usubw2 v0.8h, v1.8h, v2.16b",  "ssubw v0.4s, v1.4s, v2.4h",
-    "xtn v0.8b, v1.8h",            "xtn2 v0.4s, v1.2d",            "xtn v0.4h, v1.4s",             "sxtl v0.8h, v1.8b",
-    "uxtl2 v0.4s, v1.8h",          "sshll v0.2d, v1.2s, #5",       "ushll2 v0.8h, v1.16b, #7",     "mla v0.8h, v1.8h, v2.8h",
-    "mls v0.4s, v1.4s, v2.4s",     "mla v0.2s, v1.2s, v2.2s",      "mla v0.16b, v1.16b, v2.16b",   "mul v0.8h, v1.8h, v2.h[5]",
-    "mul v0.4s, v1.4s, v2.s[3]",   "mla v0.4h, v1.4h, v2.h[7]",    "mls v0.4s, v1.4s, v2.s[1]",    "uaba v0.16b, v1.16b, v2.16b",
-    "saba v0.8h, v1.8h, v2.8h",    "uabd v0.4s, v1.4s, v2.4s",     "sabd v0.2s, v1.2s, v2.2s",     "usra v0.4s, v1.4s, #4",
-    "ssra v0.16b, v1.16b, #8",     "usra v0.2d, v1.2d, #64",       "ssra v0.2d, v1.2d, #3",        "sli v0.8h, v1.8h, #13",
-    "sli v0.2d, v1.2d, #0",        "sri v0.4s, v1.4s, #32",        "sri v0.16b, v1.16b, #3",       "shrn v0.8b, v1.8h, #4",
-    "shrn2 v0.4s, v1.2d, #32",     "addv b0, v1.16b",              "addv h0, v1.8h",               "addv s0, v1.4s",
-    "smaxv b0, v1.8b",             "umaxv h0, v1.4h",              "sminv s0, v1.4s",              "uminv b0, v1.16b",
-    "addp v0.16b, v1.16b, v2.16b", "addp v0.2d, v1.2d, v2.2d",     "addp v0.4h, v1.4h, v2.4h",     "smaxp v0.4s, v1.4s, v2.4s",
-    "uminp v0.8b, v1.8b, v2.8b",   "uqadd v0.8h, v1.8h, v2.8h",    "sqadd v0.16b, v1.16b, v2.16b", "uqsub v0.8b, v1.8b, v2.8b",
-    "sqsub v0.4h, v1.4h, v2.4h",   "sqadd v0.4s, v1.4s, v2.4s",    "cmeq v0.8h, v1.8h, #0",        "cmge v0.16b, v1.16b, #0",
-    "cmgt v0.4s, v1.4s, #0",       "cmle v0.2d, v1.2d, #0",        "cmlt v0.8b, v1.8b, #0",        "rev16 v0.16b, v1.16b",
-    "rev32 v0.8h, v1.8h",          "rev64 v0.4s, v1.4s",           "rev64 v0.8b, v1.8b",           "urhadd v0.16b, v1.16b, v2.16b",
-    "urhadd v0.4h, v1.4h, v2.4h",  "uaddlp v0.8h, v1.16b",         "saddlp v0.2s, v1.4h",          "uadalp v0.4s, v1.8h",
-    "sadalp v0.4h, v1.8b",         "dup v0.16b, w0",               "dup v0.2d, x0",                "dup v0.4h, w0",
-    "umov w0, v1.b[5]",            "umov w0, v1.h[6]",             "mov w0, v1.s[3]",              "mov x0, v1.d[1]",
-    "smov x0, v1.h[3]",            "smov w0, v1.b[9]",             "smov x0, v1.s[2]",             "mov v0.s[3], w0",
-    "mov v0.b[7], w0",             "mov v0.d[1], x0",              "mov v0.d[1], v1.d[0]",         "mov v0.b[7], v1.b[13]",
-    "mov v0.h[2], v1.h[6]",        "mov d0, v1.d[1]",              "mov s0, v1.s[2]",              "mov b0, v1.b[3]",
-    "mov h0, v1.h[5]",
+    "fadd s0, s1, s2",              "fadd d0, d1, d2",              "fsub s0, s1, s2",              "fsub d0, d1, d2",
+    "fmul s0, s1, s2",              "fmul d0, d1, d2",              "fdiv s0, s1, s2",              "fdiv d0, d1, d2",
+    "fnmul s0, s1, s2",             "fnmul d0, d1, d2",             "fsqrt s0, s1",                 "fsqrt d0, d1",
+    "fmadd s0, s1, s2, s0",         "fmsub s0, s1, s2, s0",         "fnmadd s0, s1, s2, s0",        "fnmsub s0, s1, s2, s0",
+    "fmadd d0, d1, d2, d0",         "fmax s0, s1, s2",              "fmin d0, d1, d2",              "fmaxnm d0, d1, d2",
+    "fminnm s0, s1, s2",            "fcmp s1, s2",                  "fcmpe d1, d2",                 "fcmp d1, #0.0",
+    "fcmpe s1, #0.0",               "fcsel d0, d1, d2, ne",         "fcsel s0, s1, s2, ge",         "fcvt d0, s1",
+    "fcvt s0, d1",                  "scvtf s0, x0",                 "scvtf d0, x0",                 "ucvtf s0, x0",
+    "ucvtf d0, x0",                 "scvtf d0, w0",                 "ucvtf s0, w0",                 "scvtf s0, w0",
+    "ucvtf d0, w0",                 "fcvtzs x0, d1",                "fcvtzu x0, d1",                "fcvtzs w0, s1",
+    "fcvtzu w0, s1",                "fcvtzs w0, d1",                "fcvtzu x0, s1",                "fcvtzs x0, s1",
+    "fcvtzu w0, d1",                "fmov x0, d1",                  "fmov d0, x0",                  "fmov s0, w0",
+    "fmov w0, s1",                  "fmov v0.d[1], x0",             "fmov x0, v1.d[1]",             "fmov d0, d1",
+    "fmov s0, s1",                  "fabs s0, s1",                  "fabs d0, d1",                  "fneg s0, s1",
+    "fneg d0, d1",                  "fmov s0, #1.5",                "fmov d0, #-0.125",             "fadd v0.4s, v1.4s, v2.4s",
+    "fadd v0.2s, v1.2s, v2.2s",     "fadd v0.2d, v1.2d, v2.2d",     "fsub v0.4s, v1.4s, v2.4s",     "fsub v0.2d, v1.2d, v2.2d",
+    "fmul v0.4s, v1.4s, v2.4s",     "fmul v0.2s, v1.2s, v2.2s",     "fmul v0.2d, v1.2d, v2.2d",     "fmulx v0.4s, v1.4s, v2.4s",
+    "fdiv v0.4s, v1.4s, v2.4s",     "fdiv v0.2d, v1.2d, v2.2d",     "fsqrt v0.4s, v1.4s",           "fsqrt v0.2d, v1.2d",
+    "fmla v0.4s, v1.4s, v2.4s",     "fmla v0.2s, v1.2s, v2.2s",     "fmls v0.4s, v1.4s, v2.4s",     "fmla v0.2d, v1.2d, v2.2d",
+    "fmla v0.4s, v1.4s, v2.s[1]",   "fmls v0.2s, v1.2s, v2.s[3]",   "fmul v0.4s, v1.4s, v2.s[2]",   "fmul v0.2d, v1.2d, v2.d[1]",
+    "scvtf v0.4s, v1.4s",           "ucvtf v0.4s, v1.4s",           "scvtf v0.2d, v1.2d",           "ucvtf v0.2d, v1.2d",
+    "ucvtf v0.2s, v1.2s",           "fcvtzs v0.4s, v1.4s",          "fcvtzu v0.4s, v1.4s",          "fcvtzs v0.2d, v1.2d",
+    "fcvtzu v0.2d, v1.2d",          "fabs v0.4s, v1.4s",            "fneg v0.2d, v1.2d",            "fneg v0.2s, v1.2s",
+    "fcmeq v0.4s, v1.4s, v2.4s",    "fcmge v0.2d, v1.2d, v2.2d",    "fcmgt v0.4s, v1.4s, v2.4s",    "facge v0.4s, v1.4s, v2.4s",
+    "facgt v0.2d, v1.2d, v2.2d",    "fcmeq v0.4s, v1.4s, #0.0",     "fcmge v0.2d, v1.2d, #0.0",     "fcmgt v0.4s, v1.4s, #0.0",
+    "fcmle v0.2s, v1.2s, #0.0",     "fcmlt v0.2d, v1.2d, #0.0",     "faddp v0.4s, v1.4s, v2.4s",    "faddp v0.2d, v1.2d, v2.2d",
+    "faddp v0.2s, v1.2s, v2.2s",    "fmax v0.4s, v1.4s, v2.4s",     "fmin v0.2d, v1.2d, v2.2d",     "fmaxnm v0.4s, v1.4s, v2.4s",
+    "fminnm v0.2d, v1.2d, v2.2d",   "umull v0.2d, v1.2s, v2.2s",    "smull2 v0.4s, v1.8h, v2.8h",   "umull v0.8h, v1.8b, v2.8b",
+    "smlal v0.2d, v1.2s, v2.2s",    "umlal2 v0.8h, v1.16b, v2.16b", "smlsl v0.4s, v1.4h, v2.4h",    "umlsl2 v0.2d, v1.4s, v2.4s",
+    "uaddl v0.8h, v1.8b, v2.8b",    "saddl2 v0.4s, v1.8h, v2.8h",   "usubl v0.2d, v1.2s, v2.2s",    "ssubl2 v0.8h, v1.16b, v2.16b",
+    "uaddw v0.4s, v1.4s, v2.4h",    "saddw2 v0.2d, v1.2d, v2.4s",   "usubw2 v0.8h, v1.8h, v2.16b",  "ssubw v0.4s, v1.4s, v2.4h",
+    "xtn v0.8b, v1.8h",             "xtn2 v0.4s, v1.2d",            "xtn v0.4h, v1.4s",             "sxtl v0.8h, v1.8b",
+    "uxtl2 v0.4s, v1.8h",           "sshll v0.2d, v1.2s, #5",       "ushll2 v0.8h, v1.16b, #7",     "mla v0.8h, v1.8h, v2.8h",
+    "mls v0.4s, v1.4s, v2.4s",      "mla v0.2s, v1.2s, v2.2s",      "mla v0.16b, v1.16b, v2.16b",   "mul v0.8h, v1.8h, v2.h[5]",
+    "mul v0.4s, v1.4s, v2.s[3]",    "mla v0.4h, v1.4h, v2.h[7]",    "mls v0.4s, v1.4s, v2.s[1]",    "uaba v0.16b, v1.16b, v2.16b",
+    "saba v0.8h, v1.8h, v2.8h",     "uabd v0.4s, v1.4s, v2.4s",     "sabd v0.2s, v1.2s, v2.2s",     "usra v0.4s, v1.4s, #4",
+    "ssra v0.16b, v1.16b, #8",      "usra v0.2d, v1.2d, #64",       "ssra v0.2d, v1.2d, #3",        "sli v0.8h, v1.8h, #13",
+    "sli v0.2d, v1.2d, #0",         "sri v0.4s, v1.4s, #32",        "sri v0.16b, v1.16b, #3",       "shrn v0.8b, v1.8h, #4",
+    "shrn2 v0.4s, v1.2d, #32",      "addv b0, v1.16b",              "addv h0, v1.8h",               "addv s0, v1.4s",
+    "smaxv b0, v1.8b",              "umaxv h0, v1.4h",              "sminv s0, v1.4s",              "uminv b0, v1.16b",
+    "addp v0.16b, v1.16b, v2.16b",  "addp v0.2d, v1.2d, v2.2d",     "addp v0.4h, v1.4h, v2.4h",     "smaxp v0.4s, v1.4s, v2.4s",
+    "uminp v0.8b, v1.8b, v2.8b",    "uqadd v0.8h, v1.8h, v2.8h",    "sqadd v0.16b, v1.16b, v2.16b", "uqsub v0.8b, v1.8b, v2.8b",
+    "sqsub v0.4h, v1.4h, v2.4h",    "sqadd v0.4s, v1.4s, v2.4s",    "cmeq v0.8h, v1.8h, #0",        "cmge v0.16b, v1.16b, #0",
+    "cmgt v0.4s, v1.4s, #0",        "cmle v0.2d, v1.2d, #0",        "cmlt v0.8b, v1.8b, #0",        "rev16 v0.16b, v1.16b",
+    "rev32 v0.8h, v1.8h",           "rev64 v0.4s, v1.4s",           "rev64 v0.8b, v1.8b",           "urhadd v0.16b, v1.16b, v2.16b",
+    "urhadd v0.4h, v1.4h, v2.4h",   "uaddlp v0.8h, v1.16b",         "saddlp v0.2s, v1.4h",          "uadalp v0.4s, v1.8h",
+    "sadalp v0.4h, v1.8b",          "dup v0.16b, w0",               "dup v0.2d, x0",                "dup v0.4h, w0",
+    "umov w0, v1.b[5]",             "umov w0, v1.h[6]",             "mov w0, v1.s[3]",              "mov x0, v1.d[1]",
+    "smov x0, v1.h[3]",             "smov w0, v1.b[9]",             "smov x0, v1.s[2]",             "mov v0.s[3], w0",
+    "mov v0.b[7], w0",              "mov v0.d[1], x0",              "mov v0.d[1], v1.d[0]",         "mov v0.b[7], v1.b[13]",
+    "mov v0.h[2], v1.h[6]",         "mov d0, v1.d[1]",              "mov s0, v1.s[2]",              "mov b0, v1.b[3]",
+    "mov h0, v1.h[5]",              "uqsub h0, h1, h2",             "uqsub b0, b1, b2",             "uqadd s0, s1, s2",
+    "uqadd d0, d1, d2",             "uqsub d0, d1, d2",             "sqadd h0, h1, h2",             "sqsub s0, s1, s2",
+    "sqadd d0, d1, d2",             "sqsub d0, d1, d2",             "uqadd v0.4s, v1.4s, v2.4s",    "uqsub v0.2d, v1.2d, v2.2d",
+    "uqadd v0.2d, v1.2d, v2.2d",    "sqsub v0.2s, v1.2s, v2.2s",    "sqadd v0.2d, v1.2d, v2.2d",    "sqsub v0.2d, v1.2d, v2.2d",
+    "uqsub v0.4s, v1.4s, v2.4s",    "sqdmulh v0.8h, v1.8h, v2.8h",  "sqrdmulh v0.8h, v1.8h, v2.8h", "sqdmulh v0.4s, v1.4s, v2.4s",
+    "sqrdmulh v0.2s, v1.2s, v2.2s", "sqdmulh h0, h1, h2",           "sqrdmulh s0, s1, s2",          "sqrdmulh v0.4h, v1.4h, v2.4h",
+    "mul v0.16b, v1.16b, v2.16b",   "mul v0.8b, v1.8b, v2.8b",      "mla v0.16b, v1.16b, v2.16b",   "mls v0.8b, v1.8b, v2.8b",
+    "fmsub d0, d1, d2, d0",         "fnmadd d0, d1, d2, d0",        "fnmsub d0, d2, d1, d0",        "fmls v0.2d, v1.2d, v2.2d",
+    "fmla v0.2d, v1.2d, v2.d[1]",   "fmls v0.2d, v2.2d, v1.d[0]",   "frintm d0, d1",                "frinta s0, s1",
+    "frintx d0, d1",                "frintn s0, s1",                "frintp d0, d1",                "frintz s0, s1",
+    "frinti d0, d1",                "frintn v0.4s, v1.4s",          "frinta v0.2d, v1.2d",          "frintp v0.2s, v1.2s",
+    "frintz v0.2d, v1.2d",          "frinti v0.4s, v1.4s",          "frintx v0.4s, v1.4s",          "frintm v0.2d, v1.2d",
+    "frinta v0.4s, v1.4s",          "fcvtl v0.2d, v1.2s",           "fcvtl2 v0.2d, v1.4s",          "fcvtn v0.2s, v1.2d",
+    "fcvtn2 v0.4s, v1.2d",          "fmaxv s0, v1.4s",              "fminv s0, v1.4s",              "fmaxnmv s0, v1.4s",
+    "fminnmv s0, v1.4s",            "fabd v0.4s, v1.4s, v2.4s",     "fabd v0.2d, v1.2d, v2.2d",     "fabd d0, d1, d2",
+    "fabd s0, s1, s2",              "faddp d0, v1.2d",              "faddp s0, v1.2s",              "fcmge d0, d1, d2",
+    "facgt s0, s1, s2",             "fcmeq d0, d1, #0.0",           "fcmlt s0, s1, #0.0",           "scvtf d0, d1",
+    "ucvtf s0, s1",                 "fcvtzs d0, d1",                "fcvtzu s0, s1",                "fmul d0, d1, v2.d[1]",
+    "fmla s0, s1, v2.s[3]",         "fmls d0, d1, v2.d[0]",         "fmulx d0, d1, d2",             "fmulx s0, s1, v2.s[1]",
 };
 
 const sweep_inputs = blk: {
@@ -669,4 +687,96 @@ fn fastPath() void {
     // The destination one of the operands.
     expect("uqsub v1.16b, v1.16b, v2.16b\n mov v0.16b, v1.16b", in_, .v0, 128, 0, qc);
     expect("sqadd v2.8h, v1.8h, v2.8h\n mov v0.16b, v2.16b", in_, .v0, 128, s4(0x0102_7f81), 0);
+    // 32 and 64-bit saturation, scalar and vector.
+    in_.v1 = 0x7fff_ffff_0000_0001_ffff_ffff_8000_0000;
+    in_.v2 = 0x0000_0001_0000_0001_0000_0002_ffff_ffff;
+    expect("sqadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x7fff_ffff_0000_0002_0000_0001_8000_0000, qc);
+    expect("uqadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x8000_0000_0000_0002_ffff_ffff_ffff_ffff, qc);
+    expect("sqsub v0.2d, v1.2d, v2.2d", in_, .v0, 128, 0x7fff_fffe_0000_0000_ffff_fffc_8000_0001, 0);
+    expect("uqsub v0.2d, v2.2d, v1.2d", in_, .v0, 128, 0, qc);
+    expect("uqsub d0, d1, d2", in_, .v0, 128, 0xffff_fffc_8000_0001, 0);
+    expect("sqadd s0, s1, s2", in_, .v0, 128, 0x8000_0000, qc);
+    expect("uqadd s0, s1, s2", in_, .v0, 128, 0xffff_ffff, qc);
+    in_.v1 = 0x8000_0000_0000_0000;
+    in_.v2 = 1;
+    expect("sqsub d0, d1, d2", in_, .v0, 128, 0x8000_0000_0000_0000, qc);
+    expect("sqadd d0, d1, d2", in_, .v0, 128, 0x8000_0000_0000_0001, 0);
+    in_.v2 = 0x8000_0000_0000_0000;
+    expect("sqadd d0, d1, d2", in_, .v0, 128, 0x8000_0000_0000_0000, qc);
+    in_.v1 = s4(0x0002_ff00);
+    in_.v2 = s4(0x0003_0002);
+    expect("uqsub h0, h1, h2", in_, .v0, 128, 0xfefe, 0);
+    expect("uqsub h0, h2, h1", in_, .v0, 128, 0, qc);
+    // The doubling multiplies: only the most negative value squared saturates.
+    in_.v1 = s4(0x8000_8000);
+    in_.v2 = s4(0x8000_4000);
+    expect("sqdmulh v0.8h, v1.8h, v2.8h", in_, .v0, 128, s4(0x7fff_c000), qc);
+    expect("sqrdmulh h0, h2, h2", in_, .v0, 128, 0x2000, 0);
+    in_.v1 = 0x8000_0000_8000_0000_4000_0000_0000_0003;
+    in_.v2 = 0x8000_0000_7fff_ffff_4000_0000_8000_0001;
+    expect("sqdmulh v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x7fff_ffff_8000_0001_2000_0000_ffff_fffd, qc);
+    expect("sqrdmulh v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x7fff_ffff_8000_0001_2000_0000_ffff_fffd, qc);
+    expect("sqrdmulh s0, s1, s2", in_, .v0, 128, 0xffff_fffd, 0);
+    // 8-bit multiplies keep the low byte of each product.
+    in_.v1 = s4(0xff10_0302);
+    in_.v2 = s4(0xff11_0507);
+    expect("mul v0.16b, v1.16b, v2.16b", in_, .v0, 128, s4(0x0110_0f0e), 0);
+    in_.v0 = s4(0x0101_0101);
+    expect("mla v0.8b, v1.8b, v2.8b", in_, .v0, 128, 0x0211_100f_0211_100f, 0);
+    // Rounding to integers: ties away from zero, the sign of a zero, FRINTX's inexact flag.
+    in_ = z;
+    in_.v1 = 0x8000_0000_bf00_0000_c020_0000_4020_0000; // -0, -0.5, -2.5, 2.5
+    expect("frinta v0.4s, v1.4s", in_, .v0, 128, 0x8000_0000_bf80_0000_c040_0000_4040_0000, 0);
+    expect("frintn v0.4s, v1.4s", in_, .v0, 128, 0x8000_0000_8000_0000_c000_0000_4000_0000, 0);
+    expect("frintm v0.4s, v1.4s", in_, .v0, 128, 0x8000_0000_bf80_0000_c040_0000_4000_0000, 0);
+    expect("frintx s0, s1", in_, .v0, 128, 0x4000_0000, ixc);
+    in_.v1 = 0xbfd3_3333_3333_3333; // -0.3
+    expect("frinta d0, d1", in_, .v0, 128, 0x8000_0000_0000_0000, 0);
+    expect("frintp d0, d1", in_, .v0, 128, 0x8000_0000_0000_0000, 0);
+    // Narrowing into the upper half keeps the lower one; an inexact lane raises IXC.
+    in_.v0 = 0x1234_5678_9abc_def0;
+    in_.v1 = 0x3fb9_9999_9999_999a_3ff8_0000_0000_0000; // 0.1, 1.5
+    expect("fcvtn2 v0.4s, v1.2d", in_, .v0, 128, 0x3dcc_cccd_3fc0_0000_1234_5678_9abc_def0, ixc);
+    in_.v0 = 0x3dcc_cccd_3fc0_0000_1234_5678_9abc_def0;
+    expect("fcvtl2 v0.2d, v0.4s", in_, .v0, 128, 0x3fb9_9999_a000_0000_3ff8_0000_0000_0000, 0);
+    // The double precision multiply-add: exact, a cancellation to a tie, inexact.
+    in_ = z;
+    in_.v1 = 0x3ff8_0000_0000_0000; // 1.5
+    in_.v2 = 0x3ff8_0000_0000_0000;
+    in_.v0 = 0xbff0_0000_0000_0000; // -1
+    expect("fmadd d0, d1, d2, d0", in_, .v0, 128, 0x3ff4_0000_0000_0000, 0);
+    in_.v1 = 0x3ff0_0000_0000_0001; // 1 + 2^-52
+    in_.v2 = 0x3ff0_0000_0000_0001;
+    expect("fmadd d0, d1, d2, d0", in_, .v0, 128, 0x3cc0_0000_0000_0000, ixc); // 2^-51 + 2^-104 ties to even
+    in_.v0 = 0x3ff0_0000_0000_0000;
+    expect("fmadd d0, d1, d2, d0", in_, .v0, 128, 0x4000_0000_0000_0001, ixc);
+
+    // Chains through the helper: it reads what the inline code wrote and the inline code reads
+    // what it wrote (PMUL is not inlined).
+    in_ = z;
+    in_.v1 = 0x3e80_0000_c040_0000_3fc0_0000_4000_0000; // 0.25, -3, 1.5, 2
+    in_.v2 = 0x3d80_0000_40a0_0000_3f80_0000_4040_0000; // 1/16, 5, 1, 3
+    expect("fadd v1.4s, v1.4s, v2.4s\n pmul v2.16b, v1.16b, v1.16b\n fadd v0.4s, v2.4s, v1.4s", in_, .v0, 128, 0x5400_0000_4000_0000_4020_0000_40a0_0000, ixc);
+    expect("fadd v1.4s, v1.4s, v2.4s\n pmul v1.16b, v1.16b, v2.16b\n fadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x3d80_0000_40a0_0000_bf80_0000_4040_0000, ixc);
+    // A rounding mode change between two additions takes effect at once, both ways.
+    in_ = z;
+    in_.v1 = one32;
+    in_.v2 = 0x3380_0001; // 2^-24 (1 + 2^-23)
+    in_.x0 = 3 << 22; // round towards zero
+    expect("fadd s0, s1, s2\n msr fpcr, x0\n fadd s0, s0, s2\n msr fpcr, xzr", in_, .v0, 128, 0x3f80_0001, ixc);
+    expect("msr fpcr, x0\n fadd s0, s1, s2\n msr fpcr, xzr\n fadd s0, s0, s2", in_, .v0, 128, 0x3f80_0001, ixc);
+    // Flags raised before an FPSR access are in it; a write clears them.
+    expect("fadd s0, s1, s2\n mrs x0, fpsr\n msr fpsr, xzr", in_, .x0, 64, ixc, 0);
+    expect("fadd s0, s1, s2\n msr fpsr, xzr\n fadd s0, s1, s1", in_, .v0, 128, 0x4000_0000, 0);
+    in_.v1 = 0x7fff_ffff;
+    expect("sqadd s0, s1, s1\n mrs x0, fpsr\n msr fpsr, xzr", in_, .x0, 64, qc, 0);
+    // A dependent chain around a loop and across a taken and a not taken branch.
+    in_ = z;
+    in_.v0 = 0x3ff0_0000_0000_0000_3ff0_0000_0000_0000; // 1
+    in_.v1 = 0x3fb9_9999_9999_999a_3fb9_9999_9999_999a; // 0.1
+    expect("mov x9, #3\n 1: fmla v0.2d, v1.2d, v1.2d\n subs x9, x9, #1\n b.ne 1b", in_, .v0, 128, 0x3ff0_7ae1_47ae_147b_3ff0_7ae1_47ae_147b, ixc);
+    in_.x0 = 1;
+    expect("fadd v0.2d, v0.2d, v0.2d\n cbz x0, 1f\n fadd v0.2d, v0.2d, v0.2d\n 1: fmul v0.2d, v0.2d, v0.2d", in_, .v0, 128, d2(0x4030_0000_0000_0000), 0);
+    in_.x0 = 0;
+    expect("fadd v0.2d, v0.2d, v0.2d\n cbz x0, 1f\n fadd v0.2d, v0.2d, v0.2d\n 1: fmul v0.2d, v0.2d, v0.2d", in_, .v0, 128, d2(0x4010_0000_0000_0000), 0);
 }

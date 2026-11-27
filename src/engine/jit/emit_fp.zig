@@ -27,9 +27,6 @@ const es = @import("emit_simd.zig");
 const Op = es.Op;
 const Writer = emit.Writer;
 
-/// FPCR bits that must be clear for the fast path: RMode and FZ (`fp_fast.applies`).
-const fpcr_slow: u64 = fp.fpcr_fz | 3 << fp.fpcr_rmode_shift;
-
 /// Emits `simd` op `k` inline if it is an FP instruction done here; returns false (having
 /// emitted nothing) otherwise.
 pub fn emitInline(f: anytype, k: ir.Ref, o: ir.Simd) bool {
@@ -37,10 +34,13 @@ pub fn emitInline(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     if (insn >> 25 & 7 != 0b111) return false;
     if (insn >> 28 & 1 == 1) {
         if (insn >> 30 & 1 == 0) return scalarFp(f, k, o);
-        return false; // AdvSIMD scalar FP: the helper
+        // AdvSIMD scalar FP: the vector forms on one element (the encodings are the vector ones
+        // with Q set; `classify` only lets the scalar instructions through).
+        if (insn >> 31 != 0) return false;
+        return vectorFp(f, k, o, true);
     }
     if (insn >> 31 != 0) return false;
-    return vectorFp(f, k, o);
+    return vectorFp(f, k, o, false);
 }
 
 /// The active lanes of an operation: single or double precision, in the low `bits` bits
@@ -89,6 +89,9 @@ const FOp = enum {
     min,
     max,
     trunc,
+    nearest,
+    floor,
+    ceil,
 
     fn f32x4(x: FOp) Op {
         return switch (x) {
@@ -108,6 +111,9 @@ const FOp = enum {
             .min => .f32x4_min,
             .max => .f32x4_max,
             .trunc => .f32x4_trunc,
+            .nearest => .f32x4_nearest,
+            .floor => .f32x4_floor,
+            .ceil => .f32x4_ceil,
         };
     }
 
@@ -129,6 +135,9 @@ const FOp = enum {
             .min => .f64x2_min,
             .max => .f64x2_max,
             .trunc => .f64x2_trunc,
+            .nearest => .f64x2_nearest,
+            .floor => .f64x2_floor,
+            .ceil => .f64x2_ceil,
         };
     }
 };
@@ -175,7 +184,7 @@ fn konst(f: anytype, c: u128) void {
 }
 
 fn ld(f: anytype, n: u5) void {
-    es.loadV(f.w, n);
+    f.getV(n);
 }
 
 /// Pushes |local i| < `x` (a lane mask; false for NaNs).
@@ -222,11 +231,7 @@ fn begin(f: anytype, result: bool, fpcr_guard: bool) void {
     w.op(.block);
     w.byte(emit.void_block);
     if (fpcr_guard) {
-        w.local(.local_get, emit.state_local);
-        w.mem(.i64_load, 3, es.state_fpcr);
-        w.i64Const(fpcr_slow);
-        w.op(.i64_and);
-        w.op(.i32_wrap_i64);
+        f.fpcrSlow();
         bailIf(f);
     }
 }
@@ -259,25 +264,13 @@ fn end(f: anytype, k: ir.Ref, o: ir.Simd, result: bool) void {
     if (result) f.result(k) else f.noResult(k);
 }
 
-/// FPSR |= `bit` if any lane in `keep` of the mask pushed by `mask` is set: call `flagsBegin`,
-/// push the mask, then `flagsEnd`.
-fn flagsBegin(f: anytype) void {
-    f.w.local(.local_get, emit.state_local);
-    es.loadFpsr(f.w);
-}
-
-fn flagsEnd(f: anytype, keep: u128, bit: u32) void {
-    const w: *Writer = f.w;
+/// Raises IXC if any lane in `keep` of the mask on the stack is set.
+fn inexact(f: anytype, keep: u128) void {
     if (keep != std.math.maxInt(u128)) {
         konst(f, keep);
         sop(f, .v128_and);
     }
-    sop(f, .v128_any_true);
-    w.op(.i64_extend_i32_u);
-    w.i64Const(std.math.log2_int(u32, bit));
-    w.op(.i64_shl);
-    w.op(.i64_or);
-    es.storeFpsr(w);
+    f.raise(.ixc);
 }
 
 /// Vd = local i (its bits outside `keep` cleared).
@@ -288,7 +281,7 @@ fn store(f: anytype, i: u32, d: u5, keep: u128) void {
         konst(f, keep);
         sop(f, .v128_and);
     }
-    es.storeV(f.w, d);
+    f.storeV(d);
 }
 
 /// Pushes the f64x2 of the low (or `high`) two single precision lanes of local i.
@@ -354,7 +347,7 @@ fn split(f: anytype, x: u32, hi: u32, lo: u32) void {
 
 // The arithmetic.
 
-const Arith = enum { add, sub, mul, div, nmul };
+const Arith = enum { add, sub, mul, div, nmul, abd };
 
 /// Vd = Vn op Vm (X, Y), or with Y already in its local if `y_set`.
 fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5, d: u5, y_set: bool) void {
@@ -365,7 +358,7 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
     }
     ld(f, n);
     set(f, X);
-    if (kind == .sub) {
+    if (kind == .sub or kind == .abd) {
         get(f, Y);
         fop(f, l, .neg);
         set(f, Y);
@@ -373,18 +366,25 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
     get(f, X);
     get(f, Y);
     fop(f, l, switch (kind) {
-        .add, .sub => .add,
+        .add, .sub, .abd => .add,
         .mul, .nmul => .mul,
         .div => .div,
     });
     set(f, R);
     switch (kind) {
-        .add, .sub => {
-            // Finite sums (tiny ones are exact); inexact iff r - x != y or r - y != x.
+        .add, .sub, .abd => {
+            // Finite sums (tiny ones are exact); inexact iff r - x != y or r - y != x. FABD
+            // stores |r|.
             absBelow(f, l, R, std.math.inf(f64));
             bailUnless(f, l.keep());
-            store(f, R, d, l.keep());
-            flagsBegin(f);
+            if (kind == .abd) {
+                f.w.local(.local_get, emit.state_local);
+                get(f, R);
+                fop(f, l, .abs);
+                konst(f, l.keep());
+                sop(f, .v128_and);
+                f.storeV(d);
+            } else store(f, R, d, l.keep());
             get(f, R);
             get(f, X);
             fop(f, l, .sub);
@@ -396,7 +396,7 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
             get(f, X);
             fop(f, l, .ne);
             sop(f, .v128_or);
-            flagsEnd(f, l.keep(), fp.ixc);
+            inexact(f, l.keep());
         },
         .mul, .nmul => {
             if (l.double) {
@@ -414,13 +414,12 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
                 sop(f, .v128_or);
                 bailUnless(f, l.keep());
                 storeMaybeNegated(f, l, d, kind == .nmul);
-                flagsBegin(f);
                 dekkerError(f, X, Y, R);
                 konst(f, 0);
                 fop(f, l, .ne);
                 isZero(f, l, R);
                 sop(f, .v128_andnot);
-                flagsEnd(f, l.keep(), fp.ixc);
+                inexact(f, l.keep());
             } else {
                 // Finite and beyond the tiny range, or zero from a zero operand (0 * inf is
                 // NaN, not finite); the product in double precision is exact.
@@ -434,9 +433,8 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
                 bailUnless(f, l.keep());
                 notSmallestNormal(f, l);
                 storeMaybeNegated(f, l, d, kind == .nmul);
-                flagsBegin(f);
                 promotedCheck(f, l, .mul);
-                flagsEnd(f, halvesKeep(l), fp.ixc);
+                inexact(f, halvesKeep(l));
             }
         },
         .div => {
@@ -457,7 +455,6 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
                 sop(f, .v128_or);
                 bailUnless(f, l.keep());
                 store(f, R, d, l.keep());
-                flagsBegin(f);
                 // q * y == x exactly: Dekker's product of q and y is (x, 0).
                 dekkerError(f, R, Y, X);
                 konst(f, 0);
@@ -468,7 +465,7 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
                 get(f, X);
                 fop(f, l, .ne);
                 sop(f, .v128_or);
-                flagsEnd(f, l.keep(), fp.ixc);
+                inexact(f, l.keep());
             } else {
                 // A finite quotient beyond the tiny range, or 0 / y with y finite non-zero.
                 absWithin(f, l, R, 0x1p-126, std.math.floatMax(f32));
@@ -482,9 +479,8 @@ fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5,
                 bailUnless(f, l.keep());
                 notSmallestNormal(f, l);
                 store(f, R, d, l.keep());
-                flagsBegin(f);
                 promotedCheck(f, l, .div);
-                flagsEnd(f, halvesKeep(l), fp.ixc);
+                inexact(f, halvesKeep(l));
             }
         },
     }
@@ -573,7 +569,6 @@ fn sqrt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) void {
     sop(f, .v128_or);
     bailUnless(f, l.keep());
     store(f, R, d, l.keep());
-    flagsBegin(f);
     if (l.double) {
         dekkerError(f, R, R, X);
         konst(f, 0);
@@ -584,10 +579,10 @@ fn sqrt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) void {
         get(f, X);
         fop(f, l, .ne);
         sop(f, .v128_or);
-        flagsEnd(f, l.keep(), fp.ixc);
+        inexact(f, l.keep());
     } else {
         promotedCheck(f, l, .sqrt);
-        flagsEnd(f, halvesKeep(l), fp.ixc);
+        inexact(f, halvesKeep(l));
     }
     end(f, k, o, false);
 }
@@ -731,10 +726,106 @@ fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) 
         set(f, R);
     }
     store(f, R, d, l.keep());
-    flagsBegin(f);
     get(f, IX);
-    flagsEnd(f, halvesKeep(l), fp.ixc);
+    inexact(f, halvesKeep(l));
     end(f, k, o, false);
+}
+
+/// Vd = Va + Vn * Vm, double precision: `prepare` has loaded X, Y and C as for `mulAdd`. Wasm
+/// has no fused multiply-add, so it is emulated (Boldo and Melquiond, "Emulation of FMA and
+/// correctly rounded sums: proved algorithms using rounding to odd"): with the exact product
+/// uh + ul (Dekker), th + tl = C + uh (TwoSum) and s + t = tl + ul (TwoSum), the result is
+/// th + RO(tl + ul) rounded to nearest, where RO rounds to odd (s, or if t != 0 and s is even,
+/// its neighbour toward t). It is exact iff t == 0 and the last sum is (`mulAddModel` is the
+/// same on one lane, tested against cpu/fp.zig). Operands, products and results are kept far
+/// from overflow and from the denormal range (where the splits and the flags would differ);
+/// NaNs, infinities and zero products fail those checks too.
+fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) void {
+    begin(f, false, true);
+    prepare.load(f);
+    get(f, X);
+    get(f, Y);
+    fop(f, l, .mul);
+    set(f, R); // uh
+    absBelow(f, l, X, 0x1p990);
+    absBelow(f, l, Y, 0x1p990);
+    sop(f, .v128_and);
+    absBelow(f, l, C, 0x1p1000);
+    sop(f, .v128_and);
+    absWithin(f, l, R, 0x1p-900, 0x1p1000);
+    sop(f, .v128_and);
+    set(f, OK);
+    dekkerError(f, X, Y, R);
+    set(f, T4); // ul
+    get(f, C);
+    get(f, R);
+    fop(f, l, .add);
+    set(f, T5); // th
+    twoSumError(f, l, C, R, T5);
+    set(f, T1); // tl
+    get(f, T1);
+    get(f, T4);
+    fop(f, l, .add);
+    set(f, T2); // s
+    twoSumError(f, l, T1, T4, T2);
+    set(f, T0); // t
+    // v = s, or s +/- 1 ulp (the bits + 1 toward t's sign, - 1 away from it) if t != 0 and s is
+    // even.
+    get(f, T2);
+    get(f, T2);
+    get(f, T0);
+    sop(f, .v128_xor);
+    f.w.i32Const(63);
+    sop(f, .i64x2_shr_s);
+    konst(f, l.splatBits(1));
+    sop(f, .v128_or); // +1 or -1
+    get(f, T0);
+    konst(f, 0);
+    fop(f, l, .ne);
+    get(f, T2);
+    konst(f, l.splatBits(1));
+    sop(f, .v128_and);
+    konst(f, 0);
+    sop(f, .i64x2_eq);
+    sop(f, .v128_and);
+    sop(f, .v128_and);
+    sop(f, .i64x2_add);
+    set(f, T1); // v
+    get(f, T5);
+    get(f, T1);
+    fop(f, l, .add);
+    set(f, R); // z
+    get(f, OK);
+    absWithin(f, l, R, 0x1p-900, 0x1p1000);
+    sop(f, .v128_and);
+    bailUnless(f, l.keep());
+    store(f, R, d, l.keep());
+    twoSumError(f, l, T5, T1, R);
+    konst(f, 0);
+    fop(f, l, .ne);
+    get(f, T0);
+    konst(f, 0);
+    fop(f, l, .ne);
+    sop(f, .v128_or);
+    inexact(f, l.keep());
+    end(f, k, o, false);
+}
+
+/// Pushes the error of local x + local y, whose rounded sum is local s (TwoSum; uses T3).
+fn twoSumError(f: anytype, l: Lanes, x: u32, y: u32, s: u32) void {
+    get(f, s);
+    get(f, x);
+    fop(f, l, .sub);
+    set(f, T3); // bb
+    get(f, x);
+    get(f, s);
+    get(f, T3);
+    fop(f, l, .sub);
+    fop(f, l, .sub);
+    get(f, y);
+    get(f, T3);
+    fop(f, l, .sub);
+    fop(f, l, .add);
 }
 
 /// The operands of a vector or indexed FMLA/FMLS: X = ±Vn, Y = Vm (or one of its elements
@@ -746,17 +837,19 @@ const VectorFma = struct {
     negate: bool,
     /// The element of Vm for the indexed forms.
     element: ?u32 = null,
+    double: bool = false,
 
     fn load(v: VectorFma, f: anytype) void {
         ld(f, v.n);
-        if (v.negate) sop(f, .f32x4_neg);
+        if (v.negate) sop(f, if (v.double) .f64x2_neg else .f32x4_neg);
         set(f, X);
         ld(f, v.m);
         if (v.element) |e| {
             ld(f, v.m);
             es.op(f.w, .i8x16_shuffle);
+            const eb: u32 = if (v.double) 8 else 4;
             var lanes: [16]u8 = undefined;
-            for (&lanes, 0..) |*x, i| x.* = @intCast(4 * e + i % 4);
+            for (&lanes, 0..) |*x, i| x.* = @intCast(eb * e + i % eb);
             f.w.bytes(&lanes);
         }
         set(f, Y);
@@ -772,15 +865,17 @@ const ScalarFma = struct {
     a: u5,
     negate_addend: bool,
     negate_product: bool,
+    double: bool,
 
     fn load(v: ScalarFma, f: anytype) void {
+        const neg: Op = if (v.double) .f64x2_neg else .f32x4_neg;
         ld(f, v.n);
-        if (v.negate_product) sop(f, .f32x4_neg);
+        if (v.negate_product) sop(f, neg);
         set(f, X);
         ld(f, v.m);
         set(f, Y);
         ld(f, v.a);
-        if (v.negate_addend) sop(f, .f32x4_neg);
+        if (v.negate_addend) sop(f, neg);
         set(f, C);
     }
 };
@@ -797,7 +892,6 @@ fn intToF32(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, 
     sop(f, if (unsigned) .f32x4_convert_i32x4_u else .f32x4_convert_i32x4_s);
     set(f, R);
     store(f, R, d, l.keep());
-    flagsBegin(f);
     get(f, R);
     sop(f, if (unsigned) .i32x4_trunc_sat_f32x4_u else .i32x4_trunc_sat_f32x4_s);
     get(f, X);
@@ -806,7 +900,7 @@ fn intToF32(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, 
     konst(f, l.splat(if (unsigned) 0x1p32 else 0x1p31));
     sop(f, .f32x4_eq);
     sop(f, .v128_or);
-    flagsEnd(f, l.keep(), fp.ixc);
+    inexact(f, l.keep());
     end(f, k, o, false);
 }
 
@@ -818,8 +912,7 @@ const magic_u: f64 = 0x1p52;
 
 /// SCVTF, UCVTF (vector, double precision): exact for |i| < 2^51 (i < 2^52 unsigned), which
 /// doesn't depend on FPCR; others go to the helper.
-fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, unsigned: bool, n: u5, d: u5) void {
-    const l: Lanes = .{ .double = true, .bits = 128 };
+fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5) void {
     begin(f, false, false);
     ld(f, n);
     set(f, X);
@@ -851,7 +944,11 @@ fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, unsigned: bool, n: u5, d: u5) voi
         konst(f, l.splat(magic_s));
     }
     fop(f, l, .sub);
-    es.storeV(f.w, d);
+    if (l.bits != 128) {
+        konst(f, l.keep());
+        sop(f, .v128_and);
+    }
+    f.storeV(d);
     end(f, k, o, false);
 }
 
@@ -873,13 +970,12 @@ fn floatToInt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5
         konst(f, l.keep());
         sop(f, .v128_and);
     }
-    es.storeV(f.w, d);
-    flagsBegin(f);
+    f.storeV(d);
     get(f, X);
     fop(f, l, .trunc);
     get(f, X);
     fop(f, l, .ne);
-    flagsEnd(f, l.keep(), fp.ixc);
+    inexact(f, l.keep());
     end(f, k, o, false);
 }
 
@@ -916,7 +1012,8 @@ fn truncToInt64(f: anytype, unsigned: bool) void {
 
 // Instruction decoding.
 
-fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
+/// The vector forms, or with `scalar` the AdvSIMD scalar ones (on element 0, the rest cleared).
+fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
     const insn = o.insn;
     const q = insn >> 30 & 1 == 1;
     const u = insn >> 29 & 1 == 1;
@@ -924,10 +1021,10 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     const m: u5 = @truncate(insn >> 16);
     const d: u5 = @truncate(insn);
     const sz = insn >> 22 & 1 == 1;
-    const l: Lanes = .{ .double = sz, .bits = if (q) 128 else 64 };
+    const l: Lanes = .{ .double = sz, .bits = if (scalar) (if (sz) 64 else 32) else if (q) 128 else 64 };
     if (insn >> 24 & 1 == 1) {
         if (insn >> 10 & 1 != 0) return false;
-        return indexedFp(f, k, o, q, u, n, d);
+        return indexedFp(f, k, o, scalar, q, u, n, d);
     }
     if (insn >> 21 & 1 == 0) return false;
     if (insn >> 10 & 1 == 1) {
@@ -940,6 +1037,7 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
             0b0_1_11010 => arith(f, k, o, l, .sub, n, m, d, false),
             0b1_0_11011, 0b0_0_11011 => arith(f, k, o, l, .mul, n, m, d, false), // FMUL, FMULX
             0b1_0_11111 => arith(f, k, o, l, .div, n, m, d, false),
+            0b1_1_11010 => arith(f, k, o, l, .abd, n, m, d, false),
             0b1_0_11010 => { // FADDP: the first elements of the pairs plus the second ones.
                 const evens, const odds = es.pairs(q, if (sz) 3 else 2);
                 ld(f, n);
@@ -957,14 +1055,17 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
             0b1_0_11101 => compare(f, k, o, l, .ge, true, n, m, d),
             0b1_1_11101 => compare(f, k, o, l, .gt, true, n, m, d),
             0b0_0_11001, 0b0_1_11001 => { // FMLA, FMLS
-                if (sz) return false;
-                mulAdd(f, k, o, l, d, VectorFma{ .n = n, .m = m, .d = d, .negate = key == 0b0_1_11001 });
+                if (sz and !q or scalar) return false;
+                const fma: VectorFma = .{ .n = n, .m = m, .d = d, .negate = key == 0b0_1_11001, .double = sz };
+                if (sz) mulAddDouble(f, k, o, l, d, fma) else mulAdd(f, k, o, l, d, fma);
             },
             else => return false,
         }
         return true;
     }
-    if (insn >> 10 & 3 != 0b10 or insn >> 17 & 0x1f != 0b10000) return false;
+    if (insn >> 10 & 3 != 0b10) return false;
+    if (insn >> 17 & 0x1f == 0b11000) return if (scalar) scalarPairwise(f, k, o, l, n, d) else acrossLanes(f, k, o, n, d);
+    if (insn >> 17 & 0x1f != 0b10000) return false;
     // Two-register miscellaneous, FP (as a64/simd.zig `twoRegMisc` routes them).
     const size = insn >> 22 & 3;
     const opcode = insn >> 12 & 0x1f;
@@ -975,15 +1076,24 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
             ld(f, n);
             konst(f, l.splatBits(@as(u64, 1) << @intCast(l.esize() - 1)));
             sop(f, if (u) .v128_xor else .v128_andnot);
-            if (!q) {
+            if (l.bits != 128) {
                 konst(f, l.keep());
                 sop(f, .v128_and);
             }
-            es.storeV(f.w, d);
+            f.storeV(d);
             f.noResult(k);
         },
         0b1_1_11111 => sqrt(f, k, o, l, n, d),
-        0b0_0_11101, 0b1_0_11101 => if (sz) intToF64(f, k, o, u, n, d) else intToF32(f, k, o, l, u, n, d),
+        0b0_0_11101, 0b1_0_11101 => if (sz) intToF64(f, k, o, l, u, n, d) else intToF32(f, k, o, l, u, n, d),
+        0b0_0_11000 => roundInt(f, k, o, l, .nearest, n, d), // FRINTN
+        0b0_0_11001 => roundInt(f, k, o, l, .floor, n, d), // FRINTM
+        0b0_1_11000 => roundInt(f, k, o, l, .ceil, n, d), // FRINTP
+        0b0_1_11001 => roundInt(f, k, o, l, .trunc, n, d), // FRINTZ
+        0b1_0_11000 => roundInt(f, k, o, l, .away, n, d), // FRINTA
+        0b1_0_11001 => roundInt(f, k, o, l, .exact, n, d), // FRINTX
+        0b1_1_11001 => roundInt(f, k, o, l, .nearest, n, d), // FRINTI (round to nearest here)
+        0b0_0_10111 => if (sz and !scalar) lengthen(f, k, o, q, n, d) else return false, // FCVTL
+        0b0_0_10110 => if (sz and !scalar) narrow(f, k, o, q, n, d) else return false, // FCVTN
         0b0_1_11011, 0b1_1_11011 => floatToInt(f, k, o, l, u, n, d),
         0b0_1_01100 => compare(f, k, o, l, .gt, false, n, null, d),
         0b0_1_01101 => compare(f, k, o, l, .eq, false, n, null, d),
@@ -1011,7 +1121,6 @@ fn pairwiseArith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, evens: [16]u8, n: 
     absBelow(f, l, R, std.math.inf(f64));
     bailUnless(f, l.keep());
     store(f, R, d, l.keep());
-    flagsBegin(f);
     get(f, R);
     get(f, X);
     fop(f, l, .sub);
@@ -1023,12 +1132,156 @@ fn pairwiseArith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, evens: [16]u8, n: 
     get(f, X);
     fop(f, l, .ne);
     sop(f, .v128_or);
-    flagsEnd(f, l.keep(), fp.ixc);
+    inexact(f, l.keep());
     end(f, k, o, false);
 }
 
+/// FRINTN, FRINTM, FRINTP, FRINTZ, FRINTA, FRINTX, FRINTI: wasm's roundings (FRINTA: the
+/// truncation, plus one away from zero if the fraction, exact, is at least a half). Only FRINTX
+/// raises IXC (if the result isn't the operand). NaNs go to the helper.
+fn roundInt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, mode: enum { nearest, floor, ceil, trunc, away, exact }, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    notNaN(f, l, X);
+    bailUnless(f, l.keep());
+    get(f, X);
+    fop(f, l, switch (mode) {
+        .nearest, .exact => .nearest,
+        .floor => .floor,
+        .ceil => .ceil,
+        .trunc, .away => .trunc,
+    });
+    set(f, R);
+    if (mode == .away) {
+        // bitselect(t + ±1, t, |x - t| >= 0.5): t is kept as it is otherwise (its zero's sign).
+        get(f, R);
+        get(f, X);
+        konst(f, l.splatBits(@as(u64, 1) << @intCast(l.esize() - 1)));
+        sop(f, .v128_and);
+        konst(f, l.splat(1));
+        sop(f, .v128_or);
+        fop(f, l, .add);
+        get(f, R);
+        get(f, X);
+        get(f, R);
+        fop(f, l, .sub);
+        fop(f, l, .abs);
+        konst(f, l.splat(0.5));
+        fop(f, l, .ge);
+        sop(f, .v128_bitselect);
+        set(f, R);
+    }
+    store(f, R, d, l.keep());
+    if (mode == .exact) {
+        get(f, R);
+        get(f, X);
+        fop(f, l, .ne);
+        inexact(f, l.keep());
+    }
+    end(f, k, o, false);
+}
+
+/// FCVTL, FCVTL2 (single to double precision): exact, NaNs aside.
+fn lengthen(f: anytype, k: ir.Ref, o: ir.Simd, high: bool, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    notNaN(f, .{ .double = false, .bits = 128 }, X);
+    bailUnless(f, if (high) es.lowBits(128) & ~es.lowBits(64) else es.lowBits(64));
+    promote(f, X, high);
+    set(f, R);
+    store(f, R, d, es.lowBits(128));
+    end(f, k, o, false);
+}
+
+/// FCVTN, FCVTN2 (double to single precision): as `convertFloat`, per lane, into the lower half
+/// (the upper one cleared) or the upper half (the lower one kept).
+fn narrow(f: anytype, k: ir.Ref, o: ir.Simd, high: bool, n: u5, d: u5) void {
+    const dl: Lanes = .{ .double = true, .bits = 128 };
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    get(f, X);
+    sop(f, .f32x4_demote_f64x2_zero);
+    tee(f, R);
+    sop(f, .f64x2_promote_low_f32x4);
+    set(f, T4);
+    absWithin(f, dl, T4, 0x1p-126, std.math.floatMax(f32));
+    get(f, T4);
+    fop(f, dl, .abs);
+    konst(f, dl.splat(0x1p-126));
+    fop(f, dl, .ne);
+    sop(f, .v128_and);
+    isZero(f, dl, X);
+    sop(f, .v128_or);
+    bailUnless(f, dl.keep());
+    if (high) {
+        ld(f, d);
+        get(f, R);
+        es.op(f.w, .i8x16_shuffle);
+        f.w.bytes(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+        set(f, R);
+    }
+    store(f, R, d, es.lowBits(128));
+    get(f, T4);
+    get(f, X);
+    fop(f, dl, .ne);
+    inexact(f, dl.keep());
+    end(f, k, o, false);
+}
+
+/// FMAXV, FMINV, FMAXNMV, FMINNMV (single precision, 4 lanes): without NaNs, the halving
+/// reduction with wasm's max and min, which raise nothing.
+fn acrossLanes(f: anytype, k: ir.Ref, o: ir.Simd, n: u5, d: u5) bool {
+    const insn = o.insn;
+    const opcode = insn >> 12 & 0x1f;
+    if (insn >> 29 & 1 == 0 or insn >> 30 & 1 == 0 or insn >> 22 & 1 == 1) return false;
+    if (opcode != 0b01100 and opcode != 0b01111) return false;
+    const l: Lanes = .{ .double = false, .bits = 128 };
+    const x: FOp = if (insn >> 23 & 1 == 1) .min else .max;
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    notNaN(f, l, X);
+    bailUnless(f, l.keep());
+    get(f, X);
+    get(f, X);
+    get(f, X);
+    es.op(f.w, .i8x16_shuffle);
+    f.w.bytes(&.{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
+    fop(f, l, x);
+    set(f, R);
+    get(f, R);
+    get(f, R);
+    get(f, R);
+    es.op(f.w, .i8x16_shuffle);
+    f.w.bytes(&.{ 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15 });
+    fop(f, l, x);
+    set(f, R);
+    store(f, R, d, es.lowBits(32));
+    end(f, k, o, false);
+    return true;
+}
+
+/// FADDP (scalar): element 0 plus element 1 of Vn, as `arith`'s sum.
+fn scalarPairwise(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) bool {
+    const insn = o.insn;
+    if (insn >> 29 & 1 == 0 or insn >> 23 & 1 == 1 or insn >> 12 & 0x1f != 0b01101) return false;
+    const eb: u8 = if (l.double) 8 else 4;
+    ld(f, n);
+    ld(f, n);
+    es.op(f.w, .i8x16_shuffle);
+    var lanes: [16]u8 = undefined;
+    for (&lanes, 0..) |*x, i| x.* = @intCast(eb + i % eb);
+    f.w.bytes(&lanes);
+    set(f, Y);
+    arith(f, k, o, l, .add, n, 0, d, true);
+    return true;
+}
+
 /// FMUL, FMLA, FMLS (by element).
-fn indexedFp(f: anytype, k: ir.Ref, o: ir.Simd, q: bool, u: bool, n: u5, d: u5) bool {
+fn indexedFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool, q: bool, u: bool, n: u5, d: u5) bool {
     const insn = o.insn;
     const opcode = insn >> 12 & 0xf;
     const size = insn >> 22 & 3;
@@ -1045,7 +1298,7 @@ fn indexedFp(f: anytype, k: ir.Ref, o: ir.Simd, q: bool, u: bool, n: u5, d: u5) 
         },
         else => return false,
     }
-    const l: Lanes = .{ .double = double, .bits = if (q) 128 else 64 };
+    const l: Lanes = .{ .double = double, .bits = if (scalar) (if (double) 64 else 32) else if (q) 128 else 64 };
     const eb: u32 = if (double) 8 else 4;
     switch (@as(u32, @intFromBool(u)) << 4 | opcode) {
         0b0_1001 => {
@@ -1060,8 +1313,9 @@ fn indexedFp(f: anytype, k: ir.Ref, o: ir.Simd, q: bool, u: bool, n: u5, d: u5) 
             arith(f, k, o, l, .mul, n, rm, d, true);
         },
         0b0_0001, 0b0_0101 => {
-            if (double) return false;
-            mulAdd(f, k, o, l, d, VectorFma{ .n = n, .m = rm, .d = d, .negate = opcode == 0b0101, .element = index });
+            if (double and !q and !scalar) return false;
+            const fma: VectorFma = .{ .n = n, .m = rm, .d = d, .negate = opcode == 0b0101, .element = index, .double = double };
+            if (double) mulAddDouble(f, k, o, l, d, fma) else mulAdd(f, k, o, l, d, fma);
         },
         else => return false,
     }
@@ -1080,11 +1334,11 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     const m: u5 = @truncate(insn >> 16);
     const d: u5 = @truncate(insn);
     if (insn >> 24 & 1 == 1) {
-        // FMADD, FMSUB, FNMADD, FNMSUB: single precision here, double through the helper.
-        if (l.double) return false;
+        // FMADD, FMSUB, FNMADD, FNMSUB.
         const o1 = insn >> 21 & 1 == 1;
         const o0 = insn >> 15 & 1 == 1;
-        mulAdd(f, k, o, l, d, ScalarFma{ .n = n, .m = m, .a = @truncate(insn >> 10), .negate_addend = o1, .negate_product = o0 != o1 });
+        const fma: ScalarFma = .{ .n = n, .m = m, .a = @truncate(insn >> 10), .negate_addend = o1, .negate_product = o0 != o1, .double = l.double };
+        if (l.double) mulAddDouble(f, k, o, l, d, fma) else mulAdd(f, k, o, l, d, fma);
         return true;
     }
     if (insn >> 10 & 0x1f == 0b10000) {
@@ -1113,6 +1367,13 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
                 f.noResult(k);
             },
             0b000011 => sqrt(f, k, o, l, n, d),
+            0b001000 => roundInt(f, k, o, l, .nearest, n, d), // FRINTN
+            0b001001 => roundInt(f, k, o, l, .ceil, n, d), // FRINTP
+            0b001010 => roundInt(f, k, o, l, .floor, n, d), // FRINTM
+            0b001011 => roundInt(f, k, o, l, .trunc, n, d), // FRINTZ
+            0b001100 => roundInt(f, k, o, l, .away, n, d), // FRINTA
+            0b001110 => roundInt(f, k, o, l, .exact, n, d), // FRINTX
+            0b001111 => roundInt(f, k, o, l, .nearest, n, d), // FRINTI (round to nearest here)
             0b000101 => if (!l.double) convertFloat(f, k, o, true, n, d) else return false, // FCVT Dd, Sn
             0b000100 => if (l.double) convertFloat(f, k, o, false, n, d) else return false, // FCVT Sd, Dn
             else => return false,
@@ -1168,17 +1429,26 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
 
 /// Pushes the low 32 or 64 bits of Vn (an i64).
 fn loadScalar(f: anytype, l: Lanes, n: u5) void {
-    f.w.local(.local_get, emit.state_local);
-    f.w.mem(if (l.double) .i64_load else .i64_load32_u, if (l.double) 3 else 2, es.state_v + 16 * @as(u64, n));
+    lane64(f, n, 0);
+    if (!l.double) {
+        f.w.i64Const(0xffff_ffff);
+        f.w.op(.i64_and);
+    }
+}
+
+/// Pushes 64-bit lane `i` of Vn.
+fn lane64(f: anytype, n: u5, i: u8) void {
+    ld(f, n);
+    es.op(f.w, .i64x2_extract_lane);
+    f.w.byte(i);
 }
 
 /// Vd = the i64 on the stack (the state local below it), the upper half cleared.
 fn storeScalar(f: anytype, d: u5) void {
-    const at = es.state_v + 16 * @as(u64, d);
-    f.w.mem(.i64_store, 3, at);
-    f.w.local(.local_get, emit.state_local);
-    f.w.i64Const(0);
-    f.w.mem(.i64_store, 3, at + 8);
+    sop(f, .i64x2_splat);
+    konst(f, es.lowBits(64));
+    sop(f, .v128_and);
+    f.storeV(d);
 }
 
 /// FCMP, FCMPE: NZCV of Vn against Vm (or 0); unordered (NaNs, which may raise IOC) goes to the
@@ -1251,11 +1521,10 @@ fn convertFloat(f: anytype, k: ir.Ref, o: ir.Simd, to_double: bool, n: u5, d: u5
         sop(f, .v128_or);
         bailUnless(f, dl.keep());
         store(f, R, d, es.lowBits(32));
-        flagsBegin(f);
         get(f, T4);
         get(f, X);
         fop(f, dl, .ne);
-        flagsEnd(f, dl.keep(), fp.ixc);
+        inexact(f, dl.keep());
     }
     end(f, k, o, false);
 }
@@ -1279,28 +1548,30 @@ fn fpInt(f: anytype, k: ir.Ref, o: ir.Simd) bool {
             0b1_10_01 => .top,
             else => return false,
         };
-        const v = es.state_v + 16 * @as(u64, if (opcode == 0b110) n else d);
         if (opcode == 0b110) {
             // To a general-purpose register.
-            w.local(.local_get, emit.state_local);
             switch (kind) {
-                .s => w.mem(.i64_load32_u, 2, v),
-                .d => w.mem(.i64_load, 3, v),
-                .top => w.mem(.i64_load, 3, v + 8),
+                .s => loadScalar(f, .{ .double = false, .bits = 32 }, n),
+                .d => lane64(f, n, 0),
+                .top => lane64(f, n, 1),
             }
             f.result(k);
         } else {
             w.local(.local_get, emit.state_local);
-            f.push(o.a);
-            if (kind == .s) {
-                w.i64Const(0xffff_ffff);
-                w.op(.i64_and);
-            }
-            w.mem(.i64_store, 3, if (kind == .top) v + 8 else v);
-            if (kind != .top) {
-                w.local(.local_get, emit.state_local);
-                w.i64Const(0);
-                w.mem(.i64_store, 3, v + 8);
+            if (kind == .top) {
+                // The upper half; the lower one is kept.
+                ld(f, d);
+                f.push(o.a);
+                es.op(w, .i64x2_replace_lane);
+                w.byte(1);
+                f.storeV(d);
+            } else {
+                f.push(o.a);
+                if (kind == .s) {
+                    w.i64Const(0xffff_ffff);
+                    w.op(.i64_and);
+                }
+                storeScalar(f, d);
             }
             f.noResult(k);
         }
@@ -1364,12 +1635,11 @@ fn intToScalar(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
         sop(f, .f32x4_demote_f64x2_zero);
         set(f, R);
         store(f, R, d, es.lowBits(32));
-        flagsBegin(f);
         get(f, R);
         sop(f, .f64x2_promote_low_f32x4);
         get(f, X);
         fop(f, dl, .ne);
-        flagsEnd(f, dl.keep(), fp.ixc);
+        inexact(f, dl.keep());
     }
     end(f, k, o, false);
 }
@@ -1392,24 +1662,22 @@ fn scalarToInt(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
         }
         toIntRange(f, dl, unsigned, 52);
         bailUnless(f, dl.keep());
-        flagsBegin(f);
         get(f, X);
         fop(f, dl, .trunc);
         get(f, X);
         fop(f, dl, .ne);
-        flagsEnd(f, dl.keep(), fp.ixc);
+        inexact(f, dl.keep());
         truncToInt64(f, unsigned);
         es.op(w, .i64x2_extract_lane);
         w.byte(0);
     } else {
         toIntRange(f, l, unsigned, 32);
         bailUnless(f, l.keep());
-        flagsBegin(f);
         get(f, X);
         fop(f, l, .trunc);
         get(f, X);
         fop(f, l, .ne);
-        flagsEnd(f, l.keep(), fp.ixc);
+        inexact(f, l.keep());
         get(f, X);
         sop(f, if (double)
             (if (unsigned) .i32x4_trunc_sat_f64x2_u_zero else .i32x4_trunc_sat_f64x2_s_zero)
@@ -1443,6 +1711,38 @@ test "inlining covers the common FP instructions" {
         0x1e62_4020, // fcvt s0, d1
         0x1f02_0c20, // fmadd s0, s1, s2, s3
         0x1e62_4c20, // fcsel d0, d1, d2, mi
+        0x1f42_0c20, // fmadd d0, d1, d2, d3
+        0x1f62_8c20, // fnmsub d0, d1, d2, d3
+        0x4e62_cc20, // fmla v0.2d, v1.2d, v2.2d
+        0x4fc2_5820, // fmls v0.2d, v1.2d, v2.d[1]
+        0x1e65_4020, // frintm d0, d1
+        0x1e26_4020, // frinta s0, s1
+        0x1e67_4020, // frintx d0, d1
+        0x4e21_8820, // frintn v0.4s, v1.4s
+        0x6e61_8820, // frinta v0.2d, v1.2d
+        0x0ea1_8820, // frintp v0.2s, v1.2s
+        0x4ee1_9820, // frintz v0.2d, v1.2d
+        0x6ea1_9820, // frinti v0.4s, v1.4s
+        0x6e21_9820, // frintx v0.4s, v1.4s
+        0x0e61_7820, // fcvtl v0.2d, v1.2s
+        0x4e61_7820, // fcvtl2 v0.2d, v1.4s
+        0x0e61_6820, // fcvtn v0.2s, v1.2d
+        0x4e61_6820, // fcvtn2 v0.4s, v1.2d
+        0x6e30_f820, // fmaxv s0, v1.4s
+        0x6eb0_c820, // fminnmv s0, v1.4s
+        0x6ea2_d420, // fabd v0.4s, v1.4s, v2.4s
+        0x7ee2_d420, // fabd d0, d1, d2
+        0x7e70_d820, // faddp d0, v1.2d
+        0x7e30_d820, // faddp s0, v1.2s
+        0x7e62_e420, // fcmge d0, d1, d2
+        0x7ea2_ec20, // facgt s0, s1, s2
+        0x5ee0_d820, // fcmeq d0, d1, #0.0
+        0x5e61_d820, // scvtf d0, d1
+        0x7e21_d820, // ucvtf s0, s1
+        0x5ee1_b820, // fcvtzs d0, d1
+        0x5fc2_9820, // fmul d0, d1, v2.d[1]
+        0x5fa2_1820, // fmla s0, s1, v2.s[3]
+        0x5e62_dc20, // fmulx d0, d1, d2
         0x4e22_d420, // fadd v0.4s, v1.4s, v2.4s
         0x6e62_dc20, // fmul v0.2d, v1.2d, v2.2d
         0x6e62_fc20, // fdiv v0.2d, v1.2d, v2.2d
@@ -1471,36 +1771,75 @@ test "inlining covers the common FP instructions" {
         _ = try simd.classify(insn);
         var buf: [16384]u8 = undefined;
         var w: Writer = .{ .buf = &buf };
-        var t: Probe = .{ .w = &w };
+        var t: es.Probe = .{ .w = &w };
         try std.testing.expect(emitInline(&t, 1, .{ .insn = insn, .a = 0 }));
         try std.testing.expect(!t.w.overflow);
         try std.testing.expect(w.len <= es.max_inline_bytes);
+        try es.validateProbe(w.written());
     }
 }
 
-/// A stand-in for jit/emit.zig's function state in the tests.
-const Probe = struct {
-    w: *Writer,
+/// The double precision multiply-add of `mulAddDouble` on one lane, for the tests: the result
+/// and whether it is inexact, or null where the inline code takes the helper.
+fn mulAddModel(addend: f64, a: f64, b: f64) ?struct { f64, bool } {
+    if (!(@abs(a) <= 0x1p990) or !(@abs(b) <= 0x1p990) or !(@abs(addend) <= 0x1p1000)) return null;
+    const uh = a * b;
+    if (!(@abs(uh) >= 0x1p-900 and @abs(uh) <= 0x1p1000)) return null;
+    const ah, const al = splitModel(a);
+    const bh, const bl = splitModel(b);
+    const ul = al * bl - (((uh - ah * bh) - al * bh) - ah * bl);
+    const th, const tl = twoSumModel(addend, uh);
+    const s, const t = twoSumModel(tl, ul);
+    // Round to odd: an inexact s with an even significand moves to its odd neighbour toward t.
+    var bits: u64 = @bitCast(s);
+    if (t != 0 and bits & 1 == 0) bits +%= if ((bits ^ @as(u64, @bitCast(t))) >> 63 == 0) 1 else std.math.maxInt(u64);
+    const v: f64 = @bitCast(bits);
+    const z, const e = twoSumModel(th, v);
+    if (!(@abs(z) >= 0x1p-900 and @abs(z) <= 0x1p1000)) return null;
+    return .{ z, t != 0 or e != 0 };
+}
 
-    pub fn push(t: *Probe, _: ir.Ref) void {
-        t.w.i64Const(0);
+fn splitModel(x: f64) struct { f64, f64 } {
+    const c = 134217729.0 * x;
+    const hi = c - (c - x);
+    return .{ hi, x - hi };
+}
+
+/// x + y rounded, and its error.
+fn twoSumModel(x: f64, y: f64) struct { f64, f64 } {
+    const s = x + y;
+    const bb = s - x;
+    return .{ s, (x - (s - bb)) + (y - bb) };
+}
+
+test "the emulated double precision multiply-add is the architecture's" {
+    var prng: std.Random.DefaultPrng = .init(0xfa57);
+    const r = prng.random();
+    const edges = [_]f64{ 1, -1, 0x1p-900, 0x1p990, 0x1.0000000000001p0, 0x1.fffffffffffffp-1, 3, 1.0 / 3.0, 0x1p-1074, 0x1p-1022, 0x1p1000, -0x1p-500, 0x1p52, 0x1p53 + 2, 0.1 };
+    var checked: u32 = 0;
+    var inexact_seen: u32 = 0;
+    for (0..400_000) |i| {
+        // Random operands near each other's scale, products near the addend (cancellation),
+        // and edge cases.
+        var a: f64 = @bitCast(r.int(u64) & ~@as(u64, 0x7ff << 52) | @as(u64, r.intRangeAtMost(u64, 900, 1150)) << 52);
+        var b: f64 = @bitCast(r.int(u64) & ~@as(u64, 0x7ff << 52) | @as(u64, r.intRangeAtMost(u64, 900, 1150)) << 52);
+        var c: f64 = switch (i % 4) {
+            0 => -(a * b),
+            1 => -(a * b) * (1 + @as(f64, @floatFromInt(r.int(u8))) * 0x1p-52),
+            2 => @bitCast(r.int(u64)),
+            else => edges[r.uintLessThan(usize, edges.len)],
+        };
+        if (i % 7 == 0) a = edges[r.uintLessThan(usize, edges.len)];
+        if (i % 11 == 0) b = edges[r.uintLessThan(usize, edges.len)];
+        if (i % 13 == 0) c = @bitCast(@as(u64, @bitCast(c)) ^ 1);
+        const got = mulAddModel(c, a, b) orelse continue;
+        var env: fp.Env = .{ .fpcr = 0 };
+        const want = fp.mulAdd(u64, @bitCast(c), @bitCast(a), @bitCast(b), &env);
+        errdefer std.debug.print("{x} {x} {x}: {x} {}, want {x} {x}\n", .{ @as(u64, @bitCast(a)), @as(u64, @bitCast(b)), @as(u64, @bitCast(c)), @as(u64, @bitCast(got[0])), got[1], want, env.flags });
+        try std.testing.expectEqual(want, @as(u64, @bitCast(got[0])));
+        try std.testing.expectEqual(@as(u32, if (got[1]) fp.ixc else 0), env.flags);
+        checked += 1;
+        if (got[1]) inexact_seen += 1;
     }
-
-    pub fn result(t: *Probe, _: ir.Ref) void {
-        t.w.op(.drop);
-    }
-
-    pub fn noResult(_: *Probe, _: ir.Ref) void {}
-
-    pub fn helper(t: *Probe, _: ir.Simd) void {
-        t.w.i64Const(0);
-    }
-
-    pub fn vlocal(_: *const Probe, i: u32) u32 {
-        return 10 + i;
-    }
-
-    pub fn condition(t: *Probe, _: ir.Ref, _: ir.Cond) void {
-        t.w.i64Const(1);
-    }
-};
+    try std.testing.expect(checked > 200_000 and inexact_seen > 100_000 and checked - inexact_seen > 1000);
+}

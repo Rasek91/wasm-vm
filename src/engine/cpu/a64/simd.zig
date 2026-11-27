@@ -86,6 +86,25 @@ fn statusRegister(s: *State, insn: u32, a: u64) u64 {
     return 0;
 }
 
+/// The SIMD&FP registers (a bit per register of `State.v`) that `exec` may write for `insn` and
+/// `aux`: Vd for data processing, the structure's registers (or the scratch registers) for the
+/// register part of a structure load or store, none for FPCR and FPSR. JIT code that keeps V
+/// registers in locals reloads these after calling the helper.
+pub fn writes(insn: u32, aux: u8) u64 {
+    if (insn >> 22 == 0b1101010100) return 0;
+    if (isLoadStore(insn)) {
+        const st = Structure.of(insn) catch return all_registers;
+        if (st.single) return if (st.load) @as(u64, 1) << @intCast((st.rt + aux) % 32) else 0;
+        var m: u64 = 0;
+        for (0..st.selem) |k| m |= @as(u64, 1) << @intCast(if (st.load) (st.rt + k) % 32 else scratch + k);
+        return m;
+    }
+    return @as(u64, 1) << @intCast(insn & 0x1f);
+}
+
+/// Every register of `State.v`.
+pub const all_registers: u64 = (1 << (32 + 4)) - 1;
+
 /// The encodings of the FP/AdvSIMD data-processing space (op0 = x111).
 pub fn isDataProcessing(insn: u32) bool {
     return insn >> 25 & 7 == 0b111;
@@ -928,7 +947,8 @@ fn twoRegMisc(c: *Ctx, scalar: bool) Error!void {
         else => return undef(),
     };
     if (scalar) switch (op) {
-        .suqadd, .usqadd, .sqabs, .sqneg, .sqxtn, .uqxtn, .sqxtun => {},
+        .suqadd, .usqadd, .sqabs, .sqneg => {},
+        .sqxtn, .uqxtn, .sqxtun => if (size == 3) return undef(),
         .cmgt0, .cmeq0, .cmlt0, .cmge0, .cmle0, .abs, .neg => if (size != 3) return undef(),
         else => return undef(),
     } else switch (op) {
@@ -1917,4 +1937,33 @@ test "classify finds the general-purpose operands" {
     try t.expectError(error.Undefined, classify(0x4e28_4820));
     try t.expectError(error.Undefined, classify(0x1ee2_2820));
     try t.expectError(error.Undefined, classify(0x4e82_9420));
+}
+
+test "writes covers what exec writes" {
+    // Random encodings of the data-processing space that exist, on random registers: exec must
+    // leave every register outside `writes` alone.
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const r = prng.random();
+    var s: State = .{};
+    var tried: u32 = 0;
+    while (tried < 20000) {
+        const insn = r.int(u32) & ~@as(u32, 7 << 25) | 0b111 << 25;
+        _ = classify(insn) catch continue;
+        tried += 1;
+        for (&s.v) |*v| v.* = r.int(u128);
+        s.set(.fpcr, if (r.boolean()) 0 else r.int(u64) & fp.fpcr_mask);
+        const before = s.v;
+        _ = exec(&s, insn, 0, r.int(u64));
+        const m = writes(insn, 0);
+        for (before, s.v, 0..) |b, a, i| {
+            if (m >> @intCast(i) & 1 == 0 and a != b) {
+                std.debug.print("0x{x:0>8} wrote V{d}\n", .{ insn, i });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    // The structure forms: ld4 {v30.4s-v1.4s} writes V30, V31, V0, V1; st3 the scratch registers.
+    try std.testing.expectEqual(@as(u64, 0xc000_0003), writes(0x4c40_0bde, 0));
+    try std.testing.expectEqual(@as(u64, 7) << scratch, writes(0x4c00_4800, 0));
+    try std.testing.expectEqual(@as(u64, 1) << 7, writes(0x0d40_a025, 2)); // ld3 {v5.s-v7.s}[0], [x1]
 }
