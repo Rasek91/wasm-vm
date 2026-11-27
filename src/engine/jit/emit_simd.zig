@@ -1,7 +1,9 @@
 //! AdvSIMD instructions that the JIT emits as wasm SIMD (simd128) instead of calling the
 //! engine's helper: the integer, bitwise and data movement instructions that map exactly onto a
-//! few wasm operations, on V registers in `state.v` (they never live in locals). FP arithmetic
-//! is jit/emit_fp.zig. cpu/a64/simd.zig stays the reference: check mode compares the two.
+//! few wasm operations. FP arithmetic is jit/emit_fp.zig. cpu/a64/simd.zig stays the reference:
+//! check mode compares the two. V registers are read and written through the region's
+//! `getV`/`storeV` (jit/emit.zig keeps the ones it reads in locals), and FPSR flags are raised
+//! through its accumulators (`raise`).
 //!
 //! Each instruction becomes a `Program`: a short sequence of wasm stack operations that computes
 //! the new value of Vd (stored with the bits the instruction clears cleared: the upper half for
@@ -20,9 +22,6 @@ const State = state_mod.State;
 const Reg = state_mod.Reg;
 
 const Writer = emit.Writer;
-pub const state_v = @offsetOf(State, "v");
-pub const state_fpcr = @offsetOf(State, "regs") + 8 * @as(u32, @intFromEnum(Reg.fpcr));
-pub const state_fpsr = @offsetOf(State, "regs") + 8 * @as(u32, @intFromEnum(Reg.fpsr));
 
 /// Opcodes after the 0xfd prefix (validate.zig knows their types).
 pub const Op = enum(u32) {
@@ -48,6 +47,7 @@ pub const Op = enum(u32) {
     i8x16_eq = 0x23,
     i8x16_ne = 0x24,
     i8x16_lt_s = 0x25,
+    i8x16_lt_u = 0x26,
     i8x16_gt_s = 0x27,
     i8x16_gt_u = 0x28,
     i8x16_le_s = 0x29,
@@ -56,6 +56,7 @@ pub const Op = enum(u32) {
     i16x8_eq = 0x2d,
     i16x8_ne = 0x2e,
     i16x8_lt_s = 0x2f,
+    i16x8_lt_u = 0x30,
     i16x8_gt_s = 0x31,
     i16x8_gt_u = 0x32,
     i16x8_le_s = 0x33,
@@ -64,6 +65,7 @@ pub const Op = enum(u32) {
     i32x4_eq = 0x37,
     i32x4_ne = 0x38,
     i32x4_lt_s = 0x39,
+    i32x4_lt_u = 0x3a,
     i32x4_gt_s = 0x3b,
     i32x4_gt_u = 0x3c,
     i32x4_le_s = 0x3d,
@@ -93,7 +95,10 @@ pub const Op = enum(u32) {
     i8x16_abs = 0x60,
     i8x16_neg = 0x61,
     i8x16_popcnt = 0x62,
+    f32x4_ceil = 0x67,
+    f32x4_floor = 0x68,
     f32x4_trunc = 0x69,
+    f32x4_nearest = 0x6a,
     i8x16_shl = 0x6b,
     i8x16_shr_s = 0x6c,
     i8x16_shr_u = 0x6d,
@@ -107,13 +112,17 @@ pub const Op = enum(u32) {
     i8x16_min_u = 0x77,
     i8x16_max_s = 0x78,
     i8x16_max_u = 0x79,
+    f64x2_ceil = 0x74,
+    f64x2_floor = 0x75,
     f64x2_trunc = 0x7a,
     i8x16_avgr_u = 0x7b,
     i16x8_extadd_pairwise_i8x16_s = 0x7c,
     i16x8_extadd_pairwise_i8x16_u = 0x7d,
     i32x4_extadd_pairwise_i16x8_s = 0x7e,
     i32x4_extadd_pairwise_i16x8_u = 0x7f,
+    f64x2_nearest = 0x94,
     i16x8_abs = 0x80,
+    i16x8_q15mulr_sat_s = 0x82,
     i16x8_neg = 0x81,
     i16x8_extend_low_i8x16_s = 0x87,
     i16x8_extend_high_i8x16_s = 0x88,
@@ -232,6 +241,7 @@ const neg: Sized = .{ .i8x16_neg, .i16x8_neg, .i32x4_neg, .i64x2_neg };
 const shl: Sized = .{ .i8x16_shl, .i16x8_shl, .i32x4_shl, .i64x2_shl };
 const shr_s: Sized = .{ .i8x16_shr_s, .i16x8_shr_s, .i32x4_shr_s, .i64x2_shr_s };
 const shr_u: Sized = .{ .i8x16_shr_u, .i16x8_shr_u, .i32x4_shr_u, .i64x2_shr_u };
+const lt_u: Sized = .{ .i8x16_lt_u, .i16x8_lt_u, .i32x4_lt_u, null };
 const add_sat_s: Sized = .{ .i8x16_add_sat_s, .i16x8_add_sat_s, null, null };
 const add_sat_u: Sized = .{ .i8x16_add_sat_u, .i16x8_add_sat_u, null, null };
 const sub_sat_s: Sized = .{ .i8x16_sub_sat_s, .i16x8_sub_sat_s, null, null };
@@ -301,9 +311,6 @@ const Program = struct {
     steps: [max_steps]Step = undefined,
     len: u8 = 0,
     out: Out,
-    /// Saturating instructions: QC is raised if `wrap` (the wrapping operation of Vn and Vm)
-    /// differs from the result in a lane (`ne`).
-    qc: ?struct { wrap: Op, ne: Op, n: u5, m: u5 } = null,
 
     const Out = union(enum) {
         /// The result goes to Vd, its bits outside the mask cleared.
@@ -365,6 +372,7 @@ pub fn emitOp(f: anytype, k: ir.Ref, o: ir.Simd) void {
     // first half of the module's buffer, so that a region of FP code still fits.
     if (simd.isDataProcessing(o.insn) and f.w.len + max_inline_bytes < f.w.buf.len / 2) {
         if (emit_fp.emitInline(f, k, o)) return;
+        if (integer(f, k, o)) return;
         if (programOf(o.insn)) |p| return run(f, k, o, &p);
     }
     f.helper(o);
@@ -380,40 +388,13 @@ fn run(f: anytype, k: ir.Ref, o: ir.Simd, p: *const Program) void {
         },
         .v => |keep| {
             const d: u5 = @truncate(o.insn);
-            const result = f.vlocal(emit.n_vscratch - 1);
-            if (p.qc) |qc| {
-                // The result first: Vd may be Vn or Vm, which the QC check reads.
-                steps(f, o, p);
-                w.local(.local_set, result);
-                // FPSR |= any lane differs from the wrapping result << 27.
-                w.local(.local_get, emit.state_local);
-                loadFpsr(w);
-                w.local(.local_get, result);
-                loadV(w, qc.n);
-                loadV(w, qc.m);
-                op(w, qc.wrap);
-                op(w, qc.ne);
-                if (keep != all) {
-                    constant(w, keep);
-                    op(w, .v128_and);
-                }
-                op(w, .v128_any_true);
-                w.op(.i64_extend_i32_u);
-                w.i64Const(27);
-                w.op(.i64_shl);
-                w.op(.i64_or);
-                storeFpsr(w);
-                w.local(.local_get, emit.state_local);
-                w.local(.local_get, result);
-            } else {
-                w.local(.local_get, emit.state_local);
-                steps(f, o, p);
-            }
+            w.local(.local_get, emit.state_local);
+            steps(f, o, p);
             if (keep != all) {
                 constant(w, keep);
                 op(w, .v128_and);
             }
-            storeV(w, d);
+            f.storeV(d);
             f.noResult(k);
         },
     }
@@ -422,7 +403,7 @@ fn run(f: anytype, k: ir.Ref, o: ir.Simd, p: *const Program) void {
 fn steps(f: anytype, o: ir.Simd, p: *const Program) void {
     const w: *Writer = f.w;
     for (p.steps[0..p.len]) |s| switch (s) {
-        .reg => |n| loadV(w, n),
+        .reg => |n| f.getV(n),
         .get => |i| w.local(.local_get, f.vlocal(i)),
         .tee => |i| w.local(.local_tee, f.vlocal(i)),
         .op => |x| op(w, x),
@@ -450,36 +431,239 @@ pub fn op(w: *Writer, o: Op) void {
     w.uleb(@intFromEnum(o));
 }
 
-/// Pushes Vn (the state local must not be on top: it is pushed here).
-pub fn loadV(w: *Writer, n: u5) void {
-    w.local(.local_get, emit.state_local);
-    op(w, .v128_load);
-    w.byte(4);
-    w.uleb(state_v + 16 * @as(u64, n));
-}
-
-/// Stores the v128 on top into Vd (the state local is below it).
-pub fn storeV(w: *Writer, d: u5) void {
-    op(w, .v128_store);
-    w.byte(4);
-    w.uleb(state_v + 16 * @as(u64, d));
-}
-
-pub fn loadFpsr(w: *Writer) void {
-    w.local(.local_get, emit.state_local);
-    w.mem(.i64_load, 3, state_fpsr);
-}
-
-/// Stores the i64 on top into FPSR (the state local is below it).
-pub fn storeFpsr(w: *Writer) void {
-    w.mem(.i64_store, 3, state_fpsr);
-}
-
 pub fn constant(w: *Writer, c: u128) void {
     op(w, .v128_const);
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, c, .little);
     w.bytes(&bytes);
+}
+
+// Integer instructions with more than a short program: saturation with QC, the doubling
+// multiplies, 8-bit multiplies.
+
+// v128 scratch locals.
+const sx = 0;
+const sy = 1;
+const sw = 2;
+const so = 3;
+
+/// SQADD, UQADD, SQSUB, UQSUB (vector and scalar, every size), SQDMULH, SQRDMULH (vector and
+/// scalar, 16 and 32 bits), MUL, MLA, MLS (8 bits). False (nothing emitted) for others.
+fn integer(f: anytype, k: ir.Ref, o: ir.Simd) bool {
+    const insn = o.insn;
+    // Three same, vector (bit 28 clear) or scalar (bits 28 and 30 set).
+    if (insn >> 31 != 0 or insn >> 24 & 0x1f != 0b01110 and insn >> 24 & 0x1f != 0b11110) return false;
+    if (insn >> 21 & 1 != 1 or insn >> 10 & 1 != 1) return false;
+    const scalar = insn >> 28 & 1 == 1;
+    if (scalar and insn >> 30 & 1 != 1) return false;
+    const q = insn >> 30 & 1 == 1;
+    const u = insn >> 29 & 1 == 1;
+    const size: u2 = @truncate(insn >> 22);
+    const esize = @as(u32, 8) << size;
+    const keep = if (scalar) lowBits(esize) else keepOf(q);
+    const n: u5 = @truncate(insn >> 5);
+    const m: u5 = @truncate(insn >> 16);
+    const d: u5 = @truncate(insn);
+    switch (insn >> 11 & 0x1f) {
+        0b00001, 0b00101 => {
+            if (!scalar and size == 3 and !q) return false;
+            saturating(f, insn >> 11 & 0x1f == 0b00001, u, size, n, m);
+        },
+        0b10110 => {
+            if (size == 0 or size == 3) return false;
+            doublingMul(f, u, size, n, m);
+        },
+        0b10011, 0b10010 => {
+            if (scalar or size != 0) return false;
+            const is_mul = insn >> 11 & 0x1f == 0b10011;
+            if (is_mul and u) return false; // PMUL
+            const w: *Writer = f.w;
+            w.local(.local_get, emit.state_local);
+            if (!is_mul) f.getV(d);
+            // The low bytes of the 16-bit products.
+            f.getV(n);
+            f.getV(m);
+            op(w, .i16x8_extmul_low_i8x16_u);
+            f.getV(n);
+            f.getV(m);
+            op(w, .i16x8_extmul_high_i8x16_u);
+            op(w, .i8x16_shuffle);
+            var lanes: [16]u8 = undefined;
+            for (&lanes, 0..) |*l, i| l.* = @intCast(2 * i);
+            w.bytes(&lanes);
+            if (!is_mul) op(w, if (u) .i8x16_sub else .i8x16_add);
+            if (keep != all) {
+                constant(w, keep);
+                op(w, .v128_and);
+            }
+            f.storeV(d);
+            f.noResult(k);
+            return true;
+        },
+        else => return false,
+    }
+    // The result is in `so`, the lanes that saturated in `sw`.
+    const w: *Writer = f.w;
+    w.local(.local_get, emit.state_local);
+    w.local(.local_get, f.vlocal(so));
+    if (keep != all) {
+        constant(w, keep);
+        op(w, .v128_and);
+    }
+    f.storeV(d);
+    w.local(.local_get, f.vlocal(sw));
+    if (keep != all) {
+        constant(w, keep);
+        op(w, .v128_and);
+    }
+    f.raise(.qc);
+    f.noResult(k);
+    return true;
+}
+
+/// so = Vn +/- Vm saturated, sw = the lanes that saturated.
+fn saturating(f: anytype, is_add: bool, unsigned: bool, size: u2, n: u5, m: u5) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const y = f.vlocal(sy);
+    const wrap = f.vlocal(sw);
+    const out = f.vlocal(so);
+    f.getV(n);
+    w.local(.local_set, x);
+    f.getV(m);
+    w.local(.local_set, y);
+    w.local(.local_get, x);
+    w.local(.local_get, y);
+    op(w, (if (is_add) add else sub)[size].?);
+    w.local(.local_set, wrap);
+    if (size < 2) {
+        // Wasm's saturating operations; the lanes that saturated differ from the wrapping ones.
+        w.local(.local_get, x);
+        w.local(.local_get, y);
+        op(w, (if (is_add) (if (unsigned) add_sat_u else add_sat_s) else if (unsigned) sub_sat_u else sub_sat_s)[size].?);
+        w.local(.local_tee, out);
+        w.local(.local_get, wrap);
+        op(w, ne[size].?);
+        w.local(.local_set, wrap);
+        return;
+    }
+    const top = @as(u64, 1) << @intCast((@as(u32, 8) << size) - 1);
+    if (unsigned) {
+        // An addition overflowed iff the sum is below x (all ones then), a subtraction iff
+        // x < y (zero then). The mask goes to y.
+        if (is_add) ltUnsigned(f, size, wrap, x) else ltUnsigned(f, size, x, y);
+        w.local(.local_set, y);
+        w.local(.local_get, wrap);
+        w.local(.local_get, y);
+        op(w, if (is_add) .v128_or else .v128_andnot);
+        w.local(.local_set, out);
+        w.local(.local_get, y);
+        w.local(.local_set, wrap);
+        return;
+    }
+    // Signed: overflow iff the operands (for a subtraction, x and -y) have the same sign and the
+    // result another; then the result is the limit of x's sign.
+    const bits = @as(u32, 8) << size;
+    w.local(.local_get, x);
+    w.local(.local_get, wrap);
+    op(w, .v128_xor);
+    if (is_add) {
+        w.local(.local_get, y);
+        w.local(.local_get, wrap);
+    } else {
+        w.local(.local_get, x);
+        w.local(.local_get, y);
+    }
+    op(w, .v128_xor);
+    op(w, .v128_and);
+    w.i32Const(bits - 1);
+    op(w, shr_s[size].?);
+    w.local(.local_set, y); // the mask
+    w.local(.local_get, x);
+    w.i32Const(bits - 1);
+    op(w, shr_s[size].?);
+    constant(w, replicate(top - 1, bits));
+    op(w, .v128_xor);
+    w.local(.local_get, wrap);
+    w.local(.local_get, y);
+    op(w, .v128_bitselect);
+    w.local(.local_set, out);
+    w.local(.local_get, y);
+    w.local(.local_set, wrap);
+}
+
+/// Pushes the mask of local a < local b, unsigned (32 or 64-bit lanes).
+fn ltUnsigned(f: anytype, size: u2, a: u32, b: u32) void {
+    const w: *Writer = f.w;
+    w.local(.local_get, a);
+    if (size == 3) {
+        // No unsigned 64-bit compare: with the sign bits flipped, a signed one.
+        constant(w, replicate(1 << 63, 64));
+        op(w, .v128_xor);
+    }
+    w.local(.local_get, b);
+    if (size == 3) {
+        constant(w, replicate(1 << 63, 64));
+        op(w, .v128_xor);
+    }
+    op(w, if (size == 3) .i64x2_lt_s else .i32x4_lt_u);
+}
+
+/// SQDMULH, SQRDMULH (16 and 32 bits): so = the high half of 2 * x * y (rounded), sw = the
+/// lanes that saturated (x = y = the most negative value: 2 * x * y overflows).
+fn doublingMul(f: anytype, rounding: bool, size: u2, n: u5, m: u5) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const y = f.vlocal(sy);
+    const sat = f.vlocal(sw);
+    const out = f.vlocal(so);
+    const bits = @as(u32, 8) << size;
+    const min = replicate(@as(u64, 1) << @intCast(bits - 1), bits);
+    f.getV(n);
+    w.local(.local_tee, x);
+    constant(w, min);
+    op(w, eq[size].?);
+    f.getV(m);
+    w.local(.local_tee, y);
+    constant(w, min);
+    op(w, eq[size].?);
+    op(w, .v128_and);
+    w.local(.local_set, sat);
+    if (size == 1 and rounding) {
+        // (x * y + 2^14) >> 15, saturated: wasm's Q15 multiply.
+        w.local(.local_get, x);
+        w.local(.local_get, y);
+        op(w, .i16x8_q15mulr_sat_s);
+        w.local(.local_set, out);
+        return;
+    }
+    // The products in the wide lanes, (x * y [+ 2^(bits-2)]) >> (bits - 1), halves interleaved
+    // back; the saturated lanes (the only ones that overflow) are fixed up.
+    const extmul_lo: Op = if (size == 1) .i32x4_extmul_low_i16x8_s else .i64x2_extmul_low_i32x4_s;
+    const extmul_hi: Op = if (size == 1) .i32x4_extmul_high_i16x8_s else .i64x2_extmul_high_i32x4_s;
+    for ([_]Op{ extmul_lo, extmul_hi }) |e| {
+        w.local(.local_get, x);
+        w.local(.local_get, y);
+        op(w, e);
+        if (rounding) {
+            constant(w, replicate(@as(u64, 1) << @intCast(bits - 2), 2 * bits));
+            op(w, add[@as(u3, size) + 1].?);
+        }
+        w.i32Const(bits - 1);
+        op(w, shr_s[@as(u3, size) + 1].?);
+    }
+    // The low halves of the wide lanes.
+    op(w, .i8x16_shuffle);
+    var lanes: [16]u8 = undefined;
+    const eb = bits / 8;
+    for (&lanes, 0..) |*l, i| l.* = @intCast((i / eb) * 2 * eb + i % eb);
+    w.bytes(&lanes);
+    w.local(.local_set, out);
+    constant(w, replicate((@as(u64, 1) << @intCast(bits - 1)) - 1, bits));
+    w.local(.local_get, out);
+    w.local(.local_get, sat);
+    op(w, .v128_bitselect);
+    w.local(.local_set, out);
 }
 
 /// The program that computes `insn`, or null if it isn't inlined. Only encodings
@@ -560,14 +744,6 @@ fn threeSame(insn: u32, q: bool, u: bool, size: u2, n: u5, m: u5, d: u5) ?Progra
                 0b110 => select(&p, n, d, m), // BIT
                 0b111 => select(&p, d, n, m), // BIF
             }
-            return p;
-        },
-        // SQADD, UQADD, SQSUB, UQSUB: QC by comparison with the wrapping result.
-        0b00001, 0b00101 => {
-            const is_add = opcode == 0b00001;
-            const table = if (is_add) (if (u) add_sat_u else add_sat_s) else if (u) sub_sat_u else sub_sat_s;
-            binary(&p, table[size] orelse return null, n, m);
-            p.qc = .{ .wrap = (if (is_add) add else sub)[size].?, .ne = ne[size].?, .n = n, .m = m };
             return p;
         },
         0b00010 => {
@@ -1131,17 +1307,57 @@ test "inlining covers the common vector instructions" {
         0x4e22_8c20, // cmtst v0.16b, v1.16b, v2.16b
         0x4f82_8020, // mul v0.4s, v1.4s, v2.s[0]
         0x6e20_2820, // uaddlp v0.8h, v1.16b
+        0x4ea2_2c20, // sqsub v0.4s, v1.4s, v2.4s
+        0x7e62_2c20, // uqsub h0, h1, h2
+        0x5ee2_0c20, // sqadd d0, d1, d2
+        0x6ea2_b420, // sqrdmulh v0.4s, v1.4s, v2.4s
+        0x4e22_9c20, // mul v0.16b, v1.16b, v2.16b
+        0x4e22_9420, // mla v0.16b, v1.16b, v2.16b
     }) |insn| {
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
         _ = try simd.classify(insn);
-        try std.testing.expect(programOf(insn) != null);
+        try std.testing.expect(inlined(insn));
     }
-    // Not inlined: no single wasm operation, or FP (jit/emit_fp.zig).
-    for ([_]u32{
-        0x4ea2_2c20, // sqsub v0.4s, v1.4s, v2.4s (32-bit saturation)
-        0x4e22_d420, // fadd v0.4s, v1.4s, v2.4s
-        0x4e22_9c20, // mul v0.16b, v1.16b, v2.16b
-    }) |insn| try std.testing.expect(programOf(insn) == null);
+    // Not inlined (yet): PMUL, FRECPE.
+    for ([_]u32{ 0x6e22_9c20, 0x4ea1_d820 }) |insn| try std.testing.expect(!inlined(insn));
+}
+
+/// Whether `emitOp` emits `insn` inline (within `max_inline_bytes`), as valid code.
+fn inlined(insn: u32) bool {
+    var buf: [4 * max_inline_bytes]u8 = undefined;
+    var w: Writer = .{ .buf = &buf };
+    var t: Probe = .{ .w = &w };
+    emitOp(&t, 1, .{ .insn = insn, .a = 0 });
+    if (t.helped or w.overflow or w.len > max_inline_bytes) return false;
+    validateProbe(w.written()) catch |err| std.debug.panic("0x{x:0>8}: {t}", .{ insn, err });
+    return true;
+}
+
+/// Validates the code `Probe` emitted for one instruction as the body of a region function
+/// (wasm32), with the v128 locals it uses.
+pub fn validateProbe(code: []const u8) !void {
+    const validate = @import("validate.zig");
+    const header = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x11\x02\x60\x04\x7f\x7f\x7e\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e" ++
+        "\x02\x11\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01s\x00\x01" ++
+        "\x03\x02\x01\x00" ++
+        "\x07\x05\x01\x01f\x00\x01";
+    // Locals 4-29: v128; then the code, i32.const 0 and end.
+    const locals = "\x01\x1a\x7b";
+    var buf: [8 * max_inline_bytes]u8 = undefined;
+    var w: Writer = .{ .buf = &buf };
+    w.bytes(header);
+    w.byte(10);
+    const at = w.reserve();
+    w.uleb(1);
+    const body_at = w.reserve();
+    w.bytes(locals);
+    w.bytes(code);
+    w.i32Const(0);
+    w.op(.end);
+    w.patch(body_at);
+    w.patch(at);
+    try validate.module(w.written(), false);
 }
 
 test "pair, narrowing and replication tables" {
@@ -1154,3 +1370,56 @@ test "pair, narrowing and replication tables" {
     try std.testing.expectEqualSlices(u8, &.{ 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 4, 5, 8, 9, 12, 13 }, &narrowLanes(true, 1));
     try std.testing.expectEqual(0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff, replicate(0xff, 16));
 }
+
+/// A stand-in for jit/emit.zig's function state: emits inline code into a scratch buffer to
+/// find the V registers it reads (`emit.VRegs`), and for the tests.
+pub const Probe = struct {
+    w: *Writer,
+    /// The V registers read (a bit each).
+    reads: u64 = 0,
+    /// Whether the helper was called.
+    helped: bool = false,
+
+    pub fn push(t: *Probe, _: ir.Ref) void {
+        t.w.i64Const(0);
+    }
+
+    pub fn result(t: *Probe, _: ir.Ref) void {
+        t.w.op(.drop);
+    }
+
+    pub fn noResult(_: *Probe, _: ir.Ref) void {}
+
+    pub fn helper(t: *Probe, _: ir.Simd) void {
+        t.helped = true;
+        t.w.i64Const(0);
+    }
+
+    pub fn vlocal(_: *const Probe, i: u32) u32 {
+        return 10 + i;
+    }
+
+    pub fn condition(t: *Probe, _: ir.Ref, _: ir.Cond) void {
+        t.w.i64Const(1);
+    }
+
+    pub fn getV(t: *Probe, n: u8) void {
+        t.reads |= @as(u64, 1) << @intCast(n);
+        t.w.local(.local_get, 9);
+    }
+
+    pub fn storeV(t: *Probe, _: u8) void {
+        op(t.w, .v128_store);
+        t.w.byte(4);
+        t.w.uleb(0);
+    }
+
+    pub fn fpcrSlow(t: *Probe) void {
+        t.w.i32Const(0);
+    }
+
+    pub fn raise(t: *Probe, _: emit.Flag) void {
+        op(t.w, .v128_any_true);
+        t.w.op(.drop);
+    }
+};
