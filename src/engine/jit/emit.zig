@@ -19,6 +19,11 @@
 //! - Edges out of the region return 0 (`Exit.next`) with `state.pc` set to the target. An
 //!   indirect branch first compares its target with the return sites of the region's calls
 //!   (jit/module.zig grows regions to them), so a return to a caller in the region stays in it.
+//! - The exits share their tails: an exit (or slow exit, below) to a PC within ±2^24 words of
+//!   the first block's frame PC branches out of the dispatch loop with that distance as an
+//!   i32 (`exitCode`; a slow exit also carries how many instructions to take back from the
+//!   count, `slowCode`), and one tail per kind sets `state.pc` from it. That keeps each exit
+//!   to a few bytes instead of the PC's i64 constant and its stores.
 //! - Before it returns `next`, the region looks the target up in the vCPU's links
 //!   (ir/block_cache.zig `Links`, at `state.links`), which say how the dispatcher entered the
 //!   region of that VA last. If the link is valid for the region's context and its EL's key (the
@@ -543,9 +548,14 @@ const Fn = struct {
 
     // Label levels (`depth` right after opening them).
     const exit_level = 1;
-    const loop_level = 2;
+    /// The shared tails of the exits to a PC of the region's frame and of the slow exits: a
+    /// branch there carries the exit's PC as words from the first block's (`exitCode`), and for
+    /// a slow exit the instructions to take back from the count (`slowCode`).
+    const next_level = 2;
+    const slow_level = 3;
+    const loop_level = 4;
     fn blockLevel(f: *const Fn, j: usize) u32 {
-        return @intCast(2 + f.blocks.len - j);
+        return @intCast(4 + f.blocks.len - j);
     }
 
     fn br(f: *Fn, level: u32) void {
@@ -582,6 +592,8 @@ const Fn = struct {
         }
 
         f.open(.block, void_block); // exit
+        f.open(.block, @intFromEnum(ValType.i32)); // next
+        f.open(.block, @intFromEnum(ValType.i32)); // slow
         f.open(.loop, void_block); // dispatch
         for (0..f.blocks.len) |_| f.open(.block, void_block);
         w.local(.local_get, f.l_cur);
@@ -598,6 +610,12 @@ const Fn = struct {
             f.emitBlock();
         }
         f.close(); // loop
+        w.op(.@"unreachable"); // (the last block never falls through)
+        f.close(); // slow
+        f.slowTail();
+        f.br(exit_level);
+        f.close(); // next
+        f.pcFromCode(0);
         f.close(); // exit
 
         if (written & bit(.nzcv) != 0) f.materializeFlags();
@@ -1835,8 +1853,72 @@ const Fn = struct {
         return pc -% f.block.pc +% f.frame;
     }
 
+    /// A PC of the current block (as given for it at `Block.pc`) as words from the first
+    /// block's in the frame, shifted left by `shift`: null if that doesn't fit in an i32.
+    fn exitCode(f: *const Fn, pc: u64, shift: u5) ?u32 {
+        return codeOf(f.inFrame(pc) -% f.blocks[0].pc, shift);
+    }
+
+    /// A slow exit's code: `exitCode` and the instructions to take back from the count.
+    fn slowCode(f: *const Fn, insn: u8) ?u32 {
+        const back = f.block.insns - insn;
+        std.debug.assert(back < 1 << slow_back_bits);
+        const code = f.exitCode(f.block.pc +% 4 * @as(u64, insn), slow_back_bits) orelse return null;
+        return code | back;
+    }
+
+    const slow_back_bits = 7;
+
+    /// The signed distance `by` (a multiple of 4) in words, shifted left by `shift`, as an
+    /// i32: null if it doesn't fit.
+    fn codeOf(by: u64, shift: u5) ?u32 {
+        const words = @as(i64, @bitCast(by)) >> 2;
+        const limit = @as(i64, 1) << @intCast(31 - @as(u6, shift));
+        if (words < -limit or words >= limit) return null;
+        return @bitCast(@as(i32, @intCast(words)) << shift);
+    }
+
+    /// Sets the PC from an exit code (in `l_cur`, or on the stack, which it stores there) that
+    /// has `shift` bits below the PC.
+    fn pcFromCode(f: *Fn, shift: u5) void {
+        const w = f.w;
+        w.local(.local_tee, f.l_cur);
+        if (shift != 0) {
+            w.i32Const(shift);
+            w.op(.i32_shr_s);
+        }
+        w.op(.i64_extend_i32_s);
+        w.i64Const(2);
+        w.op(.i64_shl);
+        w.i64Const(f.blocks[0].pc);
+        w.op(.i64_add);
+        w.local(.local_get, l_delta);
+        w.op(.i64_add);
+        w.local(.local_set, l_pc);
+    }
+
+    /// Where the slow exits branch to with their `slowCode`: sets the PC, takes back the
+    /// instructions from the exit's one on, and makes the region leave slow.
+    fn slowTail(f: *Fn) void {
+        const w = f.w;
+        f.pcFromCode(slow_back_bits);
+        w.local(.local_get, l_insns);
+        w.local(.local_get, f.l_cur);
+        w.i32Const((1 << slow_back_bits) - 1);
+        w.op(.i32_and);
+        w.op(.i64_extend_i32_u);
+        w.op(.i64_sub);
+        w.local(.local_set, l_insns);
+        w.i32Const(@intFromEnum(Exit.slow));
+        w.local(.local_set, f.l_kind);
+    }
+
     fn slowExit(f: *Fn, insn: u8) void {
         const w = f.w;
+        if (f.slowCode(insn)) |code| {
+            w.i32Const(code);
+            return f.br(slow_level);
+        }
         f.pushPc(f.block.pc +% 4 * @as(u64, insn));
         w.local(.local_set, l_pc);
         w.i32Const(@intFromEnum(Exit.slow));
@@ -1850,6 +1932,10 @@ const Fn = struct {
 
     /// Leaves the region with `state.pc` = `pc` (a PC of the current block).
     fn exitTo(f: *Fn, pc: u64) void {
+        if (f.exitCode(pc, 0)) |code| {
+            f.w.i32Const(code);
+            return f.br(next_level);
+        }
         f.pushPc(pc);
         f.w.local(.local_set, l_pc);
         f.br(exit_level);
@@ -1978,4 +2064,21 @@ fn operands(op: ir.Op, buf: *[4]ir.Ref) []const ir.Ref {
 fn put(buf: *[4]ir.Ref, refs: anytype) usize {
     inline for (refs, 0..) |r, i| buf[i] = r;
     return refs.len;
+}
+
+test "exit codes: the PC's distance in words, as far as it fits beside the shift" {
+    const shift = Fn.slow_back_bits;
+    const limit: u64 = 1 << (31 - shift);
+    const zero: u64 = 0;
+    for ([_]u64{ 0, 4, 4 * (limit - 1), zero -% 4, zero -% 4 * limit }) |by| {
+        const code = Fn.codeOf(by, shift).?;
+        // As the tails decode it (`pcFromCode`), with instructions to take back below.
+        const back: u32 = (1 << shift) - 1;
+        const words: i64 = @as(i32, @bitCast(code | back)) >> shift;
+        try std.testing.expectEqual(by, @as(u64, @bitCast(words)) << 2);
+    }
+    try std.testing.expectEqual(null, Fn.codeOf(4 * limit, shift));
+    try std.testing.expectEqual(null, Fn.codeOf(zero -% 4 * (limit + 1), shift));
+    try std.testing.expectEqual(@as(?u32, 0x7fff_ffff), Fn.codeOf(4 * 0x7fff_ffff, 0));
+    try std.testing.expectEqual(null, Fn.codeOf(4 * 0x8000_0000, 0));
 }
