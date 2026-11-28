@@ -7,7 +7,10 @@
 //   ?initrd=<url>    an initramfs for the kernel (default: initrd if `wasm-vm serve --initrd`)
 //   ?append=<text>   the kernel command line (default: console=ttyAMA0 earlycon)
 //   ?bare=<url>      a bare aarch64 ELF instead (default: bare.elf, from `wasm-vm serve --bare`)
-//   ?ram=<MiB>       guest RAM (default 256)
+//   ?image=<url>     a VM image from `wasm-vm image`: its directory or its vm.json (default: image/,
+//                    from `wasm-vm serve --image`). Its kernel, initrd, command line and RAM size are
+//                    the defaults; its disk is attached as virtio-blk and its chunks load lazily.
+//   ?ram=<MiB>       guest RAM (default 256, or the image's)
 //   ?smp=<n>         vCPUs, 1 to 8 (default 1), each on a worker of its own
 //   ?mem=32|64       the engine build (default 32)
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
@@ -37,7 +40,7 @@ const mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
 const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
-const ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
+let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 const nCpus = Number(params.get('smp') ?? 1);
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
 const build = `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
@@ -97,28 +100,43 @@ async function main() {
   if (!crossOriginIsolated) {
     throw new Error('the page is not cross-origin isolated: serve it with COOP/COEP headers (wasm-vm serve)');
   }
-  if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
   if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
   if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
-  const ramPages = ramMiB * 16;
   let bare = params.get('bare');
   let kernel = params.get('kernel');
-  if (!bare && !kernel) {
-    if (await exists('kernel')) kernel = 'kernel';
+  let imageUrl = params.get('image');
+  if (!bare && !kernel && !imageUrl) {
+    if (await exists('image/vm.json')) imageUrl = 'image/';
+    else if (await exists('kernel')) kernel = 'kernel';
     else if (await exists('bare.elf')) bare = 'bare.elf';
-    else throw new Error('nothing to run: pass ?kernel=<url> or ?bare=<url>, or start wasm-vm serve with --kernel or --bare');
+    else throw new Error('nothing to run: pass ?image=, ?kernel= or ?bare=, or start wasm-vm serve with --image, --kernel or --bare');
   }
-  const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && (await exists('initrd')) ? 'initrd' : null);
+  const absolute = (url, base = location.href) => (url ? new URL(url, base).href : null);
+  // An image: vm.json gives the kernel, initrd, command line, RAM and disk.
+  let image = null;
+  if (imageUrl) {
+    const json = absolute(imageUrl.endsWith('.json') ? imageUrl : `${imageUrl.replace(/\/?$/, '/')}vm.json`);
+    const response = await fetch(json);
+    if (!response.ok) throw new Error(`${json}: ${response.status} ${response.statusText}`);
+    const spec = await response.json();
+    image = { base: absolute('./', json), disk: spec.disk ?? null };
+    kernel ??= absolute(spec.kernel, json);
+    if (!params.has('initrd') && spec.initrd) params.set('initrd', absolute(spec.initrd, json));
+    if (!params.has('append') && spec.append) params.set('append', spec.append);
+    if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
+  }
+  const ramPages = ramMiB * 16;
+  if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
+  const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
   const append = params.get('append') ?? DEFAULT_APPEND;
-  const absolute = (url) => (url ? new URL(url, location.href).href : null);
 
   const { pages, enginePages } = layout(ramPages, check, nCpus);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
-    append, seed, enginePages, ramPages, jit, threshold, check, timeOrigin: performance.timeOrigin };
+    append, seed, enginePages, ramPages, jit, threshold, check, timeOrigin: performance.timeOrigin, image };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -133,10 +151,11 @@ async function main() {
     }
   };
   let shown = 0;
+  let disk = null; // vCPU 0's disk counters (disk.js)
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
-      mips: totalMips(cpus), cpus };
+      mips: totalMips(cpus), cpus, disk };
   };
   // Ends the run once the output is complete: another vCPU may not have posted what it took
   // before the stopping vCPU's last output yet (give it a second).
@@ -168,6 +187,7 @@ async function main() {
         if (data.cpu === 0) for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
         break;
       case 'running': {
+        if (data.disk) disk = data.disk;
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
           stats: data.stats };
         live();
@@ -176,7 +196,8 @@ async function main() {
         const total = cpus.reduce((sum, c) => sum + c.insns, 0);
         const c = cpus[0];
         status(`running · ${total.toLocaleString()} instructions · ${totalMips(cpus).toLocaleString()} MIPS` +
-          ` · ${(c.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * c.idleMs) / Math.max(c.wallMs, 1))}% idle`);
+          ` · ${(c.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * c.idleMs) / Math.max(c.wallMs, 1))}% idle` +
+          (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : ''));
         break;
       }
       case 'stopped': {

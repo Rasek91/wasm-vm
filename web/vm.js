@@ -113,6 +113,21 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       }
     },
 
+    // Attaches a disk of `sectors` 512-byte sectors (virtio-blk, before boot); disk.js's DiskHost
+    // serves its requests.
+    attachDisk(sectors, readOnly = false) {
+      vm.vm_blk_attach(sectors % 2 ** 32, Math.floor(sectors / 2 ** 32), readOnly ? 1 : 0);
+    },
+
+    // The address of the next disk request (dev/virtio/blk.zig Request), now the host's, or 0.
+    takeDisk: () => vm.vm_blk_take() >>> 0,
+
+    // Completes a disk request: status 0 ok, 1 I/O error.
+    completeDisk: (id, status) => vm.vm_blk_complete(id, status),
+
+    // Where guest RAM starts in the memory.
+    ramAddress: enginePages * WASM_PAGE,
+
     // The PL011 output since the last take (of any vCPU), copied out of the shared memory, and
     // where it starts in the whole output: vCPUs take it in turns, so the host puts the chunks
     // in order by `at`.

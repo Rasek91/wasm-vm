@@ -9,6 +9,7 @@ const std = @import("std");
 const machine = @import("machine.zig");
 const gic = @import("../dev/gic.zig");
 const Pl011 = @import("../dev/pl011.zig").Pl011;
+const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const psci = @import("../dev/psci.zig");
 
 pub const magic = 0xd00dfeed;
@@ -174,6 +175,8 @@ pub const Board = struct {
     initrd: ?[2]u64 = null,
     /// Entropy for the kernel's RNG (`rng-seed`), if any.
     seed: []const u8 = "",
+    /// virtio-mmio slots 0 to n - 1 hold devices.
+    virtio_slots: u32 = 0,
 };
 
 const gic_phandle = 1;
@@ -269,6 +272,20 @@ pub fn generate(b: *Builder, board: Board, out: []u8) Error![]u8 {
     b.propCells("clocks", &.{ clock_phandle, clock_phandle });
     b.propStrings("clock-names", &.{ "uartclk", "apb_pclk" });
     b.end();
+
+    // Linux probes the slots in reverse order of the nodes: the last node is slot 0, so the
+    // first disk becomes vda.
+    var slot = board.virtio_slots;
+    while (slot > 0) {
+        slot -= 1;
+        const base = machine.virtio_base + virtio_mmio.size * @as(u64, slot);
+        b.begin(std.fmt.bufPrint(&name, "virtio_mmio@{x}", .{base}) catch unreachable);
+        b.propStrings("compatible", &.{"virtio,mmio"});
+        b.propCells("reg", &.{ hi(base), lo(base), 0, virtio_mmio.size });
+        b.propCells("interrupts", &.{ spi, machine.virtio_irq - gic.spi_base + slot, level_high });
+        b.propEmpty("dma-coherent");
+        b.end();
+    }
 
     b.end();
     return b.finish(out);
@@ -432,4 +449,12 @@ test generate {
     try std.testing.expectEqual(0xf04, cellsOf(property(smp, "/timer", "interrupts").?)[2]);
     try std.testing.expectEqual(null, property(smp, "/chosen", "linux,initrd-start"));
     try std.testing.expectEqual(null, property(smp, "/chosen", "rng-seed"));
+    try std.testing.expectEqual(null, property(smp, "/virtio_mmio@a000000", "reg"));
+
+    // A disk: virtio-mmio slot 0 with SPI 16.
+    const disk = try generate(b, .{ .ram_size = 1 << 30, .virtio_slots = 1 }, &out2);
+    try std.testing.expectEqualStrings("virtio,mmio\x00", property(disk, "/virtio_mmio@a000000", "compatible").?);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0x0a00_0000, 0, 0x200 }, cellsOf(property(disk, "/virtio_mmio@a000000", "reg").?)[0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 16, 4 }, cellsOf(property(disk, "/virtio_mmio@a000000", "interrupts").?)[0..3]);
+    try std.testing.expectEqualStrings("", property(disk, "/virtio_mmio@a000000", "dma-coherent").?);
 }

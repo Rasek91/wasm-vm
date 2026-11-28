@@ -25,16 +25,32 @@ pub fn build(b: *std.Build) void {
         addEngine(b, m, optimize, build_options);
     }
 
+    // Disk images (src/image/), for `wasm-vm image`, with the guest's /init built for aarch64 Linux.
+    const image = b.createModule(.{ .root_source_file = b.path("src/image/root.zig") });
+    const guest_init = b.addExecutable(.{
+        .name = "init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/guest/init.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic } }),
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        }),
+    });
+
     const cli = b.addExecutable(.{
         .name = "wasm-vm",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/cli/main.zig"),
             .target = cli_target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "build_options", .module = build_options }},
+            .imports = &.{
+                .{ .name = "build_options", .module = build_options },
+                .{ .name = "image", .module = image },
+            },
         }),
         .linkage = .static,
     });
+    cli.root_module.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });
     b.installArtifact(cli);
     // The page goes next to the engines: zig-out/web/{index.html,main.js,worker.js,vendor/}.
     b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "" });
@@ -43,7 +59,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
     _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
-    _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
+    const cli_tests = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
+    cli_tests.addImport("image", image);
+    cli_tests.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
     for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig", "simd.zig", "uart.zig", "phys.zig", "chain.zig" }) |source| {

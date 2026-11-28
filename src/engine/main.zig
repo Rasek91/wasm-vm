@@ -31,6 +31,7 @@ const Tlb = @import("cpu/tlb.zig").Tlb;
 const exception = @import("cpu/exception.zig");
 const simd = @import("cpu/a64/simd.zig");
 const Pl011 = @import("dev/pl011.zig").Pl011;
+const blk = @import("dev/virtio/blk.zig");
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -181,6 +182,7 @@ pub const Vm = struct {
             .bootargs = cmdline,
             .initrd = initrd,
             .seed = seed,
+            .virtio_slots = vm.machine.virtioSlots(),
         }, ram[0..image.dtb_max]);
         vm.machine.psci = true;
         vm.reset(machine.ram_base + kernel.entry, machine.ram_base);
@@ -213,6 +215,46 @@ pub const Vm = struct {
         const n = vm.machine.uartInput(bytes);
         if (vm.check) |c| std.debug.assert(c.machine.uartInput(bytes[0..n]) == n);
         return n;
+    }
+
+    /// Attaches a disk of `sectors` sectors (before `boot`; on both machines in check mode).
+    pub fn attachDisk(vm: *Vm, sectors: u64, read_only: bool) void {
+        vm.machine.attachDisk(sectors, read_only);
+        if (vm.check) |c| {
+            c.machine.attachDisk(sectors, read_only);
+            c.machine.blk.mirror = true;
+        }
+    }
+
+    /// The oldest disk request waiting for the host (now taken by it), or null.
+    pub fn blkTake(vm: *Vm) ?*blk.Request {
+        vm.machine.bus.lock.acquire();
+        defer vm.machine.bus.lock.release();
+        return vm.machine.blk.take();
+    }
+
+    /// Disk requests waiting for the host.
+    pub fn blkWaiting(vm: *Vm) u32 {
+        vm.machine.bus.lock.acquire();
+        defer vm.machine.bus.lock.release();
+        return vm.machine.blk.waiting();
+    }
+
+    /// Completes disk request `id` (the host has moved its data) on both machines in check
+    /// mode, where it also ends a WFI without skipping time: the vCPU waited for the disk, not
+    /// for the next timer (dev/timer.zig `syncVirtual`).
+    pub fn blkComplete(vm: *Vm, id: u32, status: u8) void {
+        {
+            vm.machine.bus.lock.acquire();
+            defer vm.machine.bus.lock.release();
+            vm.machine.blk.complete(id, status);
+        }
+        const c = vm.check orelse return;
+        c.machine.bus.lock.acquire();
+        defer c.machine.bus.lock.release();
+        c.machine.blk.completeMirror(id, status, vm.machine.bus.ram);
+        vm.cpus[0].slot.state.timer.idled = 0;
+        c.state.timer.idled = 0;
     }
 
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
@@ -521,6 +563,31 @@ export fn vm_check_report_len() u32 {
     return @intCast(c.text().len);
 }
 
+/// Attaches a disk of `sectors_hi << 32 | sectors_lo` 512-byte sectors (virtio-blk), before
+/// `vm_boot`. Its contents are the host's: it takes the requests (`vm_blk_take`) and completes
+/// them (`vm_blk_complete`), on vCPU 0's worker.
+export fn vm_blk_attach(sectors_lo: u32, sectors_hi: u32, read_only: u32) void {
+    instance.attachDisk(@as(u64, sectors_hi) << 32 | sectors_lo, read_only != 0);
+}
+
+/// The address of the oldest disk request waiting for the host (dev/virtio/blk.zig `Request`),
+/// now taken by it, or 0.
+export fn vm_blk_take() u32 {
+    const r = instance.blkTake() orelse return 0;
+    return @intCast(@intFromPtr(r));
+}
+
+/// Disk requests waiting to be taken.
+export fn vm_blk_waiting() u32 {
+    return instance.blkWaiting();
+}
+
+/// Completes the disk request with this id with a virtio-blk status (0 ok, 1 I/O error); for a
+/// read the host has written the data into its pieces of guest RAM.
+export fn vm_blk_complete(id: u32, status: u32) void {
+    instance.blkComplete(id, @truncate(status));
+}
+
 /// Where JS puts terminal input for `vm_uart_input`.
 var input_buffer: [Pl011.rx_capacity]u8 = undefined;
 
@@ -580,6 +647,9 @@ test {
     _ = @import("cpu/a64/tests.zig");
     _ = @import("cpu/a64/tests_simd.zig");
     _ = @import("dev/pl011.zig");
+    _ = @import("dev/virtio/queue.zig");
+    _ = @import("dev/virtio/mmio.zig");
+    _ = blk;
     _ = @import("ir/block_cache.zig");
     _ = @import("ir/interp.zig");
     _ = @import("ir/ir.zig");

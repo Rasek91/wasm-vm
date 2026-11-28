@@ -150,6 +150,8 @@ pub const event_flush = 1 << 1;
 pub const event_power = 1 << 2;
 /// The machine halts (SYSTEM_OFF, SYSTEM_RESET).
 pub const event_halt = 1 << 3;
+/// A device has a request for the host (vCPU 0's worker handles them).
+pub const event_io = 1 << 4;
 
 pub const Mailbox = struct {
     /// The worker sleeps on this while the vCPU has nothing to do. Reasons to wake set it to 1;

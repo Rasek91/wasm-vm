@@ -2,11 +2,13 @@ const std = @import("std");
 const Io = std.Io;
 const build_options = @import("build_options");
 const serve = @import("serve.zig");
+const image = @import("image.zig");
 
 const usage =
     \\usage: wasm-vm --version
     \\       wasm-vm serve [--root <dir>] [--addr <ip>] [--port <port>] [--bare <file.elf>]
-    \\                     [--kernel <file>] [--initrd <file>]
+    \\                     [--kernel <file>] [--initrd <file>] [--image <dir>]
+    \\       wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir> [...]
     \\
 ;
 
@@ -28,6 +30,13 @@ pub fn main(init: std.process.Init) !u8 {
             };
             break :status 0;
         },
+        .image => |options| status: {
+            image.run(init.gpa, init.io, options, &stderr.interface) catch |err| {
+                try stderr.interface.print("wasm-vm image: {t}\n", .{err});
+                break :status 1;
+            };
+            break :status 0;
+        },
     };
     try stdout.interface.flush();
     try stderr.interface.flush();
@@ -38,6 +47,7 @@ const Command = union(enum) {
     /// Done: exit with this status.
     exit: u8,
     serve: serve.Options,
+    image: image.Options,
 };
 
 fn parse(args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) Io.Writer.Error!Command {
@@ -51,17 +61,24 @@ fn parse(args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) Io.
             return .{ .exit = 2 };
         }
     }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "image")) {
+        if (image.parseArgs(args[1..])) |options| return .{ .image = options } else |_| {
+            try stderr.writeAll(image.usage);
+            return .{ .exit = 2 };
+        }
+    }
     try stderr.writeAll(usage);
     return .{ .exit = 2 };
 }
 
 test {
     _ = serve;
+    _ = image;
 }
 
 test parse {
     var out_buffer: [64]u8 = undefined;
-    var err_buffer: [512]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
 
     var out: Io.Writer = .fixed(&out_buffer);
     var err: Io.Writer = .fixed(&err_buffer);
