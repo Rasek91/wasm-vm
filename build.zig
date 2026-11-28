@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
+    _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
     _ = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
