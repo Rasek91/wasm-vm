@@ -46,15 +46,21 @@ const timer = @import("../dev/timer.zig");
 const elf = @import("../boot/elf.zig");
 const smp = @import("../cpu/smp.zig");
 const psci = @import("../dev/psci.zig");
+const Blk = @import("../dev/virtio/blk.zig").Blk;
+const virtio_mmio = @import("../dev/virtio/mmio.zig");
+const virtio_queue = @import("../dev/virtio/queue.zig");
 const Trace = @import("trace.zig").Trace;
 
 /// Guest-physical memory map (QEMU-virt-like).
 pub const gic_dist_base: u64 = 0x0800_0000;
 pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
+/// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i.
+pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
 pub const pl011_irq = gic.spi_base + 1;
+pub const virtio_irq = gic.spi_base + 16;
 
 /// A memory-mapped device. `offset` is relative to `base`; `cpu` is the index of the vCPU that
 /// accesses it (for banked registers).
@@ -96,7 +102,7 @@ pub const CodeMap = struct {
     /// Records a write of `n` bytes at `ram_offset` (after it happened). A code page is
     /// unmarked and every vCPU is told to drop its blocks of it, the writer after the current
     /// block, the others before their next.
-    fn noteWrite(m: *CodeMap, ram_offset: u64, n: u8) void {
+    fn noteWrite(m: *CodeMap, ram_offset: u64, n: u64) void {
         const first = ram_offset >> block_cache.page_shift;
         const last = (ram_offset + n - 1) >> block_cache.page_shift;
         for (@intCast(first)..@intCast(last + 1)) |page| {
@@ -121,7 +127,7 @@ pub const PageLog = struct {
     /// One bit per RAM page: whether it is in `pages` (or would be, after an overflow).
     seen: [max_pages / 64]u64 = @splat(0),
 
-    fn note(log: *PageLog, ram_offset: u64, n: u8) void {
+    fn note(log: *PageLog, ram_offset: u64, n: u64) void {
         const first = ram_offset >> block_cache.page_shift;
         const last = (ram_offset + n - 1) >> block_cache.page_shift;
         for (@intCast(first)..@intCast(last + 1)) |page| {
@@ -202,8 +208,25 @@ pub const Bus = struct {
     }
 
     fn noteWrite(bus: *const Bus, addr: u64, n: u8) void {
-        bus.code.noteWrite(addr - ram_base, n);
-        if (bus.log) |log| log.note(addr - ram_base, n);
+        bus.noteRam(addr - ram_base, n);
+    }
+
+    /// Records a write of `n` bytes at RAM offset `offset` by anything but an instruction (a
+    /// device's DMA): translated code of those pages goes, and check mode compares them.
+    pub fn noteRam(bus: *const Bus, offset: u64, n: u64) void {
+        if (n == 0) return;
+        bus.code.noteWrite(offset, n);
+        if (bus.log) |log| log.note(offset, n);
+    }
+
+    /// Guest RAM for a device (`virtio_queue.Memory`).
+    fn dma(bus: *Bus) virtio_queue.Memory {
+        return .{ .ram = bus.ram, .base = ram_base, .ctx = bus, .note = noteDma };
+    }
+
+    fn noteDma(ctx: *anyopaque, offset: u64, n: u64) void {
+        const bus: *const Bus = @ptrCast(@alignCast(ctx));
+        bus.noteRam(offset, n);
     }
 
     /// Atomically replaces the `size` bytes at the aligned RAM address `addr` with `new` if they
@@ -324,7 +347,9 @@ pub const Machine = struct {
     bus: Bus,
     gic: Gic,
     uart: Pl011,
-    devices: [3]Device,
+    /// virtio-blk in virtio-mmio slot 0, once a disk is attached (`attachDisk`).
+    blk: Blk,
+    devices: [4]Device,
     code: CodeMap,
     /// HVC #0 at EL1 calls PSCI (dev/psci.zig). On for Linux; for bare ELF programs only with
     /// more than one vCPU (so they can start the others), else HVC is UNDEFINED (no EL2).
@@ -354,14 +379,18 @@ pub const Machine = struct {
         m.n_cpus = n_cpus;
         m.gic = .{ .n_cpus = @intCast(n_cpus), .wake = .{ .ctx = m, .f = wakeCpu } };
         m.uart = .{ .out = uart_out, .gic = &m.gic, .irq = pl011_irq };
+        m.cpus = @splat(.{});
+        m.code = .{ .pages = code_pages, .cpus = m.cpus[0..n_cpus] };
+        m.bus = .{ .ram = ram, .devices = &.{}, .code = &m.code };
+        m.blk.init(m.bus.dma(), &m.gic, virtio_irq);
+        m.blk.on_request = .{ .ctx = m, .f = wakeIo };
         m.devices = .{
             .{ .base = gic_dist_base, .size = gic.dist_size, .ctx = &m.gic, .read = distRead, .write = distWrite },
             .{ .base = gic_cpu_base, .size = gic.cpu_size, .ctx = &m.gic, .read = cpuRead, .write = cpuWrite },
             m.uart.device(pl011_base),
+            m.blk.device(virtio_base),
         };
-        m.cpus = @splat(.{});
-        m.code = .{ .pages = code_pages, .cpus = m.cpus[0..n_cpus] };
-        m.bus = .{ .ram = ram, .devices = &m.devices, .code = &m.code };
+        m.bus.devices = m.devices[0..3];
         m.psci = false;
         m.pair_lock = .{};
         m.virtual_time = false;
@@ -384,6 +413,27 @@ pub const Machine = struct {
         defer m.bus.lock.release();
         m.gic.reset();
         m.uart.reset();
+        m.blk.reset();
+    }
+
+    /// Gives the machine a disk of `sectors` 512-byte sectors: virtio-blk in virtio-mmio slot 0.
+    /// Its contents are the host's (`Blk.take`, `Blk.complete`).
+    pub fn attachDisk(m: *Machine, sectors: u64, read_only: bool) void {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        m.blk.attach(sectors, read_only);
+        m.bus.devices = m.devices[0..4];
+    }
+
+    /// The virtio-mmio slots in use.
+    pub fn virtioSlots(m: *const Machine) u32 {
+        return if (m.blk.sectors > 0) 1 else 0;
+    }
+
+    /// The disk has a request for the host: vCPU 0's worker handles them, so wake it.
+    fn wakeIo(ctx: *anyopaque) void {
+        const m: *Machine = @ptrCast(@alignCast(ctx));
+        m.cpus[0].kick(smp.event_io, true);
     }
 
     /// vCPU 0 on, the others off, nothing queued, not halted.
@@ -404,6 +454,8 @@ pub const Machine = struct {
         m.uart.rx = other.uart.rx;
         m.uart.rx_head = other.uart.rx_head;
         m.uart.rx_len = other.uart.rx_len;
+        m.blk.copyFrom(&other.blk);
+        m.bus.devices = m.devices[0..other.bus.devices.len];
         m.gic.update();
     }
 

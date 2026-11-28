@@ -10,13 +10,14 @@ const log = std.log.scoped(.serve);
 
 pub const usage =
     \\usage: wasm-vm serve [--root <dir>] [--addr <ip>] [--port <port>] [--bare <file.elf>]
-    \\                     [--kernel <file>] [--initrd <file>]
+    \\                     [--kernel <file>] [--initrd <file>] [--image <dir>]
     \\  --root    directory to serve (default: zig-out/web)
     \\  --addr    address to listen on (default: 127.0.0.1)
     \\  --port    port to listen on (default: 8080)
     \\  --bare    bare aarch64 ELF to serve as /bare.elf
     \\  --kernel  arm64 Linux kernel (Image, Image.gz or vmlinuz.efi) to serve as /kernel
     \\  --initrd  initramfs to serve as /initrd
+    \\  --image   image directory (from `wasm-vm image`) to serve as /image/ (?image=/image/)
     \\
 ;
 
@@ -27,6 +28,7 @@ pub const Options = struct {
     bare: ?[]const u8 = null,
     kernel: ?[]const u8 = null,
     initrd: ?[]const u8 = null,
+    image: ?[]const u8 = null,
 
     /// The files given on the command line, with the URL paths they are served at.
     fn extraFiles(o: *const Options) [3]Extra {
@@ -56,6 +58,8 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             options.kernel = value;
         } else if (std.mem.eql(u8, flag, "--initrd")) {
             options.initrd = value;
+        } else if (std.mem.eql(u8, flag, "--image")) {
+            options.image = value;
         } else return error.InvalidArgs;
     }
     return options;
@@ -71,6 +75,11 @@ pub fn run(io: Io, options: Options) !void {
         return err;
     };
     defer root.close(io);
+    var image: ?Io.Dir = if (options.image) |path| cwd.openDir(io, path, .{}) catch |err| {
+        log.err("--image {s}: {t}", .{ path, err });
+        return err;
+    } else null;
+    defer if (image) |*d| d.close(io);
     for (options.extraFiles()) |extra| {
         const path = extra[1] orelse continue;
         _ = cwd.statFile(io, path, .{}) catch |err| {
@@ -83,7 +92,7 @@ pub fn run(io: Io, options: Options) !void {
     defer server.deinit(io);
     log.info("serving {s} at http://{f}/", .{ options.root, address });
 
-    const context: Context = .{ .io = io, .root = root, .extra = options.extraFiles() };
+    const context: Context = .{ .io = io, .root = root, .image = image, .extra = options.extraFiles() };
     var group: Io.Group = .init;
     defer group.cancel(io);
     while (true) {
@@ -98,15 +107,22 @@ pub fn run(io: Io, options: Options) !void {
     }
 }
 
+/// Where `--image` is served.
+const image_prefix = "image/";
+
 const Context = struct {
     io: Io,
     root: Io.Dir,
+    image: ?Io.Dir,
     extra: [3]Extra,
 
     fn open(c: *const Context, path: []const u8) !Io.File {
         for (c.extra) |extra| {
             const file = extra[1] orelse continue;
             if (std.mem.eql(u8, path, extra[0])) return Io.Dir.cwd().openFile(c.io, file, .{});
+        }
+        if (c.image) |image| {
+            if (std.mem.startsWith(u8, path, image_prefix)) return image.openFile(c.io, path[image_prefix.len..], .{});
         }
         return c.root.openFile(c.io, path, .{});
     }
@@ -168,7 +184,7 @@ fn handle(context: *const Context, request: *http.Server.Request) !void {
         headers[n_headers] = .{ .name = "content-range", .value = value };
         n_headers += 1;
     }
-    logRequest(request, status);
+    log.info("{t} {s} {d} {d} bytes", .{ request.head.method, request.head.target, @intFromEnum(status), len });
 
     var body_buffer: [16 << 10]u8 = undefined;
     var body = try request.respondStreaming(&body_buffer, .{
@@ -305,12 +321,14 @@ test parseArgs {
     try std.testing.expectEqualStrings("127.0.0.1", defaults.addr);
     try std.testing.expectEqual(8080, defaults.port);
     try std.testing.expectEqual(null, defaults.bare);
+    try std.testing.expectEqual(null, defaults.image);
 
-    const o = try parseArgs(&.{ "--port", "9000", "--bare", "a.elf", "--root", "web", "--addr", "::1", "--kernel", "Image", "--initrd", "rd" });
+    const o = try parseArgs(&.{ "--port", "9000", "--bare", "a.elf", "--root", "web", "--addr", "::1", "--kernel", "Image", "--initrd", "rd", "--image", "out" });
     try std.testing.expectEqual(9000, o.port);
     try std.testing.expectEqualStrings("a.elf", o.bare.?);
     try std.testing.expectEqualStrings("Image", o.kernel.?);
     try std.testing.expectEqualStrings("rd", o.initrd.?);
+    try std.testing.expectEqualStrings("out", o.image.?);
     try std.testing.expectEqualStrings("web", o.root);
     try std.testing.expectEqualStrings("::1", o.addr);
 
