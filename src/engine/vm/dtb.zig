@@ -9,6 +9,7 @@ const std = @import("std");
 const machine = @import("machine.zig");
 const gic = @import("../dev/gic.zig");
 const Pl011 = @import("../dev/pl011.zig").Pl011;
+const Pl031 = @import("../dev/pl031.zig").Pl031;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const psci = @import("../dev/psci.zig");
 
@@ -273,11 +274,17 @@ pub fn generate(b: *Builder, board: Board, out: []u8) Error![]u8 {
     b.propStrings("clock-names", &.{ "uartclk", "apb_pclk" });
     b.end();
 
-    // Linux probes the slots in reverse order of the nodes: the last node is slot 0, so the
-    // first disk becomes vda.
-    var slot = board.virtio_slots;
-    while (slot > 0) {
-        slot -= 1;
+    b.begin(std.fmt.bufPrint(&name, "pl031@{x}", .{machine.pl031_base}) catch unreachable);
+    b.propStrings("compatible", &.{ "arm,pl031", "arm,primecell" });
+    b.propCells("reg", &.{ hi(machine.pl031_base), lo(machine.pl031_base), 0, Pl031.size });
+    b.propCells("interrupts", &.{ spi, machine.pl031_irq - gic.spi_base, level_high });
+    b.propCells("clocks", &.{clock_phandle});
+    b.propStrings("clock-names", &.{"apb_pclk"});
+    b.end();
+
+    // Linux probes the slots in the order of the nodes: slot 0 first, so the first disk is vda.
+    var slot: u32 = 0;
+    while (slot < board.virtio_slots) : (slot += 1) {
         const base = machine.virtio_base + virtio_mmio.size * @as(u64, slot);
         b.begin(std.fmt.bufPrint(&name, "virtio_mmio@{x}", .{base}) catch unreachable);
         b.propStrings("compatible", &.{"virtio,mmio"});
@@ -440,6 +447,8 @@ test generate {
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 4 }, cellsOf(try p(dtb, "/pl011@9000000", "interrupts"))[0..3]);
     try std.testing.expectEqualStrings("arm,pl011\x00arm,primecell\x00", try p(dtb, "/pl011@9000000", "compatible"));
     try std.testing.expectEqualStrings("uartclk\x00apb_pclk\x00", try p(dtb, "/pl011@9000000", "clock-names"));
+    try std.testing.expectEqualStrings("arm,pl031\x00arm,primecell\x00", try p(dtb, "/pl031@9010000", "compatible"));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4 }, cellsOf(try p(dtb, "/pl031@9010000", "interrupts"))[0..3]);
     try std.testing.expectEqual(24_000_000, cellsOf(try p(dtb, "/apb-pclk", "clock-frequency"))[0]);
 
     // Four CPUs, no initrd or seed.
@@ -457,4 +466,8 @@ test generate {
     try std.testing.expectEqualSlices(u32, &.{ 0, 0x0a00_0000, 0, 0x200 }, cellsOf(property(disk, "/virtio_mmio@a000000", "reg").?)[0..4]);
     try std.testing.expectEqualSlices(u32, &.{ 0, 16, 4 }, cellsOf(property(disk, "/virtio_mmio@a000000", "interrupts").?)[0..3]);
     try std.testing.expectEqualStrings("", property(disk, "/virtio_mmio@a000000", "dma-coherent").?);
+    // A second disk: slot 1 with SPI 17.
+    const two = try generate(b, .{ .ram_size = 1 << 30, .virtio_slots = 2 }, &out2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0x0a00_0200, 0, 0x200 }, cellsOf(property(two, "/virtio_mmio@a000200", "reg").?)[0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 17, 4 }, cellsOf(property(two, "/virtio_mmio@a000200", "interrupts").?)[0..3]);
 }

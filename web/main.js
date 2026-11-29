@@ -9,7 +9,13 @@
 //   ?bare=<url>      a bare aarch64 ELF instead (default: bare.elf, from `wasm-vm serve --bare`)
 //   ?image=<url>     a VM image from `wasm-vm image`: its directory or its vm.json (default: image/,
 //                    from `wasm-vm serve --image`). Its kernel, initrd, command line and RAM size are
-//                    the defaults; its disk is attached as virtio-blk and its chunks load lazily.
+//                    the defaults; its disks are attached as virtio-blk and their chunks load lazily.
+//                    A full disk image (`wasm-vm image --disk`) has no kernel: the direct loader
+//                    boots the kernel, initrd and command line of the disk's boot configuration
+//                    (extlinux.conf, loader entries or grub.cfg), with the image's extra arguments.
+//   ?entry=<n|title> full disks: the boot entry (default: the configuration's default)
+//   ?extra=<text>    full disks: arguments added to the entry's command line (default: the image's,
+//                    console=ttyAMA0); ?append= replaces the entry's command line instead
 //   ?ram=<MiB>       guest RAM (default 256, or the image's)
 //   ?smp=<n>         vCPUs, 1 to 8 (default 1), each on a worker of its own
 //   ?mem=32|64       the engine build (default 32)
@@ -120,8 +126,15 @@ async function main() {
     const response = await fetch(json);
     if (!response.ok) throw new Error(`${json}: ${response.status} ${response.statusText}`);
     const spec = await response.json();
-    image = { base: absolute('./', json), disk: spec.disk ?? null };
-    kernel ??= absolute(spec.kernel, json);
+    image = { base: absolute('./', json), disks: [spec.disk, ...(spec.disks ?? [])].filter((d) => d), boot: spec.boot ?? null };
+    if (spec.boot === 'disk' && !kernel) {
+      image.boot = 'disk';
+      image.extra = params.get('extra') ?? spec.extra ?? '';
+      if (!image.disks.length) throw new Error(`${json}: a full disk image without a disk`);
+    } else {
+      image.boot = null;
+      kernel ??= absolute(spec.kernel, json);
+    }
     if (!params.has('initrd') && spec.initrd) params.set('initrd', absolute(spec.initrd, json));
     if (!params.has('append') && spec.append) params.set('append', spec.append);
     if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
@@ -129,14 +142,16 @@ async function main() {
   const ramPages = ramMiB * 16;
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
   const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
-  const append = params.get('append') ?? DEFAULT_APPEND;
+  // A full disk's command line is the boot entry's, unless ?append= replaces it.
+  const append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
 
   const { pages, enginePages } = layout(ramPages, check, nCpus);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
-    append, seed, enginePages, ramPages, jit, threshold, check, timeOrigin: performance.timeOrigin, image };
+    append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
+    timeOrigin: performance.timeOrigin, image };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -181,6 +196,12 @@ async function main() {
         break;
       case 'booting':
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);
+        break;
+      case 'loaded':
+        // The direct loader found and loaded the boot entry.
+        window.vmLoaded = data;
+        status(`booting ${data.what}: ${data.cmdline} (loaded in ${Math.round(data.ms)} ms, ` +
+          `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
         break;
       case 'ready':
         // vCPU 0 has set the machine up: start the others.
@@ -241,7 +262,7 @@ async function main() {
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(text) }));
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
-  status(kernel ? `loading ${kernel}` : `running ${bare}`);
+  status(kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
   spawn(0);
 }
 

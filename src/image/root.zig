@@ -9,6 +9,7 @@ pub const tar = @import("tar.zig");
 pub const oci = @import("oci.zig");
 pub const registry = @import("registry.zig");
 pub const qcow2 = @import("qcow2.zig");
+pub const fat = @import("fat_writer.zig");
 
 test {
     _ = tree;
@@ -19,4 +20,5 @@ test {
     _ = oci;
     _ = registry;
     _ = qcow2;
+    _ = fat;
 }

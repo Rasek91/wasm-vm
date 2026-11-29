@@ -8,7 +8,8 @@ import { Jit } from './jit.js';
 
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
-  'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus']; // main.zig Status
+  'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
+  'no_disk']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
@@ -31,7 +32,10 @@ export function layout(ramPages, check, nCpus = 1) {
 // a block is compiled), check (bool). vCPU 0's instance sets the machine up: create it first.
 export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, enginePages, ramPages, jit, threshold, check }) {
   const host = new Jit(memory, mem);
-  const instance = await WebAssembly.instantiate(module, { env: { memory, ...host.imports() } });
+  // The direct loader's reads (vCPU 0's worker sets `diskRead`: disk.js `Disk.readNow`).
+  const hooks = { diskRead: null };
+  const diskRead = (disk, offset, len, dst) => (hooks.diskRead ? (hooks.diskRead(disk, offset, len, dst) ? 1 : 0) : 0);
+  const instance = await WebAssembly.instantiate(module, { env: { memory, ...host.imports(), disk_read: diskRead } });
   const vm = instance.exports;
   host.link(vm);
   if (cpu === 0) {
@@ -113,17 +117,42 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       }
     },
 
-    // Attaches a disk of `sectors` 512-byte sectors (virtio-blk, before boot); disk.js's DiskHost
-    // serves its requests.
+    // Attaches another disk of `sectors` 512-byte sectors (virtio-blk in the next virtio-mmio
+    // slot, before boot) and returns its index; disk.js's DiskHost serves its requests.
     attachDisk(sectors, readOnly = false) {
-      vm.vm_blk_attach(sectors % 2 ** 32, Math.floor(sectors / 2 ** 32), readOnly ? 1 : 0);
+      const index = vm.vm_blk_attach(sectors % 2 ** 32, Math.floor(sectors / 2 ** 32), readOnly ? 1 : 0) >>> 0;
+      if (index === 0xffffffff) throw new Error('too many disks');
+      return index;
     },
 
-    // The address of the next disk request (dev/virtio/blk.zig Request), now the host's, or 0.
-    takeDisk: () => vm.vm_blk_take() >>> 0,
+    // The address of disk `disk`'s next request (dev/virtio/blk.zig Request), now the host's, or 0.
+    takeDisk: (disk) => vm.vm_blk_take(disk) >>> 0,
 
-    // Completes a disk request: status 0 ok, 1 I/O error.
-    completeDisk: (id, status) => vm.vm_blk_complete(id, status),
+    // Completes a request of disk `disk`: status 0 ok, 1 I/O error.
+    completeDisk: (disk, id, status) => vm.vm_blk_complete(disk, id, status),
+
+    // The direct loader's reads of the disks: `read(disk, offset, len, dst)` copies the bytes to
+    // the memory at `dst` (0: only asks for them) and returns whether they were all there.
+    onDiskRead(read) {
+      hooks.diskRead = read;
+    },
+
+    // The direct loader (boot/loader.zig) on disk 0: finds the boot entry `selector` picks ('':
+    // the default, an index or a title), loads its kernel and initrds. Returns { status, text }:
+    // 'ok' with text = the entry's command line, a newline and what was found where;
+    // 'disk_pending' when chunks are on their way (call again once they are); else an error,
+    // with text saying why.
+    loadDisk(selector = '') {
+      const bytes = new TextEncoder().encode(selector);
+      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length).set(bytes);
+      const status = vm.vm_load_disk(bytes.length);
+      const len = vm.vm_loader_text_len();
+      const text = new TextDecoder().decode(new Uint8Array(memory.buffer, vm.vm_loader_text() >>> 0, len).slice());
+      return { status: STATUS[status] ?? `status ${status}`, text };
+    },
+
+    // The real-time clock: the epoch time (seconds) when the counter was zero.
+    setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),
 
     // Where guest RAM starts in the memory.
     ramAddress: enginePages * WASM_PAGE,

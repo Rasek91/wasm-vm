@@ -18,6 +18,8 @@ pub const Options = struct {
     chunk_size: u32 = 128 << 10,
     compression: Compression = .@"deflate-raw",
     level: flate.Compress.Options = .default,
+    /// Also writes the disk here as a raw file (the all-zero chunks as holes).
+    raw: ?Io.File = null,
 };
 
 /// What gets cut into chunks: `size` bytes that `read` renders.
@@ -90,6 +92,7 @@ pub fn write(gpa: std.mem.Allocator, io: Io, source: Source, dir: Io.Dir, option
             c.* = null;
             continue;
         }
+        if (options.raw) |f| try f.writePositionalAll(io, bytes, @as(u64, i) * options.chunk_size);
         const h = hashOf(bytes);
         c.* = h;
         if ((try seen.getOrPut(gpa, h)).found_existing) continue;
@@ -107,6 +110,7 @@ pub fn write(gpa: std.mem.Allocator, io: Io, source: Source, dir: Io.Dir, option
         index.stored += 1;
         index.stored_bytes += stored.len;
     }
+    if (options.raw) |f| try f.setLength(io, source.size);
     return index;
 }
 

@@ -51,6 +51,21 @@ zig-out/bin/wasm-vm serve --image img/
   or a string for `/bin/sh -c`), and words after `--` on the kernel command line
   (`?append=console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw -- ls -l /`) replace the Cmd at boot.
 
+Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2) with its own
+kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
+clusters and backing files; all-zero clusters aren't stored), and the page's direct loader reads
+the partitions (ext4 or FAT, read-only) through the chunks, finds the boot entry in
+`extlinux.conf`, systemd-boot loader entries or `grub.cfg`, and boots its kernel (`Image`,
+`Image.gz` or EFI zboot), initrd and command line, plus `console=ttyAMA0`:
+```sh
+zig-out/bin/wasm-vm image --disk debian-13-genericcloud-arm64.qcow2 --cidata seed/ --out img/
+zig-out/bin/wasm-vm serve --image img/
+```
+`--cidata <dir>` adds a second disk, a FAT filesystem labelled `CIDATA` with the directory's files:
+a cloud-init NoCloud seed (`meta-data`, and `user-data` with e.g. a password for root) for images
+that are configured by cloud-init. `?extra=` replaces the arguments added to the entry's command
+line, `?append=` the whole command line, and `?entry=<n|title>` picks another boot entry.
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
@@ -68,6 +83,8 @@ Then open http://localhost:8080. Options:
   `console=ttyAMA0 earlycon`), or `?bare=<url>`: what to run instead of what `serve` provides
 - `?image=<url>`: an image from `wasm-vm image` (its directory or its `vm.json`); its kernel, initrd,
   command line and RAM are the defaults
+- `?entry=<n|title>`, `?extra=<args>`: with a full disk image, the boot entry (default: the boot
+  config's default) and the arguments added to its command line (default: the image's)
 - `?ram=<MiB>`: guest RAM (default 256, or the image's)
 - `?mem=64`: the Memory64 engine
 - `?smp=<n>`: vCPUs, 1 to 8 (default 1), each on a Web Worker of its own

@@ -1,7 +1,9 @@
 // One vCPU worker: instantiates the engine on the shared memory and runs its vCPU in budget slices
-// on the host's clock. vCPU 0's worker also sets the machine up and loads a bare ELF or boots a
-// Linux kernel; the page starts the other vCPUs' workers once it has. PL011 output, progress and
-// the stop reason go to the main thread; terminal input comes from it, to vCPU 0's worker.
+// on the host's clock. vCPU 0's worker also sets the machine up and loads a bare ELF, boots a
+// Linux kernel, or boots a full disk with the direct loader (the kernel, initrd and command line
+// from the disk's boot configuration); the page starts the other vCPUs' workers once it has.
+// PL011 output, progress and the stop reason go to the main thread; terminal input comes from it,
+// to vCPU 0's worker.
 import { createVm } from './vm.js';
 import { Disk, DiskHost } from './disk.js';
 
@@ -34,24 +36,68 @@ async function fetchBytes(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-// vCPU 0's worker owns the disk, if there is one.
-let disk = null;
+// vCPU 0's worker owns the disks, if there are any: a DiskHost each.
+let disks = [];
 
-async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, seed, enginePages, ramPages, jit,
-  threshold, check, timeOrigin, image }) {
+const diskHost = {
+  poll: () => disks.forEach((d) => d.poll()),
+  get busy() {
+    return disks.some((d) => d.busy);
+  },
+  settled: () => Promise.race(disks.filter((d) => d.busy).map((d) => d.settled())),
+  // The disks' counters added up (error: the first one).
+  stats() {
+    const all = disks.map((d) => d.stats());
+    const sum = { ...all[0] };
+    for (const s of all.slice(1)) {
+      for (const [k, v] of Object.entries(s)) if (typeof v === 'number') sum[k] += v;
+      sum.error ??= s.error;
+    }
+    return sum;
+  },
+};
+
+// Boots a full disk with the direct loader: runs it until the chunks it reads have all arrived,
+// then boots the entry it found with its command line (or `append` instead), plus `extra`.
+async function bootDisk(vm, memory, { append, extra, entry, seed }) {
+  const t0 = performance.now();
+  vm.onDiskRead((d, offset, len, dst) => disks[d].disk.readNow(offset, len, dst ? new Uint8Array(memory.buffer, dst, len) : null));
+  let rounds = 0;
+  let result;
+  while ((result = vm.loadDisk(entry ?? '')).status === 'disk_pending') {
+    rounds++;
+    await disks[0].disk.settle();
+  }
+  if (result.status !== 'ok') throw new Error(`the direct loader: ${result.text || result.status}`);
+  const newline = result.text.indexOf('\n');
+  const found = result.text.slice(0, newline);
+  const cmdline = [append ?? found, extra].filter((s) => s).join(' ');
+  vm.boot(cmdline, seed);
+  const s = disks[0].disk.stats();
+  postMessage({ type: 'loaded', what: result.text.slice(newline + 1), cmdline, rounds, ms: performance.now() - t0,
+    fetches: s.fetches, fetchedBytes: s.fetchedBytes });
+}
+
+async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
+  ramPages, jit, threshold, check, timeOrigin, image }) {
   const vm = await createVm({ module, memory, mem, cpu, nCpus, enginePages, ramPages, jit, threshold, check });
   // The guest's counter runs on the page's clock, the same for every vCPU.
   const now = () => performance.timeOrigin + performance.now() - timeOrigin;
 
   const clock = { ms: 0, idleMs: 0, idles: 0, started: 0 }; // time in vm_run (for MIPS), asleep in WFI
   if (cpu === 0) {
+    const rngSeed = seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed);
+    // The guest's real-time clock: the counter runs from the page's time origin.
+    vm.setRtc(Math.floor(timeOrigin / 1000));
+    for (const d of image?.disks ?? []) disks.push(new DiskHost(vm, new Disk({ base: image.base, ...d }), memory, vm.ramAddress));
     if (kernel) {
       const t0 = performance.now();
       vm.loadKernel(await fetchBytes(kernel));
       if (initrd) vm.loadInitrd(await fetchBytes(initrd));
-      if (image?.disk) disk = new DiskHost(vm, new Disk({ base: image.base, ...image.disk }), memory, vm.ramAddress);
-      vm.boot(append, seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed));
+      vm.boot(append, rngSeed);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
+    } else if (image?.boot === 'disk') {
+      await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed });
     } else {
       vm.load(await fetchBytes(bare));
     }
@@ -74,6 +120,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
 // stays responsive.
 function run(vm, clock, now, port, check) {
   const start = performance.now();
+  const disk = disks.length > 0 ? diskHost : null;
   disk?.poll();
   const deadline = start + (disk?.busy ? DISK_SLICE_MS : SLICE_MS);
   let stop;

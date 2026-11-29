@@ -47,6 +47,7 @@ const elf = @import("../boot/elf.zig");
 const smp = @import("../cpu/smp.zig");
 const psci = @import("../dev/psci.zig");
 const Blk = @import("../dev/virtio/blk.zig").Blk;
+const Pl031 = @import("../dev/pl031.zig").Pl031;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const virtio_queue = @import("../dev/virtio/queue.zig");
 const Trace = @import("trace.zig").Trace;
@@ -55,12 +56,19 @@ const Trace = @import("trace.zig").Trace;
 pub const gic_dist_base: u64 = 0x0800_0000;
 pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
+pub const pl031_base: u64 = 0x0901_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i.
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
 pub const pl011_irq = gic.spi_base + 1;
+/// The PL031's interrupt (SPI 2, as on QEMU's virt board; it never fires).
+pub const pl031_irq = gic.spi_base + 2;
 pub const virtio_irq = gic.spi_base + 16;
+/// Disks at most: virtio-blk in virtio-mmio slots 0 to max_disks - 1.
+pub const max_disks = 4;
+/// The devices that are always there: the GIC's two parts, the PL011 and the PL031.
+const fixed_devices = 4;
 
 /// A memory-mapped device. `offset` is relative to `base`; `cpu` is the index of the vCPU that
 /// accesses it (for banked registers).
@@ -347,9 +355,11 @@ pub const Machine = struct {
     bus: Bus,
     gic: Gic,
     uart: Pl011,
-    /// virtio-blk in virtio-mmio slot 0, once a disk is attached (`attachDisk`).
-    blk: Blk,
-    devices: [4]Device,
+    rtc: Pl031,
+    /// virtio-blk in virtio-mmio slots 0 to `n_disks` - 1, as disks are attached (`attachDisk`).
+    blks: [max_disks]Blk,
+    n_disks: u32,
+    devices: [fixed_devices + max_disks]Device,
     code: CodeMap,
     /// HVC #0 at EL1 calls PSCI (dev/psci.zig). On for Linux; for bare ELF programs only with
     /// more than one vCPU (so they can start the others), else HVC is UNDEFINED (no EL2).
@@ -382,15 +392,20 @@ pub const Machine = struct {
         m.cpus = @splat(.{});
         m.code = .{ .pages = code_pages, .cpus = m.cpus[0..n_cpus] };
         m.bus = .{ .ram = ram, .devices = &.{}, .code = &m.code };
-        m.blk.init(m.bus.dma(), &m.gic, virtio_irq);
-        m.blk.on_request = .{ .ctx = m, .f = wakeIo };
-        m.devices = .{
+        m.rtc = .{ .counter = .{ .ctx = m, .f = rtcCounter } };
+        m.devices[0..fixed_devices].* = .{
             .{ .base = gic_dist_base, .size = gic.dist_size, .ctx = &m.gic, .read = distRead, .write = distWrite },
             .{ .base = gic_cpu_base, .size = gic.cpu_size, .ctx = &m.gic, .read = cpuRead, .write = cpuWrite },
             m.uart.device(pl011_base),
-            m.blk.device(virtio_base),
+            m.rtc.device(pl031_base),
         };
-        m.bus.devices = m.devices[0..3];
+        for (&m.blks, 0..) |*b, i| {
+            b.init(m.bus.dma(), &m.gic, virtio_irq + @as(u32, @intCast(i)));
+            b.on_request = .{ .ctx = m, .f = wakeIo };
+            m.devices[fixed_devices + i] = b.device(virtio_base + virtio_mmio.size * i);
+        }
+        m.n_disks = 0;
+        m.bus.devices = m.devices[0..fixed_devices];
         m.psci = false;
         m.pair_lock = .{};
         m.virtual_time = false;
@@ -413,21 +428,34 @@ pub const Machine = struct {
         defer m.bus.lock.release();
         m.gic.reset();
         m.uart.reset();
-        m.blk.reset();
+        m.rtc.reset();
+        for (m.blks[0..m.n_disks]) |*b| b.reset();
     }
 
-    /// Gives the machine a disk of `sectors` 512-byte sectors: virtio-blk in virtio-mmio slot 0.
-    /// Its contents are the host's (`Blk.take`, `Blk.complete`).
-    pub fn attachDisk(m: *Machine, sectors: u64, read_only: bool) void {
+    /// Gives the machine another disk of `sectors` 512-byte sectors: virtio-blk in the next
+    /// virtio-mmio slot. Its contents are the host's (`Blk.take`, `Blk.complete`). Returns its
+    /// index, or null if there are `max_disks` already.
+    pub fn attachDisk(m: *Machine, sectors: u64, read_only: bool) ?u32 {
         m.bus.lock.acquire();
         defer m.bus.lock.release();
-        m.blk.attach(sectors, read_only);
-        m.bus.devices = m.devices[0..4];
+        if (m.n_disks == max_disks) return null;
+        const index = m.n_disks;
+        m.blks[index].attach(sectors, read_only);
+        m.n_disks += 1;
+        m.bus.devices = m.devices[0 .. fixed_devices + m.n_disks];
+        return index;
     }
 
     /// The virtio-mmio slots in use.
     pub fn virtioSlots(m: *const Machine) u32 {
-        return if (m.blk.sectors > 0) 1 else 0;
+        return m.n_disks;
+    }
+
+    /// The counter of vCPU `cpu` as of its last sync (dev/pl031.zig).
+    fn rtcCounter(ctx: *anyopaque, cpu: u32) u64 {
+        const m: *Machine = @ptrCast(@alignCast(ctx));
+        const s = m.cpus[cpu % m.n_cpus].state orelse return 0;
+        return s.timer.base;
     }
 
     /// The disk has a request for the host: vCPU 0's worker handles them, so wake it.
@@ -454,7 +482,11 @@ pub const Machine = struct {
         m.uart.rx = other.uart.rx;
         m.uart.rx_head = other.uart.rx_head;
         m.uart.rx_len = other.uart.rx_len;
-        m.blk.copyFrom(&other.blk);
+        m.rtc.epoch = other.rtc.epoch;
+        m.rtc.offset = other.rtc.offset;
+        m.rtc.regs = other.rtc.regs;
+        for (&m.blks, &other.blks) |*b, *o| b.copyFrom(o);
+        m.n_disks = other.n_disks;
         m.bus.devices = m.devices[0..other.bus.devices.len];
         m.gic.update();
     }
