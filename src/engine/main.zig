@@ -32,6 +32,8 @@ const exception = @import("cpu/exception.zig");
 const simd = @import("cpu/a64/simd.zig");
 const Pl011 = @import("dev/pl011.zig").Pl011;
 const blk = @import("dev/virtio/blk.zig");
+const loader = @import("boot/loader.zig");
+const boot_disk = @import("boot/disk.zig");
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -68,6 +70,12 @@ pub const Status = enum(u32) {
     check_smp,
     /// 1 to `smp.max_cpus` vCPUs.
     bad_cpus,
+    /// `vm_load_disk`: chunks of the disk are missing; the host fetches them, then calls again.
+    disk_pending,
+    /// `vm_load_disk` found nothing to boot (`vm_loader_text` says why).
+    disk_boot_failed,
+    /// `vm_load_disk` without a disk.
+    no_disk,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
@@ -171,6 +179,40 @@ pub const Vm = struct {
         vm.kernel = try image.load(vm.machine.bus.ram, at, len);
     }
 
+    pub const LoadError = loader.Error || image.Error;
+
+    /// The direct loader (boot/loader.zig): finds the boot entry `selector` picks on disk `d`,
+    /// reads its kernel into RAM and unpacks it, and reads its initrds after it (one after the
+    /// other, 4-byte aligned, as one initrd). On success `text` gets the entry's command line,
+    /// a newline and what was found where; on a failure other than `error.Missing`, why.
+    pub fn loadDisk(vm: *Vm, gpa: std.mem.Allocator, d: *boot_disk.Disk, selector: []const u8, text: *std.Io.Writer) LoadError!void {
+        vm.kernel = null;
+        vm.initrd = null;
+        const p = try loader.plan(gpa, d, selector, text);
+        const ram = vm.machine.bus.ram;
+        const kernel_size: usize = @intCast(@min(p.kernel.size(), ram.len));
+        const at = image.stageOffset(ram.len, kernel_size) orelse return error.TooLarge;
+        try p.kernel.read(ram[at..][0..kernel_size]);
+        if (d.missed) {
+            // Ask for the initrds now too: one round of fetches for all of it.
+            for (p.initrds) |i| try i.read(null);
+            return error.Missing;
+        }
+        try vm.loadKernel(at, kernel_size);
+        const start = image.initrdOffset(vm.kernel.?);
+        var end = start;
+        for (p.initrds) |i| {
+            end = std.mem.alignForward(usize, end, 4);
+            const n: usize = @intCast(i.size());
+            if (n > ram.len - end) return error.TooLarge;
+            try i.read(ram[end..][0..n]);
+            end += n;
+        }
+        if (d.missed) return error.Missing;
+        if (p.initrds.len > 0) vm.initrd = .{ start, end };
+        text.print("{s}\n\"{s}\" from {s} on {f} ({s})", .{ p.cmdline, p.title, p.config, loader.volumeName(p.volume.*), p.volume.kind() }) catch {};
+    }
+
     /// Generates the device tree and resets vCPU 0 to the kernel's entry, with PSCI on.
     pub fn boot(vm: *Vm, cmdline: []const u8, seed: []const u8) (dtb.Error || error{NoKernel})!void {
         const kernel = vm.kernel orelse return error.NoKernel;
@@ -217,42 +259,47 @@ pub const Vm = struct {
         return n;
     }
 
-    /// Attaches a disk of `sectors` sectors (before `boot`; on both machines in check mode).
-    pub fn attachDisk(vm: *Vm, sectors: u64, read_only: bool) void {
-        vm.machine.attachDisk(sectors, read_only);
+    /// Attaches another disk of `sectors` sectors (before `boot`; on both machines in check
+    /// mode) and returns its index, or null if there are `machine.max_disks` already.
+    pub fn attachDisk(vm: *Vm, sectors: u64, read_only: bool) ?u32 {
+        const index = vm.machine.attachDisk(sectors, read_only) orelse return null;
         if (vm.check) |c| {
-            c.machine.attachDisk(sectors, read_only);
-            c.machine.blk.mirror = true;
+            std.debug.assert(c.machine.attachDisk(sectors, read_only) == index);
+            c.machine.blks[index].mirror = true;
         }
+        return index;
     }
 
-    /// The oldest disk request waiting for the host (now taken by it), or null.
-    pub fn blkTake(vm: *Vm) ?*blk.Request {
+    /// The oldest request of disk `disk` waiting for the host (now taken by it), or null.
+    pub fn blkTake(vm: *Vm, disk: u32) ?*blk.Request {
+        if (disk >= vm.machine.n_disks) return null;
         vm.machine.bus.lock.acquire();
         defer vm.machine.bus.lock.release();
-        return vm.machine.blk.take();
+        return vm.machine.blks[disk].take();
     }
 
-    /// Disk requests waiting for the host.
-    pub fn blkWaiting(vm: *Vm) u32 {
+    /// Requests of disk `disk` waiting for the host.
+    pub fn blkWaiting(vm: *Vm, disk: u32) u32 {
+        if (disk >= vm.machine.n_disks) return 0;
         vm.machine.bus.lock.acquire();
         defer vm.machine.bus.lock.release();
-        return vm.machine.blk.waiting();
+        return vm.machine.blks[disk].waiting();
     }
 
     /// Completes disk request `id` (the host has moved its data) on both machines in check
     /// mode, where it also ends a WFI without skipping time: the vCPU waited for the disk, not
     /// for the next timer (dev/timer.zig `syncVirtual`).
-    pub fn blkComplete(vm: *Vm, id: u32, status: u8) void {
+    pub fn blkComplete(vm: *Vm, disk: u32, id: u32, status: u8) void {
+        if (disk >= vm.machine.n_disks) return;
         {
             vm.machine.bus.lock.acquire();
             defer vm.machine.bus.lock.release();
-            vm.machine.blk.complete(id, status);
+            vm.machine.blks[disk].complete(id, status);
         }
         const c = vm.check orelse return;
         c.machine.bus.lock.acquire();
         defer c.machine.bus.lock.release();
-        c.machine.blk.completeMirror(id, status, vm.machine.bus.ram);
+        c.machine.blks[disk].completeMirror(id, status, vm.machine.bus.ram);
         vm.cpus[0].slot.state.timer.idled = 0;
         c.state.timer.idled = 0;
     }
@@ -477,6 +524,59 @@ export fn vm_boot(cmdline_len: u32, seed_len: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
+/// The direct loader's memory (an arena, reset for every attempt), and what it reports.
+var loader_heap: [4 << 20]u8 = undefined;
+var loader_text: [4096]u8 = undefined;
+var loader_text_len: usize = 0;
+
+/// Imported from web/disk.js (vCPU 0's worker): copies the `len` bytes at `offset` of disk
+/// `disk` to the memory at `dst` (0: nowhere, it only asks for them) and returns 1 if they are
+/// all there; else returns 0 and fetches what is missing.
+extern "env" fn disk_read(disk: u32, offset: f64, len: f64, dst: f64) u32;
+
+fn hostRead(_: *anyopaque, offset: u64, len: u64, dst: ?[*]u8) bool {
+    if (!is_wasm) return false;
+    const to: f64 = if (dst) |d| @floatFromInt(@intFromPtr(d)) else 0;
+    return disk_read(0, @floatFromInt(offset), @floatFromInt(len), to) == 1;
+}
+
+/// Boots disk 0 with the direct loader: finds the boot entry the selector picks (the text of
+/// `selector_len` bytes in the boot buffer: "" the default, an index, or a title), reads its
+/// kernel and initrds into RAM and unpacks the kernel. Returns a `Status`: `disk_pending`
+/// means chunks are on their way, call again once they are there. `vm_loader_text` has the
+/// entry's command line and a description (ok), or why it failed. Then `vm_boot`.
+export fn vm_load_disk(selector_len: u32) u32 {
+    if (instance.machine.n_disks == 0) return @intFromEnum(Status.no_disk);
+    if (selector_len > 256) return @intFromEnum(Status.too_large);
+    var selector_buffer: [256]u8 = undefined;
+    const selector = selector_buffer[0..selector_len];
+    @memcpy(selector, boot_buffer[0..selector_len]);
+    var fba: std.heap.FixedBufferAllocator = .init(&loader_heap);
+    var text: std.Io.Writer = .fixed(&loader_text);
+    var d: boot_disk.Disk = .{ .ctx = &instance, .size = instance.machine.blks[0].sectors * blk.sector_size, .readFn = hostRead };
+    defer loader_text_len = text.end;
+    instance.loadDisk(fba.allocator(), &d, selector, &text) catch |err| {
+        if (err == error.Missing) return @intFromEnum(Status.disk_pending);
+        if (text.end == 0) text.print("{t}", .{err}) catch {};
+        return @intFromEnum(switch (err) {
+            error.NotAKernel => Status.not_a_kernel,
+            error.UnsupportedCompression => Status.unsupported_compression,
+            error.BadCompression => Status.bad_compression,
+            error.TooLarge => Status.too_large,
+            else => Status.disk_boot_failed,
+        });
+    };
+    return @intFromEnum(Status.ok);
+}
+
+export fn vm_loader_text() u32 {
+    return @intCast(@intFromPtr(&loader_text));
+}
+
+export fn vm_loader_text_len() u32 {
+    return @intCast(loader_text_len);
+}
+
 /// Runs vCPU `cpu` (on its worker) for about `budget` guest instructions at host time `now_ms`
 /// (milliseconds on a clock all workers share) and returns why it stopped: the tag of
 /// `machine.Stop` (0 budget, 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence, 5 idle,
@@ -563,29 +663,38 @@ export fn vm_check_report_len() u32 {
     return @intCast(c.text().len);
 }
 
-/// Attaches a disk of `sectors_hi << 32 | sectors_lo` 512-byte sectors (virtio-blk), before
-/// `vm_boot`. Its contents are the host's: it takes the requests (`vm_blk_take`) and completes
-/// them (`vm_blk_complete`), on vCPU 0's worker.
-export fn vm_blk_attach(sectors_lo: u32, sectors_hi: u32, read_only: u32) void {
-    instance.attachDisk(@as(u64, sectors_hi) << 32 | sectors_lo, read_only != 0);
+/// Attaches another disk of `sectors_hi << 32 | sectors_lo` 512-byte sectors (virtio-blk in the
+/// next virtio-mmio slot), before `vm_boot`, and returns its index (0xffffffff if there are
+/// `machine.max_disks` already). Its contents are the host's: it takes the requests
+/// (`vm_blk_take`) and completes them (`vm_blk_complete`), on vCPU 0's worker.
+export fn vm_blk_attach(sectors_lo: u32, sectors_hi: u32, read_only: u32) u32 {
+    return instance.attachDisk(@as(u64, sectors_hi) << 32 | sectors_lo, read_only != 0) orelse std.math.maxInt(u32);
 }
 
-/// The address of the oldest disk request waiting for the host (dev/virtio/blk.zig `Request`),
-/// now taken by it, or 0.
-export fn vm_blk_take() u32 {
-    const r = instance.blkTake() orelse return 0;
+/// The address of the oldest request of disk `disk` waiting for the host (dev/virtio/blk.zig
+/// `Request`), now taken by it, or 0.
+export fn vm_blk_take(disk: u32) u32 {
+    const r = instance.blkTake(disk) orelse return 0;
     return @intCast(@intFromPtr(r));
 }
 
-/// Disk requests waiting to be taken.
-export fn vm_blk_waiting() u32 {
-    return instance.blkWaiting();
+/// Requests of disk `disk` waiting to be taken.
+export fn vm_blk_waiting(disk: u32) u32 {
+    return instance.blkWaiting(disk);
 }
 
-/// Completes the disk request with this id with a virtio-blk status (0 ok, 1 I/O error); for a
-/// read the host has written the data into its pieces of guest RAM.
-export fn vm_blk_complete(id: u32, status: u32) void {
-    instance.blkComplete(id, @truncate(status));
+/// Completes the request of disk `disk` with this id with a virtio-blk status (0 ok, 1 I/O
+/// error); for a read the host has written the data into its pieces of guest RAM.
+export fn vm_blk_complete(disk: u32, id: u32, status: u32) void {
+    instance.blkComplete(disk, id, @truncate(status));
+}
+
+/// Sets the real-time clock (PL031): the host's time in seconds since the epoch when the
+/// counter was zero (for the page, its time origin), on both machines in check mode.
+export fn vm_set_rtc(epoch_seconds: f64) void {
+    const epoch: u64 = @intFromFloat(@max(epoch_seconds, 0));
+    instance.machine.rtc.epoch = epoch;
+    if (instance.check) |c| c.machine.rtc.epoch = epoch;
 }
 
 /// Where JS puts terminal input for `vm_uart_input`.
@@ -627,6 +736,11 @@ comptime {
 test {
     _ = @import("boot/elf.zig");
     _ = @import("boot/image.zig");
+    _ = @import("boot/disk.zig");
+    _ = @import("boot/gpt.zig");
+    _ = @import("boot/mbr.zig");
+    _ = @import("boot/bootcfg.zig");
+    _ = @import("boot/loader.zig");
     _ = @import("cpu/exclusive.zig");
     _ = @import("dev/gic.zig");
     _ = @import("dev/psci.zig");
@@ -647,6 +761,7 @@ test {
     _ = @import("cpu/a64/tests.zig");
     _ = @import("cpu/a64/tests_simd.zig");
     _ = @import("dev/pl011.zig");
+    _ = @import("dev/pl031.zig");
     _ = @import("dev/virtio/queue.zig");
     _ = @import("dev/virtio/mmio.zig");
     _ = blk;

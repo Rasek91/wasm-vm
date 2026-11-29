@@ -59,6 +59,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
     _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
+    // The direct loader's readers against the image tools' writers (both directories).
+    _ = addTest(b, test_step, "src/boot_test.zig", optimize, build_options);
     const cli_tests = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
     cli_tests.addImport("image", image);
     cli_tests.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });

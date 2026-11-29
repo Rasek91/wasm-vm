@@ -1,0 +1,118 @@
+//! PL031 real-time clock: seconds since the epoch, so the guest's clock starts at the host's
+//! time instead of 1970 (fsck, systemd and TLS care).
+//!
+//! The time is the host's epoch time when the system counter was zero (`epoch`, set by the host
+//! before boot) plus the counter of the vCPU that reads it, as of its last sync with the host's
+//! clock (`timer.base`): so it follows the same clock as the generic timer, and in check mode
+//! both machines read the same value (their counters sync at the same points). Writing RTCLR
+//! sets the time. The match register and the interrupt mask just hold their values: alarms
+//! never fire (no guest needs them to boot).
+
+const std = @import("std");
+const Device = @import("../vm/machine.zig").Device;
+const Size = @import("../ir/ir.zig").Size;
+const timer = @import("timer.zig");
+
+pub const Pl031 = struct {
+    /// The host's epoch time (seconds) when the counter was zero.
+    epoch: u64 = 0,
+    /// Seconds added by RTCLR writes.
+    offset: i64 = 0,
+    regs: Regs = .{},
+    /// The counter (ticks) of vCPU `cpu`, as of its last sync.
+    counter: Counter,
+
+    pub const Counter = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, cpu: u32) u64,
+    };
+
+    const Regs = struct {
+        mr: u32 = 0,
+        lr: u32 = 0,
+        imsc: u32 = 0,
+    };
+
+    const dr = 0x000;
+    const mr = 0x004;
+    const lr = 0x008;
+    const cr = 0x00c;
+    const imsc = 0x010;
+    const ris = 0x014;
+    const mis = 0x018;
+    const icr = 0x01c;
+    /// RTCPeriphID0–3 and RTCPCellID0–3 at 0xfe0–0xffc: an ARM PL031 r1.
+    const id = [8]u8{ 0x31, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1 };
+    pub const size = 0x1000;
+
+    pub fn device(r: *Pl031, base: u64) Device {
+        return .{ .base = base, .size = size, .ctx = r, .read = read, .write = write };
+    }
+
+    /// Back to the host's time (the epoch stays).
+    pub fn reset(r: *Pl031) void {
+        r.offset = 0;
+        r.regs = .{};
+    }
+
+    pub fn seconds(r: *const Pl031, cpu: u32) u64 {
+        const t: i64 = @intCast(r.epoch + r.counter.f(r.counter.ctx, cpu) / timer.frequency);
+        return @intCast(@max(0, t + r.offset));
+    }
+
+    fn read(ctx: *anyopaque, cpu: u32, offset: u64, _: Size) u64 {
+        const r: *Pl031 = @ptrCast(@alignCast(ctx));
+        return switch (offset) {
+            dr => @as(u32, @truncate(r.seconds(cpu))),
+            mr => r.regs.mr,
+            lr => r.regs.lr,
+            cr => 1, // started
+            imsc => r.regs.imsc,
+            ris, mis => 0,
+            0xfe0...0xffc => if (offset % 4 == 0) id[@intCast((offset - 0xfe0) / 4)] else 0,
+            else => 0,
+        };
+    }
+
+    fn write(ctx: *anyopaque, cpu: u32, offset: u64, _: Size, value: u64) void {
+        const r: *Pl031 = @ptrCast(@alignCast(ctx));
+        const v: u32 = @truncate(value);
+        switch (offset) {
+            mr => r.regs.mr = v,
+            lr => {
+                r.regs.lr = v;
+                r.offset = 0;
+                r.offset = @as(i64, v) - @as(i64, @intCast(r.seconds(cpu)));
+            },
+            imsc => r.regs.imsc = v & 1,
+            else => {}, // RTCCR (always started), RTCICR (no interrupts), read-only registers
+        }
+    }
+};
+
+test Pl031 {
+    const Clock = struct {
+        ticks: u64 = 0,
+        fn f(ctx: *anyopaque, _: u32) u64 {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            return c.ticks;
+        }
+    };
+    var clock: Clock = .{};
+    var rtc: Pl031 = .{ .epoch = 1_800_000_000, .counter = .{ .ctx = &clock, .f = Clock.f } };
+    const dev = rtc.device(0x0901_0000);
+    try std.testing.expectEqual(1_800_000_000, dev.read(dev.ctx, 0, Pl031.dr, .b32));
+    clock.ticks = 3 * timer.frequency + 5;
+    try std.testing.expectEqual(1_800_000_003, dev.read(dev.ctx, 0, Pl031.dr, .b32));
+    // Setting the time moves it, and it goes on from there.
+    dev.write(dev.ctx, 0, Pl031.lr, .b32, 1_000);
+    try std.testing.expectEqual(1_000, dev.read(dev.ctx, 0, Pl031.dr, .b32));
+    try std.testing.expectEqual(1_000, dev.read(dev.ctx, 0, Pl031.lr, .b32));
+    clock.ticks += 10 * timer.frequency;
+    try std.testing.expectEqual(1_010, dev.read(dev.ctx, 0, Pl031.dr, .b32));
+    try std.testing.expectEqual(1, dev.read(dev.ctx, 0, Pl031.cr, .b32));
+    try std.testing.expectEqual(0x31, dev.read(dev.ctx, 0, 0xfe0, .b32));
+    try std.testing.expectEqual(0xb1, dev.read(dev.ctx, 0, 0xffc, .b32));
+    rtc.reset();
+    try std.testing.expectEqual(1_800_000_013, dev.read(dev.ctx, 0, Pl031.dr, .b32));
+}

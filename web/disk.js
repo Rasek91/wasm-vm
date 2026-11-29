@@ -85,6 +85,29 @@ export class Disk {
     return bytes;
   }
 
+  // The direct loader's read: copies [pos, pos + len) to `dest` (a Uint8Array, or null to only
+  // ask) and returns true if all of it is here; else starts fetching what isn't and returns
+  // false (`settle` waits for those fetches).
+  readNow(pos, len, dest) {
+    if (len === 0) return true;
+    if (pos < 0 || pos + len > this.size) return false;
+    const { first, last } = this.span(pos, len);
+    let all = true;
+    for (let i = first; i <= last; i++) {
+      if (this.peek(i)) continue;
+      all = false;
+      this.chunk(i).catch((e) => (this.loadError = e));
+    }
+    if (all && dest) this.copyOut(pos, [dest]);
+    return all;
+  }
+
+  // Resolves when the fetches under way are done; throws if one of them failed.
+  async settle() {
+    await Promise.allSettled([...this.fetching.values()]);
+    if (this.loadError) throw this.loadError;
+  }
+
   // The chunks that [pos, pos + len) touches.
   span(pos, len) {
     const first = Math.floor(pos / this.chunkSize);
@@ -190,13 +213,14 @@ const S_IOERR = 1;
 // the driver made and starts them; reads and writes the chunks have here complete at once, the
 // others when their chunks arrive (in the worker's event loop, between vm_run calls).
 export class DiskHost {
-  // vm: vm.js's instance of vCPU 0; ramAddress: where guest RAM starts in the memory.
+  // vm: vm.js's instance of vCPU 0; ramAddress: where guest RAM starts in the memory. The disk
+  // goes into the next virtio-mmio slot.
   constructor(vm, disk, memory, ramAddress) {
     Object.assign(this, { vm, disk, memory, ramAddress });
     this.inFlight = 0;
     this.error = null;
     this.waiters = [];
-    vm.attachDisk(disk.sectors);
+    this.index = vm.attachDisk(disk.sectors);
   }
 
   get busy() {
@@ -210,7 +234,7 @@ export class DiskHost {
   }
 
   poll() {
-    for (let addr; (addr = this.vm.takeDisk()) !== 0;) this.start(addr);
+    for (let addr; (addr = this.vm.takeDisk(this.index)) !== 0;) this.start(addr);
   }
 
   start(addr) {
@@ -234,7 +258,7 @@ export class DiskHost {
     } catch (e) {
       return this.fail(id, e);
     }
-    if (!pending) return this.vm.completeDisk(id, S_OK);
+    if (!pending) return this.vm.completeDisk(this.index, id, S_OK);
     this.inFlight++;
     pending.then(() => this.done(id, S_OK), (e) => this.done(id, S_IOERR, e));
   }
@@ -242,14 +266,14 @@ export class DiskHost {
   done(id, status, error) {
     this.inFlight--;
     if (error) this.fail(id, error);
-    else this.vm.completeDisk(id, status);
+    else this.vm.completeDisk(this.index, id, status);
     for (const w of this.waiters.splice(0)) w();
   }
 
   fail(id, e) {
     this.error = e.message;
     console.error(`disk: ${e.message}`);
-    this.vm.completeDisk(id, S_IOERR);
+    this.vm.completeDisk(this.index, id, S_IOERR);
   }
 
   stats() {

@@ -17,6 +17,8 @@ pub const usage =
     \\                     [--modules <dir> | --initrd <file>] [--load <module,...>]
     \\                     [--append <cmdline>] [--size <MiB> | --free <MiB>] [--ram <MiB>]
     \\                     [--chunk-size <KiB>] [--raw <file>]
+    \\       wasm-vm image --disk <raw or qcow2 image> --out <dir> [--append <args>]
+    \\                     [--cidata <dir>] [--ram <MiB>] [--chunk-size <KiB>] [--raw <file>]
     \\       wasm-vm image --oci <ref> | --oci-layout <dir> | --docker-archive <file.tar>
     \\                     --kernel <file> --modules <dir> --out <dir> [--tag <name>]
     \\                     [--platform <os/arch[/variant]>] [--cache <dir>] [--auth <user:password>]
@@ -32,9 +34,17 @@ pub const usage =
     \\  --append      kernel command line (default: console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw)
     \\  --size        the filesystem's size (default: what the files need plus --free)
     \\  --free        free space on the filesystem (default: 256)
-    \\  --ram         guest RAM (default: 512)
+    \\  --ram         guest RAM (default: 512, or 1024 with --disk)
     \\  --chunk-size  chunk size (default: 128)
     \\  --raw         also write the disk as a raw (sparse) file, for e2fsck
+    \\ Full disks (the page's direct loader boots the kernel its boot config names):
+    \\  --disk      a whole disk (GPT or MBR), raw or qcow2 (v2/v3, compressed clusters,
+    \\              backing files), converted to chunks; all-zero clusters aren't stored
+    \\  --append    with --disk: added to the boot entry's command line (default:
+    \\              console=ttyAMA0)
+    \\  --cidata    a second disk: a FAT filesystem labelled CIDATA with the files of this
+    \\              directory (user-data, meta-data, ...: a cloud-init NoCloud seed)
+    \\  --raw       with --disk: also write the converted disk as a raw (sparse) file
     \\ OCI images (the disk gets the image's files; the initramfs's /init runs its command):
     \\  --oci         an image in a registry: alpine, debian:trixie-slim, ghcr.io/owner/repo:tag,
     \\                name@sha256:<digest> (Docker Hub if no registry is named)
@@ -64,7 +74,8 @@ pub const Options = struct {
     append: []const u8 = "console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw",
     size_mib: ?u64 = null,
     free_mib: u64 = 256,
-    ram_mib: u32 = 512,
+    /// Default: 512, or 1024 with --disk (a distribution with systemd).
+    ram_mib: ?u32 = null,
     chunk_kib: u32 = 128,
     raw: ?[]const u8 = null,
     oci: ?[]const u8 = null,
@@ -79,6 +90,9 @@ pub const Options = struct {
     entrypoint: ?[]const u8 = null,
     cmd: ?[]const u8 = null,
     hostname: []const u8 = "wasm-vm",
+    disk: ?[]const u8 = null,
+    cidata: ?[]const u8 = null,
+    append_set: bool = false,
 
     fn isOci(o: *const Options) bool {
         return o.oci != null or o.oci_layout != null or o.docker_archive != null;
@@ -133,6 +147,11 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.load = value;
         } else if (eql(flag, "--append")) {
             o.append = value;
+            o.append_set = true;
+        } else if (eql(flag, "--disk")) {
+            o.disk = value;
+        } else if (eql(flag, "--cidata")) {
+            o.cidata = value;
         } else if (eql(flag, "--size")) {
             o.size_mib = try number(u64, value, 1);
         } else if (eql(flag, "--free")) {
@@ -169,8 +188,13 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
         } else return error.InvalidArgs;
     }
     const sources = @as(u8, @intFromBool(o.rootfs.len > 0)) + @intFromBool(o.oci != null) +
-        @intFromBool(o.oci_layout != null) + @intFromBool(o.docker_archive != null);
-    if (sources != 1 or o.kernel.len == 0 or o.out.len == 0) return error.InvalidArgs;
+        @intFromBool(o.oci_layout != null) + @intFromBool(o.docker_archive != null) + @intFromBool(o.disk != null);
+    if (sources != 1 or o.out.len == 0) return error.InvalidArgs;
+    if (o.disk != null) {
+        // The kernel, initrd and command line come from the disk.
+        if (o.kernel.len > 0 or o.modules != null or o.initrd != null or o.size_mib != null) return error.InvalidArgs;
+        if (!o.append_set) o.append = "console=ttyAMA0";
+    } else if (o.kernel.len == 0 or o.cidata != null) return error.InvalidArgs;
     if (o.modules != null and o.initrd != null) return error.InvalidArgs;
     // An OCI image's initramfs carries what it runs; options for one only.
     if (o.isOci() and o.initrd != null) return error.InvalidArgs;
@@ -203,6 +227,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try cwd.createDirPath(io, o.out);
     var out = try cwd.openDir(io, o.out, .{});
     defer out.close(io);
+    if (o.disk != null) return runDisk(gpa, io, o, out, log);
 
     // The disk.
     var fs: ?image.ext4.Image = null;
@@ -306,11 +331,137 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const w = &json.writer;
     try w.print("{{\"version\":1,\"kernel\":\"kernel\",", .{});
     if (initrd != null) try w.writeAll("\"initrd\":\"initrd\",");
-    try w.print("\"append\":{f},\"ram\":{d},\"disk\":", .{ std.json.fmt(o.append, .{}), o.ram_mib });
+    try w.print("\"append\":{f},\"ram\":{d},\"disk\":", .{ std.json.fmt(o.append, .{}), o.ram_mib orelse 512 });
     try index.writeJson(w);
     try w.writeAll("}\n");
     try out.writeFile(io, .{ .sub_path = "vm.json", .data = json.written() });
     try log.print("wrote {s}/vm.json\n", .{o.out});
+}
+
+/// `--disk`: the whole disk as chunks, and the cloud-init seed as a second disk. The kernel, the
+/// initrd and the command line stay on the disk: the page's direct loader finds them.
+fn runDisk(gpa: std.mem.Allocator, io: Io, o: Options, out: Io.Dir, log: *Io.Writer) !void {
+    const cwd = Io.Dir.cwd();
+    const chunk_size = o.chunk_kib << 10;
+    const start = Io.Clock.awake.now(io);
+    var disk = image.qcow2.Disk.open(gpa, io, cwd, o.disk.?) catch |err| {
+        try log.print("--disk {s}: {s}\n", .{ o.disk.?, diskError(err) });
+        return err;
+    };
+    defer disk.close();
+    // The page's disk is whole chunks: a size that isn't gets zeros at the end.
+    const size = std.mem.alignForward(u64, disk.size, chunk_size);
+    try log.print("disk: {s}, {d:.1} MiB", .{ disk.formatName(), mib(disk.size) });
+    if (size != disk.size) try log.print(" (padded to {d:.1} MiB)", .{mib(size)});
+    switch (disk.format) {
+        .qcow2 => |q| if (q.backing_name) |name| try log.print(", backing file {s}", .{name}),
+        .raw => {},
+    }
+    try log.writeAll("\n");
+    try log.flush();
+
+    const raw_file: ?Io.File = if (o.raw) |path| try cwd.createFile(io, path, .{}) else null;
+    defer if (raw_file) |f| f.close(io);
+    const source: image.chunk.Source = .{ .ctx = &disk, .size = size, .read = struct {
+        fn read(ctx: *const anyopaque, _: Io, offset: u64, buf: []u8) anyerror!void {
+            const d: *image.qcow2.Disk = @ptrCast(@alignCast(@constCast(ctx)));
+            try d.read(offset, buf);
+        }
+    }.read };
+    var index = image.chunk.write(gpa, io, source, out, .{ .chunk_size = chunk_size, .raw = raw_file }) catch |err| {
+        try log.print("--disk {s}: {s}\n", .{ o.disk.?, diskError(err) });
+        return err;
+    };
+    defer index.deinit(gpa);
+    try logChunks(log, &index, o.chunk_kib, seconds(io, start));
+    switch (disk.format) {
+        .qcow2 => |q| try log.print("qcow2 clusters: {d} data, {d} compressed, {d} zero, {d} unallocated\n", .{
+            q.stats.data, q.stats.compressed, q.stats.zero, q.stats.unallocated,
+        }),
+        .raw => {},
+    }
+
+    var seed: ?image.chunk.Index = null;
+    defer if (seed) |*s| s.deinit(gpa);
+    if (o.cidata) |dir| {
+        const fat = try cidataDisk(gpa, io, dir, chunk_size);
+        defer gpa.free(fat);
+        const fat_slice: []const u8 = fat;
+        seed = try image.chunk.write(gpa, io, image.chunk.memorySource(&fat_slice), out, .{ .chunk_size = chunk_size });
+        try log.print("cidata: a {d} KiB FAT disk labelled CIDATA with the files of {s}\n", .{ fat.len >> 10, dir });
+    }
+
+    var json: Io.Writer.Allocating = try .initCapacity(gpa, 64 << 10);
+    defer json.deinit();
+    const w = &json.writer;
+    try w.print("{{\"version\":1,\"boot\":\"disk\",\"extra\":{f},\"ram\":{d},\"disk\":", .{ std.json.fmt(o.append, .{}), o.ram_mib orelse 1024 });
+    try index.writeJson(w);
+    if (seed) |*s| {
+        try w.writeAll(",\"disks\":[");
+        try s.writeJson(w);
+        try w.writeAll("]");
+    }
+    try w.writeAll("}\n");
+    try out.writeFile(io, .{ .sub_path = "vm.json", .data = json.written() });
+    try log.print("wrote {s}/vm.json\n", .{o.out});
+}
+
+fn logChunks(log: *Io.Writer, index: *const image.chunk.Index, chunk_kib: u32, secs: f64) !void {
+    var zero: usize = 0;
+    for (index.chunks) |c| zero += @intFromBool(c == null);
+    try log.print("disk: {d} chunks of {d} KiB, {d} all zero, {d} stored ({d:.1} MiB compressed, {d:.1} s)\n", .{
+        index.chunks.len, chunk_kib, zero, index.stored, mib(index.stored_bytes), secs,
+    });
+}
+
+/// Why a disk image can't be converted, in words.
+fn diskError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.UnsupportedVersion => "a qcow2 version other than 2 or 3",
+        error.Encrypted => "an encrypted qcow2 image (decrypt it first: qemu-img convert)",
+        error.ExternalDataFile => "a qcow2 image with an external data file (qemu-img convert it first)",
+        error.ExtendedL2 => "a qcow2 image with subclusters (extended L2 entries; qemu-img convert it first)",
+        error.MarkedCorrupt => "the qcow2 image is marked corrupt (qemu-img check -r all)",
+        error.UnknownFeature => "the qcow2 image needs a feature this converter doesn't know",
+        error.UnknownCompression => "an unknown qcow2 compression type",
+        error.Corrupt => "the qcow2 image is corrupt (a table or cluster outside the file)",
+        error.NotQcow2 => "a broken qcow2 header",
+        error.BackingTooDeep => "the backing files nest too deep (or loop)",
+        error.FileNotFound => "not found (or its backing file isn't, next to it)",
+        else => @errorName(err),
+    };
+}
+
+/// The cloud-init NoCloud seed: a FAT disk labelled CIDATA with the regular files of `path`
+/// (user-data, meta-data, network-config, vendor-data).
+fn cidataDisk(gpa: std.mem.Allocator, io: Io, path: []const u8, chunk_size: u32) ![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var files: std.ArrayList(image.fat.File) = .empty;
+    var bytes: u64 = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        const data = try dir.readFileAlloc(io, e.name, arena, .limited(64 << 20));
+        try files.append(arena, .{ .name = try arena.dupe(u8, e.name), .data = data });
+        bytes += data.len;
+    }
+    std.mem.sortUnstable(image.fat.File, files.items, {}, struct {
+        fn lt(_: void, a: image.fat.File, b: image.fat.File) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lt);
+    const size = std.mem.alignForward(u64, @max(1 << 20, bytes + bytes / 4 + (256 << 10)), chunk_size);
+    for ([_]image.fat.Type{ .fat12, .fat16, .fat32 }) |t| {
+        return image.fat.build(gpa, files.items, .{ .size = size, .type = t, .label = "CIDATA" }) catch |err| switch (err) {
+            error.BadSize => continue,
+            else => return err,
+        };
+    }
+    return error.SeedTooLarge;
 }
 
 /// Fills `t` with the OCI image's files (from a registry, a layout or a `docker save` archive)
@@ -432,7 +583,7 @@ test parseArgs {
     try std.testing.expectEqualStrings("m", o.modules.?);
     try std.testing.expectEqual(300, o.size_mib.?);
     try std.testing.expectEqual(64, o.chunk_kib);
-    try std.testing.expectEqual(512, o.ram_mib);
+    try std.testing.expectEqual(null, o.ram_mib);
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--chunk-size", "96" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--modules", "m", "--initrd", "i" }));
 }
