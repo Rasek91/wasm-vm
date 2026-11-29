@@ -9,6 +9,7 @@ const usage =
     \\       wasm-vm serve [--root <dir>] [--addr <ip>] [--port <port>] [--bare <file.elf>]
     \\                     [--kernel <file>] [--initrd <file>] [--image <dir>]
     \\       wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir> [...]
+    \\       wasm-vm image --oci <ref> --kernel <file> --modules <dir> --out <dir> [...]
     \\
 ;
 
@@ -16,9 +17,9 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var stdout_buffer: [256]u8 = undefined;
-    var stdout = Io.File.stdout().writer(init.io, &stdout_buffer);
+    var stdout = Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     var stderr_buffer: [256]u8 = undefined;
-    var stderr = Io.File.stderr().writer(init.io, &stderr_buffer);
+    var stderr = Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
 
     const status: u8 = switch (try parse(args[1..], &stdout.interface, &stderr.interface)) {
         .exit => |status| status,
@@ -30,7 +31,9 @@ pub fn main(init: std.process.Init) !u8 {
             };
             break :status 0;
         },
-        .image => |options| status: {
+        .image => |parsed| status: {
+            var options = parsed;
+            try options.fromEnvironment(init.arena.allocator(), init.environ_map);
             image.run(init.gpa, init.io, options, &stderr.interface) catch |err| {
                 try stderr.interface.print("wasm-vm image: {t}\n", .{err});
                 break :status 1;

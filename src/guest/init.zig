@@ -3,6 +3,14 @@
 //! first), mounts the root device from the kernel command line (root=, rootfstype=, rootflags=,
 //! ro/rw; init= picks the program to start) and switches to it. On failure it says why and powers
 //! the machine off.
+//!
+//! Images built from OCI images have no init system: their initramfs has /container/ (what the
+//! image runs, see `Container`), and this init then stays PID 1 on the new root. It mounts /proc,
+//! /sys, /dev/pts, /dev/shm and /tmp, sets the hostname, starts the command in a new session with
+//! the console as its controlling terminal (user, groups, directory and environment as the image
+//! says), reaps orphans, and powers the machine off when the command exits. Arguments after
+//! `--` on the kernel command line replace the image's Cmd (as `docker run <image> <args>` does);
+//! an explicit init= boots that program instead.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -10,16 +18,21 @@ const linux = std.os.linux;
 const newroot = "/newroot";
 
 pub fn main(init: std.process.Init.Minimal) void {
-    run(init.environ.block.slice.ptr) catch |err| {
+    run(init.environ.block.slice.ptr, init.args.vector) catch |err| {
         print("init: {t}\n", .{err});
-        _ = linux.sync();
-        // Give the console time to drain, then power off.
-        sleep(1000);
-        _ = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
+        powerOff();
     };
 }
 
-fn run(envp: [*:null]const ?[*:0]const u8) !void {
+fn powerOff() noreturn {
+    _ = linux.sync();
+    // Give the console time to drain, then power off.
+    sleep(1000);
+    _ = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
+    while (true) sleep(1000);
+}
+
+fn run(envp: [*:null]const ?[*:0]const u8, args: []const [*:0]const u8) !void {
     _ = linux.mkdir("/dev", 0o755);
     _ = linux.mkdir("/proc", 0o555);
     try check("mount /dev", linux.mount("devtmpfs", "/dev", "devtmpfs", linux.MS.NOSUID, @intFromPtr("mode=0755")));
@@ -30,7 +43,8 @@ fn run(envp: [*:null]const ?[*:0]const u8) !void {
     var root: []const u8 = "/dev/vda";
     var fstype: []const u8 = "ext4";
     var flags: []const u8 = "";
-    var program: []const u8 = "/sbin/init";
+    var program: ?[]const u8 = null;
+    var console: []const u8 = "console";
     var read_only = true;
     var it = std.mem.tokenizeAny(u8, cmdline, " \t\n");
     while (it.next()) |arg| {
@@ -38,11 +52,14 @@ fn run(envp: [*:null]const ?[*:0]const u8) !void {
         if (value(arg, "rootfstype=")) |v| fstype = v;
         if (value(arg, "rootflags=")) |v| flags = v;
         if (value(arg, "init=")) |v| program = v;
+        if (value(arg, "console=")) |v| console = v[0 .. std.mem.indexOfScalar(u8, v, ',') orelse v.len];
         if (std.mem.eql(u8, arg, "rw")) read_only = false;
         if (std.mem.eql(u8, arg, "ro")) read_only = true;
     }
 
     try loadModules();
+    // What an OCI image runs, unless init= says otherwise.
+    const run_container = program == null and try container.load();
 
     // The device node appears once the driver has probed the disk.
     var root_z: [256:0]u8 = undefined;
@@ -76,11 +93,13 @@ fn run(envp: [*:null]const ?[*:0]const u8) !void {
     try check("chroot", linux.chroot("."));
     try check("chdir", linux.chdir("/"));
 
+    if (run_container) container.run(console, args[@min(args.len, 1)..]);
+
     var program_z: [256:0]u8 = undefined;
-    const path = try z(&program_z, program);
+    const path = try z(&program_z, program orelse "/sbin/init");
     const argv = [_:null]?[*:0]const u8{path.ptr};
     const rc = linux.execve(path, &argv, envp);
-    print("init: cannot run {s}\n", .{program});
+    print("init: cannot run {s}\n", .{path});
     return checkError(rc);
 }
 
@@ -112,6 +131,208 @@ fn loadModules() !void {
         _ = linux.unlink(path);
     }
 }
+
+/// What an OCI image runs: /container/{entrypoint,cmd,env} (strings, each NUL-terminated),
+/// /container/cwd, /container/hostname and /container/ids ("uid gid [supplementary gids...]").
+const container = struct {
+    var buffer: [256 << 10]u8 = undefined;
+    var used: usize = 0;
+    var entrypoint: []const [*:0]const u8 = &.{};
+    var cmd: []const [*:0]const u8 = &.{};
+    var env: []const [*:0]const u8 = &.{};
+    var cwd: [:0]const u8 = "/";
+    var hostname: []const u8 = "";
+    var uid: u32 = 0;
+    var gid: u32 = 0;
+    var groups: [64]u32 = undefined;
+    var n_groups: usize = 0;
+    var lists: [3][1024]?[*:0]const u8 = undefined;
+    var argv: [2048:null]?[*:0]const u8 = undefined;
+    var envp: [1024:null]?[*:0]const u8 = undefined;
+
+    /// Reads /container/ from the initramfs (false: there is none).
+    fn load() !bool {
+        const ids = take("/container/ids") catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        var it = std.mem.tokenizeAny(u8, ids, " \n");
+        uid = try std.fmt.parseInt(u32, it.next() orelse return error.BadContainer, 10);
+        gid = try std.fmt.parseInt(u32, it.next() orelse return error.BadContainer, 10);
+        while (it.next()) |g| {
+            if (n_groups == groups.len) break;
+            groups[n_groups] = try std.fmt.parseInt(u32, g, 10);
+            n_groups += 1;
+        }
+        entrypoint = try strings(try take("/container/entrypoint"), &lists[0]);
+        cmd = try strings(try take("/container/cmd"), &lists[1]);
+        env = try strings(try take("/container/env"), &lists[2]);
+        const dir = try take("/container/cwd");
+        used += 1; // its NUL
+        if (used > buffer.len) return error.ContainerTooBig;
+        buffer[used - 1] = 0;
+        cwd = buffer[used - 1 - dir.len .. used - 1 :0];
+        hostname = std.mem.trim(u8, try take("/container/hostname"), "\n");
+        return true;
+    }
+
+    /// The next file, in `buffer`.
+    fn take(path: [*:0]const u8) ![]u8 {
+        const bytes = try readFile(path, buffer[used..]);
+        if (used + bytes.len == buffer.len) return error.ContainerTooBig;
+        used += bytes.len;
+        return bytes;
+    }
+
+    fn strings(bytes: []u8, out: []?[*:0]const u8) ![]const [*:0]const u8 {
+        var n: usize = 0;
+        var start: usize = 0;
+        for (bytes, 0..) |c, i| {
+            if (c != 0) continue;
+            if (n == out.len) return error.ContainerTooBig;
+            out[n] = bytes[start..i :0];
+            n += 1;
+            start = i + 1;
+        }
+        return @ptrCast(out[0..n]);
+    }
+
+    /// Runs the command on the root that is now `/` and powers off when it exits.
+    fn run(console: []const u8, args: []const [*:0]const u8) noreturn {
+        setUp();
+        var n: usize = 0;
+        for (entrypoint) |a| append(&argv, &n, a);
+        for (if (args.len > 0) args else cmd) |a| append(&argv, &n, a);
+        argv[n] = null;
+        if (n == 0) {
+            print("init: nothing to run\n", .{});
+            powerOff();
+        }
+        n = 0;
+        for (env) |e| append(&envp, &n, e);
+        envp[n] = null;
+
+        var tty_z: [64:0]u8 = undefined;
+        const tty = std.fmt.bufPrintZ(&tty_z, "/dev/{s}", .{console}) catch "/dev/console";
+        const pid = linux.fork();
+        switch (linux.errno(pid)) {
+            .SUCCESS => {},
+            else => |e| {
+                print("init: fork: {t}\n", .{e});
+                powerOff();
+            },
+        }
+        if (pid == 0) child(tty);
+
+        // Reap everything; stop when the command has exited.
+        var status: u32 = 0;
+        while (true) {
+            const got = linux.wait4(-1, &status, 0, null);
+            if (linux.errno(got) == .INTR) continue;
+            if (linux.errno(got) != .SUCCESS) break;
+            if (got == pid) break;
+        }
+        if (linux.W.IFEXITED(status)) {
+            print("init: {s} exited with status {d}, powering off\n", .{ std.mem.span(argv[0].?), linux.W.EXITSTATUS(status) });
+        } else {
+            print("init: {s} was killed by signal {d}, powering off\n", .{ std.mem.span(argv[0].?), @intFromEnum(linux.W.TERMSIG(status)) });
+        }
+        // What is left gets SIGTERM, then two seconds, then SIGKILL.
+        _ = linux.kill(-1, .TERM);
+        var waited: u32 = 0;
+        while (waited < 2000) : (waited += 50) {
+            const got = linux.wait4(-1, &status, linux.W.NOHANG, null);
+            if (linux.errno(got) == .CHILD) break;
+            if (got == 0) sleep(50);
+        }
+        _ = linux.kill(-1, .KILL);
+        while (linux.errno(linux.wait4(-1, &status, 0, null)) == .SUCCESS) {}
+        powerOff();
+    }
+
+    fn append(list: anytype, n: *usize, s: [*:0]const u8) void {
+        if (n.* < list.len) {
+            list[n.*] = s;
+            n.* += 1;
+        }
+    }
+
+    /// The mounts and names a container expects. Failures are reported, not fatal.
+    fn setUp() void {
+        const MS = linux.MS;
+        _ = linux.mkdir("/proc", 0o555);
+        _ = linux.mkdir("/sys", 0o555);
+        _ = linux.mkdir("/tmp", 0o1777);
+        _ = linux.mkdir("/dev/pts", 0o755);
+        _ = linux.mkdir("/dev/shm", 0o1777);
+        mount("proc", "/proc", "proc", MS.NOSUID | MS.NODEV | MS.NOEXEC, "");
+        mount("sysfs", "/sys", "sysfs", MS.NOSUID | MS.NODEV | MS.NOEXEC, "");
+        mount("devpts", "/dev/pts", "devpts", MS.NOSUID | MS.NOEXEC, "gid=5,mode=620,ptmxmode=666");
+        mount("tmpfs", "/dev/shm", "tmpfs", MS.NOSUID | MS.NODEV, "mode=1777");
+        mount("tmpfs", "/tmp", "tmpfs", MS.NOSUID | MS.NODEV, "mode=1777");
+        for ([_][2][*:0]const u8{
+            .{ "/proc/self/fd", "/dev/fd" },
+            .{ "/proc/self/fd/0", "/dev/stdin" },
+            .{ "/proc/self/fd/1", "/dev/stdout" },
+            .{ "/proc/self/fd/2", "/dev/stderr" },
+        }) |link| _ = linux.symlink(link[0], link[1]);
+        if (hostname.len > 0) _ = linux.syscall2(.sethostname, @intFromPtr(hostname.ptr), hostname.len);
+    }
+
+    fn mount(source: [*:0]const u8, target: [*:0]const u8, fstype: [*:0]const u8, flags: u32, data: [*:0]const u8) void {
+        const rc = linux.mount(source, target, fstype, flags, @intFromPtr(data));
+        if (linux.errno(rc) != .SUCCESS) print("init: mount {s}: {t}\n", .{ target, linux.errno(rc) });
+    }
+
+    /// The command's process: a session on the console, its ids and directory, then exec.
+    fn child(tty: [*:0]const u8) noreturn {
+        _ = linux.setsid();
+        const fd = linux.open(tty, .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(fd) == .SUCCESS) {
+            const f: i32 = @intCast(fd);
+            _ = linux.ioctl(f, linux.T.IOCSCTTY, 0);
+            // The page's terminal is 80x24.
+            var size: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+            _ = linux.ioctl(f, linux.T.IOCSWINSZ, @intFromPtr(&size));
+            for (0..3) |i| _ = linux.dup2(f, @intCast(i));
+            if (f > 2) _ = linux.close(f);
+        } else print("init: open {s}: {t}\n", .{ tty, linux.errno(fd) });
+        if (failed("setgroups", linux.setgroups(n_groups, &groups)) or
+            failed("setgid", linux.setgid(gid)) or failed("setuid", linux.setuid(uid))) linux.exit(126);
+        if (failed("chdir", linux.chdir(cwd))) linux.exit(126);
+        const name = std.mem.span(argv[0].?);
+        if (std.mem.indexOfScalar(u8, name, '/') != null) {
+            const rc = linux.execve(argv[0].?, &argv, &envp);
+            print("init: cannot run {s}: {t}\n", .{ name, linux.errno(rc) });
+            linux.exit(if (linux.errno(rc) == .NOENT) 127 else 126);
+        }
+        // Look the command up in the PATH of its environment.
+        var path: []const u8 = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        for (env) |e| {
+            const s = std.mem.span(e);
+            if (std.mem.startsWith(u8, s, "PATH=")) path = s[5..];
+        }
+        var err: linux.E = .NOENT;
+        var it = std.mem.tokenizeScalar(u8, path, ':');
+        while (it.next()) |dir| {
+            var full_z: [4096:0]u8 = undefined;
+            const full = std.fmt.bufPrintZ(&full_z, "{s}/{s}", .{ dir, name }) catch continue;
+            const rc = linux.execve(full, &argv, &envp);
+            switch (linux.errno(rc)) {
+                .NOENT, .NOTDIR => {},
+                else => |e| err = e,
+            }
+        }
+        print("init: cannot run {s}: {t}\n", .{ name, err });
+        linux.exit(if (err == .NOENT) 127 else 126);
+    }
+
+    fn failed(what: []const u8, rc: usize) bool {
+        if (linux.errno(rc) == .SUCCESS) return false;
+        print("init: {s}: {t}\n", .{ what, linux.errno(rc) });
+        return true;
+    }
+};
 
 fn value(arg: []const u8, comptime key: []const u8) ?[]const u8 {
     return if (std.mem.startsWith(u8, arg, key)) arg[key.len..] else null;

@@ -1,6 +1,9 @@
 //! `wasm-vm image`: builds a bootable image directory for `?image=`: vm.json, the kernel, an
 //! initramfs and the root disk as chunks (image/chunk.zig), the disk an ext4 filesystem made from a
-//! directory (image/ext4_writer.zig) or a disk image given as it is.
+//! directory or an OCI image (image/ext4_writer.zig, image/oci.zig), or a disk image given as it is.
+//!
+//! An OCI image has no kernel and no init system: it gets the kernel given here, and the
+//! initramfs's /init (src/guest/init.zig) runs the image's command as a container would.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,6 +17,11 @@ pub const usage =
     \\                     [--modules <dir> | --initrd <file>] [--load <module,...>]
     \\                     [--append <cmdline>] [--size <MiB> | --free <MiB>] [--ram <MiB>]
     \\                     [--chunk-size <KiB>] [--raw <file>]
+    \\       wasm-vm image --oci <ref> | --oci-layout <dir> | --docker-archive <file.tar>
+    \\                     --kernel <file> --modules <dir> --out <dir> [--tag <name>]
+    \\                     [--platform <os/arch[/variant]>] [--cache <dir>] [--auth <user:password>]
+    \\                     [--plain-http] [--shell | --entrypoint <command>] [--cmd <command>]
+    \\                     [--hostname <name>] [... the options above but --rootfs and --initrd]
     \\  --rootfs      directory to put on an ext4 disk (files owned by root), or a disk image
     \\  --kernel      arm64 Linux kernel (Image, Image.gz or vmlinuz.efi)
     \\  --out         the image directory to write (vm.json, kernel, initrd, chunks/)
@@ -27,6 +35,22 @@ pub const usage =
     \\  --ram         guest RAM (default: 512)
     \\  --chunk-size  chunk size (default: 128)
     \\  --raw         also write the disk as a raw (sparse) file, for e2fsck
+    \\ OCI images (the disk gets the image's files; the initramfs's /init runs its command):
+    \\  --oci         an image in a registry: alpine, debian:trixie-slim, ghcr.io/owner/repo:tag,
+    \\                name@sha256:<digest> (Docker Hub if no registry is named)
+    \\  --oci-layout  an OCI image layout directory (index.json, blobs/)
+    \\  --docker-archive  a `docker save` archive (uncompressed tar)
+    \\  --tag         the image in a layout or archive with several (ref.name or RepoTags)
+    \\  --platform    the image to pick from an index (default: linux/arm64/v8)
+    \\  --cache       downloaded blobs and decompressed layers (default: $XDG_CACHE_HOME/wasm-vm
+    \\                or ~/.cache/wasm-vm)
+    \\  --auth        registry credentials (default: $WASM_VM_REGISTRY_AUTH; anonymous if unset)
+    \\  --plain-http  talk to the registry over http (a local registry)
+    \\  --shell       run /bin/sh instead of the image's command
+    \\  --entrypoint  run this instead of the image's entrypoint and command
+    \\  --cmd         run this instead of the image's command (after its entrypoint)
+    \\                (commands: a JSON array of strings, or a string run by /bin/sh -c)
+    \\  --hostname    the guest's hostname (default: wasm-vm)
     \\
 ;
 
@@ -43,20 +67,58 @@ pub const Options = struct {
     ram_mib: u32 = 512,
     chunk_kib: u32 = 128,
     raw: ?[]const u8 = null,
+    oci: ?[]const u8 = null,
+    oci_layout: ?[]const u8 = null,
+    docker_archive: ?[]const u8 = null,
+    tag: ?[]const u8 = null,
+    platform: []const u8 = "linux/arm64/v8",
+    cache: ?[]const u8 = null,
+    auth: ?[]const u8 = null,
+    plain_http: bool = false,
+    shell: bool = false,
+    entrypoint: ?[]const u8 = null,
+    cmd: ?[]const u8 = null,
+    hostname: []const u8 = "wasm-vm",
+
+    fn isOci(o: *const Options) bool {
+        return o.oci != null or o.oci_layout != null or o.docker_archive != null;
+    }
+
+    /// Fills in the cache directory and the credentials from the environment.
+    pub fn fromEnvironment(o: *Options, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !void {
+        if (o.auth == null) o.auth = env.get("WASM_VM_REGISTRY_AUTH");
+        if (o.cache == null) {
+            o.cache = if (env.get("XDG_CACHE_HOME")) |d|
+                try std.fs.path.join(arena, &.{ d, "wasm-vm" })
+            else if (env.get("HOME")) |h|
+                try std.fs.path.join(arena, &.{ h, ".cache", "wasm-vm" })
+            else
+                ".wasm-vm-cache";
+        }
+    }
 };
 
 pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     var o: Options = .{};
     var i: usize = 0;
-    while (i < args.len) : (i += 2) {
-        if (i + 1 == args.len) return error.InvalidArgs;
+    while (i < args.len) : (i += 1) {
         const flag = args[i];
-        const value = args[i + 1];
         const eql = struct {
             fn f(a: []const u8, comptime b: []const u8) bool {
                 return std.mem.eql(u8, a, b);
             }
         }.f;
+        // Flags without a value.
+        if (eql(flag, "--shell")) {
+            o.shell = true;
+            continue;
+        } else if (eql(flag, "--plain-http")) {
+            o.plain_http = true;
+            continue;
+        }
+        i += 1;
+        if (i == args.len) return error.InvalidArgs;
+        const value = args[i];
         if (eql(flag, "--rootfs")) {
             o.rootfs = value;
         } else if (eql(flag, "--kernel")) {
@@ -82,11 +144,47 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             if (!std.math.isPowerOfTwo(o.chunk_kib) or o.chunk_kib > 16 << 10) return error.InvalidArgs;
         } else if (eql(flag, "--raw")) {
             o.raw = value;
+        } else if (eql(flag, "--oci")) {
+            o.oci = value;
+        } else if (eql(flag, "--oci-layout")) {
+            o.oci_layout = value;
+        } else if (eql(flag, "--docker-archive")) {
+            o.docker_archive = value;
+        } else if (eql(flag, "--tag")) {
+            o.tag = value;
+        } else if (eql(flag, "--platform")) {
+            _ = image.oci.Platform.parse(value) catch return error.InvalidArgs;
+            o.platform = value;
+        } else if (eql(flag, "--cache")) {
+            o.cache = value;
+        } else if (eql(flag, "--auth")) {
+            o.auth = value;
+        } else if (eql(flag, "--entrypoint")) {
+            o.entrypoint = value;
+        } else if (eql(flag, "--cmd")) {
+            o.cmd = value;
+        } else if (eql(flag, "--hostname")) {
+            if (value.len == 0 or value.len > 64) return error.InvalidArgs;
+            o.hostname = value;
         } else return error.InvalidArgs;
     }
-    if (o.rootfs.len == 0 or o.kernel.len == 0 or o.out.len == 0) return error.InvalidArgs;
+    const sources = @as(u8, @intFromBool(o.rootfs.len > 0)) + @intFromBool(o.oci != null) +
+        @intFromBool(o.oci_layout != null) + @intFromBool(o.docker_archive != null);
+    if (sources != 1 or o.kernel.len == 0 or o.out.len == 0) return error.InvalidArgs;
     if (o.modules != null and o.initrd != null) return error.InvalidArgs;
+    // An OCI image's initramfs carries what it runs; options for one only.
+    if (o.isOci() and o.initrd != null) return error.InvalidArgs;
+    if (!o.isOci() and (o.tag != null or o.shell or o.entrypoint != null or o.cmd != null)) return error.InvalidArgs;
+    if (o.shell and o.entrypoint != null) return error.InvalidArgs;
     return o;
+}
+
+/// A command: a JSON array of strings as it is, or a string for /bin/sh -c.
+fn command(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "[")) {
+        return std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch error.BadCommand;
+    }
+    return arena.dupe([]const u8, &.{ "/bin/sh", "-c", text });
 }
 
 fn number(comptime T: type, text: []const u8, min: T) error{InvalidArgs}!T {
@@ -107,20 +205,32 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     defer out.close(io);
 
     // The disk.
-    const disk_start = Io.Clock.awake.now(io);
     var fs: ?image.ext4.Image = null;
     defer if (fs) |*f| f.deinit();
     var raw_file: ?Io.File = null;
     defer if (raw_file) |f| f.close(io);
     var raw_size: u64 = 0;
-    const st = try cwd.statFile(io, o.rootfs, .{});
-    if (st.kind == .directory) {
-        var tree = try image.tree.Tree.init(arena);
-        try image.tree.fromDir(&tree, io, o.rootfs, .{});
-        const time = newest(tree.root);
+    var tree: ?image.tree.Tree = null;
+    var container: ?image.oci.Run = null;
+    if (o.isOci()) {
+        tree = try image.tree.Tree.init(arena);
+        container = try ociTree(gpa, arena, io, o, &tree.?, log);
+    } else {
+        const st = try cwd.statFile(io, o.rootfs, .{});
+        if (st.kind == .directory) {
+            tree = try image.tree.Tree.init(arena);
+            try image.tree.fromDir(&tree.?, io, o.rootfs, .{});
+        } else {
+            raw_file = try cwd.openFile(io, o.rootfs, .{});
+            raw_size = std.mem.alignForward(u64, st.size, chunk_size);
+        }
+    }
+    const disk_start = Io.Clock.awake.now(io);
+    if (tree) |*t| {
+        const time = newest(t.root);
         var uuid: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&time), &uuid, .{});
-        fs = try image.ext4.plan(gpa, io, &tree, .{
+        fs = try image.ext4.plan(gpa, io, t, .{
             .blocks = if (o.size_mib) |m| m << 20 >> 12 else null,
             .free_bytes = o.free_mib << 20,
             .align_blocks = chunk_size / image.ext4.block_size,
@@ -145,9 +255,6 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             defer gpa.free(buffer);
             try image.ext4.writeRaw(f, io, file, buffer);
         }
-    } else {
-        raw_file = try cwd.openFile(io, o.rootfs, .{});
-        raw_size = std.mem.alignForward(u64, st.size, chunk_size);
     }
 
     const source: image.chunk.Source = if (fs) |*f| .{ .ctx = f, .size = f.size(), .read = struct {
@@ -181,13 +288,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try out.writeFile(io, .{ .sub_path = "kernel", .data = kernel });
     const initrd: ?[]const u8 = if (o.initrd) |path|
         try cwd.readFileAlloc(io, path, arena, .limited(1 << 30))
-    else if (o.modules) |path| initrd: {
-        var dir = try cwd.openDir(io, path, .{});
-        defer dir.close(io);
+    else if (o.modules != null or container != null) initrd: {
+        const dir: ?Io.Dir = if (o.modules) |path| try cwd.openDir(io, path, .{}) else null;
+        defer if (dir) |d| d.close(io);
         var names: std.ArrayList([]const u8) = .empty;
         var it = std.mem.tokenizeScalar(u8, o.load, ',');
         while (it.next()) |name| try names.append(arena, name);
-        break :initrd try image.initramfs.build(arena, io, init_elf, dir, names.items);
+        const files = if (container) |c| try containerFiles(arena, c, o.hostname) else &.{};
+        break :initrd try image.initramfs.build(arena, io, init_elf, dir, if (dir != null) names.items else &.{}, files);
     } else null;
     if (initrd) |bytes| try out.writeFile(io, .{ .sub_path = "initrd", .data = bytes });
     try log.print("kernel: {d:.1} MiB, initrd: {d:.1} MiB\n", .{ mib(kernel.len), mib(if (initrd) |b| b.len else 0) });
@@ -205,6 +313,99 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try log.print("wrote {s}/vm.json\n", .{o.out});
 }
 
+/// Fills `t` with the OCI image's files (from a registry, a layout or a `docker save` archive)
+/// and returns what it runs.
+fn ociTree(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, o: Options, t: *image.tree.Tree, log: *Io.Writer) !image.oci.Run {
+    const oci = image.oci;
+    const start = Io.Clock.awake.now(io);
+    const platform = try oci.Platform.parse(o.platform);
+    const cache = o.cache orelse ".wasm-vm-cache";
+    const img = if (o.oci) |text| img: {
+        const ref = image.registry.Reference.parse(arena, text) catch |err| {
+            try log.print("--oci {s}: not an image reference\n", .{text});
+            return err;
+        };
+        var client: image.registry.Client = .init(gpa, arena, io, ref, .{
+            .cache = cache,
+            .auth = o.auth,
+            .plain_http = o.plain_http,
+            .platform = platform,
+        }, log);
+        defer client.deinit();
+        const img = try client.pull();
+        try log.print("pulled in {d:.1} s: {d:.1} MiB downloaded, {d} blobs from the cache ({s})\n", .{
+            seconds(io, start), mib(client.downloaded), client.cached_blobs, cache,
+        });
+        break :img img;
+    } else if (o.oci_layout) |dir|
+        try oci.fromLayout(arena, io, .openDir(dir), o.tag, platform)
+    else
+        try oci.fromDockerArchive(arena, io, o.docker_archive.?, o.tag, platform);
+
+    // The layers, bottom first.
+    const unpack_start = Io.Clock.awake.now(io);
+    var merge: oci.Merge = .init(gpa, t);
+    defer merge.deinit();
+    var bytes: u64 = 0;
+    for (img.layers, 0..) |layer, i| {
+        const unpacked = try oci.unpackLayer(arena, io, layer, cache);
+        try merge.addLayer(io, unpacked.blob);
+        bytes += unpacked.blob.size;
+        try log.print("  layer {d}/{d}: {d:.1} MiB tar ({t}{s})\n", .{
+            i + 1, img.layers.len, mib(unpacked.blob.size), unpacked.compression, if (unpacked.cached) ", cached" else "",
+        });
+        try log.flush();
+    }
+    const s = merge.stats;
+    try log.print("layers: {d:.1} MiB of tar, {d} entries, {d} whiteouts, {d} opaque directories, {d} hard links, {d} skipped ({d:.1} s)\n", .{
+        mib(bytes), s.entries, s.whiteouts, s.opaque_dirs, s.hard_links, s.skipped, seconds(io, unpack_start),
+    });
+    if (s.xattrs > 0) try log.print("note: {d} extended attributes (file capabilities, ...) are not kept\n", .{s.xattrs});
+
+    try oci.addRuntimeFiles(t, o.hostname);
+    const entrypoint: ?[]const []const u8 = if (o.shell) &.{"/bin/sh"} else if (o.entrypoint) |e| try command(arena, e) else null;
+    const cmd: ?[]const []const u8 = if (o.cmd) |c| try command(arena, c) else null;
+    const run_config = oci.runConfig(arena, io, t, img.config, .{ .entrypoint = entrypoint, .cmd = cmd, .hostname = o.hostname }) catch |err| {
+        if (err == error.NoCommand) try log.writeAll("the image has no Entrypoint or Cmd: give --cmd, --entrypoint or --shell\n");
+        return err;
+    };
+    // The working directory exists (as a runtime makes it).
+    if (t.lookup(run_config.cwd) == null) _ = try t.mkdirs(run_config.cwd);
+    try log.print("runs: ", .{});
+    for (run_config.entrypoint) |a| try log.print("{f} ", .{std.json.fmt(a, .{})});
+    for (run_config.cmd) |a| try log.print("{f} ", .{std.json.fmt(a, .{})});
+    try log.print("as {d}:{d} in {s}\n", .{ run_config.uid, run_config.gid, run_config.cwd });
+    try log.flush();
+    return run_config;
+}
+
+/// The initramfs's /container/ for src/guest/init.zig.
+fn containerFiles(arena: std.mem.Allocator, r: image.oci.Run, hostname: []const u8) ![]const image.initramfs.File {
+    const strings = struct {
+        fn f(a: std.mem.Allocator, list: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (list) |s| {
+                if (std.mem.indexOfScalar(u8, s, 0) != null) return error.BadCommand;
+                try out.appendSlice(a, s);
+                try out.append(a, 0);
+            }
+            return out.items;
+        }
+    }.f;
+    var ids: std.ArrayList(u8) = .empty;
+    try ids.print(arena, "{d} {d}", .{ r.uid, r.gid });
+    for (r.groups) |g| try ids.print(arena, " {d}", .{g});
+    try ids.append(arena, '\n');
+    return arena.dupe(image.initramfs.File, &.{
+        .{ .name = "container/entrypoint", .data = try strings(arena, r.entrypoint) },
+        .{ .name = "container/cmd", .data = try strings(arena, r.cmd) },
+        .{ .name = "container/env", .data = try strings(arena, r.env) },
+        .{ .name = "container/cwd", .data = r.cwd },
+        .{ .name = "container/hostname", .data = hostname },
+        .{ .name = "container/ids", .data = ids.items },
+    });
+}
+
 /// The newest modification time in the tree (the filesystem's times, so that the same files
 /// give the same image).
 fn newest(n: *const image.tree.Node) i64 {
@@ -220,7 +421,7 @@ fn seconds(io: Io, start: Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
 }
 
-fn mib(n: usize) f64 {
+fn mib(n: u64) f64 {
     return @as(f64, @floatFromInt(n)) / (1 << 20);
 }
 
@@ -288,4 +489,202 @@ test run {
     const k = try tmp.dir.readFileAlloc(io, "out/kernel", gpa, .unlimited);
     defer gpa.free(k);
     try std.testing.expectEqualStrings("kernel", k);
+}
+
+test "parseArgs: OCI images" {
+    const base = [_][:0]const u8{ "--kernel", "k", "--out", "o" };
+    var o = try parseArgs(&(base ++ .{ "--oci", "alpine", "--shell", "--plain-http", "--platform", "linux/arm64" }));
+    try std.testing.expectEqualStrings("alpine", o.oci.?);
+    try std.testing.expect(o.shell and o.plain_http);
+    try std.testing.expectEqualStrings("linux/arm64", o.platform);
+    o = try parseArgs(&(base ++ .{ "--docker-archive", "a.tar", "--tag", "x:1", "--cmd", "echo hi" }));
+    try std.testing.expectEqualStrings("x:1", o.tag.?);
+    // One source; options that only make sense for one kind.
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--rootfs", "r" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--oci-layout", "l" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--initrd", "i" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--rootfs", "r", "--shell" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--shell", "--entrypoint", "x" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--platform", "arm64" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--cmd" })));
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json = try command(arena, " [\"/bin/echo\", \"a b\"]");
+    try std.testing.expectEqualStrings("a b", json[1]);
+    const shell = try command(arena, "echo $HOME");
+    try std.testing.expectEqualStrings("-c", shell[1]);
+    try std.testing.expectEqualStrings("echo $HOME", shell[2]);
+    try std.testing.expectError(error.BadCommand, command(arena, "[1]"));
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/home/u");
+    try env.put("WASM_VM_REGISTRY_AUTH", "u:p");
+    o.cache = null;
+    try o.fromEnvironment(arena, &env);
+    try std.testing.expectEqualStrings("/home/u/.cache/wasm-vm", o.cache.?);
+    try std.testing.expectEqualStrings("u:p", o.auth.?);
+}
+
+/// An OCI image for the tests: two layers (gzip, then plain tar with whiteouts), a config with
+/// a user, an environment and a working directory, as files of an OCI layout.
+const TestImage = struct {
+    files: std.ArrayList(struct { []const u8, []const u8 }) = .empty,
+    layers: [2][]const u8 = undefined,
+    config: []const u8 = "",
+
+    fn build(arena: std.mem.Allocator) !TestImage {
+        const tar = image.tar;
+        const oci = image.oci;
+        var img: TestImage = .{};
+        var l1: Io.Writer.Allocating = .init(arena);
+        var w: tar.Writer = .{ .out = &l1.writer };
+        try w.add(.{ .name = "etc/", .kind = .dir, .mode = 0o755 }, "");
+        try w.add(.{ .name = "etc/passwd" }, "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n");
+        try w.add(.{ .name = "etc/group" }, "root:x:0:\napp:x:1000:\n");
+        try w.add(.{ .name = "bin/hello", .mode = 0o755 }, "#!/bin/sh\necho hello\n");
+        try w.add(.{ .name = "gone/x" }, "x");
+        try w.add(.{ .name = "opq/a" }, "a");
+        try w.finish();
+        var gz: Io.Writer.Allocating = try .initCapacity(arena, 4096);
+        const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+        var compress: std.compress.flate.Compress = try .init(&gz.writer, window, .gzip, .default);
+        try compress.writer.writeAll(l1.written());
+        try compress.finish();
+        var l2: Io.Writer.Allocating = .init(arena);
+        w = .{ .out = &l2.writer };
+        try w.add(.{ .name = ".wh.gone" }, "");
+        try w.add(.{ .name = "opq/.wh..wh..opq" }, "");
+        try w.add(.{ .name = "opq/b", .uid = 1000, .gid = 1000 }, "b");
+        try w.finish();
+        img.layers = .{ l1.written(), l2.written() };
+
+        img.config = try std.fmt.allocPrint(arena,
+            \\{{"architecture":"arm64","os":"linux","config":{{"User":"app","Env":["PATH=/bin","GREETING=hi"],
+            \\"Entrypoint":["/bin/hello"],"Cmd":["world"],"WorkingDir":"/work"}},
+            \\"rootfs":{{"type":"layers","diff_ids":["{s}","{s}"]}}}}
+        , .{ &oci.digestOf(l1.written()), &oci.digestOf(l2.written()) });
+        const manifest = try std.fmt.allocPrint(arena,
+            \\{{"schemaVersion":2,"mediaType":"{s}","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{s}","size":{d}}},
+            \\"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"{s}","size":{d}}},
+            \\{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{s}","size":{d}}}]}}
+        , .{
+            oci.media.oci_manifest,      &oci.digestOf(img.config), img.config.len,
+            &oci.digestOf(gz.written()), gz.written().len,          &oci.digestOf(l2.written()),
+            l2.written().len,
+        });
+        const index = try std.fmt.allocPrint(arena,
+            \\{{"schemaVersion":2,"manifests":[{{"mediaType":"{s}","digest":"{s}","size":{d},
+            \\"annotations":{{"org.opencontainers.image.ref.name":"v1"}}}}]}}
+        , .{ oci.media.oci_manifest, &oci.digestOf(manifest), manifest.len });
+        try img.files.append(arena, .{ "oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}" });
+        try img.files.append(arena, .{ "index.json", index });
+        for ([_][]const u8{ manifest, img.config, gz.written(), l2.written() }) |blob| {
+            const name = try std.fmt.allocPrint(arena, "blobs/sha256/{s}", .{(&oci.digestOf(blob))[7..]});
+            try img.files.append(arena, .{ name, blob });
+        }
+        return img;
+    }
+
+    /// The layout as a directory.
+    fn writeDir(img: *const TestImage, io: Io, dir: Io.Dir) !void {
+        try dir.createDirPath(io, "blobs/sha256");
+        for (img.files.items) |f| try dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+
+    /// The layout as a tar (`docker save` since Docker 25), or the older format (manifest.json,
+    /// <id>/layer.tar).
+    fn archive(img: *const TestImage, arena: std.mem.Allocator, legacy: bool) ![]const u8 {
+        var out: Io.Writer.Allocating = .init(arena);
+        const w: image.tar.Writer = .{ .out = &out.writer };
+        if (legacy) {
+            const config_name = try std.fmt.allocPrint(arena, "{s}.json", .{(&image.oci.digestOf(img.config))[7..]});
+            try w.add(.{ .name = config_name }, img.config);
+            try w.add(.{ .name = "l1/layer.tar" }, img.layers[0]);
+            try w.add(.{ .name = "l2/layer.tar" }, img.layers[1]);
+            try w.add(.{ .name = "manifest.json" }, try std.fmt.allocPrint(arena,
+                \\[{{"Config":"other.json","RepoTags":["other:1"],"Layers":[]}},
+                \\{{"Config":"{s}","RepoTags":["test:v1"],"Layers":["l1/layer.tar","l2/layer.tar"]}}]
+            , .{config_name}));
+        } else {
+            for (img.files.items) |f| try w.add(.{ .name = try std.fmt.allocPrint(arena, "./{s}", .{f[0]}) }, f[1]);
+        }
+        try w.finish();
+        return out.written();
+    }
+};
+
+test "OCI layouts and docker archives" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = struct {
+        fn f(a: std.mem.Allocator, b: []const u8, name: []const u8) ![:0]u8 {
+            return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ b, name }, 0);
+        }
+    }.f;
+    const img = try TestImage.build(arena);
+    try tmp.dir.createDirPath(io, "layout");
+    var layout = try tmp.dir.openDir(io, "layout", .{});
+    try img.writeDir(io, layout);
+    layout.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "oci.tar", .data = try img.archive(arena, false) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "legacy.tar", .data = try img.archive(arena, true) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Image", .data = "kernel" });
+    var log_buffer: [8192]u8 = undefined;
+    var log: Io.Writer = .fixed(&log_buffer);
+
+    // The same files from each source.
+    for ([_][]const []const u8{
+        &.{ "--oci-layout", "layout", "--tag", "v1" },
+        &.{ "--docker-archive", "oci.tar" },
+        &.{ "--docker-archive", "legacy.tar", "--tag", "test:v1" },
+    }) |source| {
+        var args: std.ArrayList([:0]const u8) = .empty;
+        try args.appendSlice(arena, &.{ try arena.dupeZ(u8, source[0]), try path(arena, base, source[1]) });
+        for (source[2..]) |a| try args.append(arena, try arena.dupeZ(u8, a));
+        try args.appendSlice(arena, &.{ "--kernel", try path(arena, base, "Image"), "--out", try path(arena, base, "out") });
+        var o = try parseArgs(args.items);
+        o.cache = try path(arena, base, "cache");
+        log = .fixed(&log_buffer);
+        var t = try image.tree.Tree.init(arena);
+        const r = try ociTree(gpa, arena, io, o, &t, &log);
+        try std.testing.expectEqualStrings("/bin/hello", r.entrypoint[0]);
+        try std.testing.expectEqualStrings("world", r.cmd[0]);
+        try std.testing.expectEqual(1000, r.uid);
+        try std.testing.expectEqualStrings("/work", r.cwd);
+        try std.testing.expect(t.lookup("work") != null);
+        try std.testing.expect(t.lookup("bin/hello") != null);
+        try std.testing.expectEqual(null, t.lookup("gone"));
+        try std.testing.expectEqual(1, t.lookup("opq").?.children.items.len);
+        try std.testing.expectEqual(1000, t.lookup("opq/b").?.uid);
+        try std.testing.expectEqual(0o1777, t.lookup("tmp").?.mode);
+        try std.testing.expectEqualStrings("wasm-vm\n", t.lookup("etc/hostname").?.data.bytes);
+    }
+    try std.testing.expectError(error.TagNotFound, image.oci.fromLayout(arena, io, .openDir(try path(arena, base, "layout")), "v2", .{}));
+    try std.testing.expectError(error.WrongPlatform, image.oci.fromLayout(arena, io, .openDir(try path(arena, base, "layout")), null, .{ .architecture = "amd64", .variant = "" }));
+
+    // The whole image: vm.json and the initramfs's /container/.
+    const o = try parseArgs(&.{ "--oci-layout", try path(arena, base, "layout"), "--kernel", try path(arena, base, "Image"), "--out", try path(arena, base, "out"), "--cache", try path(arena, base, "cache"), "--cmd", "[\"x\",\"y\"]" });
+    log = .fixed(&log_buffer);
+    try run(gpa, io, o, &log);
+    const json = try tmp.dir.readFileAlloc(io, "out/vm.json", arena, .unlimited);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"initrd\":\"initrd\"") != null);
+    const gz = try tmp.dir.readFileAlloc(io, "out/initrd", arena, .unlimited);
+    var in: Io.Reader = .fixed(gz);
+    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+    var decompress: std.compress.flate.Decompress = .init(&in, .gzip, window);
+    const cpio = try decompress.reader.allocRemaining(arena, .unlimited);
+    for ([_][]const u8{ "container/entrypoint", "/bin/hello\x00", "container/cmd", "x\x00y\x00", "GREETING=hi\x00", "PATH=/bin\x00", "HOME=/home/app\x00", "container/cwd", "/work", "1000 1000\n" }) |want| {
+        if (std.mem.indexOf(u8, cpio, want) == null) {
+            std.debug.print("not in the initramfs: {s}\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
 }

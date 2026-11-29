@@ -25,6 +25,32 @@ zig-out/bin/wasm-vm serve --image img/
 (`--size`/`--free` set the filesystem's size, `--raw` also writes it as a plain file, e.g. for
 `e2fsck`; `wasm-vm image` alone lists the options.)
 
+Or boot an OCI (Docker) image. The CLI pulls it ahead of time, since registries don't allow the
+browser to fetch from them (no CORS):
+```sh
+zig-out/bin/wasm-vm image --oci alpine:latest --kernel vmlinuz-virt \
+    --modules modloop/modules/6.18.60-0-virt --out img/
+zig-out/bin/wasm-vm serve --image img/
+```
+- Sources: `--oci <ref>` pulls from a registry (`alpine`, `debian:trixie-slim`,
+  `ghcr.io/owner/repo:tag`, `name@sha256:...`; Docker Hub if no registry is named) over HTTPS
+  with an anonymous token, or with `--auth user:password` / `$WASM_VM_REGISTRY_AUTH` (never
+  printed). `--oci-layout <dir>` reads an OCI image layout and `--docker-archive <file.tar>` a
+  `docker save` archive (`--tag` picks an image if there are several).
+- It picks the `linux/arm64/v8` image from a multi-platform index (`--platform`), checks every
+  digest, keeps blobs and decompressed layers (gzip or zstd) in `--cache` (default
+  `~/.cache/wasm-vm`), and stacks the layers as a container runtime does (whiteouts, opaque
+  directories, owners, modes, hard and symbolic links, device nodes; extended attributes such as
+  file capabilities are not kept).
+- An image has no kernel or init system: it gets `--kernel`, and the initramfs's `/init` stays
+  PID 1. It mounts `/proc`, `/sys`, `/dev/pts`, `/dev/shm` and `/tmp`, sets the hostname
+  (`--hostname`, default `wasm-vm`), and runs the image's Entrypoint and Cmd with its Env,
+  WorkingDir and User on the console as the controlling terminal (so a shell has job control and
+  Ctrl-C). When the command exits, it says with what status and powers the VM off.
+- `--shell` runs `/bin/sh` instead, `--entrypoint` and `--cmd` replace the image's (a JSON array,
+  or a string for `/bin/sh -c`), and words after `--` on the kernel command line
+  (`?append=console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw -- ls -l /`) replace the Cmd at boot.
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
