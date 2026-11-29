@@ -375,6 +375,10 @@ pub const Machine = struct {
     /// Check mode: the counters ignore the host's clock and follow the instruction counts
     /// (dev/timer.zig `syncVirtual`), on both machines.
     virtual_time: bool,
+    /// The highest counter value any vCPU has read (`readCounter`), under its lock (wasm32
+    /// has no 64-bit atomics in Zig).
+    counter_floor: u64,
+    counter_lock: smp.Lock,
     /// Check mode: what this machine's vCPU did last (interrupts and interpreted accesses;
     /// vm/check.zig records the steps).
     trace: ?*Trace,
@@ -409,6 +413,8 @@ pub const Machine = struct {
         m.psci = false;
         m.pair_lock = .{};
         m.virtual_time = false;
+        m.counter_floor = 0;
+        m.counter_lock = .{};
         m.trace = null;
         m.resetCpus();
     }
@@ -538,6 +544,27 @@ pub const Machine = struct {
     pub fn syncTime(m: *Machine, cpu: Vcpu, now: u64) void {
         if (m.virtual_time) timer.syncVirtual(cpu.state) else timer.sync(cpu.state, now);
         m.updateTimers(cpu);
+    }
+
+    /// Before an MRS of the counter (or of a TimerValue, which is relative to it): keeps the
+    /// counter consistent across vCPUs. Each vCPU extrapolates its own counter between syncs
+    /// (dev/timer.zig), so one can run a little ahead of another, and a thread that moves to
+    /// the other would see time go backwards (Linux's vDSO turns that into a jump of years).
+    /// So no vCPU reads a value lower than one any vCPU has read before: a vCPU that is behind
+    /// moves its counter up to the highest value read so far. With one vCPU (check mode) the
+    /// counter is never behind its own reads, so nothing changes.
+    pub fn readCounter(m: *Machine, cpu: Vcpu) void {
+        if (m.n_cpus == 1) return;
+        const s = cpu.state;
+        const now = timer.count(s);
+        m.counter_lock.acquire();
+        const floor = m.counter_floor;
+        m.counter_floor = @max(floor, now);
+        m.counter_lock.release();
+        if (floor > now) {
+            timer.advance(s, floor);
+            m.updateTimers(cpu);
+        }
     }
 
     /// Sets the vCPU's timer interrupt lines from the timers' state and computes the next
@@ -1480,4 +1507,28 @@ test "run stops at the budget, at bus errors and at exception loops" {
     // Falling off the end of RAM.
     t.state.pc = ram_base + 4096;
     try std.testing.expectEqual(Stop{ .bus_error = .{ .pc = ram_base + 4096, .addr = ram_base + 4096 } }, t.run(10));
+}
+
+test "no vCPU reads the counter lower than another has read it" {
+    const gpa = std.testing.allocator;
+    const t = try TestMachine.createSmp(gpa, 1 << 20, 2);
+    defer t.destroy(gpa);
+    const a = t.vcpu();
+    const b = t.others[0].vcpu();
+    timer.sync(a.state, 1000);
+    timer.sync(b.state, 1000);
+    // vCPU 0 runs ahead of its sync (extrapolated: 0.625 ticks per instruction at first).
+    a.state.insns += 1600;
+    t.machine.readCounter(a);
+    try std.testing.expectEqual(2000, timer.count(a.state));
+    try std.testing.expectEqual(1000, timer.count(b.state));
+    // vCPU 1 reads after it: not lower, and its counter goes on from there.
+    t.machine.readCounter(b);
+    try std.testing.expectEqual(2000, timer.count(b.state));
+    b.state.insns += 160;
+    try std.testing.expectEqual(2100, timer.count(b.state));
+    // vCPU 0 is behind now: it moves up too.
+    t.machine.readCounter(b);
+    t.machine.readCounter(a);
+    try std.testing.expectEqual(2100, timer.count(a.state));
 }

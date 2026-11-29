@@ -358,6 +358,10 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
                 return trap(s, i);
             }
             if (i.l) {
+                switch (e) {
+                    timer.cntpct, timer.cntvct, timer.cntp_tval, timer.cntv_tval => m.readCounter(cpu),
+                    else => {},
+                }
                 const v = sysreg.read(s, e, info) catch return undo(s, pc, undefinedInstruction);
                 if (i.rt != 31) s.regs[i.rt] = v;
             } else {
