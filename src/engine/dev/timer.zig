@@ -99,6 +99,15 @@ pub fn sync(s: *State, now: u64) void {
     t.idled = 0;
 }
 
+/// Moves the counter forward to `to` (vm/machine.zig `readCounter`: another vCPU has read
+/// `to` already). The rate measurement goes on from the last sync.
+pub fn advance(s: *State, to: u64) void {
+    const t = &s.timer;
+    std.debug.assert(to >= count(s));
+    t.base = to;
+    t.base_insns = s.insns;
+}
+
 /// Check mode's clock (vm/check.zig), instead of `sync`: the counter follows the instruction
 /// count alone, at the rate it has (the initial one after a reset), and after a WFI it skips
 /// ahead to the next timer, as if the vCPU had slept until then. So the counter, and with it
