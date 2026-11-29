@@ -1,7 +1,7 @@
 //! A file tree to put on a disk image: directories, regular files (their contents in memory or in
 //! a host file), symlinks, device nodes, FIFOs and sockets, with permissions, owners and times.
 //! Hard links are entries that share a node. `fromDir` reads one from a host directory; the OCI
-//! builder of a later stage fills one from image layers.
+//! builder (image/oci.zig) fills one from image layers.
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,6 +13,8 @@ pub const Data = union(enum) {
     bytes: []const u8,
     /// A host file (relative to the working directory, or absolute) of `Node.size` bytes.
     path: []const u8,
+    /// `Node.size` bytes at `offset` in a host file (a file in an uncompressed tar archive).
+    range: struct { path: []const u8, offset: u64 },
 };
 
 pub const Node = struct {

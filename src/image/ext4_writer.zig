@@ -139,14 +139,24 @@ pub fn writeRaw(img: *const Image, io: Io, file: Io.File, buffer: []u8) !void {
 fn readData(io: Io, n: *const Node, at: u64, dst: []u8) Error!void {
     switch (n.data) {
         .bytes => |b| @memcpy(dst, b[@intCast(at)..][0..dst.len]),
-        .path => |path| {
+        .path, .range => {
+            const path, const base = source(n);
             const f = try Io.Dir.cwd().openFile(io, path, .{});
             defer f.close(io);
-            const got = try f.readPositionalAll(io, dst, at);
+            const got = try f.readPositionalAll(io, dst, base + at);
             // A file that shrank since it was read: zeros.
             @memset(dst[got..], 0);
         },
     }
+}
+
+/// The host file of a node's data and where in it the data starts.
+fn source(n: *const Node) struct { []const u8, u64 } {
+    return switch (n.data) {
+        .path => |path| .{ path, 0 },
+        .range => |r| .{ r.path, r.offset },
+        .bytes => unreachable,
+    };
 }
 
 /// The layout under construction.
@@ -582,7 +592,7 @@ fn dataRuns(arena: std.mem.Allocator, io: Io, n: *const Node) Error![]const Run 
     var runs: std.ArrayList(Run) = .empty;
     var buffer: [16 * block_size]u8 = undefined;
     var file: ?Io.File = switch (n.data) {
-        .path => |path| try Io.Dir.cwd().openFile(io, path, .{}),
+        .path, .range => try Io.Dir.cwd().openFile(io, source(n)[0], .{}),
         .bytes => null,
     };
     defer if (file) |f| f.close(io);
@@ -593,8 +603,8 @@ fn dataRuns(arena: std.mem.Allocator, io: Io, n: *const Node) Error![]const Run 
         const dst = buffer[0..want];
         switch (n.data) {
             .bytes => |bytes| @memcpy(dst, bytes[@intCast(b * block_size)..][0..want]),
-            .path => {
-                const got = try file.?.readPositionalAll(io, dst, b * block_size);
+            .path, .range => {
+                const got = try file.?.readPositionalAll(io, dst, source(n)[1] + b * block_size);
                 @memset(dst[got..], 0);
             },
         }

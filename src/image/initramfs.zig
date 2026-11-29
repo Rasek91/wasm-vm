@@ -101,9 +101,16 @@ pub const Cpio = struct {
     }
 };
 
+/// A file to add to the initramfs (its directory is made, 0755).
+pub const File = struct {
+    name: []const u8,
+    data: []const u8,
+    mode: u32 = 0o644,
+};
+
 /// The gzipped initramfs: /init and the modules (with their dependencies) from `modules_dir`
-/// (a /lib/modules/<version> directory), or none.
-pub fn build(gpa: std.mem.Allocator, io: Io, init_elf: []const u8, modules_dir: ?Io.Dir, wanted: []const []const u8) ![]u8 {
+/// (a /lib/modules/<version> directory), or none, and `files` (/container/ for an OCI image).
+pub fn build(gpa: std.mem.Allocator, io: Io, init_elf: []const u8, modules_dir: ?Io.Dir, wanted: []const []const u8, files: []const File) ![]u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -127,6 +134,13 @@ pub fn build(gpa: std.mem.Allocator, io: Io, init_elf: []const u8, modules_dir: 
             try order.print(arena, "{s}\n", .{name});
         }
         try cpio.add(arena, "modules/order", .file, 0o644, order.items, .{ 0, 0 });
+    }
+    var dirs: std.StringHashMapUnmanaged(void) = .empty;
+    for (files) |f| {
+        if (std.fs.path.dirname(f.name)) |dir| if (!(try dirs.getOrPut(arena, dir)).found_existing) {
+            try cpio.add(arena, dir, .dir, 0o755, "", .{ 0, 0 });
+        };
+        try cpio.add(arena, f.name, .file, f.mode, f.data, .{ 0, 0 });
     }
     try cpio.add(arena, "init", .file, 0o755, init_elf, .{ 0, 0 });
     const archive = try cpio.finish(arena);
@@ -196,7 +210,10 @@ test build {
         try compress.finish();
         try tmp.dir.writeFile(io, .{ .sub_path = "kernel/y.ko.gz", .data = out.written() });
     }
-    const gz = try build(gpa, io, "ELF", tmp.dir, &.{"x"});
+    const gz = try build(gpa, io, "ELF", tmp.dir, &.{"x"}, &.{
+        .{ .name = "container/cmd", .data = "/bin/sh\x00" },
+        .{ .name = "container/ids", .data = "0 0\n" },
+    });
     defer gpa.free(gz);
     const archive = try gunzip(gpa, gz);
     defer gpa.free(archive);
@@ -227,7 +244,7 @@ test build {
         if (std.mem.eql(u8, name, "modules/order")) order = data;
         if (std.mem.eql(u8, name, "modules/y.ko")) y = data;
     }
-    try std.testing.expectEqualStrings("dev dev/console proc newroot modules modules/y.ko modules/x.ko modules/order init ", names.items);
+    try std.testing.expectEqualStrings("dev dev/console proc newroot modules modules/y.ko modules/x.ko modules/order container container/cmd container/ids init ", names.items);
     try std.testing.expectEqualStrings("y.ko\nx.ko\n", order);
     try std.testing.expectEqualStrings("module y", y);
 }
