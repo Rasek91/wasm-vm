@@ -8,6 +8,7 @@ pub const initramfs = @import("initramfs.zig");
 pub const tar = @import("tar.zig");
 pub const oci = @import("oci.zig");
 pub const registry = @import("registry.zig");
+pub const qcow2 = @import("qcow2.zig");
 
 test {
     _ = tree;
@@ -17,4 +18,5 @@ test {
     _ = tar;
     _ = oci;
     _ = registry;
+    _ = qcow2;
 }
