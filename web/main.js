@@ -26,13 +26,19 @@
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 1024 for a kernel, 512 for
 //                    a ?bare= program, which is short; 1 in check mode)
+//   #wisp=<url>&token=<token>&dns=<ip[:port]>
+//                    networking: a virtio-net card whose traffic goes through the Wisp server at
+//                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
+//                    the page's server. Without it the guest has no network card.
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
-// holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`);
+// holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
+// the network's state and counters, `net`);
 // when the guest stops (vCPU 0 stops, or any vCPU fails), `window.vmResult` holds the outcome
 // (for headless tests).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
+import { netOptions, WispSocket } from './net.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -58,6 +64,7 @@ const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
+let wisp = null;
 
 function status(text, error = false) {
   statusLine.textContent = `${build} · ${text}`;
@@ -67,6 +74,8 @@ function status(text, error = false) {
 function finish(result) {
   for (const w of workers) w.terminate();
   workers = [];
+  wisp?.stop();
+  wisp = null;
   window.vmResult = { done: true, output, ...result };
 }
 
@@ -145,13 +154,15 @@ async function main() {
   // A full disk's command line is the boot entry's, unless ?append= replaces it.
   const append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
 
-  const { pages, enginePages } = layout(ramPages, check, nCpus);
+  const network = netOptions(location.hash);
+  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, image };
+    timeOrigin: performance.timeOrigin, image,
+    network: network && { resolver: network.resolver, resolverPort: network.resolverPort } };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -167,10 +178,20 @@ async function main() {
   };
   let shown = 0;
   let disk = null; // vCPU 0's disk counters (disk.js)
+  // The network: the WebSocket's state (net.js WispSocket) and the engine's counters.
+  const net = network && { socket: { state: 'connecting' }, engine: null };
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
-      mips: totalMips(cpus), cpus, disk };
+      mips: totalMips(cpus), cpus, disk, net };
+  };
+  const netStatus = () => {
+    if (!net) return '';
+    const s = net.socket;
+    if (s.state !== 'open') return ` · net: ${s.state === 'closed' ? `${s.error}, retrying in ${s.retryMs / 1000} s` : 'connecting'}`;
+    const e = net.engine;
+    return ` · net: wisp ${s.protocol ? 'v2' : 'v1'}${e ? `, ${e.tcp} TCP, ${e.udp} UDP, ${(e.down / 1e6).toFixed(1)} MB in, ` +
+      `${(e.up / 1e6).toFixed(1)} MB out` : ''}`;
   };
   // Ends the run once the output is complete: another vCPU may not have posted what it took
   // before the stopping vCPU's last output yet (give it a second).
@@ -204,11 +225,29 @@ async function main() {
           `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
         break;
       case 'ready':
-        // vCPU 0 has set the machine up: start the others.
-        if (data.cpu === 0) for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
+        // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
+        if (data.cpu !== 0) break;
+        for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
+        if (network) {
+          wisp = new WispSocket(network, {
+            deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
+            onStatus: (s) => {
+              net.socket = s;
+              live();
+            },
+          });
+        }
+        break;
+      case 'net-send':
+        wisp?.send(data.packets);
+        break;
+      case 'net-failed':
+        wisp?.restart('the Wisp server broke the protocol');
         break;
       case 'running': {
         if (data.disk) disk = data.disk;
+        if (data.net && net) net.engine = data.net;
+        if (wisp && net) net.socket = { ...net.socket, ...wisp.counters };
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
           stats: data.stats };
         live();
@@ -218,7 +257,8 @@ async function main() {
         const c = cpus[0];
         status(`running · ${total.toLocaleString()} instructions · ${totalMips(cpus).toLocaleString()} MIPS` +
           ` · ${(c.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * c.idleMs) / Math.max(c.wallMs, 1))}% idle` +
-          (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : ''));
+          (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : '') +
+          netStatus());
         break;
       }
       case 'stopped': {

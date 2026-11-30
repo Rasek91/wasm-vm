@@ -9,21 +9,27 @@ import { Jit } from './jit.js';
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
-  'no_disk']; // main.zig Status
+  'no_disk', 'no_slot']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
   'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links']; // main.zig vm_stat
+const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'framesOut', 'bytesIn', 'bytesOut', 'dropped',
+  'tcpOpened', 'udpOpened', 'up', 'down', 'held']; // main.zig vm_net_stat
+const WISP_STATES = ['none', 'handshake', 'ready'];
+const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
 
-// The engine's part of the memory: its data, stack and code maps (32 MiB), and per vCPU its state,
-// block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB). vm_init fails if it outgrows this.
+// The engine's part of the memory: its data, stack and code maps (32 MiB), per vCPU its state,
+// block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), and with a network card its stack
+// (main.zig net_heap_bytes, 24 MiB). vm_init and vm_net_attach fail if they outgrow this.
 const ENGINE_BASE_PAGES = 512;
 const ENGINE_CPU_PAGES = 512;
+const ENGINE_NET_PAGES = 384;
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
 // reference interpreter's copy of it.
-export function layout(ramPages, check, nCpus = 1) {
-  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES;
+export function layout(ramPages, check, nCpus = 1, net = false) {
+  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0);
   return { enginePages, ramPages, pages: enginePages + ramPages * (check ? 2 : 1) };
 }
 
@@ -149,6 +155,51 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       const len = vm.vm_loader_text_len();
       const text = new TextDecoder().decode(new Uint8Array(memory.buffer, vm.vm_loader_text() >>> 0, len).slice());
       return { status: STATUS[status] ?? `status ${status}`, text };
+    },
+
+    // Gives the machine its network card (virtio-net in the next virtio-mmio slot, before boot),
+    // with DNS going to `resolver` ('a.b.c.d') port `port`. net.js's NetHost drives it.
+    attachNet(resolver, port) {
+      const ip = resolver.split('.').reduce((v, o) => v * 256 + Number(o), 0);
+      expect('vm_net_attach', vm.vm_net_attach(ip, port));
+    },
+
+    // The WebSocket to the Wisp server opened / closed.
+    netOpen: () => vm.vm_net_open(),
+    netClose: () => vm.vm_net_close(),
+
+    // Hands a message from the Wisp server to the stack: 'accepted', 'held' (offer it again later)
+    // or 'failed' (the server broke the protocol).
+    netInput(bytes) {
+      const capacity = vm.vm_net_input_capacity() >>> 0;
+      if (bytes.length > capacity) return 'failed';
+      new Uint8Array(memory.buffer, vm.vm_net_input_buffer() >>> 0, bytes.length).set(bytes);
+      return NET_FEED[vm.vm_net_input(bytes.length)] ?? 'failed';
+    },
+
+    // Moves frames between the card and the stack, runs its timers; returns the outbox's bytes.
+    netPoll: (nowMs) => vm.vm_net_poll(nowMs) >>> 0,
+
+    // The Wisp messages to send (ArrayBuffers, copied out of the shared memory), taken out of the
+    // outbox of `len` bytes (netPoll's result).
+    netOutput(len) {
+      const base = vm.vm_net_output() >>> 0;
+      const view = new DataView(memory.buffer, base, len);
+      const packets = [];
+      for (let at = 0; at + 4 <= len;) {
+        const n = view.getUint32(at, true);
+        const copy = new Uint8Array(n);
+        copy.set(new Uint8Array(memory.buffer, base + at + 4, n));
+        packets.push(copy.buffer);
+        at += 4 + n;
+      }
+      vm.vm_net_output_done();
+      return packets;
+    },
+
+    netStats() {
+      const s = Object.fromEntries(NET_STATS.map((name, i) => [name, Number(vm.vm_net_stat(i))]));
+      return { ...s, wisp: WISP_STATES[s.wisp] ?? s.wisp };
     },
 
     // The real-time clock: the epoch time (seconds) when the counter was zero.

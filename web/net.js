@@ -1,0 +1,198 @@
+// The guest's network: its virtio-net card and the engine's user-space TCP/IP stack and NAT
+// (engine/net/nat.zig) on vCPU 0's worker, and one WebSocket to a Wisp server (`wasm-vm wisp`) on
+// the main thread. Each TCP connection and UDP flow of the guest is a Wisp stream over it.
+//
+// The page gets the server from its URL's fragment (it stays in the browser: never sent to the
+// page's own server):
+//   #wisp=<ws:// or wss:// URL>&token=<token>&dns=<ip[:port]>
+// - wisp: the Wisp server's WebSocket URL (percent-encode it if it has a '&' or '#' itself).
+// - token: the server's token (16-256 characters of A-Za-z0-9._~-). It goes as the WebSocket
+//   subprotocol `wisp-token.<token>` next to `wisp-v2`, which is what a browser can send; a URL
+//   with ?token= works too.
+// - dns: where the guest's DNS requests (to 10.0.2.3) go, default 1.1.1.1:53.
+// Without #wisp= the guest has no network card.
+//
+// Main thread (WispSocket): the WebSocket, reconnecting with a growing delay after it closes; its
+// messages go to vCPU 0's worker as they come, and what the engine sends comes back from it.
+// vCPU 0's worker (NetHost): feeds the messages to the engine and polls it after every slice:
+// frames between the card and the stack, timers, and the outbox to send. The Wisp server has no
+// flow control towards the client, so a DATA packet that a connection has no room for yet (the
+// guest is slower than the remote) is held here with the stream's packets after it, and offered
+// again after the next polls.
+
+const DATA = 0x02;
+const CLOSE = 0x04;
+const MIN_RETRY_MS = 1000;
+const MAX_RETRY_MS = 30_000;
+
+// The page's network options from its URL fragment, or null without #wisp=.
+export function netOptions(hash) {
+  const params = new URLSearchParams(hash.replace(/^#/, ''));
+  const url = params.get('wisp');
+  if (!url) return null;
+  if (!/^wss?:\/\//.test(url)) throw new Error(`#wisp= must be a ws:// or wss:// URL, not ${url}`);
+  const [ip, port = '53'] = (params.get('dns') ?? '1.1.1.1:53').split(':');
+  const octets = ip.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((o) => !(o >= 0 && o <= 255 && o % 1 === 0)) || !(Number(port) > 0 && Number(port) < 65536)) {
+    throw new Error(`#dns= must be an IPv4 address and optionally a port, not ${params.get('dns')}`);
+  }
+  return { url, token: params.get('token'), resolver: ip, resolverPort: Number(port) };
+}
+
+// The WebSocket on the main thread. `deliver(message)` posts to vCPU 0's worker; `onStatus(state)`
+// gets { state: 'connecting' | 'open' | 'closed', protocol, error, retryMs, ... } on every change.
+export class WispSocket {
+  constructor({ url, token }, { deliver, onStatus }) {
+    Object.assign(this, { url, token, deliver, onStatus });
+    this.ws = null;
+    this.open = false;
+    this.failures = 0;
+    this.stopped = false;
+    this.counters = { opened: 0, messagesIn: 0, messagesOut: 0, bytesIn: 0, bytesOut: 0 };
+    this.connect();
+  }
+
+  // Wisp v2 with the token as a subprotocol; after two failures in a row, every other attempt
+  // as a v1 client (no subprotocol, the token in the URL), for servers that refuse subprotocols.
+  connect() {
+    const v1 = this.failures >= 2 && this.failures % 2 === 0;
+    let url = this.url;
+    const protocols = v1 ? [] : ['wisp-v2'];
+    if (this.token) {
+      if (v1) url += `${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(this.token)}`;
+      else protocols.push(`wisp-token.${this.token}`);
+    }
+    let ws;
+    try {
+      ws = new WebSocket(url, protocols);
+    } catch (e) {
+      return this.closed({ code: 0, reason: e.message });
+    }
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    this.status({ state: 'connecting' });
+    ws.onopen = () => {
+      this.failures = 0;
+      this.open = true;
+      this.counters.opened++;
+      console.info(`wisp: connected to ${this.url} (${ws.protocol || 'no subprotocol: wisp v1'})`);
+      this.status({ state: 'open', protocol: ws.protocol });
+      this.deliver({ type: 'net-open', protocol: ws.protocol });
+    };
+    ws.onmessage = ({ data }) => {
+      if (!(data instanceof ArrayBuffer)) return;
+      this.counters.messagesIn++;
+      this.counters.bytesIn += data.byteLength;
+      this.deliver({ type: 'net-message', bytes: data }, [data]);
+    };
+    ws.onerror = () => console.warn(`wisp: WebSocket error on ${this.url}`);
+    ws.onclose = (e) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      if (this.open) {
+        this.open = false;
+        this.deliver({ type: 'net-close' });
+      }
+      this.closed(e);
+    };
+  }
+
+  closed({ code, reason }) {
+    this.failures++;
+    if (this.stopped) return;
+    const retryMs = Math.min(MIN_RETRY_MS * 2 ** Math.min(this.failures - 1, 5), MAX_RETRY_MS);
+    const error = `closed (${code}${reason ? `: ${reason}` : ''})`;
+    console.warn(`wisp: ${this.url} ${error}, reconnecting in ${retryMs / 1000} s`);
+    this.status({ state: 'closed', error, retryMs });
+    this.timer = setTimeout(() => this.connect(), retryMs);
+  }
+
+  status(s) {
+    this.onStatus({ ...s, url: this.url, failures: this.failures, ...this.counters });
+  }
+
+  // Sends the engine's packets (ArrayBuffers).
+  send(packets) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    for (const p of packets) {
+      this.ws.send(p);
+      this.counters.messagesOut++;
+      this.counters.bytesOut += p.byteLength;
+    }
+  }
+
+  // The engine found the server breaking the protocol: start over with a new connection.
+  restart(why) {
+    console.warn(`wisp: ${why}: reconnecting`);
+    this.ws?.close(4000, why);
+  }
+
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.ws?.close();
+  }
+}
+
+// vCPU 0's worker: the engine's end. `post(message, transfer)` posts to the main thread.
+export class NetHost {
+  constructor(vm, { resolver, resolverPort }, post) {
+    Object.assign(this, { vm, post });
+    this.held = new Map(); // stream id -> [message, ...]
+    this.heldCount = 0;
+    vm.attachNet(resolver, resolverPort);
+  }
+
+  // A message from the main thread ('net-open', 'net-message', 'net-close').
+  handle(data) {
+    switch (data.type) {
+      case 'net-open':
+        this.held.clear();
+        this.vm.netOpen();
+        break;
+      case 'net-close':
+        this.held.clear();
+        this.vm.netClose();
+        break;
+      case 'net-message':
+        this.input(new Uint8Array(data.bytes));
+        break;
+    }
+    this.poll();
+  }
+
+  input(bytes) {
+    const id = bytes.length >= 5 ? new DataView(bytes.buffer, bytes.byteOffset, 5).getUint32(1, true) : 0;
+    const queued = this.held.get(id);
+    // Behind a held packet of its stream: DATA and CLOSE wait their turn (CONTINUE needn't).
+    if (queued && (bytes[0] === DATA || bytes[0] === CLOSE)) {
+      queued.push(bytes);
+      return;
+    }
+    const r = this.vm.netInput(bytes);
+    if (r === 'held') this.held.set(id, [bytes]);
+    else if (r === 'failed') this.post({ type: 'net-failed' });
+  }
+
+  // After every slice: the engine's work, the held packets that fit now, and the outbox.
+  poll() {
+    let pending = this.vm.netPoll(performance.now());
+    if (this.held.size > 0) {
+      for (const [id, queue] of this.held) {
+        while (queue.length > 0 && this.vm.netInput(queue[0]) !== 'held') queue.shift();
+        if (queue.length === 0) this.held.delete(id);
+      }
+      pending = this.vm.netPoll(performance.now());
+    }
+    if (pending > 0) {
+      const packets = this.vm.netOutput(pending);
+      this.post({ type: 'net-send', packets }, packets);
+    }
+  }
+
+  stats() {
+    let held = 0;
+    for (const q of this.held.values()) held += q.length;
+    return { ...this.vm.netStats(), heldNow: held };
+  }
+}
