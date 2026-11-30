@@ -1,0 +1,449 @@
+//! Wisp packets (https://github.com/MercuryWorkshop/wisp-protocol, v1.2 and v2.1): many TCP/UDP
+//! streams over one WebSocket, one packet per binary message. Pure encode/decode and the
+//! CONTINUE flow-control accounting of both sides, no I/O and no allocation, shared by the
+//! native server and the engine's client.
+//!
+//! Every packet is a type byte, a little-endian u32 stream id and a payload. Stream 0 is the
+//! connection itself: the server's initial CONTINUE (and in v2 the INFO handshake before it).
+
+const std = @import("std");
+
+/// Type + stream id.
+pub const header_len = 5;
+
+pub const PacketType = enum(u8) {
+    connect = 0x01,
+    data = 0x02,
+    @"continue" = 0x03,
+    close = 0x04,
+    /// v2 only: the handshake on stream 0.
+    info = 0x05,
+    _,
+};
+
+pub const StreamType = enum(u8) {
+    tcp = 0x01,
+    udp = 0x02,
+    _,
+};
+
+pub const CloseReason = enum(u8) {
+    unknown = 0x01,
+    /// A clean close, like a TCP FIN or a client that is done with the stream.
+    voluntary = 0x02,
+    network_error = 0x03,
+    /// v2 handshake only.
+    incompatible_extensions = 0x04,
+    /// Server only: a malformed CONNECT (bad type, port 0, bad hostname) or an unsupported type.
+    invalid_info = 0x41,
+    /// Server only: the hostname doesn't resolve, or no route to it.
+    unreachable_host = 0x42,
+    connect_timeout = 0x43,
+    connection_refused = 0x44,
+    /// Server only: the stream was idle too long.
+    data_timeout = 0x47,
+    /// Server only: the egress policy forbids the destination.
+    blocked = 0x48,
+    /// Server only: a limit was hit (streams per connection, flow-control overrun).
+    throttled = 0x49,
+    /// Client only.
+    client_error = 0x81,
+    auth_invalid_password = 0xc0,
+    auth_invalid_signature = 0xc1,
+    auth_required = 0xc2,
+    _,
+};
+
+/// v2 protocol extension ids (in INFO packets).
+pub const ExtensionId = enum(u8) {
+    udp = 0x01,
+    password_auth = 0x02,
+    key_auth = 0x03,
+    motd = 0x04,
+    /// The server sends a CONTINUE on a stream once its socket is connected.
+    stream_confirmation = 0x05,
+    _,
+};
+
+pub const Connect = struct {
+    stream_type: StreamType,
+    port: u16,
+    /// UTF-8, not NUL-terminated: a DNS name or an IP literal.
+    hostname: []const u8,
+};
+
+pub const Info = struct {
+    major: u8,
+    minor: u8,
+    /// Extension records, see `ExtensionIterator`.
+    extensions: []const u8,
+};
+
+pub const Payload = union(enum) {
+    connect: Connect,
+    data: []const u8,
+    /// How many more DATA packets the server can buffer for the stream (TCP only).
+    @"continue": u32,
+    close: CloseReason,
+    info: Info,
+};
+
+/// A decoded packet. Its slices point into the bytes it was decoded from.
+pub const Packet = struct {
+    stream_id: u32,
+    payload: Payload,
+
+    pub fn packetType(p: Packet) PacketType {
+        return switch (p.payload) {
+            .connect => .connect,
+            .data => .data,
+            .@"continue" => .@"continue",
+            .close => .close,
+            .info => .info,
+        };
+    }
+
+    /// The encoded length of the packet.
+    pub fn len(p: Packet) usize {
+        return header_len + switch (p.payload) {
+            .connect => |c| 3 + c.hostname.len,
+            .data => |d| d.len,
+            .@"continue" => 4,
+            .close => 1,
+            .info => |i| 2 + i.extensions.len,
+        };
+    }
+
+    /// Encodes the packet into the front of `buffer`.
+    pub fn encode(p: Packet, buffer: []u8) error{NoSpaceLeft}![]u8 {
+        const n = p.len();
+        if (buffer.len < n) return error.NoSpaceLeft;
+        buffer[0..header_len].* = header(p.packetType(), p.stream_id);
+        const body = buffer[header_len..n];
+        switch (p.payload) {
+            .connect => |c| {
+                body[0] = @intFromEnum(c.stream_type);
+                std.mem.writeInt(u16, body[1..3], c.port, .little);
+                @memcpy(body[3..], c.hostname);
+            },
+            .data => |d| @memcpy(body, d),
+            .@"continue" => |remaining| std.mem.writeInt(u32, body[0..4], remaining, .little),
+            .close => |reason| body[0] = @intFromEnum(reason),
+            .info => |i| {
+                body[0] = i.major;
+                body[1] = i.minor;
+                @memcpy(body[2..], i.extensions);
+            },
+        }
+        return buffer[0..n];
+    }
+};
+
+/// The 5-byte header alone, so DATA payloads can be sent without copying them.
+pub fn header(packet_type: PacketType, stream_id: u32) [header_len]u8 {
+    var h: [header_len]u8 = undefined;
+    h[0] = @intFromEnum(packet_type);
+    std.mem.writeInt(u32, h[1..5], stream_id, .little);
+    return h;
+}
+
+pub const DecodeError = error{
+    /// Shorter than the header or than its type's fixed fields.
+    Truncated,
+    UnknownType,
+};
+
+/// Decodes one packet (one whole WebSocket message). Bytes after a fixed-size payload (CONTINUE,
+/// CLOSE) are ignored, so later protocol versions can extend them.
+pub fn decode(bytes: []const u8) DecodeError!Packet {
+    if (bytes.len < header_len) return error.Truncated;
+    const stream_id = std.mem.readInt(u32, bytes[1..5], .little);
+    const body = bytes[header_len..];
+    const payload: Payload = switch (@as(PacketType, @enumFromInt(bytes[0]))) {
+        .connect => connect: {
+            if (body.len < 3) return error.Truncated;
+            break :connect .{ .connect = .{
+                .stream_type = @enumFromInt(body[0]),
+                .port = std.mem.readInt(u16, body[1..3], .little),
+                .hostname = body[3..],
+            } };
+        },
+        .data => .{ .data = body },
+        .@"continue" => if (body.len < 4) return error.Truncated else .{
+            .@"continue" = std.mem.readInt(u32, body[0..4], .little),
+        },
+        .close => if (body.len < 1) return error.Truncated else .{ .close = @enumFromInt(body[0]) },
+        .info => if (body.len < 2) return error.Truncated else .{ .info = .{
+            .major = body[0],
+            .minor = body[1],
+            .extensions = body[2..],
+        } },
+        _ => return error.UnknownType,
+    };
+    return .{ .stream_id = stream_id, .payload = payload };
+}
+
+pub const Extension = struct {
+    id: ExtensionId,
+    payload: []const u8,
+};
+
+/// Walks the extension records of an INFO packet: an id byte, a little-endian u32 length and
+/// that many bytes of payload each.
+pub const ExtensionIterator = struct {
+    bytes: []const u8,
+
+    pub fn next(it: *ExtensionIterator) error{Truncated}!?Extension {
+        if (it.bytes.len == 0) return null;
+        if (it.bytes.len < 5) return error.Truncated;
+        const n = std.mem.readInt(u32, it.bytes[1..5], .little);
+        if (n > it.bytes.len - 5) return error.Truncated;
+        const ext: Extension = .{ .id = @enumFromInt(it.bytes[0]), .payload = it.bytes[5..][0..n] };
+        it.bytes = it.bytes[5 + n ..];
+        return ext;
+    }
+};
+
+/// Appends one extension record to `buffer` at `at`; returns the new end.
+pub fn putExtension(buffer: []u8, at: usize, id: ExtensionId, payload: []const u8) error{NoSpaceLeft}!usize {
+    if (buffer.len - at < 5 + payload.len) return error.NoSpaceLeft;
+    buffer[at] = @intFromEnum(id);
+    std.mem.writeInt(u32, buffer[at + 1 ..][0..4], @intCast(payload.len), .little);
+    @memcpy(buffer[at + 5 ..][0..payload.len], payload);
+    return at + 5 + payload.len;
+}
+
+/// The server's side of a TCP stream's flow control: the client may send only as many DATA
+/// packets as the last CONTINUE allowed, and the server buffers them until the destination takes
+/// them.
+///
+/// A CONTINUE *replaces* the client's allowance, so a grant sent while packets of the previous
+/// one are still in flight would let more arrive than the server has room for. The server
+/// therefore grants a new window only once the previous one is used up (the spec's "must"), and
+/// only once its buffer is at most half full, so windows stay large. `outstanding` counts the
+/// packets the client may still send; it reaches zero only when the client's allowance did, so
+/// a client that obeys the protocol never has more than `budget` packets buffered. The one
+/// exception is the stream-confirmation CONTINUE, sent at connect time whatever the allowance:
+/// packets in flight then can add up to another `budget`, so the hard limit is `2 * budget` and
+/// only a client that ignores the protocol hits it.
+pub const ServerWindow = struct {
+    /// The window size, sent in the initial CONTINUE on stream 0.
+    budget: u32,
+    /// DATA packets received but not yet handed to the destination.
+    queued: u32 = 0,
+    /// DATA packets the client may still send under the current window.
+    outstanding: u32,
+
+    pub fn init(budget: u32) ServerWindow {
+        std.debug.assert(budget > 0);
+        return .{ .budget = budget, .outstanding = budget };
+    }
+
+    /// The hard limit on buffered packets; more is a protocol violation.
+    pub fn limit(w: *const ServerWindow) u32 {
+        return 2 * w.budget;
+    }
+
+    /// A DATA packet arrived. `error.Overrun` means the client sent far more than allowed.
+    pub fn receive(w: *ServerWindow) error{Overrun}!void {
+        if (w.queued >= w.limit()) return error.Overrun;
+        w.queued += 1;
+        w.outstanding -|= 1;
+    }
+
+    /// A buffered packet went to the destination. Returns the value of a CONTINUE to send now,
+    /// if a new window is due.
+    pub fn drain(w: *ServerWindow) ?u32 {
+        std.debug.assert(w.queued > 0);
+        w.queued -= 1;
+        if (w.outstanding != 0 or w.queued > w.budget / 2) return null;
+        return w.grant();
+    }
+
+    /// Opens a new window now (the stream-confirmation CONTINUE) and returns its size.
+    pub fn grant(w: *ServerWindow) u32 {
+        w.outstanding = w.budget -| w.queued;
+        return w.outstanding;
+    }
+};
+
+/// The client's side of a TCP stream's flow control: how many DATA packets it may still send.
+pub const ClientWindow = struct {
+    remaining: u32,
+
+    /// A stream starts with the buffer size from the initial CONTINUE on stream 0.
+    pub fn init(buffer_size: u32) ClientWindow {
+        return .{ .remaining = buffer_size };
+    }
+
+    /// A CONTINUE arrived for the stream.
+    pub fn update(w: *ClientWindow, buffer_remaining: u32) void {
+        w.remaining = buffer_remaining;
+    }
+
+    /// Takes one packet's worth of allowance; false means wait for a CONTINUE.
+    pub fn take(w: *ClientWindow) bool {
+        if (w.remaining == 0) return false;
+        w.remaining -= 1;
+        return true;
+    }
+};
+
+const testing = std.testing;
+
+test "packets round-trip" {
+    var exts: [32]u8 = undefined;
+    var n = try putExtension(&exts, 0, .udp, "");
+    n = try putExtension(&exts, n, .motd, "hi");
+    const packets = [_]struct { Packet, []const u8 }{
+        .{
+            .{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = 80, .hostname = "example.com" } } },
+            "\x01\x01\x00\x00\x00\x01\x50\x00example.com",
+        },
+        .{
+            .{ .stream_id = 0x01020304, .payload = .{ .connect = .{ .stream_type = .udp, .port = 53, .hostname = "1.1.1.1" } } },
+            "\x01\x04\x03\x02\x01\x02\x35\x001.1.1.1",
+        },
+        .{ .{ .stream_id = 7, .payload = .{ .data = "GET / HTTP/1.0\r\n\r\n" } }, "\x02\x07\x00\x00\x00GET / HTTP/1.0\r\n\r\n" },
+        .{ .{ .stream_id = 7, .payload = .{ .data = "" } }, "\x02\x07\x00\x00\x00" },
+        .{ .{ .stream_id = 0, .payload = .{ .@"continue" = 128 } }, "\x03\x00\x00\x00\x00\x80\x00\x00\x00" },
+        .{ .{ .stream_id = 9, .payload = .{ .close = .blocked } }, "\x04\x09\x00\x00\x00\x48" },
+        .{ .{ .stream_id = 9, .payload = .{ .close = @enumFromInt(0x99) } }, "\x04\x09\x00\x00\x00\x99" },
+        .{
+            .{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } },
+            "\x05\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x00\x04\x02\x00\x00\x00hi",
+        },
+    };
+    var buffer: [64]u8 = undefined;
+    for (packets) |case| {
+        const bytes = try case[0].encode(&buffer);
+        try testing.expectEqualSlices(u8, case[1], bytes);
+        try testing.expectEqual(bytes.len, case[0].len());
+        try testing.expectEqualDeep(case[0], try decode(bytes));
+    }
+    try testing.expectEqualSlices(u8, "\x02\x07\x00\x00\x00", &header(.data, 7));
+    try testing.expectError(error.NoSpaceLeft, packets[0][0].encode(buffer[0..10]));
+}
+
+test "malformed packets" {
+    const cases = [_]struct { []const u8, DecodeError }{
+        .{ "", error.Truncated },
+        .{ "\x02\x01\x00\x00", error.Truncated },
+        .{ "\x01\x01\x00\x00\x00\x01\x50", error.Truncated },
+        .{ "\x03\x01\x00\x00\x00\x01\x00\x00", error.Truncated },
+        .{ "\x04\x01\x00\x00\x00", error.Truncated },
+        .{ "\x05\x00\x00\x00\x00\x02", error.Truncated },
+        .{ "\x00\x01\x00\x00\x00", error.UnknownType },
+        .{ "\x06\x01\x00\x00\x00", error.UnknownType },
+    };
+    for (cases) |case| try testing.expectError(case[1], decode(case[0]));
+    // Trailing bytes after fixed-size payloads are ignored; an unknown stream type decodes (the
+    // server answers it with CLOSE 0x41).
+    try testing.expectEqual(@as(u32, 5), (try decode("\x03\x01\x00\x00\x00\x05\x00\x00\x00\xff")).payload.@"continue");
+    try testing.expectEqual(@as(StreamType, @enumFromInt(3)), (try decode("\x01\x01\x00\x00\x00\x03\x50\x00x")).payload.connect.stream_type);
+}
+
+test "v1: the server's first packet is a CONTINUE on stream 0" {
+    var buffer: [16]u8 = undefined;
+    const bytes = try (Packet{ .stream_id = 0, .payload = .{ .@"continue" = 64 } }).encode(&buffer);
+    const p = try decode(bytes);
+    try testing.expectEqual(PacketType.@"continue", p.packetType());
+    try testing.expectEqual(0, p.stream_id);
+}
+
+test ExtensionIterator {
+    var buffer: [32]u8 = undefined;
+    var n = try putExtension(&buffer, 0, .udp, "");
+    n = try putExtension(&buffer, n, .password_auth, "\x01");
+    n = try putExtension(&buffer, n, @enumFromInt(0xee), "abc");
+    var it: ExtensionIterator = .{ .bytes = buffer[0..n] };
+    try testing.expectEqualDeep(Extension{ .id = .udp, .payload = "" }, (try it.next()).?);
+    try testing.expectEqualDeep(Extension{ .id = .password_auth, .payload = "\x01" }, (try it.next()).?);
+    try testing.expectEqualDeep(Extension{ .id = @enumFromInt(0xee), .payload = "abc" }, (try it.next()).?);
+    try testing.expectEqual(null, try it.next());
+
+    var short: ExtensionIterator = .{ .bytes = buffer[0 .. n - 1] };
+    _ = try short.next();
+    _ = try short.next();
+    try testing.expectError(error.Truncated, short.next());
+    var stub: ExtensionIterator = .{ .bytes = "\x01\x00\x00" };
+    try testing.expectError(error.Truncated, stub.next());
+    try testing.expectError(error.NoSpaceLeft, putExtension(&buffer, 30, .motd, "x"));
+}
+
+test "flow control: a client that obeys CONTINUE" {
+    var server: ServerWindow = .init(8);
+    var client: ClientWindow = .init(8);
+    // The client sends its whole window before the server drains anything.
+    while (client.take()) try server.receive();
+    try testing.expectEqual(8, server.queued);
+    try testing.expectEqual(0, server.outstanding);
+    // No new window while the buffer is more than half full...
+    for (0..3) |_| try testing.expectEqual(null, server.drain());
+    // ...then one as big as the free space.
+    const grant = server.drain().?;
+    try testing.expectEqual(4, server.queued);
+    try testing.expectEqual(4, grant);
+    client.update(grant);
+    try testing.expectEqual(4, server.outstanding);
+    // A partly used window gets no new CONTINUE: the old one is still in flight.
+    try testing.expect(client.take());
+    try server.receive();
+    for (0..5) |_| try testing.expectEqual(null, server.drain());
+    try testing.expectEqual(0, server.queued);
+    // Using it up gets a window as big as the free space on the next drain.
+    while (client.take()) try server.receive();
+    try testing.expectEqual(0, server.outstanding);
+    try testing.expectEqual(3, server.queued);
+    try testing.expectEqual(6, server.drain().?);
+}
+
+test "flow control: a slow destination bounds the buffer" {
+    // The destination takes one packet for every four the client wants to send: the buffer never
+    // exceeds the budget and the client waits for CONTINUE instead.
+    var server: ServerWindow = .init(16);
+    var client: ClientWindow = .init(16);
+    var in_flight: ?u32 = null;
+    var max_queued: u32 = 0;
+    for (0..10_000) |round| {
+        for (0..4) |_| if (client.take()) try server.receive();
+        max_queued = @max(max_queued, server.queued);
+        if (in_flight) |grant| {
+            client.update(grant);
+            in_flight = null;
+        }
+        if (round % 4 == 0 and server.queued > 0) {
+            if (server.drain()) |grant| in_flight = grant;
+        }
+    }
+    try testing.expect(max_queued <= 16);
+}
+
+test "flow control: the stream-confirmation CONTINUE races packets in flight" {
+    var server: ServerWindow = .init(8);
+    var client: ClientWindow = .init(8);
+    // The client sends 5 packets before the confirmation arrives; 2 of them reach the server
+    // before it confirms.
+    for (0..5) |_| try testing.expect(client.take());
+    try server.receive();
+    try server.receive();
+    const confirm = server.grant();
+    try testing.expectEqual(6, confirm);
+    client.update(confirm);
+    // The other 3 arrive, then the client's new window of 6: 11 buffered, under the hard limit.
+    for (0..3) |_| try server.receive();
+    while (client.take()) try server.receive();
+    try testing.expectEqual(11, server.queued);
+    try testing.expect(server.queued <= server.limit());
+    // Draining hands out a fresh window once the buffer is half empty.
+    var grant: ?u32 = null;
+    while (grant == null) grant = server.drain();
+    try testing.expectEqual(4, server.queued);
+    try testing.expectEqual(4, grant.?);
+}
+
+test "flow control: a client that ignores CONTINUE is cut off" {
+    var server: ServerWindow = .init(4);
+    for (0..8) |_| try server.receive();
+    try testing.expectError(error.Overrun, server.receive());
+}

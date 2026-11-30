@@ -3,6 +3,7 @@ const Io = std.Io;
 const build_options = @import("build_options");
 const serve = @import("serve.zig");
 const image = @import("image.zig");
+const wisp = @import("wisp.zig");
 
 const usage =
     \\usage: wasm-vm --version
@@ -10,8 +11,16 @@ const usage =
     \\                     [--kernel <file>] [--initrd <file>] [--image <dir>]
     \\       wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir> [...]
     \\       wasm-vm image --oci <ref> --kernel <file> --modules <dir> --out <dir> [...]
+    \\       wasm-vm wisp --token-file <file> [--addr <ip>] [--port <port>] [--path </wisp/>] [...]
     \\
 ;
+
+pub const std_options: std.Options = .{
+    // Every thread carries its signal stack in thread-local storage, which is zeroed when the
+    // thread starts. The default (256 KiB) made each of the `wisp` server's pool threads cost
+    // 256 KiB of memory; 64 KiB is still plenty for a crash's stack trace in a release build.
+    .signal_stack_size = 64 << 10,
+};
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -21,7 +30,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr_buffer: [256]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
 
-    const status: u8 = switch (try parse(args[1..], &stdout.interface, &stderr.interface)) {
+    const status: u8 = switch (try parse(init.arena.allocator(), args[1..], &stdout.interface, &stderr.interface)) {
         .exit => |status| status,
         .serve => |options| status: {
             try stderr.interface.flush();
@@ -40,6 +49,14 @@ pub fn main(init: std.process.Init) !u8 {
             };
             break :status 0;
         },
+        .wisp => |options| status: {
+            try stderr.interface.flush();
+            wisp.run(init.gpa, init.io, options) catch |err| {
+                try stderr.interface.print("wasm-vm wisp: {t}\n", .{err});
+                break :status 1;
+            };
+            break :status 0;
+        },
     };
     try stdout.interface.flush();
     try stderr.interface.flush();
@@ -51,9 +68,10 @@ const Command = union(enum) {
     exit: u8,
     serve: serve.Options,
     image: image.Options,
+    wisp: wisp.Options,
 };
 
-fn parse(args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) Io.Writer.Error!Command {
+fn parse(arena: std.mem.Allocator, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) error{ WriteFailed, OutOfMemory }!Command {
     if (args.len == 1 and std.mem.eql(u8, args[0], "--version")) {
         try stdout.print("wasm-vm {f}\n", .{build_options.version});
         return .{ .exit = 0 };
@@ -70,6 +88,13 @@ fn parse(args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) Io.
             return .{ .exit = 2 };
         }
     }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "wisp")) {
+        if (wisp.parseArgs(arena, args[1..])) |options| return .{ .wisp = options } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try stderr.writeAll(wisp.usage);
+            return .{ .exit = 2 };
+        }
+    }
     try stderr.writeAll(usage);
     return .{ .exit = 2 };
 }
@@ -77,15 +102,16 @@ fn parse(args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) Io.
 test {
     _ = serve;
     _ = image;
+    _ = wisp;
 }
 
 test parse {
     var out_buffer: [64]u8 = undefined;
-    var err_buffer: [1024]u8 = undefined;
+    var err_buffer: [4096]u8 = undefined;
 
     var out: Io.Writer = .fixed(&out_buffer);
     var err: Io.Writer = .fixed(&err_buffer);
-    try std.testing.expectEqual(Command{ .exit = 0 }, try parse(&.{"--version"}, &out, &err));
+    try std.testing.expectEqual(Command{ .exit = 0 }, try parse(std.testing.allocator, &.{"--version"}, &out, &err));
     try std.testing.expectEqualStrings(
         std.fmt.comptimePrint("wasm-vm {f}\n", .{build_options.version}),
         out.buffered(),
@@ -93,17 +119,26 @@ test parse {
 
     out = .fixed(&out_buffer);
     err = .fixed(&err_buffer);
-    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(&.{"--bogus"}, &out, &err));
+    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(std.testing.allocator, &.{"--bogus"}, &out, &err));
     try std.testing.expectEqualStrings(usage, err.buffered());
 
     err = .fixed(&err_buffer);
-    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(&.{}, &out, &err));
+    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(std.testing.allocator, &.{}, &out, &err));
 
     err = .fixed(&err_buffer);
-    const command = try parse(&.{ "serve", "--bare", "hello.elf" }, &out, &err);
+    const command = try parse(std.testing.allocator, &.{ "serve", "--bare", "hello.elf" }, &out, &err);
     try std.testing.expectEqualStrings("hello.elf", command.serve.bare.?);
     try std.testing.expectEqual(8080, command.serve.port);
 
-    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(&.{ "serve", "--port", "x" }, &out, &err));
+    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(std.testing.allocator, &.{ "serve", "--port", "x" }, &out, &err));
     try std.testing.expectEqualStrings(serve.usage, err.buffered());
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    err = .fixed(&err_buffer);
+    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(arena_state.allocator(), &.{"wisp"}, &out, &err));
+    try std.testing.expectEqualStrings(wisp.usage, err.buffered());
+    const wisp_command = try parse(arena_state.allocator(), &.{ "wisp", "--insecure-no-token", "--port", "9000" }, &out, &err);
+    try std.testing.expect(wisp_command.wisp.insecure_no_token);
+    try std.testing.expectEqual(9000, wisp_command.wisp.port);
 }

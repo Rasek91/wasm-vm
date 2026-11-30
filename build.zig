@@ -27,6 +27,12 @@ pub fn build(b: *std.Build) void {
 
     // Disk images (src/image/), for `wasm-vm image`, with the guest's /init built for aarch64 Linux.
     const image = b.createModule(.{ .root_source_file = b.path("src/image/root.zig") });
+    // WebSockets and the Wisp server, for `wasm-vm wisp`.
+    const websocket = b.createModule(.{ .root_source_file = b.path("src/websocket/root.zig") });
+    const wisp = b.createModule(.{
+        .root_source_file = b.path("src/wisp/root.zig"),
+        .imports = &.{.{ .name = "websocket", .module = websocket }},
+    });
     const guest_init = b.addExecutable(.{
         .name = "init",
         .root_module = b.createModule(.{
@@ -46,6 +52,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "build_options", .module = build_options },
                 .{ .name = "image", .module = image },
+                .{ .name = "wisp", .module = wisp },
             },
         }),
         .linkage = .static,
@@ -61,8 +68,12 @@ pub fn build(b: *std.Build) void {
     _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
     // The direct loader's readers against the image tools' writers (both directories).
     _ = addTest(b, test_step, "src/boot_test.zig", optimize, build_options);
+    _ = addTest(b, test_step, "src/websocket/root.zig", optimize, build_options);
+    const wisp_tests = addTest(b, test_step, "src/wisp/root.zig", optimize, build_options);
+    wisp_tests.addImport("websocket", websocket);
     const cli_tests = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
     cli_tests.addImport("image", image);
+    cli_tests.addImport("wisp", wisp);
     cli_tests.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
@@ -166,4 +177,16 @@ fn addEngine(b: *std.Build, memory: Memory, optimize: std.builtin.OptimizeMode, 
     b.getInstallStep().dependOn(&b.addInstallArtifact(engine, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },
     }).step);
+
+    // The code the engine shares with the CLI (Wisp and WebSocket framing) must keep building
+    // for the engine's target, every function of it.
+    const shared = b.addObject(.{
+        .name = b.fmt("shared{s}", .{@tagName(memory)}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/shared.zig"),
+            .target = engine.root_module.resolved_target,
+            .optimize = optimize,
+        }),
+    });
+    b.getInstallStep().dependOn(&shared.step);
 }
