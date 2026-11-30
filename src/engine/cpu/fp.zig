@@ -503,8 +503,9 @@ fn step(comptime T: type, a: T, b: T, rsqrt: bool, env: *Env) T {
         .exp = x.exp + y.exp,
         .mant = if (x.kind == .zero or y.kind == .zero) 0 else @as(u128, x.mant) * y.mant,
     };
-    // 2 + product, or (3 + product) / 2.
-    var sum = addExact(.{ .sign = 0, .exp = 0, .mant = if (rsqrt) 3 else 2 }, product);
+    // 2 + product, or (3 + product) / 2 (with a 53-bit mantissa, as addExact expects of a
+    // normal operand).
+    var sum = addExact(.{ .sign = 0, .exp = -51, .mant = @as(u128, if (rsqrt) 3 else 2) << 51 }, product);
     if (rsqrt) sum.exp -= 1;
     return sum.rounded(T, env, env.mode());
 }
@@ -1131,6 +1132,17 @@ test "NaN propagation and the default NaN" {
     env = .{ .fpcr = 0 };
     try testing.expectEqual(0xffc0_0001, recipStep(u32, qnan1, one, &env));
     try testing.expectEqual(two(u32), recipStep(u32, 0x7f80_0000, 0, &env));
+    // A product far below the last place of 2 (or 3) only makes them inexact, one close to it
+    // counts.
+    env = .{ .fpcr = 0 };
+    try testing.expectEqual(two(u32), recipStep(u32, 0x0c00_0000, 0x2000_0000, &env));
+    try testing.expectEqual(ixc, env.flags);
+    try testing.expectEqual(0x3ff8_0000_0000_0000, rsqrtStep(u64, 0x0000_0000_0000_0001, 0x3ff0_0000_0000_0000, &env));
+    env = .{ .fpcr = 3 << fpcr_rmode_shift };
+    try testing.expectEqual(0x3fff_ffff, recipStep(u32, 0x0c00_0000, 0x2000_0000, &env));
+    try testing.expectEqual(0x3fbf_ffff, rsqrtStep(u32, 0x0000_0001, 0x3f80_0000, &env));
+    env = .{ .fpcr = 0 };
+    try testing.expectEqual(0x3ff7_ffff_ffff_fa72, rsqrtStep(u64, 0x3eaa_aaab_4eff_ffff, 0x3eaa_aaab_4eff_ffff, &env));
     // NaN to double keeps the payload.
     try testing.expectEqual(0x7ff8_0000_2000_0000, convert(u64, u32, qnan1, &env, .tie_even));
     try testing.expectEqual(0x7fc0_0001, convert(u32, u64, 0x7ff8_0000_2000_0000, &env, .tie_even));
