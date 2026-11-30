@@ -104,6 +104,13 @@ pub const Queue = struct {
         return head;
     }
 
+    /// Whether the driver made a chain available that `pop` would take.
+    pub fn available(q: *const Queue, m: *const Memory) bool {
+        if (!q.ready or q.num == 0) return false;
+        const idx = m.index(q.driver + 2) orelse return false;
+        return @atomicLoad(u16, idx, .acquire) != q.last_avail;
+    }
+
     /// The buffers of the chain at `head` in order, indirect tables followed, into `out`.
     pub fn walk(q: *const Queue, m: *const Memory, head: u16, out: []Desc) Error![]Desc {
         var n: usize = 0;
@@ -242,11 +249,13 @@ test Queue {
     var q: Queue = .{ .num = 8, .ready = true, .desc = base + 0x1000, .driver = base + 0x2000, .device = base + 0x3000 };
 
     try std.testing.expectEqual(null, q.pop(&m));
+    try std.testing.expect(!q.available(&m));
     // A chain of three: header (readable), data (writable), status (writable).
     t.desc(q.desc, 0, base + 0x8000, 16, flag_next, 5);
     t.desc(q.desc, 5, base + 0x9000, 4096, flag_next | flag_write, 2);
     t.desc(q.desc, 2, base + 0xa000, 1, flag_write, 0);
     t.offer(&q, 0);
+    try std.testing.expect(q.available(&m));
     const head = q.pop(&m).?;
     try std.testing.expectEqual(0, head);
     try std.testing.expectEqual(null, q.pop(&m));
