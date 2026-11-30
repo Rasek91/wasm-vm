@@ -42,6 +42,11 @@ export fn main() u32 {
     // Often enough for the JIT to compile them (and run them in wasm SIMD where it can).
     for (0..40) |round| sum ^= instructions(round);
     for (0..sweep_rounds) |round| sum ^= sweep(round);
+    for (0..sweep_rounds) |round| sum ^= fixedSweep(round);
+    for (0..sweep_rounds) |round| sum ^= intSweep(round);
+    for (0..estimate_rounds) |round| sum ^= estimates(round);
+    for (0..half_rounds) |round| sum ^= halves(round);
+    for (0..structure_rounds) |round| sum ^= structures(round);
     setFpcr(0);
     if (failures == 0) {
         print("simd ok ");
@@ -512,7 +517,318 @@ const sweep_insns = [_][]const u8{
     "facgt s0, s1, s2",             "fcmeq d0, d1, #0.0",           "fcmlt s0, s1, #0.0",           "scvtf d0, d1",
     "ucvtf s0, s1",                 "fcvtzs d0, d1",                "fcvtzu s0, s1",                "fmul d0, d1, v2.d[1]",
     "fmla s0, s1, v2.s[3]",         "fmls d0, d1, v2.d[0]",         "fmulx d0, d1, d2",             "fmulx s0, s1, v2.s[1]",
+    "fccmp s1, s2, #4, ne",         "fccmp d1, d2, #0, eq",         "fccmpe s1, s2, #15, ge",       "fccmpe d1, d2, #2, lt",
+    "fccmp d1, d1, #8, hi",         "fccmp s2, s1, #1, al",         "frecpe v0.4s, v1.4s",          "frecpe v0.2s, v2.2s",
+    "frecpe v0.2d, v1.2d",          "frecpe s0, s1",                "frecpe d0, d2",                "frsqrte v0.4s, v1.4s",
+    "frsqrte v0.2s, v2.2s",         "frsqrte v0.2d, v1.2d",         "frsqrte s0, s2",               "frsqrte d0, d1",
+    "frecps v0.4s, v1.4s, v2.4s",   "frecps v0.2s, v1.2s, v2.2s",   "frecps v0.2d, v1.2d, v2.2d",   "frecps s0, s1, s2",
+    "frecps d0, d1, d2",            "frsqrts v0.4s, v1.4s, v2.4s",  "frsqrts v0.2s, v2.2s, v1.2s",  "frsqrts v0.2d, v1.2d, v2.2d",
+    "frsqrts s0, s1, s2",           "frsqrts d0, d2, d1",           "frecps v0.4s, v1.4s, v1.4s",   "frsqrts v0.2d, v2.2d, v2.2d",
+    "frecpx s0, s1",                "frecpx d0, d1",                "frecpx s0, s2",                "frecpx d0, d2",
+    "fcvt h0, s1",                  "fcvt h0, d1",                  "fcvt s0, h1",                  "fcvt d0, h1",
+    "fcvt s0, h2",                  "fcvt d0, h0",                  "fcvt h0, s2",                  "fcvt h0, d2",
+    "fcvtl v0.4s, v1.4h",           "fcvtl2 v0.4s, v1.8h",          "fcvtl v0.4s, v2.4h",           "fcvtl2 v0.4s, v2.8h",
+    "fcvtn v0.4h, v1.4s",           "fcvtn2 v0.8h, v1.4s",          "fcvtn v0.4h, v2.4s",           "fcvtn2 v0.8h, v2.4s",
+    "fcvtxn v0.2s, v1.2d",          "fcvtxn2 v0.4s, v1.2d",         "fcvtxn s0, d1",                "fcvtxn s0, d2",
+    "fmaxp v0.4s, v1.4s, v2.4s",    "fmaxp v0.2s, v1.2s, v2.2s",    "fmaxp v0.2d, v1.2d, v2.2d",    "fminp v0.4s, v1.4s, v2.4s",
+    "fminp v0.2d, v1.2d, v2.2d",    "fmaxnmp v0.4s, v1.4s, v2.4s",  "fmaxnmp v0.2d, v1.2d, v2.2d",  "fminnmp v0.2s, v1.2s, v2.2s",
+    "fminnmp v0.4s, v1.4s, v2.4s",  "fmaxp s0, v1.2s",              "fmaxp d0, v1.2d",              "fminp s0, v2.2s",
+    "fminp d0, v2.2d",              "fmaxnmp s0, v1.2s",            "fmaxnmp d0, v2.2d",            "fminnmp s0, v2.2s",
+    "fminnmp d0, v1.2d",            "fnmsub d0, d1, d2, d1",        "fmsub d0, d2, d2, d0",         "fnmadd d0, d1, d1, d0",
 };
+
+/// The fixed point conversions at every number of fraction bits.
+const fixed_insns = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var all: []const []const u8 = &.{};
+    for ([_][]const u8{ "scvtf", "ucvtf", "fcvtzs", "fcvtzu" }) |op| {
+        for (1..33) |n| all = all ++ .{
+            std.fmt.comptimePrint("{s} v0.4s, v1.4s, #{d}", .{ op, n }),
+            std.fmt.comptimePrint("{s} s0, s1, #{d}", .{ op, n }),
+        };
+        for (1..65) |n| all = all ++ .{
+            std.fmt.comptimePrint("{s} v0.2d, v1.2d, #{d}", .{ op, n }),
+            std.fmt.comptimePrint("{s} d0, d1, #{d}", .{ op, n }),
+        };
+    }
+    for (1..33) |n| all = all ++ .{
+        std.fmt.comptimePrint("scvtf s0, w0, #{d}", .{n}),       std.fmt.comptimePrint("ucvtf d0, w0, #{d}", .{n}),
+        std.fmt.comptimePrint("fcvtzs w0, s1, #{d}", .{n}),      std.fmt.comptimePrint("fcvtzu w0, d1, #{d}", .{n}),
+        std.fmt.comptimePrint("ucvtf v0.2s, v1.2s, #{d}", .{n}), std.fmt.comptimePrint("fcvtzs v0.2s, v1.2s, #{d}", .{n}),
+    };
+    for (1..65) |n| all = all ++ .{
+        std.fmt.comptimePrint("scvtf d0, x0, #{d}", .{n}),  std.fmt.comptimePrint("ucvtf s0, x0, #{d}", .{n}),
+        std.fmt.comptimePrint("fcvtzs x0, d1, #{d}", .{n}), std.fmt.comptimePrint("fcvtzu x0, s1, #{d}", .{n}),
+    };
+    all = all ++ .{
+        "fcvtn v0.4h, v1.4s", "fcvtn2 v0.8h, v1.4s", "fcvtl v0.4s, v1.4h", "fcvtl2 v0.4s, v1.8h", "fcvt h0, s1",
+        "fcvt h0, d1",        "fcvt s0, h1",         "fcvt d0, h1",        "fcvtxn v0.2s, v1.2d", "fcvtxn2 v0.4s, v1.2d",
+        "fcvtxn s0, d1",      "scvtf v0.4s, v1.4s",  "ucvtf v0.2d, v1.2d", "fcvtzs v0.2d, v1.2d", "fcvtzu v0.4s, v1.4s",
+    };
+    break :blk all;
+};
+
+/// Integer AdvSIMD instructions whose second operand is a shift (by register) or a multiplier.
+const int_insns = [_][]const u8{
+    "ushl v0.16b, v1.16b, v2.16b", "sshl v0.16b, v1.16b, v2.16b",  "ushl v0.8b, v1.8b, v2.8b",    "sshl v0.8b, v1.8b, v2.8b",
+    "ushl v0.8h, v1.8h, v2.8h",    "sshl v0.8h, v1.8h, v2.8h",     "ushl v0.4h, v1.4h, v2.4h",    "sshl v0.4h, v1.4h, v2.4h",
+    "ushl v0.4s, v1.4s, v2.4s",    "sshl v0.4s, v1.4s, v2.4s",     "ushl v0.2s, v1.2s, v2.2s",    "sshl v0.2s, v1.2s, v2.2s",
+    "ushl v0.2d, v1.2d, v2.2d",    "sshl v0.2d, v1.2d, v2.2d",     "ushl d0, d1, d2",             "sshl d0, d1, d2",
+    "ushl v0.16b, v2.16b, v1.16b", "sshl v0.4s, v2.4s, v1.4s",     "pmul v0.16b, v1.16b, v2.16b", "pmul v0.8b, v1.8b, v2.8b",
+    "pmull v0.8h, v1.8b, v2.8b",   "pmull2 v0.8h, v1.16b, v2.16b", "pmul v0.16b, v1.16b, v1.16b", "pmull v0.8h, v2.8b, v2.8b",
+    "smull v0.4s, v1.4h, v2.h[0]", "smull2 v0.4s, v1.8h, v2.h[7]", "umull v0.4s, v1.4h, v2.h[3]", "umull2 v0.4s, v1.8h, v2.h[4]",
+    "smull v0.2d, v1.2s, v2.s[1]", "smull2 v0.2d, v1.4s, v2.s[3]", "umull v0.2d, v1.2s, v2.s[0]", "umull2 v0.2d, v1.4s, v2.s[2]",
+    "smlal v0.4s, v1.4h, v2.h[5]", "smlal2 v0.4s, v1.8h, v2.h[1]", "umlal v0.4s, v1.4h, v2.h[6]", "umlal2 v0.4s, v1.8h, v2.h[2]",
+    "smlal v0.2d, v1.2s, v2.s[2]", "smlal2 v0.2d, v1.4s, v2.s[0]", "umlal v0.2d, v1.2s, v2.s[3]", "umlal2 v0.2d, v1.4s, v2.s[1]",
+    "smlsl v0.4s, v1.4h, v2.h[7]", "smlsl2 v0.4s, v1.8h, v2.h[0]", "umlsl v0.4s, v1.4h, v2.h[4]", "umlsl2 v0.4s, v1.8h, v2.h[3]",
+    "smlsl v0.2d, v1.2s, v2.s[3]", "smlsl2 v0.2d, v1.4s, v2.s[1]", "umlsl v0.2d, v1.2s, v2.s[0]", "umlsl2 v0.2d, v1.4s, v2.s[2]",
+    "umlal v0.4s, v2.4h, v1.h[1]", "smull v0.4s, v2.4h, v2.h[2]",  "sqshl v0.4s, v1.4s, v2.4s",   "uqshl v0.16b, v1.16b, v2.16b",
+};
+
+/// Shift amounts at and around the lane widths, both ways.
+const shift_bytes = [_]u8{ 0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 0xff, 0xf9, 0xf8, 0xf7, 0xf0, 0xe1, 0xe0, 0xdf, 0xc1, 0xc0, 0xbf, 0x80, 0x81 };
+
+/// The integer operands of round `r`: V1 and V0 pseudo-random (with lanes at the extremes in
+/// some rounds), V2 shift amounts in the even rounds, pseudo-random in the odd ones.
+fn intOperands(r: usize) In {
+    var x: u64 = 0x9e37_79b9_7f4a_7c15 *% (r + 1);
+    const next = struct {
+        fn f(state: *u64) u128 {
+            var v: u128 = 0;
+            for (0..2) |_| {
+                state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
+                v = v << 64 | (state.* ^ state.* >> 29);
+            }
+            return v;
+        }
+    }.f;
+    var in_: In = .{ .v1 = next(&x), .v2 = next(&x), .v0 = next(&x), .x0 = 0, .nzcv = 0 };
+    if (r % 4 == 2) in_.v1 = 0x8000_0000_0000_0000_7fff_ffff_ffff_ffff;
+    if (r % 8 == 3) in_.v1 = 0x8000_7fff_ffff_0001_8000_0000_ffff_ffff;
+    if (r % 2 == 0) {
+        var v: u128 = 0;
+        for (0..16) |i| v |= @as(u128, shift_bytes[(r / 2 * 5 + i) % shift_bytes.len]) << @intCast(8 * i);
+        in_.v2 = v;
+    }
+    return in_;
+}
+
+const int_inputs = blk: {
+    @setEvalBranchQuota(100_000);
+    var all: [sweep_rounds]In = undefined;
+    for (&all, 0..) |*in_, r| in_.* = intOperands(r);
+    break :blk all;
+};
+
+/// Integers for the conversions to floating point: exact and not in single precision, at the
+/// edges of what the JIT converts inline in double precision (2^51, 2^52), and beyond.
+const fixed_ints32 = [_]u32{ 1, 0xffff_ffff, 0x7f_ffff, 0x100_0000, 0x100_0001, 0xff00_0000, 0x7fff_ffff, 0x8000_0000, 12345, 0xffff_cfc7, 0x10_0000, 3 };
+const fixed_ints64 = [_]u64{ 1, 0x7_ffff_ffff_ffff, 0xf_ffff_ffff_ffff, 123456789, 0x3_1234_5678_9abc, 0xffff_ffff, 0x1_0000_0001, 0, 0xffff_ffff_ffff_ffff, 0xfff8_0000_0000_0000, 0x10_0000_0000_0000, 0x8000_0000_0000_0000 };
+/// Values inside the ranges of half precision and of the fixed point conversions (the first
+/// `fixed_in_range`), and around their edges.
+const fixed_f32 = [_]u32{ 0x3fc0_0000, 0xc050_0000, 0x447a_0800, 0x38d1_b717, 0x477f_e000, 0x3880_0000, 0x3eaa_aaab, 0xbf00_0000, 0x4640_e6b7, 0x477f_efff, 0x4788_b800, 0x4980_0004, 0x387f_ffff, 0x477f_f000, 0x4f00_0000, 0xcf00_0000 };
+const fixed_f64 = [_]u64{ 0x3ff8_0000_0000_0000, 0xc00a_0000_0000_0000, 0x408f_4100_0000_0000, 0x3f1a_36e2_eb1c_432d, 0x40ef_fc00_0000_0000, 0x3f10_0000_0000_0000, 0x3fd5_5555_5555_5555, 0xbfe0_0000_0000_0000, 0x40c8_1cd6_c8b4_3958, 0x40ef_fdff_ffff_ffff, 0x40f1_1700_0000_0000, 0x43df_ffff_ffff_ffff, 0x43e0_0000_0000_0000, 0xc3e0_0000_0000_0000, 0x41df_ffff_ffc0_0000, 0x3ff0_0000_0000_0001 };
+const fixed_in_range = 10;
+
+/// The fixed point and half precision sweep's operands, by round modulo 4: those of `sweep`,
+/// moderate floating point values (single precision lanes in the even rounds of this kind,
+/// double precision in the odd ones), 32-bit integers, 64-bit integers.
+const fixed_inputs = blk: {
+    @setEvalBranchQuota(100_000);
+    var all: [sweep_rounds]In = sweep_inputs;
+    for (&all, 0..) |*in_, r| {
+        const k = r / 4;
+        var v: u128 = 0;
+        switch (r % 4) {
+            0 => continue,
+            // All lanes in range in every other round of this kind.
+            1 => if (k % 2 == 0) {
+                const n = if (k % 4 == 0) fixed_f32.len else fixed_in_range;
+                for (0..4) |i| v |= @as(u128, fixed_f32[(k * 3 + i * 5) % n]) << @intCast(32 * i);
+            } else {
+                const n = if (k % 4 == 1) fixed_f64.len else fixed_in_range;
+                for (0..2) |i| v |= @as(u128, fixed_f64[(k * 3 + i * 7) % n]) << @intCast(64 * i);
+            },
+            2 => for (0..4) |i| {
+                v |= @as(u128, fixed_ints32[(k + i * 5) % fixed_ints32.len]) << @intCast(32 * i);
+            },
+            else => for (0..2) |i| {
+                // The last third of the list beyond 2^51 in every other round only.
+                const n = if (k % 2 == 0) fixed_ints64.len else 8;
+                v |= @as(u128, fixed_ints64[(k + i * 5) % n]) << @intCast(64 * i);
+            },
+        }
+        in_.v1 = v;
+        in_.x0 = @truncate(v >> (64 * (k % 2)));
+    }
+    break :blk all;
+};
+
+fn fixedSweep(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
+    const in_ = fixed_inputs[r];
+    setFpcr(fpcrOf(r));
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (fixed_insns) |text| {
+        const out = run(text, &in_);
+        for ([_]u64{ @truncate(out.v0), @truncate(out.v0 >> 64), out.fpsr, out.x0 }) |v|
+            h = (h ^ v) *% 0x100_0000_01b3;
+    }
+    return h;
+}
+
+fn intSweep(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
+    const in_ = int_inputs[r];
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (int_insns) |text| {
+        const out = run(text, &in_);
+        for ([_]u64{ @truncate(out.v0), @truncate(out.v0 >> 64), out.fpsr }) |v|
+            h = (h ^ v) *% 0x100_0000_01b3;
+    }
+    return h;
+}
+
+const estimate_rounds = 512 + 64;
+
+/// The reciprocal (square root) estimates: in the first 512 rounds, each of their 512 table
+/// indexes (the top fraction bits and the exponent's parity) at both signs, at exponents near
+/// the ends of the range and in the middle, round to nearest; then at the ends of the range
+/// (the helper's, mostly) in the FPCR modes of `fpcrOf`.
+fn estimates(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
+    const edge = r >= 512;
+    // Exponent >> 1.
+    const exp32: []const u32 = if (edge) &.{ 0, 1, 2, 125, 126, 127 } else &.{ 1, 2, 30, 62, 63, 64, 100, 124, 125 };
+    const exp64: []const u64 = if (edge) &.{ 0, 1, 2, 1021, 1022, 1023 } else &.{ 1, 2, 300, 510, 511, 512, 700, 1020, 1021 };
+    var singles: [4]u32 = undefined;
+    for (&singles, 0..) |*lane, i| {
+        const j: u32 = @intCast((r * 4 + i) & 0x3ff); // the index and the sign
+        const e = exp32[(r * 3 + i) % exp32.len];
+        lane.* = (j >> 9) << 31 | e << 24 | (j & 0x1ff) << 15 | (@as(u32, @truncate(r *% 0x2f1b)) & 0x7fff);
+    }
+    var doubles: [2]u64 = undefined;
+    for (&doubles, 0..) |*lane, i| {
+        const j: u64 = (r * 2 + i) & 0x3ff; // the index and the sign
+        const e = exp64[(r * 7 + i) % exp64.len];
+        lane.* = (j >> 9) << 63 | e << 53 | (j & 0x1ff) << 44 | ((r *% 0x9e37_79b9_7f4a) & 0xfff_ffff_ffff);
+    }
+    const in_: In = .{ .v1 = @bitCast(singles), .v2 = @bitCast(doubles), .v0 = 0, .x0 = 0, .nzcv = 0 };
+    setFpcr(if (edge) fpcrOf(r) else 0);
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (.{ "frecpe v0.4s, v1.4s", "frsqrte v0.4s, v1.4s", "frecpe v0.2d, v2.2d", "frsqrte v0.2d, v2.2d", "frecpe s0, s1", "frsqrte d0, d2", "frecpx s0, s1", "frecpx d0, d2" }) |text| {
+        const out = run(text, &in_);
+        for ([_]u64{ @truncate(out.v0), @truncate(out.v0 >> 64), out.fpsr }) |v|
+            h = (h ^ v) *% 0x100_0000_01b3;
+    }
+    return h;
+}
+
+const half_rounds = 8192;
+
+/// The half precision conversions inside the range the JIT converts inline: every half
+/// precision value to single precision (8 a round), and single and double precision values of
+/// every exponent of the half precision range with ties and their neighbours at the rounding
+/// position (and at single precision's, for FCVTXN), to half precision.
+fn halves(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
+    var hs: [8]u16 = undefined;
+    for (&hs, 0..) |*h, i| h.* = @intCast(r * 8 + i);
+    const low13 = [_]u32{ 0, 0x1000, 0x0fff, 0x1001, 0x1fff, 0x0001, 0x0800, 0x17a5 };
+    var singles: [4]u32 = undefined;
+    for (&singles, 0..) |*lane, i| {
+        const j = r * 4 + i;
+        const e: u32 = @intCast(113 + j % 30);
+        const top: u32 = @intCast((j / 30 * 7 + i * 3) & 0x3ff);
+        lane.* = @as(u32, @intCast(j >> 12 & 1)) << 31 | e << 23 | top << 13 | low13[(j / 7) % low13.len];
+    }
+    const low42 = [_]u64{ 0, 1 << 41, (1 << 41) - 1, (1 << 41) + 1, (1 << 42) - 1, 1 << 28, 3 << 28, 0x155_5555_5555 };
+    var doubles: [2]u64 = undefined;
+    for (&doubles, 0..) |*lane, i| {
+        const j = r * 2 + i;
+        const e: u64 = 1023 - 14 + j % 30;
+        lane.* = @as(u64, j >> 11 & 1) << 63 | e << 52 | ((j * 0x2f) & 0x3ff) << 42 | (low42[(j / 5) % low42.len] ^ ((j *% 0x9e37_79b9) & 0xff_ffff));
+    }
+    const in_: In = .{ .v1 = @bitCast(hs), .v2 = @bitCast(singles), .v0 = @bitCast(doubles), .x0 = 0, .nzcv = 0 };
+    setFpcr(0);
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (.{ "fcvtl v0.4s, v1.4h", "fcvtl2 v0.4s, v1.8h", "fcvt d0, h1", "fcvtn2 v0.8h, v2.4s", "fcvt h0, s2", "fcvt h0, d0", "fcvtxn2 v0.4s, v0.2d" }) |text| {
+        const out = run(text, &in_);
+        for ([_]u64{ @truncate(out.v0), @truncate(out.v0 >> 64), out.fpsr }) |v|
+            h = (h ^ v) *% 0x100_0000_01b3;
+    }
+    return h;
+}
+
+const structure_rounds = 16;
+
+/// Structure loads and stores (one register's lane, replicated, interleaved), with their
+/// post-indexed forms: V0-V3 and a 64-byte buffer (X1 points to it, X2 is 16) before and after.
+const structure_insns = [_][]const u8{
+    "ld1 {v0.b}[15], [x1]",                           "ld1 {v0.h}[3], [x1]",                    "ld1 {v0.s}[1], [x1]",                     "ld1 {v0.d}[1], [x1]",
+    "ld1 {v1.s}[2], [x1], #4",                        "ld1 {v2.h}[0], [x1], x2",                "st1 {v0.b}[9], [x1]",                     "st1 {v0.h}[7], [x1]",
+    "st1 {v0.s}[3], [x1]",                            "st1 {v0.d}[0], [x1]",                    "st1 {v3.d}[1], [x1], #8",                 "st1 {v1.s}[0], [x1], x2",
+    "ld1r {v0.16b}, [x1]",                            "ld1r {v0.8b}, [x1]",                     "ld1r {v0.4h}, [x1]",                      "ld1r {v0.4s}, [x1]",
+    "ld1r {v0.2s}, [x1]",                             "ld1r {v0.2d}, [x1]",                     "ld1r {v0.1d}, [x1]",                      "ld1r {v1.8h}, [x1], #2",
+    "ld2r {v0.4s, v1.4s}, [x1]",                      "ld3r {v0.8b, v1.8b, v2.8b}, [x1]",       "ld4r {v0.2d, v1.2d, v2.2d, v3.2d}, [x1]", "ld2 {v0.s, v1.s}[1], [x1]",
+    "ld3 {v1.h, v2.h, v3.h}[7], [x1]",                "ld4 {v0.b, v1.b, v2.b, v3.b}[11], [x1]", "st2 {v0.d, v1.d}[1], [x1]",               "st3 {v0.s, v1.s, v2.s}[2], [x1]",
+    "st4 {v0.h, v1.h, v2.h, v3.h}[5], [x1]",          "ld1 {v0.16b}, [x1]",                     "ld1 {v0.8b}, [x1]",                       "ld1 {v0.4s, v1.4s}, [x1]",
+    "ld1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x1]",         "st1 {v0.8h}, [x1]",                      "st1 {v0.2s, v1.2s, v2.2s}, [x1]",         "ld1 {v0.4s}, [x1], #16",
+    "st1 {v0.16b, v1.16b}, [x1], x2",                 "ld2 {v0.16b, v1.16b}, [x1]",             "ld2 {v0.8b, v1.8b}, [x1]",                "ld2 {v0.8h, v1.8h}, [x1]",
+    "ld2 {v0.4h, v1.4h}, [x1]",                       "ld2 {v0.4s, v1.4s}, [x1]",               "ld2 {v0.2s, v1.2s}, [x1]",                "ld2 {v0.2d, v1.2d}, [x1]",
+    "ld3 {v0.16b, v1.16b, v2.16b}, [x1]",             "ld3 {v0.8b, v1.8b, v2.8b}, [x1]",        "ld3 {v0.8h, v1.8h, v2.8h}, [x1]",         "ld3 {v0.4h, v1.4h, v2.4h}, [x1]",
+    "ld3 {v0.4s, v1.4s, v2.4s}, [x1]",                "ld3 {v0.2s, v1.2s, v2.2s}, [x1]",        "ld3 {v0.2d, v1.2d, v2.2d}, [x1]",         "ld4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x1]",
+    "ld4 {v0.8b, v1.8b, v2.8b, v3.8b}, [x1]",         "ld4 {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]", "ld4 {v0.4h, v1.4h, v2.4h, v3.4h}, [x1]",  "ld4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x1]",
+    "ld4 {v0.2s, v1.2s, v2.2s, v3.2s}, [x1]",         "ld4 {v0.2d, v1.2d, v2.2d, v3.2d}, [x1]", "st2 {v0.16b, v1.16b}, [x1]",              "st2 {v0.8b, v1.8b}, [x1]",
+    "st2 {v0.8h, v1.8h}, [x1]",                       "st2 {v0.4h, v1.4h}, [x1]",               "st2 {v0.4s, v1.4s}, [x1]",                "st2 {v0.2s, v1.2s}, [x1]",
+    "st2 {v0.2d, v1.2d}, [x1]",                       "st3 {v0.16b, v1.16b, v2.16b}, [x1]",     "st3 {v0.8b, v1.8b, v2.8b}, [x1]",         "st3 {v0.8h, v1.8h, v2.8h}, [x1]",
+    "st3 {v0.4h, v1.4h, v2.4h}, [x1]",                "st3 {v0.4s, v1.4s, v2.4s}, [x1]",        "st3 {v0.2s, v1.2s, v2.2s}, [x1]",         "st3 {v0.2d, v1.2d, v2.2d}, [x1]",
+    "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x1]",     "st4 {v0.8b, v1.8b, v2.8b, v3.8b}, [x1]", "st4 {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]",  "st4 {v0.4h, v1.4h, v2.4h, v3.4h}, [x1]",
+    "st4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x1]",         "st4 {v0.2s, v1.2s, v2.2s, v3.2s}, [x1]", "st4 {v0.2d, v1.2d, v2.2d, v3.2d}, [x1]",  "ld4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x1], #64",
+    "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x1], x2", "ld2 {v2.8h, v3.8h}, [x1], #32",          "ld3 {v1.4s, v2.4s, v3.4s}, [x1], x2",     "st2 {v2.4s, v3.4s}, [x1], #32",
+    "st3 {v1.8b, v2.8b, v3.8b}, [x1], #24",
+};
+
+fn structures(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
+    var x: u64 = 0x2545_f491_4f6c_dd1d +% r;
+    var regs: [4]u128 align(16) = undefined;
+    var mem: [64]u8 align(16) = undefined;
+    for (&regs) |*v| {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        v.* = @as(u128, x) << 64 | (x *% 0x9e37_79b9);
+    }
+    for (&mem, 0..) |*b, i| b.* = @truncate((i * 37 + r * 11) ^ (x >> @intCast(i % 56)));
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (structure_insns) |text| {
+        var m = mem;
+        var out: [4]u128 align(16) = undefined;
+        var end: u64 = undefined;
+        asm volatile (
+            \\ ldp q0, q1, [%[regs]]
+            \\ ldp q2, q3, [%[regs], #32]
+            \\ mov x1, %[mem]
+            \\ mov x2, #16
+            \\
+        ++ text ++
+            \\
+            \\ stp q0, q1, [%[out]]
+            \\ stp q2, q3, [%[out], #32]
+            \\ sub %[end], x1, %[mem]
+            : [end] "=r" (end),
+            : [regs] "r" (&regs),
+              [mem] "r" (&m),
+              [out] "r" (&out),
+            : .{ .v0 = true, .v1 = true, .v2 = true, .v3 = true, .x1 = true, .x2 = true, .memory = true });
+        for (out) |v| {
+            h = (h ^ @as(u64, @truncate(v))) *% 0x100_0000_01b3;
+            h = (h ^ @as(u64, @truncate(v >> 64))) *% 0x100_0000_01b3;
+        }
+        for (std.mem.bytesAsSlice(u64, &m)) |v| h = (h ^ v) *% 0x100_0000_01b3;
+        h = (h ^ end) *% 0x100_0000_01b3;
+    }
+    return h;
+}
 
 const sweep_inputs = blk: {
     @setEvalBranchQuota(100_000);
@@ -522,6 +838,7 @@ const sweep_inputs = blk: {
 };
 
 fn sweep(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
     const in_ = sweep_inputs[r];
     setFpcr(fpcrOf(r));
     var h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -751,13 +1068,76 @@ fn fastPath() void {
     in_.v0 = 0x3ff0_0000_0000_0000;
     expect("fmadd d0, d1, d2, d0", in_, .v0, 128, 0x4000_0000_0000_0001, ixc);
 
+    // The estimates (the Arm ARM's tables) and their Newton-Raphson steps.
+    in_ = z;
+    in_.v1 = 0x4080_0000_c040_0000_4000_0000_3f80_0000; // 4, -3, 2, 1
+    expect("frecpe v0.4s, v1.4s", in_, .v0, 128, 0x3e7f_8000_beaa_8000_3eff_8000_3f7f_8000, 0);
+    in_.v1 = 0x4080_0000_4040_0000_4000_0000_3f80_0000; // 4, 3, 2, 1
+    expect("frsqrte v0.4s, v1.4s", in_, .v0, 128, 0x3eff_8000_3f13_8000_3f34_8000_3f7f_8000, 0);
+    in_.v1 = d2(0x4000_0000_0000_0000); // 2
+    expect("frecpe d0, d1", in_, .v0, 64, 0x3fdf_f000_0000_0000, 0);
+    expect("frsqrte v0.2d, v1.2d", in_, .v0, 128, d2(0x3fe6_9000_0000_0000), 0);
+    in_.v1 = s4(0x3fc0_0000); // 1.5
+    in_.v2 = s4(0x3f00_0000); // 0.5
+    expect("frecps v0.4s, v1.4s, v2.4s", in_, .v0, 128, s4(0x3fa0_0000), 0); // 2 - 0.75
+    expect("frsqrts s0, s1, s2", in_, .v0, 32, 0x3f90_0000, 0); // (3 - 0.75) / 2
+    in_.v1 = d2(0x7ff0_0000_0000_0000); // infinity * 0: 2 (and 1.5), exactly
+    in_.v2 = 0;
+    expect("frecps v0.2d, v1.2d, v2.2d", in_, .v0, 128, d2(0x4000_0000_0000_0000), 0);
+    expect("frsqrts d0, d1, d2", in_, .v0, 64, 0x3ff8_0000_0000_0000, 0);
+    in_.v1 = 0x4123_4567; // 10.2: 2^-2 (the exponent inverted)
+    expect("frecpx s0, s1", in_, .v0, 32, 0x3e80_0000, 0);
+    // Half precision: 1/3 is inexact, 1 and 65504 (the largest) are not.
+    in_.v1 = 0x477f_e000_3f80_0000_3eaa_aaab; // 65504, 1, 1/3
+    expect("fcvtn v0.4h, v1.4s", in_, .v0, 64, 0x0000_7bff_3c00_3555, ixc);
+    in_.v1 = 0x7bff_3c00_3555;
+    expect("fcvtl v0.4s, v1.4h", in_, .v0, 128, 0x0000_0000_477f_e000_3f80_0000_3eaa_a000, 0);
+    expect("fcvt d0, h1", in_, .v0, 64, 0x3fd5_5400_0000_0000, 0);
+    // To odd: 1/3 in single precision ends in 1 (round to nearest would end in 1011).
+    in_.v1 = 0x3fd5_5555_5555_5555;
+    expect("fcvtxn s0, d1", in_, .v0, 32, 0x3eaa_aaab, ixc);
+    in_.v1 = 0x3fd5_5555_4000_0000; // exact in single precision
+    expect("fcvtxn s0, d1", in_, .v0, 32, 0x3eaa_aaaa, 0);
+    // Fixed point: 1.5 at 16 fraction bits; 0x18000 back.
+    in_.v1 = s4(0x3fc0_0000);
+    expect("fcvtzs v0.4s, v1.4s, #16", in_, .v0, 128, s4(0x0001_8000), 0);
+    in_.x0 = 0x18000;
+    expect("ucvtf d0, x0, #16", in_, .v0, 64, 0x3ff8_0000_0000_0000, 0);
+    // FCCMP: the comparison if the condition holds, else the immediate; infinity compares.
+    in_ = z;
+    in_.v1 = 0x3ff0_0000_0000_0000;
+    in_.v2 = 0x7ff0_0000_0000_0000;
+    {
+        var o: Out = undefined;
+        for (0..64) |_| o = run("fccmp d1, d2, #3, eq", &.{ .v1 = in_.v1, .v2 = in_.v2, .v0 = 0, .x0 = 0, .nzcv = 0x4000_0000 });
+        check(o.nzcv, 0x8000_0000); // less than
+        for (0..64) |_| o = run("fccmp d1, d2, #3, eq", &.{ .v1 = in_.v1, .v2 = in_.v2, .v0 = 0, .x0 = 0, .nzcv = 0 });
+        check(o.nzcv, 0x3000_0000);
+        for (0..64) |_| o = run("fccmp d2, d2, #0, al", &.{ .v1 = in_.v1, .v2 = in_.v2, .v0 = 0, .x0 = 0, .nzcv = 0 });
+        check(o.nzcv, 0x6000_0000); // equal
+    }
+    // The double precision multiply-add with an exact zero result or a zero product.
+    in_ = z;
+    in_.v1 = 0x3fe8_0000_0000_0000; // 0.75
+    in_.v2 = 0x3fe0_0000_0000_0000; // 0.5
+    in_.v0 = 0x3fd8_0000_0000_0000; // 0.375
+    expect("fnmsub d0, d1, d2, d0", in_, .v0, 128, 0, 0);
+    expect("fmsub d0, d1, d2, d0", in_, .v0, 128, 0, 0);
+    in_.v0 = 0xbfd8_0000_0000_0000;
+    expect("fnmadd d0, d1, d2, d0", in_, .v0, 128, 0, 0);
+    in_.v1 = 0x8000_0000_0000_0000; // -0 * 0.5 + -0.375, and + -0
+    expect("fmadd d0, d1, d2, d0", in_, .v0, 128, 0xbfd8_0000_0000_0000, 0);
+    in_.v0 = 0x8000_0000_0000_0000;
+    expect("fmadd d0, d1, d2, d0", in_, .v0, 128, 0x8000_0000_0000_0000, 0);
+    expect("fmsub d0, d1, d2, d0", in_, .v0, 128, 0, 0);
+
     // Chains through the helper: it reads what the inline code wrote and the inline code reads
-    // what it wrote (PMUL is not inlined).
+    // what it wrote (SQSHL is not inlined).
     in_ = z;
     in_.v1 = 0x3e80_0000_c040_0000_3fc0_0000_4000_0000; // 0.25, -3, 1.5, 2
     in_.v2 = 0x3d80_0000_40a0_0000_3f80_0000_4040_0000; // 1/16, 5, 1, 3
-    expect("fadd v1.4s, v1.4s, v2.4s\n pmul v2.16b, v1.16b, v1.16b\n fadd v0.4s, v2.4s, v1.4s", in_, .v0, 128, 0x5400_0000_4000_0000_4020_0000_40a0_0000, ixc);
-    expect("fadd v1.4s, v1.4s, v2.4s\n pmul v1.16b, v1.16b, v2.16b\n fadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x3d80_0000_40a0_0000_bf80_0000_4040_0000, ixc);
+    expect("fadd v1.4s, v1.4s, v2.4s\n sqshl v2.4s, v1.4s, v1.4s\n fadd v0.4s, v2.4s, v1.4s", in_, .v0, 128, 0x3f20_0000_4080_0000_40a0_0000_4120_0000, 0);
+    expect("fadd v1.4s, v1.4s, v2.4s\n sqshl v1.4s, v1.4s, v2.4s\n fadd v0.4s, v1.4s, v2.4s", in_, .v0, 128, 0x3ec0_0000_40e0_0000_4060_0000_4100_0000, 0);
     // A rounding mode change between two additions takes effect at once, both ways.
     in_ = z;
     in_.v1 = one32;
