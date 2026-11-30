@@ -1,0 +1,679 @@
+//! The 9P2000.L server (p9.zig) against an in-memory directory that carries out its operations the
+//! way web/share.js does on OPFS, driven by requests encoded as Linux's v9fs sends them.
+
+const std = @import("std");
+const p9 = @import("p9.zig");
+const T = p9.T;
+const E = p9.E;
+const Kind = p9.Kind;
+
+/// The host's directory: every path ("" the root) and what is there.
+const Fake = struct {
+    gpa: std.mem.Allocator,
+    entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    ops: u32 = 0,
+    closes: u32 = 0,
+    forgets: u32 = 0,
+
+    const Entry = struct {
+        kind: Kind,
+        data: std.ArrayList(u8) = .empty,
+    };
+
+    fn init(gpa: std.mem.Allocator) !Fake {
+        var f: Fake = .{ .gpa = gpa };
+        try f.entries.put(gpa, try gpa.dupe(u8, ""), .{ .kind = .dir });
+        return f;
+    }
+
+    fn deinit(f: *Fake) void {
+        var it = f.entries.iterator();
+        while (it.next()) |e| {
+            f.gpa.free(e.key_ptr.*);
+            e.value_ptr.data.deinit(f.gpa);
+        }
+        f.entries.deinit(f.gpa);
+    }
+
+    fn add(f: *Fake, path: []const u8, kind: Kind, data: []const u8) !void {
+        var e: Entry = .{ .kind = kind };
+        try e.data.appendSlice(f.gpa, data);
+        try f.entries.put(f.gpa, try f.gpa.dupe(u8, path), e);
+    }
+
+    fn get(f: *Fake, path: []const u8) ?*Entry {
+        return f.entries.getPtr(path);
+    }
+
+    fn parentOf(path: []const u8) []const u8 {
+        return path[0 .. std.mem.lastIndexOfScalar(u8, path, '/') orelse 0];
+    }
+
+    fn nameOf(path: []const u8) []const u8 {
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return path;
+        return path[slash + 1 ..];
+    }
+
+    fn children(f: *Fake, dir: []const u8, out: *std.ArrayList([]const u8)) !void {
+        for (f.entries.keys()) |k| {
+            if (k.len == 0 or !std.mem.eql(u8, parentOf(k), dir)) continue;
+            try out.append(f.gpa, k);
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+    }
+
+    fn attr(e: *const Entry) p9.Attr {
+        return .{ .kind = e.kind, .size = e.data.items.len, .mtime_ms = 1_700_000_000_123.5 };
+    }
+
+    /// A parent that exists and is a directory, else the errno.
+    fn checkParent(f: *Fake, path: []const u8) u32 {
+        const parent = f.get(parentOf(path)) orelse return E.noent;
+        return if (parent.kind == .dir) 0 else E.notdir;
+    }
+
+    fn exec(f: *Fake, op: *p9.Op) void {
+        f.ops += 1;
+        op.err = f.run(op) catch E.io;
+    }
+
+    fn run(f: *Fake, op: *p9.Op) !u32 {
+        switch (op.kind) {
+            .forget => f.forgets += 1,
+            .close => f.closes += 1,
+            .fsync => {},
+            .stat => op.attrs[0] = attr(f.get(op.path) orelse return E.noent),
+            .walk => {
+                var path: std.ArrayList(u8) = .empty;
+                defer path.deinit(f.gpa);
+                try path.appendSlice(f.gpa, op.path);
+                var it = std.mem.splitScalar(u8, op.path2, '/');
+                while (it.next()) |name| {
+                    if (std.mem.eql(u8, name, "..")) {
+                        path.shrinkRetainingCapacity(parentOf(path.items).len);
+                    } else if (!std.mem.eql(u8, name, ".")) {
+                        if (f.get(path.items).?.kind != .dir) return E.notdir;
+                        if (path.items.len > 0) try path.append(f.gpa, '/');
+                        try path.appendSlice(f.gpa, name);
+                    }
+                    const e = f.get(path.items) orelse return E.noent;
+                    op.attrs[op.n] = attr(e);
+                    op.n += 1;
+                }
+            },
+            .read => {
+                const e = f.get(op.path) orelse return E.noent;
+                const data = e.data.items;
+                if (op.offset >= data.len) return 0;
+                const n = @min(op.count, data.len - op.offset);
+                @memcpy(op.out[0..n], data[@intCast(op.offset)..][0..n]);
+                op.n = @intCast(n);
+            },
+            .write => {
+                const e = f.get(op.path) orelse return E.noent;
+                const end: usize = @intCast(op.offset + op.in.len);
+                if (e.data.items.len < end) try e.data.appendNTimes(f.gpa, 0, end - e.data.items.len);
+                @memcpy(e.data.items[@intCast(op.offset)..end], op.in);
+                op.n = @intCast(op.in.len);
+            },
+            .truncate => {
+                const e = f.get(op.path) orelse return E.noent;
+                const size: usize = @intCast(op.offset);
+                if (size < e.data.items.len) e.data.shrinkRetainingCapacity(size) else try e.data.appendNTimes(f.gpa, 0, size - e.data.items.len);
+            },
+            .readdir => {
+                const e = f.get(op.path) orelse return E.noent;
+                if (e.kind != .dir) return E.notdir;
+                var names: std.ArrayList([]const u8) = .empty;
+                defer names.deinit(f.gpa);
+                try f.children(op.path, &names);
+                var at: usize = 0;
+                var budget: usize = op.count;
+                for (names.items[@min(op.offset, names.items.len)..]) |k| {
+                    const name = nameOf(k);
+                    if (24 + name.len > budget) break;
+                    budget -= 24 + name.len;
+                    op.out[at] = if (f.get(k).?.kind == .dir) 2 else 1;
+                    op.out[at + 1] = @intCast(name.len);
+                    @memcpy(op.out[at + 2 ..][0..name.len], name);
+                    at += 2 + name.len;
+                    op.n += 1;
+                }
+            },
+            .create => {
+                if (f.get(op.path)) |e| {
+                    if (e.kind == .dir) return E.isdir;
+                    if (op.flags & p9.Op.create_excl != 0) return E.exist;
+                    if (op.flags & p9.Op.create_trunc != 0) e.data.clearRetainingCapacity();
+                } else {
+                    const err = f.checkParent(op.path);
+                    if (err != 0) return err;
+                    try f.add(op.path, .file, "");
+                }
+                op.attrs[0] = attr(f.get(op.path).?);
+            },
+            .mkdir => {
+                if (f.get(op.path) != null) return E.exist;
+                const err = f.checkParent(op.path);
+                if (err != 0) return err;
+                try f.add(op.path, .dir, "");
+                op.attrs[0] = attr(f.get(op.path).?);
+            },
+            .remove => {
+                const e = f.get(op.path) orelse return E.noent;
+                const dir = op.flags & p9.Op.remove_dir != 0;
+                if (dir and e.kind != .dir) return E.notdir;
+                if (!dir and e.kind == .dir) return E.isdir;
+                var names: std.ArrayList([]const u8) = .empty;
+                defer names.deinit(f.gpa);
+                try f.children(op.path, &names);
+                if (names.items.len > 0) return E.notempty;
+                const kv = f.entries.fetchOrderedRemove(op.path).?;
+                f.gpa.free(kv.key);
+                var data = kv.value.data;
+                data.deinit(f.gpa);
+            },
+            .rename => {
+                const src = f.get(op.path) orelse return E.noent;
+                const err = f.checkParent(op.path2);
+                if (err != 0) return err;
+                if (f.get(op.path2)) |dst| {
+                    if (dst.kind == .dir and src.kind != .dir) return E.isdir;
+                    if (dst.kind != .dir and src.kind == .dir) return E.notdir;
+                    var names: std.ArrayList([]const u8) = .empty;
+                    defer names.deinit(f.gpa);
+                    try f.children(op.path2, &names);
+                    if (names.items.len > 0) return E.notempty;
+                    const kv = f.entries.fetchOrderedRemove(op.path2).?;
+                    f.gpa.free(kv.key);
+                    var data = kv.value.data;
+                    data.deinit(f.gpa);
+                }
+                // The entry and everything below it.
+                var moved: std.ArrayList([]const u8) = .empty;
+                defer moved.deinit(f.gpa);
+                for (f.entries.keys()) |k| {
+                    if (std.mem.eql(u8, k, op.path) or (std.mem.startsWith(u8, k, op.path) and k.len > op.path.len and k[op.path.len] == '/'))
+                        try moved.append(f.gpa, k);
+                }
+                for (moved.items) |k| {
+                    const kv = f.entries.fetchOrderedRemove(k).?;
+                    const new = try std.mem.concat(f.gpa, u8, &.{ op.path2, kv.key[op.path.len..] });
+                    f.gpa.free(kv.key);
+                    try f.entries.put(f.gpa, new, kv.value);
+                }
+            },
+            .statfs => {
+                op.total = 1 << 30;
+                op.free = 1 << 29;
+            },
+        }
+        return 0;
+    }
+};
+
+/// The guest's side: encodes requests, runs them through the server (and the fake for the host's
+/// part), decodes the replies.
+const Client = struct {
+    server: *p9.Server,
+    fake: *Fake,
+    req: []u8,
+    reply: []u8,
+    tag: u16 = 1,
+    last: []const u8 = "",
+
+    fn rpc(c: *Client, kind: u8, args: anytype) ![]const u8 {
+        var w: p9.Writer = .{ .buf = c.req, .at = 7 };
+        inline for (args) |a| {
+            switch (@TypeOf(a)) {
+                u8, u16, u32, u64 => try w.int(@TypeOf(a), a),
+                []const u8 => try w.str(a),
+                [][]const u8, []const []const u8 => {
+                    try w.int(u16, @intCast(a.len));
+                    for (a) |s| try w.str(s);
+                },
+                Raw => {
+                    @memcpy(w.buf[w.at..][0..a.bytes.len], a.bytes);
+                    w.at += a.bytes.len;
+                },
+                else => @compileError("unsupported argument " ++ @typeName(@TypeOf(a))),
+            }
+        }
+        std.mem.writeInt(u32, c.req[0..4], @intCast(w.at), .little);
+        c.req[4] = kind;
+        c.tag +%= 1;
+        std.mem.writeInt(u16, c.req[5..7], c.tag, .little);
+        const req = c.req[0..w.at];
+        const n = switch (c.server.handle(req, c.reply)) {
+            .reply => |n| n,
+            .host => |op| blk: {
+                c.fake.exec(op);
+                break :blk c.server.finish(req, c.reply);
+            },
+        };
+        const out = c.reply[0..n];
+        try std.testing.expectEqual(n, std.mem.readInt(u32, out[0..4], .little));
+        try std.testing.expectEqual(c.tag, std.mem.readInt(u16, out[5..7], .little));
+        c.last = out;
+        return out;
+    }
+
+    /// Runs a request that must succeed; returns its reply's body.
+    fn ok(c: *Client, kind: u8, args: anytype) !p9.Reader {
+        const out = try c.rpc(kind, args);
+        if (out[4] == T.lerror + 1) {
+            std.debug.print("request {d}: Rlerror {d}\n", .{ kind, std.mem.readInt(u32, out[7..11], .little) });
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(kind + 1, out[4]);
+        return .{ .buf = out, .at = 7 };
+    }
+
+    /// Runs a request that must fail with `errno`.
+    fn fails(c: *Client, errno: u32, kind: u8, args: anytype) !void {
+        const out = try c.rpc(kind, args);
+        try std.testing.expectEqual(T.lerror + 1, out[4]);
+        try std.testing.expectEqual(errno, std.mem.readInt(u32, out[7..11], .little));
+    }
+
+    fn walk(c: *Client, fid: u32, newfid: u32, names: []const []const u8) !u16 {
+        var r = try c.ok(T.walk, .{ fid, newfid, names });
+        return r.int(u16);
+    }
+
+    fn qidPath(r: *p9.Reader) !u64 {
+        _ = try r.int(u8);
+        _ = try r.int(u32);
+        return r.int(u64);
+    }
+
+    fn open(c: *Client, fid: u32, flags: u32) !void {
+        _ = try c.ok(T.lopen, .{ fid, flags });
+    }
+
+    fn readAll(c: *Client, fid: u32, gpa: std.mem.Allocator, chunk: u32) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        while (true) {
+            var r = try c.ok(T.read, .{ fid, @as(u64, out.items.len), chunk });
+            const n = try r.int(u32);
+            if (n == 0) break;
+            try out.appendSlice(gpa, try r.bytes(n));
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn size(c: *Client, fid: u32) !u64 {
+        var r = try c.ok(T.getattr, .{ fid, @as(u64, 0x7ff) });
+        _ = try r.int(u64); // valid
+        _ = try r.bytes(13); // qid
+        _ = try r.bytes(12); // mode, uid, gid
+        _ = try r.int(u64); // nlink
+        _ = try r.int(u64); // rdev
+        return r.int(u64);
+    }
+
+    /// The names of a directory fid's entries (opened), read `count` bytes at a time.
+    fn list(c: *Client, fid: u32, count: u32, gpa: std.mem.Allocator, names: *std.ArrayList(u8)) !void {
+        var offset: u64 = 0;
+        while (true) {
+            var r = try c.ok(T.readdir, .{ fid, offset, count });
+            const n = try r.int(u32);
+            if (n == 0) break;
+            const end = r.at + n;
+            while (r.at < end) {
+                _ = try r.bytes(13);
+                offset = try r.int(u64);
+                const kind = try r.int(u8);
+                try names.appendSlice(gpa, try r.str());
+                try names.append(gpa, if (kind == 4) '/' else ' ');
+            }
+        }
+    }
+};
+
+const Raw = struct { bytes: []const u8 };
+
+const Setup = struct {
+    server: *p9.Server,
+    fake: *Fake,
+    client: Client,
+
+    fn create(gpa: std.mem.Allocator) !Setup {
+        const server = try gpa.create(p9.Server);
+        server.init();
+        const fake = try gpa.create(Fake);
+        fake.* = try Fake.init(gpa);
+        const req = try gpa.alloc(u8, p9.max_msize);
+        const reply = try gpa.alloc(u8, p9.max_msize);
+        return .{ .server = server, .fake = fake, .client = .{ .server = server, .fake = fake, .req = req, .reply = reply } };
+    }
+
+    fn destroy(s: *Setup, gpa: std.mem.Allocator) void {
+        gpa.free(s.client.req);
+        gpa.free(s.client.reply);
+        s.fake.deinit();
+        gpa.destroy(s.fake);
+        gpa.destroy(s.server);
+    }
+
+    /// Tversion and Tattach as v9fs mounts: fid 0 is the root.
+    fn mount(s: *Setup, msize: u32) !void {
+        const c = &s.client;
+        var r = try c.ok(T.version, .{ msize, @as([]const u8, "9P2000.L") });
+        try std.testing.expectEqual(@min(msize, p9.max_msize), try r.int(u32));
+        try std.testing.expectEqualStrings("9P2000.L", try r.str());
+        r = try c.ok(T.attach, .{ @as(u32, 0), @as(u32, std.math.maxInt(u32)), @as([]const u8, "root"), @as([]const u8, ""), @as(u32, 0) });
+        try std.testing.expectEqual(0x80, try r.int(u8));
+    }
+};
+
+fn s_(x: []const u8) []const u8 {
+    return x;
+}
+
+test "mount, walk, getattr, read" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("hello.txt", .file, "hello, world\n");
+    try t.fake.add("sub", .dir, "");
+    try t.fake.add("sub/deep", .dir, "");
+    try t.fake.add("sub/deep/f", .file, "deep file");
+    try t.mount(128 << 10);
+    try std.testing.expectEqual(1, t.fake.forgets);
+    const c = &t.client;
+
+    // Unknown versions are refused, and the msize is capped.
+    var r = try c.ok(T.version, .{ @as(u32, 1 << 24), s_("9P2000.u") });
+    try std.testing.expectEqual(p9.max_msize, try r.int(u32));
+    try std.testing.expectEqualStrings("unknown", try r.str());
+    try t.mount(128 << 10);
+
+    try std.testing.expectEqual(1, try c.walk(0, 1, &.{"hello.txt"}));
+    try std.testing.expectEqual(13, try c.size(1));
+    try c.open(1, 0);
+    const data = try c.readAll(1, gpa, 5);
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings("hello, world\n", data);
+    try c.fails(E.notdir, T.walk, .{ @as(u32, 1), @as(u32, 4), @as([]const []const u8, &.{"x"}) });
+    // Reading a directory, a read past the end.
+    try c.fails(E.isdir, T.read, .{ @as(u32, 0), @as(u64, 0), @as(u32, 10) });
+    r = try c.ok(T.read, .{ @as(u32, 1), @as(u64, 100), @as(u32, 10) });
+    try std.testing.expectEqual(0, try r.int(u32));
+    _ = try c.ok(T.clunk, .{@as(u32, 1)});
+    try std.testing.expectEqual(1, t.fake.closes);
+
+    // Several names at once; the qids follow the path.
+    r = try c.ok(T.walk, .{ @as(u32, 0), @as(u32, 2), @as([]const []const u8, &.{ "sub", "deep", "f" }) });
+    try std.testing.expectEqual(3, try r.int(u16));
+    try std.testing.expectEqual(p9.pathHash("sub"), try Client.qidPath(&r));
+    try std.testing.expectEqual(p9.pathHash("sub/deep"), try Client.qidPath(&r));
+    try std.testing.expectEqual(p9.pathHash("sub/deep/f"), try Client.qidPath(&r));
+    try std.testing.expectEqual(9, try c.size(2));
+    // ".." and "." walk back up.
+    r = try c.ok(T.walk, .{ @as(u32, 2), @as(u32, 3), @as([]const []const u8, &.{ "..", ".", "..", "deep" }) });
+    try std.testing.expectEqual(4, try r.int(u16));
+    _ = try r.bytes(13 * 3);
+    try std.testing.expectEqual(p9.pathHash("sub/deep"), try Client.qidPath(&r));
+    try c.open(3, 0);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    try c.list(3, 4096, gpa, &names);
+    try std.testing.expectEqualStrings("./../f ", names.items);
+
+    // A walk that stops partway: the qids so far, and no newfid; one that fails at once.
+    r = try c.ok(T.walk, .{ @as(u32, 0), @as(u32, 4), @as([]const []const u8, &.{ "sub", "nope", "x" }) });
+    try std.testing.expectEqual(1, try r.int(u16));
+    try c.fails(E.badf, T.getattr, .{ @as(u32, 4), @as(u64, 0) });
+    try c.fails(E.noent, T.walk, .{ @as(u32, 0), @as(u32, 4), @as([]const []const u8, &.{"nope"}) });
+    try std.testing.expectEqual(1, try c.walk(0, 4, &.{ "hello.txt", "x" }));
+    try c.fails(E.badf, T.getattr, .{ @as(u32, 4), @as(u64, 0) });
+    try c.fails(E.inval, T.walk, .{ @as(u32, 0), @as(u32, 4), @as([]const []const u8, &.{"a/b"}) });
+    // Fids in use, unknown fids.
+    try c.fails(E.badf, T.walk, .{ @as(u32, 0), @as(u32, 2), @as([]const []const u8, &.{"sub"}) });
+    try c.fails(E.badf, T.clunk, .{@as(u32, 99)});
+    // A clone; a walk onto itself.
+    try std.testing.expectEqual(0, try c.walk(0, 5, &.{}));
+    try std.testing.expectEqual(1, try c.walk(5, 5, &.{"sub"}));
+    try std.testing.expectEqual(4096, try c.size(5));
+
+    // Unsupported things.
+    try c.fails(E.perm, T.symlink, .{ @as(u32, 0), s_("l"), s_("hello.txt"), @as(u32, 0) });
+    try c.fails(E.opnotsupp, T.xattrwalk, .{ @as(u32, 0), @as(u32, 9), s_("user.x") });
+    try c.fails(E.inval, T.readlink, .{@as(u32, 0)});
+    try c.fails(E.opnotsupp, 0x7e, .{});
+    // A message shorter than its size field says.
+    var bad = [_]u8{ 20, 0, 0, 0, T.getattr, 1, 0 };
+    const n = t.server.handle(&bad, c.reply).reply;
+    try std.testing.expectEqual(11, n);
+    try std.testing.expectEqual(T.lerror + 1, c.reply[4]);
+
+    // Statfs, flush, locks.
+    r = try c.ok(T.statfs, .{@as(u32, 0)});
+    try std.testing.expectEqual(0x01021997, try r.int(u32));
+    try std.testing.expectEqual(4096, try r.int(u32));
+    try std.testing.expectEqual((1 << 30) / 4096, try r.int(u64));
+    try std.testing.expectEqual((1 << 29) / 4096, try r.int(u64));
+    _ = try c.ok(T.flush, .{@as(u16, 3)});
+    r = try c.ok(T.lock, .{ @as(u32, 0), @as(u8, 1), @as(u32, 0), @as(u64, 0), @as(u64, 0), @as(u32, 42), s_("client") });
+    try std.testing.expectEqual(0, try r.int(u8));
+    r = try c.ok(T.getlock, .{ @as(u32, 0), @as(u8, 1), @as(u64, 5), @as(u64, 6), @as(u32, 42), s_("client") });
+    try std.testing.expectEqual(2, try r.int(u8));
+    try std.testing.expectEqual(5, try r.int(u64));
+
+    // Everything clunked: the root is the only node left.
+    for ([_]u32{ 0, 2, 3, 5 }) |fid| _ = try c.ok(T.clunk, .{fid});
+    try std.testing.expectEqual(0, t.server.fidCount());
+    try std.testing.expectEqual(1, t.server.nodeCount());
+}
+
+test "create, write, truncate, readdir in pieces" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.mount(512 << 10);
+    const c = &t.client;
+
+    // lcreate turns the directory's clone into the new, open file.
+    try std.testing.expectEqual(0, try c.walk(0, 1, &.{}));
+    var r = try c.ok(T.lcreate, .{ @as(u32, 1), s_("big.bin"), @as(u32, 0o102), @as(u32, 0o644), @as(u32, 0) });
+    try std.testing.expectEqual(0, try r.int(u8));
+    _ = try r.int(u32);
+    try std.testing.expectEqual(p9.pathHash("big.bin"), try r.int(u64));
+    // 1 MiB in 500 KiB writes (more than fits one message is refused by the client anyway).
+    const big = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 13);
+    var at: usize = 0;
+    while (at < big.len) {
+        const n: u32 = @intCast(@min(500 << 10, big.len - at));
+        r = try c.ok(T.write, .{ @as(u32, 1), @as(u64, at), n, Raw{ .bytes = big[at..][0..n] } });
+        try std.testing.expectEqual(n, try r.int(u32));
+        at += n;
+    }
+    try std.testing.expectEqualSlices(u8, big, t.fake.get("big.bin").?.data.items);
+    try std.testing.expectEqual(1 << 20, try c.size(1));
+    const back = try c.readAll(1, gpa, 512 << 10);
+    defer gpa.free(back);
+    try std.testing.expectEqualSlices(u8, big, back);
+    // Truncation by setattr, and by opening with O_TRUNC.
+    _ = try c.ok(T.setattr, .{ @as(u32, 1), @as(u32, 8), @as(u32, 0), @as(u32, 0), @as(u32, 0), @as(u64, 1000), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0) });
+    try std.testing.expectEqual(1000, try c.size(1));
+    _ = try c.ok(T.setattr, .{ @as(u32, 1), @as(u32, 1), @as(u32, 0o755), @as(u32, 0), @as(u32, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0) });
+    try std.testing.expectEqual(1000, try c.size(1));
+    _ = try c.ok(T.fsync, .{ @as(u32, 1), @as(u32, 0) });
+    _ = try c.ok(T.clunk, .{@as(u32, 1)});
+    try std.testing.expectEqual(1, try c.walk(0, 1, &.{"big.bin"}));
+    try c.open(1, 0o1001);
+    try std.testing.expectEqual(0, try c.size(1));
+    try c.fails(E.isdir, T.lopen, .{ @as(u32, 0), @as(u32, 2) });
+    try c.fails(E.notdir, T.lopen, .{ @as(u32, 1), @as(u32, 0o200000) });
+    // O_EXCL on a file that is there.
+    try std.testing.expectEqual(0, try c.walk(0, 2, &.{}));
+    try c.fails(E.exist, T.lcreate, .{ @as(u32, 2), s_("big.bin"), @as(u32, 0o302), @as(u32, 0o644), @as(u32, 0) });
+    try c.fails(E.inval, T.lcreate, .{ @as(u32, 2), s_(".."), @as(u32, 0o102), @as(u32, 0o644), @as(u32, 0) });
+    try c.fails(E.notdir, T.lcreate, .{ @as(u32, 1), s_("x"), @as(u32, 0o102), @as(u32, 0o644), @as(u32, 0) });
+
+    // Many entries, listed a few at a time: each once, in order, "." and ".." first.
+    var expect: std.ArrayList(u8) = .empty;
+    defer expect.deinit(gpa);
+    try expect.appendSlice(gpa, "./../big.bin ");
+    for (0..40) |i| {
+        var name_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "f{d:0>2}", .{i});
+        try t.fake.add(name, if (i % 3 == 0) .dir else .file, "");
+        try expect.appendSlice(gpa, name);
+        try expect.append(gpa, if (i % 3 == 0) '/' else ' ');
+    }
+    _ = try c.ok(T.mkdir, .{ @as(u32, 0), s_("zdir"), @as(u32, 0o755), @as(u32, 0) });
+    try expect.appendSlice(gpa, "zdir/");
+    try c.fails(E.exist, T.mkdir, .{ @as(u32, 0), s_("zdir"), @as(u32, 0o755), @as(u32, 0) });
+    try c.open(2, 0);
+    for ([_]u32{ 40, 60, 4096 }) |count| {
+        var names: std.ArrayList(u8) = .empty;
+        defer names.deinit(gpa);
+        try c.list(2, count, gpa, &names);
+        try std.testing.expectEqualStrings(expect.items, names.items);
+    }
+    // Too small for even ".": EINVAL; the qids are the walks'.
+    try c.fails(E.inval, T.readdir, .{ @as(u32, 2), @as(u64, 0), @as(u32, 10) });
+    r = try c.ok(T.readdir, .{ @as(u32, 2), @as(u64, 2), @as(u32, 4096) });
+    _ = try r.int(u32);
+    try std.testing.expectEqual(p9.pathHash("big.bin"), try Client.qidPath(&r));
+    try std.testing.expectEqual(3, try r.int(u64));
+    try c.fails(E.notdir, T.readdir, .{ @as(u32, 1), @as(u64, 0), @as(u32, 4096) });
+
+    for ([_]u32{ 0, 1, 2 }) |fid| _ = try c.ok(T.clunk, .{fid});
+    try std.testing.expectEqual(1, t.server.nodeCount());
+}
+
+test "mkdir, unlinkat, rename and renameat, remove" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("a", .dir, "");
+    try t.fake.add("a/b", .dir, "");
+    try t.fake.add("a/b/file", .file, "in a/b");
+    try t.fake.add("other", .file, "other");
+    try t.mount(64 << 10);
+    const c = &t.client;
+
+    // An open file deep inside a directory that moves: the fid follows it.
+    try std.testing.expectEqual(3, try c.walk(0, 1, &.{ "a", "b", "file" }));
+    try c.open(1, 0);
+    try std.testing.expectEqual(1, try c.walk(0, 2, &.{"a"}));
+    _ = try c.ok(T.renameat, .{ @as(u32, 0), s_("a"), @as(u32, 0), s_("moved") });
+    try std.testing.expect(t.fake.get("moved/b/file") != null);
+    try std.testing.expect(t.fake.get("a") == null);
+    const data = try c.readAll(1, gpa, 100);
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings("in a/b", data);
+    try std.testing.expectEqual(4096, try c.size(2));
+    // The moved node's qid is its new path's; a walk to the old path fails.
+    var r = try c.ok(T.walk, .{ @as(u32, 0), @as(u32, 3), @as([]const []const u8, &.{"moved"}) });
+    _ = try r.int(u16);
+    try std.testing.expectEqual(p9.pathHash("moved"), try Client.qidPath(&r));
+    try c.fails(E.noent, T.walk, .{ @as(u32, 0), @as(u32, 4), @as([]const []const u8, &.{"a"}) });
+    // Into its own subdirectory: EINVAL; onto itself: nothing to do.
+    try c.fails(E.inval, T.renameat, .{ @as(u32, 0), s_("moved"), @as(u32, 3), s_("x") });
+    _ = try c.ok(T.renameat, .{ @as(u32, 0), s_("moved"), @as(u32, 0), s_("moved") });
+
+    // Trename (the old way): the fid's file gets a new name in another directory, replacing one.
+    try std.testing.expectEqual(1, try c.walk(0, 4, &.{"other"}));
+    try std.testing.expectEqual(1, try c.walk(0, 5, &.{"moved"}));
+    try std.testing.expectEqual(1, try c.walk(3, 6, &.{"b"}));
+    _ = try c.ok(T.rename, .{ @as(u32, 4), @as(u32, 6), s_("file") });
+    try std.testing.expectEqualStrings("other", t.fake.get("moved/b/file").?.data.items);
+    try std.testing.expect(t.fake.get("other") == null);
+    try std.testing.expectEqual(5, try c.size(4));
+    // The replaced file's open fid is still there, but its path is gone.
+    try c.fails(E.noent, T.getattr, .{ @as(u32, 1), @as(u64, 0) });
+    try c.fails(E.busy, T.rename, .{ @as(u32, 0), @as(u32, 6), s_("root") });
+
+    // unlinkat: a file, a directory that isn't empty, the wrong kinds, one that isn't there.
+    try c.fails(E.notempty, T.unlinkat, .{ @as(u32, 0), s_("moved"), @as(u32, 0x200) });
+    try c.fails(E.isdir, T.unlinkat, .{ @as(u32, 0), s_("moved"), @as(u32, 0) });
+    try c.fails(E.notdir, T.unlinkat, .{ @as(u32, 6), s_("file"), @as(u32, 0x200) });
+    _ = try c.ok(T.unlinkat, .{ @as(u32, 6), s_("file"), @as(u32, 0) });
+    try c.fails(E.noent, T.unlinkat, .{ @as(u32, 6), s_("file"), @as(u32, 0) });
+    try c.fails(E.noent, T.getattr, .{ @as(u32, 4), @as(u64, 0) });
+    _ = try c.ok(T.mkdir, .{ @as(u32, 6), s_("new"), @as(u32, 0o755), @as(u32, 0) });
+    try std.testing.expectEqual(Kind.dir, t.fake.get("moved/b/new").?.kind);
+    _ = try c.ok(T.unlinkat, .{ @as(u32, 6), s_("new"), @as(u32, 0x200) });
+    try c.fails(E.notdir, T.mkdir, .{ @as(u32, 4), s_("x"), @as(u32, 0o755), @as(u32, 0) });
+
+    // Tremove clunks the fid whether it works or not.
+    _ = try c.ok(T.remove, .{@as(u32, 6)});
+    try std.testing.expect(t.fake.get("moved/b") == null);
+    try c.fails(E.badf, T.clunk, .{@as(u32, 6)});
+    try std.testing.expectEqual(0, try c.walk(0, 7, &.{}));
+    try c.fails(E.busy, T.remove, .{@as(u32, 7)});
+    try c.fails(E.badf, T.clunk, .{@as(u32, 7)});
+
+    for ([_]u32{ 0, 1, 2, 3, 4, 5 }) |fid| _ = try c.ok(T.clunk, .{fid});
+    try std.testing.expectEqual(0, t.server.fidCount());
+    try std.testing.expectEqual(1, t.server.nodeCount());
+}
+
+test "the fid table: many fids, collisions, a full name tree" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("d", .dir, "");
+    try t.mount(8192);
+    const c = &t.client;
+    // Fids spread out, clunked out of order.
+    var fids: [64]u32 = undefined;
+    for (&fids, 0..) |*f, i| {
+        f.* = @intCast(1 + (i % 8) * (1 << 17) + (i / 8));
+        try std.testing.expectEqual(1, try c.walk(0, f.*, &.{"d"}));
+    }
+    var i: usize = 0;
+    while (i < fids.len) : (i += 3) _ = try c.ok(T.clunk, .{fids[i]});
+    for (fids, 0..) |f, j| {
+        if (j % 3 == 0) {
+            try c.fails(E.badf, T.getattr, .{ f, @as(u64, 0) });
+        } else {
+            try std.testing.expectEqual(4096, try c.size(f));
+        }
+    }
+    i = 1;
+    while (i < fids.len) : (i += 1) {
+        if (i % 3 != 0) _ = try c.ok(T.clunk, .{fids[i]});
+    }
+    try std.testing.expectEqual(1, t.server.fidCount());
+    try std.testing.expectEqual(1, t.server.nodeCount());
+
+    // A file per node until the tree is full: ENFILE, and nothing left behind.
+    var buf: [16]u8 = undefined;
+    var n: u32 = 0;
+    while (n < p9.node_max) : (n += 1) {
+        const name = try std.fmt.bufPrint(&buf, "f{d}", .{n});
+        try t.fake.add(name, .file, "");
+    }
+    n = 0;
+    while (true) : (n += 1) {
+        const name = try std.fmt.bufPrint(&buf, "f{d}", .{n});
+        const out = try c.rpc(T.walk, .{ @as(u32, 0), 10 + n, @as([]const []const u8, &.{name}) });
+        if (out[4] == T.lerror + 1) {
+            try std.testing.expectEqual(E.nfile, std.mem.readInt(u32, out[7..11], .little));
+            break;
+        }
+    }
+    try std.testing.expectEqual(p9.node_max - 1, n);
+    // Every other one clunked (the table at half load, with deletions): the rest still work.
+    n = 0;
+    while (n < p9.node_max - 1) : (n += 2) _ = try c.ok(T.clunk, .{10 + n});
+    n = 1;
+    while (n < p9.node_max - 1) : (n += 2) try std.testing.expectEqual(0, try c.size(10 + n));
+    try std.testing.expectEqual(p9.node_max / 2, t.server.fidCount());
+    // A new session clunks them all.
+    try t.mount(8192);
+    try std.testing.expectEqual(1, t.server.fidCount());
+    try std.testing.expectEqual(1, t.server.nodeCount());
+}

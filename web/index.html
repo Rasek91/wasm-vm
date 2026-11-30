@@ -11,11 +11,13 @@
     #terminal { flex: 1; min-height: 0; padding: 4px; }
     #status { padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; }
     #status.error { color: #fff; background: #a00; }
+    #pick { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); padding: 12px 20px; font: 16px sans-serif; }
   </style>
 </head>
 <body>
   <div id="terminal"></div>
   <div id="status">loading</div>
+  <button id="pick" hidden>Pick the folder to share</button>
   <script type="module" src="main.js"></script>
 </body>
 </html>

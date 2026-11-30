@@ -30,15 +30,20 @@
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
 //                    the page's server. Without it the guest has no network card.
+//   #share=opfs[:<dir>]|pick&tag=<tag>
+//                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
+//                    the OPFS directory <dir> (default share) or a folder picked after a click on the
+//                    page's button, see share.js. Without it the guest has no shared directory.
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
-// the network's state and counters, `net`);
+// the network's state and counters, `net`, and the shared directory's, `share`);
 // when the guest stops (vCPU 0 stops, or any vCPU fails), `window.vmResult` holds the outcome
 // (for headless tests).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
+import { pickFolder, shareOptions } from './share.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -155,14 +160,21 @@ async function main() {
   const append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
 
   const network = netOptions(location.hash);
-  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null);
+  const share = shareOptions(location.hash);
+  if (share?.kind === 'pick') {
+    status('click the button to pick the folder to share');
+    share.handle = await pickFolder(document.getElementById('pick'));
+    share.name = share.handle.name;
+  }
+  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, image,
-    network: network && { resolver: network.resolver, resolverPort: network.resolverPort } };
+    network: network && { resolver: network.resolver, resolverPort: network.resolverPort },
+    shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag } };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -178,12 +190,13 @@ async function main() {
   };
   let shown = 0;
   let disk = null; // vCPU 0's disk counters (disk.js)
+  let shared = null; // vCPU 0's shared directory counters (share.js)
   // The network: the WebSocket's state (net.js WispSocket) and the engine's counters.
   const net = network && { socket: { state: 'connecting' }, engine: null };
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
-      mips: totalMips(cpus), cpus, disk, net };
+      mips: totalMips(cpus), cpus, disk, net, share: shared };
   };
   const netStatus = () => {
     if (!net) return '';
@@ -246,6 +259,7 @@ async function main() {
         break;
       case 'running': {
         if (data.disk) disk = data.disk;
+        if (data.share) shared = data.share;
         if (data.net && net) net.engine = data.net;
         if (wisp && net) net.socket = { ...net.socket, ...wisp.counters };
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
@@ -258,7 +272,8 @@ async function main() {
         status(`running · ${total.toLocaleString()} instructions · ${totalMips(cpus).toLocaleString()} MIPS` +
           ` · ${(c.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * c.idleMs) / Math.max(c.wallMs, 1))}% idle` +
           (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : '') +
-          netStatus());
+          netStatus() +
+          (shared ? ` · share ${share.name}: ${(shared.readBytes / 1e6).toFixed(1)} MB read, ${(shared.writtenBytes / 1e6).toFixed(1)} MB written` : ''));
         break;
       }
       case 'stopped': {

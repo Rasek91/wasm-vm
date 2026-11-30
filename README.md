@@ -85,6 +85,24 @@ the status line and the console say how it's going. IPv4 only; no ICMP beyond th
 inbound connections. The server decides where the guest may go (`wasm-vm wisp` alone lists its
 options: by default no private or loopback addresses).
 
+Share a directory with the guest: with `#share=` in the page's URL the guest gets a virtio-9p
+device, and mounts it with 9P2000.L:
+```sh
+# http://localhost:8080/?image=/image/#share=opfs:mydir      the browser's OPFS directory mydir
+# http://localhost:8080/?image=/image/#share=pick            a folder on your disk
+mount -t 9p -o trans=virtio share /mnt                       # in the guest
+```
+`opfs:<dir>` serves a directory of the page's origin private file system (made if it isn't there;
+`opfs` alone is `opfs:share`). `pick` shows a button, and the guest boots once you have picked a
+folder with it (read and write permission; Chrome and Edge only). `&tag=<tag>` changes the mount
+tag (default `share`); it can be combined with `#wisp=` (`#wisp=...&token=...&share=opfs`). The
+guest's kernel needs `9p` and `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads
+itself). Every file is root's with mode 0644 (directories 0755): chmod, chown and times are
+accepted but not kept. No symbolic or hard links, device nodes or extended attributes, and a file
+removed while the guest has it open is gone at once. OPFS files are read and written
+synchronously by vCPU 0's worker; a picked folder goes through the slower asynchronous File System
+Access calls, and a file's writes reach the disk when the guest closes it or calls fsync.
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
@@ -112,6 +130,8 @@ Then open http://localhost:8080. Options:
   divergence (one vCPU only)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>`: the guest's network through a
   Wisp server (above); without it the guest has no network card
+- `#share=opfs[:<dir>]|pick&tag=<tag>`: a directory shared with the guest over virtio-9p (above);
+  without it the guest has no shared directory
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 
