@@ -33,6 +33,7 @@ const simd = @import("cpu/a64/simd.zig");
 const Pl011 = @import("dev/pl011.zig").Pl011;
 const blk = @import("dev/virtio/blk.zig");
 const virtio_net = @import("dev/virtio/net.zig");
+const p9 = @import("dev/virtio/p9.zig");
 const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
 const boot_disk = @import("boot/disk.zig");
@@ -78,7 +79,8 @@ pub const Status = enum(u32) {
     disk_boot_failed,
     /// `vm_load_disk` without a disk.
     no_disk,
-    /// `vm_net_attach`: there is a network card already, or no virtio-mmio slot is left.
+    /// `vm_net_attach`, `vm_p9_attach`: there is such a device already, or no virtio-mmio slot is
+    /// left.
     no_slot,
 
     fn of(err: elf.Error) Status {
@@ -135,6 +137,8 @@ pub const Vm = struct {
     dtb_builder: dtb.Builder,
     /// The network behind the network card, if it has one (`attachNet`).
     net: ?*NetHost,
+    /// The 9P server behind the shared directory, if it has one (`attachShare`).
+    share: ?*ShareHost,
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
     /// entry of `cpus`, with the JIT and check mode off. `code_pages` needs
@@ -155,6 +159,7 @@ pub const Vm = struct {
         vm.kernel = null;
         vm.initrd = null;
         vm.net = null;
+        vm.share = null;
         vm.reset(machine.ram_base, 0);
     }
 
@@ -332,17 +337,17 @@ pub const Vm = struct {
         const h = vm.net orelse return;
         const m = &vm.machine;
         for (0..virtio_net.queue_max) |_| {
-            const tx = h.locked(m, transmit, .{ &m.net, &h.tx }) orelse break;
-            if (vm.check) |c| _ = h.locked(&c.machine, transmit, .{ &c.machine.net, &h.tx_mirror });
+            const tx = locked(m, transmit, .{ &m.net, &h.tx }) orelse break;
+            if (vm.check) |c| _ = locked(&c.machine, transmit, .{ &c.machine.net, &h.tx_mirror });
             h.stack.guestFrame(h.tx[0..tx.len], tx.gso);
         }
         h.stack.poll(now);
         for (0..virtio_net.queue_max) |_| {
-            if (!h.locked(m, virtio_net.Net.rxReady, .{&m.net})) break;
+            if (!locked(m, virtio_net.Net.rxReady, .{&m.net})) break;
             const frame = h.stack.nextFrame(&h.rx) orelse break;
-            _ = h.locked(m, virtio_net.Net.deliver, .{ &m.net, frame });
+            _ = locked(m, virtio_net.Net.deliver, .{ &m.net, frame });
             const c = vm.check orelse continue;
-            _ = h.locked(&c.machine, virtio_net.Net.deliver, .{ &c.machine.net, frame });
+            _ = locked(&c.machine, virtio_net.Net.deliver, .{ &c.machine.net, frame });
             vm.cpus[0].slot.state.timer.idled = 0;
             c.state.timer.idled = 0;
         }
@@ -350,6 +355,63 @@ pub const Vm = struct {
 
     fn transmit(n: *virtio_net.Net, out: *[virtio_net.max_tx_frame]u8) ?virtio_net.Tx {
         return n.transmit(out);
+    }
+
+    /// Gives the machine its shared directory with the mount tag `tag` (before `boot`; on both
+    /// machines in check mode), with `host` (set up by the caller) as the 9P server behind it.
+    /// False if it has one already.
+    pub fn attachShare(vm: *Vm, host: *ShareHost, tag: []const u8) bool {
+        if (!vm.machine.attachShare(tag)) return false;
+        if (vm.check) |c| {
+            std.debug.assert(c.machine.attachShare(tag));
+            c.machine.p9.mirror = true;
+        }
+        vm.share = host;
+        return true;
+    }
+
+    /// Answers the shared directory's requests until one needs the host (returned: the host
+    /// carries it out, then calls `shareDone`) or none is left (null). On vCPU 0's worker. While
+    /// the host works on one, the others wait in the queue. Check mode's reference device takes the
+    /// same chains.
+    pub fn shareNext(vm: *Vm) ?*p9.Op {
+        const h = vm.share orelse return null;
+        if (h.current != null) return null;
+        const m = &vm.machine;
+        while (true) {
+            const r = locked(m, p9.P9.take, .{ &m.p9, &h.req }) orelse return null;
+            h.current = r;
+            if (vm.check) |c| {
+                var none: [0]u8 = .{};
+                h.mirror_current = locked(&c.machine, p9.P9.take, .{ &c.machine.p9, &none });
+            }
+            switch (h.server.handle(h.request(), &h.reply)) {
+                .reply => |n| vm.shareReply(n),
+                .host => |op| return op,
+            }
+        }
+    }
+
+    /// The host carried out the operation `shareNext` returned: answers its request.
+    pub fn shareDone(vm: *Vm) void {
+        const h = vm.share orelse return;
+        if (h.current == null) return;
+        vm.shareReply(h.server.finish(h.request(), &h.reply));
+    }
+
+    /// Gives the reply of `len` bytes to the driver (in check mode to the reference's too, where
+    /// it ends a WFI without skipping time, as a disk completion does).
+    fn shareReply(vm: *Vm, len: usize) void {
+        const h = vm.share.?;
+        const r = h.current.?;
+        h.current = null;
+        const m = &vm.machine;
+        locked(m, p9.P9.reply, .{ &m.p9, r, h.reply[0..len] });
+        const c = vm.check orelse return;
+        if (h.mirror_current) |mr| locked(&c.machine, p9.P9.reply, .{ &c.machine.p9, mr, h.reply[0..len] });
+        h.mirror_current = null;
+        vm.cpus[0].slot.state.timer.idled = 0;
+        c.state.timer.idled = 0;
     }
 
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
@@ -377,14 +439,78 @@ pub const NetHost = struct {
     rx: [nat.max_frame]u8,
     /// Where JS puts a Wisp message for `vm_net_input` (the server's messages are 1 MiB at most).
     input: [(1 << 20) + 64]u8,
+};
 
-    /// `f(args)` with the device lock of machine `m` held.
-    fn locked(_: *NetHost, m: *machine.Machine, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
-        m.bus.lock.acquire();
-        defer m.bus.lock.release();
-        return @call(.auto, f, args);
+/// `f(args)` with the device lock of machine `m` held.
+fn locked(m: *machine.Machine, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+    m.bus.lock.acquire();
+    defer m.bus.lock.release();
+    return @call(.auto, f, args);
+}
+
+/// The 9P server behind the shared directory, the request it works on and its reply. On the
+/// engine heap (`vm_p9_attach`), as it's large.
+pub const ShareHost = struct {
+    server: p9.Server,
+    req: [p9.max_msize]u8,
+    reply: [p9.max_msize]u8,
+    /// The request being answered (and the reference device's copy of it, in check mode).
+    current: ?p9.Request,
+    mirror_current: ?p9.Request,
+    /// The operation `vm_p9_next` hands to JS.
+    call: ShareCall,
+
+    fn request(h: *ShareHost) []const u8 {
+        return h.req[0..@min(h.current.?.len, h.req.len)];
     }
 };
+
+/// An operation on the shared directory as JS sees it (web/share.js reads it by these offsets):
+/// `p9.Op` with addresses instead of slices and 64-bit numbers as f64.
+pub const ShareCall = extern struct {
+    kind: u32,
+    flags: u32,
+    path: u32,
+    path_len: u32,
+    path2: u32,
+    path2_len: u32,
+    offset: f64,
+    /// read, readdir: where the bytes go; write: where they are.
+    data: u32,
+    count: u32,
+    // What JS reports.
+    err: u32,
+    n: u32,
+    total: f64,
+    free: f64,
+    attrs: [p9.max_walk]Attr,
+
+    pub const Attr = extern struct {
+        /// 0 none, 1 file, 2 directory.
+        kind: u32,
+        _pad: u32 = 0,
+        size: f64,
+        mtime: f64,
+    };
+};
+
+comptime {
+    // web/share.js reads these.
+    std.debug.assert(@offsetOf(ShareCall, "offset") == 24);
+    std.debug.assert(@offsetOf(ShareCall, "data") == 32);
+    std.debug.assert(@offsetOf(ShareCall, "err") == 40);
+    std.debug.assert(@offsetOf(ShareCall, "total") == 48);
+    std.debug.assert(@offsetOf(ShareCall, "attrs") == 64);
+    std.debug.assert(@sizeOf(ShareCall.Attr) == 24);
+}
+
+/// What `vm_p9_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
+/// page shares a directory).
+pub const share_heap_bytes = 8 << 20;
+
+comptime {
+    std.debug.assert(@sizeOf(ShareHost) + 64 <= share_heap_bytes);
+}
 
 /// What `vm_net_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
 /// page has networking).
@@ -778,6 +904,94 @@ export fn vm_net_attach(resolver: u32, port: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
+/// Gives the machine its shared directory: virtio-9p in the next virtio-mmio slot (before
+/// `vm_boot`), whose mount tag is the `tag_len` bytes at `vm_boot_buffer`, with the 9P server
+/// behind it on the engine heap (`share_heap_bytes`). Returns a `Status`. The host then answers
+/// it: `vm_p9_next` after every slice (and after each `vm_p9_done`) for operations on the
+/// directory, `vm_p9_done` when one is carried out.
+export fn vm_p9_attach(tag_len: u32) u32 {
+    if (instance.share != null) return @intFromEnum(Status.no_slot);
+    if (tag_len == 0 or tag_len > p9.max_tag) return @intFromEnum(Status.too_large);
+    const bytes = alloc(@sizeOf(ShareHost), 64) orelse return @intFromEnum(Status.bad_ram);
+    const h: *ShareHost = @ptrCast(@alignCast(bytes.ptr));
+    h.server.init();
+    h.current = null;
+    h.mirror_current = null;
+    if (!instance.attachShare(h, boot_buffer[0..tag_len])) return @intFromEnum(Status.no_slot);
+    return @intFromEnum(Status.ok);
+}
+
+/// The next operation on the shared directory for the host, as a `ShareCall` (its address), or 0
+/// if there is none (or the host is still working on one). The host writes the results into it
+/// and calls `vm_p9_done`.
+export fn vm_p9_next() u32 {
+    const h = instance.share orelse return 0;
+    const op = instance.shareNext() orelse return 0;
+    const data: []const u8 = if (op.kind == .write) op.in else op.out;
+    h.call = .{
+        .kind = @intFromEnum(op.kind),
+        .flags = op.flags,
+        .path = address(op.path.ptr),
+        .path_len = @intCast(op.path.len),
+        .path2 = address(op.path2.ptr),
+        .path2_len = @intCast(op.path2.len),
+        .offset = @floatFromInt(op.offset),
+        .data = if (data.len > 0) address(data.ptr) else 0,
+        .count = op.count,
+        .err = 0,
+        .n = 0,
+        .total = 0,
+        .free = 0,
+        .attrs = @splat(.{ .kind = 0, .size = 0, .mtime = 0 }),
+    };
+    return address(&h.call);
+}
+
+/// The host carried out the operation `vm_p9_next` returned: answers the guest.
+export fn vm_p9_done() void {
+    const h = instance.share orelse return;
+    const c = &h.call;
+    const op = &h.server.op;
+    op.err = c.err;
+    op.n = c.n;
+    op.total = toU64(c.total);
+    op.free = toU64(c.free);
+    for (&op.attrs, &c.attrs) |*a, ca| {
+        a.* = .{ .kind = switch (ca.kind) {
+            1 => .file,
+            2 => .dir,
+            else => .none,
+        }, .size = toU64(ca.size), .mtime_ms = if (std.math.isFinite(ca.mtime)) ca.mtime else 0 };
+    }
+    instance.shareDone();
+}
+
+/// The shared directory's counters by index (mirrored in web/vm.js): 0 requests, 1 operations
+/// on the host, 2 errors answered, 3 bytes read, 4 bytes written, 5 fids.
+export fn vm_p9_stat(index: u32) u64 {
+    const h = instance.share orelse return 0;
+    const st = h.server.stats;
+    return switch (index) {
+        0 => st.requests,
+        1 => st.host_ops,
+        2 => st.errors,
+        3 => st.read_bytes,
+        4 => st.written_bytes,
+        5 => h.server.fidCount(),
+        else => 0,
+    };
+}
+
+fn address(p: anytype) u32 {
+    return @intCast(@intFromPtr(p));
+}
+
+fn toU64(x: f64) u64 {
+    if (!(x >= 0)) return 0;
+    if (x >= 0x1p64) return std.math.maxInt(u64);
+    return @intFromFloat(x);
+}
+
 /// The WebSocket to the Wisp server is open (a new one: any earlier streams are gone).
 export fn vm_net_open() void {
     if (instance.net) |h| h.stack.wispOpen();
@@ -933,6 +1147,8 @@ test {
     _ = @import("dev/virtio/mmio.zig");
     _ = blk;
     _ = virtio_net;
+    _ = @import("dev/virtio/p9.zig");
+    _ = @import("dev/virtio/p9_test.zig");
     _ = @import("net/ring.zig");
     _ = @import("net/eth.zig");
     _ = @import("net/ipv4.zig");
@@ -1071,4 +1287,54 @@ test Status {
     try std.testing.expectEqual(Status.invalid_elf, Status.of(error.InvalidElf));
     try std.testing.expect(!inMemory(0, 1));
     try std.testing.expect(!inMemory(1, 0));
+}
+
+test "Vm with a shared directory: requests from the queue, operations for the host, replies" {
+    const gpa = std.testing.allocator;
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const h = try gpa.create(ShareHost);
+    defer gpa.destroy(h);
+    h.server.init();
+    h.current = null;
+    h.mirror_current = null;
+    try std.testing.expect(t.attachShare(h, "tag"));
+    try std.testing.expect(!t.attachShare(h, "tag"));
+    try std.testing.expectEqual(1, t.machine.virtioSlots());
+    try std.testing.expectEqual(null, t.shareNext());
+
+    // What the driver does: a queue, Tversion in one buffer, room for the reply in another.
+    const ram = tv.ram;
+    const base = machine.ram_base;
+    const p = &t.machine.p9;
+    p.transport.regs.status = 0xf;
+    p.transport.regs.queues[0] = .{ .num = 4, .ready = true, .desc = base + 0x1000, .driver = base + 0x2000, .device = base + 0x3000 };
+    const msg = "\x15\x00\x00\x00\x64\xff\xff\x00\x00\x02\x00\x08\x009P2000.L";
+    @memcpy(ram[0x4000..][0..msg.len], msg);
+    const desc = struct {
+        fn f(r: []u8, i: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const at = 0x1000 + 16 * i;
+            std.mem.writeInt(u64, r[at..][0..8], addr, .little);
+            std.mem.writeInt(u32, r[at + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, r[at + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, r[at + 14 ..][0..2], next, .little);
+        }
+    }.f;
+    desc(ram, 0, base + 0x4000, msg.len, 1, 1);
+    desc(ram, 1, base + 0x5000, 64, 2, 0);
+    std.mem.writeInt(u16, ram[0x2004..][0..2], 0, .little);
+    std.mem.writeInt(u16, ram[0x2002..][0..2], 1, .little);
+
+    // Tversion asks the host to forget its handles, then the reply goes to the driver.
+    const op = t.shareNext().?;
+    try std.testing.expectEqual(p9.OpKind.forget, op.kind);
+    try std.testing.expectEqual(null, t.shareNext());
+    t.shareDone();
+    try std.testing.expectEqual(1, std.mem.readInt(u16, ram[0x3002..][0..2], .little));
+    try std.testing.expectEqual(msg.len, std.mem.readInt(u32, ram[0x3008..][0..4], .little));
+    try std.testing.expectEqual(p9.T.version + 1, ram[0x5004]);
+    try std.testing.expectEqual(128 << 10, std.mem.readInt(u32, ram[0x5007..][0..4], .little));
+    try std.testing.expectEqualStrings("9P2000.L", ram[0x500d..][0..8]);
+    try std.testing.expectEqual(null, t.shareNext());
 }

@@ -48,6 +48,7 @@ const smp = @import("../cpu/smp.zig");
 const psci = @import("../dev/psci.zig");
 const Blk = @import("../dev/virtio/blk.zig").Blk;
 const Net = @import("../dev/virtio/net.zig").Net;
+const P9 = @import("../dev/virtio/p9.zig").P9;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const virtio_queue = @import("../dev/virtio/queue.zig");
@@ -59,7 +60,7 @@ pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
 pub const pl031_base: u64 = 0x0901_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
-/// take them in the order they are attached (`attachDisk`, `attachNet`).
+/// take them in the order they are attached (`attachDisk`, `attachNet`, `attachShare`).
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
@@ -366,6 +367,9 @@ pub const Machine = struct {
     /// virtio-net, once attached (`attachNet`).
     net: Net,
     has_net: bool,
+    /// virtio-9p, once attached (`attachShare`).
+    p9: P9,
+    has_p9: bool,
     /// virtio-mmio slots 0 to `n_slots` - 1 hold devices.
     n_slots: u32,
     devices: [fixed_devices + max_virtio]Device,
@@ -420,6 +424,9 @@ pub const Machine = struct {
         m.net.init(m.bus.dma(), &m.gic, 0);
         m.net.on_kick = .{ .ctx = m, .f = wakeIo };
         m.has_net = false;
+        m.p9.init(m.bus.dma(), &m.gic, 0);
+        m.p9.on_kick = .{ .ctx = m, .f = wakeIo };
+        m.has_p9 = false;
         m.n_slots = 0;
         m.bus.devices = m.devices[0..fixed_devices];
         m.psci = false;
@@ -449,6 +456,7 @@ pub const Machine = struct {
         m.rtc.reset();
         for (m.blks[0..m.n_disks]) |*b| b.reset();
         if (m.has_net) m.net.reset();
+        if (m.has_p9) m.p9.reset();
     }
 
     /// Gives the machine another disk of `sectors` 512-byte sectors: virtio-blk in the next
@@ -481,6 +489,20 @@ pub const Machine = struct {
         return true;
     }
 
+    /// Gives the machine its shared directory with the mount tag `tag`: virtio-9p in the next
+    /// virtio-mmio slot. The directory is the host's (`P9.take`, `P9.reply`). False if it has one
+    /// already, or no slot is left.
+    pub fn attachShare(m: *Machine, tag: []const u8) bool {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.has_p9 or m.n_slots == max_virtio) return false;
+        m.p9.setTag(tag);
+        m.p9.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(m.p9.device(m.slotBase()));
+        m.has_p9 = true;
+        return true;
+    }
+
     fn slotBase(m: *const Machine) u64 {
         return virtio_base + virtio_mmio.size * @as(u64, m.n_slots);
     }
@@ -503,8 +525,8 @@ pub const Machine = struct {
         return s.timer.base;
     }
 
-    /// A disk has a request for the host, or the network card frames: vCPU 0's worker handles
-    /// them, so wake it.
+    /// A disk has a request for the host, the network card frames, or the shared directory a
+    /// request: vCPU 0's worker handles them, so wake it.
     fn wakeIo(ctx: *anyopaque) void {
         const m: *Machine = @ptrCast(@alignCast(ctx));
         m.cpus[0].kick(smp.event_io, true);
@@ -535,6 +557,8 @@ pub const Machine = struct {
         m.n_disks = other.n_disks;
         m.net.copyFrom(&other.net);
         m.has_net = other.has_net;
+        m.p9.copyFrom(&other.p9);
+        m.has_p9 = other.has_p9;
         m.n_slots = other.n_slots;
         m.bus.devices = m.devices[0..other.bus.devices.len];
         m.gic.update();

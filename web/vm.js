@@ -18,18 +18,21 @@ const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'fram
   'tcpOpened', 'udpOpened', 'up', 'down', 'held']; // main.zig vm_net_stat
 const WISP_STATES = ['none', 'handshake', 'ready'];
 const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
+const SHARE_STATS = ['requests', 'hostOps', 'errors', 'readBytes', 'writtenBytes', 'fids']; // main.zig vm_p9_stat
 
 // The engine's part of the memory: its data, stack and code maps (32 MiB), per vCPU its state,
-// block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), and with a network card its stack
-// (main.zig net_heap_bytes, 24 MiB). vm_init and vm_net_attach fail if they outgrow this.
+// block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
+// (main.zig net_heap_bytes, 24 MiB), and with a shared directory its 9P server (main.zig
+// share_heap_bytes, 8 MiB). vm_init, vm_net_attach and vm_p9_attach fail if they outgrow this.
 const ENGINE_BASE_PAGES = 512;
 const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
+const ENGINE_SHARE_PAGES = 128;
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
 // reference interpreter's copy of it.
-export function layout(ramPages, check, nCpus = 1, net = false) {
-  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0);
+export function layout(ramPages, check, nCpus = 1, net = false, share = false) {
+  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) + (share ? ENGINE_SHARE_PAGES : 0);
   return { enginePages, ramPages, pages: enginePages + ramPages * (check ? 2 : 1) };
 }
 
@@ -201,6 +204,20 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       const s = Object.fromEntries(NET_STATS.map((name, i) => [name, Number(vm.vm_net_stat(i))]));
       return { ...s, wisp: WISP_STATES[s.wisp] ?? s.wisp };
     },
+
+    // Gives the machine its shared directory (virtio-9p in the next virtio-mmio slot, before boot)
+    // with the mount tag `tag`. share.js's ShareHost answers it.
+    attachShare(tag) {
+      const bytes = new TextEncoder().encode(tag);
+      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length).set(bytes);
+      expect('vm_p9_attach', vm.vm_p9_attach(bytes.length));
+    },
+
+    // The address of the next operation on the shared directory (main.zig ShareCall), or 0; once
+    // it's carried out (its results written there), shareDone.
+    shareNext: () => vm.vm_p9_next() >>> 0,
+    shareDone: () => vm.vm_p9_done(),
+    shareStats: () => Object.fromEntries(SHARE_STATS.map((name, i) => [name, Number(vm.vm_p9_stat(i))])),
 
     // The real-time clock: the epoch time (seconds) when the counter was zero.
     setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),

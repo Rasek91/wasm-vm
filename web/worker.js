@@ -5,9 +5,11 @@
 // PL011 output, progress and the stop reason go to the main thread; terminal input comes from it,
 // to vCPU 0's worker. With a network card, vCPU 0's worker also runs the network (net.js NetHost):
 // the Wisp server's messages come from the main thread's WebSocket, and what to send goes back.
+// With a shared directory it serves that too (share.js ShareHost).
 import { createVm } from './vm.js';
 import { Disk, DiskHost } from './disk.js';
 import { NetHost } from './net.js';
+import { ShareHost, openTree } from './share.js';
 
 // Guest instructions per vm_run. Small enough that a guest printing in a loop (at least a store
 // and a branch per byte) can't fill the engine's 64 KiB PL011 buffer between two drains.
@@ -19,8 +21,9 @@ const DISK_SLICE_MS = 2; // while disk chunks are on their way: return to the ev
 // Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
 let input = new Uint8Array(0);
 let feed = () => {};
-// vCPU 0's worker's network, if the page has one.
+// vCPU 0's worker's network and shared directory, if the page has them.
 let net = null;
+let share = null;
 
 onmessage = ({ data }) => {
   if (data.type?.startsWith('net-')) {
@@ -87,7 +90,7 @@ async function bootDisk(vm, memory, { append, extra, entry, seed }) {
 }
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
-  ramPages, jit, threshold, check, timeOrigin, image, network }) {
+  ramPages, jit, threshold, check, timeOrigin, image, network, shared }) {
   const vm = await createVm({ module, memory, mem, cpu, nCpus, enginePages, ramPages, jit, threshold, check });
   // The guest's counter runs on the page's clock, the same for every vCPU.
   const now = () => performance.timeOrigin + performance.now() - timeOrigin;
@@ -100,6 +103,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     for (const d of image?.disks ?? []) disks.push(new DiskHost(vm, new Disk({ base: image.base, ...d }), memory, vm.ramAddress));
     // The network card goes into the slot after the disks.
     if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));
+    // The shared directory after it.
+    if (shared) share = new ShareHost(vm, memory, await openTree(shared), shared.tag);
     if (kernel) {
       const t0 = performance.now();
       vm.loadKernel(await fetchBytes(kernel));
@@ -133,6 +138,7 @@ function run(vm, clock, now, port, check) {
   const disk = disks.length > 0 ? diskHost : null;
   disk?.poll();
   net?.poll();
+  share?.poll();
   const deadline = start + (disk?.busy ? DISK_SLICE_MS : SLICE_MS);
   let stop;
   do {
@@ -141,12 +147,13 @@ function run(vm, clock, now, port, check) {
     feed();
     disk?.poll();
     net?.poll();
+    share?.poll();
   } while (stop === 'budget' && performance.now() < deadline);
   const end = performance.now();
   clock.ms += end - start;
 
   const progress = { cpu: vm.cpu, insns: vm.insns(), ms: clock.ms, idleMs: clock.idleMs, idles: clock.idles,
-    wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats() };
+    wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats(), share: share?.stats() };
   if (stop === 'budget') {
     postMessage({ type: 'running', ...progress, stats: vm.stats() });
     port.postMessage(null);
@@ -157,9 +164,10 @@ function run(vm, clock, now, port, check) {
     clock.idles++;
     postMessage({ type: 'running', ...progress, stats: vm.stats() });
     const asleep = performance.now();
-    // Check mode's clock skips to the next timer in WFI: while the disk has requests out, wait for
-    // them instead (the vCPU waits for the disk).
-    const sleep = check && disk?.busy ? disk.settled() : vm.sleep(ms);
+    // Check mode's clock skips to the next timer in WFI: while the disk or the shared directory has
+    // requests out, wait for them instead (the vCPU waits for the device).
+    const waits = check ? [disk?.busy && disk.settled(), share?.pending].filter((w) => w) : [];
+    const sleep = waits.length > 0 ? Promise.race(waits) : vm.sleep(ms);
     sleep.then(() => {
       clock.idleMs += performance.now() - asleep;
       run(vm, clock, now, port, check);
