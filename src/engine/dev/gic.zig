@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const Size = @import("../ir/ir.zig").Size;
+const snapshot = @import("../vm/snapshot.zig");
 
 pub const max_cpus = 8;
 /// Interrupt IDs: 0–15 SGIs, 16–31 PPIs, 32–127 SPIs.
@@ -90,6 +91,27 @@ pub const Gic = struct {
         const n = g.n_cpus;
         const wake = g.wake;
         g.* = .{ .n_cpus = n, .outputs = outputs, .wake = wake };
+        g.update();
+    }
+
+    /// Snapshots (vm/snapshot.zig): the distributor and the CPU interfaces, without the
+    /// connections.
+    pub fn save(g: *const Gic, w: *snapshot.Writer) snapshot.Error!void {
+        var copy = g.*;
+        copy.outputs = @splat(null);
+        copy.wake = null;
+        try w.value(copy);
+    }
+
+    /// Takes a snapshot's state, keeping the connections, and sets the outputs from it.
+    pub fn load(g: *Gic, r: *snapshot.Reader) snapshot.Error!void {
+        const saved = try r.value(Gic);
+        if (saved.n_cpus != g.n_cpus) return error.Corrupt;
+        const outputs = g.outputs;
+        const wake = g.wake;
+        g.* = saved;
+        g.outputs = outputs;
+        g.wake = wake;
         g.update();
     }
 

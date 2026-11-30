@@ -63,6 +63,142 @@ export function syncAccess() {
   return typeof FileSystemFileHandle !== 'undefined' && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function';
 }
 
+// Removes the OPFS entry at `path` and everything under it (nothing if it isn't there). A file
+// with a sync access handle open somewhere can't be removed: that's retried for `waitMs` (a
+// reloaded page's old worker may still be closing its handles), then it's an EBUSY.
+export async function opfsRemove(path, { waitMs = 3000 } = {}) {
+  const names = path.split('/').filter((n) => n !== '');
+  const name = names.pop();
+  let dir;
+  try {
+    dir = await opfsDirectory(names.join('/'), false);
+  } catch (e) {
+    if (errorCode(e) === 'ENOENT') return;
+    throw e;
+  }
+  for (const deadline = performance.now() + waitMs; ;) {
+    try {
+      await dir.removeEntry(name, { recursive: true });
+      return;
+    } catch (e) {
+      const code = errorCode(e);
+      if (code === 'ENOENT') return;
+      if (code !== 'EBUSY' || performance.now() > deadline) throw new FsError(code, `${path}: ${e.message}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
+// Files of an OPFS directory through sync access handles (a dedicated worker), by name: the disk
+// overlays (disk.js Overlay's store) and the snapshots (snapshot.js). Reads and writes are
+// synchronous and go straight between the file and the memory (shared memory too, bounced through
+// a buffer of its own where the browser doesn't take that).
+export class SyncFiles {
+  // Opens (with `create`: makes) the files `names` in the OPFS directory `path`. A file another
+  // context has open is retried for `waitMs`, then it's an EBUSY.
+  static async open(path, names, { create = true, waitMs = 3000 } = {}) {
+    const dir = await opfsDirectory(path, create);
+    const files = new SyncFiles(path);
+    try {
+      for (const name of names) {
+        const handle = await dir.getFileHandle(name, { create });
+        for (const deadline = performance.now() + waitMs; ;) {
+          try {
+            files.handles.set(name, await handle.createSyncAccessHandle());
+            break;
+          } catch (e) {
+            if (errorCode(e) !== 'EBUSY' || performance.now() > deadline) throw new FsError(errorCode(e), `${path}/${name}: ${e.message}`);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        }
+      }
+    } catch (e) {
+      files.close();
+      throw e;
+    }
+    return files;
+  }
+
+  constructor(path) {
+    this.path = path;
+    this.handles = new Map(); // name -> FileSystemSyncAccessHandle
+    this.persistent = true;
+    this.direct = true; // the handles take views of shared memory
+    this.bounce = null;
+  }
+
+  handle(name) {
+    const h = this.handles.get(name);
+    if (!h) throw new FsError('ENOENT', `${this.path}/${name}: not open`);
+    return h;
+  }
+
+  size(name) {
+    return this.handle(name).getSize();
+  }
+
+  // Bytes read (fewer than dst.length past the end of the file).
+  read(name, at, dst) {
+    return this.io(name, at, dst, false);
+  }
+
+  write(name, at, src) {
+    const n = this.io(name, at, src, true);
+    if (n !== src.length) throw new FsError('ENOSPC', `${this.path}/${name}: wrote ${n} of ${src.length} bytes`);
+    return n;
+  }
+
+  io(name, at, view, write) {
+    const h = this.handle(name);
+    const shared = typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer;
+    if (!shared || this.direct) {
+      try {
+        return write ? h.write(view, { at }) : h.read(view, { at });
+      } catch (e) {
+        if (!shared || !(e instanceof TypeError)) throw e;
+        this.direct = false;
+      }
+    }
+    this.bounce ??= new Uint8Array(4 << 20);
+    let done = 0;
+    while (done < view.length) {
+      const n = Math.min(view.length - done, this.bounce.length);
+      const b = this.bounce.subarray(0, n);
+      if (write) {
+        b.set(view.subarray(done, done + n));
+        const k = h.write(b, { at: at + done });
+        done += k;
+        if (k < n) break;
+      } else {
+        const k = h.read(b, { at: at + done });
+        view.set(b.subarray(0, k), done);
+        done += k;
+        if (k < n) break;
+      }
+    }
+    return done;
+  }
+
+  truncate(name, size) {
+    this.handle(name).truncate(size);
+  }
+
+  flush() {
+    for (const h of this.handles.values()) h.flush();
+  }
+
+  close() {
+    for (const h of this.handles.values()) {
+      try {
+        h.close();
+      } catch {
+        // Closed already.
+      }
+    }
+    this.handles.clear();
+  }
+}
+
 const MAX_HANDLES = 4096; // cached handles by path, beyond which the cache starts over
 
 function parentOf(path) {

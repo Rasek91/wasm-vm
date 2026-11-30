@@ -21,6 +21,7 @@ const Device = @import("../../vm/machine.zig").Device;
 const Gic = @import("../gic.zig").Gic;
 const queue = @import("queue.zig");
 const mmio = @import("mmio.zig");
+const snapshot = @import("../../vm/snapshot.zig");
 const Queue = queue.Queue;
 const Piece = queue.Piece;
 
@@ -161,6 +162,55 @@ pub const Blk = struct {
         // Requests the host took are completed on both sides; the ones still pending are too.
         for (&b.requests) |*r| {
             if (r.state == .taken) r.state = .pending;
+        }
+    }
+
+    /// Snapshots (vm/snapshot.zig): the transport, the requests in flight and the order they wait
+    /// in.
+    pub fn save(b: *const Blk, w: *snapshot.Writer) snapshot.Error!void {
+        try b.transport.save(w);
+        try w.value(b.generation);
+        try w.value(b.serial);
+        try w.value(b.pending_len);
+        for (0..b.pending_len) |i| try w.value(b.pending[(b.pending_head + i) % queue_max]);
+        var n: u32 = 0;
+        for (b.requests) |r| n += @intFromBool(r.state != .free);
+        try w.value(n);
+        for (&b.requests, 0..) |*r, slot| {
+            if (r.state == .free) continue;
+            try w.value(@as(u8, @intCast(slot)));
+            try w.value(r.*);
+        }
+    }
+
+    /// Takes a snapshot's state (the disk is the same). Requests the host had taken are lost with
+    /// the host that took them: they wait to be taken again (reads and writes can be redone).
+    pub fn load(b: *Blk, r: *snapshot.Reader) snapshot.Error!void {
+        try b.transport.load(r);
+        b.generation = try r.value(u32);
+        b.serial = try r.value([id_len]u8);
+        const n_pending = try r.value(u32);
+        if (n_pending > queue_max) return error.Corrupt;
+        for (b.pending[0..n_pending]) |*p| p.* = try r.value(u8);
+        for (&b.requests) |*q| q.state = .free;
+        const n = try r.value(u32);
+        if (n > queue_max) return error.Corrupt;
+        for (0..n) |_| {
+            const slot = try r.value(u8);
+            if (slot >= queue_max) return error.Corrupt;
+            b.requests[slot] = try r.value(Request);
+            if (b.requests[slot].state == .free or b.requests[slot].n_pieces > seg_max) return error.Corrupt;
+        }
+        b.pending_head = 0;
+        b.pending_len = n_pending;
+        for (b.pending[0..n_pending]) |slot| {
+            if (slot >= queue_max or b.requests[slot].state != .pending) return error.Corrupt;
+        }
+        for (&b.requests, 0..) |*q, slot| {
+            if (q.state != .taken) continue;
+            q.state = .pending;
+            b.pending[b.pending_len] = @intCast(slot);
+            b.pending_len += 1;
         }
     }
 

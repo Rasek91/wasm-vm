@@ -15,7 +15,7 @@ e.g. an extracted Alpine minirootfs with packages, or a disk image) into an ext4
 compressed, content-addressed chunks, plus `vm.json` with the kernel, a small initramfs (an `/init`
 that loads the disk's modules from `--modules`, the kernel's `/lib/modules/<version>`, and mounts
 it) and the command line. The page attaches the disk as virtio-blk and fetches only the chunks the
-guest reads; writes stay in memory.
+guest reads; its writes go to the browser's OPFS (below), so they survive a reload.
 ```sh
 zig build
 zig-out/bin/wasm-vm image --rootfs rootfs/ --kernel vmlinuz-virt \
@@ -119,6 +119,32 @@ ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and 
 started by seatd-launch. There is no 3D (no virgl) and no EDID. The guest's frames reach the canvas
 once per animation frame: only the rectangle that changed is copied out of the shared memory.
 
+Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk.
+An overlay is keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt image starts
+with a fresh one. Reads look in the overlay first, then in the chunks. The overlay is made durable
+when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` in the URL (or the
+"Reset disk" button) discards the image's overlays and snapshots before it starts. `?overlay=0`
+keeps the writes in memory only. If another tab already has the disk, this one keeps its writes
+in memory and says so in the status line. Overlays and snapshots live under `wasm-vm/` in the
+origin's OPFS. An overlay's file only grows: chunks that a resume or a deleted snapshot left behind
+aren't reused until the overlay is reset.
+
+Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
+aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's
+buffers) and the disks' overlay indexes. The "Snapshot" button (or `window.vmSnapshot.take()`)
+pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume and Delete.
+`?resume=1` resumes the image's latest snapshot instead of booting, and `?resume=<id>` resumes a
+given one. The page must have the same image, devices, vCPUs, RAM and engine build. `?mem`, `?smp`
+and `?ram` default to the snapshot's, and the engine says what doesn't match. After a resume:
+- The disks are back to what they were at the snapshot. Writes made after it are dropped.
+- The network starts over. TCP connections the guest had open get resets, and UDP flows are gone.
+  The guest keeps its address and DHCP lease, since the network always hands out the same ones.
+- The shared directory's open files are reopened by path the next time the guest uses them. A file
+  the host removed or renamed in the meantime gives an error.
+- The guest's clock continues from the snapshot's time, so its wall clock lags behind by however
+  long the snapshot sat (`hwclock -s` or NTP fixes this; the RTC reads the real time).
+- Check mode (`?check=1`) has no snapshots.
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
@@ -150,11 +176,14 @@ Then open http://localhost:8080. Options:
   without it the guest has no shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
+- `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then)
+- `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting
+- `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 
 ## Test
 ```sh
-zig build test        # unit tests
+zig build test        # unit tests (and the disk overlay's, in node)
 zig build test-node   # the bare programs on the wasm32 engine in node
 ```

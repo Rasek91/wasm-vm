@@ -22,6 +22,7 @@ const Device = @import("../../vm/machine.zig").Device;
 const Gic = @import("../gic.zig").Gic;
 const queue = @import("queue.zig");
 const mmio = @import("mmio.zig");
+const snapshot = @import("../../vm/snapshot.zig");
 const Queue = queue.Queue;
 const Piece = queue.Piece;
 
@@ -99,6 +100,16 @@ pub const Net = struct {
         n.mac = other.mac;
         n.mirror = true;
         n.setBackend();
+    }
+
+    /// Snapshots (vm/snapshot.zig): the transport (the queues). Frames go through at once, so none
+    /// are in flight; the MAC address is the host's.
+    pub fn save(n: *const Net, w: *snapshot.Writer) snapshot.Error!void {
+        try n.transport.save(w);
+    }
+
+    pub fn load(n: *Net, r: *snapshot.Reader) snapshot.Error!void {
+        try n.transport.load(r);
     }
 
     fn negotiated(n: *const Net, feature: u64) bool {

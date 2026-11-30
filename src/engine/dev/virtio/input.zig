@@ -16,6 +16,7 @@ const Device = @import("../../vm/machine.zig").Device;
 const Gic = @import("../gic.zig").Gic;
 const queue = @import("queue.zig");
 const mmio = @import("mmio.zig");
+const snapshot = @import("../../vm/snapshot.zig");
 const Queue = queue.Queue;
 
 pub const device_id = 18;
@@ -124,6 +125,31 @@ pub const Input = struct {
         i.transport = transport;
         i.transport.regs = other.transport.regs;
         i.setBackend();
+    }
+
+    /// Snapshots (vm/snapshot.zig): the transport, the configuration selection and the events
+    /// waiting.
+    pub fn save(i: *const Input, w: *snapshot.Writer) snapshot.Error!void {
+        try i.transport.save(w);
+        try w.value(i.kind);
+        try w.value(i.select);
+        try w.value(i.subsel);
+        try w.value(i.stats);
+        try w.value(i.len);
+        for (0..i.len) |k| try w.value(i.ring[(i.head + k) % ring_capacity]);
+    }
+
+    pub fn load(i: *Input, r: *snapshot.Reader) snapshot.Error!void {
+        try i.transport.load(r);
+        if (try r.value(Kind) != i.kind) return error.Corrupt;
+        i.select = try r.value(u8);
+        i.subsel = try r.value(u8);
+        i.stats = try r.value(Stats);
+        const n = try r.value(u32);
+        if (n > ring_capacity) return error.Corrupt;
+        for (i.ring[0..n]) |*e| e.* = try r.value(Event);
+        i.head = 0;
+        i.len = n;
     }
 
     /// Queues a batch of events and delivers what the driver has buffers for; false (the batch

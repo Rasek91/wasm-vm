@@ -12,6 +12,7 @@ const std = @import("std");
 const Device = @import("../vm/machine.zig").Device;
 const Size = @import("../ir/ir.zig").Size;
 const timer = @import("timer.zig");
+const snapshot = @import("../vm/snapshot.zig");
 
 pub const Pl031 = struct {
     /// The host's epoch time (seconds) when the counter was zero.
@@ -53,6 +54,19 @@ pub const Pl031 = struct {
     pub fn reset(r: *Pl031) void {
         r.offset = 0;
         r.regs = .{};
+    }
+
+    /// Snapshots (vm/snapshot.zig): what the guest set. Not the epoch: the host sets that for the
+    /// counter it runs now, so the clock reads the host's time after a load (plus what the guest
+    /// added).
+    pub fn save(r: *const Pl031, w: *snapshot.Writer) snapshot.Error!void {
+        try w.value(r.offset);
+        try w.value(r.regs);
+    }
+
+    pub fn load(r: *Pl031, from: *snapshot.Reader) snapshot.Error!void {
+        r.offset = try from.value(i64);
+        r.regs = try from.value(Regs);
     }
 
     pub fn seconds(r: *const Pl031, cpu: u32) u64 {

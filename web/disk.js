@@ -1,45 +1,233 @@
 // A chunked disk (built by `wasm-vm image`): fixed-size chunks named by their content hash, fetched
-// lazily over HTTP and kept in memory, with the guest's writes in an overlay on top. Used by vCPU 0's
-// worker, which owns the disk: it takes the virtio-blk requests from the engine (DiskHost), moves
-// their data between guest RAM and the disk, and completes them.
+// lazily over HTTP and kept in memory, with the guest's writes in a copy-on-write overlay on top
+// (`Overlay`: in OPFS, so they survive a reload, or in memory). Used by vCPU 0's worker, which owns
+// the disk: it takes the virtio-blk requests from the engine (DiskHost), moves their data between
+// guest RAM and the disk, and completes them.
 //
 // vm.json's `disk`: { size, chunk_size, compression: 'deflate-raw' | 'none', chunks: [hash | null] }.
 // A null chunk is all zeros and isn't stored; the others are at `chunks/<hash>` next to vm.json,
 // where <hash> is the start of the SHA-256 of the chunk's (uncompressed) bytes, checked on arrival.
 //
-// Reads look at the overlay first, then the cache, then fetch. A write copies the chunk into the
-// overlay first (fetching it unless the write covers it all), so the overlay holds whole chunks:
-// the OPFS overlay of a later stage can store them as they are.
+// Reads look at the overlay first, then the cache, then fetch. A write puts the whole chunk into the
+// overlay first (fetching it unless the write covers it all), so the overlay holds whole chunks.
 
 const SECTOR = 512;
 const CACHE_BYTES = 1 << 30; // fetched chunks kept in memory (the oldest go first beyond this)
 
+// The overlay: the disk's written chunks in a store of two files, 'index' and 'data'. The data file
+// holds chunk-sized slots (slot k at k * chunkSize); the index is a 64-byte header and then, for
+// every chunk of the disk, its slot + 1 (0: not written, a Uint32 each, little-endian).
+//   header: 'wvm-ovl1', version (u32), chunk size, chunks, slots used, frozen (the slots below it
+//   belong to snapshots: never written again), then 16 random bytes naming this overlay (a reset
+//   makes a new one, which the snapshots of the old one don't fit).
+// A write to a chunk whose slot isn't frozen goes there; any other write copies the chunk into a
+// new slot first (copy on write). The index is written through as it changes; `flush` makes it all
+// durable (the guest's FLUSH, and the page going away). Slots a resume or a deleted snapshot left
+// behind aren't reused: the data file only grows (until the overlay is reset).
+//
+// A store: { read(file, at, dst) -> bytes read, write(file, at, src), size(file), flush(),
+// close(), persistent }. MemoryStore below; opfs.js SyncFiles for OPFS (worker.js opens it).
+const INDEX_MAGIC = 'wvm-ovl1';
+const INDEX_VERSION = 1;
+const INDEX_HEADER = 64;
+
+export class Overlay {
+  constructor(store, chunkSize, nChunks) {
+    Object.assign(this, { store, chunkSize, nChunks });
+    this.slots = new Uint32Array(nChunks);
+    this.nSlots = 0;
+    this.frozen = 0;
+    this.instance = '';
+    this.counters = { slotWrites: 0, copies: 0, flushes: 0 };
+    const header = new Uint8Array(INDEX_HEADER);
+    const view = new DataView(header.buffer);
+    const fits = store.size('index') === INDEX_HEADER + 4 * nChunks && store.read('index', 0, header) === INDEX_HEADER &&
+      new TextDecoder().decode(header.subarray(0, 8)) === INDEX_MAGIC && view.getUint32(8, true) === INDEX_VERSION &&
+      view.getUint32(12, true) === chunkSize && view.getUint32(16, true) === nChunks;
+    if (fits) {
+      this.nSlots = view.getUint32(20, true);
+      this.frozen = view.getUint32(24, true);
+      this.instance = hex(header.subarray(28, 44));
+      store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
+      // The slots are written before the index points to them: a slot past nSlots can't be in it.
+      if (this.slots.some((s) => s > this.nSlots)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
+      this.reopened = true;
+    } else {
+      this.instance = hex(crypto.getRandomValues(new Uint8Array(16)));
+      this.writeIndex();
+      this.reopened = false;
+    }
+  }
+
+  // Index entry `i` (or all of it) and the header, to the store.
+  writeIndex(i = -1) {
+    const header = new Uint8Array(INDEX_HEADER);
+    const view = new DataView(header.buffer);
+    header.set(new TextEncoder().encode(INDEX_MAGIC));
+    view.setUint32(8, INDEX_VERSION, true);
+    view.setUint32(12, this.chunkSize, true);
+    view.setUint32(16, this.nChunks, true);
+    view.setUint32(20, this.nSlots, true);
+    view.setUint32(24, this.frozen, true);
+    header.set(this.instance.match(/../g).map((b) => parseInt(b, 16)), 28);
+    if (i < 0) {
+      this.store.write('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
+    } else {
+      this.store.write('index', INDEX_HEADER + 4 * i, new Uint8Array(this.slots.buffer, 4 * i, 4));
+    }
+    this.store.write('index', 0, header);
+  }
+
+  has(i) {
+    return this.slots[i] !== 0;
+  }
+
+  // Whether chunk `i` is here and its slot can be written in place.
+  writable(i) {
+    return this.slots[i] !== 0 && this.slots[i] - 1 >= this.frozen;
+  }
+
+  // Copies [at, at + dst.length) of chunk `i` (which is here) into `dst`.
+  read(i, at, dst) {
+    const n = this.store.read('data', (this.slots[i] - 1) * this.chunkSize + at, dst);
+    // Past the end of the data file (a slot given out for a write that covers it): zeros.
+    if (n < dst.length) dst.fill(0, n);
+  }
+
+  // Copies `src` into chunk `i` (writable) at `at`.
+  write(i, at, src) {
+    this.store.write('data', (this.slots[i] - 1) * this.chunkSize + at, src);
+  }
+
+  // Gives chunk `i` a new slot holding `bytes` (a whole chunk; null: the caller writes all of it
+  // next), so it's writable.
+  put(i, bytes) {
+    const slot = this.nSlots++;
+    if (bytes) this.store.write('data', slot * this.chunkSize, bytes);
+    if (this.slots[i] !== 0) this.counters.copies++;
+    this.counters.slotWrites++;
+    this.slots[i] = slot + 1;
+    this.writeIndex(i);
+  }
+
+  flush() {
+    this.counters.flushes++;
+    this.store.flush();
+  }
+
+  // For a snapshot: the index as it is now (a copy), whose slots are never written again.
+  freeze() {
+    this.frozen = this.nSlots;
+    this.writeIndex();
+    return this.slots.slice();
+  }
+
+  // Resuming a snapshot: back to the index `freeze` gave it.
+  adopt(slots) {
+    if (slots.length !== this.nChunks || slots.some((s) => s > this.nSlots)) throw new Error('the snapshot\'s disk index doesn\'t fit the disk overlay');
+    this.slots.set(slots);
+    this.frozen = this.nSlots;
+    this.writeIndex();
+  }
+
+  stats() {
+    let chunks = 0;
+    for (const s of this.slots) if (s !== 0) chunks++;
+    return { chunks, slots: this.nSlots, frozen: this.frozen, persistent: this.store.persistent, ...this.counters };
+  }
+}
+
+function hex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// A store in memory (?overlay=0, no OPFS, and the tests): files of 64 KiB pages.
+const PAGE = 65536;
+
+export class MemoryStore {
+  constructor() {
+    this.files = new Map(); // name -> { size, pages: Map<index, Uint8Array> }
+    this.persistent = false;
+    this.flushes = 0;
+  }
+
+  file(name) {
+    let f = this.files.get(name);
+    if (!f) this.files.set(name, (f = { size: 0, pages: new Map() }));
+    return f;
+  }
+
+  size(name) {
+    return this.files.get(name)?.size ?? 0;
+  }
+
+  read(name, at, dst) {
+    const f = this.file(name);
+    const n = Math.max(0, Math.min(dst.length, f.size - at));
+    for (let done = 0; done < n;) {
+      const p = Math.floor((at + done) / PAGE);
+      const off = (at + done) % PAGE;
+      const k = Math.min(n - done, PAGE - off);
+      const page = f.pages.get(p);
+      if (page) dst.set(page.subarray(off, off + k), done);
+      else dst.fill(0, done, done + k);
+      done += k;
+    }
+    return n;
+  }
+
+  write(name, at, src) {
+    const f = this.file(name);
+    for (let done = 0; done < src.length;) {
+      const p = Math.floor((at + done) / PAGE);
+      const off = (at + done) % PAGE;
+      const k = Math.min(src.length - done, PAGE - off);
+      let page = f.pages.get(p);
+      if (!page) f.pages.set(p, (page = new Uint8Array(PAGE)));
+      page.set(src.subarray(done, done + k), off);
+      done += k;
+    }
+    f.size = Math.max(f.size, at + src.length);
+    return src.length;
+  }
+
+  flush() {
+    this.flushes++;
+  }
+
+  close() {}
+}
+
 export class Disk {
-  // `base`: the URL of the image directory (ending in '/').
-  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks }, { verify = true } = {}) {
+  // `base`: the URL of the image directory (ending in '/'); `overlay`: where the writes go (default:
+  // in memory).
+  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks }, { verify = true, overlay = null } = {}) {
     if (chunks.length * chunkSize !== size) throw new Error(`the disk index has ${chunks.length} chunks of ${chunkSize} bytes for ${size} bytes`);
     Object.assign(this, { base, size, chunkSize, compression, chunks, verify });
     this.cache = new Map(); // chunk index -> Uint8Array (insertion order = age)
     this.cached = 0;
     this.fetching = new Map(); // chunk index -> Promise<Uint8Array>
-    this.overlay = new Map(); // chunk index -> Uint8Array (written chunks)
+    this.overlay = overlay ?? new Overlay(new MemoryStore(), chunkSize, chunks.length);
     this.zero = new Uint8Array(chunkSize);
-    this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0 };
+    this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0, flushes: 0 };
   }
 
   get sectors() {
     return this.size / SECTOR;
   }
 
-  // The chunk if it is here (overlay, cache or zero), else null.
+  // Whether chunk `i` is here (overlay, cache or zero).
+  here(i) {
+    return this.overlay.has(i) || this.chunks[i] === null || this.cache.has(i);
+  }
+
+  // The image's chunk `i` (not the overlay's) if it's here (cache or zero), else null.
   peek(i) {
-    const o = this.overlay.get(i);
-    if (o) return o;
     if (this.chunks[i] === null) return this.zero;
     return this.cache.get(i) ?? null;
   }
 
-  // The chunk, fetched if needed.
+  // The image's chunk, fetched if needed.
   chunk(i) {
     const here = this.peek(i);
     if (here) return Promise.resolve(here);
@@ -73,8 +261,8 @@ export class Disk {
     c.fetchedBytes += raw.byteLength;
     c.chunkBytes += bytes.length;
     c.fetchMs += performance.now() - t0;
-    // Written meanwhile? The overlay wins.
-    if (this.overlay.has(i)) return this.overlay.get(i);
+    // Written meanwhile? The overlay has it now.
+    if (this.overlay.has(i)) return bytes;
     this.cache.set(i, bytes);
     this.cached += bytes.length;
     for (const [k, v] of this.cache) {
@@ -94,7 +282,7 @@ export class Disk {
     const { first, last } = this.span(pos, len);
     let all = true;
     for (let i = first; i <= last; i++) {
-      if (this.peek(i)) continue;
+      if (this.here(i)) continue;
       all = false;
       this.chunk(i).catch((e) => (this.loadError = e));
     }
@@ -115,6 +303,18 @@ export class Disk {
     return { first, last };
   }
 
+  // Calls f(chunk, offset in it, start in the pieces' bytes, length) for [pos, pos + total).
+  each(pos, total, f) {
+    for (let done = 0; done < total;) {
+      const i = Math.floor(pos / this.chunkSize);
+      const at = pos - i * this.chunkSize;
+      const n = Math.min(total - done, this.chunkSize - at);
+      f(i, at, done, n);
+      done += n;
+      pos += n;
+    }
+  }
+
   // Copies [pos, pos + total) into `dests` (Uint8Arrays, in order). Returns null when done, or a
   // Promise that resolves when it is.
   read(pos, dests) {
@@ -124,27 +324,32 @@ export class Disk {
     if (total === 0) return null;
     const { first, last } = this.span(pos, total);
     const missing = [];
-    for (let i = first; i <= last; i++) if (!this.peek(i)) missing.push(this.chunk(i));
+    for (let i = first; i <= last; i++) if (!this.here(i)) missing.push(this.chunk(i));
     if (missing.length === 0) {
       this.copyOut(pos, dests);
       return null;
     }
-    return Promise.all(missing).then(() => this.copyOut(pos, dests));
+    // A chunk evicted from the cache before the copy is fetched again (only with far more in flight
+    // than the cache holds).
+    const copy = () => {
+      const { first: f, last: l } = this.span(pos, total);
+      const again = [];
+      for (let i = f; i <= l; i++) if (!this.here(i)) again.push(this.chunk(i));
+      if (again.length > 0) return Promise.all(again).then(copy);
+      this.copyOut(pos, dests);
+      return undefined;
+    };
+    return Promise.all(missing).then(copy);
   }
 
   copyOut(pos, dests) {
     for (const d of dests) {
-      let done = 0;
-      while (done < d.length) {
-        const i = Math.floor(pos / this.chunkSize);
-        const at = pos - i * this.chunkSize;
-        const n = Math.min(d.length - done, this.chunkSize - at);
-        // A chunk evicted from the cache since it was fetched is fetched again, which can't
-        // happen within one request: the cache holds far more than a request.
-        d.set(this.peek(i).subarray(at, at + n), done);
-        done += n;
-        pos += n;
-      }
+      this.each(pos, d.length, (i, at, done, n) => {
+        const out = d.subarray(done, done + n);
+        if (this.overlay.has(i)) this.overlay.read(i, at, out);
+        else out.set(this.peek(i).subarray(at, at + n));
+      });
+      pos += d.length;
     }
   }
 
@@ -157,16 +362,10 @@ export class Disk {
     const { first, last } = this.span(pos, total);
     const missing = [];
     for (let i = first; i <= last; i++) {
-      if (this.overlay.has(i)) continue;
-      const start = i * this.chunkSize;
-      const covered = pos <= start && pos + total >= start + this.chunkSize;
-      if (covered) {
-        this.overlay.set(i, new Uint8Array(this.chunkSize));
-      } else if (!this.peek(i)) {
-        missing.push(this.chunk(i));
-      }
+      if (this.overlay.has(i) || this.covered(i, pos, total)) continue;
+      if (!this.peek(i)) missing.push(this.chunk(i));
     }
-    const apply = () => this.copyIn(pos, sources, first, last);
+    const apply = () => this.copyIn(pos, sources, total, first, last);
     if (missing.length === 0) {
       apply();
       return null;
@@ -174,10 +373,29 @@ export class Disk {
     return Promise.all(missing).then(apply);
   }
 
-  copyIn(pos, sources, first, last) {
+  // Whether [pos, pos + total) covers chunk `i`.
+  covered(i, pos, total) {
+    const start = i * this.chunkSize;
+    return pos <= start && pos + total >= start + this.chunkSize;
+  }
+
+  copyIn(pos, sources, total, first, last) {
+    // First every chunk writable: a new slot for one the write covers, else a copy of what the
+    // chunk holds now (a frozen slot's, or the image's).
     for (let i = first; i <= last; i++) {
-      if (this.overlay.has(i)) continue;
-      this.overlay.set(i, this.peek(i).slice());
+      if (this.overlay.writable(i)) continue;
+      if (this.covered(i, pos, total)) {
+        this.overlay.put(i, null);
+      } else if (this.overlay.has(i)) {
+        const bytes = new Uint8Array(this.chunkSize);
+        this.overlay.read(i, 0, bytes);
+        this.overlay.put(i, bytes);
+      } else {
+        const base = this.peek(i);
+        // Evicted from the cache since it arrived: fetch it again, then start over.
+        if (!base) return this.chunk(i).then(() => this.copyIn(pos, sources, total, first, last));
+        this.overlay.put(i, base);
+      }
       const c = this.cache.get(i);
       if (c) {
         this.cache.delete(i);
@@ -185,20 +403,20 @@ export class Disk {
       }
     }
     for (const s of sources) {
-      let done = 0;
-      while (done < s.length) {
-        const i = Math.floor(pos / this.chunkSize);
-        const at = pos - i * this.chunkSize;
-        const n = Math.min(s.length - done, this.chunkSize - at);
-        this.overlay.get(i).set(s.subarray(done, done + n), at);
-        done += n;
-        pos += n;
-      }
+      this.each(pos, s.length, (i, at, done, n) => this.overlay.write(i, at, s.subarray(done, done + n)));
+      pos += s.length;
     }
+    return undefined;
+  }
+
+  // The guest's FLUSH: the writes so far made durable.
+  flush() {
+    this.counters.flushes++;
+    this.overlay.flush();
   }
 
   stats() {
-    return { ...this.counters, cachedBytes: this.cached, overlayBytes: this.overlay.size * this.chunkSize, fetching: this.fetching.size };
+    return { ...this.counters, cachedBytes: this.cached, overlay: this.overlay.stats(), fetching: this.fetching.size };
   }
 }
 
@@ -254,7 +472,8 @@ export class DiskHost {
     try {
       if (kind === T_IN) pending = this.disk.read(pos, pieces);
       else if (kind === T_OUT) pending = this.disk.write(pos, pieces);
-      else if (kind !== T_FLUSH) throw new Error(`request type ${kind}`);
+      else if (kind === T_FLUSH) this.disk.flush();
+      else throw new Error(`request type ${kind}`);
     } catch (e) {
       return this.fail(id, e);
     }

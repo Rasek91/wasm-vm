@@ -26,6 +26,17 @@
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 1024 for a kernel, 512 for
 //                    a ?bare= program, which is short; 1 in check mode)
+//   ?overlay=0       the disks' writes stay in memory (gone with the page) instead of going to their
+//                    OPFS overlay; no snapshots then. The default (1) keeps them in OPFS, per disk
+//                    (keyed by its content: a changed image starts with a fresh overlay), so they
+//                    survive a reload. If another tab has the disk open, its writes stay in memory
+//                    (the status line says so).
+//   ?resume=1|<id>   resumes the latest snapshot of this image (or snapshot <id>) instead of booting.
+//                    The page needs the same image, devices (#wisp, #share, #display), vCPUs, RAM and
+//                    engine build as when it was taken (?mem, ?smp and ?ram default to the
+//                    snapshot's); the disks go back to what they were then.
+//   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
+//                    the #reset again); the "Reset disk" button does this
 //   #wisp=<url>&token=<token>&dns=<ip[:port]>
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
@@ -49,11 +60,25 @@
 // `display`: frames shown, fps, the engine's counters);
 // when the guest stops (vCPU 0 stops, or any vCPU fails), `window.vmResult` holds the outcome
 // (for headless tests).
+//
+// Snapshots (snapshot.js): the "Snapshot" button (window.vmSnapshot.take()) pauses every vCPU
+// between slices and saves the machine (CPU state, the RAM that isn't zeros, every device) and the
+// disks' overlay indexes to OPFS; "Snapshots" lists them, to resume or delete (vmSnapshot.list(),
+// .remove(id)). After a resume the guest goes on where it was, with these differences:
+//   - the network starts over: the TCP connections the guest had get resets (RSTs), UDP flows are
+//     gone; its address and DHCP lease stay valid (the network hands out fixed ones);
+//   - the shared directory's open files are opened again by path when the guest next uses them (one
+//     removed or renamed by the host meanwhile gives an error);
+//   - the guest's clock goes on from the snapshot's time: its wall clock lags by the time between
+//     snapshot and resume (hwclock -s or NTP fixes it; the RTC reads the real time);
+//   - the disks go back to the snapshot (the writes since are discarded);
+//   - check mode has no snapshots.
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
+import { diskId, hex, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -63,14 +88,17 @@ const MAX_PAGES = { 32: 65536, 64: 262144 };
 const STATUS_MS = 250;
 
 const params = new URLSearchParams(location.search);
-const mem = params.get('mem') ?? '32';
+let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
 const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
 let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
-const nCpus = Number(params.get('smp') ?? 1);
+let nCpus = Number(params.get('smp') ?? 1);
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
-const build = `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
+const overlay = params.get('overlay') !== '0';
+const resume = params.get('resume');
+const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
+let build = buildName();
 const statusLine = document.getElementById('status');
 const term = new Terminal({ convertEol: true }); // bare programs print bare \n
 term.open(document.getElementById('terminal'));
@@ -123,15 +151,13 @@ function summary({ insns, ms, stats }, cpus) {
 }
 
 async function main() {
-  if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
   // A shared memory needs SharedArrayBuffer, which browsers only allow on cross-origin isolated
   // pages: served with Cross-Origin-Opener-Policy: same-origin and
   // Cross-Origin-Embedder-Policy: require-corp (wasm-vm serve sends both).
   if (!crossOriginIsolated) {
     throw new Error('the page is not cross-origin isolated: serve it with COOP/COEP headers (wasm-vm serve)');
   }
-  if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
-  if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
+  if (check && resume) throw new Error('check mode has no snapshots: ?check=1 can\'t ?resume=');
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   let bare = params.get('bare');
   let kernel = params.get('kernel');
@@ -145,11 +171,13 @@ async function main() {
   const absolute = (url, base = location.href) => (url ? new URL(url, base).href : null);
   // An image: vm.json gives the kernel, initrd, command line, RAM and disk.
   let image = null;
+  let imageText = '';
   if (imageUrl) {
     const json = absolute(imageUrl.endsWith('.json') ? imageUrl : `${imageUrl.replace(/\/?$/, '/')}vm.json`);
     const response = await fetch(json);
     if (!response.ok) throw new Error(`${json}: ${response.status} ${response.statusText}`);
-    const spec = await response.json();
+    imageText = await response.text();
+    const spec = JSON.parse(imageText);
     image = { base: absolute('./', json), disks: [spec.disk, ...(spec.disks ?? [])].filter((d) => d), boot: spec.boot ?? null };
     if (spec.boot === 'disk' && !kernel) {
       image.boot = 'disk';
@@ -163,9 +191,47 @@ async function main() {
     if (!params.has('append') && spec.append) params.set('append', spec.append);
     if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
   }
+  const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
+
+  // What the snapshots are of: the image (its vm.json), or the kernel and initrd, or the program.
+  const imageKey = image ? `image ${imageText}` : kernel ? `kernel ${absolute(kernel)} ${absolute(initrd)}` : `bare ${absolute(bare)}`;
+  const imageId = await sha256(imageKey);
+  const imageHex = hex(imageId);
+  // The disks' overlays, by content (two alike in one image get one each).
+  const diskIds = [];
+  for (const d of image?.disks ?? []) {
+    let id = await diskId(d);
+    if (diskIds.includes(id)) id = `${id}.${diskIds.length}`;
+    diskIds.push(id);
+    d.id = id;
+  }
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  if (hashParams.has('reset')) {
+    status('discarding the disk overlays and snapshots of this image');
+    await resetImage(imageHex, diskIds);
+    hashParams.delete('reset');
+    const rest = hashParams.toString();
+    history.replaceState(null, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`);
+  }
+  let snapshot = null; // the meta.json of the snapshot to resume
+  if (resume) {
+    const all = await listSnapshots(imageHex);
+    snapshot = resume === '1' ? all[0] : all.find((m) => m.id === resume);
+    if (!snapshot) throw new Error(resume === '1' ? 'no snapshot of this image to resume' : `no snapshot ${resume} of this image`);
+    const adopt = (name, value, current, set) => {
+      if (!params.has(name)) set(value);
+      else if (String(current) !== String(value)) throw new Error(`snapshot ${snapshot.id} is of ?${name}=${value}, not ${current}`);
+    };
+    adopt('mem', snapshot.mem, mem, (v) => (mem = v));
+    adopt('smp', snapshot.smp, nCpus, (v) => (nCpus = v));
+    adopt('ram', snapshot.ram, ramMiB, (v) => (ramMiB = v));
+    build = buildName();
+  }
+  if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
+  if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
+  if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
   const ramPages = ramMiB * 16;
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
-  const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
   // A full disk's command line is the boot entry's, unless ?append= replaces it.
   let append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
 
@@ -190,10 +256,14 @@ async function main() {
   const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
-  const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
+  const engineResponse = await fetch(`engine${mem}.wasm`);
+  if (!engineResponse.ok) throw new Error(`engine${mem}.wasm: ${engineResponse.status} ${engineResponse.statusText}`);
+  const engineBytes = new Uint8Array(await engineResponse.arrayBuffer());
+  const [module, engineHash] = await Promise.all([WebAssembly.compile(engineBytes), sha256(engineBytes).then(hex)]);
+  if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, image,
+    timeOrigin: performance.timeOrigin, image, overlay, imageId, resume: snapshot,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort },
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height } };
@@ -217,11 +287,102 @@ async function main() {
   let displayEngine = null;
   // The network: the WebSocket's state (net.js WispSocket) and the engine's counters.
   const net = network && { socket: { state: 'connecting' }, engine: null };
+  const warnings = [];
+  let readies = 0; // workers that have started
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
-      mips: totalMips(cpus), cpus, disk, net, share: shared, display: display && { ...display.stats(), engine: displayEngine } };
+      mips: totalMips(cpus), cpus, disk, net, share: shared, display: display && { ...display.stats(), engine: displayEngine },
+      warnings };
   };
+
+  // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
+  const snapshots = { busy: false, paused: null, done: null };
+  const takeSnapshot = async () => {
+    if (check) throw new Error('check mode has no snapshots');
+    if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
+    if (readies < nCpus) throw new Error('the machine is still starting');
+    if (snapshots.busy) throw new Error('a snapshot is being taken');
+    snapshots.busy = true;
+    const t0 = performance.now();
+    try {
+      await new Promise((resolve) => {
+        const paused = new Set();
+        snapshots.paused = (cpu) => {
+          paused.add(cpu);
+          if (paused.size === nCpus) resolve();
+        };
+        for (const w of workers) w.postMessage({ type: 'pause' });
+      });
+      const pauseMs = performance.now() - t0;
+      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: imageUrl ?? kernel ?? bare, search: location.search,
+        engine: engineHash, mem, smp: nCpus, ram: ramMiB,
+        devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
+      const done = await new Promise((resolve, reject) => {
+        snapshots.done = { resolve, reject };
+        workers[0].postMessage({ type: 'snapshot', meta });
+      });
+      return { ...done, pauseMs, ms: performance.now() - t0 };
+    } finally {
+      snapshots.paused = null;
+      snapshots.done = null;
+      for (const w of workers) w.postMessage({ type: 'resume' });
+      snapshots.busy = false;
+    }
+  };
+  const resumeUrl = (id) => {
+    const search = new URLSearchParams(location.search);
+    search.set('resume', id);
+    return `${location.pathname}?${search}${location.hash}`;
+  };
+  window.vmSnapshot = {
+    take: takeSnapshot,
+    list: () => listSnapshots(imageHex),
+    remove: removeSnapshot,
+    resumeUrl,
+  };
+  const panel = document.getElementById('snapshots');
+  const showSnapshots = async () => {
+    const list = await listSnapshots(imageHex);
+    panel.replaceChildren();
+    if (list.length === 0) panel.textContent = 'no snapshots of this image';
+    const table = document.createElement('table');
+    for (const m of list) {
+      const row = table.insertRow();
+      row.insertCell().textContent = new Date(m.created).toLocaleString();
+      row.insertCell().textContent = `${(m.bytes / 1e6).toFixed(1)} MB`;
+      row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}`;
+      const go = document.createElement('button');
+      go.textContent = 'Resume';
+      go.onclick = () => location.assign(resumeUrl(m.id));
+      const del = document.createElement('button');
+      del.textContent = 'Delete';
+      del.onclick = async () => {
+        await removeSnapshot(m.id).catch((e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
+        showSnapshots();
+      };
+      row.insertCell().append(go, ' ', del);
+    }
+    panel.append(table);
+  };
+  document.getElementById('snaps').onclick = () => {
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) showSnapshots();
+  };
+  document.getElementById('snap').onclick = async () => {
+    status('taking a snapshot');
+    try {
+      const m = await takeSnapshot();
+      status(`snapshot ${m.id}: ${(m.bytes / 1e6).toFixed(1)} MB in ${Math.round(m.ms)} ms`);
+      if (!panel.hidden) showSnapshots();
+    } catch (e) {
+      status(`snapshot: ${e.message}`, true);
+    }
+  };
+  // The disks' writes made durable when the page goes away or out of sight.
+  const flush = () => workers[0]?.postMessage({ type: 'flush' });
+  addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
   const netStatus = () => {
     if (!net) return '';
     const s = net.socket;
@@ -261,7 +422,27 @@ async function main() {
         status(`booting ${data.what}: ${data.cmdline} (loaded in ${Math.round(data.ms)} ms, ` +
           `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
         break;
+      case 'resumed':
+        window.vmResumed = { id: snapshot.id, ...data };
+        status(`resumed snapshot ${snapshot.id} (${(data.bytes / 1e6).toFixed(1)} MB in ${Math.round(data.ms)} ms)`);
+        break;
+      case 'warning':
+        warnings.push(data.message);
+        console.warn(data.message);
+        status(data.message, true);
+        break;
+      case 'paused':
+        snapshots.paused?.(data.cpu);
+        break;
+      case 'snapshot-done':
+        snapshots.done?.resolve(data.meta);
+        break;
+      case 'snapshot-failed':
+        snapshots.done?.reject(new Error(data.message));
+        break;
       case 'ready':
+        readies++;
+        if (readies === nCpus && !check) document.getElementById('snap').disabled = false;
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
@@ -351,9 +532,22 @@ async function main() {
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(text) }));
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
-  status(kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
+  status(snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
+  // Resuming: the page's clock goes on from the snapshot's.
+  if (snapshot) options.timeOrigin = performance.timeOrigin + performance.now() - snapshot.nowMs;
   spawn(0);
 }
+
+// "Reset disk": the page again with #reset (and without ?resume=).
+document.getElementById('reset').onclick = () => {
+  const search = new URLSearchParams(location.search);
+  search.delete('resume');
+  const hash = new URLSearchParams(location.hash.slice(1));
+  hash.delete('reset');
+  const rest = hash.toString();
+  history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}#${rest ? `${rest}&` : ''}reset`);
+  location.reload();
+};
 
 main().catch((e) => {
   status(e.message, true);

@@ -23,6 +23,7 @@ const Device = @import("../../vm/machine.zig").Device;
 const Gic = @import("../gic.zig").Gic;
 const queue = @import("queue.zig");
 const mmio = @import("mmio.zig");
+const snapshot = @import("../../vm/snapshot.zig");
 const Queue = queue.Queue;
 
 pub const device_id = 16;
@@ -307,6 +308,60 @@ pub const Gpu = struct {
         g.transport.regs = other.transport.regs;
         g.host = host;
         g.setBackend();
+    }
+
+    /// Snapshots (vm/snapshot.zig): everything but the pool's contents (the snapshot's data has
+    /// the units in use, `poolRuns`), and the display the page reads.
+    pub fn save(g: *const Gpu, w: *snapshot.Writer) snapshot.Error!void {
+        try g.transport.save(w);
+        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "stats" }) |f| {
+            try w.value(@field(g, f));
+        }
+        if (g.host) |h| try w.value(h.display.*);
+    }
+
+    /// Takes a snapshot's state, and rebuilds the page's display from it: the scanout all damaged,
+    /// the cursor and the mode as they were. The pool's contents come after (the snapshot's data).
+    pub fn load(g: *Gpu, r: *snapshot.Reader) snapshot.Error!void {
+        try g.transport.load(r);
+        const units = g.units;
+        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "stats" }) |f| {
+            @field(g, f) = try r.value(@TypeOf(@field(g, f)));
+        }
+        if (g.units != units) return error.Corrupt;
+        for (g.resources) |res| {
+            if (res.id == 0) continue;
+            if (@as(u64, res.pixels) + res.pixel_units > units or @as(u64, res.entries) + res.entry_units > units) return error.Corrupt;
+        }
+        const h = g.host orelse return;
+        const saved = try r.value(Display);
+        const d = h.display;
+        d.acquire();
+        const pool_address = d.pool;
+        const serial = d.serial;
+        d.* = saved;
+        d.lock = 1;
+        d.pool = pool_address;
+        d.serial = serial;
+        d.release();
+        g.setScanout(g.scanout);
+    }
+
+    /// The runs of pool units in use: the pool's part of a snapshot's data.
+    pub fn poolRuns(g: *const Gpu, out: []snapshot.Run) ?[]snapshot.Run {
+        var n: usize = 0;
+        var i: u32 = 0;
+        while (i < g.units) : (i += 1) {
+            if (!g.isUsed(i)) continue;
+            if (n > 0 and out[n - 1].first + out[n - 1].n == i) {
+                out[n - 1].n += 1;
+                continue;
+            }
+            if (n == out.len) return null;
+            out[n] = .{ .first = i, .n = 1 };
+            n += 1;
+        }
+        return out[0..n];
     }
 
     /// The host changes the display mode: the driver is told (a configuration change) and reads

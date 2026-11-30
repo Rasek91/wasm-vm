@@ -28,6 +28,7 @@ const Device = @import("../../vm/machine.zig").Device;
 const Gic = @import("../gic.zig").Gic;
 const queue = @import("queue.zig");
 const mmio = @import("mmio.zig");
+const snapshot = @import("../../vm/snapshot.zig");
 
 pub const device_id = 9;
 pub const queue_max = 128;
@@ -333,6 +334,71 @@ pub const Server = struct {
             s.free_nodes = i;
         }
         s.nodes[0] = .{ .parent = 0, .next = none, .refs = 1, .opens = 0, .qid = pathHash(""), .kind = .dir, .state = .linked, .name_len = 0, .name = undefined };
+    }
+
+    /// Snapshots (vm/snapshot.zig): the session (msize), the name tree and the fids, between
+    /// requests. The host's handles aren't part of it: the host opens files by path when they are
+    /// used, so the guest's fids go on working after a load (if the directory still has the files).
+    pub fn save(s: *const Server, w: *snapshot.Writer) snapshot.Error!void {
+        try w.value(s.msize);
+        try w.value(s.stats);
+        try w.value(s.buckets);
+        var n: u32 = 0;
+        for (&s.nodes) |*node| n += @intFromBool(node.state != .free);
+        try w.value(n);
+        for (&s.nodes, 0..) |*node, i| {
+            if (node.state == .free) continue;
+            try w.value(@as(u32, @intCast(i)));
+            inline for (.{ "parent", "next", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
+                try w.value(@field(node, f));
+            }
+            try w.bytes(node.nameOf());
+        }
+        try w.value(s.n_fids);
+        for (&s.fids, 0..) |*f, i| {
+            if (!f.used) continue;
+            try w.value(@as(u32, @intCast(i)));
+            try w.value(f.*);
+        }
+    }
+
+    pub fn load(s: *Server, r: *snapshot.Reader) snapshot.Error!void {
+        s.init();
+        s.msize = try r.value(u32);
+        if (s.msize > max_msize) return error.Corrupt;
+        s.stats = try r.value(Stats);
+        s.buckets = try r.value([node_max]u32);
+        for (&s.nodes) |*node| node.state = .free;
+        const n = try r.value(u32);
+        if (n > node_max) return error.Corrupt;
+        for (0..n) |_| {
+            const i = try r.value(u32);
+            if (i >= node_max) return error.Corrupt;
+            const node = &s.nodes[i];
+            inline for (.{ "parent", "next", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
+                @field(node, f) = try r.value(@TypeOf(@field(node, f)));
+            }
+            if (node.state == .free) return error.Corrupt;
+            @memcpy(node.name[0..node.name_len], try r.bytes(node.name_len));
+        }
+        // The free list, lowest first (as `init` makes it).
+        s.free_nodes = none;
+        var i: u32 = node_max;
+        while (i > 0) {
+            i -= 1;
+            if (s.nodes[i].state != .free) continue;
+            s.nodes[i].next = s.free_nodes;
+            s.free_nodes = i;
+        }
+        if (s.nodes[0].state == .free) return error.Corrupt;
+        s.n_fids = try r.value(u32);
+        if (s.n_fids > fid_slots) return error.Corrupt;
+        for (0..s.n_fids) |_| {
+            const slot = try r.value(u32);
+            if (slot >= fid_slots) return error.Corrupt;
+            s.fids[slot] = try r.value(Fid);
+            if (!s.fids[slot].used or s.fids[slot].node >= node_max) return error.Corrupt;
+        }
     }
 
     /// Clunks every fid (a new session, or the device was reset).
@@ -1141,6 +1207,17 @@ pub const P9 = struct {
         p.generation = other.generation;
         p.mirror = true;
         p.setBackend();
+    }
+
+    /// Snapshots (vm/snapshot.zig): the transport and the generation; the tag is the host's.
+    pub fn save(p: *const P9, w: *snapshot.Writer) snapshot.Error!void {
+        try p.transport.save(w);
+        try w.value(p.generation);
+    }
+
+    pub fn load(p: *P9, r: *snapshot.Reader) snapshot.Error!void {
+        try p.transport.load(r);
+        p.generation = try r.value(u32);
     }
 
     /// Takes the next request: copies the chain's readable part into `out` (as much as fits); null
