@@ -4,23 +4,28 @@
 //! One connection:
 //! 1. HTTP: `GET /healthz` answers 200; anything but a WebSocket upgrade on the configured path
 //!    is refused (404/426/400), then the Origin allowlist (403) and the token (401) are checked
-//!    before upgrading. Nothing is allocated for a connection before that.
+//!    before upgrading. Nothing is allocated for a connection before that but its buffers.
 //! 2. Wisp v2 when the client sent `Sec-WebSocket-Protocol` (INFO handshake: UDP and stream
 //!    confirmation extensions), else v1; then the CONTINUE on stream 0 with the per-stream window.
-//! 3. A reader task decodes packets. CONNECT starts a stream task: the egress policy, DNS,
-//!    connect (with a timeout), then an uplink (client → destination, from the stream's buffer)
-//!    and a downlink (destination → client) until either side closes.
+//! 3. Packets are decoded as they arrive. CONNECT opens a stream: the egress policy, DNS, a
+//!    non-blocking connect (with a timeout), then DATA both ways until either side closes.
+//!
+//! Threads: one event loop (epoll, edge-triggered, non-blocking sockets) runs every connection
+//! and every stream. Name lookups block in Zig 0.16's resolver, so they run on a small pool of
+//! `Config.dns_threads` threads at most, which exit when idle. So a server has two threads at
+//! rest (the caller's, waiting, and the loop) however many streams it serves.
 //!
 //! Memory stays bounded: each TCP stream buffers at most one CONTINUE window of packets (see
 //! `wisp.ServerWindow`), all streams of a connection together at most `Config.session_buffer`
-//! bytes (the reader stops reading the WebSocket until the uplinks catch up), and a slow client
-//! blocks the downlinks on the WebSocket's send, which in turn stops reading from the
-//! destinations (TCP backpressure), instead of buffering.
+//! bytes (the connection stops reading the WebSocket until the destinations catch up), and a
+//! slow client stops the reads from its destinations (TCP backpressure) once `out_high` bytes
+//! wait for it, instead of buffering more.
 
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const http = std.http;
+const linux = std.os.linux;
 const websocket = @import("websocket");
 const ws = websocket.server;
 const wisp = @import("frame.zig");
@@ -55,12 +60,32 @@ pub const Config = struct {
     ping_interval: Io.Duration = .fromSeconds(30),
     /// A connection that sends nothing (not even pongs) for this long is dropped.
     idle_timeout: Io.Duration = .fromSeconds(90),
+    /// Name lookups at once (each on a thread of its own while it runs).
+    dns_threads: u32 = 8,
 };
 
-/// The thread stack size `wasm-vm wisp` runs the server with. Every stream holds two pool threads and
-/// the pool never shrinks, so this keeps idle memory small: below 2 MiB, transparent huge pages
-/// cannot back the stacks. The deepest path (connection handling, DNS) uses well under 256 KiB.
+/// The stack size of the server's threads (the event loop and the DNS workers), and of the Io
+/// pool `wasm-vm wisp` runs it on. Below 2 MiB, transparent huge pages cannot back the stacks.
+/// The deepest path (a name lookup) uses well under 256 KiB.
 pub const stack_size = 1 << 20;
+
+/// The downlinks of a connection stop reading their destinations while this much waits to go to
+/// the client.
+const out_high = 256 << 10;
+/// Reading from a client stops while this much waits to go to it (pongs and CONTINUEs).
+const out_max = 1 << 20;
+/// The most read from a TCP destination at once.
+const down_chunk = 32 << 10;
+/// The largest HTTP request head (the old reader buffer).
+const max_head = 16 << 10;
+/// How often timeouts are checked and pings go out.
+const tick_interval = 500 * std.time.ns_per_ms;
+/// How long an idle DNS worker waits for more work before it exits.
+const dns_idle = 10 * std.time.ns_per_s;
+/// Work done for one connection or stream before others get their turn.
+const max_messages_per_turn = 64;
+const max_packets_per_turn = 32;
+const max_chunks_per_turn = 4;
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -73,89 +98,23 @@ pub const Server = struct {
         return .{ .gpa = gpa, .io = io, .config = config };
     }
 
-    /// Accepts connections until canceled. Each connection runs in a task of its own.
-    pub fn serve(s: *Server, listener: *net.Server) Io.Cancelable!void {
-        const io = s.io;
-        var group: Io.Group = .init;
-        defer group.cancel(io);
-        while (true) {
-            const stream = listener.accept(io) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall => continue,
-                else => {
-                    log.err("accept: {t}", .{err});
-                    try io.sleep(.fromMilliseconds(100), .awake);
-                    continue;
-                },
-            };
-            group.concurrent(io, handleConnection, .{ s, stream }) catch {
-                log.err("{f}: no thread for the connection", .{stream.socket.address});
-                stream.close(io);
-            };
-        }
-    }
+    pub const ServeError = error{ SystemResources, Unexpected, OutOfMemory } || std.Thread.SpawnError || Io.Cancelable;
 
-    fn handleConnection(s: *Server, stream: net.Stream) Io.Cancelable!void {
-        const io = s.io;
-        defer stream.close(io);
-        const peer = stream.socket.address;
-        const id = s.next_id.fetchAdd(1, .monotonic);
-        const full = s.connections.fetchAdd(1, .monotonic) >= s.config.max_connections;
-        defer _ = s.connections.fetchSub(1, .monotonic);
-
-        // On the heap, like every buffer here: thread stacks stay small, and the threads (which
-        // the Io pool keeps) don't each hold on to the high-water mark of their stack.
-        const recv_len = 16 << 10;
-        const send_len = 64 << 10;
-        const buffers = s.gpa.alloc(u8, recv_len + send_len) catch return;
-        defer s.gpa.free(buffers);
-        var reader = stream.reader(io, buffers[0..recv_len]);
-        var writer = stream.writer(io, buffers[recv_len..]);
-        if (full) {
-            log.warn("conn {d} {f}: refused, {d} connections open", .{ id, peer, s.config.max_connections });
-            writer.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n") catch {};
-            writer.interface.flush() catch {};
-            return;
-        }
-
-        var watchdog: Watchdog = .{
-            .stream = stream,
-            .deadline = .init(now(io) + nanoseconds(s.config.handshake_timeout)),
-            .ping_interval = nanoseconds(s.config.ping_interval),
-            .idle_timeout = nanoseconds(s.config.idle_timeout),
+    /// Serves `listener` until canceled, on an event-loop thread of its own (the calling task
+    /// waits). The listener is switched to non-blocking mode.
+    pub fn serve(s: *Server, listener: *net.Server) ServeError!void {
+        const loop = try s.gpa.create(Loop);
+        defer s.gpa.destroy(loop);
+        try loop.init(s, listener.socket.handle);
+        defer loop.deinit();
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Loop.run, .{loop});
+        loop.finished.wait(s.io) catch |err| {
+            loop.stop();
+            thread.join();
+            return err;
         };
-        var watch = io.concurrent(Watchdog.run, .{ &watchdog, io }) catch {
-            log.err("conn {d} {f}: no thread for the watchdog", .{ id, peer });
-            return;
-        };
-        defer watch.cancel(io) catch {};
-
-        var http_server: http.Server = .init(&reader.interface, &writer.interface);
-        var request = http_server.receiveHead() catch return;
-        const accepted = (s.accept(&request, id, peer) catch return) orelse return;
-
-        const message_buffer = s.gpa.alloc(u8, s.config.max_message) catch {
-            log.err("conn {d} {f}: out of memory", .{ id, peer });
-            return;
-        };
-        defer s.gpa.free(message_buffer);
-        var session: Session = .{
-            .server = s,
-            .io = io,
-            .gpa = s.gpa,
-            .id = id,
-            .peer = peer,
-            .ws = .init(io, &reader.interface, &writer.interface, message_buffer),
-            .udp = s.config.udp,
-            .up_limit = .init(s.config.rate, now(io)),
-            .down_limit = .init(s.config.rate, now(io)),
-            .started = now(io),
-        };
-        watchdog.ws.store(&session.ws, .release);
-        session.run(accepted.v2, &watchdog);
-        // Unblocks writers stuck on a client that went away, then the session's streams end.
-        shutdownSocket(io, stream);
-        session.teardown();
+        thread.join();
+        return error.Unexpected;
     }
 
     const Accepted = struct { v2: bool };
@@ -261,48 +220,9 @@ pub fn tokenEql(expected: []const u8, given: []const u8) bool {
     return std.crypto.timing_safe.eql([Sha256.digest_length]u8, a, b);
 }
 
-/// Per connection: drops it if the handshake takes too long or the client goes silent, and pings
-/// it so idle connections survive proxies.
-const Watchdog = struct {
-    stream: net.Stream,
-    /// The handshake must finish by then (awake ns); 0 once it did.
-    deadline: std.atomic.Value(i64),
-    ws: std.atomic.Value(?*ws.Conn) = .init(null),
-    ping_interval: i64,
-    idle_timeout: i64,
-
-    fn run(w: *Watchdog, io: Io) Io.Cancelable!void {
-        var last_ping = now(io);
-        while (true) {
-            try io.sleep(.fromMilliseconds(500), .awake);
-            const t = now(io);
-            const deadline = w.deadline.load(.monotonic);
-            if (deadline != 0 and t > deadline) {
-                log.debug("{f}: handshake timed out", .{w.stream.socket.address});
-                return w.drop(io);
-            }
-            const conn = w.ws.load(.acquire) orelse continue;
-            if (conn.idle() > w.idle_timeout) {
-                log.info("{f}: no frames for {d}s, dropping", .{ w.stream.socket.address, @divTrunc(w.idle_timeout, std.time.ns_per_s) });
-                return w.drop(io);
-            }
-            if (t - last_ping >= w.ping_interval) {
-                last_ping = t;
-                if (!conn.ping()) return;
-            }
-        }
-    }
-
-    /// Shuts the socket down: blocked reads and writes on it fail and the connection ends.
-    fn drop(w: *Watchdog, io: Io) void {
-        shutdownSocket(io, w.stream);
-    }
-};
-
 /// A token bucket: `rate` bytes per second, bursts of up to one second's worth.
 pub const Limiter = struct {
     rate: u64,
-    mutex: Io.Mutex = .init,
     tokens: i64,
     last: i64,
 
@@ -321,112 +241,546 @@ pub const Limiter = struct {
         if (l.tokens >= 0) return 0;
         return @divTrunc(-l.tokens * std.time.ns_per_s, rate);
     }
+};
 
-    pub fn take(l: *Limiter, io: Io, n: usize) Io.Cancelable!void {
-        if (l.rate == 0) return;
-        l.mutex.lockUncancelable(io);
-        const wait = l.reserve(now(io), n);
-        l.mutex.unlock(io);
-        if (wait > 0) try io.sleep(.fromNanoseconds(wait), .awake);
+const Node = std.DoublyLinkedList.Node;
+const Fd = linux.fd_t;
+
+/// What the loop knows about a socket: the part of a connection or stream that epoll events
+/// point to (edge-triggered: `readable` / `writable` stay set until a call would block).
+const Source = struct {
+    kind: enum { session, stream },
+    /// In the run queue (or, once dead, the graveyard).
+    node: Node = .{},
+    /// The run-queue generation it is queued in, 0 if none (see `Loop.enqueue`).
+    queued: u64 = 0,
+    dead: bool = false,
+    readable: bool = false,
+    writable: bool = false,
+};
+
+const listener_tag = 0;
+const wake_tag = 1;
+
+const Loop = struct {
+    server: *Server,
+    gpa: std.mem.Allocator,
+    io: Io,
+    config: *const Config,
+    epoll: Fd,
+    /// An eventfd: DNS results are in, or `stop` was called.
+    wake: Fd,
+    listener: Fd,
+    /// Accepting may not block (edge-triggered), unless paused until `accept_resume`.
+    listener_ready: bool = true,
+    accept_resume: i64 = 0,
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// Set when `run` returns.
+    finished: Io.Event = .unset,
+    sessions: std.DoublyLinkedList = .{},
+    /// Sources with work to do; `batch` is the part being worked through, `generation` the
+    /// queue's (`generation - 1` the batch's).
+    queue: std.DoublyLinkedList = .{},
+    batch: std.DoublyLinkedList = .{},
+    generation: u64 = 2,
+    /// Sessions with bytes to send.
+    dirty: std.DoublyLinkedList = .{},
+    /// Dead sources, freed at the end of the iteration (events may still name them until then).
+    graveyard: std.DoublyLinkedList = .{},
+    /// Sessions waiting for their bandwidth limiter.
+    paused: u32 = 0,
+    next_tick: i64 = 0,
+    /// Reads from destinations land here first.
+    scratch: []u8,
+    resolver: Resolver,
+
+    const InitError = error{ SystemResources, Unexpected, OutOfMemory };
+
+    fn init(l: *Loop, server: *Server, listener: Fd) InitError!void {
+        const epoll = try sysFd(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+        errdefer _ = linux.close(epoll);
+        const wake = try sysFd(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+        errdefer _ = linux.close(wake);
+        const scratch = try server.gpa.alloc(u8, max_datagram + 1);
+        errdefer server.gpa.free(scratch);
+        l.* = .{
+            .server = server,
+            .gpa = server.gpa,
+            .io = server.io,
+            .config = &server.config,
+            .epoll = epoll,
+            .wake = wake,
+            .listener = listener,
+            .scratch = scratch,
+            .resolver = .{ .io = server.io, .wake = wake, .max = @max(1, server.config.dns_threads) },
+        };
+        const flags = linux.fcntl(listener, linux.F.GETFL, 0);
+        if (linux.errno(flags) != .SUCCESS) return error.Unexpected;
+        if (linux.errno(linux.fcntl(listener, linux.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(linux.O, "NONBLOCK")))) != .SUCCESS) return error.Unexpected;
+        try l.watch(listener, listener_tag);
+        try l.watch(wake, wake_tag);
+    }
+
+    fn deinit(l: *Loop) void {
+        _ = linux.close(l.epoll);
+        _ = linux.close(l.wake);
+        l.gpa.free(l.scratch);
+    }
+
+    /// Asks `run` to end every connection and return (from any thread).
+    fn stop(l: *Loop) void {
+        l.stopping.store(true, .release);
+        signal(l.wake);
+    }
+
+    fn watch(l: *Loop, fd: Fd, data: usize) error{ SystemResources, Unexpected }!void {
+        var event: linux.epoll_event = .{
+            .events = linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP | linux.EPOLL.ET,
+            .data = .{ .ptr = data },
+        };
+        switch (linux.errno(linux.epoll_ctl(l.epoll, linux.EPOLL.CTL_ADD, fd, &event))) {
+            .SUCCESS => {},
+            .NOMEM, .NOSPC => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+    }
+
+    fn run(l: *Loop) void {
+        defer l.finished.set(l.io);
+        var events: [256]linux.epoll_event = undefined;
+        l.next_tick = now(l.io) + tick_interval;
+        while (!l.stopping.load(.acquire)) {
+            const rc = linux.epoll_wait(l.epoll, &events, events.len, l.timeout(now(l.io)));
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => |e| {
+                    log.err("epoll_wait: {t}", .{e});
+                    break;
+                },
+            }
+            // Only flags and the queue change here: nothing dies while events may name it.
+            var resolved = false;
+            for (events[0..rc]) |event| switch (event.data.ptr) {
+                listener_tag => l.listener_ready = true,
+                wake_tag => {
+                    var count: u64 = undefined;
+                    _ = linux.read(l.wake, std.mem.asBytes(&count), 8);
+                    resolved = true;
+                },
+                else => |ptr| {
+                    const src: *Source = @ptrFromInt(ptr);
+                    const in = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR;
+                    const out = linux.EPOLL.OUT | linux.EPOLL.HUP | linux.EPOLL.ERR;
+                    if (event.events & in != 0) src.readable = true;
+                    if (event.events & out != 0) src.writable = true;
+                    l.enqueue(src);
+                },
+            };
+            const t = now(l.io);
+            if (resolved) l.resolver.collect(l);
+            l.acceptAll(t);
+            l.timers(t);
+            l.work();
+            l.flushAll();
+            l.bury();
+        }
+        l.shutdown();
+    }
+
+    /// Milliseconds until something is due (0 if work is queued).
+    fn timeout(l: *Loop, t: i64) i32 {
+        if (l.queue.first != null or l.dirty.first != null) return 0;
+        var due = l.next_tick;
+        if (l.listener_ready) due = @min(due, l.accept_resume);
+        if (l.paused > 0) {
+            var it = l.sessions.first;
+            while (it) |node| : (it = node.next) {
+                const s: *Session = @fieldParentPtr("node", node);
+                if (s.up_resume) |r| due = @min(due, r);
+                if (s.down_resume) |r| due = @min(due, r);
+            }
+        }
+        if (due <= t) return 0;
+        return @intCast(@min(std.math.maxInt(i32), @divFloor(due - t + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+    }
+
+    /// Queues `src` to run in the next `work` (once, however often it is queued).
+    fn enqueue(l: *Loop, src: *Source) void {
+        if (src.dead or src.queued == l.generation or src.queued == l.generation - 1) return;
+        src.queued = l.generation;
+        l.queue.append(&src.node);
+    }
+
+    fn unqueue(l: *Loop, src: *Source) void {
+        if (src.queued == l.generation) l.queue.remove(&src.node) else if (src.queued == l.generation - 1) l.batch.remove(&src.node);
+        src.queued = 0;
+    }
+
+    /// Runs what is queued. What gets queued meanwhile waits for the next iteration, so busy
+    /// sources take turns with new events.
+    fn work(l: *Loop) void {
+        l.batch = l.queue;
+        l.queue = .{};
+        l.generation += 1;
+        while (l.batch.popFirst()) |node| {
+            const src: *Source = @fieldParentPtr("node", node);
+            src.queued = 0;
+            switch (src.kind) {
+                .session => @as(*Session, @fieldParentPtr("src", src)).process(),
+                .stream => @as(*Stream, @fieldParentPtr("src", src)).process(),
+            }
+        }
+    }
+
+    fn markDirty(l: *Loop, s: *Session) void {
+        if (s.dirty or s.src.dead) return;
+        s.dirty = true;
+        l.dirty.append(&s.flush_node);
+    }
+
+    fn flushAll(l: *Loop) void {
+        while (l.dirty.popFirst()) |node| {
+            const s: *Session = @fieldParentPtr("flush_node", node);
+            s.dirty = false;
+            s.flush();
+        }
+    }
+
+    fn bury(l: *Loop) void {
+        while (l.graveyard.popFirst()) |node| {
+            const src: *Source = @fieldParentPtr("node", node);
+            switch (src.kind) {
+                .session => {
+                    const s: *Session = @fieldParentPtr("src", src);
+                    s.ws.deinit();
+                    l.gpa.destroy(s);
+                },
+                .stream => {
+                    const st: *Stream = @fieldParentPtr("src", src);
+                    l.gpa.free(st.ring);
+                    l.gpa.destroy(st);
+                },
+            }
+        }
+    }
+
+    fn shutdown(l: *Loop) void {
+        while (l.sessions.first) |node| {
+            const s: *Session = @fieldParentPtr("node", node);
+            s.end(false);
+        }
+        l.bury();
+        l.resolver.stop(l.gpa);
+    }
+
+    fn acceptAll(l: *Loop, t: i64) void {
+        if (!l.listener_ready or t < l.accept_resume) return;
+        for (0..64) |_| {
+            var address: Io.Threaded.PosixAddress = undefined;
+            var len: linux.socklen_t = @sizeOf(Io.Threaded.PosixAddress);
+            const rc = linux.accept4(l.listener, &address.any, &len, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+            switch (linux.errno(rc)) {
+                .SUCCESS => l.open(@intCast(rc), Io.Threaded.addressFromPosix(&address), t),
+                .AGAIN => {
+                    l.listener_ready = false;
+                    return;
+                },
+                .INTR, .CONNABORTED, .PROTO, .PERM => {},
+                else => |e| {
+                    log.err("accept: {s}", .{switch (e) {
+                        .MFILE => "ProcessFdQuotaExceeded",
+                        .NFILE => "SystemFdQuotaExceeded",
+                        .NOBUFS, .NOMEM => "SystemResources",
+                        else => @tagName(e),
+                    }});
+                    l.accept_resume = t + 100 * std.time.ns_per_ms;
+                    return;
+                },
+            }
+        }
+    }
+
+    /// A new connection: it gets a session right away, refused (503) if too many are open.
+    fn open(l: *Loop, fd: Fd, peer: net.IpAddress, t: i64) void {
+        const server = l.server;
+        const id = server.next_id.fetchAdd(1, .monotonic);
+        const full = server.connections.fetchAdd(1, .monotonic) >= l.config.max_connections;
+        const s = l.gpa.create(Session) catch {
+            _ = linux.close(fd);
+            _ = server.connections.fetchSub(1, .monotonic);
+            return;
+        };
+        s.* = .{
+            .loop = l,
+            .fd = fd,
+            .id = id,
+            .peer = peer,
+            .ws = .init(l.gpa, l.config.max_message, t),
+            .udp = l.config.udp,
+            .up_limit = .init(l.config.rate, t),
+            .down_limit = .init(l.config.rate, t),
+            .started = t,
+            .deadline = t + nanoseconds(l.config.handshake_timeout),
+            .last_ping = t,
+        };
+        l.watch(fd, @intFromPtr(&s.src)) catch {
+            _ = linux.close(fd);
+            s.ws.deinit();
+            l.gpa.destroy(s);
+            _ = server.connections.fetchSub(1, .monotonic);
+            return;
+        };
+        l.sessions.append(&s.node);
+        // Frames are queued and sent together once per loop iteration, so Nagle's algorithm
+        // only adds delay (a small DATA waiting behind an unacknowledged CONTINUE).
+        const one: c_int = 1;
+        _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
+        if (full) {
+            log.warn("conn {d} {f}: refused, {d} connections open", .{ id, peer, l.config.max_connections });
+            s.ws.writeRaw("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n") catch {};
+            s.end(true);
+        }
+    }
+
+    fn timers(l: *Loop, t: i64) void {
+        if (l.paused > 0) {
+            var it = l.sessions.first;
+            while (it) |node| {
+                it = node.next;
+                const s: *Session = @fieldParentPtr("node", node);
+                s.resume_(t);
+            }
+        }
+        if (t < l.next_tick) return;
+        l.next_tick = t + tick_interval;
+        var it = l.sessions.first;
+        while (it) |node| {
+            it = node.next;
+            const s: *Session = @fieldParentPtr("node", node);
+            s.tick(t);
+        }
     }
 };
 
 const Session = struct {
-    server: *Server,
-    io: Io,
-    gpa: std.mem.Allocator,
+    src: Source = .{ .kind = .session },
+    loop: *Loop,
+    fd: Fd,
     id: u64,
     peer: net.IpAddress,
     ws: ws.Conn,
+    phase: enum {
+        /// Reading the HTTP request.
+        http,
+        /// Wisp v2: waiting for the client's INFO.
+        info,
+        open,
+        /// Over: sending what is queued (an HTTP error, a close frame), then closing.
+        closing,
+    } = .http,
     /// Whether clients may open UDP streams (v2: if both sides announced the extension).
     udp: bool,
     /// v2 stream confirmation: a CONTINUE once a TCP stream's socket is connected.
     confirm: bool = false,
-    /// Guards the stream table, the streams' buffers and states, and `buffered`.
-    mutex: Io.Mutex = .init,
+    started: i64,
+    /// The handshake must be over by then, or (closing) the queue sent.
+    deadline: i64,
+    last_ping: i64,
+    /// In `Loop.sessions`.
+    node: Node = .{},
+    /// In `Loop.dirty` while `dirty`.
+    flush_node: Node = .{},
+    dirty: bool = false,
+    /// The streams the client can address.
     streams: std.AutoHashMapUnmanaged(u32, *Stream) = .empty,
-    /// Stream tasks alive (some may have left the table already).
+    /// Every stream alive, including those the client closed that still flush.
+    all: std.DoublyLinkedList = .{},
     live: u32 = 0,
     /// Bytes waiting in the streams' buffers.
     buffered: usize = 0,
-    /// Signaled whenever `buffered` shrinks.
-    drained: Io.Condition = .init,
-    group: Io.Group = .init,
+    /// A DATA packet waits (held by `ws`) for `buffered` to shrink.
+    budget_blocked: bool = false,
+    /// Reading the client waits for the queue to it to drain.
+    read_blocked: bool = false,
+    /// The downlinks wait for the queue to the client to drain.
+    out_blocked: bool = false,
     up_limit: Limiter,
     down_limit: Limiter,
-    up_bytes: std.atomic.Value(u64) = .init(0),
-    down_bytes: std.atomic.Value(u64) = .init(0),
-    opened: std.atomic.Value(u32) = .init(0),
-    started: i64,
+    /// Bandwidth waits: no uplink (downlink) moves until then.
+    up_resume: ?i64 = null,
+    down_resume: ?i64 = null,
+    /// What a downlink read before the downlink limiter said to wait.
+    down_held: ?struct { stream: *Stream, data: []u8 } = null,
+    up_bytes: u64 = 0,
+    down_bytes: u64 = 0,
+    opened: u32 = 0,
 
     fn config(s: *const Session) *const Config {
-        return &s.server.config;
+        return s.loop.config;
     }
 
-    fn run(s: *Session, v2: bool, watchdog: *Watchdog) void {
-        log.info("conn {d} {f}: open, wisp v{d}", .{ s.id, s.peer, @as(u8, if (v2) 2 else 1) });
-        if (v2 and !s.handshake()) return;
-        s.sendPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = s.config().window } }) catch return;
-        watchdog.deadline.store(0, .monotonic);
+    fn process(s: *Session) void {
+        switch (s.phase) {
+            .http => s.readRequest(),
+            .info, .open => s.readMessages(),
+            .closing => {},
+        }
+        if (!s.src.dead and (s.ws.pending().len > 0 or s.phase == .closing)) s.loop.markDirty(s);
+    }
+
+    const Recv = union(enum) { data: usize, again, closed };
+
+    fn recv(s: *Session, buffer: []u8) Recv {
         while (true) {
-            const message = (s.ws.readMessage() catch return) orelse return;
-            if (message.opcode != .binary) return s.ws.close(.unsupported_data, "binary messages only");
-            s.handlePacket(message.data);
+            const rc = linux.recvfrom(s.fd, buffer.ptr, buffer.len, 0, null, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return if (rc == 0) .closed else .{ .data = rc },
+                .INTR => continue,
+                .AGAIN => {
+                    s.src.readable = false;
+                    return .again;
+                },
+                else => return .closed,
+            }
         }
     }
 
-    /// The v2 handshake: INFO both ways. Returns false if the connection should end.
-    fn handshake(s: *Session) bool {
+    fn readRequest(s: *Session) void {
+        while (true) {
+            const in = s.ws.input();
+            var parser: http.HeadParser = .{};
+            const head_len = parser.feed(in);
+            if (parser.state == .finished) return s.request(head_len);
+            if (in.len >= max_head) return s.end(false);
+            if (!s.src.readable) return;
+            const buffer = s.ws.readBuffer() catch return s.end(false);
+            switch (s.recv(buffer[0..@min(buffer.len, max_head - in.len)])) {
+                .data => |n| s.ws.received(n),
+                .again => return,
+                .closed => return s.end(false),
+            }
+        }
+    }
+
+    /// The request head is in: answer it, and upgrade or close.
+    fn request(s: *Session, head_len: usize) void {
+        const gpa = s.loop.gpa;
+        var reader: Io.Reader = .fixed(s.ws.input()[0..head_len]);
+        var response: Io.Writer.Allocating = .init(gpa);
+        defer response.deinit();
+        var http_server: http.Server = .init(&reader, &response.writer);
+        var head = http_server.receiveHead() catch return s.end(false);
+        const accepted = s.loop.server.accept(&head, s.id, s.peer) catch return s.end(false);
+        s.ws.writeRaw(response.written()) catch return s.end(false);
+        // Frames the client sent right after the request stay in the input.
+        s.ws.discard(head_len);
+        const a = accepted orelse return s.end(true);
+
+        log.info("conn {d} {f}: open, wisp v{d}", .{ s.id, s.peer, @as(u8, if (a.v2) 2 else 1) });
+        s.ws.last_receive = now(s.loop.io);
+        // Frames may have come with the request: read on.
+        s.loop.enqueue(&s.src);
+        if (!a.v2) return s.ready();
+        s.phase = .info;
         var extensions: [16]u8 = undefined;
         var n: usize = 0;
         if (s.udp) n = wisp.putExtension(&extensions, n, .udp, "") catch unreachable;
         n = wisp.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
-        s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return false;
+        s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
+    }
 
-        const message = (s.ws.readMessage() catch return false) orelse return false;
-        const packet = wisp.decode(message.data) catch {
+    /// The handshake is over: the initial CONTINUE, then packets.
+    fn ready(s: *Session) void {
+        s.sendPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = s.config().window } }) catch return s.end(false);
+        s.phase = .open;
+    }
+
+    /// The v2 client's answer to INFO.
+    fn info(s: *Session, bytes: []const u8) void {
+        const packet = wisp.decode(bytes) catch {
             s.ws.close(.protocol_error, "expected INFO");
-            return false;
+            return s.end(true);
         };
         switch (packet.payload) {
-            .info => |info| {
+            .info => |i| {
                 var client_udp = false;
-                var it: wisp.ExtensionIterator = .{ .bytes = info.extensions };
+                var it: wisp.ExtensionIterator = .{ .bytes = i.extensions };
                 while (it.next() catch {
                     s.ws.close(.protocol_error, "bad INFO");
-                    return false;
+                    return s.end(true);
                 }) |ext| switch (ext.id) {
                     .udp => client_udp = true,
                     .stream_confirmation => s.confirm = true,
                     else => {},
                 };
                 s.udp = s.udp and client_udp;
-                return true;
+                s.ready();
             },
             .close => |reason| {
                 log.info("conn {d}: client refused the handshake ({s})", .{ s.id, reasonName(reason) });
-                return false;
+                s.end(false);
             },
             else => {
                 s.ws.close(.protocol_error, "expected INFO");
-                return false;
+                s.end(true);
             },
         }
     }
 
-    fn handlePacket(s: *Session, bytes: []const u8) void {
-        const packet = wisp.decode(bytes) catch |err| return log.debug("conn {d}: bad packet: {t}", .{ s.id, err });
+    fn readMessages(s: *Session) void {
+        for (0..max_messages_per_turn) |_| {
+            if (s.budget_blocked) return;
+            if (s.ws.pending().len >= out_max) {
+                s.read_blocked = true;
+                return;
+            }
+            const message = s.ws.next(now(s.loop.io)) catch |err| return s.end(err != error.OutOfMemory);
+            if (message) |m| {
+                if (s.phase == .info) {
+                    s.info(m.data);
+                } else if (m.opcode != .binary) {
+                    s.ws.close(.unsupported_data, "binary messages only");
+                    return s.end(true);
+                } else if (!s.handlePacket(m.data)) {
+                    // The connection's buffer budget is spent: wait for the uplinks.
+                    s.budget_blocked = true;
+                    return;
+                }
+                if (s.src.dead or s.phase == .closing) return;
+                s.ws.consume();
+                continue;
+            }
+            if (!s.src.readable) return;
+            const buffer = s.ws.readBuffer() catch return s.end(false);
+            switch (s.recv(buffer)) {
+                .data => |n| s.ws.received(n),
+                .again => return,
+                .closed => return s.end(false),
+            }
+        }
+        s.loop.enqueue(&s.src);
+    }
+
+    /// Returns false if the packet must wait (the connection's buffer budget is spent).
+    fn handlePacket(s: *Session, bytes: []const u8) bool {
+        const packet = wisp.decode(bytes) catch |err| {
+            log.debug("conn {d}: bad packet: {t}", .{ s.id, err });
+            return true;
+        };
         switch (packet.payload) {
             .connect => |c| s.connect(packet.stream_id, c),
-            .data => |d| s.data(packet.stream_id, d),
+            .data => |d| return s.data(packet.stream_id, d),
             .close => |reason| s.clientClose(packet.stream_id, reason),
             // Servers only send CONTINUE; INFO belongs to the handshake.
             .@"continue", .info => {},
         }
+        return true;
     }
 
     fn connect(s: *Session, id: u32, c: wisp.Connect) void {
         if (id == 0) return;
+        const gpa = s.loop.gpa;
         const host = std.mem.trim(u8, c.hostname, " ");
         const kind: wisp.StreamType = switch (c.stream_type) {
             .tcp => .tcp,
@@ -434,12 +788,14 @@ const Session = struct {
             _ => return s.refuse(id, c, .invalid_info),
         };
         if (c.port == 0 or host.len == 0 or host.len > 255) return s.refuse(id, c, .invalid_info);
+        if (s.streams.contains(id)) {
+            // A duplicate id belongs to a stream that is still open: leave it alone.
+            return log.debug("conn {d}: duplicate stream {d}", .{ s.id, id });
+        }
+        if (s.live >= s.config().max_streams) return s.refuse(id, c, .throttled);
 
-        const st = s.gpa.create(Stream) catch return s.refuse(id, c, .throttled);
-        const ring = s.gpa.alloc([]u8, 2 * s.config().window) catch {
-            s.gpa.destroy(st);
-            return s.refuse(id, c, .throttled);
-        };
+        const st = gpa.create(Stream) catch return s.refuse(id, c, .throttled);
+        const t = now(s.loop.io);
         st.* = .{
             .session = s,
             .id = id,
@@ -448,34 +804,19 @@ const Session = struct {
             .host_buffer = undefined,
             .host_len = @intCast(host.len),
             .window = .init(s.config().window),
-            .ring = ring,
-            .started = now(s.io),
-            .last_active = .init(now(s.io)),
+            .started = t,
+            .deadline = t + nanoseconds(s.config().connect_timeout),
+            .last_active = t,
         };
         @memcpy(st.host_buffer[0..host.len], host);
-
-        s.mutex.lockUncancelable(s.io);
-        const refusal: ?wisp.CloseReason = if (s.streams.contains(id))
-            .invalid_info
-        else if (s.live >= s.config().max_streams)
-            .throttled
-        else if (s.streams.put(s.gpa, id, st)) |_| null else |_| .throttled;
-        if (refusal == null) s.live += 1;
-        s.mutex.unlock(s.io);
-        if (refusal) |reason| {
-            st.destroy();
-            // A duplicate id belongs to a stream that is still open: leave it alone.
-            if (reason == .invalid_info) return log.debug("conn {d}: duplicate stream {d}", .{ s.id, id });
-            return s.refuse(id, c, reason);
-        }
-        s.group.concurrent(s.io, Stream.run, .{st}) catch {
-            s.mutex.lockUncancelable(s.io);
-            _ = s.streams.remove(id);
-            s.live -= 1;
-            s.mutex.unlock(s.io);
-            st.destroy();
+        s.streams.put(gpa, id, st) catch {
+            gpa.destroy(st);
             return s.refuse(id, c, .throttled);
         };
+        s.live += 1;
+        s.all.append(&st.node);
+        s.opened += 1;
+        st.start();
     }
 
     /// Answers a CONNECT that never became a stream.
@@ -486,245 +827,390 @@ const Session = struct {
         s.sendPacket(.{ .stream_id = id, .payload = .{ .close = reason } }) catch {};
     }
 
-    fn data(s: *Session, id: u32, payload: []const u8) void {
-        const io = s.io;
-        s.mutex.lockUncancelable(io);
-        defer s.mutex.unlock(io);
+    fn data(s: *Session, id: u32, payload: []const u8) bool {
         // The connection-wide budget: wait for the uplinks rather than buffer more.
-        while (s.buffered > 0 and s.buffered + payload.len > s.config().session_buffer) {
-            s.drained.wait(io, &s.mutex) catch return;
-        }
-        const st = s.streams.get(id) orelse return;
-        if (st.state != .open) return;
+        if (s.buffered > 0 and s.buffered + payload.len > s.config().session_buffer) return false;
+        const st = s.streams.get(id) orelse return true;
+        if (st.state != .open) return true;
         switch (st.kind) {
             .tcp => st.window.receive() catch {
-                // The client ignores CONTINUE. Ends the stream after the lock is released.
+                // The client ignores CONTINUE: the stream ends (0x49).
                 st.overrun = true;
-                st.cond.broadcast(io);
-                return;
+                s.loop.enqueue(&st.src);
+                return true;
             },
             // UDP has no flow control: drop datagrams that don't fit.
-            else => if (st.count == st.ring.len or payload.len > max_datagram) return,
+            else => if (st.count == st.window.limit() or payload.len > max_datagram) return true,
         }
-        const copy = s.gpa.dupe(u8, payload) catch {
+        var rest = payload;
+        var reserved = false;
+        if (st.phase == .connected and st.count == 0 and !st.overrun and s.up_resume == null) {
+            // Nothing queued before it: straight to the destination if it takes it.
+            const t = now(s.loop.io);
+            const wait = s.up_limit.reserve(t, payload.len);
+            reserved = true;
+            if (wait > 0) {
+                s.pauseUp(t + wait);
+            } else {
+                const n = st.sendNow(payload) orelse return true;
+                if (n == payload.len) {
+                    st.packetSent(payload.len);
+                    return true;
+                }
+                rest = payload[n..];
+            }
+        }
+        const copy = s.loop.gpa.dupe(u8, rest) catch {
             st.overrun = true;
-            st.cond.broadcast(io);
-            return;
+            s.loop.enqueue(&st.src);
+            return true;
         };
-        st.ring[(st.head + st.count) % st.ring.len] = copy;
-        st.count += 1;
+        st.push(copy) catch {
+            s.loop.gpa.free(copy);
+            st.overrun = true;
+            s.loop.enqueue(&st.src);
+            return true;
+        };
+        st.reserved = reserved;
+        st.up += payload.len - rest.len;
         s.buffered += copy.len;
-        st.cond.signal(io);
+        if (st.phase == .connected) s.loop.enqueue(&st.src);
+        return true;
     }
 
-    /// The client closed a stream: the uplink sends what is buffered, then the socket closes.
+    /// `n` buffered bytes went to a destination (or were dropped).
+    fn release(s: *Session, n: usize) void {
+        s.buffered -= n;
+        if (s.budget_blocked) {
+            s.budget_blocked = false;
+            s.loop.enqueue(&s.src);
+        }
+    }
+
+    /// The client closed a stream: what is buffered still goes out, then the socket closes.
     /// No CLOSE goes back.
     fn clientClose(s: *Session, id: u32, reason: wisp.CloseReason) void {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
         const st = (s.streams.fetchRemove(id) orelse return).value;
         if (st.state != .open) return;
         st.state = .client_closed;
         st.reason = reason;
         st.close_sent = true;
-        st.cond.broadcast(s.io);
+        // Not connected yet: nothing buffered can go anywhere.
+        if (st.phase != .connected) return st.finish();
+        s.loop.enqueue(&st.src);
     }
 
-    /// Sends a packet on the connection (not for stream DATA/CLOSE: see `Stream.send`).
+    /// Queues a packet on the connection (not for stream DATA/CLOSE: see `Stream.send`).
     fn sendPacket(s: *Session, packet: wisp.Packet) ws.Conn.WriteError!void {
         var buffer: [64]u8 = undefined;
         const bytes = packet.encode(&buffer) catch unreachable;
-        return s.ws.writeMessage(.binary, &.{bytes});
+        try s.ws.writeMessage(.binary, &.{bytes});
+        s.loop.markDirty(s);
     }
 
-    /// Ends every stream, waits for their tasks and logs the connection's totals.
-    fn teardown(s: *Session) void {
-        const io = s.io;
-        s.mutex.lockUncancelable(io);
-        var it = s.streams.valueIterator();
-        while (it.next()) |st| st.*.endLocked(.network_error);
-        s.mutex.unlock(io);
-        s.group.cancel(io);
-        s.streams.deinit(s.gpa);
+    fn flush(s: *Session) void {
+        if (s.src.dead) return;
+        while (s.src.writable) {
+            const bytes = s.ws.pending();
+            if (bytes.len == 0) break;
+            const rc = linux.sendto(s.fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+            switch (linux.errno(rc)) {
+                .SUCCESS => s.ws.sent(rc),
+                .INTR => {},
+                .AGAIN => s.src.writable = false,
+                else => return s.end(false),
+            }
+        }
+        const left = s.ws.pending().len;
+        if (s.phase == .closing) {
+            if (left == 0) s.destroy();
+            return;
+        }
+        if (left > out_high) return;
+        if (s.out_blocked) {
+            s.out_blocked = false;
+            s.wakeStreams(.down);
+        }
+        if (s.read_blocked) {
+            s.read_blocked = false;
+            s.loop.enqueue(&s.src);
+        }
+    }
+
+    /// Queues the streams that may have work in that direction.
+    fn wakeStreams(s: *Session, direction: enum { up, down }) void {
+        var it = s.all.first;
+        while (it) |node| : (it = node.next) {
+            const st: *Stream = @fieldParentPtr("node", node);
+            if (st.phase != .connected) continue;
+            const work = switch (direction) {
+                .up => st.count > 0,
+                .down => st.src.readable,
+            };
+            if (work) s.loop.enqueue(&st.src);
+        }
+    }
+
+    /// The uplinks wait for the limiter until `t`.
+    fn pauseUp(s: *Session, t: i64) void {
+        if (s.up_resume == null and s.down_resume == null) s.loop.paused += 1;
+        s.up_resume = t;
+    }
+
+    fn pauseDown(s: *Session, t: i64) void {
+        if (s.up_resume == null and s.down_resume == null) s.loop.paused += 1;
+        s.down_resume = t;
+    }
+
+    /// Ends the bandwidth waits that are over.
+    fn resume_(s: *Session, t: i64) void {
+        const was_paused = s.up_resume != null or s.down_resume != null;
+        if (s.up_resume) |r| if (t >= r) {
+            s.up_resume = null;
+            s.wakeStreams(.up);
+        };
+        if (s.down_resume) |r| if (t >= r) {
+            s.down_resume = null;
+            if (s.down_held) |held| {
+                s.down_held = null;
+                held.stream.sendData(held.data);
+                s.loop.gpa.free(held.data);
+            }
+            s.wakeStreams(.down);
+        };
+        if (was_paused and s.up_resume == null and s.down_resume == null) s.loop.paused -= 1;
+    }
+
+    fn tick(s: *Session, t: i64) void {
+        switch (s.phase) {
+            .http, .info => if (t > s.deadline) {
+                log.debug("{f}: handshake timed out", .{s.peer});
+                return s.end(false);
+            },
+            .closing => {
+                if (t > s.deadline) s.destroy();
+                return;
+            },
+            .open => {},
+        }
+        if (s.phase == .http) return;
+        if (s.ws.idle(t) > nanoseconds(s.config().idle_timeout)) {
+            log.info("{f}: no frames for {d}s, dropping", .{ s.peer, @divTrunc(nanoseconds(s.config().idle_timeout), std.time.ns_per_s) });
+            return s.end(false);
+        }
+        if (t - s.last_ping >= nanoseconds(s.config().ping_interval)) {
+            s.last_ping = t;
+            if (s.ws.ping()) s.loop.markDirty(s);
+        }
+        var it = s.all.first;
+        while (it) |node| {
+            it = node.next;
+            const st: *Stream = @fieldParentPtr("node", node);
+            st.tick(t);
+        }
+        s.ws.shrink();
+    }
+
+    /// Ends the connection: every stream ends, and the socket closes once what is queued for the
+    /// client went out (`flush`), or right away.
+    fn end(s: *Session, flush_first: bool) void {
+        if (s.src.dead) return;
+        if (s.phase == .closing) {
+            if (!flush_first) s.destroy();
+            return;
+        }
+        const upgraded = s.phase == .info or s.phase == .open;
+        s.teardown(upgraded);
+        if (flush_first and s.ws.pending().len > 0) {
+            s.phase = .closing;
+            s.deadline = now(s.loop.io) + nanoseconds(s.config().handshake_timeout);
+            s.loop.markDirty(s);
+            return;
+        }
+        s.destroy();
+    }
+
+    /// Ends every stream (without CLOSE: the connection is going away) and logs the totals.
+    fn teardown(s: *Session, log_totals: bool) void {
+        const l = s.loop;
+        while (s.all.first) |node| {
+            const st: *Stream = @fieldParentPtr("node", node);
+            if (st.state == .open) st.reason = .network_error;
+            st.close_sent = true;
+            st.finish();
+        }
+        s.streams.deinit(l.gpa);
+        s.streams = .empty;
+        if (s.up_resume != null or s.down_resume != null) l.paused -= 1;
+        s.up_resume = null;
+        s.down_resume = null;
+        s.budget_blocked = false;
+        if (!log_totals) return;
         log.info("conn {d} {f}: close, {d} streams, up {d} B, down {d} B, {d}s", .{
-            s.id,                          s.peer,                                            s.opened.load(.monotonic), s.up_bytes.load(.monotonic),
-            s.down_bytes.load(.monotonic), @divTrunc(now(io) - s.started, std.time.ns_per_s),
+            s.id,         s.peer,                                              s.opened, s.up_bytes,
+            s.down_bytes, @divTrunc(now(l.io) - s.started, std.time.ns_per_s),
         });
+    }
+
+    fn destroy(s: *Session) void {
+        const l = s.loop;
+        if (s.src.dead) return;
+        if (s.phase != .closing) s.teardown(false);
+        s.src.dead = true;
+        l.unqueue(&s.src);
+        if (s.dirty) {
+            l.dirty.remove(&s.flush_node);
+            s.dirty = false;
+        }
+        l.sessions.remove(&s.node);
+        _ = linux.close(s.fd);
+        _ = l.server.connections.fetchSub(1, .monotonic);
+        l.graveyard.append(&s.src.node);
     }
 };
 
 /// The largest UDP payload.
 const max_datagram = 65507;
 
-const Remote = union(enum) {
-    tcp: net.Stream,
-    udp: struct { socket: net.Socket, dest: net.IpAddress },
-
-    fn close(r: Remote, io: Io) void {
-        switch (r) {
-            .tcp => |stream| stream.close(io),
-            .udp => |u| u.socket.close(io),
-        }
-    }
-
-    /// Wakes the tasks blocked on the socket (TCP; UDP tasks poll).
-    fn shutdown(r: Remote, io: Io) void {
-        switch (r) {
-            .tcp => |stream| shutdownSocket(io, stream),
-            .udp => {},
-        }
-    }
-};
-
 const Stream = struct {
+    src: Source = .{ .kind = .stream },
     session: *Session,
+    /// In `Session.all`.
+    node: Node = .{},
     id: u32,
     kind: wisp.StreamType,
     port: u16,
     host_buffer: [255]u8,
     host_len: u8,
     started: i64,
+    /// The connect timeout (resolving and connecting).
+    deadline: i64,
     /// Awake ns of the last datagram either way (UDP idle timeout).
-    last_active: std.atomic.Value(i64),
+    last_active: i64,
     up: u64 = 0,
     down: u64 = 0,
+    phase: enum { resolving, connecting, connected } = .resolving,
+    /// The destination's addresses, checked against the policy, tried in order.
+    addresses: [16]net.IpAddress = undefined,
+    address_count: u8 = 0,
+    next_address: u8 = 0,
+    /// Whether an `--allow` hostname rule matched (see `Policy.allowsAddress`).
+    named: bool = false,
+    /// Why the last address failed.
+    failure: OpenError = error.Unreachable,
     resolved: ?net.IpAddress = null,
-
-    // Guarded by the session's mutex:
+    /// The socket, from the first connect attempt on.
+    fd: ?Fd = null,
+    /// The name lookup in progress.
+    job: ?*Job = null,
     window: wisp.ServerWindow,
-    /// Packets from the client waiting for the destination, `count` of them from `head`.
-    ring: [][]u8,
+    /// Packets from the client waiting for the destination, `count` of them from `head`. Grows
+    /// as needed, up to `window.limit()` packets.
+    ring: [][]u8 = &.{},
     head: usize = 0,
     count: usize = 0,
+    /// Bytes of the head packet already sent.
+    offset: usize = 0,
+    /// The head packet's bandwidth was taken from the limiter.
+    reserved: bool = false,
     state: enum {
         open,
         /// The client sent CLOSE: flush the buffer, then end.
         client_closed,
-        /// Over: drop the buffer, stop both directions.
-        ending,
     } = .open,
     reason: wisp.CloseReason = .voluntary,
     /// Set once a CLOSE for the stream was sent or received: nothing more goes to the client.
     close_sent: bool = false,
     /// The client broke flow control, or memory ran out.
     overrun: bool = false,
-    /// Set while the socket is open and owned by the stream task.
-    remote: ?Remote = null,
-    cond: Io.Condition = .init,
+    /// The destination closed its side (or failed).
+    remote_done: bool = false,
 
     fn host(st: *const Stream) []const u8 {
         return st.host_buffer[0..st.host_len];
     }
 
-    fn destroy(st: *Stream) void {
-        const gpa = st.session.gpa;
-        gpa.free(st.ring);
-        gpa.destroy(st);
-    }
-
-    fn lock(st: *Stream) void {
-        st.session.mutex.lockUncancelable(st.session.io);
-    }
-
-    fn unlock(st: *Stream) void {
-        st.session.mutex.unlock(st.session.io);
-    }
-
-    fn run(st: *Stream) Io.Cancelable!void {
-        const s = st.session;
-        const io = s.io;
-        defer st.finish();
-        _ = s.opened.fetchAdd(1, .monotonic);
-
-        const remote = st.openWithTimeout() catch |err| {
-            if (err == error.Canceled) return error.Canceled;
-            const reason = openReason(err);
-            log.info("conn {d} stream {d}: refused {s} {s}:{d}: {s}", .{ s.id, st.id, streamTypeName(st.kind), st.host(), st.port, reasonName(reason) });
-            st.end(reason);
-            return;
-        };
-        st.lock();
-        if (st.state != .open) {
-            // The client closed the stream while it was connecting.
-            st.unlock();
-            remote.close(io);
-            return;
+    /// Appends a packet for the destination (there is room under the window's limit).
+    fn push(st: *Stream, packet: []u8) error{OutOfMemory}!void {
+        if (st.count == st.ring.len) {
+            const gpa = st.session.loop.gpa;
+            const bigger = try gpa.alloc([]u8, @min(@max(4, 2 * st.ring.len), st.window.limit()));
+            for (0..st.count) |i| bigger[i] = st.ring[(st.head + i) % st.ring.len];
+            gpa.free(st.ring);
+            st.ring = bigger;
+            st.head = 0;
         }
-        st.remote = remote;
-        st.unlock();
-        log.info("conn {d} stream {d}: open {s} {s}:{d} via {f}", .{ s.id, st.id, streamTypeName(st.kind), st.host(), st.port, st.resolved.? });
-
-        if (remote == .tcp and s.confirm) {
-            st.lock();
-            const grant = st.window.grant();
-            st.unlock();
-            st.send(.@"continue", &std.mem.toBytes(std.mem.nativeToLittle(u32, grant))) catch {};
-        }
-        var downlink = io.concurrent(downlinkLoop, .{ st, remote }) catch {
-            st.end(.throttled);
-            return;
-        };
-        st.uplinkLoop(remote) catch |err| {
-            _ = downlink.cancel(io) catch {};
-            return err;
-        };
-        // The uplink is done: stop the downlink too (without a CLOSE if it already went).
-        st.end(.voluntary);
-        downlink.await(io) catch {};
+        st.ring[(st.head + st.count) % st.ring.len] = packet;
+        st.count += 1;
     }
 
-    /// Removes the stream, closes its socket, frees it and logs its totals.
+    fn process(st: *Stream) void {
+        switch (st.phase) {
+            .resolving => {},
+            .connecting => st.checkConnect(),
+            .connected => {
+                st.uplink();
+                if (!st.src.dead) st.downlink();
+            },
+        }
+    }
+
+    fn tick(st: *Stream, t: i64) void {
+        switch (st.phase) {
+            .resolving, .connecting => if (t > st.deadline) st.openFailed(error.Timeout),
+            .connected => if (st.kind == .udp and st.state == .open and
+                t - st.last_active > nanoseconds(st.session.config().udp_idle_timeout)) st.end(.data_timeout),
+        }
+    }
+
+    /// Ends the stream for `reason` (unless the client closed it) and sends CLOSE with the
+    /// reason it ended for (once, and not if the client closed the stream itself).
+    fn end(st: *Stream, reason: wisp.CloseReason) void {
+        if (st.src.dead) return;
+        if (st.state == .open) st.reason = reason;
+        st.send(.close, &[_]u8{@intFromEnum(st.reason)}) catch {};
+        st.finish();
+    }
+
+    /// Removes the stream, closes its socket and logs its totals. Freed at the end of the
+    /// loop's iteration.
     fn finish(st: *Stream) void {
         const s = st.session;
-        const io = s.io;
-        st.lock();
+        const l = s.loop;
+        if (st.src.dead) return;
+        st.src.dead = true;
+        l.unqueue(&st.src);
         if (s.streams.get(st.id)) |current| {
             if (current == st) _ = s.streams.remove(st.id);
         }
-        st.state = .ending;
         var dropped: usize = 0;
         while (st.count > 0) : (st.count -= 1) {
             const packet = st.ring[st.head];
             st.head = (st.head + 1) % st.ring.len;
             dropped += packet.len;
-            s.gpa.free(packet);
+            l.gpa.free(packet);
         }
-        s.buffered -= dropped;
-        s.drained.broadcast(io);
-        const remote = st.remote;
-        st.remote = null;
+        s.release(dropped);
+        if (s.down_held) |held| if (held.stream == st) {
+            l.gpa.free(held.data);
+            s.down_held = null;
+        };
         s.live -= 1;
-        st.unlock();
-
-        if (remote) |r| {
-            r.close(io);
+        if (st.job) |job| l.resolver.cancel(l.gpa, job);
+        st.job = null;
+        if (st.fd) |fd| _ = linux.close(fd);
+        st.fd = null;
+        if (st.phase == .connected) {
+            const t = now(l.io);
             log.info("conn {d} stream {d}: close {s} {s}:{d}: {s}, up {d} B, down {d} B, {d} ms", .{
-                s.id,                  st.id, streamTypeName(st.kind), st.host(),                                           st.port,
-                reasonName(st.reason), st.up, st.down,                 @divTrunc(now(io) - st.started, std.time.ns_per_ms),
+                s.id,                  st.id, streamTypeName(st.kind), st.host(),                                     st.port,
+                reasonName(st.reason), st.up, st.down,                 @divTrunc(t - st.started, std.time.ns_per_ms),
             });
         }
-        _ = s.up_bytes.fetchAdd(st.up, .monotonic);
-        _ = s.down_bytes.fetchAdd(st.down, .monotonic);
-        st.destroy();
-    }
-
-    /// Ends the stream for `reason` unless it already ended: drops the buffer, wakes both
-    /// directions and sends CLOSE with the reason it ended for (once, and not if the client
-    /// closed the stream itself).
-    fn end(st: *Stream, reason: wisp.CloseReason) void {
-        st.lock();
-        st.endLocked(reason);
-        const final = st.reason;
-        st.unlock();
-        st.sendClose(final);
-    }
-
-    fn endLocked(st: *Stream, reason: wisp.CloseReason) void {
-        if (st.state == .ending) return;
-        if (st.state == .open) st.reason = reason;
-        st.state = .ending;
-        if (st.remote) |r| r.shutdown(st.session.io);
-        st.cond.broadcast(st.session.io);
+        s.up_bytes += st.up;
+        s.down_bytes += st.down;
+        s.all.remove(&st.node);
+        l.graveyard.append(&st.src.node);
     }
 
     const SendError = error{
@@ -734,256 +1220,520 @@ const Stream = struct {
         SessionGone,
     };
 
-    /// Sends a packet for this stream. Checking `close_sent` and writing happen under the
-    /// WebSocket's write lock, so nothing follows a CLOSE.
+    /// Queues a packet for this stream; nothing follows a CLOSE.
     fn send(st: *Stream, packet_type: wisp.PacketType, payload: []const u8) SendError!void {
         const s = st.session;
-        s.ws.lock();
-        defer s.ws.unlock();
-        st.lock();
-        const closed = st.close_sent;
+        if (st.close_sent) return error.StreamClosed;
         if (packet_type == .close) st.close_sent = true;
-        st.unlock();
-        if (closed) return error.StreamClosed;
         const header = wisp.header(packet_type, st.id);
-        s.ws.writeFrameLocked(.binary, &.{ &header, payload }) catch return error.SessionGone;
+        s.ws.writeMessage(.binary, &.{ &header, payload }) catch return error.SessionGone;
+        s.loop.markDirty(s);
     }
 
-    fn sendClose(st: *Stream, reason: wisp.CloseReason) void {
-        st.send(.close, &[_]u8{@intFromEnum(reason)}) catch {};
+    fn sendContinue(st: *Stream, window: u32) void {
+        st.send(.@"continue", &std.mem.toBytes(std.mem.nativeToLittle(u32, window))) catch {};
     }
 
-    /// The next packet for the destination; null when the stream is over (after the buffer is
-    /// flushed if the client closed it).
-    fn pop(st: *Stream) Io.Cancelable!?[]u8 {
-        const s = st.session;
-        st.lock();
-        defer st.unlock();
-        while (true) {
-            // The caller ends the stream, and the CLOSE carries the reason.
-            if (st.overrun) st.endLocked(.throttled);
-            switch (st.state) {
-                .ending => return null,
-                .open, .client_closed => {},
-            }
-            if (st.count > 0) {
-                const packet = st.ring[st.head];
-                st.head = (st.head + 1) % st.ring.len;
-                st.count -= 1;
-                s.buffered -= packet.len;
-                s.drained.broadcast(s.io);
-                return packet;
-            }
-            if (st.state == .client_closed) return null;
-            try st.cond.wait(s.io, &s.mutex);
-        }
-    }
-
-    /// Client → destination, until the stream ends.
-    fn uplinkLoop(st: *Stream, remote: Remote) Io.Cancelable!void {
-        const s = st.session;
-        const io = s.io;
-        var writer = switch (remote) {
-            .tcp => |stream| stream.writer(io, &.{}),
-            .udp => undefined,
+    /// Destination → client.
+    fn sendData(st: *Stream, bytes: []const u8) void {
+        st.send(.data, bytes) catch |err| switch (err) {
+            error.StreamClosed => return,
+            error.SessionGone => return st.end(.network_error),
         };
-        while (try st.pop()) |packet| {
-            defer s.gpa.free(packet);
-            try s.up_limit.take(io, packet.len);
-            switch (remote) {
-                .tcp => writer.interface.writeAll(packet) catch {
-                    if (writer.err) |err| if (err == error.Canceled) return error.Canceled;
-                    return st.end(.network_error);
-                },
-                .udp => |u| {
-                    u.socket.send(io, &u.dest, packet) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
-                        // ICMP errors, oversized datagrams: UDP is lossy anyway.
-                        else => log.debug("conn {d} stream {d}: send: {t}", .{ s.id, st.id, err }),
-                    };
-                    st.last_active.store(now(io), .monotonic);
-                },
+        st.down += bytes.len;
+        if (st.kind == .udp) st.last_active = now(st.session.loop.io);
+    }
+
+    /// Client → destination, from the buffer, until the socket would block.
+    fn uplink(st: *Stream) void {
+        const s = st.session;
+        const l = s.loop;
+        var sent: usize = 0;
+        while (true) {
+            // The CLOSE carries the reason.
+            if (st.overrun) return st.end(.throttled);
+            if (st.count == 0) {
+                if (st.state == .client_closed) st.end(.voluntary);
+                return;
             }
-            st.up += packet.len;
-            if (remote == .tcp) {
-                st.lock();
-                const grant = if (st.state == .open) st.window.drain() else null;
-                st.unlock();
-                if (grant) |g| st.send(.@"continue", &std.mem.toBytes(std.mem.nativeToLittle(u32, g))) catch {};
+            if (sent == max_packets_per_turn) return l.enqueue(&st.src);
+            if (s.up_resume != null) return;
+            const packet = st.ring[st.head];
+            if (!st.reserved) {
+                st.reserved = true;
+                const t = now(l.io);
+                const wait = s.up_limit.reserve(t, packet.len);
+                if (wait > 0) return s.pauseUp(t + wait);
+            }
+            if (!st.src.writable) return;
+            const n = st.sendNow(packet[st.offset..]) orelse return;
+            st.offset += n;
+            if (st.offset < packet.len) {
+                if (st.src.writable) continue;
+                return;
+            }
+            // The packet is out.
+            st.head = (st.head + 1) % st.ring.len;
+            st.count -= 1;
+            st.offset = 0;
+            st.reserved = false;
+            sent += 1;
+            const len = packet.len;
+            l.gpa.free(packet);
+            s.release(len);
+            st.packetSent(len);
+            if (st.src.dead) return;
+        }
+    }
+
+    /// Sends `bytes` (a whole datagram for UDP) if the socket takes them without blocking, and
+    /// returns how many went; null if the stream ended.
+    fn sendNow(st: *Stream, bytes: []const u8) ?usize {
+        const s = st.session;
+        const fd = st.fd.?;
+        if (!st.src.writable) return 0;
+        while (true) {
+            switch (st.kind) {
+                .tcp => {
+                    if (bytes.len == 0) return 0;
+                    const rc = linux.sendto(fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => return rc,
+                        .INTR => continue,
+                        .AGAIN => {
+                            st.src.writable = false;
+                            return 0;
+                        },
+                        else => {
+                            st.end(.network_error);
+                            return null;
+                        },
+                    }
+                },
+                else => {
+                    var storage: Io.Threaded.PosixAddress = undefined;
+                    const len = Io.Threaded.addressToPosix(&st.resolved.?, &storage);
+                    const rc = linux.sendto(fd, bytes.ptr, bytes.len, 0, &storage.any, len);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        .AGAIN => {
+                            st.src.writable = false;
+                            return 0;
+                        },
+                        // ICMP errors, oversized datagrams: UDP is lossy anyway.
+                        else => |e| log.debug("conn {d} stream {d}: send: {t}", .{ s.id, st.id, e }),
+                    }
+                    st.last_active = now(s.loop.io);
+                    return bytes.len;
+                },
             }
         }
     }
 
-    /// Destination → client, until the destination closes or the stream ends.
-    fn downlinkLoop(st: *Stream, remote: Remote) Io.Cancelable!void {
+    /// A packet of `len` bytes went to the destination: count it and open a new window if due.
+    fn packetSent(st: *Stream, len: usize) void {
+        st.up += len;
+        if (st.kind == .tcp) {
+            const grant = if (st.state == .open) st.window.drain() else null;
+            if (grant) |g| st.sendContinue(g);
+        }
+    }
+
+    /// Destination → client, until the socket would block, the client's queue is full or the
+    /// downlink limiter says to wait.
+    fn downlink(st: *Stream) void {
         const s = st.session;
-        const io = s.io;
-        switch (remote) {
-            .tcp => |stream| {
-                const buffer = s.gpa.alloc(u8, 32 << 10) catch return st.end(.network_error);
-                defer s.gpa.free(buffer);
-                var reader = stream.reader(io, buffer);
-                while (true) {
-                    const bytes = reader.interface.peekGreedy(1) catch |err| switch (err) {
-                        error.EndOfStream => return st.remoteDone(.voluntary),
-                        error.ReadFailed => {
-                            if (reader.err) |e| if (e == error.Canceled) return error.Canceled;
-                            return st.remoteDone(.network_error);
+        const l = s.loop;
+        const fd = st.fd.?;
+        if (st.close_sent or st.remote_done or st.state != .open) return;
+        var chunks: usize = 0;
+        while (st.src.readable) {
+            if (chunks == max_chunks_per_turn) return l.enqueue(&st.src);
+            if (s.down_resume != null) return;
+            if (s.ws.pending().len >= out_high) {
+                s.out_blocked = true;
+                return;
+            }
+            chunks += 1;
+            // The WebSocket is gone (a close frame went out): the stream can't go on.
+            if (s.ws.close_sent) return st.end(.network_error);
+            // Straight into the queue to the client, after the frame and packet headers.
+            const max: usize = if (st.kind == .tcp) down_chunk else max_datagram + 1;
+            const room = s.ws.beginFrame(wisp.header_len + max) catch return st.end(.network_error);
+            const into = room[wisp.header_len..][0..max];
+            const n = switch (st.kind) {
+                .tcp => tcp: {
+                    const rc = linux.recvfrom(fd, into.ptr, into.len, 0, null, null);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        .AGAIN => {
+                            st.src.readable = false;
+                            return;
                         },
-                    };
-                    try s.down_limit.take(io, bytes.len);
-                    st.send(.data, bytes) catch |err| switch (err) {
-                        error.StreamClosed => return,
-                        error.SessionGone => return st.end(.network_error),
-                    };
-                    st.down += bytes.len;
-                    reader.interface.tossBuffered();
-                }
-            },
-            .udp => |u| {
-                const buffer = s.gpa.alloc(u8, max_datagram + 1) catch return st.end(.network_error);
-                defer s.gpa.free(buffer);
-                const idle_timeout = nanoseconds(s.config().udp_idle_timeout);
-                while (true) {
-                    st.lock();
-                    const over = st.state != .open;
-                    st.unlock();
-                    if (over) return;
-                    const message = u.socket.receiveTimeout(io, buffer, .{ .duration = .{
-                        .raw = .fromMilliseconds(500),
-                        .clock = .awake,
-                    } }) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
-                        error.Timeout => {
-                            if (now(io) - st.last_active.load(.monotonic) > idle_timeout) return st.end(.data_timeout);
-                            continue;
+                        else => return st.remoteDone(.network_error),
+                    }
+                    if (rc == 0) return st.remoteDone(.voluntary);
+                    break :tcp rc;
+                },
+                else => udp: {
+                    var from: Io.Threaded.PosixAddress = undefined;
+                    var from_len: linux.socklen_t = @sizeOf(Io.Threaded.PosixAddress);
+                    const rc = linux.recvfrom(fd, into.ptr, into.len, 0, &from.any, &from_len);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        .AGAIN => {
+                            st.src.readable = false;
+                            return;
                         },
                         else => return st.end(.network_error),
-                    };
+                    }
                     // Only the destination may answer (no full-cone NAT).
-                    if (!sameEndpoint(message.from, u.dest)) continue;
-                    try s.down_limit.take(io, message.data.len);
-                    st.send(.data, message.data) catch |err| switch (err) {
-                        error.StreamClosed => return,
-                        error.SessionGone => return st.end(.network_error),
-                    };
-                    st.down += message.data.len;
-                    st.last_active.store(now(io), .monotonic);
-                }
-            },
+                    if (!sameEndpoint(Io.Threaded.addressFromPosix(&from), st.resolved.?)) continue;
+                    break :udp rc;
+                },
+            };
+            const t = now(l.io);
+            const wait = s.down_limit.reserve(t, n);
+            if (wait > 0) {
+                const copy = l.gpa.dupe(u8, into[0..n]) catch return st.end(.network_error);
+                s.down_held = .{ .stream = st, .data = copy };
+                return s.pauseDown(t + wait);
+            }
+            room[0..wisp.header_len].* = wisp.header(.data, st.id);
+            s.ws.endFrame(wisp.header_len + n);
+            l.markDirty(s);
+            st.down += n;
+            if (st.kind == .udp) st.last_active = t;
         }
     }
 
     /// The destination closed or failed: end the stream, unless the client closed it and the
     /// uplink is still flushing.
     fn remoteDone(st: *Stream, reason: wisp.CloseReason) void {
-        st.lock();
-        const flushing = st.state == .client_closed;
-        st.unlock();
-        if (!flushing) st.end(reason);
+        st.remote_done = true;
+        if (st.state != .client_closed) st.end(reason);
     }
 
     const OpenError = error{ Invalid, Blocked, Unreachable, Timeout, Refused, Network, Throttled } || Io.Cancelable;
 
-    /// `open` in a task of its own, given up on after the connect timeout.
-    fn openWithTimeout(st: *Stream) OpenError!Remote {
-        const io = st.session.io;
-        var done: Io.Event = .unset;
-        var opener = io.concurrent(openAndSignal, .{ st, &done }) catch return error.Throttled;
-        const timeout: Io.Timeout = .{ .duration = .{ .raw = st.session.config().connect_timeout, .clock = .awake } };
-        const deadline = timeout.toDeadline(io);
-        while (true) {
-            done.waitTimeout(io, deadline) catch |err| {
-                // Timeouts may be spurious wakeups.
-                if (err == error.Timeout and done.isSet()) break;
-                if (err == error.Timeout and deadline.toDurationFromNow(io).?.raw.nanoseconds > 0) continue;
-                // A connection that made it just in time is closed.
-                if (opener.cancel(io)) |late| late.close(io) else |_| {}
-                return err;
-            };
-            break;
-        }
-        return opener.await(io);
+    fn openFailed(st: *Stream, err: OpenError) void {
+        const reason = openReason(err);
+        log.info("conn {d} stream {d}: refused {s} {s}:{d}: {s}", .{ st.session.id, st.id, streamTypeName(st.kind), st.host(), st.port, reasonName(reason) });
+        st.end(reason);
     }
 
-    fn openAndSignal(st: *Stream, done: *Io.Event) OpenError!Remote {
-        defer done.set(st.session.io);
-        return st.open();
-    }
-
-    /// Checks the destination against the policy, resolves it and connects (TCP) or binds a
-    /// socket (UDP).
-    fn open(st: *Stream) OpenError!Remote {
-        const s = st.session;
-        const io = s.io;
-        const policy = &s.config().policy;
-        if (!policy.allowsPort(st.port)) return error.Blocked;
-
-        var addresses: [16]net.IpAddress = undefined;
-        var n: usize = 0;
-        var named = false;
+    /// Checks the destination against the policy, then resolves it (on the DNS pool) or
+    /// connects right away.
+    fn start(st: *Stream) void {
+        const policy = &st.session.config().policy;
+        if (!policy.allowsPort(st.port)) return st.openFailed(error.Blocked);
         if (parseLiteral(st.host(), st.port)) |address| {
-            addresses[0] = address;
-            n = 1;
-        } else {
-            const name = net.HostName.init(st.host()) catch return error.Invalid;
-            if (!policy.allowsHost(st.host())) return error.Blocked;
-            named = policy.hostAllowed(st.host());
-            n = try resolve(io, name, st.port, &addresses);
+            st.addresses[0] = address;
+            st.address_count = 1;
+            return st.checkAddresses();
         }
+        _ = net.HostName.init(st.host()) catch return st.openFailed(error.Invalid);
+        if (!policy.allowsHost(st.host())) return st.openFailed(error.Blocked);
+        st.named = policy.hostAllowed(st.host());
+        const l = st.session.loop;
+        st.job = l.resolver.submit(l.gpa, st) catch return st.openFailed(error.Throttled);
+    }
+
+    /// The name lookup is over.
+    fn resolvedTo(st: *Stream, job: *const Job) void {
+        const n = job.result catch |err| return st.openFailed(err);
+        @memcpy(st.addresses[0..n], job.addresses[0..n]);
+        st.address_count = @intCast(n);
+        st.checkAddresses();
+    }
+
+    fn checkAddresses(st: *Stream) void {
+        const s = st.session;
+        const policy = &s.config().policy;
+        const addresses = st.addresses[0..st.address_count];
         // Every address must pass: one name may not lead into the private network.
-        for (addresses[0..n]) |address| {
-            if (!policy.allowsAddress(address, named)) {
+        for (addresses) |address| {
+            if (!policy.allowsAddress(address, st.named)) {
                 log.info("conn {d} stream {d}: {s} resolves to {f}, blocked", .{ s.id, st.id, st.host(), address });
-                return error.Blocked;
+                return st.openFailed(error.Blocked);
             }
         }
         // IPv4 first: hosts without IPv6 connectivity are common, and failing over costs time.
-        std.mem.sort(net.IpAddress, addresses[0..n], {}, struct {
+        std.mem.sort(net.IpAddress, addresses, {}, struct {
             fn lessThan(_: void, a: net.IpAddress, b: net.IpAddress) bool {
                 return a == .ip4 and b == .ip6;
             }
         }.lessThan);
+        st.tryNext();
+    }
 
-        var last: OpenError = error.Unreachable;
-        for (addresses[0..n]) |address| {
+    /// Connects (TCP) or binds a socket (UDP) for the next address; the stream is refused when
+    /// none is left.
+    fn tryNext(st: *Stream) void {
+        const l = st.session.loop;
+        while (st.next_address < st.address_count) {
+            const address = st.addresses[st.next_address];
+            st.next_address += 1;
             st.resolved = address;
+            const family: u32 = switch (address) {
+                .ip4 => linux.AF.INET,
+                .ip6 => linux.AF.INET6,
+            };
+            const mode: u32 = if (st.kind == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+            const rc = linux.socket(family, mode | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(rc) != .SUCCESS) {
+                st.failure = if (linux.errno(rc) == .AFNOSUPPORT) error.Unreachable else error.Network;
+                continue;
+            }
+            const fd: Fd = @intCast(rc);
+            var storage: Io.Threaded.PosixAddress = undefined;
             switch (st.kind) {
                 .tcp => {
-                    const stream = address.connect(io, .{ .mode = .stream }) catch |err| {
-                        last = switch (err) {
-                            error.Canceled => return error.Canceled,
-                            error.ConnectionRefused => error.Refused,
-                            error.NetworkUnreachable, error.HostUnreachable, error.AddressFamilyUnsupported, error.NetworkDown => error.Unreachable,
-                            error.Timeout => error.Timeout,
-                            else => error.Network,
-                        };
+                    const len = Io.Threaded.addressToPosix(&address, &storage);
+                    const e = linux.errno(linux.connect(fd, &storage.any, len));
+                    if (e != .SUCCESS and e != .INPROGRESS) {
+                        _ = linux.close(fd);
+                        st.failure = connectError(e);
+                        continue;
+                    }
+                    l.watch(fd, @intFromPtr(&st.src)) catch {
+                        _ = linux.close(fd);
+                        st.failure = error.Network;
                         continue;
                     };
-                    const one: c_int = 1;
-                    std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
-                    return .{ .tcp = stream };
+                    st.fd = fd;
+                    st.src.readable = false;
+                    st.src.writable = false;
+                    st.phase = .connecting;
+                    if (e == .SUCCESS) return st.connected();
+                    return;
                 },
                 else => {
                     const local: net.IpAddress = switch (address) {
                         .ip4 => .{ .ip4 = .unspecified(0) },
                         .ip6 => .{ .ip6 = .unspecified(0) },
                     };
-                    const socket = local.bind(io, .{ .mode = .dgram }) catch |err| {
-                        last = switch (err) {
-                            error.Canceled => return error.Canceled,
-                            error.AddressFamilyUnsupported => error.Unreachable,
-                            else => error.Network,
-                        };
+                    const len = Io.Threaded.addressToPosix(&local, &storage);
+                    if (linux.errno(linux.bind(fd, &storage.any, len)) != .SUCCESS) {
+                        _ = linux.close(fd);
+                        st.failure = error.Network;
+                        continue;
+                    }
+                    l.watch(fd, @intFromPtr(&st.src)) catch {
+                        _ = linux.close(fd);
+                        st.failure = error.Network;
                         continue;
                     };
-                    return .{ .udp = .{ .socket = socket, .dest = address } };
+                    st.fd = fd;
+                    st.src.writable = true;
+                    return st.connected();
                 },
             }
         }
-        return last;
+        st.openFailed(st.failure);
+    }
+
+    /// A non-blocking connect finished, one way or the other.
+    fn checkConnect(st: *Stream) void {
+        if (!st.src.writable and !st.src.readable) return;
+        const fd = st.fd.?;
+        var err: i32 = 0;
+        var len: linux.socklen_t = @sizeOf(i32);
+        _ = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&err), &len);
+        if (err == 0) {
+            // Not done yet (connecting sockets become writable when they are).
+            if (!st.src.writable) return;
+            return st.connected();
+        }
+        _ = linux.close(fd);
+        st.fd = null;
+        st.failure = connectError(@enumFromInt(err));
+        st.tryNext();
+    }
+
+    fn connected(st: *Stream) void {
+        const s = st.session;
+        st.phase = .connected;
+        if (st.kind == .tcp) {
+            const one: c_int = 1;
+            _ = linux.setsockopt(st.fd.?, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
+        }
+        log.info("conn {d} stream {d}: open {s} {s}:{d} via {f}", .{ s.id, st.id, streamTypeName(st.kind), st.host(), st.port, st.resolved.? });
+        if (st.kind == .tcp and s.confirm) st.sendContinue(st.window.grant());
+        s.loop.enqueue(&st.src);
     }
 };
+
+fn connectError(e: linux.E) Stream.OpenError {
+    return switch (e) {
+        .CONNREFUSED => error.Refused,
+        .NETUNREACH, .HOSTUNREACH, .AFNOSUPPORT, .NETDOWN => error.Unreachable,
+        .TIMEDOUT => error.Timeout,
+        else => error.Network,
+    };
+}
+
+/// A name lookup, from `Resolver.submit` until the loop collects it.
+const Job = struct {
+    node: Node = .{},
+    /// Cleared when the stream ended meanwhile (only the loop touches this).
+    stream: ?*Stream,
+    /// Guarded by the resolver's mutex.
+    state: enum { pending, running, done } = .pending,
+    host_buffer: [255]u8,
+    host_len: u8,
+    port: u16,
+    addresses: [16]net.IpAddress = undefined,
+    result: Stream.OpenError!usize = 0,
+};
+
+/// Blocking name lookups on up to `max` threads, which exit after `dns_idle` without work.
+const Resolver = struct {
+    io: Io,
+    /// The loop's eventfd, signaled when a job is done.
+    wake: Fd,
+    max: u32,
+    mutex: Io.Mutex = .init,
+    pending: std.DoublyLinkedList = .{},
+    pending_count: u32 = 0,
+    done: std.DoublyLinkedList = .{},
+    /// Workers waiting for a job.
+    idle: u32 = 0,
+    stopping: bool = false,
+    /// Workers alive; read without the lock when stopping.
+    workers: std.atomic.Value(u32) = .init(0),
+    /// Bumped (and woken) when there is a job or `stopping` is set.
+    signal: std.atomic.Value(u32) = .init(0),
+
+    fn submit(r: *Resolver, gpa: std.mem.Allocator, st: *Stream) error{ OutOfMemory, SystemResources }!*Job {
+        const job = try gpa.create(Job);
+        job.* = .{ .stream = st, .host_buffer = st.host_buffer, .host_len = st.host_len, .port = st.port };
+        r.mutex.lockUncancelable(r.io);
+        r.pending.append(&job.node);
+        r.pending_count += 1;
+        const spawn = r.pending_count > r.idle and r.workers.load(.monotonic) < r.max;
+        if (spawn) _ = r.workers.fetchAdd(1, .monotonic);
+        r.mutex.unlock(r.io);
+        if (spawn) {
+            if (std.Thread.spawn(.{ .stack_size = stack_size }, work, .{r})) |thread| {
+                thread.detach();
+            } else |_| {
+                r.mutex.lockUncancelable(r.io);
+                const stranded = r.workers.fetchSub(1, .monotonic) == 1;
+                if (stranded) {
+                    r.pending.remove(&job.node);
+                    r.pending_count -= 1;
+                }
+                r.mutex.unlock(r.io);
+                if (stranded) {
+                    gpa.destroy(job);
+                    return error.SystemResources;
+                }
+            }
+        }
+        _ = r.signal.fetchAdd(1, .release);
+        r.io.futexWake(u32, &r.signal.raw, 1);
+        return job;
+    }
+
+    /// The stream of `job` ended: the job is dropped (now, or when it comes back).
+    fn cancel(r: *Resolver, gpa: std.mem.Allocator, job: *Job) void {
+        r.mutex.lockUncancelable(r.io);
+        const pending = job.state == .pending;
+        if (pending) {
+            r.pending.remove(&job.node);
+            r.pending_count -= 1;
+        }
+        r.mutex.unlock(r.io);
+        if (pending) gpa.destroy(job) else job.stream = null;
+    }
+
+    /// Hands the finished jobs to their streams (on the loop).
+    fn collect(r: *Resolver, l: *Loop) void {
+        r.mutex.lockUncancelable(r.io);
+        var done = r.done;
+        r.done = .{};
+        r.mutex.unlock(r.io);
+        while (done.popFirst()) |node| {
+            const job: *Job = @fieldParentPtr("node", node);
+            if (job.stream) |st| {
+                st.job = null;
+                st.resolvedTo(job);
+            }
+            l.gpa.destroy(job);
+        }
+    }
+
+    fn work(r: *Resolver) void {
+        const io = r.io;
+        r.mutex.lockUncancelable(io);
+        var idle_since: ?i64 = null;
+        while (!r.stopping) {
+            if (r.pending.popFirst()) |node| {
+                r.pending_count -= 1;
+                const job: *Job = @fieldParentPtr("node", node);
+                job.state = .running;
+                r.mutex.unlock(io);
+                job.result = lookup(io, job.host_buffer[0..job.host_len], job.port, &job.addresses);
+                r.mutex.lockUncancelable(io);
+                job.state = .done;
+                r.done.append(&job.node);
+                signal(r.wake);
+                idle_since = null;
+                continue;
+            }
+            const t = now(io);
+            const since = idle_since orelse t;
+            idle_since = since;
+            if (t - since >= dns_idle) break;
+            const seq = r.signal.load(.acquire);
+            r.idle += 1;
+            r.mutex.unlock(io);
+            io.futexWaitTimeout(u32, &r.signal.raw, seq, .{ .duration = .{
+                .raw = .fromNanoseconds(dns_idle - (t - since)),
+                .clock = .awake,
+            } }) catch {};
+            r.mutex.lockUncancelable(io);
+            r.idle -= 1;
+        }
+        r.mutex.unlock(io);
+        // The last touch of `r`: once it reads 0, `stop` may free it.
+        _ = r.workers.fetchSub(1, .release);
+    }
+
+    /// Drops the jobs not started, waits for the running ones, and frees what is left.
+    fn stop(r: *Resolver, gpa: std.mem.Allocator) void {
+        r.mutex.lockUncancelable(r.io);
+        r.stopping = true;
+        r.pending_count = 0;
+        var dropped = r.pending;
+        r.pending = .{};
+        r.mutex.unlock(r.io);
+        while (dropped.popFirst()) |node| gpa.destroy(@as(*Job, @fieldParentPtr("node", node)));
+        _ = r.signal.fetchAdd(1, .release);
+        r.io.futexWake(u32, &r.signal.raw, std.math.maxInt(u32));
+        // A lookup in progress takes up to the resolver's timeout.
+        while (r.workers.load(.acquire) != 0) r.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        while (r.done.popFirst()) |node| gpa.destroy(@as(*Job, @fieldParentPtr("node", node)));
+    }
+};
+
+/// Wakes an eventfd's reader.
+fn signal(fd: Fd) void {
+    const one: u64 = 1;
+    _ = linux.write(fd, std.mem.asBytes(&one), 8);
+}
+
+fn sysFd(rc: usize) error{ SystemResources, Unexpected }!Fd {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .MFILE, .NFILE, .NOMEM => error.SystemResources,
+        else => error.Unexpected,
+    };
+}
 
 /// An IP literal, `[v6]` included, with `port`.
 fn parseLiteral(host: []const u8, port: u16) ?net.IpAddress {
@@ -991,8 +1741,9 @@ fn parseLiteral(host: []const u8, port: u16) ?net.IpAddress {
     return net.IpAddress.parse(bare, port) catch null;
 }
 
-/// Resolves `name` into `out` (deduplicated); `error.Unreachable` if nothing comes back.
-fn resolve(io: Io, name: net.HostName, port: u16, out: []net.IpAddress) Stream.OpenError!usize {
+/// Resolves `host` into `out` (deduplicated); `error.Unreachable` if nothing comes back.
+fn lookup(io: Io, host: []const u8, port: u16, out: []net.IpAddress) Stream.OpenError!usize {
+    const name = net.HostName.init(host) catch return error.Invalid;
     var results: [64]net.HostName.LookupResult = undefined;
     var queue: Io.Queue(net.HostName.LookupResult) = .init(&results);
     // With room for 16 results or more, the lookup doesn't block on the queue.
@@ -1071,14 +1822,6 @@ fn streamTypeName(t: wisp.StreamType) []const u8 {
         .udp => "udp",
         _ => "type?",
     };
-}
-
-/// Shuts both directions of a socket down, which wakes every task blocked on it. Protected from
-/// cancelation: a canceled task tearing things down must still do it.
-fn shutdownSocket(io: Io, stream: net.Stream) void {
-    const protection = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(protection);
-    stream.shutdown(io, .both) catch {};
 }
 
 fn now(io: Io) i64 {

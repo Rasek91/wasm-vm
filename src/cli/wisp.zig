@@ -150,7 +150,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options) !void {
         log.warn("!!! Use it on a loopback address for local development only.", .{});
     }
 
-    // A thread pool of its own, with small stacks (see `wisp.server.stack_size`).
+    // An Io of its own with small stacks (see `wisp.server.stack_size`). The server runs on an
+    // event-loop thread and a few DNS threads of its own; this Io serves their clocks, locks and
+    // name lookups, and this thread waits on it.
     var threaded: Io.Threaded = .init(gpa, .{ .stack_size = wisp.server.stack_size });
     defer threaded.deinit();
     const wio = threaded.io();
