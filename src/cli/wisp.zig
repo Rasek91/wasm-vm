@@ -1,0 +1,248 @@
+//! `wasm-vm wisp`: the Wisp server that gives the browser VM its TCP/UDP network.
+//!
+//! Plain ws:// (TLS is the hosting platform's job). Clients present a token, and an egress
+//! policy keeps the server from being an open proxy (see src/wisp/policy.zig).
+
+const std = @import("std");
+const Io = std.Io;
+const wisp = @import("wisp");
+const log = std.log.scoped(.wisp);
+
+pub const usage =
+    \\usage: wasm-vm wisp --token-file <file> [options]
+    \\       wasm-vm wisp --insecure-no-token [options]
+    \\  --token-file <f>    file holding the token clients must present (>= 16 characters of
+    \\                      A-Z a-z 0-9 . _ ~ -; e.g. `openssl rand -hex 32 > token`)
+    \\  --insecure-no-token accept everyone: local development only
+    \\  --addr <ip>         address to listen on (default: 127.0.0.1; 0.0.0.0 in containers)
+    \\  --port <port>       port to listen on (default: 8081)
+    \\  --path <path>       WebSocket endpoint (default: /)
+    \\  --allow <rule>      allow a CIDR / IP (lifts the default private-range denial), a port
+    \\                      (port:25, port:6660-6669) or a hostname (example.com, *.example.com;
+    \\                      with --allow-only); repeatable
+    \\  --deny <rule>       deny a CIDR / IP, port or hostname; wins over --allow; repeatable
+    \\  --allow-only        allow only destinations an --allow CIDR or hostname matches
+    \\  --origin <origin>   allowed browser Origin (e.g. https://user.github.io); repeatable;
+    \\                      default: any
+    \\  --max-streams <n>   streams per connection (default: 128)
+    \\  --max-conns <n>     connections at once (default: 256)
+    \\  --rate <bytes/s>    bandwidth per connection and direction, K/M/G = 1024^n
+    \\                      (default: unlimited)
+    \\  --no-udp            refuse UDP streams
+    \\Clients send the token as `?token=<t>` in the URL, as a `wisp-token.<t>` entry of
+    \\Sec-WebSocket-Protocol (browsers: new WebSocket(url, ["wisp-v2", "wisp-token." + t])),
+    \\or as `Authorization: Bearer <t>`.
+    \\
+;
+
+pub const Options = struct {
+    token_file: ?[]const u8 = null,
+    insecure_no_token: bool = false,
+    addr: []const u8 = "127.0.0.1",
+    port: u16 = 8081,
+    path: []const u8 = "/",
+    allow: []const wisp.policy.Rule = &.{},
+    deny: []const wisp.policy.Rule = &.{},
+    allow_only: bool = false,
+    origins: []const []const u8 = &.{},
+    max_streams: u32 = 128,
+    max_connections: u32 = 256,
+    rate: u64 = 0,
+    udp: bool = true,
+};
+
+pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ InvalidArgs, OutOfMemory }!Options {
+    var options: Options = .{};
+    var allow: std.ArrayList(wisp.policy.Rule) = .empty;
+    var deny: std.ArrayList(wisp.policy.Rule) = .empty;
+    var origins: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const flag = args[i];
+        if (std.mem.eql(u8, flag, "--insecure-no-token")) {
+            options.insecure_no_token = true;
+            continue;
+        } else if (std.mem.eql(u8, flag, "--allow-only")) {
+            options.allow_only = true;
+            continue;
+        } else if (std.mem.eql(u8, flag, "--no-udp")) {
+            options.udp = false;
+            continue;
+        }
+        i += 1;
+        if (i == args.len) return error.InvalidArgs;
+        const value = args[i];
+        if (std.mem.eql(u8, flag, "--token-file")) {
+            options.token_file = value;
+        } else if (std.mem.eql(u8, flag, "--addr")) {
+            options.addr = value;
+        } else if (std.mem.eql(u8, flag, "--port")) {
+            options.port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--path")) {
+            if (value.len == 0 or value[0] != '/') return error.InvalidArgs;
+            options.path = value;
+        } else if (std.mem.eql(u8, flag, "--allow")) {
+            try allow.append(arena, wisp.policy.Rule.parse(value) catch return error.InvalidArgs);
+        } else if (std.mem.eql(u8, flag, "--deny")) {
+            try deny.append(arena, wisp.policy.Rule.parse(value) catch return error.InvalidArgs);
+        } else if (std.mem.eql(u8, flag, "--origin")) {
+            try origins.append(arena, value);
+        } else if (std.mem.eql(u8, flag, "--max-streams")) {
+            options.max_streams = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
+            if (options.max_streams == 0) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--max-conns")) {
+            options.max_connections = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
+            if (options.max_connections == 0) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--rate")) {
+            options.rate = parseRate(value) catch return error.InvalidArgs;
+        } else return error.InvalidArgs;
+    }
+    // Exactly one of the two: no accidental open servers, no ambiguity.
+    if ((options.token_file == null) == !options.insecure_no_token) return error.InvalidArgs;
+    options.allow = allow.items;
+    options.deny = deny.items;
+    options.origins = origins.items;
+    return options;
+}
+
+/// Bytes per second: digits with an optional K, M or G (powers of 1024).
+pub fn parseRate(text: []const u8) error{InvalidRate}!u64 {
+    if (text.len == 0) return error.InvalidRate;
+    const shift: u6 = switch (std.ascii.toUpper(text[text.len - 1])) {
+        'K' => 10,
+        'M' => 20,
+        'G' => 30,
+        else => 0,
+    };
+    const digits = if (shift == 0) text else text[0 .. text.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return error.InvalidRate;
+    return std.math.shlExact(u64, n, shift) catch error.InvalidRate;
+}
+
+/// Characters a token may use: safe unescaped in a URL query, an HTTP header and a
+/// Sec-WebSocket-Protocol token.
+fn validToken(token: []const u8) bool {
+    if (token.len < 16 or token.len > 256) return false;
+    for (token) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '~', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Serves until the process is killed.
+pub fn run(gpa: std.mem.Allocator, io: Io, options: Options) !void {
+    var token: ?[]const u8 = null;
+    var contents: []u8 = &.{};
+    defer gpa.free(contents);
+    if (options.token_file) |path| {
+        contents = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch |err| {
+            log.err("--token-file {s}: {t}", .{ path, err });
+            return err;
+        };
+        token = std.mem.trim(u8, contents, " \t\r\n");
+        if (!validToken(token.?)) {
+            log.err("--token-file {s}: the token must be 16 to 256 characters of A-Z a-z 0-9 . _ ~ -", .{path});
+            return error.InvalidToken;
+        }
+    } else {
+        log.warn("!!! --insecure-no-token: ANYONE who can reach this port can use it as a proxy.", .{});
+        log.warn("!!! Use it on a loopback address for local development only.", .{});
+    }
+
+    // A thread pool of its own, with small stacks (see `wisp.server.stack_size`).
+    var threaded: Io.Threaded = .init(gpa, .{ .stack_size = wisp.server.stack_size });
+    defer threaded.deinit();
+    const wio = threaded.io();
+
+    const address = try Io.net.IpAddress.parse(options.addr, options.port);
+    var listener = try address.listen(wio, .{ .reuse_address = true });
+    defer listener.deinit(wio);
+
+    var server: wisp.server.Server = .init(gpa, wio, .{
+        .policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only },
+        .token = token,
+        .path = options.path,
+        .origins = options.origins,
+        .max_connections = options.max_connections,
+        .max_streams = options.max_streams,
+        .rate = options.rate,
+        .udp = options.udp,
+    });
+    log.info("listening on ws://{f}{s} ({s}, {d} allow / {d} deny rules{s}, {d} streams per connection, rate {s}, udp {s})", .{
+        address,
+        options.path,
+        if (token != null) "token required" else "NO TOKEN",
+        options.allow.len,
+        options.deny.len,
+        if (options.allow_only) ", allow-only" else "",
+        options.max_streams,
+        if (options.rate == 0) "unlimited" else "limited",
+        if (options.udp) "on" else "off",
+    });
+    try server.serve(&listener);
+}
+
+test parseArgs {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const defaults = try parseArgs(arena, &.{ "--token-file", "t" });
+    try std.testing.expectEqualStrings("t", defaults.token_file.?);
+    try std.testing.expectEqualStrings("127.0.0.1", defaults.addr);
+    try std.testing.expectEqual(8081, defaults.port);
+    try std.testing.expectEqual(128, defaults.max_streams);
+    try std.testing.expect(defaults.udp);
+
+    const o = try parseArgs(arena, &.{
+        "--insecure-no-token", "--addr",      "0.0.0.0", "--port",  "7860",          "--path",  "/wisp/",
+        "--allow",             "10.0.0.0/8",  "--allow", "port:25", "--deny",        "1.1.1.1", "--allow-only",
+        "--origin",            "https://a.b", "--rate",  "2M",      "--max-streams", "16",      "--max-conns",
+        "4",                   "--no-udp",
+    });
+    try std.testing.expect(o.insecure_no_token);
+    try std.testing.expectEqual(7860, o.port);
+    try std.testing.expectEqualStrings("/wisp/", o.path);
+    try std.testing.expectEqual(2, o.allow.len);
+    try std.testing.expectEqual(1, o.deny.len);
+    try std.testing.expect(o.allow_only);
+    try std.testing.expectEqualStrings("https://a.b", o.origins[0]);
+    try std.testing.expectEqual(2 << 20, o.rate);
+    try std.testing.expectEqual(16, o.max_streams);
+    try std.testing.expectEqual(4, o.max_connections);
+    try std.testing.expect(!o.udp);
+
+    const invalid = [_][]const []const u8{
+        &.{}, // no token and no --insecure-no-token
+        &.{ "--token-file", "t", "--insecure-no-token" },
+        &.{ "--token-file", "t", "--allow", "nope_" },
+        &.{ "--token-file", "t", "--rate", "x" },
+        &.{ "--token-file", "t", "--path", "wisp" },
+        &.{ "--token-file", "t", "--max-streams", "0" },
+        &.{ "--token-file", "t", "--port" },
+        &.{ "--token-file", "t", "--bogus", "1" },
+    };
+    for (invalid) |args| {
+        var z: [16][:0]const u8 = undefined;
+        for (args, 0..) |a, i| z[i] = try arena.dupeZ(u8, a);
+        try std.testing.expectError(error.InvalidArgs, parseArgs(arena, z[0..args.len]));
+    }
+}
+
+test parseRate {
+    try std.testing.expectEqual(1000, try parseRate("1000"));
+    try std.testing.expectEqual(512 << 10, try parseRate("512K"));
+    try std.testing.expectEqual(1 << 30, try parseRate("1g"));
+    try std.testing.expectError(error.InvalidRate, parseRate(""));
+    try std.testing.expectError(error.InvalidRate, parseRate("M"));
+    try std.testing.expectError(error.InvalidRate, parseRate("99999999999999G"));
+}
+
+test validToken {
+    try std.testing.expect(validToken("0123456789abcdef"));
+    try std.testing.expect(validToken("A-b_c.d~e-0123456789"));
+    try std.testing.expect(!validToken("short"));
+    try std.testing.expect(!validToken("0123456789abcdef/"));
+    try std.testing.expect(!validToken("0123456789 abcdef"));
+}

@@ -1,0 +1,382 @@
+//! In-process end-to-end tests of the Wisp server over loopback: a TCP echo server, a UDP echo
+//! server and a TCP sink as destinations, and a minimal WebSocket + Wisp client. Loopback is
+//! denied by default; these tests allow 127.0.0.0/8 and ::1 explicitly.
+
+const std = @import("std");
+const Io = std.Io;
+const net = Io.net;
+const testing = std.testing;
+const websocket = @import("websocket");
+const wsframe = websocket.frame;
+const wisp = @import("frame.zig");
+const server = @import("server.zig");
+const policy = @import("policy.zig");
+
+const token = "test-token-0123456789";
+
+/// Echoes every TCP connection back; a connection that sends "quit" is closed.
+const Echo = struct {
+    listener: net.Server,
+    open: std.atomic.Value(u32) = .init(0),
+    group: Io.Group = .init,
+
+    fn run(e: *Echo, io: Io) Io.Cancelable!void {
+        defer e.group.cancel(io);
+        while (true) {
+            const stream = e.listener.accept(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            e.group.concurrent(io, serve, .{ e, io, stream }) catch stream.close(io);
+        }
+    }
+
+    fn serve(e: *Echo, io: Io, stream: net.Stream) Io.Cancelable!void {
+        _ = e.open.fetchAdd(1, .monotonic);
+        defer _ = e.open.fetchSub(1, .monotonic);
+        defer stream.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = stream.reader(io, &buffer);
+        var writer = stream.writer(io, &.{});
+        while (true) {
+            const bytes = reader.interface.peekGreedy(1) catch return;
+            if (std.mem.eql(u8, bytes, "quit")) return;
+            writer.interface.writeAll(bytes) catch return;
+            reader.interface.tossBuffered();
+        }
+    }
+};
+
+/// Echoes UDP datagrams.
+fn udpEcho(socket: *const net.Socket, io: Io) Io.Cancelable!void {
+    var buffer: [2048]u8 = undefined;
+    while (true) {
+        const message = socket.receive(io, &buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        socket.send(io, &message.from, message.data) catch {};
+    }
+}
+
+/// A WebSocket + Wisp client, enough for the tests.
+const Client = struct {
+    io: Io,
+    stream: net.Stream,
+    reader: net.Stream.Reader,
+    writer: net.Stream.Writer,
+    recv_buffer: [128 << 10]u8 = undefined,
+    send_buffer: [128 << 10]u8 = undefined,
+    payload: [128 << 10]u8 = undefined,
+
+    /// Connects and sends the upgrade request; returns the response status.
+    fn connect(c: *Client, io: Io, port: u16, target: []const u8, extra_headers: []const u8) !u16 {
+        const address: net.IpAddress = .{ .ip4 = .loopback(port) };
+        c.io = io;
+        c.stream = try address.connect(io, .{ .mode = .stream });
+        c.reader = c.stream.reader(io, &c.recv_buffer);
+        c.writer = c.stream.writer(io, &c.send_buffer);
+        const w = &c.writer.interface;
+        try w.print("GET {s} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{s}\r\n", .{ target, extra_headers });
+        try w.flush();
+        const r = &c.reader.interface;
+        const status_line = try r.takeDelimiterInclusive('\n');
+        const status = try std.fmt.parseInt(u16, status_line[9..12], 10);
+        var accept_ok = false;
+        while (true) {
+            const line = try r.takeDelimiterInclusive('\n');
+            if (std.mem.eql(u8, line, "\r\n")) break;
+            if (std.ascii.startsWithIgnoreCase(line, "sec-websocket-accept: ")) {
+                accept_ok = std.mem.eql(u8, std.mem.trimEnd(u8, line[22..], "\r\n"), &wsframe.acceptKey("dGhlIHNhbXBsZSBub25jZQ=="));
+            }
+        }
+        if (status == 101) try testing.expect(accept_ok);
+        return status;
+    }
+
+    fn close(c: *Client) void {
+        c.stream.close(c.io);
+    }
+
+    fn send(c: *Client, packet: wisp.Packet) !void {
+        var buffer: [128 << 10]u8 = undefined;
+        const bytes = try packet.encode(&buffer);
+        const key: [4]u8 = .{ 1, 2, 3, 4 };
+        var header_buffer: [wsframe.max_header_len]u8 = undefined;
+        try c.writer.interface.writeAll((wsframe.Header{ .opcode = .binary, .mask = key, .len = bytes.len }).encode(&header_buffer));
+        wsframe.applyMask(key, bytes, 0);
+        try c.writer.interface.writeAll(bytes);
+        try c.writer.interface.flush();
+    }
+
+    /// The next Wisp packet (pings are skipped); null when the server closed.
+    fn receive(c: *Client) !?wisp.Packet {
+        const r = &c.reader.interface;
+        while (true) {
+            const first = r.peekArray(2) catch return null;
+            const n = wsframe.headerLen(first.*);
+            const h, _ = (try wsframe.decodeHeader(try r.peek(n))).?;
+            r.toss(n);
+            try testing.expectEqual(null, h.mask);
+            const payload = c.payload[0..@intCast(h.len)];
+            try r.readSliceAll(payload);
+            switch (h.opcode) {
+                .binary => return try wisp.decode(payload),
+                .close => return null,
+                .ping, .pong => continue,
+                else => return error.UnexpectedOpcode,
+            }
+        }
+    }
+
+    fn expectPacket(c: *Client, expected: wisp.Packet) !void {
+        const p = (try c.receive()) orelse return error.ConnectionClosed;
+        try testing.expectEqualDeep(expected, p);
+    }
+};
+
+const Fixture = struct {
+    io: Io,
+    echo: Echo,
+    echo_future: Io.Future(Io.Cancelable!void),
+    udp: net.Socket,
+    udp_future: Io.Future(Io.Cancelable!void),
+    /// Accepts and never reads.
+    sink: net.Server,
+    listener: net.Server,
+    server: server.Server,
+    server_future: Io.Future(Io.Cancelable!void),
+    rules: [2]policy.Rule,
+
+    fn start(f: *Fixture, io: Io, config: server.Config) !void {
+        const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+        f.io = io;
+        f.echo = .{ .listener = try loopback.listen(io, .{}) };
+        f.echo_future = try io.concurrent(Echo.run, .{ &f.echo, io });
+        f.udp = try loopback.bind(io, .{ .mode = .dgram });
+        f.udp_future = try io.concurrent(udpEcho, .{ &f.udp, io });
+        f.sink = try loopback.listen(io, .{});
+        f.rules = .{ try policy.Rule.parse("127.0.0.0/8"), try policy.Rule.parse("::1") };
+        var c = config;
+        c.policy.allow = &f.rules;
+        f.listener = try loopback.listen(io, .{});
+        f.server = .init(testing.allocator, io, c);
+        f.server_future = try io.concurrent(server.Server.serve, .{ &f.server, &f.listener });
+    }
+
+    fn stop(f: *Fixture) void {
+        const io = f.io;
+        f.server_future.cancel(io) catch {};
+        f.listener.deinit(io);
+        f.echo_future.cancel(io) catch {};
+        f.echo.listener.deinit(io);
+        f.udp_future.cancel(io) catch {};
+        f.udp.close(io);
+        f.sink.deinit(io);
+    }
+
+    fn port(f: *const Fixture) u16 {
+        return f.listener.socket.address.getPort();
+    }
+};
+
+/// Waits up to two seconds for `done`.
+fn eventually(io: Io, context: anytype, comptime done: fn (@TypeOf(context)) bool) !void {
+    for (0..200) |_| {
+        if (done(context)) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.Timeout;
+}
+
+test "http: health check, paths and tokens" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = token, .path = "/wisp/" });
+    defer f.stop();
+
+    const cases = [_]struct { []const u8, []const u8, u16 }{
+        .{ "/wisp/", "", 401 },
+        .{ "/wisp/?token=wrong", "", 401 },
+        .{ "/wisp/?token=" ++ token, "Sec-WebSocket-Protocol: wisp-v2\r\n", 101 },
+        .{ "/wisp/", "Authorization: Bearer " ++ token ++ "\r\n", 101 },
+        .{ "/wisp/", "Sec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n", 101 },
+        .{ "/wisp/", "Sec-WebSocket-Protocol: wisp-v2, wisp-token.nope\r\n", 401 },
+        .{ "/other/?token=" ++ token, "", 404 },
+    };
+    for (cases) |case| {
+        var c: Client = undefined;
+        const status = try c.connect(io, f.port(), case[0], case[1]);
+        c.close();
+        try testing.expectEqual(case[2], status);
+    }
+
+    // Health check and a plain GET.
+    const address: net.IpAddress = .{ .ip4 = .loopback(f.port()) };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "/healthz", "HTTP/1.1 200 OK" },
+        .{ "/wisp/", "HTTP/1.1 426 Upgrade Required" },
+    }) |case| {
+        const stream = try address.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var buffer: [512]u8 = undefined;
+        var w = stream.writer(io, &buffer);
+        try w.interface.print("GET {s} HTTP/1.1\r\nHost: x\r\n\r\n", .{case[0]});
+        try w.interface.flush();
+        var rb: [512]u8 = undefined;
+        var r = stream.reader(io, &rb);
+        try testing.expectEqualStrings(case[1], std.mem.trimEnd(u8, try r.interface.takeDelimiterInclusive('\n'), "\r\n"));
+    }
+}
+
+test "v1: tcp streams, flow control, close reasons" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null, .window = 4, .max_streams = 6 });
+    defer f.stop();
+
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", ""));
+    defer c.close();
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 4 } });
+
+    // Echo 40 packets through a window of 4: the client waits for CONTINUE.
+    const echo_port = f.echo.listener.socket.address.getPort();
+    try c.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } } });
+    var window: wisp.ClientWindow = .init(4);
+    var sent: usize = 0;
+    var echoed: usize = 0;
+    var continues: usize = 0;
+    var expected: [40 * 100]u8 = undefined;
+    for (&expected, 0..) |*b, i| b.* = @truncate(i * 7);
+    var received: [40 * 100]u8 = undefined;
+    while (echoed < expected.len) {
+        while (sent < 40 and window.take()) : (sent += 1) {
+            try c.send(.{ .stream_id = 1, .payload = .{ .data = expected[sent * 100 ..][0..100] } });
+        }
+        const p = (try c.receive()).?;
+        try testing.expectEqual(1, p.stream_id);
+        switch (p.payload) {
+            .data => |d| {
+                @memcpy(received[echoed..][0..d.len], d);
+                echoed += d.len;
+            },
+            .@"continue" => |n| {
+                window.update(n);
+                continues += 1;
+            },
+            else => return error.UnexpectedPacket,
+        }
+    }
+    try testing.expectEqualSlices(u8, &expected, &received);
+    try testing.expect(continues >= 9);
+
+    // The destination closing sends CLOSE 0x02.
+    try c.send(.{ .stream_id = 1, .payload = .{ .data = "quit" } });
+    while (true) {
+        const p = (try c.receive()).?;
+        if (p.payload == .@"continue") continue;
+        try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, p);
+        break;
+    }
+
+    // Refusals: a closed port, blocked addresses, port 25, a bad hostname, an unknown type.
+    const closed_port = closed: {
+        const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+        var l = try loopback.listen(io, .{});
+        defer l.deinit(io);
+        break :closed l.socket.address.getPort();
+    };
+    const refusals = [_]struct { wisp.Connect, wisp.CloseReason }{
+        .{ .{ .stream_type = .tcp, .port = 25, .hostname = "127.0.0.1" }, .blocked },
+        .{ .{ .stream_type = .tcp, .port = 80, .hostname = "10.0.0.1" }, .blocked },
+        .{ .{ .stream_type = .tcp, .port = 80, .hostname = "169.254.169.254" }, .blocked },
+        .{ .{ .stream_type = .tcp, .port = 80, .hostname = "[fe80::1]" }, .blocked },
+        .{ .{ .stream_type = .tcp, .port = 80, .hostname = "::ffff:10.0.0.1" }, .blocked },
+        .{ .{ .stream_type = .tcp, .port = 80, .hostname = "bad_host!" }, .invalid_info },
+        .{ .{ .stream_type = .tcp, .port = 0, .hostname = "127.0.0.1" }, .invalid_info },
+        .{ .{ .stream_type = @enumFromInt(3), .port = 80, .hostname = "127.0.0.1" }, .invalid_info },
+        .{ .{ .stream_type = .tcp, .port = closed_port, .hostname = "127.0.0.1" }, .connection_refused },
+    };
+    for (refusals, 10..) |case, id| {
+        try c.send(.{ .stream_id = @intCast(id), .payload = .{ .connect = case[0] } });
+        try c.expectPacket(.{ .stream_id = @intCast(id), .payload = .{ .close = case[1] } });
+    }
+
+    // Stream limit: 6 open streams to the sink, the 7th is throttled.
+    const sink_port = f.sink.socket.address.getPort();
+    for (100..107) |id| {
+        try c.send(.{ .stream_id = @intCast(id), .payload = .{ .connect = .{ .stream_type = .tcp, .port = sink_port, .hostname = "127.0.0.1" } } });
+    }
+    try c.expectPacket(.{ .stream_id = 106, .payload = .{ .close = .throttled } });
+    // Closing one makes room for one more.
+    try c.send(.{ .stream_id = 100, .payload = .{ .close = .voluntary } });
+    try io.sleep(.fromMilliseconds(200), .awake);
+    for (107..109) |id| {
+        try c.send(.{ .stream_id = @intCast(id), .payload = .{ .connect = .{ .stream_type = .tcp, .port = sink_port, .hostname = "127.0.0.1" } } });
+    }
+    try c.expectPacket(.{ .stream_id = 108, .payload = .{ .close = .throttled } });
+}
+
+test "v2: handshake, udp, stream confirmation, abrupt disconnect" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = token });
+    defer f.stop();
+
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n"));
+    const info = (try c.receive()).?;
+    try testing.expectEqual(0, info.stream_id);
+    try testing.expectEqual(2, info.payload.info.major);
+    var server_udp = false;
+    var server_confirm = false;
+    var it: wisp.ExtensionIterator = .{ .bytes = info.payload.info.extensions };
+    while (try it.next()) |ext| switch (ext.id) {
+        .udp => server_udp = true,
+        .stream_confirmation => server_confirm = true,
+        else => {},
+    };
+    try testing.expect(server_udp and server_confirm);
+    var exts: [16]u8 = undefined;
+    var n = try wisp.putExtension(&exts, 0, .udp, "");
+    n = try wisp.putExtension(&exts, n, .stream_confirmation, "");
+    try c.send(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } });
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+
+    // UDP: a datagram there and back.
+    const udp_port = f.udp.address.getPort();
+    try c.send(.{ .stream_id = 5, .payload = .{ .connect = .{ .stream_type = .udp, .port = udp_port, .hostname = "127.0.0.1" } } });
+    try c.send(.{ .stream_id = 5, .payload = .{ .data = "ping" } });
+    try c.expectPacket(.{ .stream_id = 5, .payload = .{ .data = "ping" } });
+
+    // TCP with confirmation: a CONTINUE once connected, then data.
+    const echo_port = f.echo.listener.socket.address.getPort();
+    for (6..9) |id| {
+        try c.send(.{ .stream_id = @intCast(id), .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "localhost" } } });
+    }
+    var confirmed: usize = 0;
+    while (confirmed < 3) {
+        const p = (try c.receive()).?;
+        try testing.expectEqual(wisp.Payload{ .@"continue" = 128 }, p.payload);
+        confirmed += 1;
+    }
+    try c.send(.{ .stream_id = 7, .payload = .{ .data = "hello" } });
+    try c.expectPacket(.{ .stream_id = 7, .payload = .{ .data = "hello" } });
+    try testing.expectEqual(3, f.echo.open.load(.monotonic));
+
+    // Dropping the WebSocket closes every destination socket.
+    c.close();
+    try eventually(io, &f, struct {
+        fn done(fx: *Fixture) bool {
+            return fx.echo.open.load(.monotonic) == 0 and fx.server.connections.load(.monotonic) == 0;
+        }
+    }.done);
+}
