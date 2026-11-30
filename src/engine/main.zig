@@ -33,6 +33,8 @@ const simd = @import("cpu/a64/simd.zig");
 const Pl011 = @import("dev/pl011.zig").Pl011;
 const blk = @import("dev/virtio/blk.zig");
 const virtio_net = @import("dev/virtio/net.zig");
+const gpu = @import("dev/virtio/gpu.zig");
+const input = @import("dev/virtio/input.zig");
 const p9 = @import("dev/virtio/p9.zig");
 const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
@@ -79,9 +81,12 @@ pub const Status = enum(u32) {
     disk_boot_failed,
     /// `vm_load_disk` without a disk.
     no_disk,
-    /// `vm_net_attach`, `vm_p9_attach`: there is such a device already, or no virtio-mmio slot is
-    /// left.
+    /// `vm_net_attach`, `vm_p9_attach`, `vm_gpu_attach`, `vm_input_attach`: there is such a device
+    /// already (or as many as there may be), or no virtio-mmio slot is left.
     no_slot,
+    /// `vm_gpu_attach`, `vm_gpu_resize`: a display mode out of range; `vm_input_attach`: no such
+    /// kind of input device.
+    bad_device,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
@@ -139,6 +144,8 @@ pub const Vm = struct {
     net: ?*NetHost,
     /// The 9P server behind the shared directory, if it has one (`attachShare`).
     share: ?*ShareHost,
+    /// The display's pool and what the page reads of it, if it has one (`attachGpu`).
+    gpu: ?*GpuHost,
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
     /// entry of `cpus`, with the JIT and check mode off. `code_pages` needs
@@ -160,6 +167,7 @@ pub const Vm = struct {
         vm.initrd = null;
         vm.net = null;
         vm.share = null;
+        vm.gpu = null;
         vm.reset(machine.ram_base, 0);
     }
 
@@ -414,6 +422,47 @@ pub const Vm = struct {
         c.state.timer.idled = 0;
     }
 
+    /// Gives the machine its display with the mode `width` x `height` (before `boot`; on both
+    /// machines in check mode, the reference without a pool), with `host` (set up by the caller)
+    /// as its pool and the page's view of it. False if it has one already.
+    pub fn attachGpu(vm: *Vm, host: *GpuHost, width: u32, height: u32) bool {
+        const units = gpu.max_units;
+        if (!vm.machine.attachGpu(width, height, units, .{ .pool = &host.pool, .display = &host.display })) return false;
+        if (vm.check) |c| std.debug.assert(c.machine.attachGpu(width, height, units, null));
+        vm.gpu = host;
+        return true;
+    }
+
+    /// The page changes the display mode (on both machines in check mode). False if it's out of
+    /// range or there is no display.
+    pub fn gpuResize(vm: *Vm, width: u32, height: u32) bool {
+        if (!vm.machine.has_gpu or !gpu.Gpu.validMode(width, height)) return false;
+        _ = locked(&vm.machine, gpu.Gpu.resize, .{ &vm.machine.gpu, width, height });
+        if (vm.check) |c| _ = locked(&c.machine, gpu.Gpu.resize, .{ &c.machine.gpu, width, height });
+        return true;
+    }
+
+    /// Gives the machine an input device of `kind` (before `boot`; on both machines in check mode).
+    /// Returns its index, or null if there are as many as there may be.
+    pub fn attachInput(vm: *Vm, kind: input.Kind) ?u32 {
+        const index = vm.machine.attachInput(kind) orelse return null;
+        if (vm.check) |c| std.debug.assert(c.machine.attachInput(kind) == index);
+        return index;
+    }
+
+    /// Hands a batch of events to input device `index` (in check mode to the reference's too,
+    /// where it ends a WFI without skipping time, as a disk completion does). False if it was
+    /// dropped.
+    pub fn inputSend(vm: *Vm, index: u32, events: []const input.Event) bool {
+        if (index >= vm.machine.n_inputs) return false;
+        const sent = locked(&vm.machine, input.Input.send, .{ &vm.machine.inputs[index], events });
+        const c = vm.check orelse return sent;
+        _ = locked(&c.machine, input.Input.send, .{ &c.machine.inputs[index], events });
+        vm.cpus[0].slot.state.timer.idled = 0;
+        c.state.timer.idled = 0;
+        return sent;
+    }
+
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
     /// until its next call.
     pub fn takeUart(vm: *Vm, cpu: u32) []const u8 {
@@ -510,6 +559,21 @@ pub const share_heap_bytes = 8 << 20;
 
 comptime {
     std.debug.assert(@sizeOf(ShareHost) + 64 <= share_heap_bytes);
+}
+
+/// The display's pool and the page's view of it (gpu.zig `Display`). On the engine heap
+/// (`vm_gpu_attach`), as it's large.
+pub const GpuHost = struct {
+    display: gpu.Display,
+    pool: [gpu.pool_bytes]u8 align(16),
+};
+
+/// What `vm_gpu_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
+/// page has a display).
+pub const gpu_heap_bytes = gpu.pool_bytes + (64 << 10);
+
+comptime {
+    std.debug.assert(@sizeOf(GpuHost) + 64 <= gpu_heap_bytes);
 }
 
 /// What `vm_net_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
@@ -992,6 +1056,93 @@ fn toU64(x: f64) u64 {
     return @intFromFloat(x);
 }
 
+/// Gives the machine its display: virtio-gpu in the next virtio-mmio slot (before `vm_boot`), with
+/// the display mode `width` x `height` and its pool on the engine heap (`gpu_heap_bytes`). Returns a
+/// `Status`. The page reads the display at `vm_gpu_display`.
+export fn vm_gpu_attach(width: u32, height: u32) u32 {
+    if (instance.gpu != null) return @intFromEnum(Status.no_slot);
+    if (!gpu.Gpu.validMode(width, height)) return @intFromEnum(Status.bad_device);
+    const bytes = alloc(@sizeOf(GpuHost), 64) orelse return @intFromEnum(Status.bad_ram);
+    const h: *GpuHost = @ptrCast(@alignCast(bytes.ptr));
+    h.display = .{ .pool = address(&h.pool) };
+    if (!instance.attachGpu(h, width, height)) return @intFromEnum(Status.no_slot);
+    return @intFromEnum(Status.ok);
+}
+
+/// The display as the page reads it (gpu.zig `Display`, its address), or 0 without one.
+export fn vm_gpu_display() u32 {
+    const h = instance.gpu orelse return 0;
+    return address(&h.display);
+}
+
+/// Changes the display mode: the guest's driver is told and picks it up. Returns a `Status`.
+export fn vm_gpu_resize(width: u32, height: u32) u32 {
+    if (instance.gpu == null) return @intFromEnum(Status.no_slot);
+    if (!instance.gpuResize(width, height)) return @intFromEnum(Status.bad_device);
+    return @intFromEnum(Status.ok);
+}
+
+/// The display's counters by index (mirrored in web/vm.js): 0 commands, 1 errors answered,
+/// 2 transfers, 3 bytes transferred, 4 flushes, 5 cursor updates, 6 resources, 7 pool units in use.
+export fn vm_gpu_stat(index: u32) u64 {
+    if (instance.gpu == null) return 0;
+    const g = &instance.machine.gpu;
+    const st = g.stats;
+    return switch (index) {
+        0 => st.commands,
+        1 => st.errors,
+        2 => st.transfers,
+        3 => st.transfer_bytes,
+        4 => st.flushes,
+        5 => st.cursor_updates,
+        6 => g.count(),
+        7 => g.unitsUsed(),
+        else => 0,
+    };
+}
+
+/// Gives the machine an input device of `kind` (0 keyboard, 1 tablet, 2 mouse): virtio-input in the
+/// next virtio-mmio slot (before `vm_boot`). Returns its index, or 0xffffffff if there are
+/// `machine.max_inputs` already, no slot is left or there's no such kind.
+export fn vm_input_attach(kind: u32) u32 {
+    if (kind > @intFromEnum(input.Kind.mouse)) return std.math.maxInt(u32);
+    return instance.attachInput(@enumFromInt(kind)) orelse std.math.maxInt(u32);
+}
+
+/// Where JS puts events for `vm_input_send` (struct virtio_input_event: u16 type, u16 code, u32
+/// value), and how many fit.
+var input_events: [input.ring_capacity]input.Event = undefined;
+
+export fn vm_input_buffer() u32 {
+    return address(&input_events);
+}
+
+export fn vm_input_capacity() u32 {
+    return input_events.len;
+}
+
+/// Hands the first `n` events of the input buffer, a batch ending with a SYN_REPORT, to input
+/// device `index`: 1 if it took them, 0 if they were dropped (the driver isn't ready, or its ring
+/// is full).
+export fn vm_input_send(index: u32, n: u32) u32 {
+    return @intFromBool(instance.inputSend(index, input_events[0..@min(n, input_events.len)]));
+}
+
+/// Input device `index`'s counters (mirrored in web/vm.js): 0 events taken, 1 delivered,
+/// 2 dropped, 3 waiting, 4 status buffers.
+export fn vm_input_stat(index: u32, which: u32) u64 {
+    if (index >= instance.machine.n_inputs) return 0;
+    const i = &instance.machine.inputs[index];
+    return switch (which) {
+        0 => i.stats.events,
+        1 => i.stats.delivered,
+        2 => i.stats.dropped,
+        3 => i.waiting(),
+        4 => i.stats.status,
+        else => 0,
+    };
+}
+
 /// The WebSocket to the Wisp server is open (a new one: any earlier streams are gone).
 export fn vm_net_open() void {
     if (instance.net) |h| h.stack.wispOpen();
@@ -1147,6 +1298,8 @@ test {
     _ = @import("dev/virtio/mmio.zig");
     _ = blk;
     _ = virtio_net;
+    _ = gpu;
+    _ = input;
     _ = @import("dev/virtio/p9.zig");
     _ = @import("dev/virtio/p9_test.zig");
     _ = @import("net/ring.zig");
@@ -1337,4 +1490,87 @@ test "Vm with a shared directory: requests from the queue, operations for the ho
     try std.testing.expectEqual(128 << 10, std.mem.readInt(u32, ram[0x5007..][0..4], .little));
     try std.testing.expectEqualStrings("9P2000.L", ram[0x500d..][0..8]);
     try std.testing.expectEqual(null, t.shareNext());
+}
+
+test "Vm with a display and input devices: slots in order, commands from the queue, events" {
+    const gpa = std.testing.allocator;
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const h = try gpa.create(GpuHost);
+    defer gpa.destroy(h);
+    h.display = .{};
+    try std.testing.expect(t.attachGpu(h, 800, 600));
+    try std.testing.expect(!t.attachGpu(h, 800, 600));
+    try std.testing.expectEqual(0, t.attachInput(.keyboard));
+    try std.testing.expectEqual(1, t.attachInput(.tablet));
+    try std.testing.expectEqual(2, t.attachInput(.mouse));
+    try std.testing.expectEqual(null, t.attachInput(.mouse));
+    try std.testing.expectEqual(4, t.machine.virtioSlots());
+    try std.testing.expectEqual(machine.virtio_irq + 2, t.machine.inputs[1].transport.irq);
+    try std.testing.expectEqual(input.Kind.tablet, t.machine.inputs[1].kind);
+    try std.testing.expectEqual(.{ 800, 600 }, .{ h.display.mode_width, h.display.mode_height });
+
+    // What the driver does: the control queue, a command and its data in readable buffers, the
+    // reply in a writable one.
+    const ram = tv.ram;
+    @memset(ram[0..0x10000], 0);
+    const base = machine.ram_base;
+    const g = &t.machine.gpu;
+    g.transport.regs.status = 0xf;
+    g.transport.regs.queues[0] = .{ .num = 4, .ready = true, .desc = base + 0x1000, .driver = base + 0x2000, .device = base + 0x3000 };
+    const desc = struct {
+        fn f(r: []u8, i: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const at = 0x1000 + 16 * i;
+            std.mem.writeInt(u64, r[at..][0..8], addr, .little);
+            std.mem.writeInt(u32, r[at + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, r[at + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, r[at + 14 ..][0..2], next, .little);
+        }
+    }.f;
+    const send = struct {
+        fn f(vm: *Vm, r: []u8, kind: u32, body: []const u32, data: []const u8) u32 {
+            @memset(r[0x4000..0x4100], 0);
+            std.mem.writeInt(u32, r[0x4000..][0..4], kind, .little);
+            for (body, 0..) |v, i| std.mem.writeInt(u32, r[0x4000 + gpu.hdr_len + 4 * i ..][0..4], v, .little);
+            @memcpy(r[0x4100..][0..data.len], data);
+            const b = machine.ram_base;
+            desc(r, 0, b + 0x4000, @intCast(gpu.hdr_len + 4 * body.len), 1, 1);
+            if (data.len > 0) desc(r, 1, b + 0x4100, @intCast(data.len), 1, 2);
+            desc(r, if (data.len > 0) 2 else 1, b + 0x5000, gpu.hdr_len, 2, 0);
+            const idx = std.mem.readInt(u16, r[0x2002..][0..2], .little);
+            std.mem.writeInt(u16, r[0x2004 + 2 * @as(usize, idx % 4) ..][0..2], 0, .little);
+            std.mem.writeInt(u16, r[0x2002..][0..2], idx +% 1, .little);
+            // The notification carries it out at once.
+            _ = vm.machine.bus.write(machine.virtio_base + 0x050, .b32, 0, 0);
+            return std.mem.readInt(u32, r[0x5000..][0..4], .little);
+        }
+    }.f;
+    // Two pixels, B G R X, and a 2 x 1 resource with them as its backing.
+    @memcpy(ram[0x6000..0x6008], &[_]u8{ 1, 2, 3, 0, 4, 5, 6, 0 });
+    var entry: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, entry[0..8], base + 0x6000, .little);
+    std.mem.writeInt(u32, entry[8..12], 8, .little);
+    try std.testing.expectEqual(gpu.Resp.ok_nodata, send(t, ram, gpu.Cmd.resource_create_2d, &.{ 1, 2, 2, 1 }, &.{}));
+    try std.testing.expectEqual(gpu.Resp.ok_nodata, send(t, ram, gpu.Cmd.resource_attach_backing, &.{ 1, 1 }, &entry));
+    try std.testing.expectEqual(gpu.Resp.ok_nodata, send(t, ram, gpu.Cmd.transfer_to_host_2d, &.{ 0, 0, 2, 1, 0, 0, 1 }, &.{}));
+    try std.testing.expectEqual(gpu.Resp.ok_nodata, send(t, ram, gpu.Cmd.set_scanout, &.{ 0, 0, 2, 1, 0, 1 }, &.{}));
+    try std.testing.expectEqual(1, h.display.enabled);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 2, 1, 0xff, 6, 5, 4, 0xff }, h.pool[h.display.pixels..][0..8]);
+    try std.testing.expectEqual(4, g.stats.commands);
+
+    // The page resizes the display.
+    try std.testing.expect(t.gpuResize(1280, 720));
+    try std.testing.expect(!t.gpuResize(1, 720));
+    try std.testing.expectEqual(gpu.event_display, g.events);
+
+    // Events for the tablet: dropped until its driver is ready, then into its buffer.
+    const tablet = &t.machine.inputs[1];
+    const move = [_]input.Event{ .{ .type = input.ev_abs, .code = input.abs_x, .value = 100 }, .{ .type = input.ev_syn, .code = 0, .value = 0 } };
+    try std.testing.expect(!t.inputSend(1, &move));
+    try std.testing.expect(!t.inputSend(3, &move));
+    tablet.transport.regs.status = 0xf;
+    tablet.transport.regs.queues[0] = .{ .num = 4, .ready = true, .desc = base + 0x7000, .driver = base + 0x7800, .device = base + 0x7c00 };
+    try std.testing.expect(t.inputSend(1, &move));
+    try std.testing.expectEqual(2, tablet.waiting());
 }

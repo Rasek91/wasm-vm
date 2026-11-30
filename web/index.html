@@ -7,14 +7,25 @@
   <link rel="stylesheet" href="vendor/xterm.css">
   <style>
     html, body { height: 100%; margin: 0; background: #000; }
+    [hidden] { display: none !important; }
     body { display: flex; flex-direction: column; }
     #terminal { flex: 1; min-height: 0; padding: 4px; }
+    #display { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    #display:not([hidden]) ~ #terminal { flex: none; height: 30vh; overflow: hidden; }
+    #screen { outline: none; }
+    #cursor { position: absolute; pointer-events: none; }
+    #lock { position: absolute; top: 4px; right: 4px; font: 12px sans-serif; opacity: 0.7; }
     #status { padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; }
     #status.error { color: #fff; background: #a00; }
     #pick { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); padding: 12px 20px; font: 16px sans-serif; }
   </style>
 </head>
 <body>
+  <div id="display" hidden>
+    <canvas id="screen"></canvas>
+    <canvas id="cursor" width="64" height="64" hidden></canvas>
+    <button id="lock" hidden>Lock mouse</button>
+  </div>
   <div id="terminal"></div>
   <div id="status">loading</div>
   <button id="pick" hidden>Pick the folder to share</button>

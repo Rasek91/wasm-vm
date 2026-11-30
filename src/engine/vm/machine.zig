@@ -49,6 +49,10 @@ const psci = @import("../dev/psci.zig");
 const Blk = @import("../dev/virtio/blk.zig").Blk;
 const Net = @import("../dev/virtio/net.zig").Net;
 const P9 = @import("../dev/virtio/p9.zig").P9;
+const gpu = @import("../dev/virtio/gpu.zig");
+const Gpu = gpu.Gpu;
+const input = @import("../dev/virtio/input.zig");
+const Input = input.Input;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const virtio_queue = @import("../dev/virtio/queue.zig");
@@ -60,7 +64,8 @@ pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
 pub const pl031_base: u64 = 0x0901_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
-/// take them in the order they are attached (`attachDisk`, `attachNet`, `attachShare`).
+/// take them in the order they are attached (`attachDisk`, `attachNet`, `attachShare`, `attachGpu`,
+/// `attachInput`).
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
@@ -70,6 +75,8 @@ pub const pl031_irq = gic.spi_base + 2;
 pub const virtio_irq = gic.spi_base + 16;
 /// Disks at most (virtio-blk).
 pub const max_disks = 4;
+/// Input devices at most (virtio-input: keyboard, tablet, mouse).
+pub const max_inputs = 3;
 /// virtio-mmio slots in use at most.
 pub const max_virtio = 8;
 /// The devices that are always there: the GIC's two parts, the PL011 and the PL031.
@@ -370,6 +377,12 @@ pub const Machine = struct {
     /// virtio-9p, once attached (`attachShare`).
     p9: P9,
     has_p9: bool,
+    /// virtio-gpu, once attached (`attachGpu`).
+    gpu: Gpu,
+    has_gpu: bool,
+    /// virtio-input, as input devices are attached (`attachInput`): `n_inputs` of them.
+    inputs: [max_inputs]Input,
+    n_inputs: u32,
     /// virtio-mmio slots 0 to `n_slots` - 1 hold devices.
     n_slots: u32,
     devices: [fixed_devices + max_virtio]Device,
@@ -427,6 +440,10 @@ pub const Machine = struct {
         m.p9.init(m.bus.dma(), &m.gic, 0);
         m.p9.on_kick = .{ .ctx = m, .f = wakeIo };
         m.has_p9 = false;
+        m.gpu.init(m.bus.dma(), &m.gic, 0);
+        m.has_gpu = false;
+        for (&m.inputs) |*i| i.init(m.bus.dma(), &m.gic, 0, .keyboard);
+        m.n_inputs = 0;
         m.n_slots = 0;
         m.bus.devices = m.devices[0..fixed_devices];
         m.psci = false;
@@ -457,6 +474,8 @@ pub const Machine = struct {
         for (m.blks[0..m.n_disks]) |*b| b.reset();
         if (m.has_net) m.net.reset();
         if (m.has_p9) m.p9.reset();
+        if (m.has_gpu) m.gpu.reset();
+        for (m.inputs[0..m.n_inputs]) |*i| i.reset();
     }
 
     /// Gives the machine another disk of `sectors` 512-byte sectors: virtio-blk in the next
@@ -501,6 +520,37 @@ pub const Machine = struct {
         m.addSlot(m.p9.device(m.slotBase()));
         m.has_p9 = true;
         return true;
+    }
+
+    /// Gives the machine its display: virtio-gpu in the next virtio-mmio slot, with the display
+    /// mode `width` x `height` and a pool of `units` (`gpu.Gpu.attach`; `host` null for check mode's
+    /// reference). Its commands are carried out when the driver notifies; the page reads the
+    /// display (`gpu.Display`). False if it has one already, or no slot is left.
+    pub fn attachGpu(m: *Machine, width: u32, height: u32, units: u32, host: ?gpu.Host) bool {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.has_gpu or m.n_slots == max_virtio) return false;
+        m.gpu.attach(width, height, units, host);
+        m.gpu.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(m.gpu.device(m.slotBase()));
+        m.has_gpu = true;
+        return true;
+    }
+
+    /// Gives the machine another input device of `kind`: virtio-input in the next virtio-mmio
+    /// slot. Its events are the host's (`Input.send`). Returns its index, or null if there are
+    /// `max_inputs` already (or no slot is left).
+    pub fn attachInput(m: *Machine, kind: input.Kind) ?u32 {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.n_inputs == max_inputs or m.n_slots == max_virtio) return null;
+        const index = m.n_inputs;
+        const i = &m.inputs[index];
+        i.kind = kind;
+        i.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(i.device(m.slotBase()));
+        m.n_inputs += 1;
+        return index;
     }
 
     fn slotBase(m: *const Machine) u64 {
@@ -559,6 +609,10 @@ pub const Machine = struct {
         m.has_net = other.has_net;
         m.p9.copyFrom(&other.p9);
         m.has_p9 = other.has_p9;
+        m.gpu.copyFrom(&other.gpu);
+        m.has_gpu = other.has_gpu;
+        for (&m.inputs, &other.inputs) |*i, *o| i.copyFrom(o);
+        m.n_inputs = other.n_inputs;
         m.n_slots = other.n_slots;
         m.bus.devices = m.devices[0..other.bus.devices.len];
         m.gic.update();

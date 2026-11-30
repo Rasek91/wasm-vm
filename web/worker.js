@@ -5,11 +5,14 @@
 // PL011 output, progress and the stop reason go to the main thread; terminal input comes from it,
 // to vCPU 0's worker. With a network card, vCPU 0's worker also runs the network (net.js NetHost):
 // the Wisp server's messages come from the main thread's WebSocket, and what to send goes back.
-// With a shared directory it serves that too (share.js ShareHost).
+// With a shared directory it serves that too (share.js ShareHost). With a display it attaches the
+// virtio-gpu and the input devices and hands the page's input events to them (display.js
+// DisplayHost); the page reads the display from the shared memory itself.
 import { createVm } from './vm.js';
 import { Disk, DiskHost } from './disk.js';
 import { NetHost } from './net.js';
 import { ShareHost, openTree } from './share.js';
+import { DisplayHost } from './display.js';
 
 // Guest instructions per vm_run. Small enough that a guest printing in a loop (at least a store
 // and a branch per byte) can't fill the engine's 64 KiB PL011 buffer between two drains.
@@ -21,13 +24,18 @@ const DISK_SLICE_MS = 2; // while disk chunks are on their way: return to the ev
 // Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
 let input = new Uint8Array(0);
 let feed = () => {};
-// vCPU 0's worker's network and shared directory, if the page has them.
+// vCPU 0's worker's network, shared directory and display, if the page has them.
 let net = null;
 let share = null;
+let display = null;
 
 onmessage = ({ data }) => {
   if (data.type?.startsWith('net-')) {
     net?.handle(data);
+    return;
+  }
+  if (data.type?.startsWith('display-')) {
+    display?.handle(data);
     return;
   }
   if (data.type === 'input') {
@@ -90,7 +98,7 @@ async function bootDisk(vm, memory, { append, extra, entry, seed }) {
 }
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
-  ramPages, jit, threshold, check, timeOrigin, image, network, shared }) {
+  ramPages, jit, threshold, check, timeOrigin, image, network, shared, screen }) {
   const vm = await createVm({ module, memory, mem, cpu, nCpus, enginePages, ramPages, jit, threshold, check });
   // The guest's counter runs on the page's clock, the same for every vCPU.
   const now = () => performance.timeOrigin + performance.now() - timeOrigin;
@@ -105,6 +113,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));
     // The shared directory after it.
     if (shared) share = new ShareHost(vm, memory, await openTree(shared), shared.tag);
+    // The display and its input devices after that.
+    if (screen) display = new DisplayHost(vm, screen);
     if (kernel) {
       const t0 = performance.now();
       vm.loadKernel(await fetchBytes(kernel));
@@ -117,7 +127,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       vm.load(await fetchBytes(bare));
     }
   }
-  postMessage({ type: 'ready', cpu });
+  postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices } });
   clock.started = performance.now();
   // Offers the pending input to the PL011: when it arrives (which wakes a vCPU waiting for the
   // interrupt) and after every slice, while the guest hasn't read enough to take it all.
@@ -153,7 +163,7 @@ function run(vm, clock, now, port, check) {
   clock.ms += end - start;
 
   const progress = { cpu: vm.cpu, insns: vm.insns(), ms: clock.ms, idleMs: clock.idleMs, idles: clock.idles,
-    wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats(), share: share?.stats() };
+    wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats(), share: share?.stats(), display: display?.stats() };
   if (stop === 'budget') {
     postMessage({ type: 'running', ...progress, stats: vm.stats() });
     port.postMessage(null);
