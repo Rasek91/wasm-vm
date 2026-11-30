@@ -73,6 +73,8 @@ pub const Backend = struct {
     queue_max: u16,
     /// The byte at `offset` of the device's configuration space.
     config: *const fn (ctx: *anyopaque, offset: u32) u8,
+    /// The driver wrote `value` to the byte at `offset` of it (null: the space is read-only).
+    config_write: ?*const fn (ctx: *anyopaque, offset: u32, value: u8) void = null,
     /// The driver notified queue `index` (with the bus lock held).
     notify: *const fn (ctx: *anyopaque, index: u32) void,
     /// The driver reset the device: forget everything in flight.
@@ -123,6 +125,13 @@ pub const Transport = struct {
         }
     }
 
+    /// The configuration space changed: interrupts the driver (once it is ready) so it reads it again.
+    pub fn configChanged(t: *Transport) void {
+        if (!t.driverOk()) return;
+        t.regs.interrupt_status |= int_config;
+        t.update();
+    }
+
     pub fn driverOk(t: *const Transport) bool {
         return t.regs.status & status_driver_ok != 0 and t.regs.status & status_needs_reset == 0;
     }
@@ -168,7 +177,13 @@ pub const Transport = struct {
 
     fn write(ctx: *anyopaque, _: u32, offset: u64, sz: Size, value: u64) void {
         const t: *Transport = @ptrCast(@alignCast(ctx));
-        if (offset >= r_config or sz != .b32 or offset % 4 != 0) return; // the config space is read-only
+        if (offset >= r_config) {
+            // Any width, little-endian, byte by byte (if the device takes writes at all).
+            const f = t.backend.config_write orelse return;
+            for (0..sz.bytes()) |i| f(t.backend.ctx, @intCast(offset - r_config + i), @truncate(value >> @intCast(8 * i)));
+            return;
+        }
+        if (sz != .b32 or offset % 4 != 0) return;
         const v: u32 = @truncate(value);
         const r = &t.regs;
         switch (offset) {

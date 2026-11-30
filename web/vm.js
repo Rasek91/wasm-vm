@@ -9,7 +9,7 @@ import { Jit } from './jit.js';
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
-  'no_disk', 'no_slot']; // main.zig Status
+  'no_disk', 'no_slot', 'bad_device']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
@@ -19,20 +19,26 @@ const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'fram
 const WISP_STATES = ['none', 'handshake', 'ready'];
 const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
 const SHARE_STATS = ['requests', 'hostOps', 'errors', 'readBytes', 'writtenBytes', 'fids']; // main.zig vm_p9_stat
+const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes', 'cursorUpdates', 'resources', 'poolUnits']; // main.zig vm_gpu_stat
+const INPUT_STATS = ['events', 'delivered', 'dropped', 'waiting', 'status']; // main.zig vm_input_stat
+const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kind
 
 // The engine's part of the memory: its data, stack and code maps (32 MiB), per vCPU its state,
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
-// (main.zig net_heap_bytes, 24 MiB), and with a shared directory its 9P server (main.zig
-// share_heap_bytes, 8 MiB). vm_init, vm_net_attach and vm_p9_attach fail if they outgrow this.
+// (main.zig net_heap_bytes, 24 MiB), with a shared directory its 9P server (main.zig
+// share_heap_bytes, 8 MiB), and with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB).
+// vm_init, vm_net_attach, vm_p9_attach and vm_gpu_attach fail if they outgrow this.
 const ENGINE_BASE_PAGES = 512;
 const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
 const ENGINE_SHARE_PAGES = 128;
+const ENGINE_GPU_PAGES = 1025;
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
 // reference interpreter's copy of it.
-export function layout(ramPages, check, nCpus = 1, net = false, share = false) {
-  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) + (share ? ENGINE_SHARE_PAGES : 0);
+export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false) {
+  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) +
+    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0);
   return { enginePages, ramPages, pages: enginePages + ramPages * (check ? 2 : 1) };
 }
 
@@ -218,6 +224,41 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     shareNext: () => vm.vm_p9_next() >>> 0,
     shareDone: () => vm.vm_p9_done(),
     shareStats: () => Object.fromEntries(SHARE_STATS.map((name, i) => [name, Number(vm.vm_p9_stat(i))])),
+
+    // Gives the machine its display (virtio-gpu in the next virtio-mmio slot, before boot) with the
+    // mode width x height; returns the address of what the page reads of it (gpu.zig Display).
+    attachGpu(width, height) {
+      expect('vm_gpu_attach', vm.vm_gpu_attach(width, height));
+      return vm.vm_gpu_display() >>> 0;
+    },
+
+    // Changes the display mode (the guest's driver picks it up); false if it's out of range.
+    gpuResize: (width, height) => vm.vm_gpu_resize(width, height) === 0,
+    gpuStats: () => Object.fromEntries(GPU_STATS.map((name, i) => [name, Number(vm.vm_gpu_stat(i))])),
+
+    // Gives the machine an input device ('keyboard', 'tablet' or 'mouse': virtio-input in the next
+    // virtio-mmio slot, before boot); returns its index.
+    attachInput(kind) {
+      const index = vm.vm_input_attach(INPUT_KINDS.indexOf(kind)) >>> 0;
+      if (index === 0xffffffff) throw new Error(`vm_input_attach: no slot for the ${kind}`);
+      return index;
+    },
+
+    // Hands a batch of evdev events ([type, code, value] each, ending with a SYN_REPORT) to input
+    // device `index`; false if it was dropped (the driver isn't ready, or the guest is behind).
+    inputSend(index, events) {
+      const n = Math.min(events.length, vm.vm_input_capacity() >>> 0);
+      const view = new DataView(memory.buffer, vm.vm_input_buffer() >>> 0, 8 * n);
+      for (let i = 0; i < n; i++) {
+        const [type, code, value] = events[i];
+        view.setUint16(8 * i, type, true);
+        view.setUint16(8 * i + 2, code, true);
+        view.setInt32(8 * i + 4, value, true);
+      }
+      return vm.vm_input_send(index, n) === 1;
+    },
+
+    inputStats: (index) => Object.fromEntries(INPUT_STATS.map((name, i) => [name, Number(vm.vm_input_stat(index, i))])),
 
     // The real-time clock: the epoch time (seconds) when the counter was zero.
     setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),

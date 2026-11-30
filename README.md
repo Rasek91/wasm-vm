@@ -103,6 +103,22 @@ removed while the guest has it open is gone at once. OPFS files are read and wri
 synchronously by vCPU 0's worker; a picked folder goes through the slower asynchronous File System
 Access calls, and a file's writes reach the disk when the guest closes it or calls fsync.
 
+Give the guest a screen: with `#display=` in the page's URL it gets a virtio-gpu (2D, one
+scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tablet and mouse fed
+from the canvas:
+```sh
+# http://localhost:8080/?image=/image/#display=1           1024x768
+# http://localhost:8080/?image=/image/#display=1280x800    that mode (64x64 to 2560x1600)
+# http://localhost:8080/?image=/image/#display=auto        the size of the page, following it
+```
+Click the canvas to type into it. The pointer is an absolute tablet. "Lock mouse" locks it and
+sends relative moves instead (Esc unlocks), for programs that want a mouse. The guest's kernel needs
+`virtio-gpu`, `virtio_input` and `evdev` (modules in Alpine's linux-virt). The kernel command line
+gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
+ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
+started by seatd-launch. There is no 3D (no virgl) and no EDID. The guest's frames reach the canvas
+once per animation frame: only the rectangle that changed is copied out of the shared memory.
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
@@ -132,6 +148,8 @@ Then open http://localhost:8080. Options:
   Wisp server (above); without it the guest has no network card
 - `#share=opfs[:<dir>]|pick&tag=<tag>`: a directory shared with the guest over virtio-9p (above);
   without it the guest has no shared directory
+- `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
+  it the guest has neither
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 

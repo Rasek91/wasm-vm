@@ -1,0 +1,1242 @@
+//! virtio-gpu (virtio 1.x, 5.7) on the virtio-mmio transport, 2D only (no virgl, no blobs, no
+//! EDID): one scanout and the cursor, what Linux's virtio_gpu DRM driver needs for fbcon and a
+//! Wayland compositor.
+//!
+//! The guest draws into resources: images whose memory (the backing) is a list of guest RAM
+//! ranges. TRANSFER_TO_HOST_2D copies a rectangle of a resource's backing into the host's copy of
+//! it, RESOURCE_FLUSH says a rectangle of it is ready to be shown, SET_SCANOUT picks the resource
+//! (and the part of it) the display shows. The host's copies live in a pool of engine memory
+//! (`Host.pool`, handed out in `unit`s), always as RGBA bytes, whatever the guest's format, so the
+//! page copies them to a canvas as they are. A flush of the scanout's resource adds its rectangle
+//! to the display's damage (`Display`), which the page takes on its next animation frame.
+//!
+//! Commands are carried out as soon as the driver notifies (with the bus's device lock held): they
+//! only read guest RAM and write the pool and the replies, so check mode's reference device does
+//! the same with the same results, without a pool (`host` null): it keeps the same resource table
+//! and pool allocation, so its replies match, but copies no pixels.
+//!
+//! Everything but the pool's contents is in `Gpu` (plain data): resources, the pool's allocation,
+//! the scanout, the cursor and the display mode. The pool can be rebuilt from the backings.
+
+const std = @import("std");
+const Device = @import("../../vm/machine.zig").Device;
+const Gic = @import("../gic.zig").Gic;
+const queue = @import("queue.zig");
+const mmio = @import("mmio.zig");
+const Queue = queue.Queue;
+
+pub const device_id = 16;
+pub const queue_max = 256;
+pub const control_queue = 0;
+pub const cursor_queue = 1;
+
+pub const default_width = 1024;
+pub const default_height = 768;
+/// The display modes the host may set (`resize`).
+pub const min_mode = 64;
+pub const max_mode_width = 2560;
+pub const max_mode_height = 1600;
+pub const max_resources = 64;
+/// A resource's width and height at most.
+pub const max_size = 16384;
+/// Backing entries per resource at most (as QEMU's).
+pub const max_entries = 16384;
+/// The pool's allocation unit, and its size at most.
+pub const unit = 4096;
+pub const max_units = (64 << 20) / unit;
+pub const pool_bytes = max_units * unit;
+pub const cursor_size = 64;
+/// Descriptors per chain: the command, its data (backing entries in pieces of a page), the reply.
+const max_descs = 128;
+
+/// Control and cursor commands (struct virtio_gpu_ctrl_hdr's type).
+pub const Cmd = struct {
+    pub const get_display_info = 0x0100;
+    pub const resource_create_2d = 0x0101;
+    pub const resource_unref = 0x0102;
+    pub const set_scanout = 0x0103;
+    pub const resource_flush = 0x0104;
+    pub const transfer_to_host_2d = 0x0105;
+    pub const resource_attach_backing = 0x0106;
+    pub const resource_detach_backing = 0x0107;
+    pub const update_cursor = 0x0300;
+    pub const move_cursor = 0x0301;
+};
+
+pub const Resp = struct {
+    pub const ok_nodata = 0x1100;
+    pub const ok_display_info = 0x1101;
+    pub const err_unspec = 0x1200;
+    pub const err_out_of_memory = 0x1201;
+    pub const err_invalid_scanout_id = 0x1202;
+    pub const err_invalid_resource_id = 0x1203;
+    pub const err_invalid_parameter = 0x1205;
+};
+
+/// VIRTIO_GPU_FLAG_FENCE: the reply carries the command's fence.
+pub const flag_fence = 1;
+/// VIRTIO_GPU_EVENT_DISPLAY: the display configuration changed (events_read).
+pub const event_display = 1;
+pub const hdr_len = 24;
+/// The GET_DISPLAY_INFO reply: the header and 16 scanouts (rectangle, enabled, flags).
+pub const display_info_len = hdr_len + 16 * 24;
+
+/// The 2D formats (enum virtio_gpu_formats), named by their bytes in memory: all 32 bits a pixel.
+pub const Format = enum(u32) {
+    b8g8r8a8 = 1,
+    b8g8r8x8 = 2,
+    a8r8g8b8 = 3,
+    x8r8g8b8 = 4,
+    r8g8b8a8 = 67,
+    x8b8g8r8 = 68,
+    a8b8g8r8 = 121,
+    r8g8b8x8 = 134,
+
+    fn of(v: u32) ?Format {
+        inline for (comptime std.enums.values(Format)) |f| if (@intFromEnum(f) == v) return f;
+        return null;
+    }
+};
+
+/// A resource: its host copy in the pool and its backing in guest RAM.
+pub const Resource = struct {
+    /// 0: a free slot.
+    id: u32 = 0,
+    format: Format = .b8g8r8x8,
+    width: u32 = 0,
+    height: u32 = 0,
+    /// The pixels (RGBA, a row `width` * 4 bytes): pool units [pixels, pixels + pixel_units).
+    pixels: u32 = 0,
+    pixel_units: u32 = 0,
+    has_backing: bool = false,
+    /// The backing: `n_entries` `Entry`s in pool units [entries, entries + entry_units),
+    /// `backing_len` bytes in all.
+    entries: u32 = 0,
+    entry_units: u32 = 0,
+    n_entries: u32 = 0,
+    backing_len: u64 = 0,
+
+    fn stride(r: *const Resource) u64 {
+        return @as(u64, r.width) * 4;
+    }
+};
+
+/// A piece of a backing: `len` bytes at RAM offset `offset`.
+pub const Entry = extern struct {
+    offset: u64,
+    len: u32,
+    _pad: u32 = 0,
+};
+
+pub const Rect = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+
+    fn read(b: []const u8) Rect {
+        return .{ .x = le(b[0..4]), .y = le(b[4..8]), .w = le(b[8..12]), .h = le(b[12..16]) };
+    }
+
+    /// Inside a `width` x `height` image (and not empty).
+    fn inside(r: Rect, width: u32, height: u32) bool {
+        return r.w > 0 and r.h > 0 and @as(u64, r.x) + r.w <= width and @as(u64, r.y) + r.h <= height;
+    }
+};
+
+pub const Scanout = struct {
+    /// 0: off.
+    resource: u32 = 0,
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+};
+
+pub const Cursor = struct {
+    /// 0: hidden.
+    resource: u32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    hot_x: u32 = 0,
+    hot_y: u32 = 0,
+};
+
+/// What the page reads to show the scanout (web/display.js, by these offsets): with `lock` held
+/// by whoever reads or writes the fields after it. `serial` goes up with every change.
+pub const Display = extern struct {
+    /// A spinlock: 0 free, 1 held (held for a few stores or loads only).
+    lock: u32 = 0,
+    serial: u32 = 0,
+    /// The pool's address in the memory (set by the engine; `pixels` is relative to it).
+    pool: u32 = 0,
+    /// 1 if the scanout shows a resource.
+    enabled: u32 = 0,
+    /// The scanout's top-left pixel (a pool offset), its size and the stride of its rows.
+    pixels: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    stride: u32 = 0,
+    /// Damaged since the page took it: [x0, x1) x [y0, y1) in scanout pixels; x1 = 0 none.
+    dirty_x0: u32 = 0,
+    dirty_y0: u32 = 0,
+    dirty_x1: u32 = 0,
+    dirty_y1: u32 = 0,
+    cursor_visible: u32 = 0,
+    /// The cursor's position on the scanout and its hotspot; `cursor` (the image, RGBA) changed
+    /// when `cursor_serial` did.
+    cursor_x: i32 = 0,
+    cursor_y: i32 = 0,
+    hot_x: u32 = 0,
+    hot_y: u32 = 0,
+    cursor_serial: u32 = 0,
+    /// The display mode GET_DISPLAY_INFO reports.
+    mode_width: u32 = default_width,
+    mode_height: u32 = default_height,
+    /// Flushes of the scanout's resource.
+    flushes: u32 = 0,
+    _pad: [11]u32 = @splat(0),
+    cursor: [cursor_size * cursor_size * 4]u8 = @splat(0),
+
+    fn acquire(d: *Display) void {
+        while (@cmpxchgWeak(u32, &d.lock, 0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn release(d: *Display) void {
+        @atomicStore(u32, &d.lock, 0, .release);
+    }
+
+    fn changed(d: *Display) void {
+        _ = @atomicRmw(u32, &d.serial, .Add, 1, .release);
+    }
+};
+
+comptime {
+    // web/display.js reads these.
+    std.debug.assert(@offsetOf(Display, "dirty_x0") == 32);
+    std.debug.assert(@offsetOf(Display, "cursor_visible") == 48);
+    std.debug.assert(@offsetOf(Display, "mode_width") == 72);
+    std.debug.assert(@offsetOf(Display, "cursor") == 128);
+}
+
+/// The real device's host side: the pool for the resources' pixels and backing entries, and the
+/// display the page reads.
+pub const Host = struct {
+    pool: []u8,
+    display: *Display,
+};
+
+pub const Stats = struct {
+    commands: u64 = 0,
+    errors: u64 = 0,
+    transfers: u64 = 0,
+    transfer_bytes: u64 = 0,
+    flushes: u64 = 0,
+    cursor_updates: u64 = 0,
+};
+
+pub const Gpu = struct {
+    transport: mmio.Transport,
+    /// Null: check mode's reference device (no pixels).
+    host: ?Host = null,
+    /// The display mode (width, height) GET_DISPLAY_INFO reports.
+    mode: [2]u32 = .{ default_width, default_height },
+    /// events_read.
+    events: u32 = 0,
+    resources: [max_resources]Resource = @splat(.{}),
+    /// The pool's units in use, and how many it has.
+    used: [max_units / 64]u64 = @splat(0),
+    units: u32 = 0,
+    scanout: Scanout = .{},
+    cursor: Cursor = .{},
+    stats: Stats = .{},
+
+    /// Sets the device up in place (the transport points back at it), without a pool.
+    pub fn init(g: *Gpu, mem: queue.Memory, gic: *Gic, irq: u32) void {
+        g.* = .{ .transport = .{ .backend = undefined, .mem = mem, .gic = gic, .irq = irq } };
+        g.setBackend();
+    }
+
+    fn setBackend(g: *Gpu) void {
+        g.transport.backend = .{
+            .ctx = g,
+            .device_id = device_id,
+            .features = mmio.f_version_1 | mmio.f_indirect_desc,
+            .n_queues = 2,
+            .queue_max = queue_max,
+            .config = config,
+            .config_write = configWrite,
+            .notify = notify,
+            .reset = resetBackend,
+        };
+    }
+
+    /// Gives the device its display mode and a pool of `units` units (at most `max_units`); the
+    /// real device also gets `host` (its pool is `units` units), the reference none.
+    pub fn attach(g: *Gpu, width: u32, height: u32, units: u32, host: ?Host) void {
+        std.debug.assert(units <= max_units);
+        if (host) |h| std.debug.assert(h.pool.len >= @as(usize, units) * unit);
+        g.units = units;
+        g.host = host;
+        g.mode = .{ width, height };
+        if (host) |h| {
+            h.display.acquire();
+            defer h.display.release();
+            h.display.mode_width = width;
+            h.display.mode_height = height;
+            h.display.changed();
+        }
+    }
+
+    pub fn validMode(width: u32, height: u32) bool {
+        return width >= min_mode and height >= min_mode and width <= max_mode_width and height <= max_mode_height;
+    }
+
+    pub fn device(g: *Gpu, base: u64) Device {
+        return g.transport.device(base);
+    }
+
+    pub fn reset(g: *Gpu) void {
+        g.transport.reset();
+    }
+
+    /// Takes the state of `other` (check mode's reference copies the vCPU's device), keeping this
+    /// device's own memory, GIC and host (none).
+    pub fn copyFrom(g: *Gpu, other: *const Gpu) void {
+        const host = g.host;
+        const transport = g.transport;
+        g.* = other.*;
+        g.transport = transport;
+        g.transport.regs = other.transport.regs;
+        g.host = host;
+        g.setBackend();
+    }
+
+    /// The host changes the display mode: the driver is told (a configuration change) and reads
+    /// it again. False if it's out of range.
+    pub fn resize(g: *Gpu, width: u32, height: u32) bool {
+        if (!validMode(width, height)) return false;
+        g.mode = .{ width, height };
+        g.events |= event_display;
+        if (g.host) |h| {
+            h.display.acquire();
+            defer h.display.release();
+            h.display.mode_width = width;
+            h.display.mode_height = height;
+            h.display.changed();
+        }
+        g.transport.configChanged();
+        return true;
+    }
+
+    pub fn find(g: *Gpu, id: u32) ?*Resource {
+        if (id == 0) return null;
+        for (&g.resources) |*r| if (r.id == id) return r;
+        return null;
+    }
+
+    /// Resources in use.
+    pub fn count(g: *const Gpu) u32 {
+        var n: u32 = 0;
+        for (g.resources) |r| n += @intFromBool(r.id != 0);
+        return n;
+    }
+
+    /// Pool units in use.
+    pub fn unitsUsed(g: *const Gpu) u32 {
+        var n: u32 = 0;
+        for (g.used) |w| n += @popCount(w);
+        return n;
+    }
+
+    // The pool: first fit over the units.
+
+    fn isUsed(g: *const Gpu, i: u32) bool {
+        return g.used[i / 64] >> @intCast(i % 64) & 1 != 0;
+    }
+
+    fn mark(g: *Gpu, first: u32, n: u32, used: bool) void {
+        for (first..first + n) |i| {
+            const bit = @as(u64, 1) << @intCast(i % 64);
+            if (used) g.used[i / 64] |= bit else g.used[i / 64] &= ~bit;
+        }
+    }
+
+    fn alloc(g: *Gpu, bytes: u64) ?u32 {
+        const n = std.math.divCeil(u64, bytes, unit) catch unreachable;
+        if (n == 0 or n > g.units) return null;
+        var run: u32 = 0;
+        var i: u32 = 0;
+        while (i < g.units) : (i += 1) {
+            // Whole free words at once.
+            if (i % 64 == 0 and i + 64 <= g.units and g.used[i / 64] == 0) {
+                run += 64;
+                i += 63;
+            } else if (g.isUsed(i)) {
+                run = 0;
+                continue;
+            } else run += 1;
+            if (run >= n) {
+                const first = i + 1 - run;
+                g.mark(first, @intCast(n), true);
+                return first;
+            }
+        }
+        return null;
+    }
+
+    fn free(g: *Gpu, first: u32, n: u32) void {
+        g.mark(first, n, false);
+    }
+
+    fn pool(g: *Gpu, first: u32, len: u64) ?[]u8 {
+        const h = g.host orelse return null;
+        return h.pool[@as(usize, first) * unit ..][0..@intCast(len)];
+    }
+
+    fn entries(g: *Gpu, r: *const Resource) ?[]Entry {
+        const bytes = g.pool(r.entries, @as(u64, r.n_entries) * @sizeOf(Entry)) orelse return null;
+        return @alignCast(std.mem.bytesAsSlice(Entry, bytes));
+    }
+
+    fn dropBacking(g: *Gpu, r: *Resource) void {
+        if (!r.has_backing) return;
+        g.free(r.entries, r.entry_units);
+        r.has_backing = false;
+        r.entries = 0;
+        r.entry_units = 0;
+        r.n_entries = 0;
+        r.backing_len = 0;
+    }
+
+    fn drop(g: *Gpu, r: *Resource) void {
+        g.dropBacking(r);
+        g.free(r.pixels, r.pixel_units);
+        if (g.scanout.resource == r.id) g.setScanout(.{});
+        if (g.cursor.resource == r.id) g.cursor.resource = 0;
+        r.* = .{};
+    }
+
+    // The queues.
+
+    fn notify(ctx: *anyopaque, index: u32) void {
+        const g: *Gpu = @ptrCast(@alignCast(ctx));
+        g.process(index);
+    }
+
+    /// Carries out every command the driver made available on queue `index`.
+    pub fn process(g: *Gpu, index: u32) void {
+        const t = &g.transport;
+        if (!t.driverOk()) return;
+        const q = t.queueOf(index) orelse return;
+        while (q.pop(&t.mem)) |head| {
+            var descs: [max_descs]queue.Desc = undefined;
+            const chain = q.walk(&t.mem, head, &descs) catch {
+                t.complete(q, head, 0);
+                continue;
+            };
+            const req: Request = .{ .mem = &t.mem, .chain = chain };
+            const len = if (index == cursor_queue) g.cursorCommand(req) else g.command(req);
+            t.complete(q, head, len);
+        }
+    }
+
+    /// One control command: returns the bytes of the reply written.
+    fn command(g: *Gpu, req: Request) u32 {
+        var hdr: [hdr_len]u8 = undefined;
+        if (!req.read(0, &hdr)) return 0;
+        g.stats.commands += 1;
+        var out: [display_info_len]u8 = @splat(0);
+        const kind = le(hdr[0..4]);
+        const resp: u32 = switch (kind) {
+            Cmd.get_display_info => g.displayInfo(out[hdr_len..]),
+            Cmd.resource_create_2d => g.create2d(req),
+            Cmd.resource_unref => g.unref(req),
+            Cmd.set_scanout => g.setScanoutCmd(req),
+            Cmd.resource_flush => g.flush(req),
+            Cmd.transfer_to_host_2d => g.transferCmd(req),
+            Cmd.resource_attach_backing => g.attachBacking(req),
+            Cmd.resource_detach_backing => g.detachBacking(req),
+            else => Resp.err_unspec,
+        };
+        if (resp >= Resp.err_unspec) g.stats.errors += 1;
+        std.mem.writeInt(u32, out[0..4], resp, .little);
+        if (le(hdr[4..8]) & flag_fence != 0) {
+            // The fence (and its context and ring) go back as they came.
+            std.mem.writeInt(u32, out[4..8], flag_fence, .little);
+            @memcpy(out[8..21], hdr[8..21]);
+        }
+        return req.reply(out[0..if (resp == Resp.ok_display_info) display_info_len else hdr_len]);
+    }
+
+    fn displayInfo(g: *const Gpu, out: []u8) u32 {
+        // Scanout 0: the mode at (0, 0), enabled.
+        std.mem.writeInt(u32, out[8..12], g.mode[0], .little);
+        std.mem.writeInt(u32, out[12..16], g.mode[1], .little);
+        std.mem.writeInt(u32, out[16..20], 1, .little);
+        return Resp.ok_display_info;
+    }
+
+    fn create2d(g: *Gpu, req: Request) u32 {
+        var b: [16]u8 = undefined;
+        if (!req.read(hdr_len, &b)) return Resp.err_unspec;
+        const id = le(b[0..4]);
+        const width = le(b[8..12]);
+        const height = le(b[12..16]);
+        if (id == 0 or g.find(id) != null) return Resp.err_invalid_resource_id;
+        const format = Format.of(le(b[4..8])) orelse return Resp.err_invalid_parameter;
+        if (width == 0 or height == 0 or width > max_size or height > max_size) return Resp.err_invalid_parameter;
+        const slot = for (&g.resources) |*r| {
+            if (r.id == 0) break r;
+        } else return Resp.err_out_of_memory;
+        const bytes = @as(u64, width) * height * 4;
+        const first = g.alloc(bytes) orelse return Resp.err_out_of_memory;
+        slot.* = .{
+            .id = id,
+            .format = format,
+            .width = width,
+            .height = height,
+            .pixels = first,
+            .pixel_units = @intCast(std.math.divCeil(u64, bytes, unit) catch unreachable),
+        };
+        if (g.pool(first, bytes)) |p| @memset(p, 0);
+        return Resp.ok_nodata;
+    }
+
+    fn unref(g: *Gpu, req: Request) u32 {
+        const id = req.int(hdr_len) orelse return Resp.err_unspec;
+        const r = g.find(id) orelse return Resp.err_invalid_resource_id;
+        g.drop(r);
+        return Resp.ok_nodata;
+    }
+
+    fn attachBacking(g: *Gpu, req: Request) u32 {
+        const id = req.int(hdr_len) orelse return Resp.err_unspec;
+        const n = req.int(hdr_len + 4) orelse return Resp.err_unspec;
+        const r = g.find(id) orelse return Resp.err_invalid_resource_id;
+        if (r.has_backing or n == 0 or n > max_entries) return Resp.err_unspec;
+        const bytes = @as(u64, n) * @sizeOf(Entry);
+        const first = g.alloc(bytes) orelse return Resp.err_out_of_memory;
+        const units: u32 = @intCast(std.math.divCeil(u64, bytes, unit) catch unreachable);
+        const table: ?[]Entry = if (g.pool(first, bytes)) |p| @alignCast(std.mem.bytesAsSlice(Entry, p)) else null;
+        var total: u64 = 0;
+        var i: u32 = 0;
+        while (i < n) {
+            // struct virtio_gpu_mem_entry: addr, length, padding; in pieces.
+            var buf: [64 * 16]u8 = undefined;
+            const k: u32 = @min(64, n - i);
+            const ok = req.read(hdr_len + 8 + 16 * @as(u64, i), buf[0 .. 16 * k]);
+            if (!ok) {
+                g.free(first, units);
+                return Resp.err_unspec;
+            }
+            for (0..k) |j| {
+                const e = buf[16 * j ..][0..16];
+                const addr = std.mem.readInt(u64, e[0..8], .little);
+                const len = le(e[8..12]);
+                const offset = req.mem.offset(addr, len) orelse {
+                    g.free(first, units);
+                    return Resp.err_unspec;
+                };
+                if (table) |t| t[i + j] = .{ .offset = offset, .len = len };
+                total += len;
+            }
+            i += k;
+        }
+        r.has_backing = true;
+        r.entries = first;
+        r.entry_units = units;
+        r.n_entries = n;
+        r.backing_len = total;
+        return Resp.ok_nodata;
+    }
+
+    fn detachBacking(g: *Gpu, req: Request) u32 {
+        const id = req.int(hdr_len) orelse return Resp.err_unspec;
+        const r = g.find(id) orelse return Resp.err_invalid_resource_id;
+        if (!r.has_backing) return Resp.err_unspec;
+        g.dropBacking(r);
+        return Resp.ok_nodata;
+    }
+
+    fn setScanoutCmd(g: *Gpu, req: Request) u32 {
+        var b: [24]u8 = undefined;
+        if (!req.read(hdr_len, &b)) return Resp.err_unspec;
+        const rect = Rect.read(b[0..16]);
+        const scanout = le(b[16..20]);
+        const id = le(b[20..24]);
+        if (scanout != 0) return Resp.err_invalid_scanout_id;
+        if (id == 0) {
+            g.setScanout(.{});
+            return Resp.ok_nodata;
+        }
+        const r = g.find(id) orelse return Resp.err_invalid_resource_id;
+        if (!rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
+        g.setScanout(.{ .resource = id, .rect = rect });
+        return Resp.ok_nodata;
+    }
+
+    /// Shows `s` (all of it is damaged).
+    fn setScanout(g: *Gpu, s: Scanout) void {
+        g.scanout = s;
+        const h = g.host orelse return;
+        const d = h.display;
+        d.acquire();
+        defer d.release();
+        if (g.find(s.resource)) |r| {
+            d.enabled = 1;
+            d.pixels = @intCast(@as(u64, r.pixels) * unit + s.rect.y * r.stride() + @as(u64, s.rect.x) * 4);
+            d.width = s.rect.w;
+            d.height = s.rect.h;
+            d.stride = @intCast(r.stride());
+            d.dirty_x0 = 0;
+            d.dirty_y0 = 0;
+            d.dirty_x1 = s.rect.w;
+            d.dirty_y1 = s.rect.h;
+        } else {
+            d.enabled = 0;
+            d.dirty_x1 = 0;
+        }
+        d.changed();
+    }
+
+    fn flush(g: *Gpu, req: Request) u32 {
+        var b: [20]u8 = undefined;
+        if (!req.read(hdr_len, &b)) return Resp.err_unspec;
+        const rect = Rect.read(b[0..16]);
+        const id = le(b[16..20]);
+        const r = g.find(id) orelse return Resp.err_invalid_resource_id;
+        if (!rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
+        if (g.scanout.resource == id) g.damage(rect);
+        return Resp.ok_nodata;
+    }
+
+    /// Adds `rect` (resource pixels) to the display's damage, as far as the scanout shows it.
+    fn damage(g: *Gpu, rect: Rect) void {
+        g.stats.flushes += 1;
+        const h = g.host orelse return;
+        const s = g.scanout.rect;
+        const x0 = @max(rect.x, s.x);
+        const y0 = @max(rect.y, s.y);
+        const x1 = @min(rect.x + rect.w, s.x + s.w);
+        const y1 = @min(rect.y + rect.h, s.y + s.h);
+        if (x0 >= x1 or y0 >= y1) return;
+        const d = h.display;
+        d.acquire();
+        defer d.release();
+        d.flushes +%= 1;
+        if (d.dirty_x1 == 0) {
+            d.dirty_x0 = x0 - s.x;
+            d.dirty_y0 = y0 - s.y;
+            d.dirty_x1 = x1 - s.x;
+            d.dirty_y1 = y1 - s.y;
+        } else {
+            d.dirty_x0 = @min(d.dirty_x0, x0 - s.x);
+            d.dirty_y0 = @min(d.dirty_y0, y0 - s.y);
+            d.dirty_x1 = @max(d.dirty_x1, x1 - s.x);
+            d.dirty_y1 = @max(d.dirty_y1, y1 - s.y);
+        }
+        d.changed();
+    }
+
+    fn transferCmd(g: *Gpu, req: Request) u32 {
+        var b: [28]u8 = undefined;
+        if (!req.read(hdr_len, &b)) return Resp.err_unspec;
+        const rect = Rect.read(b[0..16]);
+        const offset = std.mem.readInt(u64, b[16..24], .little);
+        const id = le(b[24..28]);
+        const r = g.find(id) orelse return Resp.err_invalid_resource_id;
+        if (!r.has_backing) return Resp.err_unspec;
+        if (!rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
+        g.stats.transfers += 1;
+        g.stats.transfer_bytes += @as(u64, rect.w) * rect.h * 4;
+        g.transfer(r, rect, offset);
+        return Resp.ok_nodata;
+    }
+
+    /// Copies `rect` of resource `r` from its backing into its pixels, converted to RGBA: row y of
+    /// the rectangle starts at `offset` + y * stride of the backing (as Linux and QEMU count). What
+    /// lies beyond the backing stays as it was.
+    pub fn transfer(g: *Gpu, r: *const Resource, rect: Rect, offset: u64) void {
+        const table = g.entries(r) orelse return;
+        const pixels = g.pool(r.pixels, r.stride() * r.height).?;
+        var backing: Backing = .{ .entries = table, .ram = g.transport.mem.ram };
+        const row_len = @as(usize, rect.w) * 4;
+        for (0..rect.h) |y| {
+            const at: usize = @intCast((rect.y + y) * r.stride() + @as(u64, rect.x) * 4);
+            const row = pixels[at..][0..row_len];
+            backing.copy(offset + y * r.stride(), row);
+            convert(r.format, @alignCast(std.mem.bytesAsSlice(u32, row)));
+        }
+    }
+
+    /// One cursor command (no reply).
+    fn cursorCommand(g: *Gpu, req: Request) u32 {
+        // struct virtio_gpu_update_cursor: the header, pos (scanout, x, y, padding), resource,
+        // hotspot.
+        var b: [hdr_len + 32]u8 = undefined;
+        if (!req.read(0, &b)) return 0;
+        const kind = le(b[0..4]);
+        const x: i32 = @bitCast(le(b[28..32]));
+        const y: i32 = @bitCast(le(b[32..36]));
+        switch (kind) {
+            Cmd.update_cursor => {
+                g.stats.cursor_updates += 1;
+                const id = le(b[40..44]);
+                const r = g.find(id);
+                g.cursor = .{ .resource = if (r != null) id else 0, .x = x, .y = y, .hot_x = le(b[44..48]), .hot_y = le(b[48..52]) };
+                const h = g.host orelse return 0;
+                const d = h.display;
+                d.acquire();
+                defer d.release();
+                if (r) |res| {
+                    // The top-left 64 x 64 pixels of the resource (as last transferred).
+                    @memset(&d.cursor, 0);
+                    const w: usize = @min(res.width, cursor_size);
+                    for (0..@min(res.height, cursor_size)) |row| {
+                        const src = g.pool(res.pixels, res.stride() * res.height).?[row * @as(usize, @intCast(res.stride())) ..][0 .. w * 4];
+                        @memcpy(d.cursor[row * cursor_size * 4 ..][0 .. w * 4], src);
+                    }
+                    d.cursor_serial +%= 1;
+                }
+                d.cursor_visible = @intFromBool(r != null);
+                d.cursor_x = x;
+                d.cursor_y = y;
+                d.hot_x = g.cursor.hot_x;
+                d.hot_y = g.cursor.hot_y;
+                d.changed();
+            },
+            Cmd.move_cursor => {
+                g.cursor.x = x;
+                g.cursor.y = y;
+                const h = g.host orelse return 0;
+                const d = h.display;
+                d.acquire();
+                defer d.release();
+                d.cursor_x = x;
+                d.cursor_y = y;
+                d.changed();
+            },
+            else => {},
+        }
+        return 0;
+    }
+
+    fn config(ctx: *anyopaque, offset: u32) u8 {
+        const g: *Gpu = @ptrCast(@alignCast(ctx));
+        // struct virtio_gpu_config: events_read, events_clear, num_scanouts, num_capsets.
+        var c: [16]u8 = @splat(0);
+        std.mem.writeInt(u32, c[0..4], g.events, .little);
+        std.mem.writeInt(u32, c[8..12], 1, .little);
+        return if (offset < c.len) c[offset] else 0;
+    }
+
+    fn configWrite(ctx: *anyopaque, offset: u32, value: u8) void {
+        const g: *Gpu = @ptrCast(@alignCast(ctx));
+        // events_clear.
+        if (offset >= 4 and offset < 8) g.events &= ~(@as(u32, value) << @intCast(8 * (offset - 4)));
+    }
+
+    fn resetBackend(ctx: *anyopaque) void {
+        const g: *Gpu = @ptrCast(@alignCast(ctx));
+        g.resources = @splat(.{});
+        g.used = @splat(0);
+        g.events = 0;
+        g.cursor = .{};
+        g.setScanout(.{});
+        const h = g.host orelse return;
+        h.display.acquire();
+        defer h.display.release();
+        h.display.cursor_visible = 0;
+        h.display.changed();
+    }
+};
+
+/// Reads a backing front to back (rows come in order, so the walk goes on from where it was).
+const Backing = struct {
+    entries: []const Entry,
+    ram: []const u8,
+    /// The entry the last copy ended in, and where it starts in the backing.
+    i: usize = 0,
+    start: u64 = 0,
+
+    fn copy(b: *Backing, from: u64, out: []u8) void {
+        if (from < b.start) {
+            b.i = 0;
+            b.start = 0;
+        }
+        var at = from;
+        var done: usize = 0;
+        while (done < out.len and b.i < b.entries.len) {
+            const e = b.entries[b.i];
+            if (at >= b.start + e.len) {
+                b.start += e.len;
+                b.i += 1;
+                continue;
+            }
+            const in = at - b.start;
+            const n: usize = @intCast(@min(e.len - in, out.len - done));
+            @memcpy(out[done..][0..n], b.ram[@intCast(e.offset + in)..][0..n]);
+            done += n;
+            at += n;
+        }
+    }
+};
+
+/// Turns pixels of `format` into RGBA (alpha 255 for the X formats), in place.
+pub fn convert(format: Format, px: []u32) void {
+    switch (format) {
+        inline else => |f| {
+            const V = @Vector(8, u32);
+            var i: usize = 0;
+            while (i + 8 <= px.len) : (i += 8) px[i..][0..8].* = pixel(f, V, px[i..][0..8].*);
+            while (i < px.len) : (i += 1) px[i] = pixel(f, u32, px[i]);
+        },
+    }
+}
+
+/// A pixel (as a little-endian word: the first byte lowest) of format `f` as RGBA.
+fn pixel(comptime f: Format, comptime T: type, v: T) T {
+    const k = struct {
+        fn c(x: u32) T {
+            return if (T == u32) x else @splat(x);
+        }
+        fn shr(x: T, comptime n: u5) T {
+            return if (T == u32) x >> n else x >> @as(@Vector(8, u5), @splat(n));
+        }
+        fn shl(x: T, comptime n: u5) T {
+            return if (T == u32) x << n else x << @as(@Vector(8, u5), @splat(n));
+        }
+    };
+    const c = k.c;
+    const alpha = c(0xff00_0000);
+    return switch (f) {
+        // B G R A: swap the first and third bytes.
+        .b8g8r8a8 => (v & c(0xff00_ff00)) | (k.shr(v, 16) & c(0xff)) | k.shl(v & c(0xff), 16),
+        .b8g8r8x8 => (v & c(0x0000_ff00)) | (k.shr(v, 16) & c(0xff)) | k.shl(v & c(0xff), 16) | alpha,
+        // A R G B: one byte down.
+        .a8r8g8b8 => k.shr(v, 8) | k.shl(v, 24),
+        .x8r8g8b8 => k.shr(v, 8) | alpha,
+        // A B G R: all bytes reversed.
+        .a8b8g8r8 => @byteSwap(v),
+        .x8b8g8r8 => @byteSwap(v) | alpha,
+        .r8g8b8a8 => v,
+        .r8g8b8x8 => v | alpha,
+    };
+}
+
+/// A chain: its readable part is the command, its writable part the reply.
+const Request = struct {
+    mem: *const queue.Memory,
+    chain: []const queue.Desc,
+
+    /// Copies the readable bytes [at, at + out.len) into `out`; false if the command is shorter.
+    fn read(r: Request, at: u64, out: []u8) bool {
+        var pieces: [max_descs]queue.Piece = undefined;
+        const ps = Queue.slice(r.mem, r.chain, false, at, out.len, &pieces) orelse return false;
+        var done: usize = 0;
+        for (ps) |p| {
+            @memcpy(out[done..][0..p.len], r.mem.ram[@intCast(p.offset)..][0..p.len]);
+            done += p.len;
+        }
+        return true;
+    }
+
+    fn int(r: Request, at: u64) ?u32 {
+        var b: [4]u8 = undefined;
+        if (!r.read(at, &b)) return null;
+        return le(&b);
+    }
+
+    /// Writes `bytes` (as much as fits) into the writable part; returns how many it wrote.
+    fn reply(r: Request, bytes: []const u8) u32 {
+        var done: usize = 0;
+        for (r.chain) |d| {
+            if (!d.write) continue;
+            if (done == bytes.len) break;
+            const n = @min(d.len, bytes.len - done);
+            const off = r.mem.offset(d.addr, n) orelse break;
+            @memcpy(r.mem.ram[@intCast(off)..][0..n], bytes[done..][0..n]);
+            r.mem.wrote(off, n);
+            done += n;
+        }
+        return @intCast(done);
+    }
+};
+
+fn le(b: *const [4]u8) u32 {
+    return std.mem.readInt(u32, b, .little);
+}
+
+/// The driver's side for the tests: the control queue and the cursor queue in a `TestRam`, one
+/// chain at a time (command, optional data, reply).
+const TestDriver = struct {
+    ram: *queue.TestRam,
+    gpu: *Gpu,
+    out: [512]u8 = undefined,
+
+    const base = 0x4000_0000;
+    const cmd_at = base + 0x3000;
+    const data_at = base + 0x3800;
+    const reply_at = base + 0x4000;
+    /// Where the tests put backings.
+    const backing_at = base + 0x5000;
+
+    fn init(ram: *queue.TestRam, g: *Gpu) TestDriver {
+        const t = &g.transport;
+        t.regs.status = mmio.status_driver_ok;
+        t.regs.driver_features = mmio.f_version_1;
+        t.regs.queues[control_queue] = .{ .num = 8, .ready = true, .desc = base + 0x1000, .driver = base + 0x1800, .device = base + 0x1c00 };
+        t.regs.queues[cursor_queue] = .{ .num = 8, .ready = true, .desc = base + 0x2000, .driver = base + 0x2800, .device = base + 0x2c00 };
+        return .{ .ram = ram, .gpu = g };
+    }
+
+    /// Sends a command on queue `qi`, with `data` as a second readable buffer; returns the reply.
+    fn send(d: *TestDriver, qi: u32, command: []const u8, data: []const u8) []const u8 {
+        const t = &d.gpu.transport;
+        const q = &t.regs.queues[qi];
+        const m = d.ram.memory();
+        @memcpy(d.ram.bytes[cmd_at - base ..][0..command.len], command);
+        @memcpy(d.ram.bytes[data_at - base ..][0..data.len], data);
+        @memset(d.ram.bytes[reply_at - base ..][0..display_info_len], 0xee);
+        const reply_len: u32 = if (qi == cursor_queue) 0 else display_info_len;
+        var i: u16 = 0;
+        d.ram.desc(q.desc, i, cmd_at, @intCast(command.len), if (data.len > 0 or reply_len > 0) queue.test_flags.next else 0, i + 1);
+        i += 1;
+        if (data.len > 0) {
+            d.ram.desc(q.desc, i, data_at, @intCast(data.len), if (reply_len > 0) queue.test_flags.next else 0, i + 1);
+            i += 1;
+        }
+        if (reply_len > 0) d.ram.desc(q.desc, i, reply_at, reply_len, queue.test_flags.write, 0);
+        d.ram.offer(q, 0);
+        const used = m.read(u16, q.device + 2).?;
+        const dev = d.gpu.device(0x0a00_0000);
+        dev.write(dev.ctx, 0, 0x050, .b32, qi);
+        std.debug.assert(m.read(u16, q.device + 2).? == used +% 1);
+        const len = m.read(u32, q.device + 4 + 8 * @as(u64, used % q.num) + 4).?;
+        @memcpy(d.out[0..len], d.ram.bytes[reply_at - base ..][0..len]);
+        return d.out[0..len];
+    }
+
+    /// A control command of `kind` with the u32 fields `body` after the header; returns the
+    /// reply's type.
+    fn cmd(d: *TestDriver, kind: u32, body: []const u32) u32 {
+        return d.cmdData(kind, body, &.{});
+    }
+
+    fn cmdData(d: *TestDriver, kind: u32, body: []const u32, data: []const u8) u32 {
+        var b: [hdr_len + 64]u8 = @splat(0);
+        std.mem.writeInt(u32, b[0..4], kind, .little);
+        for (body, 0..) |v, i| std.mem.writeInt(u32, b[hdr_len + 4 * i ..][0..4], v, .little);
+        const reply = d.send(control_queue, b[0 .. hdr_len + 4 * body.len], data);
+        return std.mem.readInt(u32, reply[0..4], .little);
+    }
+
+    /// RESOURCE_ATTACH_BACKING with the (guest address, length) entries.
+    fn attach(d: *TestDriver, id: u32, ents: []const [2]u64) u32 {
+        var data: [16 * 8]u8 = @splat(0);
+        for (ents, 0..) |e, i| {
+            std.mem.writeInt(u64, data[16 * i ..][0..8], e[0], .little);
+            std.mem.writeInt(u32, data[16 * i + 8 ..][0..4], @intCast(e[1]), .little);
+        }
+        return d.cmdData(Cmd.resource_attach_backing, &.{ id, @intCast(ents.len) }, data[0 .. 16 * ents.len]);
+    }
+
+    fn cursor(d: *TestDriver, kind: u32, x: u32, y: u32, id: u32, hot_x: u32, hot_y: u32) void {
+        var b: [hdr_len + 32]u8 = @splat(0);
+        std.mem.writeInt(u32, b[0..4], kind, .little);
+        for ([_]u32{ 0, x, y, 0, id, hot_x, hot_y, 0 }, 0..) |v, i| std.mem.writeInt(u32, b[hdr_len + 4 * i ..][0..4], v, .little);
+        _ = d.send(cursor_queue, &b, &.{});
+    }
+};
+
+/// A test pixel in the backing: B, G, R, X bytes.
+fn testPixel(i: u8) [4]u8 {
+    return .{ i, 0x10 + i, 0x20 + i, 0x77 };
+}
+
+fn setup(ram: *queue.TestRam, gic: *Gic, g: *Gpu, display: *Display, pool: []u8, units: u32) TestDriver {
+    ram.* = .{};
+    g.init(ram.memory(), gic, 48);
+    display.* = .{};
+    g.attach(default_width, default_height, units, if (pool.len > 0) .{ .pool = pool, .display = display } else null);
+    return .init(ram, g);
+}
+
+test "Gpu: display info, resources, backing, transfers, scanout and damage" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.create(queue.TestRam);
+    defer gpa.destroy(ram);
+    const words = try gpa.alloc(u32, 64 * unit / 4);
+    defer gpa.free(words);
+    const pool = std.mem.sliceAsBytes(words);
+    var gic: Gic = .{};
+    var irq: u32 = 0;
+    gic.attach(0, &irq);
+    var g: Gpu = undefined;
+    var display: Display = undefined;
+    var d = setup(ram, &gic, &g, &display, pool, 64);
+    const B = TestDriver.backing_at;
+
+    // GET_DISPLAY_INFO: scanout 0 is the mode, enabled; the others are off.
+    var hdr: [hdr_len]u8 = @splat(0);
+    std.mem.writeInt(u32, hdr[0..4], Cmd.get_display_info, .little);
+    const info = d.send(control_queue, &hdr, &.{});
+    try std.testing.expectEqual(display_info_len, info.len);
+    try std.testing.expectEqual(Resp.ok_display_info, std.mem.readInt(u32, info[0..4], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 4, 0, 0, 0, 3, 0, 0, 1, 0, 0, 0 }, info[hdr_len + 8 ..][0..12]);
+    try std.testing.expect(std.mem.allEqual(u8, info[hdr_len + 24 ..], 0));
+    try std.testing.expectEqual(0, std.mem.readInt(u32, info[4..8], .little));
+    // The configuration: no events, one scanout, no capsets.
+    const dev = g.device(0x0a00_0000);
+    try std.testing.expectEqual(0, dev.read(dev.ctx, 0, 0x100, .b32));
+    try std.testing.expectEqual(1, dev.read(dev.ctx, 0, 0x108, .b32));
+    try std.testing.expectEqual(device_id, dev.read(dev.ctx, 0, 0x008, .b32));
+
+    // RESOURCE_CREATE_2D: id, format, width, height.
+    const fmt = @intFromEnum(Format.b8g8r8x8);
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_create_2d, &.{ 1, fmt, 4, 3 }));
+    try std.testing.expectEqual(Resp.err_invalid_resource_id, d.cmd(Cmd.resource_create_2d, &.{ 1, fmt, 4, 3 }));
+    try std.testing.expectEqual(Resp.err_invalid_resource_id, d.cmd(Cmd.resource_create_2d, &.{ 0, fmt, 4, 3 }));
+    try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.resource_create_2d, &.{ 2, 5, 4, 3 }));
+    try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.resource_create_2d, &.{ 2, fmt, 0, 3 }));
+    // 1000 x 1000 doesn't fit a pool of 64 units.
+    try std.testing.expectEqual(Resp.err_out_of_memory, d.cmd(Cmd.resource_create_2d, &.{ 2, fmt, 1000, 1000 }));
+    try std.testing.expectEqual(1, g.count());
+    try std.testing.expectEqual(1, g.unitsUsed());
+
+    // A transfer needs a backing.
+    try std.testing.expectEqual(Resp.err_unspec, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, 0, 0, 1 }));
+    // The backing in two pieces: 20 bytes (5 pixels) and 28 bytes (7 pixels), so rows 0 and 1
+    // cross from one to the other.
+    for (0..12) |i| {
+        const at: u64 = if (i < 5) B + 4 * i else B + 0x1000 + 4 * (i - 5);
+        @memcpy(ram.bytes[at - TestDriver.base ..][0..4], &testPixel(@intCast(i)));
+    }
+    try std.testing.expectEqual(Resp.ok_nodata, d.attach(1, &.{ .{ B, 20 }, .{ B + 0x1000, 28 } }));
+    try std.testing.expectEqual(Resp.err_unspec, d.attach(1, &.{.{ B, 20 }}));
+    try std.testing.expectEqual(Resp.err_invalid_resource_id, d.attach(7, &.{.{ B, 20 }}));
+    // An entry outside RAM.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_create_2d, &.{ 3, fmt, 2, 2 }));
+    try std.testing.expectEqual(Resp.err_unspec, d.attach(3, &.{.{ 0x1000, 16 }}));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_unref, &.{3}));
+    // A backing of 72 entries of a pixel each (read in pieces of 64), for a 9 x 8 resource.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_create_2d, &.{ 3, fmt, 9, 8 }));
+    var many: [72][2]u64 = undefined;
+    for (&many, 0..) |*e, i| e.* = .{ B + 0x2000 + 8 * i, 4 };
+    var data: [72 * 16]u8 = @splat(0);
+    for (many, 0..) |e, i| {
+        std.mem.writeInt(u64, data[16 * i ..][0..8], e[0], .little);
+        std.mem.writeInt(u32, data[16 * i + 8 ..][0..4], @intCast(e[1]), .little);
+        @memcpy(ram.bytes[e[0] - TestDriver.base ..][0..4], &testPixel(@intCast(i)));
+    }
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmdData(Cmd.resource_attach_backing, &.{ 3, 72 }, &data));
+    try std.testing.expectEqual(72 * 4, g.find(3).?.backing_len);
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 9, 8, 0, 0, 3 }));
+    const r3 = g.find(3).?;
+    try std.testing.expectEqualSlices(u8, &.{ 0x20 + 71, 0x10 + 71, 71, 0xff }, pool[r3.pixels * unit + 71 * 4 ..][0..4]);
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_unref, &.{3}));
+
+    // TRANSFER_TO_HOST_2D of everything: rect, offset (u64), resource. RGBA in the pool.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, 0, 0, 1 }));
+    const r = g.find(1).?;
+    const px = pool[r.pixels * unit ..][0 .. 4 * 3 * 4];
+    for (0..12) |i| {
+        const b: u8 = @intCast(i);
+        try std.testing.expectEqualSlices(u8, &.{ 0x20 + b, 0x10 + b, b, 0xff }, px[4 * i ..][0..4]);
+    }
+    // A rectangle: (1, 1) to (3, 3), at offset y * stride + x * 4, after the guest changed the
+    // backing everywhere. Only those four pixels change.
+    for (0..12) |i| {
+        const at: u64 = if (i < 5) B + 4 * i else B + 0x1000 + 4 * (i - 5);
+        @memcpy(ram.bytes[at - TestDriver.base ..][0..4], &testPixel(@intCast(0x40 + i)));
+    }
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 1, 1, 2, 2, 16 + 4, 0, 1 }));
+    for (0..12) |i| {
+        const x = i % 4;
+        const y = i / 4;
+        const b: u8 = @intCast(if (x >= 1 and x < 3 and y >= 1) 0x40 + i else i);
+        try std.testing.expectEqualSlices(u8, &.{ 0x20 + b, 0x10 + b, b, 0xff }, px[4 * i ..][0..4]);
+    }
+    try std.testing.expectEqual(3, g.stats.transfers);
+    try std.testing.expectEqual((72 + 12 + 4) * 4, g.stats.transfer_bytes);
+    // Rectangles outside the resource, a resource that isn't there.
+    try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.transfer_to_host_2d, &.{ 3, 0, 2, 1, 0, 0, 1 }));
+    try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 0, 1, 0, 0, 1 }));
+    try std.testing.expectEqual(Resp.err_invalid_resource_id, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 1, 1, 0, 0, 9 }));
+
+    // SET_SCANOUT: rect, scanout, resource. The page sees all of it damaged.
+    try std.testing.expectEqual(Resp.err_invalid_scanout_id, d.cmd(Cmd.set_scanout, &.{ 0, 0, 4, 3, 1, 1 }));
+    try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.set_scanout, &.{ 0, 0, 5, 3, 0, 1 }));
+    const serial = display.serial;
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.set_scanout, &.{ 0, 0, 4, 3, 0, 1 }));
+    try std.testing.expect(display.serial != serial);
+    try std.testing.expectEqual(1, display.enabled);
+    try std.testing.expectEqual(r.pixels * unit, display.pixels);
+    try std.testing.expectEqual(.{ 4, 3, 16 }, .{ display.width, display.height, display.stride });
+    try std.testing.expectEqual(.{ 0, 0, 4, 3 }, .{ display.dirty_x0, display.dirty_y0, display.dirty_x1, display.dirty_y1 });
+    // The page took the damage; flushes add theirs up (the bounding box).
+    display.dirty_x1 = 0;
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 1, 1, 2, 1, 1 }));
+    try std.testing.expectEqual(.{ 1, 1, 3, 2 }, .{ display.dirty_x0, display.dirty_y0, display.dirty_x1, display.dirty_y1 });
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 2, 1, 1, 1 }));
+    try std.testing.expectEqual(.{ 0, 1, 3, 3 }, .{ display.dirty_x0, display.dirty_y0, display.dirty_x1, display.dirty_y1 });
+    try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.resource_flush, &.{ 0, 0, 5, 1, 1 }));
+    try std.testing.expectEqual(2, display.flushes);
+    // A scanout of part of the resource: the damage is in its coordinates, clipped to it.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.set_scanout, &.{ 1, 1, 3, 2, 0, 1 }));
+    try std.testing.expectEqual(r.pixels * unit + 16 + 4, display.pixels);
+    display.dirty_x1 = 0;
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 0, 3, 2, 1 }));
+    try std.testing.expectEqual(.{ 0, 0, 2, 1 }, .{ display.dirty_x0, display.dirty_y0, display.dirty_x1, display.dirty_y1 });
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.set_scanout, &.{ 0, 0, 4, 3, 0, 1 }));
+
+    // A fence goes back with the reply.
+    var fenced: [hdr_len + 20]u8 = @splat(0);
+    std.mem.writeInt(u32, fenced[0..4], Cmd.resource_flush, .little);
+    std.mem.writeInt(u32, fenced[4..8], flag_fence, .little);
+    std.mem.writeInt(u64, fenced[8..16], 0xabcdef, .little);
+    std.mem.writeInt(u32, fenced[hdr_len + 8 ..][0..4], 1, .little);
+    std.mem.writeInt(u32, fenced[hdr_len + 12 ..][0..4], 1, .little);
+    std.mem.writeInt(u32, fenced[hdr_len + 16 ..][0..4], 1, .little);
+    const reply = d.send(control_queue, &fenced, &.{});
+    try std.testing.expectEqual(hdr_len, reply.len);
+    try std.testing.expectEqual(Resp.ok_nodata, std.mem.readInt(u32, reply[0..4], .little));
+    try std.testing.expectEqual(flag_fence, std.mem.readInt(u32, reply[4..8], .little));
+    try std.testing.expectEqual(0xabcdef, std.mem.readInt(u64, reply[8..16], .little));
+    // Unknown commands.
+    try std.testing.expectEqual(Resp.err_unspec, d.cmd(0x0200, &.{}));
+
+    // DETACH_BACKING: no more transfers.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_detach_backing, &.{1}));
+    try std.testing.expectEqual(Resp.err_unspec, d.cmd(Cmd.resource_detach_backing, &.{1}));
+    try std.testing.expectEqual(Resp.err_unspec, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, 0, 0, 1 }));
+    // RESOURCE_UNREF of the scanout's resource turns the display off and frees its units.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_unref, &.{1}));
+    try std.testing.expectEqual(Resp.err_invalid_resource_id, d.cmd(Cmd.resource_unref, &.{1}));
+    try std.testing.expectEqual(0, display.enabled);
+    try std.testing.expectEqual(0, g.unitsUsed());
+    // Now the pool has room for a resource of all of it.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_create_2d, &.{ 2, fmt, 256, 256 }));
+    try std.testing.expectEqual(64, g.unitsUsed());
+    try std.testing.expectEqual(Resp.err_out_of_memory, d.cmd(Cmd.resource_create_2d, &.{ 3, fmt, 1, 1 }));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_unref, &.{2}));
+    try std.testing.expect(g.stats.errors > 10);
+}
+
+test "Gpu: cursor, resize, reset, and a reference device without a pool" {
+    const gpa = std.testing.allocator;
+    var gic: Gic = .{};
+    var irq: u32 = 0;
+    gic.attach(0, &irq);
+    const words = try gpa.alloc(u32, 16 * unit / 4);
+    defer gpa.free(words);
+    var replies: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&replies) |*l| l.deinit(gpa);
+    // The same commands on the real device and on a reference without a pool: the same replies.
+    for (0..2) |side| {
+        const ram = try gpa.create(queue.TestRam);
+        defer gpa.destroy(ram);
+        var g: Gpu = undefined;
+        var display: Display = undefined;
+        const real = side == 0;
+        var d = setup(ram, &gic, &g, &display, if (real) std.mem.sliceAsBytes(words) else &.{}, 16);
+        const B = TestDriver.backing_at;
+        const fmt = @intFromEnum(Format.b8g8r8a8);
+        // A 2 x 2 cursor image (ARGB8888: B, G, R, A bytes).
+        for (0..4) |i| @memcpy(ram.bytes[B - TestDriver.base + 4 * i ..][0..4], &[_]u8{ @intCast(i), 0, 0xff, 0x80 });
+        for ([_]u32{
+            d.cmd(Cmd.resource_create_2d, &.{ 5, fmt, 2, 2 }),
+            d.attach(5, &.{.{ B, 16 }}),
+            d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 2, 2, 0, 0, 5 }),
+            d.cmd(Cmd.resource_create_2d, &.{ 6, fmt, 64, 64 }),
+            d.cmd(Cmd.resource_create_2d, &.{ 7, fmt, 64, 64 }),
+            d.cmd(Cmd.resource_create_2d, &.{ 8, fmt, 64, 64 }),
+            d.cmd(Cmd.resource_create_2d, &.{ 9, fmt, 64, 64 }),
+            d.cmd(Cmd.resource_unref, &.{7}),
+            d.cmd(Cmd.resource_create_2d, &.{ 10, fmt, 32, 32 }),
+            d.cmd(Cmd.resource_create_2d, &.{ 11, fmt, 32, 64 }),
+            d.cmd(Cmd.set_scanout, &.{ 0, 0, 2, 2, 0, 5 }),
+        }) |resp| try replies[side].appendSlice(gpa, std.mem.asBytes(&resp));
+        try std.testing.expectEqual(@as(u32, if (real) 1 else 0), display.enabled);
+
+        // UPDATE_CURSOR (pos, resource, hotspot) and MOVE_CURSOR on the cursor queue.
+        d.cursor(Cmd.update_cursor, 10, 20, 5, 1, 1);
+        try std.testing.expectEqual(5, g.cursor.resource);
+        if (real) {
+            try std.testing.expectEqual(.{ 1, 10, 20, 1, 1 }, .{ display.cursor_visible, display.cursor_x, display.cursor_y, display.hot_x, display.hot_y });
+            try std.testing.expectEqualSlices(u8, &.{ 0xff, 0, 0, 0x80, 0xff, 0, 1, 0x80 }, display.cursor[0..8]);
+            try std.testing.expectEqualSlices(u8, &.{ 0xff, 0, 2, 0x80 }, display.cursor[cursor_size * 4 ..][0..4]);
+            try std.testing.expectEqual(0, display.cursor[8]);
+        }
+        d.cursor(Cmd.move_cursor, @bitCast(@as(i32, -3)), 40, 0, 0, 0);
+        try std.testing.expectEqual(-3, g.cursor.x);
+        if (real) try std.testing.expectEqual(.{ -3, 40 }, .{ display.cursor_x, display.cursor_y });
+        // A full 64 x 64 image (resource 6, still empty).
+        d.cursor(Cmd.update_cursor, 1, 2, 6, 0, 0);
+        if (real) try std.testing.expect(std.mem.allEqual(u8, &display.cursor, 0));
+        d.cursor(Cmd.update_cursor, 0, 0, 0, 0, 0);
+        if (real) try std.testing.expectEqual(0, display.cursor_visible);
+
+        // The host resizes the display: a configuration interrupt, the event, the new mode;
+        // the driver clears the event.
+        try std.testing.expect(!g.resize(32, 32));
+        try std.testing.expect(g.resize(800, 600));
+        const dev = g.device(0x0a00_0000);
+        try std.testing.expectEqual(event_display, dev.read(dev.ctx, 0, 0x100, .b32));
+        try std.testing.expectEqual(mmio.int_config, dev.read(dev.ctx, 0, 0x060, .b32) & mmio.int_config);
+        dev.write(dev.ctx, 0, 0x104, .b32, event_display);
+        try std.testing.expectEqual(0, dev.read(dev.ctx, 0, 0x100, .b32));
+        var hdr: [hdr_len]u8 = @splat(0);
+        std.mem.writeInt(u32, hdr[0..4], Cmd.get_display_info, .little);
+        try replies[side].appendSlice(gpa, d.send(control_queue, &hdr, &.{}));
+        if (real) try std.testing.expectEqual(.{ 800, 600 }, .{ display.mode_width, display.mode_height });
+
+        // Reset: no resources, nothing shown.
+        try std.testing.expect(g.unitsUsed() > 0);
+        dev.write(dev.ctx, 0, 0x070, .b32, 0);
+        try std.testing.expectEqual(0, g.unitsUsed());
+        try std.testing.expectEqual(0, g.count());
+        try std.testing.expectEqual(0, display.enabled);
+        try std.testing.expectEqual(.{ 800, 600 }, g.mode);
+    }
+    try std.testing.expectEqualSlices(u8, replies[0].items, replies[1].items);
+    // Units: 1 + 4 x 4 don't fit 16, so one of the 64 x 64 failed on both.
+    try std.testing.expect(std.mem.indexOf(u8, replies[0].items, std.mem.asBytes(&@as(u32, Resp.err_out_of_memory))) != null);
+
+    // copyFrom: the reference takes the state and keeps its own (no) pool.
+    const ram = try gpa.create(queue.TestRam);
+    defer gpa.destroy(ram);
+    var g: Gpu = undefined;
+    var display: Display = undefined;
+    var d = setup(ram, &gic, &g, &display, std.mem.sliceAsBytes(words), 16);
+    _ = d.cmd(Cmd.resource_create_2d, &.{ 1, 2, 8, 8 });
+    var mirror: Gpu = undefined;
+    mirror.init(ram.memory(), &gic, 49);
+    mirror.copyFrom(&g);
+    try std.testing.expectEqual(null, mirror.host);
+    try std.testing.expectEqual(49, mirror.transport.irq);
+    try std.testing.expectEqual(1, mirror.count());
+    try std.testing.expectEqual(g.unitsUsed(), mirror.unitsUsed());
+    try std.testing.expect(mirror.transport.backend.ctx == @as(*anyopaque, &mirror));
+}
+
+test "convert: every format to RGBA" {
+    // The bytes 1, 2, 3, 4 in each format.
+    const cases = .{
+        .{ Format.b8g8r8a8, [4]u8{ 3, 2, 1, 4 } },
+        .{ Format.b8g8r8x8, [4]u8{ 3, 2, 1, 0xff } },
+        .{ Format.a8r8g8b8, [4]u8{ 2, 3, 4, 1 } },
+        .{ Format.x8r8g8b8, [4]u8{ 2, 3, 4, 0xff } },
+        .{ Format.a8b8g8r8, [4]u8{ 4, 3, 2, 1 } },
+        .{ Format.x8b8g8r8, [4]u8{ 4, 3, 2, 0xff } },
+        .{ Format.r8g8b8a8, [4]u8{ 1, 2, 3, 4 } },
+        .{ Format.r8g8b8x8, [4]u8{ 1, 2, 3, 0xff } },
+    };
+    inline for (cases) |c| {
+        // 11 pixels: the vector loop and the rest.
+        var px: [11]u32 = @splat(std.mem.readInt(u32, &[_]u8{ 1, 2, 3, 4 }, .little));
+        convert(c[0], &px);
+        const want: [4]u8 = c[1];
+        for (px) |p| try std.testing.expectEqualSlices(u8, &want, std.mem.asBytes(&p));
+    }
+    try std.testing.expectEqual(null, Format.of(5));
+    try std.testing.expectEqual(Format.r8g8b8x8, Format.of(134));
+}

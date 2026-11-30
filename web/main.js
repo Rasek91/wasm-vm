@@ -34,16 +34,26 @@
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
 //                    page's button, see share.js. Without it the guest has no shared directory.
+//   #display=1|<width>x<height>|auto
+//                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
+//                    or the size of the page's display area), and a virtio-input keyboard, tablet and
+//                    mouse fed from the canvas's keyboard and pointer events (the "Lock mouse" button
+//                    locks the pointer: relative moves), see display.js. The kernel command line gets
+//                    console=tty0 first (unless it names a tty console already): kernel messages go to
+//                    the display too, while ttyAMA0 stays the console (/dev/console). Without it the
+//                    guest has no display and no input devices.
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
-// the network's state and counters, `net`, and the shared directory's, `share`);
+// the network's state and counters, `net`, the shared directory's, `share`, and the display's,
+// `display`: frames shown, fps, the engine's counters);
 // when the guest stops (vCPU 0 stops, or any vCPU fails), `window.vmResult` holds the outcome
 // (for headless tests).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
 import { pickFolder, shareOptions } from './share.js';
+import { Display, displayOptions } from './display.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -157,7 +167,18 @@ async function main() {
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
   const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
   // A full disk's command line is the boot entry's, unless ?append= replaces it.
-  const append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
+  let append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
+
+  const screen = displayOptions(location.hash);
+  const displayArea = document.getElementById('display');
+  if (screen?.auto) Object.assign(screen, Display.fitMode(displayArea));
+  // With a display the kernel's messages go there too (console=tty0 first: ttyAMA0, the last,
+  // stays /dev/console). An explicit ?append= is left alone.
+  const ttyConsole = (cmdline) => (/(^|\s)console=tty\d/.test(cmdline) ? cmdline : `console=tty0 ${cmdline}`.trim());
+  if (screen && !params.has('append')) {
+    if (append !== null) append = ttyConsole(append);
+    else if (image) image.extra = ttyConsole(image.extra);
+  }
 
   const network = netOptions(location.hash);
   const share = shareOptions(location.hash);
@@ -166,7 +187,7 @@ async function main() {
     share.handle = await pickFolder(document.getElementById('pick'));
     share.name = share.handle.name;
   }
-  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null);
+  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const module = await WebAssembly.compileStreaming(fetch(`engine${mem}.wasm`));
@@ -174,7 +195,8 @@ async function main() {
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, image,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort },
-    shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag } };
+    shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
+    screen: screen && { width: screen.width, height: screen.height } };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -191,12 +213,14 @@ async function main() {
   let shown = 0;
   let disk = null; // vCPU 0's disk counters (disk.js)
   let shared = null; // vCPU 0's shared directory counters (share.js)
+  let display = null; // the canvas (display.js Display), and the engine's counters
+  let displayEngine = null;
   // The network: the WebSocket's state (net.js WispSocket) and the engine's counters.
   const net = network && { socket: { state: 'connecting' }, engine: null };
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
-      mips: totalMips(cpus), cpus, disk, net, share: shared };
+      mips: totalMips(cpus), cpus, disk, net, share: shared, display: display && { ...display.stats(), engine: displayEngine } };
   };
   const netStatus = () => {
     if (!net) return '';
@@ -241,6 +265,14 @@ async function main() {
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
+        if (data.display) {
+          display = new Display({ memory, address: data.display.address, area: displayArea,
+            canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
+            lockButton: document.getElementById('lock'), devices: data.display.devices, options: screen,
+            post: (message) => workers[0]?.postMessage(message) });
+          window.vmDisplay = display;
+          document.getElementById('screen').focus();
+        }
         if (network) {
           wisp = new WispSocket(network, {
             deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
@@ -260,6 +292,7 @@ async function main() {
       case 'running': {
         if (data.disk) disk = data.disk;
         if (data.share) shared = data.share;
+        if (data.display) displayEngine = data.display;
         if (data.net && net) net.engine = data.net;
         if (wisp && net) net.socket = { ...net.socket, ...wisp.counters };
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
@@ -273,7 +306,8 @@ async function main() {
           ` · ${(c.wallMs / 1000).toFixed(1)} s, ${Math.round((100 * c.idleMs) / Math.max(c.wallMs, 1))}% idle` +
           (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : '') +
           netStatus() +
-          (shared ? ` · share ${share.name}: ${(shared.readBytes / 1e6).toFixed(1)} MB read, ${(shared.writtenBytes / 1e6).toFixed(1)} MB written` : ''));
+          (shared ? ` · share ${share.name}: ${(shared.readBytes / 1e6).toFixed(1)} MB read, ${(shared.writtenBytes / 1e6).toFixed(1)} MB written` : '') +
+          (display ? ` · display ${display.enabled ? `${display.canvas.width}x${display.canvas.height}, ${display.counters.fps} fps` : 'off'}` : ''));
         break;
       }
       case 'stopped': {
