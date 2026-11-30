@@ -110,7 +110,7 @@ pub fn isDataProcessing(insn: u32) bool {
     return insn >> 25 & 7 == 0b111;
 }
 
-fn isLoadStore(insn: u32) bool {
+pub fn isLoadStore(insn: u32) bool {
     return insn >> 25 & 5 == 0b100;
 }
 

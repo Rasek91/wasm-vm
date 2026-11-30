@@ -1,10 +1,13 @@
 //! FP instructions that the JIT emits as wasm SIMD instead of calling the engine's helper:
-//! scalar FP moves, and single and double precision arithmetic, compares and conversions, scalar
-//! and vector. Scalars use lane 0 of a vector operation: one code path for both.
+//! scalar FP moves, and single and double precision arithmetic, compares and conversions
+//! (fixed point too, and to and from IEEE half precision), FCCMP, the reciprocal (square root)
+//! estimates and steps, scalar and vector. Scalars use lane 0 of a vector operation: one code
+//! path for both.
 //!
 //! Wasm floats round to nearest and raise no flags, so FP arithmetic is inline only on the fast
 //! path of cpu/fp_fast.zig, and gives the same results and FPSR flags as cpu/fp.zig:
-//! - A guard on FPCR (round to nearest, no flush to zero; `fp_fast.applies`) comes first.
+//! - A guard on FPCR (round to nearest, no flush to zero; `fp_fast.applies`; IEEE half
+//!   precision) comes first.
 //! - Then a lane check: every active lane must be in the range where the host's result is the
 //!   architecture's and the inexactness test below is exact. NaN and infinite operands or results,
 //!   overflow and underflow, division by zero and invalid operations fail it.
@@ -590,11 +593,16 @@ fn sqrt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) void {
 /// FMAX, FMIN, FMAXNM, FMINNM: without NaNs, wasm's min and max (which order -0 below +0) are
 /// the architecture's, and raise nothing.
 fn minMax(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, is_max: bool, n: u5, m: u5, d: u5) void {
-    begin(f, false, true);
     ld(f, n);
     set(f, X);
     ld(f, m);
     set(f, Y);
+    minMaxSet(f, k, o, l, is_max, d);
+}
+
+/// `minMax` of X and Y, set by the caller.
+fn minMaxSet(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, is_max: bool, d: u5) void {
+    begin(f, false, true);
     notNaN(f, l, X);
     notNaN(f, l, Y);
     sop(f, .v128_and);
@@ -725,6 +733,18 @@ fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) 
         f.w.bytes(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
         set(f, R);
     }
+    if (halved(prepare)) {
+        // Exact unless the halved result is tiny (zeros stay zeros).
+        absBelow(f, l, R, 0x1p-125);
+        isZero(f, l, R);
+        sop(f, .v128_andnot);
+        sop(f, .v128_not);
+        bailUnless(f, l.keep());
+        get(f, R);
+        konst(f, l.splat(0.5));
+        fop(f, l, .mul);
+        set(f, R);
+    }
     store(f, R, d, l.keep());
     get(f, IX);
     inexact(f, halvesKeep(l));
@@ -795,18 +815,57 @@ fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: any
     get(f, T1);
     fop(f, l, .add);
     set(f, R); // z
-    get(f, OK);
-    absWithin(f, l, R, 0x1p-900, 0x1p1000);
-    sop(f, .v128_and);
-    bailUnless(f, l.keep());
-    store(f, R, d, l.keep());
+    // IX: exact (t == 0 and z = th + v exactly).
     twoSumError(f, l, T5, T1, R);
     konst(f, 0);
-    fop(f, l, .ne);
+    fop(f, l, .eq);
     get(f, T0);
     konst(f, 0);
-    fop(f, l, .ne);
+    fop(f, l, .eq);
+    sop(f, .v128_and);
+    set(f, IX);
+    // ok: the ranges, and z in range or an exact zero (+0: the product isn't zero there).
+    get(f, OK);
+    absWithin(f, l, R, 0x1p-900, 0x1p1000);
+    isZero(f, l, R);
+    get(f, IX);
+    sop(f, .v128_and);
     sop(f, .v128_or);
+    sop(f, .v128_and);
+    // A zero product of finite operands: the addend (not a NaN) plus it, exactly, as wasm adds
+    // (zero signs included).
+    isZero(f, l, X);
+    isZero(f, l, Y);
+    sop(f, .v128_or);
+    absBelow(f, l, X, std.math.inf(f64));
+    sop(f, .v128_and);
+    absBelow(f, l, Y, std.math.inf(f64));
+    sop(f, .v128_and);
+    notNaN(f, l, C);
+    sop(f, .v128_and);
+    tee(f, T2);
+    sop(f, .v128_or);
+    bailUnless(f, l.keep());
+    get(f, C);
+    get(f, X);
+    get(f, Y);
+    fop(f, l, .mul);
+    fop(f, l, .add);
+    get(f, R);
+    get(f, T2);
+    sop(f, .v128_bitselect);
+    set(f, R);
+    if (halved(prepare)) {
+        get(f, R);
+        konst(f, l.splat(0.5));
+        fop(f, l, .mul);
+        set(f, R);
+    }
+    store(f, R, d, l.keep());
+    get(f, IX);
+    get(f, T2);
+    sop(f, .v128_or);
+    sop(f, .v128_not);
     inexact(f, l.keep());
     end(f, k, o, false);
 }
@@ -885,13 +944,20 @@ const ScalarFma = struct {
 /// SCVTF, UCVTF (vector, single precision): wasm's conversion rounds to nearest; it was exact
 /// iff converting back gives the integer (and the result isn't 2^31 or 2^32, which the
 /// saturating conversion back can't tell from the largest integers).
-fn intToF32(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5) void {
+fn intToF32(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5, fbits: u32) void {
     begin(f, false, true);
     ld(f, n);
     tee(f, X);
     sop(f, if (unsigned) .f32x4_convert_i32x4_u else .f32x4_convert_i32x4_s);
     set(f, R);
-    store(f, R, d, l.keep());
+    if (fbits != 0) {
+        // The fixed-point form: scaled after rounding, exactly (the result stays normal).
+        get(f, R);
+        konst(f, l.splat(std.math.ldexp(@as(f64, 1), -@as(i32, @intCast(fbits)))));
+        fop(f, l, .mul);
+        set(f, T0);
+        store(f, T0, d, l.keep());
+    } else store(f, R, d, l.keep());
     get(f, R);
     sop(f, if (unsigned) .i32x4_trunc_sat_f32x4_u else .i32x4_trunc_sat_f32x4_s);
     get(f, X);
@@ -912,7 +978,7 @@ const magic_u: f64 = 0x1p52;
 
 /// SCVTF, UCVTF (vector, double precision): exact for |i| < 2^51 (i < 2^52 unsigned), which
 /// doesn't depend on FPCR; others go to the helper.
-fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5) void {
+fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5, fbits: u32) void {
     begin(f, false, false);
     ld(f, n);
     set(f, X);
@@ -944,6 +1010,10 @@ fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, 
         konst(f, l.splat(magic_s));
     }
     fop(f, l, .sub);
+    if (fbits != 0) {
+        konst(f, l.splat(std.math.ldexp(@as(f64, 1), -@as(i32, @intCast(fbits)))));
+        fop(f, l, .mul);
+    }
     if (l.bits != 128) {
         konst(f, l.keep());
         sop(f, .v128_and);
@@ -952,10 +1022,16 @@ fn intToF64(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, 
     end(f, k, o, false);
 }
 
-/// FCVTZS, FCVTZU (vector): in range, truncation; inexact iff the value had a fraction.
-fn floatToInt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5) void {
+/// FCVTZS, FCVTZU (vector): in range, truncation; inexact iff the value had a fraction. The
+/// fixed-point forms scale the operand by 2^fbits first (exact: it can only overflow, which
+/// the range check catches).
+fn floatToInt(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, unsigned: bool, n: u5, d: u5, fbits: u32) void {
     begin(f, false, true);
     ld(f, n);
+    if (fbits != 0) {
+        konst(f, l.splat(std.math.ldexp(@as(f64, 1), @intCast(fbits))));
+        fop(f, l, .mul);
+    }
     set(f, X);
     toIntRange(f, l, unsigned, if (l.double) 52 else 32);
     bailUnless(f, l.keep());
@@ -1023,7 +1099,7 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
     const sz = insn >> 22 & 1 == 1;
     const l: Lanes = .{ .double = sz, .bits = if (scalar) (if (sz) 64 else 32) else if (q) 128 else 64 };
     if (insn >> 24 & 1 == 1) {
-        if (insn >> 10 & 1 != 0) return false;
+        if (insn >> 10 & 1 != 0) return fixedPoint(f, k, o, scalar);
         return indexedFp(f, k, o, scalar, q, u, n, d);
     }
     if (insn >> 21 & 1 == 0) return false;
@@ -1049,6 +1125,23 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
             },
             0b0_0_11110, 0b0_0_11000 => minMax(f, k, o, l, true, n, m, d), // FMAX, FMAXNM
             0b0_1_11110, 0b0_1_11000 => minMax(f, k, o, l, false, n, m, d), // FMIN, FMINNM
+            // FMAXP, FMAXNMP, FMINP, FMINNMP: the first elements of the pairs against the
+            // second ones.
+            0b1_0_11110, 0b1_0_11000, 0b1_1_11110, 0b1_1_11000 => {
+                const evens, const odds = es.pairs(q, if (sz) 3 else 2);
+                for ([_]u32{ X, Y }, [_][16]u8{ evens, odds }) |i, lanes| {
+                    ld(f, n);
+                    ld(f, m);
+                    es.op(f.w, .i8x16_shuffle);
+                    f.w.bytes(&lanes);
+                    set(f, i);
+                }
+                minMaxSet(f, k, o, l, insn >> 23 & 1 == 0, d);
+            },
+            0b0_0_11111, 0b0_1_11111 => { // FRECPS, FRSQRTS: 2 - Vn * Vm, (3 - Vn * Vm) / 2
+                const step: StepFma = .{ .n = n, .m = m, .rsqrt = key == 0b0_1_11111, .double = sz };
+                if (sz) mulAddDouble(f, k, o, l, d, step) else mulAdd(f, k, o, l, d, step);
+            },
             0b0_0_11100 => compare(f, k, o, l, .eq, false, n, m, d),
             0b1_0_11100 => compare(f, k, o, l, .ge, false, n, m, d),
             0b1_1_11100 => compare(f, k, o, l, .gt, false, n, m, d),
@@ -1084,7 +1177,7 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
             f.noResult(k);
         },
         0b1_1_11111 => sqrt(f, k, o, l, n, d),
-        0b0_0_11101, 0b1_0_11101 => if (sz) intToF64(f, k, o, l, u, n, d) else intToF32(f, k, o, l, u, n, d),
+        0b0_0_11101, 0b1_0_11101 => if (sz) intToF64(f, k, o, l, u, n, d, 0) else intToF32(f, k, o, l, u, n, d, 0),
         0b0_0_11000 => roundInt(f, k, o, l, .nearest, n, d), // FRINTN
         0b0_0_11001 => roundInt(f, k, o, l, .floor, n, d), // FRINTM
         0b0_1_11000 => roundInt(f, k, o, l, .ceil, n, d), // FRINTP
@@ -1092,9 +1185,13 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
         0b1_0_11000 => roundInt(f, k, o, l, .away, n, d), // FRINTA
         0b1_0_11001 => roundInt(f, k, o, l, .exact, n, d), // FRINTX
         0b1_1_11001 => roundInt(f, k, o, l, .nearest, n, d), // FRINTI (round to nearest here)
-        0b0_0_10111 => if (sz and !scalar) lengthen(f, k, o, q, n, d) else return false, // FCVTL
-        0b0_0_10110 => if (sz and !scalar) narrow(f, k, o, q, n, d) else return false, // FCVTN
-        0b0_1_11011, 0b1_1_11011 => floatToInt(f, k, o, l, u, n, d),
+        0b0_0_10111 => if (scalar) return false else if (sz) lengthen(f, k, o, q, n, d) else halfToSingle(f, k, o, q, n, d), // FCVTL
+        0b0_0_10110 => if (scalar) return false else if (sz) narrow(f, k, o, q, n, d) else singleToHalf(f, k, o, q, n, d), // FCVTN
+        0b1_0_10110 => if (sz) narrowOdd(f, k, o, scalar, q and !scalar, n, d) else return false, // FCVTXN
+        0b0_1_11101 => estimate(f, k, o, l, false, n, d), // FRECPE
+        0b1_1_11101 => estimate(f, k, o, l, true, n, d), // FRSQRTE
+        0b0_1_11111 => if (scalar) recpx(f, k, o, l, n, d) else return false, // FRECPX
+        0b0_1_11011, 0b1_1_11011 => floatToInt(f, k, o, l, u, n, d, 0),
         0b0_1_01100 => compare(f, k, o, l, .gt, false, n, null, d),
         0b0_1_01101 => compare(f, k, o, l, .eq, false, n, null, d),
         0b0_1_01110 => compare(f, k, o, l, .lt, false, n, null, d),
@@ -1264,10 +1361,13 @@ fn acrossLanes(f: anytype, k: ir.Ref, o: ir.Simd, n: u5, d: u5) bool {
     return true;
 }
 
-/// FADDP (scalar): element 0 plus element 1 of Vn, as `arith`'s sum.
+/// FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP (scalar): element 0 and element 1 of Vn, as `arith`'s
+/// sum or `minMax`.
 fn scalarPairwise(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) bool {
     const insn = o.insn;
-    if (insn >> 29 & 1 == 0 or insn >> 23 & 1 == 1 or insn >> 12 & 0x1f != 0b01101) return false;
+    const opcode = insn >> 12 & 0x1f;
+    if (insn >> 29 & 1 == 0) return false;
+    if (opcode != 0b01100 and opcode != 0b01111 and (opcode != 0b01101 or insn >> 23 & 1 == 1)) return false;
     const eb: u8 = if (l.double) 8 else 4;
     ld(f, n);
     ld(f, n);
@@ -1276,7 +1376,13 @@ fn scalarPairwise(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) boo
     for (&lanes, 0..) |*x, i| x.* = @intCast(eb + i % eb);
     f.w.bytes(&lanes);
     set(f, Y);
-    arith(f, k, o, l, .add, n, 0, d, true);
+    if (opcode == 0b01101) {
+        arith(f, k, o, l, .add, n, 0, d, true);
+    } else {
+        ld(f, n);
+        set(f, X);
+        minMaxSet(f, k, o, l, insn >> 23 & 1 == 0, d);
+    }
     return true;
 }
 
@@ -1326,9 +1432,24 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     const insn = o.insn;
     if (insn >> 29 & 1 == 1) return false; // S
     const ftype = insn >> 22 & 3;
-    if (insn >> 21 & 1 == 0 and insn >> 24 & 1 == 0) return false; // fixed point
+    if (insn >> 21 & 1 == 0 and insn >> 24 & 1 == 0) return scalarFixed(f, k, o);
     if (insn >> 24 & 1 == 0 and insn >> 10 & 0x3f == 0) return fpInt(f, k, o);
-    if (insn >> 31 != 0 or ftype >= 2) return false; // M, half precision
+    if (insn >> 31 != 0) return false; // M
+    // FCVT to and from half precision (one source, opcode 0001xx).
+    half: {
+        if (insn >> 24 & 1 != 0 or insn >> 10 & 0x1f != 0b10000 or insn >> 17 & 0xf != 0b0001) break :half;
+        const n: u5 = @truncate(insn >> 5);
+        const d: u5 = @truncate(insn);
+        switch (ftype << 2 | (insn >> 15 & 3)) {
+            0b0011 => scalarToHalf(f, k, o, false, n, d),
+            0b0111 => scalarToHalf(f, k, o, true, n, d),
+            0b1100 => halfToScalar(f, k, o, false, n, d),
+            0b1101 => halfToScalar(f, k, o, true, n, d),
+            else => break :half,
+        }
+        return true;
+    }
+    if (ftype >= 2) return false; // half precision arithmetic (FP16)
     const l: Lanes = .{ .double = ftype == 1, .bits = if (ftype == 1) 64 else 32 };
     const n: u5 = @truncate(insn >> 5);
     const m: u5 = @truncate(insn >> 16);
@@ -1396,6 +1517,11 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
         return true;
     }
     switch (insn >> 10 & 3) {
+        0b01 => {
+            // FCCMP, FCCMPE.
+            fccmp(f, k, o, l, n, m);
+            return true;
+        },
         0b10 => {
             const opcode = insn >> 12 & 0xf;
             switch (opcode) {
@@ -1582,19 +1708,20 @@ fn fpInt(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     switch (opcode) {
         0b010, 0b011 => {
             if (rmode != 0) return false;
-            intToScalar(f, k, o, sf, double, opcode == 0b011, d);
+            intToScalar(f, k, o, sf, double, opcode == 0b011, d, 0);
         },
         0b000, 0b001 => {
             if (rmode != 0b11) return false; // FCVTZ* only
-            scalarToInt(f, k, o, sf, double, opcode == 0b001, n);
+            scalarToInt(f, k, o, sf, double, opcode == 0b001, n, 0);
         },
         else => return false,
     }
     return true;
 }
 
-/// SCVTF, UCVTF (scalar, from Wn or Xn).
-fn intToScalar(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsigned: bool, d: u5) void {
+/// SCVTF, UCVTF (scalar, from Wn or Xn; the fixed-point forms scale the rounded result by
+/// 2^-fbits, exactly).
+fn intToScalar(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsigned: bool, d: u5, fbits: u32) void {
     const w: *Writer = f.w;
     const dl: Lanes = .{ .double = true, .bits = 64 };
     // Exact conversions (32-bit integers, and 64-bit ones in the magic range, to double
@@ -1628,13 +1755,27 @@ fn intToScalar(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
         sop(f, if (unsigned) .f64x2_convert_low_i32x4_u else .f64x2_convert_low_i32x4_s);
     }
     set(f, X); // the exact value in double precision
+    const scale = std.math.ldexp(@as(f64, 1), -@as(i32, @intCast(fbits)));
     if (double) {
-        store(f, X, d, es.lowBits(64));
+        if (fbits != 0) {
+            get(f, X);
+            konst(f, dl.splat(scale));
+            fop(f, dl, .mul);
+            set(f, R);
+            store(f, R, d, es.lowBits(64));
+        } else store(f, X, d, es.lowBits(64));
     } else {
+        const sl: Lanes = .{ .double = false, .bits = 32 };
         get(f, X);
         sop(f, .f32x4_demote_f64x2_zero);
         set(f, R);
-        store(f, R, d, es.lowBits(32));
+        if (fbits != 0) {
+            get(f, R);
+            konst(f, sl.splat(scale));
+            fop(f, sl, .mul);
+            set(f, T0);
+            store(f, T0, d, es.lowBits(32));
+        } else store(f, R, d, es.lowBits(32));
         get(f, R);
         sop(f, .f64x2_promote_low_f32x4);
         get(f, X);
@@ -1644,11 +1785,13 @@ fn intToScalar(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
     end(f, k, o, false);
 }
 
-/// FCVTZS, FCVTZU (scalar, to Wd or Xd).
-fn scalarToInt(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsigned: bool, n: u5) void {
+/// FCVTZS, FCVTZU (scalar, to Wd or Xd; the fixed-point forms scale the operand by 2^fbits
+/// first, exactly).
+fn scalarToInt(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsigned: bool, n: u5, fbits: u32) void {
     const w: *Writer = f.w;
     const l: Lanes = .{ .double = double, .bits = if (double) 64 else 32 };
     const dl: Lanes = .{ .double = true, .bits = 64 };
+    const scale = std.math.ldexp(@as(f64, 1), @intCast(fbits));
     begin(f, true, true);
     ld(f, n);
     set(f, X);
@@ -1658,6 +1801,12 @@ fn scalarToInt(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
         if (!double) {
             get(f, X);
             sop(f, .f64x2_promote_low_f32x4);
+            set(f, X);
+        }
+        if (fbits != 0) {
+            get(f, X);
+            konst(f, dl.splat(scale));
+            fop(f, dl, .mul);
             set(f, X);
         }
         toIntRange(f, dl, unsigned, 52);
@@ -1671,6 +1820,12 @@ fn scalarToInt(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
         es.op(w, .i64x2_extract_lane);
         w.byte(0);
     } else {
+        if (fbits != 0) {
+            get(f, X);
+            konst(f, l.splat(scale));
+            fop(f, l, .mul);
+            set(f, X);
+        }
         toIntRange(f, l, unsigned, 32);
         bailUnless(f, l.keep());
         get(f, X);
@@ -1686,6 +1841,602 @@ fn scalarToInt(f: anytype, k: ir.Ref, o: ir.Simd, sf: bool, double: bool, unsign
         w.byte(0);
         w.op(.i64_extend_i32_u);
     }
+    end(f, k, o, true);
+}
+
+// Fixed point.
+
+/// SCVTF, UCVTF, FCVTZS, FCVTZU (vector and AdvSIMD scalar, fixed-point): the integer
+/// conversions with the result scaled by 2^-fbits (the operand by 2^fbits), which is exact
+/// where they are inline.
+fn fixedPoint(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
+    const insn = o.insn;
+    if (insn >> 23 & 1 != 0) return false;
+    const immh = insn >> 19 & 0xf;
+    if (immh < 4) return false;
+    const double = immh >= 8;
+    const esize: u32 = if (double) 64 else 32;
+    const fbits = 2 * esize - (insn >> 16 & 0x7f);
+    const q = insn >> 30 & 1 == 1;
+    const u = insn >> 29 & 1 == 1;
+    const n: u5 = @truncate(insn >> 5);
+    const d: u5 = @truncate(insn);
+    const l: Lanes = .{ .double = double, .bits = if (scalar) esize else if (q) 128 else 64 };
+    switch (insn >> 11 & 0x1f) {
+        0b11100 => if (double) intToF64(f, k, o, l, u, n, d, fbits) else intToF32(f, k, o, l, u, n, d, fbits),
+        0b11111 => floatToInt(f, k, o, l, u, n, d, fbits),
+        else => return false,
+    }
+    return true;
+}
+
+/// SCVTF, UCVTF (to S or D from Wn or Xn), FCVTZS, FCVTZU (to Wd or Xd), fixed-point.
+fn scalarFixed(f: anytype, k: ir.Ref, o: ir.Simd) bool {
+    const insn = o.insn;
+    const sf = insn >> 31 == 1;
+    const ftype = insn >> 22 & 3;
+    if (ftype >= 2) return false;
+    const fbits = 64 - (insn >> 10 & 0x3f);
+    const double = ftype == 1;
+    const kind = insn >> 16 & 0x1f;
+    switch (kind) {
+        0b00010, 0b00011 => intToScalar(f, k, o, sf, double, kind & 1 == 1, @truncate(insn), fbits),
+        0b11000, 0b11001 => scalarToInt(f, k, o, sf, double, kind & 1 == 1, @truncate(insn >> 5), fbits),
+        else => return false,
+    }
+    return true;
+}
+
+// Estimates and steps.
+
+/// The operands of FRECPS and FRSQRTS as a multiply-add: C = 2 (3), X = -Vn, Y = Vm. FRSQRTS
+/// halves the result (`rsqrt`).
+const StepFma = struct {
+    n: u5,
+    m: u5,
+    rsqrt: bool,
+    double: bool,
+
+    fn load(v: StepFma, f: anytype) void {
+        ld(f, v.n);
+        sop(f, if (v.double) .f64x2_neg else .f32x4_neg);
+        set(f, X);
+        ld(f, v.m);
+        set(f, Y);
+        const l: Lanes = .{ .double = v.double, .bits = 128 };
+        konst(f, l.splat(@as(f64, if (v.rsqrt) 3 else 2)));
+        set(f, C);
+    }
+};
+
+/// Whether a multiply-add's result is halved (FRSQRTS).
+fn halved(prepare: anytype) bool {
+    return @TypeOf(prepare) == StepFma and prepare.rsqrt;
+}
+
+/// FRECPE, FRSQRTE (vector and scalar): the Arm ARM's 8-bit estimates (`fp.recipEstimate`,
+/// `fp.rsqrtEstimate`), which raise nothing, for normal operands with normal results (positive
+/// ones for FRSQRTE); zeros, infinities, NaNs and denormals go to the helper. The table value
+/// for the top fraction bits is computed lane by lane with floats (`estimateCore`).
+fn estimate(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, rsqrt: bool, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    if (l.double) {
+        // e = the biased exponent (with the sign above it for FRSQRTE: negative operands fail).
+        get(f, X);
+        f.w.i32Const(52);
+        sop(f, .i64x2_shr_u);
+        if (!rsqrt) {
+            konst(f, l.splatBits(0x7ff));
+            sop(f, .v128_and);
+        }
+        tee(f, Y);
+        konst(f, 0);
+        sop(f, .i64x2_gt_s);
+        get(f, Y);
+        konst(f, l.splatBits(if (rsqrt) 2047 else 2045));
+        sop(f, .i64x2_lt_s);
+        sop(f, .v128_and);
+        bailUnless(f, l.keep());
+        estimateIndex(f, l, rsqrt);
+        // The index into i32 lanes 0 and 1, the estimate back into the 64-bit lanes.
+        get(f, R);
+        get(f, R);
+        es.op(f.w, .i8x16_shuffle);
+        f.w.bytes(&.{ 0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11 });
+        set(f, R);
+        estimateCore(f, rsqrt);
+        sop(f, .i64x2_extend_low_i32x4_u);
+        konst(f, l.splatBits(0xff));
+        sop(f, .v128_and);
+        f.w.i32Const(44);
+        sop(f, .i64x2_shl);
+        // The exponent: 2045 - e (FRECPE, with the sign), (3068 - e) / 2 (FRSQRTE).
+        konst(f, l.splatBits(if (rsqrt) 3068 else 2045));
+        get(f, Y);
+        sop(f, .i64x2_sub);
+        if (rsqrt) {
+            f.w.i32Const(1);
+            sop(f, .i64x2_shr_u);
+        }
+        f.w.i32Const(52);
+        sop(f, .i64x2_shl);
+        sop(f, .v128_or);
+        if (!rsqrt) {
+            get(f, X);
+            konst(f, l.splatBits(1 << 63));
+            sop(f, .v128_and);
+            sop(f, .v128_or);
+        }
+    } else {
+        get(f, X);
+        f.w.i32Const(23);
+        sop(f, .i32x4_shr_u);
+        if (!rsqrt) {
+            konst(f, l.splatBits(0xff));
+            sop(f, .v128_and);
+        }
+        tee(f, Y);
+        konst(f, l.splatBits(1));
+        sop(f, .i32x4_sub);
+        konst(f, l.splatBits(if (rsqrt) 254 else 252));
+        sop(f, .i32x4_lt_u);
+        bailUnless(f, l.keep());
+        estimateIndex(f, l, rsqrt);
+        estimateCore(f, rsqrt);
+        konst(f, l.splatBits(0xff));
+        sop(f, .v128_and);
+        f.w.i32Const(15);
+        sop(f, .i32x4_shl);
+        // The exponent: 253 - e (FRECPE, with the sign), (380 - e) / 2 (FRSQRTE).
+        konst(f, l.splatBits(if (rsqrt) 380 else 253));
+        get(f, Y);
+        sop(f, .i32x4_sub);
+        if (rsqrt) {
+            f.w.i32Const(1);
+            sop(f, .i32x4_shr_u);
+        }
+        f.w.i32Const(23);
+        sop(f, .i32x4_shl);
+        sop(f, .v128_or);
+        if (!rsqrt) {
+            get(f, X);
+            konst(f, l.splatBits(1 << 31));
+            sop(f, .v128_and);
+            sop(f, .v128_or);
+        }
+    }
+    set(f, R);
+    store(f, R, d, l.keep());
+    end(f, k, o, false);
+}
+
+/// R = the table index of X's lanes (Y: their biased exponents): for FRECPE 256 + the top 8
+/// fraction bits (a), for FRSQRTE `fp.rsqrtTable`'s a' (from 256 + the top 8 bits for an even
+/// exponent, 128 + the top 7 for an odd one): 2 * (a & ~1) + 2, or 2a + 1.
+fn estimateIndex(f: anytype, l: Lanes, rsqrt: bool) void {
+    const shr: Op = if (l.double) .i64x2_shr_u else .i32x4_shr_u;
+    const top: u32 = if (l.double) 44 else 15; // the top 8 of the fraction bits
+    if (!rsqrt) {
+        get(f, X);
+        f.w.i32Const(top);
+        sop(f, shr);
+        konst(f, l.splatBits(0xff));
+        sop(f, .v128_and);
+        konst(f, l.splatBits(0x100));
+        sop(f, .v128_or);
+        set(f, R);
+        return;
+    }
+    // Even exponent: 0x202 | (fraction >> (top - 1)) & 0x1fc.
+    get(f, X);
+    f.w.i32Const(top - 1);
+    sop(f, shr);
+    konst(f, l.splatBits(0x1fc));
+    sop(f, .v128_and);
+    konst(f, l.splatBits(0x202));
+    sop(f, .v128_or);
+    // Odd exponent: 0x101 | (fraction >> top) & 0xfe.
+    get(f, X);
+    f.w.i32Const(top);
+    sop(f, shr);
+    konst(f, l.splatBits(0xfe));
+    sop(f, .v128_and);
+    konst(f, l.splatBits(0x101));
+    sop(f, .v128_or);
+    // Selected by the exponent's lowest bit.
+    get(f, Y);
+    konst(f, l.splatBits(1));
+    sop(f, .v128_and);
+    konst(f, 0);
+    sop(f, if (l.double) .i64x2_eq else .i32x4_eq);
+    sop(f, .v128_bitselect);
+    set(f, R);
+}
+
+/// Pushes the 9-bit estimates (in [256, 512)) for the table indexes in R's i32 lanes (uses T0,
+/// T1):
+/// - FRECPE, `fp.recipTable`: (2^19 / (2a + 1) + 1) / 2. The float quotient (below 1024, so
+///   rounded by less than 2^-14) truncates to the integer one: 2^19 is no multiple of the odd
+///   2a + 1, so the exact quotient is at least 1/1023 from an integer.
+/// - FRSQRTE, `fp.rsqrtTable`: c / 2 with c the least integer with a' * c^2 >= 2^28 (c is in
+///   [513, 1023] for every a' in [257, 1022]): ceil(sqrt(2^28 / a')) in floats, which is off by
+///   at most one, corrected with the integer products (below 2^31).
+fn estimateCore(f: anytype, rsqrt: bool) void {
+    const sl: Lanes = .{ .double = false, .bits = 128 };
+    if (!rsqrt) {
+        konst(f, sl.splat(0x1p19));
+        get(f, R);
+        f.w.i32Const(1);
+        sop(f, .i32x4_shl);
+        konst(f, sl.splatBits(1));
+        sop(f, .i32x4_add);
+        sop(f, .f32x4_convert_i32x4_s);
+        sop(f, .f32x4_div);
+        sop(f, .i32x4_trunc_sat_f32x4_s);
+        konst(f, sl.splatBits(1));
+        sop(f, .i32x4_add);
+        f.w.i32Const(1);
+        sop(f, .i32x4_shr_u);
+        return;
+    }
+    konst(f, sl.splat(0x1p28));
+    get(f, R);
+    sop(f, .f32x4_convert_i32x4_s);
+    sop(f, .f32x4_div);
+    sop(f, .f32x4_sqrt);
+    sop(f, .f32x4_ceil);
+    sop(f, .i32x4_trunc_sat_f32x4_s);
+    set(f, T0); // c0
+    // c = c0 - [a' * (c0 - 1)^2 >= 2^28] + [a' * c0^2 < 2^28] (the masks are -1 where true).
+    get(f, T0);
+    get(f, R);
+    get(f, T0);
+    konst(f, sl.splatBits(1));
+    sop(f, .i32x4_sub);
+    tee(f, T1);
+    get(f, T1);
+    sop(f, .i32x4_mul);
+    sop(f, .i32x4_mul);
+    konst(f, sl.splatBits(1 << 28));
+    sop(f, .i32x4_ge_s);
+    sop(f, .i32x4_add);
+    get(f, R);
+    get(f, T0);
+    get(f, T0);
+    sop(f, .i32x4_mul);
+    sop(f, .i32x4_mul);
+    konst(f, sl.splatBits(1 << 28));
+    sop(f, .i32x4_lt_s);
+    sop(f, .i32x4_sub);
+    f.w.i32Const(1);
+    sop(f, .i32x4_shr_u);
+}
+
+/// FRECPX (scalar): the sign, the exponent inverted (zeros and denormals: the largest normal
+/// exponent minus one), no fraction. Raises nothing; NaNs go to the helper.
+fn recpx(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, d: u5) void {
+    const w: *Writer = f.w;
+    const fbits: u6 = if (l.double) 52 else 23;
+    const emax: u64 = if (l.double) 0x7ff else 0xff;
+    const sign: u64 = @as(u64, 1) << @intCast(l.esize() - 1);
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    // A NaN: the magnitude above infinity's.
+    scalarOf(f, l, X);
+    w.i64Const(sign - 1);
+    w.op(.i64_and);
+    w.i64Const(emax << fbits);
+    w.op(.i64_gt_u);
+    bailIf(f);
+    w.local(.local_get, emit.state_local);
+    scalarOf(f, l, X);
+    w.i64Const(sign);
+    w.op(.i64_and);
+    w.i64Const(emax - 1);
+    scalarOf(f, l, X);
+    w.i64Const(fbits);
+    w.op(.i64_shr_u);
+    w.i64Const(emax);
+    w.op(.i64_xor);
+    w.i64Const(emax);
+    w.op(.i64_and);
+    scalarOf(f, l, X);
+    w.i64Const(emax << fbits);
+    w.op(.i64_and);
+    w.op(.i64_eqz);
+    w.op(.select);
+    w.i64Const(fbits);
+    w.op(.i64_shl);
+    w.op(.i64_or);
+    storeScalar(f, d);
+    end(f, k, o, false);
+}
+
+/// Pushes the low 32 or 64 bits of local i (an i64).
+fn scalarOf(f: anytype, l: Lanes, i: u32) void {
+    get(f, i);
+    es.op(f.w, .i64x2_extract_lane);
+    f.w.byte(0);
+    if (!l.double) {
+        f.w.i64Const(0xffff_ffff);
+        f.w.op(.i64_and);
+    }
+}
+
+// More conversions.
+
+/// FCVTXN, FCVTXN2 (double to single precision, rounding to odd): wasm's rounding to nearest,
+/// moved to the truncation (one down in magnitude where it rounded up) and the lowest bit set
+/// where inexact. Operands outside the normal single precision range go to the helper.
+fn narrowOdd(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool, high: bool, n: u5, d: u5) void {
+    const dl: Lanes = .{ .double = true, .bits = if (scalar) 64 else 128 };
+    const to32 = [16]u8{ 0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11 };
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    absWithin(f, dl, X, 0x1p-126, std.math.floatMax(f32));
+    isZero(f, dl, X);
+    sop(f, .v128_or);
+    bailUnless(f, dl.keep());
+    get(f, X);
+    sop(f, .f32x4_demote_f64x2_zero);
+    tee(f, R);
+    sop(f, .f64x2_promote_low_f32x4);
+    set(f, T4);
+    // T0: inexact; T1: rounded up in magnitude (64-bit masks).
+    get(f, T4);
+    get(f, X);
+    fop(f, dl, .ne);
+    set(f, T0);
+    get(f, T4);
+    fop(f, dl, .abs);
+    get(f, X);
+    fop(f, dl, .abs);
+    sop(f, .f64x2_gt);
+    set(f, T1);
+    // R + (-1 where rounded up), | 1 where inexact, in the 32-bit lanes.
+    get(f, R);
+    get(f, T1);
+    get(f, T1);
+    es.op(f.w, .i8x16_shuffle);
+    f.w.bytes(&to32);
+    sop(f, .i32x4_add);
+    get(f, T0);
+    get(f, T0);
+    es.op(f.w, .i8x16_shuffle);
+    f.w.bytes(&to32);
+    konst(f, es.replicate(1, 32));
+    sop(f, .v128_and);
+    sop(f, .v128_or);
+    set(f, R);
+    if (high) {
+        ld(f, d);
+        get(f, R);
+        es.op(f.w, .i8x16_shuffle);
+        f.w.bytes(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+        set(f, R);
+    }
+    store(f, R, d, if (scalar) es.lowBits(32) else if (high) es.lowBits(128) else es.lowBits(64));
+    get(f, T0);
+    inexact(f, dl.keep());
+    end(f, k, o, false);
+}
+
+/// Pushes the half precision values (in the low 16 bits of the i32 lanes) of the single
+/// precision lanes of X, rounded to nearest; leaves for the helper unless every lane in `keep`
+/// is a zero or rounds to a normal half precision number (2^-14 <= |x| < 65520), and raises IXC
+/// for those that aren't exact. Uses T0, T1.
+fn toHalf(f: anytype, keep: u128) void {
+    const sl: Lanes = .{ .double = false, .bits = 128 };
+    halfRange(f, sl);
+    isZero(f, sl, X);
+    set(f, T1);
+    get(f, T1);
+    sop(f, .v128_or);
+    bailUnless(f, keep);
+    // The magnitude rebiased (2^-14 is 0x0080_0000), rounded at bit 13 to even.
+    get(f, X);
+    konst(f, sl.splatBits(0x7fff_ffff));
+    sop(f, .v128_and);
+    tee(f, T0);
+    konst(f, sl.splatBits(112 << 23));
+    sop(f, .i32x4_sub);
+    tee(f, T0); // r
+    konst(f, sl.splatBits(0xfff));
+    sop(f, .i32x4_add);
+    get(f, T0);
+    f.w.i32Const(13);
+    sop(f, .i32x4_shr_u);
+    konst(f, sl.splatBits(1));
+    sop(f, .v128_and);
+    sop(f, .i32x4_add);
+    f.w.i32Const(13);
+    sop(f, .i32x4_shr_u);
+    get(f, T1);
+    sop(f, .v128_andnot); // zeros: no magnitude
+    get(f, X);
+    f.w.i32Const(16);
+    sop(f, .i32x4_shr_u);
+    konst(f, sl.splatBits(0x8000));
+    sop(f, .v128_and);
+    sop(f, .v128_or);
+    // Inexact: fraction bits below the half's (zeros have none).
+    get(f, X);
+    konst(f, sl.splatBits(0x1fff));
+    sop(f, .v128_and);
+    konst(f, 0);
+    sop(f, .i32x4_ne);
+    inexact(f, keep);
+}
+
+/// Pushes 2^-14 <= |X| < 65520: what rounds to a normal half precision number.
+fn halfRange(f: anytype, l: Lanes) void {
+    get(f, X);
+    fop(f, l, .abs);
+    konst(f, l.splat(0x1p-14));
+    fop(f, l, .ge);
+    get(f, X);
+    fop(f, l, .abs);
+    konst(f, l.splat(65520));
+    fop(f, l, .lt);
+    sop(f, .v128_and);
+}
+
+/// Pushes the single precision values of the half precision ones in the low 16 bits of X's
+/// i32 lanes (exact; the half's magnitude in the single's low bits, times 2^112, denormals
+/// included); leaves for the helper if a lane in `keep` is a NaN.
+fn fromHalf(f: anytype, keep: u128) void {
+    const sl: Lanes = .{ .double = false, .bits = 128 };
+    get(f, X);
+    konst(f, sl.splatBits(0x7fff));
+    sop(f, .v128_and);
+    tee(f, T0);
+    konst(f, sl.splatBits(0x7c00));
+    sop(f, .i32x4_gt_u);
+    sop(f, .v128_not);
+    bailUnless(f, keep);
+    konst(f, sl.splatBits(0x7f80_0000));
+    get(f, T0);
+    f.w.i32Const(13);
+    sop(f, .i32x4_shl);
+    konst(f, sl.splat(0x1p112));
+    fop(f, sl, .mul);
+    get(f, T0);
+    konst(f, sl.splatBits(0x7c00));
+    sop(f, .i32x4_eq);
+    sop(f, .v128_bitselect);
+    get(f, X);
+    konst(f, sl.splatBits(0x8000));
+    sop(f, .v128_and);
+    f.w.i32Const(16);
+    sop(f, .i32x4_shl);
+    sop(f, .v128_or);
+}
+
+/// FCVTN, FCVTN2 (single to half precision): into the lower half (the upper one cleared) or the
+/// upper half (the lower one kept).
+fn singleToHalf(f: anytype, k: ir.Ref, o: ir.Simd, high: bool, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    toHalf(f, es.lowBits(128));
+    ld(f, d);
+    es.op(f.w, .i8x16_shuffle);
+    f.w.bytes(&es.narrowLanes(high, 1));
+    set(f, R);
+    store(f, R, d, if (high) es.lowBits(128) else es.lowBits(64));
+    end(f, k, o, false);
+}
+
+/// FCVTL, FCVTL2 (half to single precision) of the lower (upper) half.
+fn halfToSingle(f: anytype, k: ir.Ref, o: ir.Simd, high: bool, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    sop(f, if (high) .i32x4_extend_high_i16x8_u else .i32x4_extend_low_i16x8_u);
+    set(f, X);
+    fromHalf(f, es.lowBits(128));
+    set(f, R);
+    store(f, R, d, es.lowBits(128));
+    end(f, k, o, false);
+}
+
+/// FCVT Hd, Sn and FCVT Hd, Dn.
+fn scalarToHalf(f: anytype, k: ir.Ref, o: ir.Simd, from_double: bool, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    if (!from_double) {
+        toHalf(f, es.lowBits(32));
+    } else {
+        // In the 64-bit lanes, rounded at bit 42.
+        const dl: Lanes = .{ .double = true, .bits = 64 };
+        halfRange(f, dl);
+        isZero(f, dl, X);
+        set(f, T1);
+        get(f, T1);
+        sop(f, .v128_or);
+        bailUnless(f, dl.keep());
+        get(f, X);
+        konst(f, dl.splatBits(std.math.maxInt(u63)));
+        sop(f, .v128_and);
+        konst(f, dl.splatBits((1023 - 15) << 52));
+        sop(f, .i64x2_sub);
+        tee(f, T0);
+        konst(f, dl.splatBits((1 << 41) - 1));
+        sop(f, .i64x2_add);
+        get(f, T0);
+        f.w.i32Const(42);
+        sop(f, .i64x2_shr_u);
+        konst(f, dl.splatBits(1));
+        sop(f, .v128_and);
+        sop(f, .i64x2_add);
+        f.w.i32Const(42);
+        sop(f, .i64x2_shr_u);
+        get(f, T1);
+        sop(f, .v128_andnot);
+        get(f, X);
+        f.w.i32Const(48);
+        sop(f, .i64x2_shr_u);
+        konst(f, dl.splatBits(0x8000));
+        sop(f, .v128_and);
+        sop(f, .v128_or);
+        get(f, X);
+        konst(f, dl.splatBits((1 << 42) - 1));
+        sop(f, .v128_and);
+        konst(f, 0);
+        sop(f, .i64x2_ne);
+        inexact(f, dl.keep());
+    }
+    set(f, R);
+    store(f, R, d, es.lowBits(16));
+    end(f, k, o, false);
+}
+
+/// FCVT Sd, Hn and FCVT Dd, Hn.
+fn halfToScalar(f: anytype, k: ir.Ref, o: ir.Simd, to_double: bool, n: u5, d: u5) void {
+    begin(f, false, true);
+    ld(f, n);
+    set(f, X);
+    fromHalf(f, es.lowBits(32));
+    if (to_double) sop(f, .f64x2_promote_low_f32x4);
+    set(f, R);
+    store(f, R, d, es.lowBits(if (to_double) 64 else 32));
+    end(f, k, o, false);
+}
+
+/// FCCMP, FCCMPE: NZCV of Vn against Vm if the condition holds, else the immediate's. NaN
+/// operands go to the helper.
+fn fccmp(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, n: u5, m: u5) void {
+    const w: *Writer = f.w;
+    const insn = o.insn;
+    begin(f, true, true);
+    ld(f, n);
+    set(f, X);
+    ld(f, m);
+    set(f, Y);
+    notNaN(f, l, X);
+    notNaN(f, l, Y);
+    sop(f, .v128_and);
+    lane0(f, l);
+    w.op(.i64_eqz);
+    bailIf(f);
+    for ([_]struct { FOp, u64 }{ .{ .lt, 0x8000_0000 }, .{ .eq, 0x6000_0000 }, .{ .gt, 0x2000_0000 } }, 0..) |c, i| {
+        get(f, X);
+        get(f, Y);
+        fop(f, l, c[0]);
+        lane0(f, l);
+        w.i64Const(c[1]);
+        w.op(.i64_and);
+        if (i != 0) w.op(.i64_or);
+    }
+    w.i64Const(@as(u64, insn & 0xf) << 28);
+    f.condition(o.a, @enumFromInt(insn >> 12 & 0xf));
+    w.i64Const(0);
+    w.op(.i64_ne);
+    w.op(.select);
     end(f, k, o, true);
 }
 
@@ -1765,6 +2516,48 @@ test "inlining covers the common FP instructions" {
         0x1e61_4020, // fneg d0, d1
         0x1e22_8820, // fnmul s0, s1, s2
         0x1e62_6820, // fmaxnm d0, d1, d2
+        0x1e7f_1404, // fccmp d0, d31, #4, ne
+        0x1e22_a430, // fccmpe s1, s2, #0, ge
+        0x4ea1_d820, // frecpe v0.4s, v1.4s
+        0x4ee1_d820, // frecpe v0.2d, v1.2d
+        0x5ea1_d820, // frecpe s0, s1
+        0x5ee1_d820, // frecpe d0, d1
+        0x6ea1_d820, // frsqrte v0.4s, v1.4s
+        0x2ea1_d820, // frsqrte v0.2s, v1.2s
+        0x6ee1_d820, // frsqrte v0.2d, v1.2d
+        0x7ee1_d820, // frsqrte d0, d1
+        0x4e22_fc20, // frecps v0.4s, v1.4s, v2.4s
+        0x5e62_fc20, // frecps d0, d1, d2
+        0x4ee2_fc20, // frsqrts v0.2d, v1.2d, v2.2d
+        0x5ea2_fc20, // frsqrts s0, s1, s2
+        0x5ea1_f820, // frecpx s0, s1
+        0x5ee1_f820, // frecpx d0, d1
+        0x4f30_e420, // scvtf v0.4s, v1.4s, #16
+        0x6f40_e420, // ucvtf v0.2d, v1.2d, #64
+        0x4f3f_fc20, // fcvtzs v0.4s, v1.4s, #1
+        0x6f60_fc20, // fcvtzu v0.2d, v1.2d, #32
+        0x5f20_e420, // scvtf s0, s1, #32
+        0x5f79_fc20, // fcvtzs d0, d1, #7
+        0x1e42_c000, // scvtf d0, w0, #16
+        0x9e03_0000, // ucvtf s0, x0, #64
+        0x1e18_e020, // fcvtzs w0, s1, #8
+        0x9e59_0420, // fcvtzu x0, d1, #63
+        0x1e23_c020, // fcvt h0, s1
+        0x1e63_c020, // fcvt h0, d1
+        0x1ee2_4020, // fcvt s0, h1
+        0x1ee2_c020, // fcvt d0, h1
+        0x0e21_7820, // fcvtl v0.4s, v1.4h
+        0x4e21_7820, // fcvtl2 v0.4s, v1.8h
+        0x0e21_6820, // fcvtn v0.4h, v1.4s
+        0x4e21_6820, // fcvtn2 v0.8h, v1.4s
+        0x2e61_6820, // fcvtxn v0.2s, v1.2d
+        0x6e61_6820, // fcvtxn2 v0.4s, v1.2d
+        0x7e61_6820, // fcvtxn s0, d1
+        0x7e30_f820, // fmaxp s0, v1.2s
+        0x7ef0_c820, // fminnmp d0, v1.2d
+        0x6e22_f420, // fmaxp v0.4s, v1.4s, v2.4s
+        0x6ee2_f420, // fminp v0.2d, v1.2d, v2.2d
+        0x2e22_c420, // fmaxnmp v0.2s, v1.2s, v2.2s
     };
     for (insns) |insn| {
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
@@ -1842,4 +2635,114 @@ test "the emulated double precision multiply-add is the architecture's" {
         if (got[1]) inexact_seen += 1;
     }
     try std.testing.expect(checked > 200_000 and inexact_seen > 100_000 and checked - inexact_seen > 1000);
+}
+
+/// The estimates of `estimate` on one lane, as the inline code computes them (f32 arithmetic
+/// on the index), or null where it takes the helper.
+fn estimateModel(comptime T: type, x: T, rsqrt: bool) ?T {
+    const double = T == u64;
+    const fbits: u6 = if (double) 52 else 23;
+    const e: u64 = if (rsqrt) x >> fbits else x >> fbits & (if (double) 0x7ff else 0xff);
+    const limit: u64 = if (double) (if (rsqrt) 2046 else 2044) else if (rsqrt) 254 else 252;
+    if (e < 1 or e > limit) return null;
+    const top: u6 = fbits - 8;
+    const a: u32 = if (!rsqrt)
+        @intCast(0x100 | (x >> top & 0xff))
+    else if (e & 1 == 0)
+        @intCast(0x202 | (x >> (top - 1) & 0x1fc))
+    else
+        @intCast(0x101 | (x >> top & 0xfe));
+    var est: u32 = undefined;
+    if (!rsqrt) {
+        const q: f32 = 0x1p19 / @as(f32, @floatFromInt(2 * a + 1));
+        est = (@as(u32, @intFromFloat(q)) + 1) >> 1;
+    } else {
+        const c0: i32 = @intFromFloat(@ceil(@sqrt(@as(f32, 0x1p28) / @as(f32, @floatFromInt(a)))));
+        const ai: i32 = @intCast(a);
+        var c = c0;
+        if (ai * (c0 - 1) * (c0 - 1) >= 1 << 28) c -= 1;
+        if (ai * c0 * c0 < 1 << 28) c += 1;
+        est = @intCast(c >> 1);
+    }
+    const bias: u64 = if (double) 1023 else 127;
+    const exp: u64 = if (rsqrt) (3 * bias - 1 - e) >> 1 else 2 * bias - 1 - e;
+    const sign: T = if (rsqrt) 0 else x & @as(T, 1) << (@bitSizeOf(T) - 1);
+    return sign | @as(T, @intCast(exp)) << fbits | @as(T, est & 0xff) << top;
+}
+
+test "the inline estimates are the Arm ARM's" {
+    var prng: std.Random.DefaultPrng = .init(0xe57);
+    const r = prng.random();
+    inline for (.{ u32, u64 }) |T| {
+        const fbits = if (T == u64) 52 else 23;
+        const emax = if (T == u64) 0x7ff else 0xff;
+        for ([_]bool{ false, true }) |rsqrt| {
+            var inline_cases: u32 = 0;
+            // Every 9-bit table index (the top fraction bits with the exponent's parity), at
+            // every exponent (and random ones in double precision), both signs, random low bits.
+            for (0..512) |top9| {
+                for (0..emax + 1) |e_in| {
+                    const e: T = if (T == u64 and e_in > 40 and e_in < emax - 40) r.intRangeAtMost(T, 1, emax - 1) else @intCast(e_in);
+                    if (T == u64 and e_in > 80 and e_in < emax - 40) continue;
+                    const frac: T = @as(T, @intCast(top9 & 0xff)) << (fbits - 8) | (r.int(T) & ((@as(T, 1) << (fbits - 8)) - 1));
+                    const x: T = @as(T, r.int(u1)) << (@bitSizeOf(T) - 1) | (e & ~@as(T, 1) | @as(T, @intCast(top9 >> 8))) << fbits | frac;
+                    var env: fp.Env = .{ .fpcr = 0 };
+                    const want = if (rsqrt) fp.rsqrtEstimate(T, x, &env) else fp.recipEstimate(T, x, &env);
+                    if (estimateModel(T, x, rsqrt)) |got| {
+                        errdefer std.debug.print("{x} rsqrt={}: {x}, want {x}\n", .{ x, rsqrt, got, want });
+                        try std.testing.expectEqual(want, got);
+                        try std.testing.expectEqual(@as(u32, 0), env.flags);
+                        inline_cases += 1;
+                    }
+                }
+            }
+            try std.testing.expect(inline_cases > 20_000);
+        }
+    }
+}
+
+/// `toHalf` and `fromHalf` on one lane, or null where the inline code takes the helper.
+fn toHalfModel(x: u32) ?struct { u16, bool } {
+    const v: f32 = @bitCast(x);
+    if (v != 0 and !(@abs(v) >= 0x1p-14 and @abs(v) < 65520)) return null;
+    if (v == 0) return .{ @intCast(x >> 16 & 0x8000), false };
+    const r = (x & 0x7fff_ffff) -% (112 << 23);
+    const h = (r +% 0xfff +% (r >> 13 & 1)) >> 13;
+    return .{ @intCast(h | (x >> 16 & 0x8000)), x & 0x1fff != 0 };
+}
+
+fn fromHalfModel(h: u16) ?u32 {
+    const mag: u32 = h & 0x7fff;
+    if (mag > 0x7c00) return null;
+    const v: u32 = if (mag == 0x7c00) 0x7f80_0000 else @bitCast(@as(f32, @bitCast(mag << 13)) * 0x1p112);
+    return v | @as(u32, h & 0x8000) << 16;
+}
+
+test "the inline half precision conversions are the Arm ARM's" {
+    for (0..1 << 16) |i| {
+        const h: u16 = @intCast(i);
+        var env: fp.Env = .{ .fpcr = 0 };
+        const want = fp.convert(u32, u16, h, &env, .tie_even);
+        const got = fromHalfModel(h) orelse continue;
+        try std.testing.expectEqual(want, got);
+        try std.testing.expectEqual(@as(u32, 0), env.flags);
+    }
+    // Every half precision value and the singles around it and halfway to the next one.
+    var checked: u32 = 0;
+    for (0..1 << 16) |i| {
+        const h: u16 = @intCast(i);
+        var env0: fp.Env = .{ .fpcr = 0 };
+        const base = fp.convert(u32, u16, h, &env0, .tie_even);
+        for ([_]u32{ 0, 1, 0xfff, 0x1000, 0x1001, 0x1fff, 0x2000 }) |delta| for ([_]bool{ false, true }) |down| {
+            const x = if (down) base -% delta else base +% delta;
+            var env: fp.Env = .{ .fpcr = 0 };
+            const want = fp.convert(u16, u32, x, &env, .tie_even);
+            const got = toHalfModel(x) orelse continue;
+            errdefer std.debug.print("{x}: {x} {}, want {x} {x}\n", .{ x, got[0], got[1], want, env.flags });
+            try std.testing.expectEqual(want, got[0]);
+            try std.testing.expectEqual(@as(u32, if (got[1]) fp.ixc else 0), env.flags);
+            checked += 1;
+        };
+    }
+    try std.testing.expect(checked > 500_000);
 }

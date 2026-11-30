@@ -49,10 +49,11 @@
 //!   `state.v`, so `state.v` is exact at every exit, slow exit, link and helper call. After a
 //!   helper call the locals of the registers it may write (a64/simd.zig `writes`) are loaded
 //!   again.
-//! - FPCR's fast-path bits (round to nearest, no flush to zero) are read into a local at the
-//!   start, and again after the helper performs an MSR or MRS of FPCR or FPSR. The FPSR flags
-//!   the inline code raises (IXC, QC) are or'ed into v128 accumulators (any lane set raises the
-//!   flag) and folded into `state.fpsr` before such a helper call and in the epilogue.
+//! - FPCR's fast-path bits (round to nearest, no flush to zero, IEEE half precision) are read
+//!   into a local at the start, and again after the helper performs an MSR or MRS of FPCR or
+//!   FPSR. The FPSR flags the inline code raises (IXC, QC) are or'ed into v128 accumulators
+//!   (any lane set raises the flag) and folded into `state.fpsr` before such a helper call and
+//!   in the epilogue.
 //! - Within a block, values are wasm locals by IR index. Register reads that the block does not
 //!   overwrite later are used in place, and a register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
@@ -501,8 +502,8 @@ const state_v = @offsetOf(State, "v");
 const state_fpcr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpcr));
 const state_fpsr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpsr));
 /// FPCR bits that must be clear for the inline FP's fast path: RMode and FZ
-/// (cpu/fp_fast.zig `applies`).
-const fpcr_slow: u64 = fp.fpcr_fz | 3 << fp.fpcr_rmode_shift;
+/// (cpu/fp_fast.zig `applies`), and AHP (the inline half precision conversions are IEEE's).
+const fpcr_slow: u64 = fp.fpcr_ahp | fp.fpcr_fz | 3 << fp.fpcr_rmode_shift;
 const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
 const Fn = struct {

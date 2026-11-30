@@ -370,10 +370,14 @@ const Program = struct {
 pub fn emitOp(f: anytype, k: ir.Ref, o: ir.Simd) void {
     // Inline code is larger than a call (up to `max_inline_bytes` an instruction): only in the
     // first half of the module's buffer, so that a region of FP code still fits.
-    if (simd.isDataProcessing(o.insn) and f.w.len + max_inline_bytes < f.w.buf.len / 2) {
-        if (emit_fp.emitInline(f, k, o)) return;
-        if (integer(f, k, o)) return;
-        if (programOf(o.insn)) |p| return run(f, k, o, &p);
+    if (f.w.len + max_inline_bytes < f.w.buf.len / 2) {
+        if (simd.isDataProcessing(o.insn)) {
+            if (emit_fp.emitInline(f, k, o)) return;
+            if (integer(f, k, o)) return;
+            if (programOf(o.insn)) |p| return run(f, k, o, &p);
+        } else if (simd.isLoadStore(o.insn)) {
+            return structure(f, k, o);
+        }
     }
     f.helper(o);
     f.result(k);
@@ -451,6 +455,11 @@ const so = 3;
 /// scalar, 16 and 32 bits), MUL, MLA, MLS (8 bits). False (nothing emitted) for others.
 fn integer(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     const insn = o.insn;
+    // PMULL, PMULL2 (8 bits): three different, opcode 1110.
+    if (insn & 0xbf20_fc00 == 0x0e20_e000 and insn >> 22 & 3 == 0) {
+        polyMulLong(f, k, insn);
+        return true;
+    }
     // Three same, vector (bit 28 clear) or scalar (bits 28 and 30 set).
     if (insn >> 31 != 0 or insn >> 24 & 0x1f != 0b01110 and insn >> 24 & 0x1f != 0b11110) return false;
     if (insn >> 21 & 1 != 1 or insn >> 10 & 1 != 1) return false;
@@ -473,10 +482,18 @@ fn integer(f: anytype, k: ir.Ref, o: ir.Simd) bool {
             if (size == 0 or size == 3) return false;
             doublingMul(f, u, size, n, m);
         },
+        0b01000 => {
+            if (scalar and size != 3 or !scalar and size == 3 and !q) return false;
+            shiftByRegister(f, k, u, size, if (scalar) 1 else (if (q) @as(u32, 16) else 8) >> size, keep, n, m, d);
+            return true;
+        },
         0b10011, 0b10010 => {
             if (scalar or size != 0) return false;
             const is_mul = insn >> 11 & 0x1f == 0b10011;
-            if (is_mul and u) return false; // PMUL
+            if (is_mul and u) {
+                polyMul(f, k, keep, n, m, d);
+                return true;
+            }
             const w: *Writer = f.w;
             w.local(.local_get, emit.state_local);
             if (!is_mul) f.getV(d);
@@ -519,6 +536,264 @@ fn integer(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     f.raise(.qc);
     f.noResult(k);
     return true;
+}
+
+/// SSHL, USHL (vector, and scalar on D): each lane of Vn shifted by the signed low byte of
+/// Vm's lane, left if positive, else right (arithmetic for SSHL); shifts of the element size
+/// and more give 0 (all sign bits for SSHL right). Wasm has no shifts by lane, so lane by lane
+/// in scalar code (i32 lanes for 8 to 32 bits, i64 for 64).
+fn shiftByRegister(f: anytype, k: ir.Ref, unsigned: bool, size: u2, lanes: u32, keep: u128, n: u5, m: u5, d: u5) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const y = f.vlocal(sy);
+    const wide = size == 3;
+    const T: struct { shl: emit.Op, shr_s: emit.Op, shr_u: emit.Op, sub: emit.Op, lt_u: emit.Op, ge_s: emit.Op } = if (wide)
+        .{ .shl = .i64_shl, .shr_s = .i64_shr_s, .shr_u = .i64_shr_u, .sub = .i64_sub, .lt_u = .i64_lt_u, .ge_s = .i64_ge_s }
+    else
+        .{ .shl = .i32_shl, .shr_s = .i32_shr_s, .shr_u = .i32_shr_u, .sub = .i32_sub, .lt_u = .i32_lt_u, .ge_s = .i32_ge_s };
+    const bits: u32 = if (wide) 64 else 32;
+    const eb = @as(u32, 1) << size;
+    const extract: Op = if (unsigned) extract_u[size] else switch (size) {
+        0 => .i8x16_extract_lane_s,
+        1 => .i16x8_extract_lane_s,
+        2 => .i32x4_extract_lane,
+        3 => .i64x2_extract_lane,
+    };
+    f.getV(n);
+    w.local(.local_set, x);
+    f.getV(m);
+    w.local(.local_set, y);
+    w.local(.local_get, emit.state_local);
+    w.local(.local_get, x);
+    for (0..lanes) |i| {
+        const lane_x = struct {
+            fn push(wr: *Writer, l: u32, e: Op, j: usize) void {
+                wr.local(.local_get, l);
+                op(wr, e);
+                wr.byte(@intCast(j));
+            }
+        };
+        // The shift: the signed byte at the bottom of Vm's lane.
+        const pushShift = struct {
+            fn push(wr: *Writer, l: u32, at: u32, is_wide: bool) void {
+                wr.local(.local_get, l);
+                op(wr, .i8x16_extract_lane_s);
+                wr.byte(@intCast(at));
+                if (is_wide) wr.op(.i64_extend_i32_s);
+            }
+        };
+        const at: u32 = @intCast(i * eb);
+        // Left: x << sh, or 0 if sh >= the operation's width (and negative: chosen below).
+        lane_x.push(w, x, extract, i);
+        pushShift.push(w, y, at, wide);
+        w.op(T.shl);
+        if (wide) w.i64Const(0) else w.i32Const(0);
+        pushShift.push(w, y, at, wide);
+        if (wide) w.i64Const(bits) else w.i32Const(bits);
+        w.op(T.lt_u);
+        w.op(.select);
+        // Right by r = -sh: x >> r, or for r >= the width 0 (USHL) or x >> (width - 1) (SSHL).
+        lane_x.push(w, x, extract, i);
+        if (unsigned) {
+            if (wide) w.i64Const(0) else w.i32Const(0);
+            pushShift.push(w, y, at, wide);
+            w.op(T.sub);
+            w.op(T.shr_u);
+            if (wide) w.i64Const(0) else w.i32Const(0);
+        } else {
+            if (wide) w.i64Const(0) else w.i32Const(0);
+            pushShift.push(w, y, at, wide);
+            w.op(T.sub);
+            if (wide) w.i64Const(bits - 1) else w.i32Const(bits - 1);
+        }
+        if (wide) w.i64Const(0) else w.i32Const(0);
+        pushShift.push(w, y, at, wide);
+        w.op(T.sub);
+        if (wide) w.i64Const(bits) else w.i32Const(bits);
+        w.op(T.lt_u);
+        w.op(.select);
+        if (!unsigned) w.op(T.shr_s);
+        // Left if sh >= 0.
+        pushShift.push(w, y, at, wide);
+        if (wide) w.i64Const(0) else w.i32Const(0);
+        w.op(T.ge_s);
+        w.op(.select);
+        op(w, replace[size]);
+        w.byte(@intCast(i));
+    }
+    if (keep != all) {
+        constant(w, keep);
+        op(w, .v128_and);
+    }
+    f.storeV(d);
+    f.noResult(k);
+}
+
+/// PMUL (8 bits): the carry-less products' low bytes, as the exclusive or of Vn << i over the
+/// bits i set in Vm.
+fn polyMul(f: anytype, k: ir.Ref, keep: u128, n: u5, m: u5, d: u5) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const y = f.vlocal(sy);
+    f.getV(n);
+    w.local(.local_set, x);
+    f.getV(m);
+    w.local(.local_set, y);
+    w.local(.local_get, emit.state_local);
+    for (0..8) |i| {
+        // (x << i) & (all ones where bit i of y is set).
+        w.local(.local_get, x);
+        w.i32Const(@intCast(i));
+        op(w, .i8x16_shl);
+        w.local(.local_get, y);
+        w.i32Const(@intCast(7 - i));
+        op(w, .i8x16_shl);
+        w.i32Const(7);
+        op(w, .i8x16_shr_s);
+        op(w, .v128_and);
+        if (i != 0) op(w, .v128_xor);
+    }
+    if (keep != all) {
+        constant(w, keep);
+        op(w, .v128_and);
+    }
+    f.storeV(d);
+    f.noResult(k);
+}
+
+/// PMULL, PMULL2 (8 bits): the 16-bit carry-less products of the lower (or upper) halves'
+/// bytes.
+fn polyMulLong(f: anytype, k: ir.Ref, insn: u32) void {
+    const w: *Writer = f.w;
+    const q = insn >> 30 & 1 == 1;
+    const x = f.vlocal(sx);
+    const y = f.vlocal(sy);
+    const widen: Op = if (q) .i16x8_extend_high_i8x16_u else .i16x8_extend_low_i8x16_u;
+    f.getV(@as(u5, @truncate(insn >> 5)));
+    op(w, widen);
+    w.local(.local_set, x);
+    f.getV(@as(u5, @truncate(insn >> 16)));
+    op(w, widen);
+    w.local(.local_set, y);
+    w.local(.local_get, emit.state_local);
+    for (0..8) |i| {
+        w.local(.local_get, x);
+        w.i32Const(@intCast(i));
+        op(w, .i16x8_shl);
+        w.local(.local_get, y);
+        w.i32Const(@intCast(15 - i));
+        op(w, .i16x8_shl);
+        w.i32Const(15);
+        op(w, .i16x8_shr_s);
+        op(w, .v128_and);
+        if (i != 0) op(w, .v128_xor);
+    }
+    f.storeV(@as(u5, @truncate(insn)));
+    f.noResult(k);
+}
+
+/// The register part of LD1–LD4 and ST1–ST4 (as a64/simd.zig `structure`): inserting a loaded
+/// element (or replicating it), extracting one to store, or (de)interleaving the structures
+/// between their registers and the scratch registers V32–V35 by byte shuffles.
+fn structure(f: anytype, k: ir.Ref, o: ir.Simd) void {
+    const w: *Writer = f.w;
+    const st = simd.Structure.of(o.insn) catch unreachable;
+    if (st.single) {
+        const t: u5 = @intCast((st.rt + o.aux) % 32);
+        const size: u2 = @intCast(std.math.log2_int(u32, st.ebytes));
+        if (!st.load) {
+            f.getV(t);
+            op(w, extract_u[size]);
+            w.byte(@intCast(st.index));
+            if (size != 3) w.op(.i64_extend_i32_u);
+            return f.result(k);
+        }
+        w.local(.local_get, emit.state_local);
+        if (st.replicate) {
+            f.push(o.a);
+            if (size != 3) w.op(.i32_wrap_i64);
+            op(w, splat[size]);
+            if (st.bits == 64) {
+                constant(w, low64);
+                op(w, .v128_and);
+            }
+        } else {
+            f.getV(t);
+            f.push(o.a);
+            if (size != 3) w.op(.i32_wrap_i64);
+            op(w, replace[size]);
+            w.byte(@intCast(st.index));
+        }
+        f.storeV(t);
+        return f.noResult(k);
+    }
+    // Element e of register r is memory element e * selem + r, which the scratch registers
+    // hold in order (`per` elements of `bits` each).
+    const eb = st.ebytes;
+    const per = st.bits / 8 / eb;
+    var srcs: [4]u8 = undefined;
+    var dsts: [4]u8 = undefined;
+    for (0..st.selem) |j| {
+        const reg: u8 = @intCast((st.rt + j) % 32);
+        const scr: u8 = @intCast(simd.scratch + j);
+        srcs[j] = if (st.load) scr else reg;
+        dsts[j] = if (st.load) reg else scr;
+    }
+    // The local copies of the sources (all are read before any is written).
+    for (0..st.selem) |j| {
+        f.getV(srcs[j]);
+        w.local(.local_set, f.vlocal(@intCast(j)));
+    }
+    for (0..st.selem) |r| {
+        // For each byte of the destination: the source register and its byte.
+        var from: [16]?struct { reg: u8, byte: u8 } = @splat(null);
+        for (0..per) |e| for (0..eb) |b| {
+            const out_byte = e * eb + b;
+            if (st.load) {
+                const mem = e * st.selem + r;
+                from[out_byte] = .{ .reg = @intCast(mem / per), .byte = @intCast((mem % per) * eb + b) };
+            }
+        };
+        if (!st.load) {
+            // Scratch register r holds memory elements r * per ...: element j of register j %
+            // selem, element j / selem.
+            for (0..per) |e| for (0..eb) |b| {
+                const mem = r * per + e;
+                from[e * eb + b] = .{ .reg = @intCast(mem % st.selem), .byte = @intCast((mem / st.selem) * eb + b) };
+            };
+        }
+        w.local(.local_get, emit.state_local);
+        // Two sources per shuffle: (0, 1) then (2, 3), then one shuffle of the two results.
+        var used: [2]bool = .{ false, false };
+        for (from) |x| if (x) |v| {
+            used[v.reg / 2] = true;
+        };
+        var pair_lanes: [2][16]u8 = @splat(@splat(0));
+        for (from, 0..) |x, i| if (x) |v| {
+            pair_lanes[v.reg / 2][i] = v.byte + if (v.reg % 2 == 1) @as(u8, 16) else 0;
+        };
+        var pushed: u32 = 0;
+        for (0..2) |pair| {
+            if (!used[pair]) continue;
+            w.local(.local_get, f.vlocal(@intCast(2 * pair)));
+            w.local(.local_get, f.vlocal(@intCast(if (2 * pair + 1 < st.selem) 2 * pair + 1 else 2 * pair)));
+            op(w, .i8x16_shuffle);
+            w.bytes(&pair_lanes[pair]);
+            pushed += 1;
+        }
+        if (pushed == 2) {
+            var lanes: [16]u8 = undefined;
+            for (&lanes, from, 0..) |*l, x, i| l.* = @intCast(if (x != null and x.?.reg >= 2) 16 + i else i);
+            op(w, .i8x16_shuffle);
+            w.bytes(&lanes);
+        }
+        if (st.bits == 64) {
+            constant(w, low64);
+            op(w, .v128_and);
+        }
+        f.storeV(dsts[r]);
+    }
+    f.noResult(k);
 }
 
 /// so = Vn +/- Vm saturated, sw = the lanes that saturated.
@@ -1078,13 +1353,17 @@ fn scalarCopy(insn: u32) ?Program {
     return p;
 }
 
-/// MUL, MLA, MLS (by element; 16 and 32 bits).
+/// MUL, MLA, MLS, SMULL, UMULL, SMLAL, UMLAL, SMLSL, UMLSL (by element; 16 and 32 bits, the
+/// long forms on the lower or, for the "2" forms, the upper half of Vn).
 fn indexed(insn: u32, q: bool, u: bool, size: u2, n: u5, d: u5) ?Program {
     const opcode = insn >> 12 & 0xf;
-    const kind: enum { mul, mla, mls } = switch (@as(u32, @intFromBool(u)) << 4 | opcode) {
+    const kind: enum { mul, mla, mls, mull, mlal, mlsl } = switch (@as(u32, @intFromBool(u)) << 4 | opcode) {
         0b0_1000 => .mul,
         0b1_0000 => .mla,
         0b1_0100 => .mls,
+        0b0_1010, 0b1_1010 => .mull,
+        0b0_0010, 0b1_0010 => .mlal,
+        0b0_0110, 0b1_0110 => .mlsl,
         else => return null,
     };
     const h = insn >> 11 & 1;
@@ -1102,17 +1381,22 @@ fn indexed(insn: u32, q: bool, u: bool, size: u2, n: u5, d: u5) ?Program {
     const eb = @as(u32, 1) << size;
     var lanes: [16]u8 = undefined;
     for (&lanes, 0..) |*x, k| x.* = @intCast(index * eb + k % eb);
-    var p: Program = .init(keepOf(q));
-    if (kind != .mul) p.reg(d);
+    const long = kind == .mull or kind == .mlal or kind == .mlsl;
+    var p: Program = .init(if (long) all else keepOf(q));
+    if (kind != .mul and kind != .mull) p.reg(d);
     p.reg(n);
     p.reg(@intCast(rm));
     p.reg(@intCast(rm));
     p.shuffle(lanes);
-    p.op(mul[size].?);
+    if (long) {
+        p.op((if (q) (if (u) extmul_high_u else extmul_high_s) else if (u) extmul_low_u else extmul_low_s)[size]);
+    } else p.op(mul[size].?);
     switch (kind) {
-        .mul => {},
+        .mul, .mull => {},
         .mla => p.op(add[size].?),
         .mls => p.op(sub[size].?),
+        .mlal => p.op(add[@as(u3, size) + 1].?),
+        .mlsl => p.op(sub[@as(u3, size) + 1].?),
     }
     return p;
 }
@@ -1313,13 +1597,41 @@ test "inlining covers the common vector instructions" {
         0x6ea2_b420, // sqrdmulh v0.4s, v1.4s, v2.4s
         0x4e22_9c20, // mul v0.16b, v1.16b, v2.16b
         0x4e22_9420, // mla v0.16b, v1.16b, v2.16b
+        0x2f83_2135, // umlal v21.2d, v9.2s, v3.s[0]
+        0x4f72_a820, // smull2 v0.4s, v1.8h, v2.h[7]
+        0x2f6f_6020, // umlsl v0.4s, v1.4h, v15.h[2]
+        0x4fbf_2820, // smlal2 v0.2d, v1.4s, v31.s[3]
+        0x6ebd_47fd, // ushl v29.4s, v31.4s, v29.4s
+        0x4e22_4420, // sshl v0.16b, v1.16b, v2.16b
+        0x6e62_4420, // ushl v0.8h, v1.8h, v2.8h
+        0x4ee2_4420, // sshl v0.2d, v1.2d, v2.2d
+        0x7ee2_4420, // ushl d0, d1, d2
+        0x0ea2_4420, // sshl v0.2s, v1.2s, v2.2s
+        0x6e22_9c20, // pmul v0.16b, v1.16b, v2.16b
+        0x0e22_e020, // pmull v0.8h, v1.8b, v2.8b
+        0x4e22_e020, // pmull2 v0.8h, v1.16b, v2.16b
     }) |insn| {
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
         _ = try simd.classify(insn);
         try std.testing.expect(inlined(insn));
     }
-    // Not inlined (yet): PMUL, FRECPE.
-    for ([_]u32{ 0x6e22_9c20, 0x4ea1_d820 }) |insn| try std.testing.expect(!inlined(insn));
+    // The register part of structure loads and stores.
+    for ([_]u32{
+        0x0d40_903f, // ld1 { v31.s }[1], [x1]
+        0x4d00_1400, // st1 { v0.b }[13], [x0]
+        0x4d40_c800, // ld1r { v0.4s }, [x0]
+        0x4c40_0800, // ld4 { v0.4s, v1.4s, v2.4s, v3.4s }, [x0]
+        0x4c00_0800, // st4 { v0.4s, v1.4s, v2.4s, v3.4s }, [x0]
+        0x0c40_8000, // ld2 { v0.8b, v1.8b }, [x0]
+        0x4c00_4400, // st3 { v0.8h, v1.8h, v2.8h }, [x0]
+        0x0cdf_4800, // ld3 { v0.2s, v1.2s, v2.2s }, [x0], #24
+    }) |insn| {
+        errdefer std.debug.print("0x{x:0>8}\n", .{insn});
+        _ = try simd.Structure.of(insn);
+        try std.testing.expect(inlined(insn));
+    }
+    // Not inlined: SQSHL (register).
+    for ([_]u32{0x4ea2_4c20}) |insn| try std.testing.expect(!inlined(insn));
 }
 
 /// Whether `emitOp` emits `insn` inline (within `max_inline_bytes`), as valid code.
