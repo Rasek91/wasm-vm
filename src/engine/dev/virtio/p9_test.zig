@@ -677,3 +677,55 @@ test "the fid table: many fids, collisions, a full name tree" {
     try std.testing.expectEqual(1, t.server.fidCount());
     try std.testing.expectEqual(1, t.server.nodeCount());
 }
+
+test "a snapshot of the server: the fids go on working after a load into a new server" {
+    const gpa = std.testing.allocator;
+    const snapshot = @import("../../vm/snapshot.zig");
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("a.txt", .file, "contents of a");
+    try t.fake.add("sub", .dir, "");
+    try t.fake.add("sub/b", .file, "bee");
+    try t.mount(64 << 10);
+    const c = &t.client;
+    try std.testing.expectEqual(1, try c.walk(0, 1, &.{"a.txt"}));
+    try c.open(1, 0);
+    try std.testing.expectEqual(2, try c.walk(0, 2, &.{ "sub", "b" }));
+    try std.testing.expectEqual(1, try c.walk(0, 3, &.{"sub"}));
+    _ = try c.ok(T.clunk, .{@as(u32, 3)});
+
+    const buf = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(buf);
+    var w: snapshot.Writer = .{ .buf = buf };
+    try t.server.save(&w);
+    // Far less than the whole server: only the nodes and fids in use.
+    try std.testing.expect(w.end < 70 << 10);
+
+    // A new page: the server starts over, then takes the snapshot.
+    t.server.init();
+    var r: snapshot.Reader = .{ .buf = buf[0..w.end] };
+    try t.server.load(&r);
+    try r.done();
+    try std.testing.expectEqual(3, t.server.fidCount());
+    try std.testing.expectEqual(64 << 10, t.server.msize);
+    // The open fid reads (the host opens the file by its path), the walked one too.
+    const data = try c.readAll(1, gpa, 4);
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings("contents of a", data);
+    try std.testing.expectEqual(3, try c.size(2));
+    try c.fails(E.badf, T.getattr, .{ @as(u32, 3), @as(u64, 0) });
+    // New nodes come from the rebuilt free list; walks give the same qids.
+    var q = try c.ok(T.walk, .{ @as(u32, 0), @as(u32, 4), @as([]const []const u8, &.{ "sub", "b" }) });
+    try std.testing.expectEqual(2, try q.int(u16));
+    try std.testing.expectEqual(p9.pathHash("sub"), try Client.qidPath(&q));
+    try std.testing.expectEqual(p9.pathHash("sub/b"), try Client.qidPath(&q));
+    _ = try c.ok(T.clunk, .{@as(u32, 4)});
+    _ = try c.ok(T.clunk, .{@as(u32, 2)});
+    _ = try c.ok(T.clunk, .{@as(u32, 1)});
+    try std.testing.expectEqual(1, t.server.fidCount());
+
+    // A damaged snapshot is refused.
+    buf[3] = 0xff;
+    var bad: snapshot.Reader = .{ .buf = buf[0..w.end] };
+    try std.testing.expectError(error.Corrupt, t.server.load(&bad));
+}

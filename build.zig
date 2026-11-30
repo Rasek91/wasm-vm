@@ -92,6 +92,11 @@ pub fn build(b: *std.Build) void {
     engine_tests.addAnonymousImport("boot.img", .{ .root_source_file = boot_img });
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(boot_img, .{ .custom = "bare" }, "boot.img").step);
 
+    // The disk overlay (web/disk.js) against a store in memory, in node.
+    const disk_tests = b.addSystemCommand(&.{ "node", "test/node/disk.mjs" });
+    disk_tests.has_side_effects = true;
+    test_step.dependOn(&disk_tests.step);
+
     // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
     const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine in node");
     const node = b.addSystemCommand(&.{ "node", "test/node/bare.mjs", b.install_path });

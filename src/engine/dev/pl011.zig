@@ -13,6 +13,7 @@ const std = @import("std");
 const Device = @import("../vm/machine.zig").Device;
 const Size = @import("../ir/ir.zig").Size;
 const Gic = @import("gic.zig").Gic;
+const snapshot = @import("../vm/snapshot.zig");
 
 pub const Pl011 = struct {
     /// Receives every transmitted byte. Write errors drop the byte.
@@ -74,6 +75,23 @@ pub const Pl011 = struct {
         u.regs = .{};
         u.rx_head = 0;
         u.rx_len = 0;
+        u.update();
+    }
+
+    /// Snapshots (vm/snapshot.zig): the registers and the receive FIFO.
+    pub fn save(u: *const Pl011, w: *snapshot.Writer) snapshot.Error!void {
+        try w.value(u.regs);
+        try w.value(u.rx_len);
+        for (0..u.rx_len) |i| try w.value(u.rx[(u.rx_head + i) % rx_capacity]);
+    }
+
+    pub fn load(u: *Pl011, r: *snapshot.Reader) snapshot.Error!void {
+        u.regs = try r.value(Regs);
+        const n = try r.value(u32);
+        if (n > rx_capacity) return error.Corrupt;
+        @memcpy(u.rx[0..n], try r.bytes(n));
+        u.rx_head = 0;
+        u.rx_len = n;
         u.update();
     }
 

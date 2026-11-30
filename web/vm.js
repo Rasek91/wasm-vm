@@ -9,7 +9,8 @@ import { Jit } from './jit.js';
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
-  'no_disk', 'no_slot', 'bad_device']; // main.zig Status
+  'no_disk', 'no_slot', 'bad_device', 'snapshot_check', 'snapshot_busy', 'snapshot_too_large', 'snapshot_corrupt',
+  'snapshot_mismatch']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
@@ -23,12 +24,12 @@ const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes'
 const INPUT_STATS = ['events', 'delivered', 'dropped', 'waiting', 'status']; // main.zig vm_input_stat
 const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kind
 
-// The engine's part of the memory: its data, stack and code maps (32 MiB), per vCPU its state,
+// The engine's part of the memory: its data, stack and code maps and the snapshot buffer (40 MiB), per vCPU its state,
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
 // (main.zig net_heap_bytes, 24 MiB), with a shared directory its 9P server (main.zig
 // share_heap_bytes, 8 MiB), and with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB).
 // vm_init, vm_net_attach, vm_p9_attach and vm_gpu_attach fail if they outgrow this.
-const ENGINE_BASE_PAGES = 512;
+const ENGINE_BASE_PAGES = 640;
 const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
 const ENGINE_SHARE_PAGES = 128;
@@ -259,6 +260,42 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     },
 
     inputStats: (index) => Object.fromEntries(INPUT_STATS.map((name, i) => [name, Number(vm.vm_input_stat(index, i))])),
+
+    // Saves the machine (no vCPU may run meanwhile) with the image id `imageId` (32 bytes) and the
+    // page's clock `nowMs`. Returns { status, head, extents }: on 'ok', `head` is the snapshot's
+    // header and sections (a view of the engine's buffer, valid until the next snapshot call) and
+    // `extents` where its data is in the memory ([address, length], in order), which goes into
+    // the snapshot from the header's data offset on (snapshot.js).
+    snapshotSave(imageId, nowMs) {
+      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, 32).set(imageId);
+      const status = STATUS[vm.vm_snapshot_save(nowMs)];
+      if (status !== 'ok') return { status };
+      const head = new Uint8Array(memory.buffer, vm.vm_snapshot_buffer() >>> 0, vm.vm_snapshot_len() >>> 0);
+      return { status, head, extents: this.snapshotExtents() };
+    },
+
+    // The snapshot buffer: where snapshotLoad reads the header and sections from.
+    snapshotBuffer: () => new Uint8Array(memory.buffer, vm.vm_snapshot_buffer() >>> 0, vm.vm_snapshot_capacity() >>> 0),
+
+    // Loads the snapshot whose first `len` bytes (header and sections) are in the snapshot buffer
+    // into this machine (set up like the one it was taken of, before boot, before any vCPU ran).
+    // Returns { status, text, extents }: on 'ok', the data goes to the extents; then
+    // snapshotLoaded. `text` says why on a mismatch.
+    snapshotLoad(imageId, len) {
+      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, 32).set(imageId);
+      const status = STATUS[vm.vm_snapshot_load(len)] ?? 'snapshot_corrupt';
+      const text = new TextDecoder().decode(new Uint8Array(memory.buffer, vm.vm_snapshot_text() >>> 0, vm.vm_snapshot_text_len()).slice());
+      return { status, text, extents: status === 'ok' ? this.snapshotExtents() : [] };
+    },
+
+    snapshotExtents() {
+      const n = vm.vm_snapshot_n_extents() >>> 0;
+      const f = new Float64Array(memory.buffer, vm.vm_snapshot_extents() >>> 0, 2 * n);
+      return Array.from({ length: n }, (_, i) => [f[2 * i], f[2 * i + 1]]);
+    },
+
+    // The snapshot's data is in place: the machine can run.
+    snapshotLoaded: () => vm.vm_snapshot_loaded(),
 
     // The real-time clock: the epoch time (seconds) when the counter was zero.
     setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),

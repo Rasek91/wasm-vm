@@ -12,6 +12,7 @@ const Size = @import("../../ir/ir.zig").Size;
 const Gic = @import("../gic.zig").Gic;
 const queue = @import("queue.zig");
 const Queue = queue.Queue;
+const snapshot = @import("../../vm/snapshot.zig");
 
 /// The MMIO size of one slot (as on QEMU's virt board).
 pub const size = 0x200;
@@ -129,6 +130,17 @@ pub const Transport = struct {
     pub fn configChanged(t: *Transport) void {
         if (!t.driverOk()) return;
         t.regs.interrupt_status |= int_config;
+        t.update();
+    }
+
+    /// Snapshots (vm/snapshot.zig): what the driver set.
+    pub fn save(t: *const Transport, w: *snapshot.Writer) snapshot.Error!void {
+        try w.value(t.regs);
+    }
+
+    /// The registers of a snapshot, and the interrupt line as they make it.
+    pub fn load(t: *Transport, r: *snapshot.Reader) snapshot.Error!void {
+        t.regs = try r.value(Regs);
         t.update();
     }
 

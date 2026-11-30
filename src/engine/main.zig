@@ -39,6 +39,7 @@ const p9 = @import("dev/virtio/p9.zig");
 const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
 const boot_disk = @import("boot/disk.zig");
+const snap = @import("vm/snapshot.zig");
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -87,6 +88,18 @@ pub const Status = enum(u32) {
     /// `vm_gpu_attach`, `vm_gpu_resize`: a display mode out of range; `vm_input_attach`: no such
     /// kind of input device.
     bad_device,
+    /// `vm_snapshot_save`, `vm_snapshot_load`: check mode has no snapshots.
+    snapshot_check,
+    /// `vm_snapshot_save`: the shared directory's host is carrying out a request (save once it's
+    /// done).
+    snapshot_busy,
+    /// `vm_snapshot_save`: the state doesn't fit the snapshot buffer.
+    snapshot_too_large,
+    /// `vm_snapshot_load`: not a snapshot, or a damaged one.
+    snapshot_corrupt,
+    /// `vm_snapshot_load`: a snapshot of another machine, image or engine build (`vm_snapshot_text`
+    /// says what differs).
+    snapshot_mismatch,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
@@ -461,6 +474,53 @@ pub const Vm = struct {
         vm.cpus[0].slot.state.timer.idled = 0;
         c.state.timer.idled = 0;
         return sent;
+    }
+
+    pub const SnapshotError = snap.Error || error{ CheckMode, Busy };
+
+    /// Saves the machine into `buf` (vm/snapshot.zig `save`), with the image id `image` and the
+    /// page's clock `now_ms`. No vCPU may run meanwhile. Not in check mode, and not while the
+    /// shared directory's host has a request.
+    pub fn snapshot(vm: *Vm, image_id: [32]u8, now_ms: f64, buf: []u8) SnapshotError!snap.Saved {
+        if (vm.check != null) return error.CheckMode;
+        if (vm.share) |h| if (h.current != null) return error.Busy;
+        var states: [smp.max_cpus]*state.State = undefined;
+        for (vm.cpus[0..vm.n_cpus], states[0..vm.n_cpus]) |c, *st| st.* = &c.slot.state;
+        return snap.save(&vm.machine, vm.parts(&states), comptime pack(build_options.version), image_id, now_ms, buf);
+    }
+
+    pub const RestoreError = snap.LoadError || error{CheckMode};
+
+    /// Loads a snapshot's header and sections (`bytes`) into the machine, which is set up like the
+    /// one it was taken of (its devices attached, nothing booted, no vCPU run). Returns the extents
+    /// the snapshot's data goes to (in `out`); once it's there, `restored`.
+    pub fn restore(vm: *Vm, image_id: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) RestoreError![]const snap.Extent {
+        if (vm.check != null) return error.CheckMode;
+        var states: [smp.max_cpus]*state.State = undefined;
+        for (vm.cpus[0..vm.n_cpus], states[0..vm.n_cpus]) |c, *st| st.* = &c.slot.state;
+        return snap.load(&vm.machine, vm.parts(&states), comptime pack(build_options.version), image_id, bytes, out, why);
+    }
+
+    fn parts(vm: *Vm, states: *[smp.max_cpus]*state.State) snap.Parts {
+        return .{ .cpus = states[0..vm.n_cpus], .server = if (vm.share) |h| &h.server else null };
+    }
+
+    /// After a snapshot's data is in place: no translations (block caches, TLBs, code map), the
+    /// timers' lines and deadlines from their state, and every vCPU looks at its mailbox.
+    pub fn restored(vm: *Vm) void {
+        @memset(vm.machine.code.pages, 0);
+        for (vm.cpus[0..vm.n_cpus]) |c| {
+            c.cache.reset();
+            c.tlb = .{};
+            c.slot.state.fast_tlb.flush();
+            vm.machine.updateTimers(c.vcpu());
+        }
+        {
+            vm.machine.bus.lock.acquire();
+            defer vm.machine.bus.lock.release();
+            vm.machine.gic.update();
+        }
+        for (vm.machine.cpus[0..vm.n_cpus]) |*mb| mb.kick(smp.event_irq, true);
     }
 
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
@@ -1221,6 +1281,83 @@ export fn vm_net_stat(index: u32) u64 {
     };
 }
 
+/// Where snapshots are built and loaded (vm/snapshot.zig): the header and the sections, then
+/// scratch space and the extents.
+var snapshot_buffer: [8 << 20]u8 align(16) = undefined;
+var snapshot_len: usize = 0;
+var snapshot_extents: []const snap.Extent = &.{};
+var snapshot_text: [512]u8 = undefined;
+var snapshot_text_len: usize = 0;
+
+export fn vm_snapshot_buffer() u32 {
+    return address(&snapshot_buffer);
+}
+
+export fn vm_snapshot_capacity() u32 {
+    return snapshot_buffer.len;
+}
+
+/// Saves the machine, between run slices of every vCPU, with the page's clock at `now_ms` and the
+/// 32-byte image id at `vm_boot_buffer`. Returns a `Status`. On success the snapshot buffer holds
+/// its first `vm_snapshot_len` bytes, and `vm_snapshot_extents` says where the rest is (the
+/// snapshot's data, from the header's data offset on).
+export fn vm_snapshot_save(now_ms: f64) u32 {
+    snapshot_extents = &.{};
+    const saved = instance.snapshot(boot_buffer[0..32].*, now_ms, &snapshot_buffer) catch |err| return @intFromEnum(switch (err) {
+        error.CheckMode => Status.snapshot_check,
+        error.Busy => Status.snapshot_busy,
+        error.NoSpace, error.Corrupt => Status.snapshot_too_large,
+    });
+    snapshot_len = saved.len;
+    snapshot_extents = saved.extents;
+    return @intFromEnum(Status.ok);
+}
+
+export fn vm_snapshot_len() u32 {
+    return @intCast(snapshot_len);
+}
+
+/// The extents (vm/snapshot.zig `Extent`: address and length as f64) of the last save or load, and
+/// how many there are.
+export fn vm_snapshot_extents() u32 {
+    return address(snapshot_extents.ptr);
+}
+
+export fn vm_snapshot_n_extents() u32 {
+    return @intCast(snapshot_extents.len);
+}
+
+/// Loads the snapshot whose first `len` bytes (its header and sections) are in the snapshot buffer,
+/// with the 32-byte image id at `vm_boot_buffer`, into the machine set up for it (devices attached,
+/// before `vm_boot` and before any vCPU ran). Returns a `Status` (`vm_snapshot_text` says why on
+/// a mismatch). Then JS reads the snapshot's data into the extents, and calls `vm_snapshot_loaded`.
+export fn vm_snapshot_load(len: u32) u32 {
+    snapshot_extents = &.{};
+    var why: std.Io.Writer = .fixed(&snapshot_text);
+    defer snapshot_text_len = why.end;
+    const n = @min(len, snapshot_buffer.len);
+    const out = snapshot_buffer[std.mem.alignForward(usize, n, 16)..];
+    snapshot_extents = instance.restore(boot_buffer[0..32].*, snapshot_buffer[0..n], out, &why) catch |err| return @intFromEnum(switch (err) {
+        error.CheckMode => Status.snapshot_check,
+        error.Mismatch => Status.snapshot_mismatch,
+        error.NoSpace, error.Corrupt => Status.snapshot_corrupt,
+    });
+    return @intFromEnum(Status.ok);
+}
+
+/// The snapshot's data is in place: the machine can run.
+export fn vm_snapshot_loaded() void {
+    instance.restored();
+}
+
+export fn vm_snapshot_text() u32 {
+    return address(&snapshot_text);
+}
+
+export fn vm_snapshot_text_len() u32 {
+    return @intCast(snapshot_text_len);
+}
+
 /// Sets the real-time clock (PL031): the host's time in seconds since the epoch when the
 /// counter was zero (for the page, its time origin), on both machines in check mode.
 export fn vm_set_rtc(epoch_seconds: f64) void {
@@ -1319,6 +1456,7 @@ test {
     _ = @import("jit/module.zig");
     _ = @import("jit/validate.zig");
     _ = @import("vm/check.zig");
+    _ = snap;
     _ = @import("vm/trace.zig");
     _ = machine;
 }
@@ -1573,4 +1711,54 @@ test "Vm with a display and input devices: slots in order, commands from the que
     tablet.transport.regs.queues[0] = .{ .num = 4, .ready = true, .desc = base + 0x7000, .driver = base + 0x7800, .device = base + 0x7c00 };
     try std.testing.expect(t.inputSend(1, &move));
     try std.testing.expectEqual(2, tablet.waiting());
+}
+
+test "Vm snapshot: a program waiting for input resumes on a new machine" {
+    const gpa = std.testing.allocator;
+    const a = try TestVm.create(gpa, 1 << 20, 1);
+    defer a.destroy(gpa);
+    try a.vm.loadElf(@embedFile("uart.elf"));
+    // It asks for a line and waits for its interrupt in WFI.
+    try std.testing.expectEqual(machine.Stop.idle, a.vm.run(0, 10_000_000, 0));
+    try std.testing.expectEqualStrings("uart ready\n", a.vm.takeUart(0));
+    const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
+    defer gpa.free(buf);
+    const id: [32]u8 = @splat(7);
+    const saved = try a.vm.snapshot(id, 5, buf);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(gpa);
+    for (saved.extents) |e| {
+        const p: [*]const u8 = @ptrFromInt(@as(usize, @intFromFloat(e.addr)));
+        try data.appendSlice(gpa, p[0..@intFromFloat(e.len)]);
+    }
+    const bytes = try gpa.dupe(u8, buf[0..saved.len]);
+    defer gpa.free(bytes);
+
+    const b = try TestVm.create(gpa, 1 << 20, 1);
+    defer b.destroy(gpa);
+    var why_buf: [256]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+    // Another image's snapshot isn't taken.
+    try std.testing.expectError(error.Mismatch, b.vm.restore(@splat(8), bytes, buf, &why));
+    const extents = try b.vm.restore(id, bytes, buf, &why);
+    var at: usize = 0;
+    for (extents) |e| {
+        const p: [*]u8 = @ptrFromInt(@as(usize, @intFromFloat(e.addr)));
+        const len: usize = @intFromFloat(e.len);
+        @memcpy(p[0..len], data.items[at..][0..len]);
+        at += len;
+    }
+    b.vm.restored();
+    try std.testing.expectEqualSlices(u8, a.ram, b.ram);
+    try std.testing.expectEqual(6, b.vm.uartInput("hello\n"));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var now: u64 = 0;
+    const stop = while (true) : (now += 1000) {
+        const stop = b.vm.run(0, 100_000, now);
+        try out.appendSlice(gpa, b.vm.takeUart(0));
+        if (stop != .budget and stop != .idle) break stop;
+    };
+    try std.testing.expectEqual(machine.Stop.self_loop, stop);
+    try std.testing.expectEqualStrings("uart got hello\nuart ok\n", out.items);
 }
