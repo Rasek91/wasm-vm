@@ -66,6 +66,25 @@ a cloud-init NoCloud seed (`meta-data`, and `user-data` with e.g. a password for
 that are configured by cloud-init. `?extra=` replaces the arguments added to the entry's command
 line, `?append=` the whole command line, and `?entry=<n|title>` picks another boot entry.
 
+Give the guest a network: `wasm-vm wisp` is a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
+server (TCP and UDP over one WebSocket), and the page connects to it when its URL has
+`#wisp=<url>&token=<token>`:
+```sh
+openssl rand -hex 32 > token
+zig-out/bin/wasm-vm wisp --token-file token     # ws://127.0.0.1:8081/
+zig-out/bin/wasm-vm serve --image img/
+# http://localhost:8080/?image=/image/#wisp=ws://127.0.0.1:8081/&token=<the token>
+```
+The guest gets a virtio-net card, and the engine is its network: a user-space TCP/IP stack and NAT
+like QEMU's `-netdev user`. A DHCP server gives the guest 10.0.2.15/24, the gateway 10.0.2.2 and
+the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection and UDP flow of the
+guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go to `&dns=<ip[:port]>`
+(default 1.1.1.1:53) through the server. The fragment stays in the browser (it isn't sent to the
+page's server). The page reconnects when the WebSocket closes (the guest's connections are reset);
+the status line and the console say how it's going. IPv4 only; no ICMP beyond the gateway, no
+inbound connections. The server decides where the guest may go (`wasm-vm wisp` alone lists its
+options: by default no private or loopback addresses).
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
@@ -91,6 +110,8 @@ Then open http://localhost:8080. Options:
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
   divergence (one vCPU only)
+- `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>`: the guest's network through a
+  Wisp server (above); without it the guest has no network card
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 

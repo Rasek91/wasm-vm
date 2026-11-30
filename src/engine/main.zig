@@ -32,6 +32,8 @@ const exception = @import("cpu/exception.zig");
 const simd = @import("cpu/a64/simd.zig");
 const Pl011 = @import("dev/pl011.zig").Pl011;
 const blk = @import("dev/virtio/blk.zig");
+const virtio_net = @import("dev/virtio/net.zig");
+const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
 const boot_disk = @import("boot/disk.zig");
 
@@ -76,6 +78,8 @@ pub const Status = enum(u32) {
     disk_boot_failed,
     /// `vm_load_disk` without a disk.
     no_disk,
+    /// `vm_net_attach`: there is a network card already, or no virtio-mmio slot is left.
+    no_slot,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
@@ -129,6 +133,8 @@ pub const Vm = struct {
     kernel: ?image.Kernel,
     initrd: ?[2]usize,
     dtb_builder: dtb.Builder,
+    /// The network behind the network card, if it has one (`attachNet`).
+    net: ?*NetHost,
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
     /// entry of `cpus`, with the JIT and check mode off. `code_pages` needs
@@ -148,6 +154,7 @@ pub const Vm = struct {
         vm.check = null;
         vm.kernel = null;
         vm.initrd = null;
+        vm.net = null;
         vm.reset(machine.ram_base, 0);
     }
 
@@ -304,6 +311,47 @@ pub const Vm = struct {
         c.state.timer.idled = 0;
     }
 
+    /// Gives the machine its network card (before `boot`; on both machines in check mode), with
+    /// `host` (set up by the caller) as the network behind it. False if it has one already.
+    pub fn attachNet(vm: *Vm, host: *NetHost) bool {
+        const mac = host.stack.cfg.guest_mac;
+        if (!vm.machine.attachNet(mac)) return false;
+        if (vm.check) |c| {
+            std.debug.assert(c.machine.attachNet(mac));
+            c.machine.net.mirror = true;
+        }
+        vm.net = host;
+        return true;
+    }
+
+    /// Moves frames between the network card and the stack (at most a queue's worth each way)
+    /// and runs the stack's timers, at host time `now` (milliseconds). On vCPU 0's worker. In
+    /// check mode the reference's card takes and gets the same chains, the same frames; a frame
+    /// that arrives ends a WFI without skipping time, as a disk completion does.
+    pub fn netPoll(vm: *Vm, now: i64) void {
+        const h = vm.net orelse return;
+        const m = &vm.machine;
+        for (0..virtio_net.queue_max) |_| {
+            const tx = h.locked(m, transmit, .{ &m.net, &h.tx }) orelse break;
+            if (vm.check) |c| _ = h.locked(&c.machine, transmit, .{ &c.machine.net, &h.tx_mirror });
+            h.stack.guestFrame(h.tx[0..tx.len], tx.gso);
+        }
+        h.stack.poll(now);
+        for (0..virtio_net.queue_max) |_| {
+            if (!h.locked(m, virtio_net.Net.rxReady, .{&m.net})) break;
+            const frame = h.stack.nextFrame(&h.rx) orelse break;
+            _ = h.locked(m, virtio_net.Net.deliver, .{ &m.net, frame });
+            const c = vm.check orelse continue;
+            _ = h.locked(&c.machine, virtio_net.Net.deliver, .{ &c.machine.net, frame });
+            vm.cpus[0].slot.state.timer.idled = 0;
+            c.state.timer.idled = 0;
+        }
+    }
+
+    fn transmit(n: *virtio_net.Net, out: *[virtio_net.max_tx_frame]u8) ?virtio_net.Tx {
+        return n.transmit(out);
+    }
+
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
     /// until its next call.
     pub fn takeUart(vm: *Vm, cpu: u32) []const u8 {
@@ -319,6 +367,32 @@ pub const Vm = struct {
         return c.uart[0..out.len];
     }
 };
+
+/// The network behind the guest's network card: the stack (net/nat.zig), and the frames and the
+/// Wisp message on their way through it. On the engine heap (`vm_net_attach`), as it's large.
+pub const NetHost = struct {
+    stack: nat.Stack,
+    tx: [virtio_net.max_tx_frame]u8,
+    tx_mirror: [virtio_net.max_tx_frame]u8,
+    rx: [nat.max_frame]u8,
+    /// Where JS puts a Wisp message for `vm_net_input` (the server's messages are 1 MiB at most).
+    input: [(1 << 20) + 64]u8,
+
+    /// `f(args)` with the device lock of machine `m` held.
+    fn locked(_: *NetHost, m: *machine.Machine, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        return @call(.auto, f, args);
+    }
+};
+
+/// What `vm_net_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
+/// page has networking).
+pub const net_heap_bytes = 24 << 20;
+
+comptime {
+    std.debug.assert(@sizeOf(NetHost) + 64 <= net_heap_bytes);
+}
 
 // The one VM. Like all engine statics it lives in the shared memory, so every vCPU worker's
 // instance sees the same one.
@@ -689,6 +763,99 @@ export fn vm_blk_complete(disk: u32, id: u32, status: u32) void {
     instance.blkComplete(disk, id, @truncate(status));
 }
 
+/// Gives the machine its network card: virtio-net in the next virtio-mmio slot (before `vm_boot`),
+/// with the user-space network stack behind it on the engine heap (`net_heap_bytes`), whose DNS
+/// requests go to `resolver` (an IPv4 address, big-endian: 0x01010101 is 1.1.1.1) port `port`.
+/// Returns a `Status`. The host then connects the stack to a Wisp server: `vm_net_open` when its
+/// WebSocket is open, `vm_net_input` for every message, `vm_net_poll` regularly, and sends what
+/// `vm_net_output` holds.
+export fn vm_net_attach(resolver: u32, port: u32) u32 {
+    if (instance.net != null) return @intFromEnum(Status.no_slot);
+    const bytes = alloc(@sizeOf(NetHost), 64) orelse return @intFromEnum(Status.bad_ram);
+    const h: *NetHost = @ptrCast(@alignCast(bytes.ptr));
+    h.stack.init(.{ .resolver = std.mem.toBytes(std.mem.nativeToBig(u32, resolver)), .resolver_port = @truncate(port) });
+    if (!instance.attachNet(h)) return @intFromEnum(Status.no_slot);
+    return @intFromEnum(Status.ok);
+}
+
+/// The WebSocket to the Wisp server is open (a new one: any earlier streams are gone).
+export fn vm_net_open() void {
+    if (instance.net) |h| h.stack.wispOpen();
+}
+
+/// The WebSocket closed: the guest's connections are reset.
+export fn vm_net_close() void {
+    if (instance.net) |h| h.stack.wispClosed();
+}
+
+/// Where JS copies a message from the Wisp server for `vm_net_input`, and how much fits.
+export fn vm_net_input_buffer() u32 {
+    const h = instance.net orelse return 0;
+    return @intCast(@intFromPtr(&h.input));
+}
+
+export fn vm_net_input_capacity() u32 {
+    const h = instance.net orelse return 0;
+    return h.input.len;
+}
+
+/// Handles the message of `len` bytes in the input buffer: 0 taken, 1 held (a DATA packet its
+/// connection has no room for: offer it again after a `vm_net_poll`, and the stream's later DATA
+/// and CLOSE packets only after it), 2 the server broke the protocol (close the WebSocket).
+export fn vm_net_input(len: u32) u32 {
+    const h = instance.net orelse return @intFromEnum(nat.Feed.accepted);
+    return @intFromEnum(h.stack.wispInput(h.input[0..@min(len, h.input.len)]));
+}
+
+/// Moves frames between the network card and the stack and runs its timers at host time
+/// `now_ms` (milliseconds on a monotonic clock), on vCPU 0's worker. Returns the bytes waiting
+/// in the outbox (`vm_net_output`).
+export fn vm_net_poll(now_ms: f64) u32 {
+    const h = instance.net orelse return 0;
+    instance.netPoll(@intFromFloat(@max(now_ms, 0)));
+    return @intCast(h.stack.client.outbox().len);
+}
+
+/// The outbox: the Wisp messages to send, each a little-endian u32 length and that many bytes.
+/// `vm_net_output_done` empties it once JS has sent them.
+export fn vm_net_output() u32 {
+    const h = instance.net orelse return 0;
+    return @intCast(@intFromPtr(h.stack.client.outbox().ptr));
+}
+
+export fn vm_net_output_done() void {
+    if (instance.net) |h| h.stack.client.drained();
+}
+
+/// The network's state and counters by index (mirrored in web/vm.js): 0 the Wisp state (0 no
+/// connection, 1 handshake, 2 ready), 1 the Wisp version, 2 open streams, 3 TCP connections,
+/// 4 UDP flows, 5 frames from the guest, 6 frames to it, 7 bytes from it, 8 bytes to it,
+/// 9 frames dropped, 10 TCP connections opened, 11 UDP flows opened, 12 bytes to the remotes,
+/// 13 bytes from them, 14 messages held.
+export fn vm_net_stat(index: u32) u64 {
+    const h = instance.net orelse return 0;
+    const s = &h.stack;
+    const st = s.stats;
+    return switch (index) {
+        0 => @intFromEnum(s.client.state),
+        1 => @intFromEnum(s.client.version),
+        2 => s.client.live,
+        3 => s.counts().tcp,
+        4 => s.counts().udp,
+        5 => st.frames_in,
+        6 => st.frames_out,
+        7 => st.bytes_in,
+        8 => st.bytes_out,
+        9 => st.dropped,
+        10 => st.tcp_opened,
+        11 => st.udp_opened,
+        12 => st.up,
+        13 => st.down,
+        14 => st.held,
+        else => 0,
+    };
+}
+
 /// Sets the real-time clock (PL031): the host's time in seconds since the epoch when the
 /// counter was zero (for the page, its time origin), on both machines in check mode.
 export fn vm_set_rtc(epoch_seconds: f64) void {
@@ -765,6 +932,16 @@ test {
     _ = @import("dev/virtio/queue.zig");
     _ = @import("dev/virtio/mmio.zig");
     _ = blk;
+    _ = virtio_net;
+    _ = @import("net/ring.zig");
+    _ = @import("net/eth.zig");
+    _ = @import("net/ipv4.zig");
+    _ = @import("net/arp.zig");
+    _ = @import("net/udp.zig");
+    _ = @import("net/dhcp.zig");
+    _ = @import("net/tcp.zig");
+    _ = nat;
+    _ = @import("net/nat_test.zig");
     _ = @import("ir/block_cache.zig");
     _ = @import("ir/interp.zig");
     _ = @import("ir/ir.zig");
