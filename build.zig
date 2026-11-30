@@ -19,10 +19,12 @@ pub fn build(b: *std.Build) void {
     options.addOption(std.SemanticVersion, "version", version);
     const build_options = options.createModule();
 
+    // The Wisp client, for the engine's network stack.
+    const wisp_client = b.createModule(.{ .root_source_file = b.path("src/wisp/client.zig") });
     if (memory) |m| {
-        addEngine(b, m, optimize, build_options);
+        addEngine(b, m, optimize, build_options, wisp_client);
     } else for (std.enums.values(Memory)) |m| {
-        addEngine(b, m, optimize, build_options);
+        addEngine(b, m, optimize, build_options, wisp_client);
     }
 
     // Disk images (src/image/), for `wasm-vm image`, with the guest's /init built for aarch64 Linux.
@@ -65,6 +67,7 @@ pub fn build(b: *std.Build) void {
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
+    engine_tests.addImport("wisp_client", wisp_client);
     _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
     // The direct loader's readers against the image tools' writers (both directories).
     _ = addTest(b, test_step, "src/boot_test.zig", optimize, build_options);
@@ -145,7 +148,13 @@ fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Bu
 }
 
 /// Installs zig-out/web/engine32.wasm or zig-out/web/engine64.wasm.
-fn addEngine(b: *std.Build, memory: Memory, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Module) void {
+fn addEngine(
+    b: *std.Build,
+    memory: Memory,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Module,
+    wisp_client: *std.Build.Module,
+) void {
     const arch: std.Target.Cpu.Arch, const max_memory: u64 = switch (memory) {
         .@"32" => .{ .wasm32, 4 << 30 },
         .@"64" => .{ .wasm64, 16 << 30 }, // the Memory64 JS API cap
@@ -162,7 +171,10 @@ fn addEngine(b: *std.Build, memory: Memory, optimize: std.builtin.OptimizeMode, 
             .optimize = optimize,
             // Every vCPU worker runs the engine on the shared memory.
             .single_threaded = false,
-            .imports = &.{.{ .name = "build_options", .module = build_options }},
+            .imports = &.{
+                .{ .name = "build_options", .module = build_options },
+                .{ .name = "wisp_client", .module = wisp_client },
+            },
         }),
     });
     engine.entry = .disabled;
