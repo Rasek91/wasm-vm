@@ -47,6 +47,7 @@ const elf = @import("../boot/elf.zig");
 const smp = @import("../cpu/smp.zig");
 const psci = @import("../dev/psci.zig");
 const Blk = @import("../dev/virtio/blk.zig").Blk;
+const Net = @import("../dev/virtio/net.zig").Net;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const virtio_queue = @import("../dev/virtio/queue.zig");
@@ -57,7 +58,8 @@ pub const gic_dist_base: u64 = 0x0800_0000;
 pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
 pub const pl031_base: u64 = 0x0901_0000;
-/// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i.
+/// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
+/// take them in the order they are attached (`attachDisk`, `attachNet`).
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
@@ -65,8 +67,10 @@ pub const pl011_irq = gic.spi_base + 1;
 /// The PL031's interrupt (SPI 2, as on QEMU's virt board; it never fires).
 pub const pl031_irq = gic.spi_base + 2;
 pub const virtio_irq = gic.spi_base + 16;
-/// Disks at most: virtio-blk in virtio-mmio slots 0 to max_disks - 1.
+/// Disks at most (virtio-blk).
 pub const max_disks = 4;
+/// virtio-mmio slots in use at most.
+pub const max_virtio = 8;
 /// The devices that are always there: the GIC's two parts, the PL011 and the PL031.
 const fixed_devices = 4;
 
@@ -356,10 +360,15 @@ pub const Machine = struct {
     gic: Gic,
     uart: Pl011,
     rtc: Pl031,
-    /// virtio-blk in virtio-mmio slots 0 to `n_disks` - 1, as disks are attached (`attachDisk`).
+    /// virtio-blk, as disks are attached (`attachDisk`): `n_disks` of them.
     blks: [max_disks]Blk,
     n_disks: u32,
-    devices: [fixed_devices + max_disks]Device,
+    /// virtio-net, once attached (`attachNet`).
+    net: Net,
+    has_net: bool,
+    /// virtio-mmio slots 0 to `n_slots` - 1 hold devices.
+    n_slots: u32,
+    devices: [fixed_devices + max_virtio]Device,
     code: CodeMap,
     /// HVC #0 at EL1 calls PSCI (dev/psci.zig). On for Linux; for bare ELF programs only with
     /// more than one vCPU (so they can start the others), else HVC is UNDEFINED (no EL2).
@@ -403,12 +412,15 @@ pub const Machine = struct {
             m.uart.device(pl011_base),
             m.rtc.device(pl031_base),
         };
-        for (&m.blks, 0..) |*b, i| {
-            b.init(m.bus.dma(), &m.gic, virtio_irq + @as(u32, @intCast(i)));
+        for (&m.blks) |*b| {
+            b.init(m.bus.dma(), &m.gic, 0);
             b.on_request = .{ .ctx = m, .f = wakeIo };
-            m.devices[fixed_devices + i] = b.device(virtio_base + virtio_mmio.size * i);
         }
         m.n_disks = 0;
+        m.net.init(m.bus.dma(), &m.gic, 0);
+        m.net.on_kick = .{ .ctx = m, .f = wakeIo };
+        m.has_net = false;
+        m.n_slots = 0;
         m.bus.devices = m.devices[0..fixed_devices];
         m.psci = false;
         m.pair_lock = .{};
@@ -436,25 +448,52 @@ pub const Machine = struct {
         m.uart.reset();
         m.rtc.reset();
         for (m.blks[0..m.n_disks]) |*b| b.reset();
+        if (m.has_net) m.net.reset();
     }
 
     /// Gives the machine another disk of `sectors` 512-byte sectors: virtio-blk in the next
     /// virtio-mmio slot. Its contents are the host's (`Blk.take`, `Blk.complete`). Returns its
-    /// index, or null if there are `max_disks` already.
+    /// index, or null if there are `max_disks` already (or no slot is left).
     pub fn attachDisk(m: *Machine, sectors: u64, read_only: bool) ?u32 {
         m.bus.lock.acquire();
         defer m.bus.lock.release();
-        if (m.n_disks == max_disks) return null;
+        if (m.n_disks == max_disks or m.n_slots == max_virtio) return null;
         const index = m.n_disks;
-        m.blks[index].attach(sectors, read_only);
+        const b = &m.blks[index];
+        b.attach(sectors, read_only);
+        b.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(b.device(m.slotBase()));
         m.n_disks += 1;
-        m.bus.devices = m.devices[0 .. fixed_devices + m.n_disks];
         return index;
+    }
+
+    /// Gives the machine its network card with the MAC address `mac`: virtio-net in the next
+    /// virtio-mmio slot. The network is the host's (`Net.transmit`, `Net.deliver`). False if it
+    /// has one already, or no slot is left.
+    pub fn attachNet(m: *Machine, mac: [6]u8) bool {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.has_net or m.n_slots == max_virtio) return false;
+        m.net.mac = mac;
+        m.net.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(m.net.device(m.slotBase()));
+        m.has_net = true;
+        return true;
+    }
+
+    fn slotBase(m: *const Machine) u64 {
+        return virtio_base + virtio_mmio.size * @as(u64, m.n_slots);
+    }
+
+    fn addSlot(m: *Machine, d: Device) void {
+        m.devices[fixed_devices + m.n_slots] = d;
+        m.n_slots += 1;
+        m.bus.devices = m.devices[0 .. fixed_devices + m.n_slots];
     }
 
     /// The virtio-mmio slots in use.
     pub fn virtioSlots(m: *const Machine) u32 {
-        return m.n_disks;
+        return m.n_slots;
     }
 
     /// The counter of vCPU `cpu` as of its last sync (dev/pl031.zig).
@@ -464,7 +503,8 @@ pub const Machine = struct {
         return s.timer.base;
     }
 
-    /// The disk has a request for the host: vCPU 0's worker handles them, so wake it.
+    /// A disk has a request for the host, or the network card frames: vCPU 0's worker handles
+    /// them, so wake it.
     fn wakeIo(ctx: *anyopaque) void {
         const m: *Machine = @ptrCast(@alignCast(ctx));
         m.cpus[0].kick(smp.event_io, true);
@@ -493,6 +533,9 @@ pub const Machine = struct {
         m.rtc.regs = other.rtc.regs;
         for (&m.blks, &other.blks) |*b, *o| b.copyFrom(o);
         m.n_disks = other.n_disks;
+        m.net.copyFrom(&other.net);
+        m.has_net = other.has_net;
+        m.n_slots = other.n_slots;
         m.bus.devices = m.devices[0..other.bus.devices.len];
         m.gic.update();
     }
