@@ -1,0 +1,439 @@
+//! The client side of Wisp, for the engine's user-space network stack (engine/net/nat.zig): the
+//! handshake, the stream table with each TCP stream's flow-control window, and the packets to
+//! send, queued in an outbox the host drains onto the WebSocket. No I/O and no allocation: the
+//! host feeds every message it receives to `receive` and sends every record of the outbox.
+//!
+//! Handshake: the first packet tells the version. A v2 server (the page offered the `wisp-v2`
+//! subprotocol and the server took it) starts with INFO; the client answers with its own INFO
+//! (UDP and stream confirmation) and then waits for the CONTINUE on stream 0, as a v1 server
+//! sends it first. That CONTINUE carries the window every TCP stream starts with.
+//!
+//! Streams: ids count up from 1, picked so that `id % max_streams` is a free slot, which makes
+//! the lookup a single index. With stream confirmation (v2), a TCP stream is connected when its
+//! first CONTINUE arrives (`Event.connected`); without it, as soon as it is opened. A CONTINUE
+//! replaces the stream's allowance. UDP streams have no flow control. A CLOSE from the server
+//! frees the slot; one from the client too (the server sends nothing back).
+//!
+//! The outbox holds records of a little-endian u32 length and that many bytes of one packet.
+
+const std = @import("std");
+pub const frame = @import("frame.zig");
+
+pub const max_streams = 256;
+/// The largest DATA payload the client sends: every packet counts once against the window,
+/// whatever its size, and the server caps messages at 1 MiB.
+pub const max_data = 64 << 10;
+/// What an outbox record adds to a packet.
+pub const record_header = 4;
+
+pub const Version = enum(u8) { v1 = 1, v2 = 2 };
+
+pub const State = enum(u8) {
+    /// No WebSocket.
+    closed,
+    /// Waiting for the server's INFO (v2) or initial CONTINUE.
+    handshake,
+    ready,
+};
+
+pub const Stream = struct {
+    /// 0: the slot is free.
+    id: u32 = 0,
+    kind: frame.StreamType = .tcp,
+    window: frame.ClientWindow = .{ .remaining = 0 },
+    /// The server confirmed the TCP stream (or the protocol has no confirmations).
+    connected: bool = false,
+    /// The owner's handle for the stream, given back with its events.
+    user: u32 = 0,
+};
+
+pub const Event = union(enum) {
+    /// Nothing for the owner (a packet for a stream it no longer has, a CONTINUE on stream 0, ...).
+    none,
+    /// The handshake is done: streams can be opened.
+    ready,
+    /// A TCP stream is connected (stream confirmation).
+    connected: u32,
+    data: struct { user: u32, id: u32, bytes: []const u8 },
+    /// A TCP stream may send again (a CONTINUE).
+    window: u32,
+    /// The server closed the stream; its slot is free.
+    closed: struct { user: u32, reason: frame.CloseReason },
+};
+
+pub const ReceiveError = error{
+    /// The server broke the protocol (a malformed packet, the handshake out of order, a CLOSE on
+    /// stream 0): the connection should be dropped.
+    Protocol,
+};
+
+pub const Client = struct {
+    state: State = .closed,
+    version: Version = .v1,
+    /// Both sides support UDP streams (v1 servers always do).
+    udp: bool = true,
+    /// v2 stream confirmation is on.
+    confirm: bool = false,
+    /// The window every TCP stream starts with (the CONTINUE on stream 0).
+    buffer_size: u32 = 0,
+    next_id: u32 = 1,
+    live: u32 = 0,
+    streams: [max_streams]Stream = @splat(.{}),
+    out: []u8,
+    out_len: usize = 0,
+
+    pub fn init(out: []u8) Client {
+        return .{ .out = out };
+    }
+
+    /// The WebSocket is open: start the handshake.
+    pub fn open(c: *Client) void {
+        c.reset();
+        c.state = .handshake;
+    }
+
+    /// The WebSocket is gone: every stream with it (the owner drops its own state).
+    pub fn reset(c: *Client) void {
+        const out = c.out;
+        const next = c.next_id;
+        c.* = .{ .out = out, .next_id = next };
+    }
+
+    pub fn ready(c: *const Client) bool {
+        return c.state == .ready;
+    }
+
+    /// The outbox's records so far; `drained` empties it.
+    pub fn outbox(c: *const Client) []const u8 {
+        return c.out[0..c.out_len];
+    }
+
+    pub fn drained(c: *Client) void {
+        c.out_len = 0;
+    }
+
+    /// Whether a packet of `n` bytes still fits into the outbox.
+    pub fn room(c: *const Client, n: usize) bool {
+        return c.out.len - c.out_len >= record_header + n;
+    }
+
+    /// The open stream with this id.
+    pub fn find(c: *Client, id: u32) ?*Stream {
+        if (id == 0) return null;
+        const s = &c.streams[id % max_streams];
+        return if (s.id == id) s else null;
+    }
+
+    /// Opens a stream to `host`:`port` (an IP literal or a name) and returns its id; null if the
+    /// client isn't ready, the table or the outbox is full, or the server has no UDP.
+    pub fn connect(c: *Client, kind: frame.StreamType, host: []const u8, port: u16, user: u32) ?u32 {
+        if (c.state != .ready or c.live == max_streams) return null;
+        if (kind == .udp and !c.udp) return null;
+        const packet_len = frame.header_len + 3 + host.len;
+        if (!c.room(packet_len)) return null;
+        var id = c.next_id;
+        while (id == 0 or c.streams[id % max_streams].id != 0) id +%= 1;
+        c.next_id = id +% 1;
+        c.streams[id % max_streams] = .{
+            .id = id,
+            .kind = kind,
+            .window = .init(c.buffer_size),
+            .connected = kind == .udp or !c.confirm,
+            .user = user,
+        };
+        c.live += 1;
+        c.put(.{ .stream_id = id, .payload = .{ .connect = .{ .stream_type = kind, .port = port, .hostname = host } } });
+        return id;
+    }
+
+    /// Whether DATA can go out on the stream now: it is connected and (TCP) has allowance.
+    pub fn canSend(c: *Client, id: u32) bool {
+        const s = c.find(id) orelse return false;
+        return s.connected and (s.kind == .udp or s.window.remaining > 0);
+    }
+
+    /// Queues one DATA packet with the bytes of `parts` (at most `max_data` in all), taking one
+    /// packet of the stream's allowance. False if it can't go now (see `canSend`) or the outbox is
+    /// full.
+    pub fn send(c: *Client, id: u32, parts: []const []const u8) bool {
+        var n: usize = 0;
+        for (parts) |p| n += p.len;
+        std.debug.assert(n <= max_data);
+        if (!c.canSend(id) or !c.room(frame.header_len + n)) return false;
+        const s = c.find(id).?;
+        if (s.kind == .tcp) _ = s.window.take();
+        c.putRecord(frame.header_len + n);
+        c.append(&frame.header(.data, id));
+        for (parts) |p| c.append(p);
+        return true;
+    }
+
+    /// Closes the stream (its slot is free at once; the server sends nothing back). Returns
+    /// false, keeping the stream, if the outbox has no room for the CLOSE.
+    pub fn close(c: *Client, id: u32, reason: frame.CloseReason) bool {
+        const s = c.find(id) orelse return true;
+        if (!c.room(frame.header_len + 1)) return false;
+        s.* = .{};
+        c.live -= 1;
+        c.put(.{ .stream_id = id, .payload = .{ .close = reason } });
+        return true;
+    }
+
+    /// Handles one message from the server.
+    pub fn receive(c: *Client, bytes: []const u8) ReceiveError!Event {
+        const p = frame.decode(bytes) catch |err| switch (err) {
+            // Packet types of later versions.
+            error.UnknownType => return .none,
+            error.Truncated => return error.Protocol,
+        };
+        switch (c.state) {
+            .closed => return .none,
+            .handshake => return c.handshake(p),
+            .ready => {},
+        }
+        switch (p.payload) {
+            .data => |d| {
+                const s = c.find(p.stream_id) orelse return .none;
+                return .{ .data = .{ .user = s.user, .id = s.id, .bytes = d } };
+            },
+            .@"continue" => |remaining| {
+                if (p.stream_id == 0) return .none;
+                const s = c.find(p.stream_id) orelse return .none;
+                if (s.kind != .tcp) return .none;
+                s.window.update(remaining);
+                if (!s.connected) {
+                    s.connected = true;
+                    return .{ .connected = s.user };
+                }
+                return .{ .window = s.user };
+            },
+            .close => |reason| {
+                if (p.stream_id == 0) return error.Protocol;
+                const s = c.find(p.stream_id) orelse return .none;
+                const user = s.user;
+                s.* = .{};
+                c.live -= 1;
+                return .{ .closed = .{ .user = user, .reason = reason } };
+            },
+            // Servers don't open streams; INFO belongs to the handshake.
+            .connect, .info => return .none,
+        }
+    }
+
+    fn handshake(c: *Client, p: frame.Packet) ReceiveError!Event {
+        if (p.stream_id != 0) return error.Protocol;
+        switch (p.payload) {
+            .info => |info| {
+                if (c.version == .v2 or info.major < 2) return error.Protocol;
+                c.version = .v2;
+                var server_udp = false;
+                var it: frame.ExtensionIterator = .{ .bytes = info.extensions };
+                while (it.next() catch return error.Protocol) |ext| switch (ext.id) {
+                    .udp => server_udp = true,
+                    .stream_confirmation => c.confirm = true,
+                    else => {},
+                };
+                c.udp = server_udp;
+                var extensions: [16]u8 = undefined;
+                var n = frame.putExtension(&extensions, 0, .udp, "") catch unreachable;
+                n = frame.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
+                c.put(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } });
+                return .none;
+            },
+            .@"continue" => |size| {
+                c.buffer_size = size;
+                c.state = .ready;
+                return .ready;
+            },
+            else => return error.Protocol,
+        }
+    }
+
+    fn put(c: *Client, p: frame.Packet) void {
+        const n = p.len();
+        std.debug.assert(c.room(n));
+        c.putRecord(n);
+        _ = p.encode(c.out[c.out_len..]) catch unreachable;
+        c.out_len += n;
+    }
+
+    fn putRecord(c: *Client, n: usize) void {
+        std.mem.writeInt(u32, c.out[c.out_len..][0..4], @intCast(n), .little);
+        c.out_len += record_header;
+    }
+
+    fn append(c: *Client, bytes: []const u8) void {
+        @memcpy(c.out[c.out_len..][0..bytes.len], bytes);
+        c.out_len += bytes.len;
+    }
+};
+
+/// Splits an outbox into its packets.
+pub const RecordIterator = struct {
+    bytes: []const u8,
+
+    pub fn next(it: *RecordIterator) ?[]const u8 {
+        if (it.bytes.len < record_header) return null;
+        const n = std.mem.readInt(u32, it.bytes[0..4], .little);
+        const p = it.bytes[record_header..][0..n];
+        it.bytes = it.bytes[record_header + n ..];
+        return p;
+    }
+};
+
+const testing = std.testing;
+
+/// A fake server: encodes packets for the client and decodes the client's outbox.
+const Fake = struct {
+    buffer: [256]u8 = undefined,
+
+    fn packet(f: *Fake, p: frame.Packet) []const u8 {
+        return p.encode(&f.buffer) catch unreachable;
+    }
+
+    /// The client's packets since the last call, decoded (slices into the outbox).
+    fn sent(c: *Client, out: []frame.Packet) ![]frame.Packet {
+        var it: RecordIterator = .{ .bytes = c.outbox() };
+        var n: usize = 0;
+        while (it.next()) |bytes| : (n += 1) out[n] = try frame.decode(bytes);
+        return out[0..n];
+    }
+};
+
+test "v2 handshake: INFO both ways, then the CONTINUE on stream 0" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    try testing.expectEqual(Event.none, try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .data = "x" } })));
+    c.open();
+    var exts: [16]u8 = undefined;
+    var n = try frame.putExtension(&exts, 0, .udp, "");
+    n = try frame.putExtension(&exts, n, .stream_confirmation, "");
+    try testing.expectEqual(Event.none, try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } })));
+    try testing.expect(!c.ready());
+    try testing.expect(c.confirm and c.udp);
+    var packets: [8]frame.Packet = undefined;
+    const sent = try Fake.sent(&c, &packets);
+    try testing.expectEqual(1, sent.len);
+    const info = sent[0].payload.info;
+    try testing.expectEqual(2, info.major);
+    var it: frame.ExtensionIterator = .{ .bytes = info.extensions };
+    try testing.expectEqual(frame.ExtensionId.udp, (try it.next()).?.id);
+    try testing.expectEqual(frame.ExtensionId.stream_confirmation, (try it.next()).?.id);
+    c.drained();
+    try testing.expectEqual(Event.ready, try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } })));
+    try testing.expectEqual(.v2, c.version);
+    try testing.expectEqual(128, c.buffer_size);
+}
+
+test "v1 fallback: the server starts with CONTINUE" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    c.open();
+    try testing.expectEqual(Event.ready, try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 64 } })));
+    try testing.expectEqual(.v1, c.version);
+    try testing.expect(!c.confirm);
+    try testing.expectEqual(0, c.outbox().len);
+    // Without confirmations a TCP stream can send at once, up to the window.
+    const id = c.connect(.tcp, "93.184.215.14", 80, 7).?;
+    try testing.expect(c.canSend(id));
+    try testing.expectEqual(64, c.find(id).?.window.remaining);
+}
+
+test "handshake errors" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    c.open();
+    try testing.expectError(error.Protocol, c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .data = "x" } })));
+    c.open();
+    try testing.expectError(error.Protocol, c.receive(f.packet(.{ .stream_id = 3, .payload = .{ .@"continue" = 1 } })));
+    c.open();
+    try testing.expectError(error.Protocol, c.receive("\x02\x00"));
+    c.open();
+    // Unknown packet types are skipped.
+    try testing.expectEqual(Event.none, try c.receive("\x09\x00\x00\x00\x00"));
+    try testing.expectEqual(Event.ready, try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } })));
+    try testing.expectError(error.Protocol, c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .close = .unknown } })));
+}
+
+test "streams: confirmation, flow control, data, close" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    try testing.expectEqual(null, c.connect(.tcp, "1.2.3.4", 80, 1));
+    c.open();
+    var exts: [16]u8 = undefined;
+    const n = try frame.putExtension(&exts, 0, .stream_confirmation, "");
+    _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
+    _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 2 } }));
+    c.drained();
+    // No UDP extension from the server: no UDP streams.
+    try testing.expectEqual(null, c.connect(.udp, "1.1.1.1", 53, 2));
+
+    const id = c.connect(.tcp, "1.2.3.4", 443, 5).?;
+    try testing.expectEqual(1, id);
+    var packets: [8]frame.Packet = undefined;
+    var sent = try Fake.sent(&c, &packets);
+    try testing.expectEqualDeep(frame.Connect{ .stream_type = .tcp, .port = 443, .hostname = "1.2.3.4" }, sent[0].payload.connect);
+    c.drained();
+    // Not connected until the confirmation.
+    try testing.expect(!c.send(id, &.{"early"}));
+    try testing.expectEqual(Event{ .connected = 5 }, try c.receive(f.packet(.{ .stream_id = id, .payload = .{ .@"continue" = 2 } })));
+    try testing.expect(c.send(id, &.{ "he", "llo" }));
+    try testing.expect(c.send(id, &.{"!"}));
+    try testing.expect(!c.send(id, &.{"no window"}));
+    sent = try Fake.sent(&c, &packets);
+    try testing.expectEqual(2, sent.len);
+    try testing.expectEqualStrings("hello", sent[0].payload.data);
+    try testing.expectEqual(id, sent[1].stream_id);
+    c.drained();
+    // A CONTINUE replaces the allowance.
+    try testing.expectEqual(Event{ .window = 5 }, try c.receive(f.packet(.{ .stream_id = id, .payload = .{ .@"continue" = 1 } })));
+    try testing.expect(c.send(id, &.{"a"}));
+    try testing.expect(!c.canSend(id));
+
+    const ev = try c.receive(f.packet(.{ .stream_id = id, .payload = .{ .data = "reply" } }));
+    try testing.expectEqual(5, ev.data.user);
+    try testing.expectEqualStrings("reply", ev.data.bytes);
+    // Packets for streams the client doesn't have are ignored.
+    try testing.expectEqual(Event.none, try c.receive(f.packet(.{ .stream_id = 99, .payload = .{ .data = "?" } })));
+    try testing.expectEqual(Event{ .closed = .{ .user = 5, .reason = .voluntary } }, try c.receive(f.packet(.{ .stream_id = id, .payload = .{ .close = .voluntary } })));
+    try testing.expectEqual(null, c.find(id));
+    try testing.expectEqual(0, c.live);
+
+    // The client's own close frees the slot and tells the server.
+    c.drained();
+    const id2 = c.connect(.tcp, "1.2.3.4", 22, 6).?;
+    try testing.expectEqual(2, id2);
+    try testing.expect(c.close(id2, .voluntary));
+    try testing.expectEqual(null, c.find(id2));
+    sent = try Fake.sent(&c, &packets);
+    try testing.expectEqual(frame.CloseReason.voluntary, sent[1].payload.close);
+}
+
+test "stream ids skip slots in use, and the outbox fills up" {
+    var out: [64]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    c.open();
+    _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 4 } }));
+    const a = c.connect(.udp, "1.1.1.1", 53, 1).?;
+    c.next_id = a + max_streams; // wraps around to a's slot
+    c.drained();
+    const b = c.connect(.udp, "1.1.1.1", 53, 2).?;
+    try testing.expectEqual(a + max_streams + 1, b);
+    try testing.expect(c.send(b, &.{"0123456789"}));
+    try testing.expect(c.send(b, &.{"0123456789"}));
+    // 64 bytes: the CONNECT (19), two DATA (19 each) and nothing more.
+    try testing.expect(!c.send(b, &.{"0123456789"}));
+    try testing.expectEqual(null, c.connect(.udp, "1.1.1.1", 53, 3));
+    try testing.expect(!c.close(b, .voluntary));
+    c.drained();
+    try testing.expect(c.close(b, .voluntary));
+    // A reset forgets the streams, but ids keep counting up.
+    c.reset();
+    try testing.expectEqual(null, c.find(a));
+    try testing.expect(c.next_id > b);
+}

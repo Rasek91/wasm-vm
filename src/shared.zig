@@ -1,15 +1,17 @@
-//! Code shared by the native CLI and the engine: the Wisp packets and flow control, and the
-//! WebSocket framing. The build compiles this for the engine's wasm32/wasm64 freestanding
+//! Code shared by the native CLI and the engine: the Wisp packets, flow control and client,
+//! and the WebSocket framing. The build compiles this for the engine's wasm32/wasm64 freestanding
 //! targets, analysing every function, so the shared code keeps building there before the
 //! engine uses it.
 
 const std = @import("std");
 
 pub const wisp_frame = @import("wisp/frame.zig");
+pub const wisp_client = @import("wisp/client.zig");
 pub const websocket_frame = @import("websocket/frame.zig");
 
 comptime {
     refAll(wisp_frame);
+    refAll(wisp_client);
     refAll(websocket_frame);
 }
 
