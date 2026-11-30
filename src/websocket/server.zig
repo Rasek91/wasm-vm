@@ -1,6 +1,6 @@
 //! The server side of RFC 6455 on top of `std.http.Server`: checking an upgrade request,
 //! answering it, then reading messages (reassembling fragments, answering pings and the close
-//! handshake) and writing them from several tasks at once.
+//! handshake) and queueing frames, on buffers an event loop fills and drains.
 
 const std = @import("std");
 const Io = std.Io;
@@ -129,152 +129,282 @@ pub fn writeAccept(out: *Io.Writer, key: []const u8, protocol: ?[]const u8) Io.W
     try out.writeAll("\r\n\r\n");
 }
 
-/// One accepted WebSocket. One task reads (`readMessage`); any task may write (`writeMessage`,
-/// `ping`, `close`), whole frames at a time under a lock.
+/// One accepted WebSocket, driven by an event loop: nothing here touches a socket. The caller puts
+/// what arrives into `readBuffer` / `received`, takes messages with `next` (answering pings and
+/// the close handshake on the way) and sends `pending` / `sent`. Writes queue whole frames.
 pub const Conn = struct {
-    io: Io,
-    in: *Io.Reader,
-    out: *Io.Writer,
+    gpa: std.mem.Allocator,
     assembler: frame.Assembler,
-    /// Holds the message being reassembled, `max_message` bytes.
-    message: []u8,
-    write_lock: Io.Mutex = .init,
+    /// Bytes from the peer; `in.items[in_start..]` are not consumed yet.
+    in: std.ArrayList(u8) = .empty,
+    in_start: usize = 0,
+    /// The length of the frame starting at `in_start` once its header arrived, so that
+    /// `readBuffer` makes room for all of it.
+    want: usize = 0,
+    /// The message `next` returned, until `consume`.
+    held: ?Held = null,
+    /// A fragmented message being reassembled.
+    fragments: std.ArrayList(u8) = .empty,
+    /// Bytes for the peer; `out.items[out_start..]` are not sent yet.
+    out: std.ArrayList(u8) = .empty,
+    out_start: usize = 0,
     /// Set once a close frame went out; nothing may follow it.
     close_sent: bool = false,
-    /// When the last frame arrived (awake clock, ns), for keepalive timeouts.
-    last_receive: std.atomic.Value(i64),
+    /// When the last frame header arrived (awake clock, ns), for keepalive timeouts.
+    last_receive: i64,
 
-    pub fn init(io: Io, in: *Io.Reader, out: *Io.Writer, message_buffer: []u8) Conn {
-        return .{
-            .io = io,
-            .in = in,
-            .out = out,
-            .assembler = .{ .max_message = message_buffer.len },
-            .message = message_buffer,
-            .last_receive = .init(now(io)),
-        };
+    const Held = struct { message: Message, frame_len: usize };
+
+    /// How much `readBuffer` offers at least.
+    pub const read_size = 16 << 10;
+
+    pub fn init(gpa: std.mem.Allocator, max_message: usize, t: i64) Conn {
+        return .{ .gpa = gpa, .assembler = .{ .max_message = max_message }, .last_receive = t };
+    }
+
+    pub fn deinit(c: *Conn) void {
+        c.in.deinit(c.gpa);
+        c.fragments.deinit(c.gpa);
+        c.out.deinit(c.gpa);
+    }
+
+    /// Room to read into, at least `read_size` bytes, more if a frame being received needs it.
+    /// Not while a message is held.
+    pub fn readBuffer(c: *Conn) error{OutOfMemory}![]u8 {
+        std.debug.assert(c.held == null);
+        if (c.in_start > 0) {
+            const rest = c.in.items[c.in_start..];
+            std.mem.copyForwards(u8, c.in.items[0..rest.len], rest);
+            c.in.items.len = rest.len;
+            c.in_start = 0;
+        }
+        const need = @max(read_size, c.want -| c.in.items.len);
+        try c.in.ensureUnusedCapacity(c.gpa, need);
+        return c.in.unusedCapacitySlice();
+    }
+
+    /// `n` bytes were read into `readBuffer`.
+    pub fn received(c: *Conn, n: usize) void {
+        c.in.items.len += n;
+    }
+
+    /// The bytes received and not consumed yet (the HTTP request before the upgrade).
+    pub fn input(c: *const Conn) []u8 {
+        return c.in.items[c.in_start..];
+    }
+
+    /// Consumes `n` bytes of `input` (the HTTP request head).
+    pub fn discard(c: *Conn, n: usize) void {
+        c.in_start += n;
     }
 
     pub const ReadError = error{
-        /// The peer broke the protocol; the close code says how. A close frame was sent.
+        /// The peer broke the protocol; the close code says how. A close frame was queued.
         Protocol,
-        /// The peer closed the connection, or the transport failed.
+        /// The peer closed the WebSocket; the close frame was answered.
         Closed,
-    } || Io.Cancelable;
+        OutOfMemory,
+    };
 
     pub const Message = struct { opcode: Opcode, data: []u8 };
 
-    /// Reads the next text or binary message, answering control frames on the way. Returns null
-    /// after the close handshake. The data is valid until the next call.
-    pub fn readMessage(c: *Conn) ReadError!?Message {
+    /// The next text or binary message, or null until more bytes arrive. Control frames are
+    /// answered on the way. The message stays valid (and `next` returns it again) until `consume`.
+    pub fn next(c: *Conn, t: i64) ReadError!?Message {
+        if (c.held) |h| return h.message;
         while (true) {
-            const first = c.in.peekArray(2) catch return error.Closed;
-            const n = frame.headerLen(first.*);
-            const bytes = c.in.peek(n) catch return error.Closed;
-            const h, _ = (frame.decodeHeader(bytes) catch return c.fail(.protocol_error)).?;
-            c.in.toss(n);
-            c.last_receive.store(now(c.io), .monotonic);
+            const bytes = c.in.items[c.in_start..];
+            const h, const n = (frame.decodeHeader(bytes) catch return c.fail(.protocol_error)) orelse return null;
+            c.last_receive = t;
             // Clients mask everything (RFC 6455 5.1).
             const key = h.mask orelse return c.fail(.protocol_error);
-            switch (c.assembler.frame(h) catch |err| return c.fail(switch (err) {
+            // Refuse a message that can't fit before waiting for its payload.
+            var probe = c.assembler;
+            _ = probe.frame(h) catch |err| return c.fail(switch (err) {
                 error.MessageTooBig => .message_too_big,
                 else => .protocol_error,
-            })) {
+            });
+            const frame_len = n + @as(usize, @intCast(h.len));
+            if (bytes.len < frame_len) {
+                c.want = frame_len;
+                return null;
+            }
+            c.want = 0;
+            const payload = bytes[n..frame_len];
+            unmask(key, payload);
+            switch (c.assembler.frame(h) catch unreachable) {
                 .control => {
-                    var payload_buffer: [frame.max_control_len]u8 = undefined;
-                    const payload = payload_buffer[0..@intCast(h.len)];
-                    c.in.readSliceAll(payload) catch return error.Closed;
-                    frame.applyMask(key, payload, 0);
+                    c.in_start += frame_len;
                     switch (h.opcode) {
-                        .ping => c.writeMessage(.pong, &.{payload}) catch return error.Closed,
+                        .ping => c.writeMessage(.pong, &.{payload}) catch |err| switch (err) {
+                            error.Closed => return error.Closed,
+                            error.OutOfMemory => return error.OutOfMemory,
+                        },
                         .pong => {},
                         .close => {
                             const status_frame = frame.decodeClose(payload) catch return c.fail(.protocol_error);
                             // Echo the status, then the server closes the TCP connection.
                             c.close(status_frame.code orelse .normal, "");
-                            return null;
+                            return error.Closed;
                         },
                         else => unreachable,
                     }
                 },
                 .data => |d| {
-                    const start: usize = @intCast(d.offset);
-                    const payload = c.message[start..][0..@intCast(h.len)];
-                    c.in.readSliceAll(payload) catch return error.Closed;
-                    frame.applyMask(key, payload, 0);
-                    if (!d.last) continue;
-                    const data = c.message[0 .. start + payload.len];
-                    if (d.opcode == .text and !std.unicode.utf8ValidateSlice(data)) return c.fail(.invalid_payload);
-                    return .{ .opcode = d.opcode, .data = data };
+                    var message: Message = .{ .opcode = d.opcode, .data = payload };
+                    var held_len = frame_len;
+                    if (d.offset != 0 or !d.last) {
+                        try c.fragments.appendSlice(c.gpa, payload);
+                        c.in_start += frame_len;
+                        if (!d.last) continue;
+                        message.data = c.fragments.items;
+                        held_len = 0;
+                    }
+                    if (d.opcode == .text and !std.unicode.utf8ValidateSlice(message.data)) return c.fail(.invalid_payload);
+                    c.held = .{ .message = message, .frame_len = held_len };
+                    return message;
                 },
             }
         }
     }
 
-    /// Sends a close frame with `code` and reports the protocol error.
+    /// Done with the message `next` returned.
+    pub fn consume(c: *Conn) void {
+        const h = c.held orelse return;
+        c.in_start += h.frame_len;
+        c.fragments.clearRetainingCapacity();
+        c.held = null;
+        if (c.in_start == c.in.items.len) {
+            c.in.items.len = 0;
+            c.in_start = 0;
+        }
+    }
+
+    /// Queues a close frame with `code` and reports the protocol error.
     fn fail(c: *Conn, code: CloseCode) ReadError {
         c.close(code, "");
         return error.Protocol;
     }
 
-    pub const WriteError = error{ WriteFailed, Closed };
+    pub const WriteError = error{ Closed, OutOfMemory };
 
-    /// Writes one unfragmented message made of `parts`.
+    /// Queues one unfragmented message made of `parts`.
     pub fn writeMessage(c: *Conn, opcode: Opcode, parts: []const []const u8) WriteError!void {
-        c.write_lock.lockUncancelable(c.io);
-        defer c.write_lock.unlock(c.io);
-        return c.writeFrameLocked(opcode, parts);
-    }
-
-    /// Takes the write lock for several `writeFrameLocked` calls, so other writers can check a
-    /// condition and write atomically with respect to each other.
-    pub fn lock(c: *Conn) void {
-        c.write_lock.lockUncancelable(c.io);
-    }
-
-    pub fn unlock(c: *Conn) void {
-        c.write_lock.unlock(c.io);
-    }
-
-    /// Writes one frame; the caller holds the write lock.
-    pub fn writeFrameLocked(c: *Conn, opcode: Opcode, parts: []const []const u8) WriteError!void {
         if (c.close_sent) return error.Closed;
-        var len: u64 = 0;
+        var len: usize = 0;
         for (parts) |p| len += p.len;
         var header_buffer: [frame.max_header_len]u8 = undefined;
         const header = (frame.Header{ .opcode = opcode, .len = len }).encode(&header_buffer);
-        c.out.writeAll(header) catch return error.WriteFailed;
-        for (parts) |p| c.out.writeAll(p) catch return error.WriteFailed;
-        c.out.flush() catch return error.WriteFailed;
+        try c.reserve(header.len + len);
+        c.out.appendSliceAssumeCapacity(header);
+        for (parts) |p| c.out.appendSliceAssumeCapacity(p);
     }
 
-    /// Sends a ping unless another task is writing (a busy writer shows the connection is in use
+    /// Room at the end of the queue for a binary frame of up to `max` payload bytes, to fill in
+    /// place (e.g. straight from a socket); `endFrame` queues it. Not after a close frame.
+    pub fn beginFrame(c: *Conn, max: usize) error{OutOfMemory}![]u8 {
+        std.debug.assert(max <= 0xffff and !c.close_sent);
+        try c.reserve(4 + max);
+        return c.out.unusedCapacitySlice()[4..][0..max];
+    }
+
+    /// Queues the frame `beginFrame` made room for, with its first `n` payload bytes.
+    pub fn endFrame(c: *Conn, n: usize) void {
+        const at = c.out.items.len;
+        const room = c.out.unusedCapacitySlice();
+        if (n < 126) {
+            // A short header: move the payload up to it.
+            std.mem.copyForwards(u8, room[2..][0..n], room[4..][0..n]);
+            room[0..2].* = .{ 0x80 | @as(u8, @intFromEnum(Opcode.binary)), @intCast(n) };
+            c.out.items.len = at + 2 + n;
+        } else {
+            room[0..4].* = .{ 0x80 | @as(u8, @intFromEnum(Opcode.binary)), 126, @intCast(n >> 8), @truncate(n) };
+            c.out.items.len = at + 4 + n;
+        }
+    }
+
+    /// Queues bytes that are not a frame (the HTTP response).
+    pub fn writeRaw(c: *Conn, bytes: []const u8) error{OutOfMemory}!void {
+        try c.reserve(bytes.len);
+        c.out.appendSliceAssumeCapacity(bytes);
+    }
+
+    fn reserve(c: *Conn, n: usize) error{OutOfMemory}!void {
+        // Move the unsent bytes to the front rather than grow past what was sent, when that
+        // moves no more than was sent (so each byte moves once at most).
+        const unsent = c.out.items.len - c.out_start;
+        if (c.out_start > 0 and c.out_start >= unsent and c.out.unusedCapacitySlice().len < n) {
+            const rest = c.out.items[c.out_start..];
+            std.mem.copyForwards(u8, c.out.items[0..rest.len], rest);
+            c.out.items.len = rest.len;
+            c.out_start = 0;
+        }
+        try c.out.ensureUnusedCapacity(c.gpa, n);
+    }
+
+    /// Queues a ping unless frames are waiting to go out (a busy connection shows it is in use
     /// anyway). Returns false if the connection is closed.
     pub fn ping(c: *Conn) bool {
-        if (!c.write_lock.tryLock()) return true;
-        defer c.write_lock.unlock(c.io);
-        c.writeFrameLocked(.ping, &.{}) catch return false;
+        if (c.close_sent) return false;
+        if (c.pending().len != 0) return true;
+        c.writeMessage(.ping, &.{}) catch return false;
         return true;
     }
 
-    /// Sends a close frame, once. Errors are ignored: the connection is going away either way.
+    /// Queues a close frame, once. Errors are ignored: the connection is going away either way.
     pub fn close(c: *Conn, code: CloseCode, reason: []const u8) void {
-        c.write_lock.lockUncancelable(c.io);
-        defer c.write_lock.unlock(c.io);
         if (c.close_sent) return;
         var buffer: [frame.max_control_len]u8 = undefined;
-        c.writeFrameLocked(.close, &.{frame.encodeClose(code, reason, &buffer)}) catch {};
+        c.writeMessage(.close, &.{frame.encodeClose(code, reason, &buffer)}) catch {};
         c.close_sent = true;
     }
 
-    /// Nanoseconds since the last frame arrived.
-    pub fn idle(c: *const Conn) i64 {
-        return now(c.io) - c.last_receive.load(.monotonic);
+    /// The bytes waiting to be sent.
+    pub fn pending(c: *const Conn) []const u8 {
+        return c.out.items[c.out_start..];
+    }
+
+    /// `n` bytes of `pending` went out.
+    pub fn sent(c: *Conn, n: usize) void {
+        c.out_start += n;
+        if (c.out_start == c.out.items.len) {
+            c.out.items.len = 0;
+            c.out_start = 0;
+        }
+    }
+
+    /// Frees buffers that are empty but grew large, so an idle connection holds little memory.
+    pub fn shrink(c: *Conn) void {
+        const keep = 64 << 10;
+        if (c.held == null and c.in.items.len == c.in_start and c.in.capacity > keep) {
+            c.in.clearAndFree(c.gpa);
+            c.in_start = 0;
+        }
+        if (c.fragments.items.len == 0 and c.fragments.capacity > keep) c.fragments.clearAndFree(c.gpa);
+        if (c.pending().len == 0 and c.out.capacity > keep) {
+            c.out.clearAndFree(c.gpa);
+            c.out_start = 0;
+        }
+    }
+
+    /// Nanoseconds from the last frame to `t`.
+    pub fn idle(c: *const Conn, t: i64) i64 {
+        return t - c.last_receive;
     }
 };
 
-fn now(io: Io) i64 {
-    return @intCast(Io.Clock.awake.now(io).toNanoseconds());
+/// `frame.applyMask` for a whole payload, 32 bytes at a time.
+fn unmask(key: [4]u8, data: []u8) void {
+    const V = @Vector(32, u8);
+    var pattern: [32]u8 = undefined;
+    for (&pattern, 0..) |*b, i| b.* = key[i & 3];
+    const k: V = pattern;
+    var i: usize = 0;
+    while (i + 32 <= data.len) : (i += 32) {
+        const v: V = data[i..][0..32].*;
+        data[i..][0..32].* = v ^ k;
+    }
+    frame.applyMask(key, data[i..], i);
 }
 
 const testing = std.testing;
@@ -340,6 +470,25 @@ fn clientFrame(buffer: []u8, fin: bool, opcode: Opcode, payload: []const u8) []u
     return buffer[0 .. header.len + payload.len];
 }
 
+/// Feeds `bytes` to `c` in pieces of `step` bytes, collecting messages (as "opcode:data;").
+fn feed(c: *Conn, bytes: []const u8, step: usize, log: *std.ArrayList(u8)) (Conn.ReadError || error{TestExpectedEqual})!void {
+    var at: usize = 0;
+    while (true) {
+        while (try c.next(0)) |m| {
+            try log.print(testing.allocator, "{d}:{s};", .{ @intFromEnum(m.opcode), m.data });
+            // Held until consumed.
+            try testing.expectEqual(m.data.ptr, (try c.next(0)).?.data.ptr);
+            c.consume();
+        }
+        if (at == bytes.len) return;
+        const buffer = try c.readBuffer();
+        const n = @min(step, bytes.len - at, buffer.len);
+        @memcpy(buffer[0..n], bytes[at..][0..n]);
+        c.received(n);
+        at += n;
+    }
+}
+
 test "reading messages" {
     var input: [512]u8 = undefined;
     var n: usize = 0;
@@ -347,24 +496,21 @@ test "reading messages" {
     n += clientFrame(input[n..], true, .ping, "p!").len;
     n += clientFrame(input[n..], true, .continuation, "def").len;
     n += clientFrame(input[n..], true, .text, "héllo").len;
+    n += clientFrame(input[n..], true, .binary, "xyz").len;
     n += clientFrame(input[n..], true, .close, "\x03\xe8bye").len;
 
-    var in: Io.Reader = .fixed(input[0..n]);
-    var out_buffer: [256]u8 = undefined;
-    var out: Io.Writer = .fixed(&out_buffer);
-    var message_buffer: [16]u8 = undefined;
-    var c: Conn = .init(testing.io, &in, &out, &message_buffer);
-
-    const m1 = (try c.readMessage()).?;
-    try testing.expectEqual(Opcode.binary, m1.opcode);
-    try testing.expectEqualStrings("abcdef", m1.data);
-    const m2 = (try c.readMessage()).?;
-    try testing.expectEqual(Opcode.text, m2.opcode);
-    try testing.expectEqualStrings("héllo", m2.data);
-    try testing.expectEqual(null, try c.readMessage());
-    // The pong, then the echoed close: unmasked server frames.
-    try testing.expectEqualSlices(u8, "\x8a\x02p!\x88\x02\x03\xe8", out.buffered());
-    try testing.expectError(error.Closed, c.writeMessage(.binary, &.{"late"}));
+    // All at once, a byte at a time, and in between.
+    for ([_]usize{ n, 1, 3, 7 }) |step| {
+        var c: Conn = .init(testing.allocator, 16, 0);
+        defer c.deinit();
+        var log: std.ArrayList(u8) = .empty;
+        defer log.deinit(testing.allocator);
+        try testing.expectError(error.Closed, feed(&c, input[0..n], step, &log));
+        try testing.expectEqualStrings("2:abcdef;1:héllo;2:xyz;", log.items);
+        // The pong, then the echoed close: unmasked server frames.
+        try testing.expectEqualSlices(u8, "\x8a\x02p!\x88\x02\x03\xe8", c.pending());
+        try testing.expectError(error.Closed, c.writeMessage(.binary, &.{"late"}));
+    }
 }
 
 test "protocol errors close the connection" {
@@ -373,8 +519,8 @@ test "protocol errors close the connection" {
     const cases = [_]Case{
         // Unmasked client frame.
         .{ "\x82\x01x", "\x88\x02\x03\xea" },
-        // Too big for the 16-byte message buffer.
-        .{ clientFrame(&frames[0], true, .binary, "0123456789abcdefg"), "\x88\x02\x03\xf1" },
+        // Too big for the 16-byte message: refused as soon as the header is in.
+        .{ clientFrame(&frames[0], true, .binary, "0123456789abcdefg")[0..6], "\x88\x02\x03\xf1" },
         // Continuation without a message.
         .{ clientFrame(&frames[1], true, .continuation, "x"), "\x88\x02\x03\xea" },
         // Invalid UTF-8 in a text message.
@@ -383,37 +529,78 @@ test "protocol errors close the connection" {
         .{ clientFrame(&frames[3], true, .close, "\x03\xed"), "\x88\x02\x03\xea" },
     };
     for (cases) |case| {
-        var in: Io.Reader = .fixed(case[0]);
-        var out_buffer: [64]u8 = undefined;
-        var out: Io.Writer = .fixed(&out_buffer);
-        var message_buffer: [16]u8 = undefined;
-        var c: Conn = .init(testing.io, &in, &out, &message_buffer);
-        try testing.expectError(error.Protocol, c.readMessage());
-        try testing.expectEqualSlices(u8, case[1], out.buffered());
+        var c: Conn = .init(testing.allocator, 16, 0);
+        defer c.deinit();
+        var log: std.ArrayList(u8) = .empty;
+        defer log.deinit(testing.allocator);
+        try testing.expectError(error.Protocol, feed(&c, case[0], 64, &log));
+        try testing.expectEqualSlices(u8, case[1], c.pending());
     }
-    // A connection that ends mid-frame.
-    var in: Io.Reader = .fixed("\x82\x81\x00");
-    var out_buffer: [64]u8 = undefined;
-    var out: Io.Writer = .fixed(&out_buffer);
-    var message_buffer: [16]u8 = undefined;
-    var c: Conn = .init(testing.io, &in, &out, &message_buffer);
-    try testing.expectError(error.Closed, c.readMessage());
+    // A frame that hasn't fully arrived is no message yet.
+    var c: Conn = .init(testing.allocator, 16, 0);
+    defer c.deinit();
+    var log: std.ArrayList(u8) = .empty;
+    defer log.deinit(testing.allocator);
+    try feed(&c, "\x82\x81\x00", 64, &log);
+    try testing.expectEqual(0, log.items.len);
+    try testing.expectEqual(0, c.pending().len);
 }
 
 test "writing messages" {
-    var out_buffer: [70000]u8 = undefined;
-    var out: Io.Writer = .fixed(&out_buffer);
-    var in: Io.Reader = .fixed("");
-    var c: Conn = .init(testing.io, &in, &out, &.{});
+    var c: Conn = .init(testing.allocator, 0, 0);
+    defer c.deinit();
     try c.writeMessage(.binary, &.{ "\x02\x01\x00\x00\x00", "hi" });
-    try testing.expectEqualSlices(u8, "\x82\x07\x02\x01\x00\x00\x00hi", out.buffered());
-    out = .fixed(&out_buffer);
+    try testing.expectEqualSlices(u8, "\x82\x07\x02\x01\x00\x00\x00hi", c.pending());
+    c.sent(3);
+    try testing.expectEqualSlices(u8, "\x01\x00\x00\x00hi", c.pending());
+    c.sent(6);
+    try testing.expectEqual(0, c.pending().len);
     const big: [65536]u8 = @splat('x');
     try c.writeMessage(.binary, &.{&big});
-    try testing.expectEqualSlices(u8, "\x82\x7f\x00\x00\x00\x00\x00\x01\x00\x00", out.buffered()[0..10]);
-    try testing.expectEqual(65546, out.buffered().len);
-    out = .fixed(&out_buffer);
+    try testing.expectEqualSlices(u8, "\x82\x7f\x00\x00\x00\x00\x00\x01\x00\x00", c.pending()[0..10]);
+    try testing.expectEqual(65546, c.pending().len);
+    // Busy: no ping.
+    try testing.expect(c.ping());
+    try testing.expectEqual(65546, c.pending().len);
+    c.sent(65546);
+    c.shrink();
+    try testing.expectEqual(0, c.out.capacity);
+    try testing.expect(c.ping());
+    try testing.expectEqualSlices(u8, "\x89\x00", c.pending());
+    c.sent(2);
     c.close(.going_away, "");
     c.close(.normal, "");
-    try testing.expectEqualSlices(u8, "\x88\x02\x03\xe9", out.buffered());
+    try testing.expectEqualSlices(u8, "\x88\x02\x03\xe9", c.pending());
+    try testing.expect(!c.ping());
+}
+
+test "frames filled in place" {
+    var c: Conn = .init(testing.allocator, 0, 0);
+    defer c.deinit();
+    for ([_]usize{ 3, 125, 126, 300 }) |n| {
+        const room = try c.beginFrame(400);
+        for (room[0..n], 0..) |*b, i| b.* = @truncate(i);
+        c.endFrame(n);
+        var expected: Conn = .init(testing.allocator, 0, 0);
+        defer expected.deinit();
+        try expected.writeMessage(.binary, &.{room[0..0]});
+        var payload: [400]u8 = undefined;
+        for (payload[0..n], 0..) |*b, i| b.* = @truncate(i);
+        expected.out.clearRetainingCapacity();
+        try expected.writeMessage(.binary, &.{payload[0..n]});
+        try testing.expectEqualSlices(u8, expected.pending(), c.pending());
+        c.sent(c.pending().len);
+    }
+}
+
+test unmask {
+    var a: [100]u8 = undefined;
+    for (&a, 0..) |*b, i| b.* = @truncate(i * 7);
+    var b = a;
+    const key: [4]u8 = .{ 1, 0x80, 0x33, 0xfe };
+    for (0..a.len) |n| {
+        unmask(key, a[0..n]);
+        frame.applyMask(key, b[0..n], 0);
+        try testing.expectEqualSlices(u8, &b, &a);
+    }
 }

@@ -146,7 +146,7 @@ const Fixture = struct {
     sink: net.Server,
     listener: net.Server,
     server: server.Server,
-    server_future: Io.Future(Io.Cancelable!void),
+    server_future: Io.Future(server.Server.ServeError!void),
     rules: [2]policy.Rule,
 
     fn start(f: *Fixture, io: Io, config: server.Config) !void {
@@ -370,7 +370,12 @@ test "v2: handshake, udp, stream confirmation, abrupt disconnect" {
     }
     try c.send(.{ .stream_id = 7, .payload = .{ .data = "hello" } });
     try c.expectPacket(.{ .stream_id = 7, .payload = .{ .data = "hello" } });
-    try testing.expectEqual(3, f.echo.open.load(.monotonic));
+    // The echo server counts a connection once its task runs, which may lag the connect.
+    try eventually(io, &f, struct {
+        fn done(fx: *Fixture) bool {
+            return fx.echo.open.load(.monotonic) == 3;
+        }
+    }.done);
 
     // Dropping the WebSocket closes every destination socket.
     c.close();
@@ -379,4 +384,137 @@ test "v2: handshake, udp, stream confirmation, abrupt disconnect" {
             return fx.echo.open.load(.monotonic) == 0 and fx.server.connections.load(.monotonic) == 0;
         }
     }.done);
+}
+
+test "big and fragmented messages, many streams, shutdown with streams open" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null, .max_streams = 300 });
+    defer f.stop();
+
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", ""));
+    defer c.close();
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+    const echo_port = f.echo.listener.socket.address.getPort();
+    const echo: wisp.Payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } };
+
+    // 4 MiB through one stream in 64 packets, sent before reading anything back: the server
+    // buffers towards the echo server and holds the echoes back meanwhile.
+    try c.send(.{ .stream_id = 1, .payload = echo });
+    const packet_len = 64 << 10;
+    var expected: [packet_len]u8 = undefined;
+    for (&expected, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    for (0..64) |_| try c.send(.{ .stream_id = 1, .payload = .{ .data = &expected } });
+    var echoed: usize = 0;
+    while (echoed < 64 * packet_len) {
+        const p = (try c.receive()).?;
+        try testing.expectEqual(1, p.stream_id);
+        switch (p.payload) {
+            .data => |d| {
+                try testing.expectEqualSlices(u8, expected[echoed % packet_len ..][0..@min(d.len, packet_len - echoed % packet_len)], d[0..@min(d.len, packet_len - echoed % packet_len)]);
+                echoed += d.len;
+            },
+            .@"continue" => {},
+            else => return error.UnexpectedPacket,
+        }
+    }
+    try testing.expectEqual(64 * packet_len, echoed);
+
+    // One packet in three WebSocket frames with a ping in between, written a byte at a time.
+    var frames: [256]u8 = undefined;
+    var n: usize = 0;
+    const packet = wisp.header(.data, 1) ++ "fragmented!".*;
+    n += clientFrame(frames[n..], false, .binary, packet[0..7]);
+    n += clientFrame(frames[n..], true, .ping, "p");
+    n += clientFrame(frames[n..], false, .continuation, packet[7..12]);
+    n += clientFrame(frames[n..], true, .continuation, packet[12..]);
+    for (frames[0..n]) |b| {
+        try c.writer.interface.writeByte(b);
+        try c.writer.interface.flush();
+    }
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (got.items.len < "fragmented!".len) {
+        const p = (try c.receive()).?;
+        if (p.payload == .@"continue") continue;
+        try got.appendSlice(testing.allocator, p.payload.data);
+    }
+    try testing.expectEqualStrings("fragmented!", got.items);
+
+    // 250 streams at once.
+    for (2..252) |id| try c.send(.{ .stream_id = @intCast(id), .payload = echo });
+    for (2..252) |id| {
+        var buffer: [16]u8 = undefined;
+        try c.send(.{ .stream_id = @intCast(id), .payload = .{ .data = try std.fmt.bufPrint(&buffer, "hello {d}", .{id}) } });
+    }
+    var seen: std.DynamicBitSetUnmanaged = try .initEmpty(testing.allocator, 252);
+    defer seen.deinit(testing.allocator);
+    var count: usize = 0;
+    while (count < 250) {
+        const p = (try c.receive()).?;
+        if (p.payload == .@"continue") continue;
+        var buffer: [16]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&buffer, "hello {d}", .{p.stream_id}), p.payload.data);
+        try testing.expect(!seen.isSet(p.stream_id));
+        seen.set(p.stream_id);
+        count += 1;
+    }
+    try eventually(io, &f, struct {
+        fn done(fx: *Fixture) bool {
+            return fx.echo.open.load(.monotonic) == 251;
+        }
+    }.done);
+    // The fixture stops the server with all of them open.
+}
+
+/// A masked client frame; returns its length.
+fn clientFrame(buffer: []u8, fin: bool, opcode: wsframe.Opcode, payload: []const u8) usize {
+    const key: [4]u8 = .{ 9, 8, 7, 6 };
+    var header_buffer: [wsframe.max_header_len]u8 = undefined;
+    const header = (wsframe.Header{ .fin = fin, .opcode = opcode, .mask = key, .len = payload.len }).encode(&header_buffer);
+    @memcpy(buffer[0..header.len], header);
+    @memcpy(buffer[header.len..][0..payload.len], payload);
+    wsframe.applyMask(key, buffer[header.len..][0..payload.len], 0);
+    return header.len + payload.len;
+}
+
+test "packets sent along with the upgrade request" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null });
+    defer f.stop();
+
+    // A v1 client that doesn't wait for the 101: request, CONNECT and DATA in one write.
+    const address: net.IpAddress = .{ .ip4 = .loopback(f.port()) };
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var bytes: [512]u8 = undefined;
+    var n: usize = 0;
+    const request = "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    @memcpy(bytes[0..request.len], request);
+    n += request.len;
+    var packet: [64]u8 = undefined;
+    const echo_port = f.echo.listener.socket.address.getPort();
+    n += clientFrame(bytes[n..], true, .binary, try (wisp.Packet{ .stream_id = 3, .payload = .{
+        .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" },
+    } }).encode(&packet));
+    n += clientFrame(bytes[n..], true, .binary, try (wisp.Packet{ .stream_id = 3, .payload = .{ .data = "early" } }).encode(&packet));
+    var w = stream.writer(io, &.{});
+    try w.interface.writeAll(bytes[0..n]);
+
+    var c: Client = undefined;
+    c.io = io;
+    c.stream = stream;
+    c.reader = stream.reader(io, &c.recv_buffer);
+    const r = &c.reader.interface;
+    try testing.expectEqualStrings("HTTP/1.1 101 Switching Protocols\r\n", try r.takeDelimiterInclusive('\n'));
+    while (!std.mem.eql(u8, try r.takeDelimiterInclusive('\n'), "\r\n")) {}
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+    try c.expectPacket(.{ .stream_id = 3, .payload = .{ .data = "early" } });
 }
