@@ -1,7 +1,9 @@
 name: pages
 
 # The static site: build/site.sh builds the page, both engines, coi-serviceworker and the Alpine
-# demo image into zig-out/site, and the site is uploaded as the `github-pages` artifact. On main it is then deployed to GitHub Pages, but only once Pages is set
+# demo image into zig-out/site, `zig build e2e` boots it in headless Chrome (from a plain static
+# server through coi-serviceworker, and from `wasm-vm serve`), and the site is uploaded as the
+# `github-pages` artifact. On main it is then deployed to GitHub Pages, but only once Pages is set
 # up for it (README.md, Deploy): Settings > Pages > Source "GitHub Actions", and the repository
 # variable PAGES_ENABLED = true. Until then the deploy job is skipped, and pull requests never
 # deploy.
@@ -35,6 +37,18 @@ jobs:
             ~/.cache/wasm-vm/demo/apk
           key: demo-${{ hashFiles('build/demo-image.sh') }}
       - run: build/site.sh zig-out/site
+      # The runner's Chrome; it has no sandbox to use there.
+      - name: e2e from a static server (coi-serviceworker), engine32
+        env:
+          CHROME_FLAGS: --no-sandbox
+        run: |
+          python3 -m http.server --bind 127.0.0.1 8000 --directory zig-out/site > /dev/null 2>&1 &
+          trap "kill $!" EXIT
+          zig build e2e -- --url http://127.0.0.1:8000/
+      - name: e2e from wasm-vm serve, engine64, 2 vCPUs
+        env:
+          CHROME_FLAGS: --no-sandbox
+        run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2
       - uses: actions/upload-pages-artifact@v5
         with:
           path: zig-out/site

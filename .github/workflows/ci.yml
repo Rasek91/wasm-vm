@@ -19,7 +19,11 @@ jobs:
       - run: zig build
       - run: zig build -Dmemory=32
       - run: zig build -Dmemory=64
-      - run: zig build test --summary all
+      # The unit tests run natively on the host, the same for both engine builds (the second run
+      # is mostly cached); the engines themselves run in test-node (wasm32) and in pages.yml's
+      # e2e (both, in Chrome).
+      - run: zig build test -Dmemory=32 --summary all
+      - run: zig build test -Dmemory=64
       - name: node --check web/*.js
         run: for f in web/*.js; do node --input-type=module --check < "$f"; done
       - run: zig build test-node

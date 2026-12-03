@@ -102,6 +102,28 @@ pub fn build(b: *std.Build) void {
     engine_tests.addAnonymousImport("boot.img", .{ .root_source_file = boot_img });
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(boot_img, .{ .custom = "bare" }, "boot.img").step);
 
+    // `zig build e2e`: the page in headless Chrome with `wasm-vm serve` and `wasm-vm wisp`, driven
+    // over DevTools (test/e2e/main.zig). Options after `--` go to it (e.g. `-- --mem 64 --smp 4`).
+    const e2e_root = b.option([]const u8, "e2e-root", "zig build e2e: the page's directory (default: zig-out/web)");
+    const e2e_image = b.option([]const u8, "e2e-image", "zig build e2e: the image to boot (default: zig-out/site/image, from build/site.sh; empty: the root's image/)");
+    const e2e_module = b.createModule(.{
+        .root_source_file = b.path("test/e2e/main.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "websocket", .module = websocket }},
+    });
+    const e2e = b.addRunArtifact(b.addExecutable(.{ .name = "e2e", .root_module = e2e_module }));
+    e2e.has_side_effects = true;
+    e2e.addArg("--wasm-vm");
+    e2e.addArtifactArg(cli);
+    e2e.addArgs(&.{ "--root", e2e_root orelse b.getInstallPath(.{ .custom = "web" }, "") });
+    e2e.addArgs(&.{ "--image", e2e_image orelse b.getInstallPath(.prefix, "site/image") });
+    if (b.args) |args| e2e.addArgs(args);
+    e2e.step.dependOn(b.getInstallStep());
+    b.step("e2e", "Boot the demo image in headless Chrome with networking (needs Chrome and the internet)").dependOn(&e2e.step);
+    const e2e_tests = b.addTest(.{ .root_module = e2e_module });
+    test_step.dependOn(&b.addRunArtifact(e2e_tests).step);
+
     // The disk overlay (web/disk.js) against a store in memory, in node.
     const disk_tests = b.addSystemCommand(&.{ "node", "test/node/disk.mjs" });
     disk_tests.has_side_effects = true;
