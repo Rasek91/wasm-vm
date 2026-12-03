@@ -373,6 +373,19 @@ export class Disk {
     return Promise.all(missing).then(apply);
   }
 
+  // Starts fetching what a read (or a write: `write`) of [pos, pos + total) needs that isn't here;
+  // returns those fetches (promises that never reject: `read`/`write` find out again).
+  prefetch(pos, total, write) {
+    if (total === 0 || pos < 0 || pos + total > this.size) return [];
+    const { first, last } = this.span(pos, total);
+    const fetches = [];
+    for (let i = first; i <= last; i++) {
+      const needed = write ? !this.overlay.has(i) && !this.covered(i, pos, total) && !this.peek(i) : !this.here(i);
+      if (needed) fetches.push(this.chunk(i).catch(() => {}));
+    }
+    return fetches;
+  }
+
   // Whether [pos, pos + total) covers chunk `i`.
   covered(i, pos, total) {
     const start = i * this.chunkSize;
@@ -430,14 +443,21 @@ const S_IOERR = 1;
 // Connects a Disk to the engine on vCPU 0's worker: `poll` after every vm_run takes the requests
 // the driver made and starts them; reads and writes the chunks have here complete at once, the
 // others when their chunks arrive (in the worker's event loop, between vm_run calls).
+//
+// `ordered` (check mode): the requests one poll takes are carried out one after the other, in the
+// order taken, once every chunk any of them needs has arrived (fetched in parallel), and completed
+// in that order. So what each request reads doesn't depend on which fetch came first, and the
+// worker, which runs the vCPU again only when `idle` resolves, delivers every completion at the
+// instruction count where the request was taken (engine/vm/inorder.zig).
 export class DiskHost {
   // vm: vm.js's instance of vCPU 0; ramAddress: where guest RAM starts in the memory. The disk
   // goes into the next virtio-mmio slot.
-  constructor(vm, disk, memory, ramAddress) {
-    Object.assign(this, { vm, disk, memory, ramAddress });
+  constructor(vm, disk, memory, ramAddress, { ordered = false } = {}) {
+    Object.assign(this, { vm, disk, memory, ramAddress, ordered });
     this.inFlight = 0;
     this.error = null;
     this.waiters = [];
+    this.batches = Promise.resolve(); // ordered: the batches, one after the other
     this.index = vm.attachDisk(disk.sectors);
   }
 
@@ -445,21 +465,25 @@ export class DiskHost {
     return this.inFlight > 0;
   }
 
-  // Resolves at the next completion (check mode waits for the disk in WFI this way).
-  settled() {
+  // Resolves once every request taken so far is completed.
+  idle() {
     if (!this.busy) return Promise.resolve();
     return new Promise((resolve) => this.waiters.push(resolve));
   }
 
   poll() {
-    for (let addr; (addr = this.vm.takeDisk(this.index)) !== 0;) this.start(addr);
+    let batch = null;
+    for (let addr; (addr = this.vm.takeDisk(this.index)) !== 0;) {
+      if (!this.ordered) this.start(this.request(addr));
+      else (batch ??= []).push(this.request(addr));
+    }
+    if (batch) this.runBatch(batch);
   }
 
-  start(addr) {
+  // The request at `addr` (dev/virtio/blk.zig Request): its id, kind, byte position, length and
+  // the pieces of guest RAM its data goes to or comes from.
+  request(addr) {
     const view = new DataView(this.memory.buffer, addr, 24);
-    const id = view.getUint32(0, true);
-    const kind = view.getUint32(4, true);
-    const pos = Number(view.getBigUint64(8, true)) * SECTOR;
     const n = view.getUint32(20, true);
     const pieces = [];
     const table = new DataView(this.memory.buffer, addr + 24, 16 * n);
@@ -468,25 +492,70 @@ export class DiskHost {
       const len = table.getUint32(16 * i + 8, true);
       pieces.push(new Uint8Array(this.memory.buffer, this.ramAddress + offset, len));
     }
+    return { id: view.getUint32(0, true), kind: view.getUint32(4, true), pos: Number(view.getBigUint64(8, true)) * SECTOR,
+      len: view.getUint32(16, true), pieces };
+  }
+
+  // Carries out request `r`: null when it's done, else a promise.
+  exec({ kind, pos, pieces }) {
+    if (kind === T_IN) return this.disk.read(pos, pieces);
+    if (kind === T_OUT) return this.disk.write(pos, pieces);
+    if (kind === T_FLUSH) return this.disk.flush();
+    throw new Error(`request type ${kind}`);
+  }
+
+  start(r) {
     let pending = null;
     try {
-      if (kind === T_IN) pending = this.disk.read(pos, pieces);
-      else if (kind === T_OUT) pending = this.disk.write(pos, pieces);
-      else if (kind === T_FLUSH) this.disk.flush();
-      else throw new Error(`request type ${kind}`);
+      pending = this.exec(r);
     } catch (e) {
-      return this.fail(id, e);
+      return this.fail(r.id, e);
     }
-    if (!pending) return this.vm.completeDisk(this.index, id, S_OK);
+    if (!pending) return this.vm.completeDisk(this.index, r.id, S_OK);
     this.inFlight++;
-    pending.then(() => this.done(id, S_OK), (e) => this.done(id, S_IOERR, e));
+    pending.then(() => this.done(r.id, S_OK), (e) => this.done(r.id, S_IOERR, e));
   }
 
   done(id, status, error) {
     this.inFlight--;
     if (error) this.fail(id, error);
     else this.vm.completeDisk(this.index, id, status);
-    for (const w of this.waiters.splice(0)) w();
+    if (!this.busy) for (const w of this.waiters.splice(0)) w();
+  }
+
+  // Ordered: fetches what the batch needs, then carries its requests out and completes them in
+  // order (at once if every chunk is here and no earlier batch is still out).
+  runBatch(batch) {
+    const fetches = batch.flatMap((r) => (r.kind === T_IN || r.kind === T_OUT ? this.disk.prefetch(r.pos, r.len, r.kind === T_OUT) : []));
+    const first = this.inFlight === 0 && fetches.length === 0;
+    this.inFlight += batch.length;
+    if (first) {
+      const p = this.execFrom(batch, 0);
+      if (p) this.batches = p;
+    } else {
+      this.batches = this.batches.then(() => Promise.all(fetches)).then(() => this.execFrom(batch, 0));
+    }
+  }
+
+  // Carries out batch[i...] in order, completing each; a promise if one has to wait (for a chunk
+  // evicted from the cache meanwhile, or fetched again after a failure).
+  execFrom(batch, i) {
+    for (; i < batch.length; i++) {
+      const r = batch[i];
+      let pending;
+      try {
+        pending = this.exec(r);
+      } catch (e) {
+        this.done(r.id, S_IOERR, e);
+        continue;
+      }
+      if (pending) {
+        const next = i + 1;
+        return pending.then(() => this.done(r.id, S_OK), (e) => this.done(r.id, S_IOERR, e)).then(() => this.execFrom(batch, next));
+      }
+      this.done(r.id, S_OK);
+    }
+    return undefined;
   }
 
   fail(id, e) {

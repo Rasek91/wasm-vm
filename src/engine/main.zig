@@ -40,6 +40,7 @@ const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
 const boot_disk = @import("boot/disk.zig");
 const snap = @import("vm/snapshot.zig");
+const InOrder = @import("vm/inorder.zig").InOrder;
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -159,6 +160,9 @@ pub const Vm = struct {
     share: ?*ShareHost,
     /// The display's pool and what the page reads of it, if it has one (`attachGpu`).
     gpu: ?*GpuHost,
+    /// Check mode: each disk's requests the host took, completed in that order (vm/inorder.zig).
+    /// Twice the queue: requests of the driver from before a reset of the device can still be out.
+    disk_order: [machine.max_disks]InOrder(2 * blk.queue_max),
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
     /// entry of `cpus`, with the JIT and check mode off. `code_pages` needs
@@ -181,6 +185,7 @@ pub const Vm = struct {
         vm.net = null;
         vm.share = null;
         vm.gpu = null;
+        vm.disk_order = @splat(.{});
         vm.reset(machine.ram_base, 0);
     }
 
@@ -194,6 +199,7 @@ pub const Vm = struct {
         }
         vm.machine.resetCpus();
         vm.machine.resetDevices();
+        for (&vm.disk_order) |*o| o.clear();
         @memset(vm.machine.code.pages, 0);
         if (vm.check) |c| c.reset(&vm.machine, &vm.cpus[0].slot.state);
     }
@@ -272,8 +278,10 @@ pub const Vm = struct {
     }
 
     /// Runs vCPU `cpu` for about `budget` instructions, with its counter synced to the host
-    /// time `now` (in counter ticks) first. On its worker only.
+    /// time `now` (in counter ticks) first. On its worker only. In check mode it doesn't start
+    /// while the host owes the guest a reply (`host`, before the clock moves: vm/inorder.zig).
     pub fn run(vm: *Vm, cpu: u32, budget: u64, now: u64) machine.Stop {
+        if (vm.check != null and vm.hostOwes()) return .host;
         const v = vm.vcpu(cpu);
         defer vm.machine.leave(v);
         if (vm.machine.enter(v, now)) |stop| return stop;
@@ -303,12 +311,31 @@ pub const Vm = struct {
         return index;
     }
 
+    /// Check mode: whether the host owes the guest a reply to a request from before this
+    /// point: a disk request waiting to be taken or not completed yet, or a request to the shared
+    /// directory waiting or being worked on. The worker takes them after every slice and
+    /// answers them before the next one, so each reply lands at a fixed instruction count.
+    pub fn hostOwes(vm: *Vm) bool {
+        const m = &vm.machine;
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        for (m.blks[0..m.n_disks], vm.disk_order[0..m.n_disks]) |*b, *o| {
+            if (b.waiting() > 0 or o.owed() > 0) return true;
+        }
+        const h = vm.share orelse return false;
+        return h.current != null or m.p9.waiting();
+    }
+
     /// The oldest request of disk `disk` waiting for the host (now taken by it), or null.
     pub fn blkTake(vm: *Vm, disk: u32) ?*blk.Request {
         if (disk >= vm.machine.n_disks) return null;
         vm.machine.bus.lock.acquire();
         defer vm.machine.bus.lock.release();
-        return vm.machine.blks[disk].take();
+        const r = vm.machine.blks[disk].take() orelse return null;
+        // Full (only with the driver's requests from before a reset still out): that one is
+        // completed when the host is done with it.
+        if (vm.check != null) _ = vm.disk_order[disk].took(r.id);
+        return r;
     }
 
     /// Requests of disk `disk` waiting for the host.
@@ -319,11 +346,19 @@ pub const Vm = struct {
         return vm.machine.blks[disk].waiting();
     }
 
-    /// Completes disk request `id` (the host has moved its data) on both machines in check
-    /// mode, where it also ends a WFI without skipping time: the vCPU waited for the disk, not
-    /// for the next timer (dev/timer.zig `syncVirtual`).
+    /// Completes disk request `id` (the host has moved its data). In check mode on both
+    /// machines, in the order the host took the requests (a request finished early waits for
+    /// the older ones), and it ends a WFI without skipping time: the vCPU waited for the disk,
+    /// not for the next timer (dev/timer.zig `syncVirtual`).
     pub fn blkComplete(vm: *Vm, disk: u32, id: u32, status: u8) void {
         if (disk >= vm.machine.n_disks) return;
+        if (vm.check == null) return vm.blkDeliver(disk, id, status);
+        const o = &vm.disk_order[disk];
+        if (!o.finished(id, status)) return vm.blkDeliver(disk, id, status);
+        while (o.next()) |done| vm.blkDeliver(disk, done.id, done.status);
+    }
+
+    fn blkDeliver(vm: *Vm, disk: u32, id: u32, status: u8) void {
         {
             vm.machine.bus.lock.acquire();
             defer vm.machine.bus.lock.release();
@@ -353,9 +388,12 @@ pub const Vm = struct {
     /// Moves frames between the network card and the stack (at most a queue's worth each way)
     /// and runs the stack's timers, at host time `now` (milliseconds). On vCPU 0's worker. In
     /// check mode the reference's card takes and gets the same chains, the same frames; a frame
-    /// that arrives ends a WFI without skipping time, as a disk completion does.
-    pub fn netPoll(vm: *Vm, now: i64) void {
+    /// that arrives ends a WFI without skipping time, as a disk completion does. The stack's
+    /// clock is then the guest's (`now` is ignored), so its timers and TCP sequence numbers
+    /// are the same in every run.
+    pub fn netPoll(vm: *Vm, host_now: i64) void {
         const h = vm.net orelse return;
+        const now = if (vm.check != null) vm.guestMs() else host_now;
         const m = &vm.machine;
         for (0..virtio_net.queue_max) |_| {
             const tx = locked(m, transmit, .{ &m.net, &h.tx }) orelse break;
@@ -372,6 +410,11 @@ pub const Vm = struct {
             vm.cpus[0].slot.state.timer.idled = 0;
             c.state.timer.idled = 0;
         }
+    }
+
+    /// vCPU 0's counter in milliseconds.
+    fn guestMs(vm: *Vm) i64 {
+        return @intCast(timer.count(vm.cpuState(0)) / (timer.frequency / 1000));
     }
 
     fn transmit(n: *virtio_net.Net, out: *[virtio_net.max_tx_frame]u8) ?virtio_net.Tx {
@@ -904,7 +947,9 @@ export fn vm_loader_text_len() u32 {
 /// Runs vCPU `cpu` (on its worker) for about `budget` guest instructions at host time `now_ms`
 /// (milliseconds on a clock all workers share) and returns why it stopped: the tag of
 /// `machine.Stop` (0 budget, 1 self_loop, 2 exception_loop, 3 bus_error, 4 divergence, 5 idle,
-/// 6 poweroff, 7 reset). After `idle` the worker sleeps on `vm_wake(cpu)` for `vm_idle_ms(cpu)`.
+/// 6 poweroff, 7 reset, 8 host). After `idle` the worker sleeps on `vm_wake(cpu)` for
+/// `vm_idle_ms(cpu)`; after `host` (check mode) it first gives the guest the replies it owes
+/// (completes the disk requests it took, answers the shared directory: vm/inorder.zig).
 export fn vm_run(cpu: u32, budget: u32, now_ms: f64) u32 {
     const now: u64 = @intFromFloat(@max(now_ms, 0) * (timer.frequency / 1000));
     return @intFromEnum(std.meta.activeTag(instance.run(cpu, budget, now)));
@@ -1397,7 +1442,7 @@ export fn vm_uart_at(cpu: u32) u64 {
 comptime {
     // web/vm.js names the stop reasons by these numbers.
     const tags = std.meta.tags(std.meta.Tag(machine.Stop));
-    for (.{ "budget", "self_loop", "exception_loop", "bus_error", "divergence", "idle", "poweroff", "reset" }, tags) |name, tag| {
+    for (.{ "budget", "self_loop", "exception_loop", "bus_error", "divergence", "idle", "poweroff", "reset", "host" }, tags) |name, tag| {
         std.debug.assert(std.mem.eql(u8, name, @tagName(tag)));
     }
 }
@@ -1456,6 +1501,7 @@ test {
     _ = @import("jit/module.zig");
     _ = @import("jit/validate.zig");
     _ = @import("vm/check.zig");
+    _ = @import("vm/inorder.zig");
     _ = snap;
     _ = @import("vm/trace.zig");
     _ = machine;
@@ -1494,6 +1540,26 @@ const TestVm = struct {
         }
         vm.init(ram, code_pages, cpus);
         return .{ .vm = vm, .ram = ram, .code_pages = code_pages, .cpus = cpus };
+    }
+
+    /// Turns on check mode, with the reference machine's RAM from `gpa` (`destroyCheck` frees it).
+    fn checkMode(t: TestVm, gpa: std.mem.Allocator) !*Check {
+        const c = try gpa.create(Check);
+        errdefer gpa.destroy(c);
+        const ram = try gpa.alloc(u8, t.ram.len);
+        errdefer gpa.free(ram);
+        const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
+        c.init(&t.vm.machine, ram, code_pages, &t.vm.uart_out);
+        t.vm.check = c;
+        c.reset(&t.vm.machine, t.vm.cpuState(0));
+        return c;
+    }
+
+    fn destroyCheck(t: TestVm, gpa: std.mem.Allocator, c: *Check) void {
+        t.vm.check = null;
+        gpa.free(c.machine.code.pages);
+        gpa.free(c.machine.bus.ram);
+        gpa.destroy(c);
     }
 
     fn destroy(t: TestVm, gpa: std.mem.Allocator) void {
@@ -1761,4 +1827,156 @@ test "Vm snapshot: a program waiting for input resumes on a new machine" {
     };
     try std.testing.expectEqual(machine.Stop.self_loop, stop);
     try std.testing.expectEqualStrings("uart got hello\nuart ok\n", out.items);
+}
+
+/// A split virtqueue in a test's RAM: the descriptor table at `table`, the available ring at
+/// `table + 0x1000` and the used ring at `table + 0x2000` (RAM offsets).
+const TestQueue = struct {
+    ram: []u8,
+    table: usize,
+
+    fn setUp(q: TestQueue, regs: *@import("dev/virtio/queue.zig").Queue) void {
+        @memset(q.ram[q.table..][0..0x3000], 0);
+        const base = machine.ram_base;
+        regs.* = .{ .num = 16, .ready = true, .desc = base + q.table, .driver = base + q.table + 0x1000, .device = base + q.table + 0x2000 };
+    }
+
+    fn desc(q: TestQueue, i: u16, offset: usize, len: u32, flags: u16, next: u16) void {
+        const at = q.table + 16 * @as(usize, i);
+        std.mem.writeInt(u64, q.ram[at..][0..8], machine.ram_base + offset, .little);
+        std.mem.writeInt(u32, q.ram[at + 8 ..][0..4], len, .little);
+        std.mem.writeInt(u16, q.ram[at + 12 ..][0..2], flags, .little);
+        std.mem.writeInt(u16, q.ram[at + 14 ..][0..2], next, .little);
+    }
+
+    /// Makes the chain at `head` available.
+    fn offer(q: TestQueue, head: u16) void {
+        const avail = q.table + 0x1000;
+        const idx = std.mem.readInt(u16, q.ram[avail + 2 ..][0..2], .little);
+        std.mem.writeInt(u16, q.ram[avail + 4 + 2 * @as(usize, idx % 16) ..][0..2], head, .little);
+        std.mem.writeInt(u16, q.ram[avail + 2 ..][0..2], idx +% 1, .little);
+    }
+
+    /// The used ring's index, and the head of its entry `i`.
+    fn used(q: TestQueue) u16 {
+        return std.mem.readInt(u16, q.ram[q.table + 0x2002 ..][0..2], .little);
+    }
+
+    fn usedHead(q: TestQueue, i: usize) u32 {
+        return std.mem.readInt(u32, q.ram[q.table + 0x2004 + 8 * i ..][0..4], .little);
+    }
+};
+
+test "check mode: a slice waits for the disk's completions, which arrive in the order taken" {
+    const gpa = std.testing.allocator;
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const c = try tv.checkMode(gpa);
+    defer tv.destroyCheck(gpa, c);
+    try std.testing.expectEqual(0, t.attachDisk(2048, false));
+    try t.loadElf(@embedFile("hello.elf"));
+
+    // The driver: two reads of a sector each (header, data, status), made available and notified.
+    const q: TestQueue = .{ .ram = tv.ram, .table = 0x80000 };
+    const b = &t.machine.blks[0];
+    q.setUp(&b.transport.regs.queues[0]);
+    b.transport.regs.status = 0xf;
+    for ([_]u16{ 0, 3 }, 0..) |head, i| {
+        const header = 0x90000 + 0x1000 * i;
+        std.mem.writeInt(u32, tv.ram[header..][0..4], blk.t_in, .little);
+        std.mem.writeInt(u64, tv.ram[header + 8 ..][0..8], i, .little);
+        q.desc(head, header, 16, 1, head + 1);
+        q.desc(head + 1, header + 0x200, 512, 1 | 2, head + 2);
+        q.desc(head + 2, header + 0x800, 1, 2, 0);
+        q.offer(head);
+    }
+    try std.testing.expect(t.machine.bus.write(machine.virtio_base + 0x050, .b32, 0, 0));
+    // The reference has the same RAM and device (what the guest's MMIO writes would have done).
+    c.reset(&t.machine, t.cpuState(0));
+    try std.testing.expectEqual(2, t.blkWaiting(0));
+
+    // Not taken yet, then taken but not completed: no slice starts, and the clock doesn't move.
+    try std.testing.expectEqual(machine.Stop.host, t.run(0, 1000, 0));
+    const first = t.blkTake(0).?.id;
+    const second = t.blkTake(0).?.id;
+    try std.testing.expectEqual(machine.Stop.host, t.run(0, 1000, 0));
+    try std.testing.expectEqual(0, t.cpuState(0).insns);
+
+    // The second finishes first: it waits for the first.
+    @memset(tv.ram[0x91200..][0..512], 0xb2);
+    t.blkComplete(0, second, blk.s_ok);
+    try std.testing.expectEqual(0, q.used());
+    try std.testing.expectEqual(machine.Stop.host, t.run(0, 1000, 0));
+    @memset(tv.ram[0x90200..][0..512], 0xa1);
+    t.blkComplete(0, first, blk.s_ok);
+    try std.testing.expectEqual(2, q.used());
+    try std.testing.expectEqual(0, q.usedHead(0));
+    try std.testing.expectEqual(3, q.usedHead(1));
+    // The reference got the same, data included.
+    try std.testing.expectEqualSlices(u8, tv.ram[0x80000..0xa0000], c.machine.bus.ram[0x80000..0xa0000]);
+
+    // Nothing owed: the program runs, and the sides agree.
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(0, 100_000, 0));
+    try std.testing.expectEqualStrings("hello\n", t.takeUart(0));
+    try std.testing.expectEqualStrings("", c.text());
+}
+
+test "check mode: the shared directory's requests are owed until answered" {
+    const gpa = std.testing.allocator;
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const c = try tv.checkMode(gpa);
+    defer tv.destroyCheck(gpa, c);
+    const h = try gpa.create(ShareHost);
+    defer gpa.destroy(h);
+    h.server.init();
+    h.current = null;
+    h.mirror_current = null;
+    try std.testing.expect(t.attachShare(h, "tag"));
+    try t.loadElf(@embedFile("hello.elf"));
+    try std.testing.expect(!t.hostOwes());
+
+    // Tversion in one buffer, room for the reply in another.
+    const q: TestQueue = .{ .ram = tv.ram, .table = 0x80000 };
+    const p = &t.machine.p9;
+    q.setUp(&p.transport.regs.queues[0]);
+    p.transport.regs.status = 0xf;
+    const msg = "\x15\x00\x00\x00\x64\xff\xff\x00\x00\x02\x00\x08\x009P2000.L";
+    @memcpy(tv.ram[0x90000..][0..msg.len], msg);
+    q.desc(0, 0x90000, msg.len, 1, 1);
+    q.desc(1, 0x91000, 64, 2, 0);
+    q.offer(0);
+    c.reset(&t.machine, t.cpuState(0));
+
+    // Waiting, then being worked on by the host, then answered.
+    try std.testing.expect(t.hostOwes());
+    try std.testing.expectEqual(machine.Stop.host, t.run(0, 1000, 0));
+    try std.testing.expectEqual(p9.OpKind.forget, t.shareNext().?.kind);
+    try std.testing.expect(t.hostOwes());
+    t.shareDone();
+    try std.testing.expectEqual(1, q.used());
+    try std.testing.expect(!t.hostOwes());
+    try std.testing.expectEqual(machine.Stop.self_loop, t.run(0, 100_000, 0));
+    try std.testing.expectEqualStrings("", c.text());
+}
+
+test "check mode: the network stack runs on the guest's clock" {
+    const gpa = std.testing.allocator;
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const h = try gpa.create(NetHost);
+    defer gpa.destroy(h);
+    h.stack.init(.{});
+    try std.testing.expect(t.attachNet(h));
+    t.netPoll(123_456);
+    try std.testing.expectEqual(123_456, h.stack.now);
+
+    const c = try tv.checkMode(gpa);
+    defer tv.destroyCheck(gpa, c);
+    t.cpuState(0).timer.base = 42 * timer.frequency / 1000;
+    t.netPoll(999_999);
+    try std.testing.expectEqual(42, h.stack.now);
 }

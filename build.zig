@@ -124,10 +124,13 @@ pub fn build(b: *std.Build) void {
     const e2e_tests = b.addTest(.{ .root_module = e2e_module });
     test_step.dependOn(&b.addRunArtifact(e2e_tests).step);
 
-    // The disk overlay (web/disk.js) against a store in memory, in node.
-    const disk_tests = b.addSystemCommand(&.{ "node", "test/node/disk.mjs" });
-    disk_tests.has_side_effects = true;
-    test_step.dependOn(&disk_tests.step);
+    // The disk overlay and check mode's ordered disk host (web/disk.js) against a store in memory,
+    // and check mode's input log (web/replay.js), in node.
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/replay.mjs" }) |script| {
+        const node_tests = b.addSystemCommand(&.{ "node", script });
+        node_tests.has_side_effects = true;
+        test_step.dependOn(&node_tests.step);
+    }
 
     // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
     const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine in node");

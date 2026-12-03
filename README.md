@@ -238,15 +238,23 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?smp=<n>`: vCPUs, 1 to 8 (default 1), each on a Web Worker of its own
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
-  divergence (one vCPU only); the guest's clock follows the instructions, so a run replays exactly
+  divergence (one vCPU only). A run replays exactly: the guest's clock follows the instructions, the
+  RTC starts at a fixed time, disk writes stay in memory, and the disks' and the shared directory's
+  replies reach the guest at fixed instruction counts (the vCPU waits for slow fetches). Typing, the
+  network's traffic and display input are logged with the instruction count they reached the guest
+  at (`window.vmInputLog()`)
+- `?replay=<url>`: check mode with a recorded input log instead of the live inputs (no Wisp
+  connection), so the recorded run, network included, replays exactly
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
+- `?rtc=<seconds>|now`: the RTC's time at boot (default: now; 2026-01-01 in check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>`: the guest's network through a
   Wisp server (above); without it the guest has no network card
 - `#share=opfs[:<dir>]|pick&tag=<tag>`: a directory shared with the guest over virtio-9p (above);
   without it the guest has no shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
-- `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then)
+- `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then; the default in check
+  mode, `?overlay=1` keeps them)
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a

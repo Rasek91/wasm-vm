@@ -6,7 +6,7 @@
 // BigInt), the same in both builds, so this file doesn't care which one it runs.
 import { Jit } from './jit.js';
 
-export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset']; // machine.Stop
+export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset', 'host']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
   'no_disk', 'no_slot', 'bad_device', 'snapshot_check', 'snapshot_busy', 'snapshot_too_large', 'snapshot_corrupt',
