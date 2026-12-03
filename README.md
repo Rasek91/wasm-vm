@@ -1,7 +1,71 @@
 # wasm-vm
-Run virtual machines in your browser.
+Run virtual machines in your browser: an aarch64 full-system emulator written from scratch in Zig
+and compiled to WebAssembly. It boots arm64 Linux in a Chrome tab with several vCPUs (a Web Worker
+each, on one shared memory), a JIT to wasm, virtio disks, a network through a Wisp server, a shared
+folder and a display, and keeps disk writes and snapshots in the browser (OPFS). The `wasm-vm`
+command line tool serves the page, builds disk images and is the Wisp server.
 
-## Run
+## Build
+Needs [Zig](https://ziglang.org) 0.16.0; the tests also need node 22 or later, and `zig build e2e`
+Chrome or Chromium.
+```sh
+zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for another mode)
+```
+- `zig-out/bin/wasm-vm`: the command line tool, a static Linux binary (x86_64; another with e.g.
+  `-Dtarget=aarch64-linux-musl`). `zig build cli` builds only this.
+- `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, `coi-serviceworker.js`) and the
+  two engine builds: `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and
+  `engine64.wasm` (Memory64, up to 16 GB, slower by its bounds checks). `-Dmemory=32` or
+  `-Dmemory=64` builds only one; the page picks one with `?mem=`.
+- `zig-out/bare/`: the bare test programs (below).
+
+The site, what GitHub Pages serves (below), is the page with a demo image:
+```sh
+build/site.sh [<dir>]   # into zig-out/site: zig-out/web, the Alpine demo in image/, bare/
+```
+It downloads Alpine Linux for aarch64 from the Alpine mirror (build/demo-image.sh, kept in
+`~/.cache/wasm-vm/demo`), builds the demo image with `wasm-vm image`, and checks GitHub Pages'
+limits: every file under 100 MB and the site under 1 GB (it is about 61 MB, 450 files).
+
+Tests:
+```sh
+zig build test          # unit tests (and the disk overlay's, in node)
+zig build test-node     # the bare programs on the wasm32 engine in node
+build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (needs the internet)
+```
+`zig build e2e` starts `wasm-vm serve` with the page and zig-out/site/image and `wasm-vm wisp` with
+a fresh token and the default egress policy, launches headless Chrome on a fresh profile, drives it
+over the DevTools protocol (test/e2e, on the WebSocket client in src/websocket/client.zig), waits
+for the shell prompt, runs `uname -a`, and fetches http:// and https://example.com with `wget` in
+the guest. It exits 1 on a failure, with the guest's output and the servers' and the browser's logs.
+- The browser is `$CHROME`, else the first of `google-chrome`, `chromium` and similar names on the
+  PATH; `$CHROME_FLAGS` adds flags (e.g. `--no-sandbox` where Chrome can't use its sandbox).
+- `-De2e-image=<dir>` boots another image, `-De2e-root=<dir>` serves another page directory, and
+  `-De2e-root=zig-out/site -De2e-image=` boots the site as it is (its `image/`).
+- Options after `--`: `--mem 64`, `--smp <n>`, `--timeout <s>` (default 300), `--keep` (keep the
+  profile, the token and the logs), and `--url <url>` to open a page served by something else, e.g.
+  `python3 -m http.server -d zig-out/site 8000` and `--url http://127.0.0.1:8000/`: without the
+  COOP/COEP headers the page is isolated by coi-serviceworker (it says which).
+
+CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and runs `zig build test`
+and `zig build test-node`; `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
+on it (engine32 from a static server through coi-serviceworker, engine64 with 2 vCPUs from
+`wasm-vm serve`), on pull requests too.
+
+## Usage
+### The demo
+The site (`build/site.sh`, or GitHub Pages once deployed, see Deploy) boots the demo when its URL
+names nothing else: Alpine Linux v3.24 (busybox, OpenRC, bash, curl, ssh) with root logged in on
+the console.
+```sh
+build/site.sh && zig-out/bin/wasm-vm serve --root zig-out/site          # http://localhost:8080/
+openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
+# http://localhost:8080/#wisp=ws://127.0.0.1:8081/&token=<the token>    with a network
+```
+Its disk writes stay in the browser ("Reset disk" starts over). With a network,
+`wget -qO- https://example.com` or `apk update` work in the guest.
+
+### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz` or EFI zboot `vmlinuz`, e.g. Alpine's
 `netboot/vmlinuz-virt`; the stage 5b tests used Linux 6.18 from Alpine v3.24):
 ```sh
@@ -156,7 +220,12 @@ exclusives, the GIC and the timers, `spin.elf` (an atomics and spinlock stress t
 `boot.img` boots like a kernel and tests the boot protocol and PSCI, `simd.elf` tests FP and
 AdvSIMD, `uart.elf` echoes a line typed into the terminal, and `bench.elf` and
 `benchmmu.elf` measure speed with the MMU off and on.
-Then open http://localhost:8080. Options:
+Then open http://localhost:8080.
+
+### URL options
+The page runs what its URL says, else the server's `image/` (`serve --image`, or the site's demo),
+else `kernel` (`serve --kernel`), else `bare.elf` (`serve --bare`). Options after `?` are sent to
+the page's server; the ones after `#` (the token among them) stay in the browser.
 
 - `?kernel=<url>`, `?initrd=<url>`, `?append=<command line>` (default
   `console=ttyAMA0 earlycon`), or `?bare=<url>`: what to run instead of what `serve` provides
@@ -169,7 +238,8 @@ Then open http://localhost:8080. Options:
 - `?smp=<n>`: vCPUs, 1 to 8 (default 1), each on a Web Worker of its own
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
-  divergence (one vCPU only)
+  divergence (one vCPU only); the guest's clock follows the instructions, so a run replays exactly
+- `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>`: the guest's network through a
   Wisp server (above); without it the guest has no network card
 - `#share=opfs[:<dir>]|pick&tag=<tag>`: a directory shared with the guest over virtio-9p (above);
@@ -182,8 +252,72 @@ Then open http://localhost:8080. Options:
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 
-## Test
+## Deploy
+### The page: GitHub Pages
+`.github/workflows/pages.yml` builds the site (`build/site.sh`), tests it (`zig build e2e`) and
+uploads it as the `github-pages` artifact on every pull request and push to main. It deploys it from
+main only when the repository is set up for it; until then the deploy job is skipped. To turn it on:
+1. Pages for a private repository needs a paid plan (GitHub Pro, Team or Enterprise); on the free
+   plan the repository has to be public.
+2. Settings > Pages > Build and deployment > Source: **GitHub Actions**.
+3. Settings > Secrets and variables > Actions > Variables: a repository variable `PAGES_ENABLED`
+   with the value `true` (or `gh variable set PAGES_ENABLED --body true`).
+4. Run the workflow on main: Actions > pages > Run workflow (or
+   `gh workflow run pages.yml --ref main`), or push to main.
+
+The site is then at `https://<owner>.github.io/wasm-vm/` and boots the demo;
+`#wisp=wss://<your wisp server>/&token=<token>` gives it a network. Pages can't send the COOP/COEP
+headers that make the page cross-origin isolated (needed for the shared memory of the vCPUs):
+coi-serviceworker (`web/vendor/`) adds them from a service worker, so the first visit reloads
+once. The same goes for any other static host serving `zig-out/site` over https.
+
+### The network: `wasm-vm wisp` in a container
+`build/Dockerfile.wisp` builds the static binary with Zig and puts it alone on an empty image
+(`FROM scratch`, about 11 MB, running as `nobody`). It listens on 0.0.0.0:8080 and takes the token
+from the `WISP_TOKEN` environment variable (`--token-env`; arguments after the image replace that):
 ```sh
-zig build test        # unit tests (and the disk overlay's, in node)
-zig build test-node   # the bare programs on the wasm32 engine in node
+docker build -f build/Dockerfile.wisp -t wasm-vm-wisp .
+docker run --rm -p 8080:8080 -e WISP_TOKEN="$(openssl rand -hex 32)" wasm-vm-wisp
+docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /token --origin https://<owner>.github.io
 ```
+- The token is required (16 to 256 characters of `A-Z a-z 0-9 . _ ~ -`, e.g.
+  `openssl rand -hex 32`). The page sends it as a `wisp-token.<token>` WebSocket subprotocol (other
+  clients may use `?token=` or `Authorization: Bearer`); a wrong one gets HTTP 401.
+- The egress policy keeps the server from being an open proxy: by default every public address is
+  allowed, while private, loopback, link-local, CGNAT, multicast and other non-public ranges (IPv4
+  and IPv6, also when a hostname resolves to them) and port 25 are blocked. `--allow`, `--deny`
+  and `--allow-only` change that, `--origin https://<owner>.github.io` accepts only that page,
+  and `--max-conns`, `--max-streams` and `--rate` limit the use (`wasm-vm wisp` lists them all).
+- `GET /healthz` answers 200 without a token: the platform's health check.
+- It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
+  which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
+- Check the platform's terms first: some don't allow running a general-purpose proxy.
+
+On a platform (each builds the image from this repository's `build/Dockerfile.wisp`, or runs one you
+built and pushed to a registry of yours):
+- **Hugging Face Docker Spaces**: a Space with the Docker SDK, its `README.md` header saying
+  `sdk: docker` and `app_port: 8080`; the Space's repository needs the Dockerfile as `Dockerfile`
+  at its top with `build.zig`, `build.zig.zon` and `src/` next to it. Add `WISP_TOKEN` as a secret
+  (Settings > Variables and secrets). URL: `wss://<user>-<space>.hf.space/`.
+- **Fly.io**: `fly launch --dockerfile build/Dockerfile.wisp --internal-port 8080 --no-deploy`, then
+  `fly secrets set WISP_TOKEN=<token>`, an HTTP check on `/healthz` in `fly.toml`
+  (`[[http_service.checks]]`), and `fly deploy`. URL: `wss://<app>.fly.dev/`.
+- **Render**: a Web Service from the repository with the Docker runtime, Dockerfile path
+  `build/Dockerfile.wisp`, build context `.`, the environment variables `WISP_TOKEN` (the token)
+  and `PORT=8080`, and the health check path `/healthz`. URL: `wss://<service>.onrender.com/`.
+- **Koyeb**: a Web Service from the repository with the Dockerfile builder (location
+  `build/Dockerfile.wisp`), port 8080 (HTTP, path `/`), a secret `WISP_TOKEN` given to the service
+  as the environment variable `WISP_TOKEN`, and an HTTP health check on `/healthz`. URL:
+  `wss://<app>-<org>.koyeb.app/`.
+
+## Licences
+- wasm-vm: Apache License 2.0 (`LICENSE`).
+- `web/vendor/`: xterm.js and coi-serviceworker, both MIT; versions and checksums in
+  `web/vendor/README.md`.
+- The demo image (`build/demo-image.sh`): [Alpine Linux](https://alpinelinux.org) v3.24 for aarch64,
+  its minirootfs, its packages and their dependencies and its linux-virt kernel, unmodified but for
+  a few configuration files. Each package is under its own licence (the Linux kernel, busybox and
+  others under the GPL, the rest under MIT, BSD, Apache and other licences). The image's
+  `SOURCES.txt` lists every file it was made of with its sha256 and licence; their sources are in
+  [aports](https://gitlab.alpinelinux.org/alpine/aports) (branch 3.24-stable) and at
+  https://distfiles.alpinelinux.org. The demo is not made or endorsed by the Alpine Linux project.
