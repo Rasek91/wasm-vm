@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>wasm-vm</title>
   <link rel="stylesheet" href="vendor/xterm.css">
+  <!-- Cross-origin isolation where the server sends no COOP/COEP (GitHub Pages): web/vendor/README.md -->
+  <script src="coi-serviceworker.js"></script>
   <style>
     html, body { height: 100%; margin: 0; background: #000; }
     [hidden] { display: none !important; }

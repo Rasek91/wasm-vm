@@ -66,6 +66,13 @@ pub fn build(b: *std.Build) void {
     cli_step.dependOn(&b.addInstallArtifact(cli, .{}).step);
     // The page goes next to the engines: zig-out/web/{index.html,main.js,worker.js,vendor/}.
     b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "" });
+    // A service worker controls only the pages at or below its directory: this one goes next to
+    // index.html (web/vendor/README.md).
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(
+        b.path("web/vendor/coi-serviceworker.js"),
+        .{ .custom = "web" },
+        "coi-serviceworker.js",
+    ).step);
 
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");

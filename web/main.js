@@ -155,8 +155,23 @@ async function main() {
   // pages: served with Cross-Origin-Opener-Policy: same-origin and
   // Cross-Origin-Embedder-Policy: require-corp (wasm-vm serve sends both).
   if (!crossOriginIsolated) {
-    throw new Error('the page is not cross-origin isolated: serve it with COOP/COEP headers (wasm-vm serve)');
+    // On a host that can't send the headers (GitHub Pages), coi-serviceworker.js registers a
+    // service worker that adds them, and the page has to be loaded again through it. The script
+    // reloads the page as soon as the worker installs; when that reload was too early (the worker
+    // wasn't active yet, so it didn't see the page's request), reload once it is (a few times at most).
+    const sw = navigator.serviceWorker;
+    const reloads = Number(sessionStorage.getItem('coiReloads') ?? 0);
+    if (isSecureContext && sw && reloads < 3 && document.querySelector('script[src$="coi-serviceworker.js"]')) {
+      status('starting the service worker that makes the page cross-origin isolated, then reloading');
+      await Promise.race([sw.ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+      sessionStorage.setItem('coiReloads', String(reloads + 1));
+      location.reload();
+      await new Promise(() => {});
+    }
+    throw new Error('the page is not cross-origin isolated: serve it with COOP/COEP headers (wasm-vm serve), or with ' +
+      'coi-serviceworker.js next to it over https or from localhost');
   }
+  sessionStorage.removeItem('coiReloads');
   if (check && resume) throw new Error('check mode has no snapshots: ?check=1 can\'t ?resume=');
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   let bare = params.get('bare');
