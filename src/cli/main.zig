@@ -11,7 +11,7 @@ const usage =
     \\                     [--kernel <file>] [--initrd <file>] [--image <dir>]
     \\       wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir> [...]
     \\       wasm-vm image --oci <ref> --kernel <file> --modules <dir> --out <dir> [...]
-    \\       wasm-vm wisp --token-file <file> [--addr <ip>] [--port <port>] [--path </wisp/>] [...]
+    \\       wasm-vm wisp --token-file <file> | --token-env <name> [--addr <ip>] [--port <port>] [...]
     \\
 ;
 
@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .wisp => |options| status: {
             try stderr.interface.flush();
-            wisp.run(init.gpa, init.io, options) catch |err| {
+            wisp.run(init.gpa, init.io, options, init.environ_map) catch |err| {
                 try stderr.interface.print("wasm-vm wisp: {t}\n", .{err});
                 break :status 1;
             };

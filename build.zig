@@ -61,6 +61,9 @@ pub fn build(b: *std.Build) void {
     });
     cli.root_module.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });
     b.installArtifact(cli);
+    // Just zig-out/bin/wasm-vm (e.g. for build/Dockerfile.wisp), without the engines and the page.
+    const cli_step = b.step("cli", "Build only the wasm-vm binary");
+    cli_step.dependOn(&b.addInstallArtifact(cli, .{}).step);
     // The page goes next to the engines: zig-out/web/{index.html,main.js,worker.js,vendor/}.
     b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "" });
 
