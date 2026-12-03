@@ -15,6 +15,16 @@
 // ('snapshot': snapshot.js saveSnapshot), then lets them go on ('resume'). A page resuming a snapshot
 // gives vCPU 0's worker `resume` (its meta.json): it sets the machine up as usual, then loads the
 // snapshot instead of booting.
+//
+// Check mode (one vCPU) replays: the guest's clock follows its instructions, the RTC starts at a
+// fixed time, and the host's replies reach the guest at fixed instruction counts. After every
+// slice the worker takes the requests the guest made to the disks and the shared directory, and
+// it runs the next slice only once it has answered all of them (in the order taken), however long
+// the fetches or OPFS take: the vCPU waits in wall time, not in guest time (engine/vm/inorder.zig;
+// the engine refuses to run before that, `host`). Inputs from outside (terminal input, the Wisp
+// server's messages, the display's input events) reach the guest only at the start of a slice
+// and are logged with its instruction count, or come from a recorded log instead (replay.js).
+// The PL011 output carries the instruction count of the slice it came from.
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { SyncFiles, syncAccess } from './opfs.js';
@@ -22,6 +32,7 @@ import { DISKS, resumeSnapshot, saveSnapshot } from './snapshot.js';
 import { NetHost } from './net.js';
 import { ShareHost, openTree } from './share.js';
 import { DisplayHost } from './display.js';
+import { InputLog } from './replay.js';
 
 // Guest instructions per vm_run. Small enough that a guest printing in a loop (at least a store
 // and a branch per byte) can't fill the engine's 64 KiB PL011 buffer between two drains.
@@ -43,6 +54,8 @@ let parked = null;
 // vCPU 0's worker: what snapshots need (set by start).
 let machine = null;
 let thisCpu = -1;
+// vCPU 0's worker in check mode: the inputs from outside, delivered at the start of a slice.
+let inputs = null;
 
 onmessage = ({ data }) => {
   switch (data.type) {
@@ -65,24 +78,29 @@ onmessage = ({ data }) => {
       for (const d of disks) d.disk.flush();
       return;
   }
-  if (data.type?.startsWith('net-')) {
+  if (data.type === 'input' || data.type?.startsWith('net-') || data.type?.startsWith('display-')) {
+    if (inputs) inputs.add(data);
+    else deliver(data);
+    return;
+  }
+  start(data).catch((e) => postMessage({ type: 'error', cpu: data.cpu, message: e.message }));
+};
+
+// Hands an input from outside to the guest: terminal input to the PL011, the Wisp server's
+// messages to the network, the display's input events to the input devices.
+function deliver(data) {
+  if (data.type.startsWith('net-')) {
     net?.handle(data);
-    return;
-  }
-  if (data.type?.startsWith('display-')) {
+  } else if (data.type.startsWith('display-')) {
     display?.handle(data);
-    return;
-  }
-  if (data.type === 'input') {
+  } else {
     const joined = new Uint8Array(input.length + data.bytes.length);
     joined.set(input);
     joined.set(data.bytes, input.length);
     input = joined;
     feed();
-    return;
   }
-  start(data).catch((e) => postMessage({ type: 'error', cpu: data.cpu, message: e.message }));
-};
+}
 
 async function fetchBytes(url) {
   const response = await fetch(url);
@@ -98,7 +116,6 @@ const diskHost = {
   get busy() {
     return disks.some((d) => d.busy);
   },
-  settled: () => Promise.race(disks.filter((d) => d.busy).map((d) => d.settled())),
   // The disks' counters added up (error: the first one).
   stats() {
     const all = disks.map((d) => d.stats());
@@ -171,21 +188,25 @@ async function snapshot(meta) {
 }
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
-  ramPages, jit, threshold, check, timeOrigin, image, network, shared, screen, overlay = true, imageId, resume }) {
+  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
+  replay = null }) {
   thisCpu = cpu;
+  // Before anything else: inputs that come in meanwhile wait for the first slice.
+  if (check && cpu === 0) inputs = new InputLog(deliver, replay);
   const vm = await createVm({ module, memory, mem, cpu, nCpus, enginePages, ramPages, jit, threshold, check });
   // The guest's counter runs on the page's clock, the same for every vCPU.
   const now = () => performance.timeOrigin + performance.now() - timeOrigin;
 
-  const clock = { ms: 0, idleMs: 0, idles: 0, started: 0, insns0: 0 }; // time in vm_run (for MIPS), asleep in WFI
+  // Time in vm_run (for MIPS), asleep in WFI, and (check mode) waiting for the host's replies.
+  const clock = { ms: 0, idleMs: 0, idles: 0, hostMs: 0, hostWaits: 0, started: 0, insns0: 0 };
   if (cpu === 0) {
     const rngSeed = seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed);
-    // The guest's real-time clock: the counter runs from the page's time origin.
-    vm.setRtc(Math.floor(timeOrigin / 1000));
+    // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`).
+    vm.setRtc(rtc ?? Math.floor(timeOrigin / 1000));
     for (const d of image?.disks ?? []) {
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay) });
       disk.id = d.id;
-      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress));
+      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, { ordered: check }));
     }
     // The network card goes into the slot after the disks.
     if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));
@@ -226,7 +247,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
 }
 
 // Runs slices until the vCPU stops or waits for an interrupt, yielding regularly so the worker
-// stays responsive.
+// stays responsive. In check mode a slice starts only once the host owes the guest nothing.
 function run(vm, clock, now, port, check) {
   if (paused) {
     parked = () => run(vm, clock, now, port, check);
@@ -237,43 +258,86 @@ function run(vm, clock, now, port, check) {
   disk?.poll();
   net?.poll();
   share?.poll();
+  let owed = check ? hostOwed() : null;
   const deadline = start + (disk?.busy ? DISK_SLICE_MS : SLICE_MS);
-  let stop;
-  do {
-    stop = vm.run(BUDGET, now());
-    drainUart(vm);
-    feed();
-    disk?.poll();
-    net?.poll();
-    share?.poll();
-  } while (stop === 'budget' && performance.now() < deadline);
+  let stop = null;
+  let failed = null;
+  if (!owed) {
+    do {
+      if (inputs) {
+        try {
+          const made = inputs.due(vm.insns());
+          if (made.length > 0) postMessage({ type: 'inputs', entries: made });
+        } catch (e) {
+          failed = e.message;
+          break;
+        }
+      }
+      stop = vm.run(BUDGET, now());
+      drainUart(vm);
+      feed();
+      disk?.poll();
+      net?.poll();
+      share?.poll();
+      if (check) owed = hostOwed();
+    } while (stop === 'budget' && !owed && performance.now() < deadline);
+  }
   const end = performance.now();
   clock.ms += end - start;
 
-  const progress = { cpu: vm.cpu, insns: vm.insns() - clock.insns0, ms: clock.ms, idleMs: clock.idleMs, idles: clock.idles,
-    wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats(), share: share?.stats(), display: display?.stats() };
-  if (stop === 'budget') {
-    postMessage({ type: 'running', ...progress, stats: vm.stats() });
+  const progress = () => ({ cpu: vm.cpu, insns: vm.insns() - clock.insns0, ms: clock.ms, idleMs: clock.idleMs, idles: clock.idles,
+    hostMs: clock.hostMs, hostWaits: clock.hostWaits, wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats(),
+    share: share?.stats(), display: display?.stats(), inputs: inputs && { replaying: inputs.replaying, left: inputs.left, dropped: inputs.dropped } });
+  if (failed) {
+    postMessage({ type: 'error', cpu: vm.cpu, message: failed });
+    return;
+  }
+  if (stop === 'host' && !owed) {
+    // The engine waits for a reply this worker doesn't know it owes: it would never come.
+    postMessage({ type: 'error', cpu: vm.cpu, message: 'check mode: the engine waits for a device reply the host never got a request for' });
+    return;
+  }
+  if (owed) {
+    // Check mode: the vCPU waits for the host (after a WFI too: the replies end it, the clock
+    // doesn't skip ahead).
+    clock.hostWaits++;
+    if (stop === 'idle') clock.idles++;
+    postMessage({ type: 'running', ...progress(), stats: vm.stats() });
+    const waiting = performance.now();
+    owed.then(() => {
+      clock.hostMs += performance.now() - waiting;
+      run(vm, clock, now, port, check);
+    });
+  } else if (stop === 'budget') {
+    postMessage({ type: 'running', ...progress(), stats: vm.stats() });
     port.postMessage(null);
   } else if (stop === 'idle') {
     // WFI (or off): sleep until woken or the next timer interrupt is due.
     const wait = vm.idleMs();
     const ms = Math.min(wait < 0 ? MAX_IDLE_MS : wait, MAX_IDLE_MS);
     clock.idles++;
-    postMessage({ type: 'running', ...progress, stats: vm.stats() });
+    postMessage({ type: 'running', ...progress(), stats: vm.stats() });
     const asleep = performance.now();
-    // Check mode's clock skips to the next timer in WFI: while the disk or the shared directory has
-    // requests out, wait for them instead (the vCPU waits for the device).
-    const waits = check ? [disk?.busy && disk.settled(), share?.pending].filter((w) => w) : [];
-    const sleep = waits.length > 0 ? Promise.race(waits) : vm.sleep(ms);
-    sleep.then(() => {
+    vm.sleep(ms).then(() => {
       clock.idleMs += performance.now() - asleep;
       run(vm, clock, now, port, check);
     });
   } else {
-    postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), ...progress, stats: vm.stats(), report: vm.report(),
+    postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), ...progress(), stats: vm.stats(), report: vm.report(),
       exception: vm.exception() });
   }
+}
+
+// Check mode: a promise that resolves once the host has answered every request the guest made to
+// the disks and the shared directory so far, or null if it has.
+function hostOwed() {
+  const waits = disks.filter((d) => d.busy).map((d) => d.idle());
+  if (share?.pending) waits.push(shareIdle());
+  return waits.length > 0 ? Promise.all(waits) : null;
+}
+
+async function shareIdle() {
+  while (share.pending) await share.pending;
 }
 
 // The kernel's RNG seed from a number (?seed=): the number's 4 bytes, then zeros.
@@ -283,7 +347,8 @@ function seedBytes(seed) {
   return bytes;
 }
 
+// The PL011 output since the last slice, with the instruction count it was taken at.
 function drainUart(vm) {
   const { bytes, at } = vm.takeUart();
-  if (bytes.length > 0) postMessage({ type: 'uart', bytes, at }, [bytes.buffer]);
+  if (bytes.length > 0) postMessage({ type: 'uart', bytes, at, insns: vm.insns() }, [bytes.buffer]);
 }

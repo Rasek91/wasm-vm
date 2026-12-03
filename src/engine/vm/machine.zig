@@ -331,6 +331,9 @@ pub const Stop = union(enum) {
     poweroff,
     /// PSCI SYSTEM_RESET.
     reset,
+    /// Check mode only: the slice didn't start, because the host still owes the guest a reply
+    /// to a request it took (main.zig `Vm.hostOwes`, vm/inorder.zig). Run again once it's given.
+    host,
 };
 
 /// Everything one vCPU owns and mutates. Nothing in it is shared with other vCPUs.

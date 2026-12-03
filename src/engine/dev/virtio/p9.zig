@@ -1220,6 +1220,14 @@ pub const P9 = struct {
         p.generation = try r.value(u32);
     }
 
+    /// Whether the driver has made a request available that `take` would take.
+    pub fn waiting(p: *P9) bool {
+        const t = &p.transport;
+        if (!t.driverOk()) return false;
+        const q = t.queueOf(0) orelse return false;
+        return q.available(&t.mem);
+    }
+
     /// Takes the next request: copies the chain's readable part into `out` (as much as fits); null
     /// if there is none. Malformed chains are given back and skipped.
     pub fn take(p: *P9, out: []u8) ?Request {

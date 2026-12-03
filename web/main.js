@@ -22,12 +22,28 @@
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
 //   ?check=1         check mode: a reference interpreter runs in lockstep and the run stops at the
 //                    first divergence (one vCPU only). The guest's clock follows the instructions,
-//                    not the host's time, so a run replays exactly (with the same terminal input).
+//                    not the host's time, the RTC starts at a fixed time (?rtc=), the disks' writes
+//                    stay in memory (?overlay=), and the disks' and the shared directory's replies
+//                    reach the guest at fixed instruction counts however long the host takes (the
+//                    vCPU waits for them: worker.js). So a run replays exactly, divergence
+//                    included, with the same seed, image and shared files. Inputs from outside
+//                    (typing, the Wisp server's messages, the display's input events) reach the
+//                    guest at the start of a slice and are logged with its instruction count:
+//                    window.vmInputLog() is the log (JSON-able), for ?replay=. window.vmInsnsAt(i)
+//                    gives the instruction count at which output character i was printed.
+//   ?replay=<url>    check mode: the inputs from outside come from this input log (a recorded run's
+//                    window.vmInputLog(), see replay.js) at its instruction counts, and the live
+//                    ones are dropped (no Wisp connection is made), so the run replays the recorded
+//                    one exactly, network traffic included. The page needs the same image, seed,
+//                    ?rtc, shared files and devices (#wisp, #share, #display) as the recorded run.
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
+//   ?rtc=<s>|now     the real-time clock's time at boot in seconds since 1970 (default: now; in
+//                    check mode 1767225600, 2026-01-01, so it replays)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 1024 for a kernel, 512 for
 //                    a ?bare= program, which is short; 1 in check mode)
 //   ?overlay=0       the disks' writes stay in memory (gone with the page) instead of going to their
-//                    OPFS overlay; no snapshots then. The default (1) keeps them in OPFS, per disk
+//                    OPFS overlay; no snapshots then (the default in check mode, so every run starts
+//                    from the same disk). The default (1) keeps them in OPFS, per disk
 //                    (keyed by its content: a changed image starts with a fresh overlay), so they
 //                    survive a reload. If another tab has the disk open, its writes stay in memory
 //                    (the status line says so).
@@ -79,6 +95,7 @@ import { netOptions, WispSocket } from './net.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
 import { diskId, hex, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
+import { decodeLog, encodeLog } from './replay.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -86,6 +103,8 @@ const DEFAULT_APPEND = 'console=ttyAMA0 earlycon';
 // The builds' maximum memory (build.zig): 4 GiB for wasm32, the 16 GiB Memory64 cap for wasm64.
 const MAX_PAGES = { 32: 65536, 64: 262144 };
 const STATUS_MS = 250;
+// Check mode's real-time clock at boot: 2026-01-01T00:00:00Z.
+const CHECK_RTC = 1767225600;
 
 const params = new URLSearchParams(location.search);
 let mem = params.get('mem') ?? '32';
@@ -95,7 +114,8 @@ const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bar
 let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 let nCpus = Number(params.get('smp') ?? 1);
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
-const overlay = params.get('overlay') !== '0';
+const overlay = params.has('overlay') ? params.get('overlay') !== '0' : !check;
+const rtc = !params.has('rtc') ? (check ? CHECK_RTC : null) : params.get('rtc') === 'now' ? null : Number(params.get('rtc'));
 const resume = params.get('resume');
 const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 let build = buildName();
@@ -174,6 +194,16 @@ async function main() {
   sessionStorage.removeItem('coiReloads');
   if (check && resume) throw new Error('check mode has no snapshots: ?check=1 can\'t ?resume=');
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
+  if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 53 && rtc % 1 === 0)) throw new Error(`?rtc must be now or whole seconds since 1970, not ${params.get('rtc')}`);
+  // The input log to replay.
+  let replay = null;
+  if (params.has('replay')) {
+    if (!check) throw new Error('?replay= needs check mode (?check=1)');
+    const url = params.get('replay');
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`?replay=${url}: ${response.status} ${response.statusText}`);
+    replay = decodeLog(await response.json());
+  }
   let bare = params.get('bare');
   let kernel = params.get('kernel');
   let imageUrl = params.get('image');
@@ -278,7 +308,7 @@ async function main() {
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, image, overlay, imageId, resume: snapshot,
+    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort },
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height } };
@@ -287,12 +317,28 @@ async function main() {
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
   let uartAt = 0;
   const uartPending = new Map();
-  const uart = (bytes, at) => {
-    uartPending.set(at, bytes);
-    for (let next; (next = uartPending.get(uartAt)); uartAt += next.length) {
+  // Check mode: the output's length after each chunk, and the instruction count it was printed at.
+  const marks = { ends: [], insns: [] };
+  window.vmInsnsAt = (i) => {
+    let lo = 0;
+    let hi = marks.ends.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (marks.ends[mid] > i) hi = mid;
+      else lo = mid + 1;
+    }
+    return marks.insns[lo] ?? null;
+  };
+  const uart = (bytes, at, insns) => {
+    uartPending.set(at, { bytes, insns });
+    for (let next; (next = uartPending.get(uartAt)); uartAt += next.bytes.length) {
       uartPending.delete(uartAt);
-      output += decoder.decode(next, { stream: true });
-      term.write(next);
+      output += decoder.decode(next.bytes, { stream: true });
+      term.write(next.bytes);
+      if (check) {
+        marks.ends.push(output.length);
+        marks.insns.push(next.insns);
+      }
     }
   };
   let shown = 0;
@@ -304,11 +350,15 @@ async function main() {
   const net = network && { socket: { state: 'connecting' }, engine: null };
   const warnings = [];
   let readies = 0; // workers that have started
+  // Check mode: the inputs from outside as the guest got them (replay.js), and the replay's state.
+  const inputLog = [];
+  let inputs = null;
+  window.vmInputLog = () => encodeLog(inputLog);
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
       mips: totalMips(cpus), cpus, disk, net, share: shared, display: display && { ...display.stats(), engine: displayEngine },
-      warnings };
+      warnings, inputs: check ? { logged: inputLog.length, ...inputs } : null };
   };
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
@@ -400,6 +450,7 @@ async function main() {
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
   const netStatus = () => {
     if (!net) return '';
+    if (replay) return ' · net: from the input log';
     const s = net.socket;
     if (s.state !== 'open') return ` · net: ${s.state === 'closed' ? `${s.error}, retrying in ${s.retryMs / 1000} s` : 'connecting'}`;
     const e = net.engine;
@@ -417,8 +468,8 @@ async function main() {
     }
     // A gap that never filled: show what came after it anyway.
     for (const at of [...uartPending.keys()].sort((x, y) => x - y)) {
-      output += decoder.decode(uartPending.get(at), { stream: true });
-      term.write(uartPending.get(at));
+      output += decoder.decode(uartPending.get(at).bytes, { stream: true });
+      term.write(uartPending.get(at).bytes);
     }
     finish({ ...result, output });
   };
@@ -426,7 +477,7 @@ async function main() {
     if (finishing && data.type !== 'uart') return;
     switch (data.type) {
       case 'uart':
-        uart(data.bytes, data.at);
+        uart(data.bytes, data.at, data.insns);
         break;
       case 'booting':
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);
@@ -469,7 +520,8 @@ async function main() {
           window.vmDisplay = display;
           document.getElementById('screen').focus();
         }
-        if (network) {
+        // Replaying, the network's messages come from the log.
+        if (network && !replay) {
           wisp = new WispSocket(network, {
             deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
             onStatus: (s) => {
@@ -478,6 +530,9 @@ async function main() {
             },
           });
         }
+        break;
+      case 'inputs':
+        inputLog.push(...data.entries);
         break;
       case 'net-send':
         wisp?.send(data.packets);
@@ -489,10 +544,11 @@ async function main() {
         if (data.disk) disk = data.disk;
         if (data.share) shared = data.share;
         if (data.display) displayEngine = data.display;
+        if (data.inputs) inputs = data.inputs;
         if (data.net && net) net.engine = data.net;
         if (wisp && net) net.socket = { ...net.socket, ...wisp.counters };
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
-          stats: data.stats };
+          hostMs: data.hostMs, hostWaits: data.hostWaits, stats: data.stats };
         live();
         if (performance.now() - shown < STATUS_MS) break;
         shown = performance.now();
@@ -503,12 +559,13 @@ async function main() {
           (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : '') +
           netStatus() +
           (shared ? ` · share ${share.name}: ${(shared.readBytes / 1e6).toFixed(1)} MB read, ${(shared.writtenBytes / 1e6).toFixed(1)} MB written` : '') +
-          (display ? ` · display ${display.enabled ? `${display.canvas.width}x${display.canvas.height}, ${display.counters.fps} fps` : 'off'}` : ''));
+          (display ? ` · display ${display.enabled ? `${display.canvas.width}x${display.canvas.height}, ${display.counters.fps} fps` : 'off'}` : '') +
+          (inputs?.replaying ? ` · replaying, ${inputs.left} inputs left` : ''));
         break;
       }
       case 'stopped': {
         cpus[data.cpu] = { insns: data.insns, ms: data.ms, wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles,
-          stats: data.stats, reason: data.reason };
+          hostMs: data.hostMs, hostWaits: data.hostWaits, stats: data.stats, reason: data.reason };
         const clean = CLEAN_STOPS.includes(data.reason);
         // The guest is done when vCPU 0 stops; another vCPU only ends it by failing.
         if (data.cpu !== 0 && clean) break;
