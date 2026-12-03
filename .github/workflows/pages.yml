@@ -1,0 +1,55 @@
+name: pages
+
+# The static site: build/site.sh builds the page, both engines, coi-serviceworker and the Alpine
+# demo image into zig-out/site, and the site is uploaded as the `github-pages` artifact. On main it is then deployed to GitHub Pages, but only once Pages is set
+# up for it (README.md, Deploy): Settings > Pages > Source "GitHub Actions", and the repository
+# variable PAGES_ENABLED = true. Until then the deploy job is skipped, and pull requests never
+# deploy.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.16.0
+      # The Alpine downloads (a package's file name has its version: updates are new files).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/wasm-vm/demo/release
+            ~/.cache/wasm-vm/demo/apk
+          key: demo-${{ hashFiles('build/demo-image.sh') }}
+      - run: build/site.sh zig-out/site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: zig-out/site
+          retention-days: 7
+
+  deploy:
+    needs: site
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.PAGES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
