@@ -10,9 +10,11 @@ const log = std.log.scoped(.wisp);
 
 pub const usage =
     \\usage: wasm-vm wisp --token-file <file> [options]
+    \\       wasm-vm wisp --token-env <name> [options]
     \\       wasm-vm wisp --insecure-no-token [options]
     \\  --token-file <f>    file holding the token clients must present (>= 16 characters of
     \\                      A-Z a-z 0-9 . _ ~ -; e.g. `openssl rand -hex 32 > token`)
+    \\  --token-env <name>  environment variable holding the token (a platform's secret)
     \\  --insecure-no-token accept everyone: local development only
     \\  --addr <ip>         address to listen on (default: 127.0.0.1; 0.0.0.0 in containers)
     \\  --port <port>       port to listen on (default: 8081)
@@ -37,6 +39,7 @@ pub const usage =
 
 pub const Options = struct {
     token_file: ?[]const u8 = null,
+    token_env: ?[]const u8 = null,
     insecure_no_token: bool = false,
     addr: []const u8 = "127.0.0.1",
     port: u16 = 8081,
@@ -74,6 +77,9 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
         const value = args[i];
         if (std.mem.eql(u8, flag, "--token-file")) {
             options.token_file = value;
+        } else if (std.mem.eql(u8, flag, "--token-env")) {
+            if (value.len == 0) return error.InvalidArgs;
+            options.token_env = value;
         } else if (std.mem.eql(u8, flag, "--addr")) {
             options.addr = value;
         } else if (std.mem.eql(u8, flag, "--port")) {
@@ -97,8 +103,10 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
             options.rate = parseRate(value) catch return error.InvalidArgs;
         } else return error.InvalidArgs;
     }
-    // Exactly one of the two: no accidental open servers, no ambiguity.
-    if ((options.token_file == null) == !options.insecure_no_token) return error.InvalidArgs;
+    // Exactly one of the three: no accidental open servers, no ambiguity.
+    const sources = @as(u8, @intFromBool(options.token_file != null)) + @intFromBool(options.token_env != null) +
+        @intFromBool(options.insecure_no_token);
+    if (sources != 1) return error.InvalidArgs;
     options.allow = allow.items;
     options.deny = deny.items;
     options.origins = origins.items;
@@ -131,7 +139,7 @@ fn validToken(token: []const u8) bool {
 }
 
 /// Serves until the process is killed.
-pub fn run(gpa: std.mem.Allocator, io: Io, options: Options) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.process.Environ.Map) !void {
     var token: ?[]const u8 = null;
     var contents: []u8 = &.{};
     defer gpa.free(contents);
@@ -141,8 +149,18 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options) !void {
             return err;
         };
         token = std.mem.trim(u8, contents, " \t\r\n");
-        if (!validToken(token.?)) {
-            log.err("--token-file {s}: the token must be 16 to 256 characters of A-Z a-z 0-9 . _ ~ -", .{path});
+    } else if (options.token_env) |name| {
+        token = std.mem.trim(u8, env.get(name) orelse {
+            log.err("--token-env {s}: the variable is not set", .{name});
+            return error.InvalidToken;
+        }, " \t\r\n");
+    }
+    if (token) |t| {
+        if (!validToken(t)) {
+            log.err("{s} {s}: the token must be 16 to 256 characters of A-Z a-z 0-9 . _ ~ -", .{
+                if (options.token_file != null) "--token-file" else "--token-env",
+                options.token_file orelse options.token_env.?,
+            });
             return error.InvalidToken;
         }
     } else {
@@ -190,6 +208,10 @@ test parseArgs {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const from_env = try parseArgs(arena, &.{ "--token-env", "WISP_TOKEN" });
+    try std.testing.expectEqualStrings("WISP_TOKEN", from_env.token_env.?);
+    try std.testing.expectEqual(null, from_env.token_file);
+
     const defaults = try parseArgs(arena, &.{ "--token-file", "t" });
     try std.testing.expectEqualStrings("t", defaults.token_file.?);
     try std.testing.expectEqualStrings("127.0.0.1", defaults.addr);
@@ -218,6 +240,9 @@ test parseArgs {
     const invalid = [_][]const []const u8{
         &.{}, // no token and no --insecure-no-token
         &.{ "--token-file", "t", "--insecure-no-token" },
+        &.{ "--token-file", "t", "--token-env", "T" },
+        &.{ "--token-env", "T", "--insecure-no-token" },
+        &.{ "--token-env", "" },
         &.{ "--token-file", "t", "--allow", "nope_" },
         &.{ "--token-file", "t", "--rate", "x" },
         &.{ "--token-file", "t", "--path", "wisp" },
