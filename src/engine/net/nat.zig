@@ -19,6 +19,9 @@
 //! buffer is `held`: the host keeps it, and the stream's packets after it, and offers it again
 //! later (the server has no flow control towards the client).
 //!
+//! A UDP flow the server refuses (CLOSE with connection refused, host unreachable, blocked) gets
+//! the guest an ICMP destination unreachable for it, so its socket sees the error at once.
+//!
 //! Not handled: IP fragments from the guest (dropped; replies to the guest are fragmented),
 //! IPv6, and ICMP beyond the gateway.
 
@@ -185,7 +188,15 @@ pub const Stack = struct {
             },
             .closed => |c| {
                 if (c.user & udp_user != 0) {
-                    s.udp[c.user & ~@as(u32, udp_user)] = .{};
+                    const flow = &s.udp[c.user & ~@as(u32, udp_user)];
+                    const code: ?u8 = switch (c.reason) {
+                        .connection_refused => 3, // port unreachable
+                        .unreachable_host, .connect_timeout => 1, // host unreachable
+                        .blocked => 13, // administratively prohibited
+                        else => null,
+                    };
+                    if (code) |k| s.icmpUnreachable(flow, k);
+                    flow.* = .{};
                 } else {
                     const e = &s.tcp[c.user];
                     e.stream = 0;
@@ -364,6 +375,27 @@ pub const Stack = struct {
         s.ipHeader(out, p.dst, s.cfg.guest, ipv4.proto_icmp, 0, m.len);
         eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
         s.queue(out[0 .. at + m.len]);
+    }
+
+    /// An ICMP destination unreachable (`code`) for the flow's datagrams, from its destination:
+    /// it quotes an IP and UDP header like theirs, which is what the guest matches it by.
+    fn icmpUnreachable(s: *Stack, flow: *const UdpFlow, code: u8) void {
+        const at = eth.header_len + ipv4.header_len;
+        const len = 8 + ipv4.header_len + udp.header_len;
+        const out = &s.scratch;
+        const m = out[at..][0..len];
+        @memset(m[0..8], 0);
+        m[0] = 3;
+        m[1] = code;
+        ipv4.write(m[8..], s.cfg.guest, flow.addr, ipv4.proto_udp, 0, 0x4000, udp.header_len);
+        std.mem.writeInt(u16, m[28..30], flow.guest_port, .big);
+        std.mem.writeInt(u16, m[30..32], flow.port, .big);
+        std.mem.writeInt(u16, m[32..34], udp.header_len, .big);
+        std.mem.writeInt(u16, m[34..36], 0, .big);
+        std.mem.writeInt(u16, m[2..4], ~ipv4.fold(ipv4.sum(0, m)), .big);
+        s.ipHeader(out, flow.addr, s.cfg.guest, ipv4.proto_icmp, 0, len);
+        eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
+        s.queue(out[0 .. at + len]);
     }
 
     fn handleUdp(s: *Stack, p: ipv4.Packet) void {
