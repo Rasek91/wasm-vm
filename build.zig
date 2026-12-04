@@ -27,6 +27,28 @@ pub fn build(b: *std.Build) void {
         addEngine(b, m, optimize, build_options, wisp_client);
     }
 
+    // The fetch network's end in the page (#net=fetch): zig-out/web/fetchnet.wasm, a Wisp server
+    // that answers DNS, ends TLS and turns HTTP requests into fetch() (src/fetchnet/).
+    const fetchnet = b.addExecutable(.{
+        .name = "fetchnet",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fetchnet/root.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .freestanding,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .simd128 }),
+            }),
+            .optimize = if (optimize == .Debug) .Debug else .ReleaseFast,
+            .strip = optimize != .Debug,
+            .imports = &.{.{ .name = "wisp_client", .module = wisp_client }},
+        }),
+    });
+    fetchnet.entry = .disabled;
+    fetchnet.rdynamic = true;
+    b.getInstallStep().dependOn(&b.addInstallArtifact(fetchnet, .{
+        .dest_dir = .{ .override = .{ .custom = "web" } },
+    }).step);
+
     // Disk images (src/image/), for `wasm-vm image`, with the guest's /init built for aarch64 Linux.
     const image = b.createModule(.{ .root_source_file = b.path("src/image/root.zig") });
     // WebSockets and the Wisp server, for `wasm-vm wisp`.
@@ -82,6 +104,10 @@ pub fn build(b: *std.Build) void {
     // The direct loader's readers against the image tools' writers (both directories).
     _ = addTest(b, test_step, "src/boot_test.zig", optimize, build_options);
     _ = addTest(b, test_step, "src/websocket/root.zig", optimize, build_options);
+    // The guest's /init: what can run on the host (it's Linux code, built for aarch64 above).
+    _ = addTest(b, test_step, "src/guest/init.zig", optimize, build_options);
+    const fetchnet_tests = addTest(b, test_step, "src/fetchnet/root.zig", optimize, build_options);
+    fetchnet_tests.addImport("wisp_client", wisp_client);
     const wisp_tests = addTest(b, test_step, "src/wisp/root.zig", optimize, build_options);
     wisp_tests.addImport("websocket", websocket);
     const cli_tests = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);
@@ -133,10 +159,14 @@ pub fn build(b: *std.Build) void {
     }
 
     // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
-    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine in node");
+    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine, and the fetch network, in node");
     const node = b.addSystemCommand(&.{ "node", "test/node/bare.mjs", b.install_path });
     node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&node.step);
+    // The fetch network's fetchnet.wasm and fetchnet.js in node, with node's TLS client.
+    const fetch_node = b.addSystemCommand(&.{ "node", "test/node/fetch.mjs", b.install_path });
+    fetch_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&fetch_node.step);
 }
 
 /// Adds the tests of the module rooted at `path` to `test_step` and returns that module.

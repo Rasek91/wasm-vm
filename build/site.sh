@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the static site (GitHub Pages, or any static host) into <out dir>:
-#   index.html, *.js, vendor/, engine32.wasm, engine64.wasm   the page (zig-out/web)
+#   index.html, *.js, vendor/, engine32.wasm, engine64.wasm, fetchnet.wasm   the page (zig-out/web)
 #   coi-serviceworker.js   cross-origin isolation without COOP/COEP headers (web/vendor/README.md)
 #   image/                 the demo, Alpine Linux (build/demo-image.sh): the page boots it by default
 #   bare/                  the bare test programs (?bare=bare/hello.elf)

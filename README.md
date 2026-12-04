@@ -1,9 +1,10 @@
 # wasm-vm
 Run virtual machines in your browser: an aarch64 full-system emulator written from scratch in Zig
 and compiled to WebAssembly. It boots arm64 Linux in a Chrome tab with several vCPUs (a Web Worker
-each, on one shared memory), a JIT to wasm, virtio disks, a network through a Wisp server, a shared
-folder and a display, and keeps disk writes and snapshots in the browser (OPFS). The `wasm-vm`
-command line tool serves the page, builds disk images and is the Wisp server.
+each, on one shared memory), a JIT to wasm, virtio disks, a network through a Wisp server (or HTTP
+and HTTPS through the page's own fetch(), no server needed), a shared folder and a display, and
+keeps disk writes and snapshots in the browser (OPFS). The `wasm-vm` command line tool serves the
+page, builds disk images and is the Wisp server.
 
 ## Build
 Needs [Zig](https://ziglang.org) 0.16.0; the tests also need node 22 or later, and `zig build e2e`
@@ -13,10 +14,11 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
 ```
 - `zig-out/bin/wasm-vm`: the command line tool, a static Linux binary (x86_64; another with e.g.
   `-Dtarget=aarch64-linux-musl`). `zig build cli` builds only this.
-- `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, `coi-serviceworker.js`) and the
-  two engine builds: `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and
-  `engine64.wasm` (Memory64, up to 16 GB, slower by its bounds checks). `-Dmemory=32` or
-  `-Dmemory=64` builds only one; the page picks one with `?mem=`.
+- `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, `coi-serviceworker.js`),
+  `fetchnet.wasm` (the fetch network's end in the page, below) and the two engine builds:
+  `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
+  to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
+  picks one with `?mem=`.
 - `zig-out/bare/`: the bare test programs (below).
 
 The site, what GitHub Pages serves (below), is the page with a demo image:
@@ -30,7 +32,7 @@ limits: every file under 100 MB and the site under 1 GB (it is about 61 MB, 450 
 Tests:
 ```sh
 zig build test          # unit tests (and the disk overlay's, in node)
-zig build test-node     # the bare programs on the wasm32 engine in node
+zig build test-node     # the bare programs on the wasm32 engine, and the fetch network, in node
 build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (needs the internet)
 ```
 `zig build e2e` starts `wasm-vm serve` with the page and zig-out/site/image and `wasm-vm wisp` with
@@ -149,6 +151,81 @@ the status line and the console say how it's going. IPv4 only; no ICMP beyond th
 inbound connections. The server decides where the guest may go (`wasm-vm wisp` alone lists its
 options: by default no private or loopback addresses).
 
+Or give the guest a network without any server: with `#net=fetch` the page itself is the far end
+of the guest's network, and HTTP and HTTPS go out through the browser's `fetch()`:
+```sh
+zig-out/bin/wasm-vm serve --image img/
+# http://localhost:8080/?image=/image/#net=fetch
+wget -qO- https://<a site that allows CORS>/        # in the guest
+```
+- DNS: the browser can't look names up, so every name the guest asks for gets a made-up address
+  of its own in 198.18.0.0/15 (A records with a TTL of 60 s; AAAA and other types have no records;
+  PTR works for the made-up addresses), and connections to it go to that name. A name that doesn't
+  exist resolves anyway; fetching it fails (a 502, below). UDP and TCP to port 53 anywhere are
+  answered this way.
+- TCP to the HTTP ports (`&ports=`, default 80, 443, 8080 and 8443) ends in the page: a TLS
+  handshake there is TLS, anything else plain HTTP. Every HTTP/1.1 request (HTTP/1.0 too) becomes a
+  `fetch()` of the page with its method, headers and body; the response goes back as HTTP/1.1, its
+  body chunked (or until the connection ends for HTTP/1.0), as it arrives, with keep-alive,
+  pipelining, HEAD, `Expect: 100-continue` and bodies by Content-Length or chunked. Request bodies
+  are collected before the `fetch()` (it can't stream one over HTTP/1.1), up to 64 MiB. The URL is
+  the Host header's (or the TLS name's) with the port the guest connected to.
+- Any other TCP port is refused at once (the guest's connect gets "connection refused"), and so is
+  UDP to any other port (an ICMP port unreachable, so e.g. `dig` says "connection refused" instead
+  of waiting). No ICMP beyond the gateway, no inbound connections, IPv4 only.
+- HTTPS: the TLS connection ends in the page, in `fetchnet.wasm` (Zig and std.crypto, no
+  third-party code): TLS 1.3 only, TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256, x25519
+  or secp256r1 (with a HelloRetryRequest if the client sent a share for neither), ALPN http/1.1,
+  no session resumption or 0-RTT. Clients that only speak TLS 1.2 (busybox's own TLS, old OpenSSL)
+  get a protocol_version alert; OpenSSL 1.1.1 and later (curl, wget with ssl_client, apk) are
+  fine. The page then fetches the `https://` URL itself, so the browser checks the real site's
+  certificate.
+- The CA: the certificates the guest sees are issued, per name the client asks for (SNI), by a CA
+  made in the browser the first time (P-256; its key and certificate are in the origin's OPFS,
+  `wasm-vm/fetch-ca.bin`; deleting the site's data makes a new one). The guest has to trust it:
+  - Images from `wasm-vm image --rootfs` or `--oci`: the page appends `/wasm-vm/ca.pem` to the
+    image's initramfs (a second cpio archive after it), and the image's `/init` adds it to
+    `/etc/ssl/certs/ca-certificates.crt` on the root filesystem (between marker lines, replacing an
+    earlier one; nothing is written if it's there already). OpenSSL, curl, `wget` (through
+    `ssl_client`) and `apk` read that file. Images built before this need rebuilding with
+    `wasm-vm image` for the new `/init`. A root mounted read-only isn't changed (the console says
+    so). `update-ca-certificates` in the guest rewrites the bundle without it, until the next boot.
+  - Any other system (a full disk image with its own initrd, or by hand): the page serves the CA at
+    `http://ca.wasm-vm.internal/ca.pem` (and `/ca.der`), e.g. on Debian
+    `wget -O /usr/local/share/ca-certificates/wasm-vm.crt http://ca.wasm-vm.internal/ca.pem` and
+    `update-ca-certificates`.
+  - Why this way: a CA put into images when they're built would need its private key in the page
+    for anyone to use, which makes it a CA anybody can sign with; a CA per browser profile that the
+    page hands over at boot is trusted only by the guests of that profile. The kernel command line
+    would be too short for it and shows in /proc/cmdline; a 9p share or an extra disk would be a
+    device just for one file. The cost: only images with this `/init` take it automatically.
+- What the browser allows is what works: a page may read a cross-origin response only if the site
+  allows it (CORS: `Access-Control-Allow-Origin`), so sites that send CORS headers (many APIs and
+  CDNs, e.g. `https://dl-cdn.alpinelinux.org`), the page's own origin and local servers you control
+  work, and most web pages don't (`https://example.com` doesn't). Requests that aren't "simple"
+  (a JSON body, Authorization, PUT...) need the site to answer the CORS preflight. The browser sets
+  some headers itself (Cookie, Origin, Referer, Accept-Encoding, ...) and the page leaves out
+  User-Agent (it would make every request need a preflight); no cookies are sent (`credentials:
+  omit`). The guest sees the response headers a cross-origin page may read (Content-Type,
+  Content-Length, Cache-Control, Expires, Last-Modified, Pragma, and what the site exposes); the
+  body is already decoded (gzip, br), so Content-Encoding and Content-Length are dropped. A page on
+  https:// (GitHub Pages) can't fetch http:// URLs (mixed content): they are fetched as https://,
+  except localhost.
+- A `fetch()` that fails (CORS, a name that doesn't exist, no connection) gets the guest a
+  `502 Bad Gateway` whose body says why, and the status line counts it ("net: fetch, N requests,
+  M failed (502)", with the last failure; `window.vmLive.net.socket.fetch` has every counter).
+- Redirects: `fetch()` never shows a redirect's Location (`redirect: "manual"` gives an opaque
+  response), so for GET and HEAD the browser follows the redirects and the guest gets a
+  `302 Found` with Location set to where they ended (the guest then asks for that; `curl` without
+  `-L` sees the 302, a chain of redirects becomes one). Other methods get the response at the end
+  of the chain (the browser follows 301/302/303 with a GET and 307/308 with the same method). A
+  redirect the browser may not follow (to a site without CORS) is a 502 that says so.
+- Flow control: a response is read from `fetch()` only as fast as the guest takes it (at most
+  1 MiB on its way per connection).
+- Check mode records the network's messages like the Wisp server's, so `?check=1#net=fetch`
+  replays with `?replay=` (no network then), and the log carries the CA the recording put into the
+  initramfs.
+
 Share a directory with the guest: with `#share=` in the page's URL the guest gets a virtio-9p
 device, and mounts it with 9P2000.L:
 ```sh
@@ -244,11 +321,14 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   network's traffic and display input are logged with the instruction count they reached the guest
   at (`window.vmInputLog()`)
 - `?replay=<url>`: check mode with a recorded input log instead of the live inputs (no Wisp
-  connection), so the recorded run, network included, replays exactly
+  connection or fetches), so the recorded run, network included, replays exactly (with
+  `#net=fetch` the log also has the CA the recording gave the guest)
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `?rtc=<seconds>|now`: the RTC's time at boot (default: now; 2026-01-01 in check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>`: the guest's network through a
-  Wisp server (above); without it the guest has no network card
+  Wisp server (above); without it (or `#net=fetch`) the guest has no network card
+- `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
+  (above); `ports` are the TCP ports that take HTTP or TLS (default 80,443,8080,8443)
 - `#share=opfs[:<dir>]|pick&tag=<tag>`: a directory shared with the guest over virtio-9p (above);
   without it the guest has no shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without

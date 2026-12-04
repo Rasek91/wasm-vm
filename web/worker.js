@@ -30,6 +30,7 @@ import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { SyncFiles, syncAccess } from './opfs.js';
 import { DISKS, resumeSnapshot, saveSnapshot } from './snapshot.js';
 import { NetHost } from './net.js';
+import { appendCpio, caCpio } from './fetchnet.js';
 import { ShareHost, openTree } from './share.js';
 import { DisplayHost } from './display.js';
 import { InputLog } from './replay.js';
@@ -189,7 +190,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null }) {
+  replay = null, fetchCa = null }) {
   thisCpu = cpu;
   // Before anything else: inputs that come in meanwhile wait for the first slice.
   if (check && cpu === 0) inputs = new InputLog(deliver, replay);
@@ -221,7 +222,9 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     } else if (kernel) {
       const t0 = performance.now();
       vm.loadKernel(await fetchBytes(kernel));
-      if (initrd) vm.loadInitrd(await fetchBytes(initrd));
+      // The fetch network's CA goes at the end of the initramfs (/wasm-vm/ca.pem), for the image's
+      // /init to add to the guest's CA bundle.
+      if (initrd) vm.loadInitrd(fetchCa ? appendCpio(await fetchBytes(initrd), caCpio(fetchCa)) : await fetchBytes(initrd));
       vm.boot(append, rngSeed);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
     } else if (image?.boot === 'disk') {
