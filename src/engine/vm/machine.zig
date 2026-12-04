@@ -921,7 +921,8 @@ pub const Machine = struct {
 
     /// One dispatch: the mailbox, timers and interrupts are looked at first; then the JIT
     /// region that covers the block at the PC runs (until `end` instructions or the next timer
-    /// deadline at most, or a kick), or else the interpreted block.
+    /// deadline at most, or a kick), or else the interpreted block, and the blocks after it
+    /// while `step` would find nothing to do in between (`dispatch`).
     pub fn step(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
         const s = cpu.state;
         if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |stop| return stop;
@@ -929,19 +930,19 @@ pub const Machine = struct {
         m.setLimit(cpu, @min(end, s.timer.deadline));
         const pc = s.pc;
         const insns = s.insns;
-        const stop = m.dispatch(cpu);
+        const stop = m.dispatch(cpu, end);
         if (stop == null and s.pc == pc and s.insns == insns) return .{ .exception_loop = pc };
         return stop;
     }
 
-    fn dispatch(m: *Machine, cpu: Vcpu) ?Stop {
+    fn dispatch(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
         const s = cpu.state;
-        const pc = s.pc;
+        var pc = s.pc;
         if (s.il != 0) {
             exception.takeSync(s, .illegal_state, 0, pc);
             return null;
         }
-        const found = switch (m.entryAt(cpu, pc)) {
+        var found = switch (m.entryAt(cpu, pc)) {
             .found => |f| f,
             .pc_alignment => {
                 exception.takePcAlignment(s, pc);
@@ -953,31 +954,72 @@ pub const Machine = struct {
             },
             .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
         };
-        const e = found.entry;
-        if (cpu.jit) |jit| {
-            var call = m.regionCall(cpu, pc, found) orelse return m.interpret(cpu, e, pc);
-            while (true) {
-                // JIT code goes on through the links itself (`Jit.call`) and returns here when
-                // one is missing.
-                switch (jit.call(call, cpu.cache, s)) {
-                    .next => {},
-                    // The instruction at the PC needs the interpreter: MMIO, a code page,
-                    // outside RAM, a TLB miss, or an instruction for the engine.
-                    .slow => return m.single(cpu),
-                    _ => unreachable,
+        var chained = false;
+        while (true) {
+            const e = found.entry;
+            if (cpu.jit) |jit| {
+                // (`step` set the limit for the first block.)
+                if (chained and e.region != 0) m.setLimit(cpu, @min(end, s.timer.deadline));
+                if (m.regionCall(cpu, pc, found)) |first| {
+                    var call = first;
+                    while (true) {
+                        // JIT code goes on through the links itself (`Jit.call`) and returns here
+                        // when one is missing.
+                        switch (jit.call(call, cpu.cache, s)) {
+                            .next => {},
+                            // The instruction at the PC needs the interpreter: MMIO, a code page,
+                            // outside RAM, a TLB miss, or an instruction for the engine.
+                            .slow => return m.single(cpu),
+                            _ => unreachable,
+                        }
+                        // On to the region of the next block while nothing else needs a look:
+                        // only instructions that leave through the slow exit change the context
+                        // or the ASID, the region stopped at the limit (the budget, the next
+                        // timer deadline, or a kick), and no interrupt is deliverable (DAIF
+                        // writes leave regions).
+                        if (s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
+                        if (exception.pendingInterrupt(s) != null) return null;
+                        const ctx: decode.Context = .of(s);
+                        const next = cpu.cache.findJump(s.pc, @bitCast(ctx), sysreg.asid(s)) orelse return null;
+                        call = m.regionCall(cpu, s.pc, next) orelse return null;
+                    }
                 }
-                // On to the region of the next block while nothing else needs a look: only
-                // instructions that leave through the slow exit change the context or the
-                // ASID, the region stopped at the limit (the budget, the next timer deadline,
-                // or a kick), and no interrupt is deliverable (DAIF writes leave regions).
-                if (s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
-                if (exception.pendingInterrupt(s) != null) return null;
-                const ctx: decode.Context = .of(s);
-                const next = cpu.cache.findJump(s.pc, @bitCast(ctx), sysreg.asid(s)) orelse return null;
-                call = m.regionCall(cpu, s.pc, next) orelse return null;
             }
+            // The interpreted block, and then on to the next block without a new `step` while
+            // `step` would find nothing to do before it: the block ended with a branch (no
+            // exception, no instruction for the engine, so the context and the ASID are the
+            // same), it dropped no blocks, no event is pending, the instruction count is below
+            // `end` and the next timer deadline (`poll` wouldn't update the timers), and no
+            // interrupt is deliverable.
+            const after = s.insns + e.block.insns;
+            const generation = cpu.cache.generation;
+            if (m.interpret(cpu, e, pc)) |stop| return stop;
+            if (s.insns != after or generation != cpu.cache.generation) return null;
+            if (e.block.exit == .system or e.block.exit == .undefined) return null;
+            if (s.insns >= @min(end, s.timer.deadline) or m.eventsPending(cpu)) return null;
+            if (exception.pendingInterrupt(s) != null) return null;
+            found = m.successor(cpu, e) orelse return null;
+            pc = s.pc;
+            chained = true;
         }
-        return m.interpret(cpu, e, pc);
+    }
+
+    /// The block at the PC after block `e` left through a branch, as `entryAt` finds it (null
+    /// if the fetch faults: `step` takes the exception), but first in the jump cache slot where
+    /// `e`'s successor was last time, without working out the context (the block's own: a
+    /// branch keeps it) and the slot. The jump cache ends up as a `step` would leave it.
+    fn successor(m: *Machine, cpu: Vcpu, e: *BlockCache.Entry) ?BlockCache.Found {
+        const s = cpu.state;
+        const cache = cpu.cache;
+        if (cache.findJumpIn(e.successor, s.pc, e.ctx, sysreg.asid(s))) |f| return f;
+        const generation = cache.generation;
+        const found = switch (m.entryAt(cpu, s.pc)) {
+            .found => |f| f,
+            else => return null,
+        };
+        // (Unless translating it dropped blocks: `e` may be gone.)
+        if (generation == cache.generation) e.successor = cache.slotOf(found.jump);
+        return found;
     }
 
     /// Interprets block `e` at `pc` (and counts it for the JIT).
@@ -1631,6 +1673,44 @@ test "run stops at the budget, at bus errors and at exception loops" {
     // Falling off the end of RAM.
     t.state.pc = ram_base + 4096;
     try std.testing.expectEqual(Stop{ .bus_error = .{ .pc = ram_base + 4096, .addr = ram_base + 4096 } }, t.run(10));
+}
+
+test "interpreted blocks go on to their successors in the jump cache slots they had" {
+    const t = try TestMachine.create(std.testing.allocator, 4096);
+    defer t.destroy(std.testing.allocator);
+    // 0: add x0, x0, #1; b 8; 8: add x1, x1, #1; b 0
+    for ([_]u32{ 0x91000400, 0x14000001, 0x91000421, 0x17fffffd }, 0..) |insn, i| {
+        std.mem.writeInt(u32, t.ram[4 * i ..][0..4], insn, .little);
+    }
+    t.cache.counters = .{};
+    try std.testing.expectEqual(Stop.budget, t.run(1000));
+    try std.testing.expectEqual(1000, t.state.insns);
+    try std.testing.expectEqual(250, t.state.regs[0]);
+    try std.testing.expectEqual(250, t.state.regs[1]);
+    // Each block was looked up once; then each knows the other as its successor.
+    try std.testing.expectEqual(2, t.cache.counters.jump_misses);
+    const ctx: u16 = @bitCast(decode.Context.of(&t.state));
+    const a = t.cache.lookup(ram_base, ctx).?;
+    const b = t.cache.lookup(ram_base + 8, ctx).?;
+    try std.testing.expectEqual(b, t.cache.findJumpIn(a.successor, ram_base + 8, ctx, 0).?.entry);
+    try std.testing.expectEqual(a, t.cache.findJumpIn(b.successor, ram_base, ctx, 0).?.entry);
+
+    // After TLB maintenance they are looked up again.
+    Machine.flush(t.vcpu(), .all);
+    try std.testing.expectEqual(Stop.budget, t.run(1000));
+    try std.testing.expectEqual(500, t.state.regs[0]);
+    try std.testing.expectEqual(4, t.cache.counters.jump_misses);
+
+    // A deliverable interrupt is taken before the next block (the vector, at VBAR_EL1 +
+    // 0x280, is `b .`).
+    std.mem.writeInt(u32, t.ram[0x680..][0..4], 0x14000000, .little);
+    t.state.set(.vbar_el1, ram_base + 0x400);
+    t.state.set(.daif, 0);
+    @atomicStore(u32, &t.state.irq, 1, .monotonic);
+    try std.testing.expectEqual(Stop.self_loop, t.run(1000));
+    try std.testing.expectEqual(ram_base, t.state.get(.elr_el1));
+    try std.testing.expectEqual(500, t.state.regs[0]);
+    try std.testing.expectEqual(ram_base + 0x680, t.state.pc);
 }
 
 test "no vCPU reads the counter lower than another has read it" {

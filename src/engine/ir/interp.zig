@@ -22,84 +22,85 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
     const start = state.pc;
     // How far the block runs from where it was translated.
     const delta = start -% block.pc;
-    for (block.ops, 0..) |op, i| {
-        v[i] = switch (op) {
-            .imm => |x| x,
-            .pcrel => |x| x +% delta,
-            .get => |r| state.get(r),
-            .set => |o| blk: {
+    // The ops by reference: copies of them cost a quarter of the time here.
+    for (block.ops, 0..) |*op, i| {
+        v[i] = switch (op.*) {
+            .imm => |*x| x.*,
+            .pcrel => |*x| x.* +% delta,
+            .get => |*r| state.get(r.*),
+            .set => |*o| blk: {
                 state.set(o.reg, v[o.v]);
                 break :blk 0;
             },
 
-            .add => |o| trunc(o.width, v[o.a] +% v[o.b]),
-            .sub => |o| trunc(o.width, v[o.a] -% v[o.b]),
-            .mul => |o| trunc(o.width, v[o.a] *% v[o.b]),
-            .@"and" => |o| trunc(o.width, v[o.a] & v[o.b]),
-            .@"or" => |o| trunc(o.width, v[o.a] | v[o.b]),
-            .xor => |o| trunc(o.width, v[o.a] ^ v[o.b]),
-            .shl => |o| switch (o.width) {
+            .add => |*o| trunc(o.width, v[o.a] +% v[o.b]),
+            .sub => |*o| trunc(o.width, v[o.a] -% v[o.b]),
+            .mul => |*o| trunc(o.width, v[o.a] *% v[o.b]),
+            .@"and" => |*o| trunc(o.width, v[o.a] & v[o.b]),
+            .@"or" => |*o| trunc(o.width, v[o.a] | v[o.b]),
+            .xor => |*o| trunc(o.width, v[o.a] ^ v[o.b]),
+            .shl => |*o| switch (o.width) {
                 .x => v[o.a] << @truncate(v[o.b]),
                 .w => @as(u32, @truncate(v[o.a])) << @truncate(v[o.b]),
             },
-            .lshr => |o| switch (o.width) {
+            .lshr => |*o| switch (o.width) {
                 .x => v[o.a] >> @truncate(v[o.b]),
                 .w => @as(u32, @truncate(v[o.a])) >> @truncate(v[o.b]),
             },
-            .ashr => |o| switch (o.width) {
+            .ashr => |*o| switch (o.width) {
                 .x => @bitCast(@as(i64, @bitCast(v[o.a])) >> @truncate(v[o.b])),
                 .w => @as(u32, @bitCast(@as(i32, @bitCast(@as(u32, @truncate(v[o.a])))) >> @truncate(v[o.b]))),
             },
-            .ror => |o| switch (o.width) {
+            .ror => |*o| switch (o.width) {
                 .x => std.math.rotr(u64, v[o.a], v[o.b] % 64),
                 .w => std.math.rotr(u32, @truncate(v[o.a]), v[o.b] % 32),
             },
-            .udiv => |o| switch (o.width) {
+            .udiv => |*o| switch (o.width) {
                 .x => udiv(u64, v[o.a], v[o.b]),
                 .w => udiv(u32, @truncate(v[o.a]), @truncate(v[o.b])),
             },
-            .sdiv => |o| switch (o.width) {
+            .sdiv => |*o| switch (o.width) {
                 .x => sdiv(i64, v[o.a], v[o.b]),
                 .w => sdiv(i32, v[o.a], v[o.b]),
             },
-            .umulh => |o| @truncate(@as(u128, v[o.a]) * v[o.b] >> 64),
-            .smulh => |o| @truncate(@as(u128, @bitCast(@as(i128, @as(i64, @bitCast(v[o.a]))) * @as(i64, @bitCast(v[o.b])))) >> 64),
+            .umulh => |*o| @truncate(@as(u128, v[o.a]) * v[o.b] >> 64),
+            .smulh => |*o| @truncate(@as(u128, @bitCast(@as(i128, @as(i64, @bitCast(v[o.a]))) * @as(i64, @bitCast(v[o.b])))) >> 64),
 
-            .not => |o| trunc(o.width, ~v[o.a]),
-            .clz => |o| switch (o.width) {
+            .not => |*o| trunc(o.width, ~v[o.a]),
+            .clz => |*o| switch (o.width) {
                 .x => @clz(v[o.a]),
                 .w => @clz(@as(u32, @truncate(v[o.a]))),
             },
-            .cls => |o| switch (o.width) {
+            .cls => |*o| switch (o.width) {
                 .x => cls(i64, v[o.a]),
                 .w => cls(i32, v[o.a]),
             },
-            .rbit => |o| switch (o.width) {
+            .rbit => |*o| switch (o.width) {
                 .x => @bitReverse(v[o.a]),
                 .w => @bitReverse(@as(u32, @truncate(v[o.a]))),
             },
-            .rev => |o| switch (o.width) {
+            .rev => |*o| switch (o.width) {
                 .x => @byteSwap(v[o.a]),
                 .w => @byteSwap(@as(u32, @truncate(v[o.a]))),
             },
-            .rev16 => |o| trunc(o.width, (v[o.a] >> 8 & 0x00ff_00ff_00ff_00ff) | (v[o.a] << 8 & 0xff00_ff00_ff00_ff00)),
-            .rev32 => |o| std.math.rotr(u64, @byteSwap(v[o.a]), 32) & ones(o.width),
-            .sext => |o| trunc(o.width, signExtend(v[o.a], o.from)),
-            .zext => |o| trunc(o.width, v[o.a] & ones64(o.from.bits())),
+            .rev16 => |*o| trunc(o.width, (v[o.a] >> 8 & 0x00ff_00ff_00ff_00ff) | (v[o.a] << 8 & 0xff00_ff00_ff00_ff00)),
+            .rev32 => |*o| std.math.rotr(u64, @byteSwap(v[o.a]), 32) & ones(o.width),
+            .sext => |*o| trunc(o.width, signExtend(v[o.a], o.from)),
+            .zext => |*o| trunc(o.width, v[o.a] & ones64(o.from.bits())),
 
-            .adc => |o| trunc(o.width, v[o.a] +% v[o.b] +% v[o.c]),
-            .nzcv_adc => |o| switch (o.width) {
+            .adc => |*o| trunc(o.width, v[o.a] +% v[o.b] +% v[o.c]),
+            .nzcv_adc => |*o| switch (o.width) {
                 .x => addFlags(u64, v[o.a], v[o.b], @truncate(v[o.c])),
                 .w => addFlags(u32, @truncate(v[o.a]), @truncate(v[o.b]), @truncate(v[o.c])),
             },
-            .nzcv_logic => |o| switch (o.width) {
+            .nzcv_logic => |*o| switch (o.width) {
                 .x => nz(u64, v[o.a]),
                 .w => nz(u32, @truncate(v[o.a])),
             },
-            .cond => |o| @intFromBool(holds(v[o.nzcv], o.cond)),
-            .select => |o| trunc(o.width, if (v[o.c] != 0) v[o.t] else v[o.f]),
+            .cond => |*o| @intFromBool(holds(v[o.nzcv], o.cond)),
+            .select => |*o| trunc(o.width, if (v[o.c] != 0) v[o.t] else v[o.f]),
 
-            .load => |o| blk: {
+            .load => |*o| blk: {
                 const x = switch (m.load(cpu, v[o.addr], o.size, o.unpriv)) {
                     .ok => |x| x,
                     .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .read),
@@ -107,7 +108,7 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 };
                 break :blk trunc(o.width, if (o.signed) signExtend(x, o.size) else x);
             },
-            .store => |o| blk: {
+            .store => |*o| blk: {
                 switch (m.store(cpu, v[o.addr], o.size, v[o.v], o.unpriv)) {
                     .ok => {},
                     .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
@@ -115,12 +116,12 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 }
                 break :blk 0;
             },
-            .store_excl => |o| switch (exclusive.storeOne(m, cpu, v[o.addr], v[o.mark], v[o.expected], v[o.v], o.size)) {
+            .store_excl => |*o| switch (exclusive.storeOne(m, cpu, v[o.addr], v[o.mark], v[o.expected], v[o.v], o.size)) {
                 .ok => |status| status,
                 .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
                 .bus_error => |pa| return busError(block, state, start, o.insn, pa),
             },
-            .vload => |o| blk: {
+            .vload => |*o| blk: {
                 // Both halves of a 16-byte load before the register changes.
                 var halves: [2]u64 = .{ 0, 0 };
                 for (0..(o.bytes + 7) / 8) |h| {
@@ -135,7 +136,7 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 state.v[o.reg] = @as(u128, halves[1]) << 64 | halves[0];
                 break :blk 0;
             },
-            .vstore => |o| blk: {
+            .vstore => |*o| blk: {
                 const x = state.v[o.reg];
                 for (0..(o.bytes + 7) / 8) |h| {
                     const size: ir.Size = if (o.bytes >= 8) .b64 else @enumFromInt(std.math.log2_int(u8, o.bytes));
@@ -148,7 +149,7 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 }
                 break :blk 0;
             },
-            .simd => |o| simd.exec(state, o.insn, o.aux, v[o.a]),
+            .simd => |*o| simd.exec(state, o.insn, o.aux, v[o.a]),
             .fence => blk: {
                 smp.fence();
                 break :blk 0;
