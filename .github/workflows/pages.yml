@@ -1,16 +1,20 @@
 name: pages
 
-# The static site: build/site.sh builds the page, both engines, coi-serviceworker and the Alpine
-# demo image into zig-out/site, `zig build e2e` boots it in headless Chrome (from a plain static
-# server through coi-serviceworker, and from `wasm-vm serve`), and the site is uploaded as the
-# `github-pages` artifact. On main it is then deployed to GitHub Pages, but only once Pages is set
-# up for it (README.md, Deploy): Settings > Pages > Source "GitHub Actions", and the repository
-# variable PAGES_ENABLED = true. Until then the deploy job is skipped, and pull requests never
-# deploy.
+# The static site: build/site.sh builds the page, both engines, coi-serviceworker, the Alpine
+# demo image and the static OCI registry (registry/, the demo OCI image) into zig-out/site,
+# `zig build e2e` boots it in headless Chrome (from a plain static server through
+# coi-serviceworker, also with #oci= from its registry, and from `wasm-vm serve`), and the site is
+# uploaded as the `github-pages` artifact. The demo image and the demo OCI image are pushed to
+# ghcr.io/<owner>/wasm-vm/demo and .../alpine (README.md, Deploy). On main the site is then
+# deployed to GitHub Pages, but only once Pages is set up for it (README.md, Deploy): Settings >
+# Pages > Source "GitHub Actions", and the repository variable PAGES_ENABLED = true. Until then the
+# deploy job is skipped, and pull requests never deploy. After a deployment `zig build e2e` boots
+# the live site (both engines, and #oci= from its registry).
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -24,6 +28,9 @@ concurrency:
 jobs:
   site:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2.2.1
@@ -37,14 +44,17 @@ jobs:
             ~/.cache/wasm-vm/demo/apk
           key: demo-${{ hashFiles('build/demo-image.sh') }}
       - run: build/site.sh zig-out/site
+        env:
+          OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
       # The runner's Chrome; it has no sandbox to use there.
-      - name: e2e from a static server (coi-serviceworker), engine32
+      - name: e2e from a static server (coi-serviceworker), engine32, also #oci= from its registry
         env:
           CHROME_FLAGS: --no-sandbox
         run: |
           python3 -m http.server --bind 127.0.0.1 8000 --directory zig-out/site > /dev/null 2>&1 &
           trap "kill $!" EXIT
           zig build e2e -- --url http://127.0.0.1:8000/
+          zig build e2e -- --url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24
       - name: e2e from wasm-vm serve, engine64, 2 vCPUs
         env:
           CHROME_FLAGS: --no-sandbox
@@ -53,6 +63,38 @@ jobs:
         with:
           path: zig-out/site
           retention-days: 7
+      # ghcr.io (not for pull requests from forks, which can't write packages): the demo image
+      # (zig-out/site/image) as an OCI artifact, `oras pull` gives the directory back; the demo OCI
+      # image from its layout, with the digests of the site's registry/. Tags: the demo `main` and
+      # `sha-<commit>`, `1.2.3`, `1.2` and `latest` for a tag v1.2.3, `pr-<number>`; the OCI image
+      # its own tags (3.24, latest) from main and version tags, `pr-<number>` from a pull request.
+      - if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: oras-project/setup-oras@v1
+      - name: push the demo image and the demo OCI image to ghcr.io
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.number }}
+        run: |
+          case $GITHUB_REF in
+            refs/pull/*) tags=pr-$PR oci_tags=pr-$PR ;;
+            refs/heads/main) tags=main,sha-${GITHUB_SHA::7} oci_tags=3.24,latest ;;
+            refs/tags/v*) v=${GITHUB_REF#refs/tags/v}; tags=$v,${v%.*},latest,sha-${GITHUB_SHA::7} oci_tags=3.24,latest ;;
+            *) echo "nothing to push from $GITHUB_REF"; exit 0 ;;
+          esac
+          repo=ghcr.io/${GITHUB_REPOSITORY,,}
+          source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          echo "$TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          (cd zig-out/site && oras push "$repo/demo:$tags" --artifact-type application/vnd.wasm-vm.image.v1 \
+            --annotation "org.opencontainers.image.source=$source" --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "org.opencontainers.image.description=The demo image of wasm-vm (build/site.sh): oras pull gives image/, for wasm-vm serve --image" \
+            image)
+          oras cp --from-oci-layout zig-out/oci/alpine:3.24 "$repo/alpine:$oci_tags"
+          want=sha256:$(sha256sum zig-out/site/registry/v2/alpine/manifests/3.24 | cut -d' ' -f1)
+          got=$(oras manifest fetch --descriptor "$repo/alpine:${oci_tags%%,*}" | jq -r .digest)
+          echo "$repo/alpine:$oci_tags: $got (the site's registry: $want)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$got" = "$want" ]
+          echo "$repo/demo:$tags: $(oras manifest fetch --descriptor "$repo/demo:${tags%%,*}" | jq -r .digest)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: site
@@ -64,6 +106,28 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+
+  # The live site, as deployed: the demo through coi-serviceworker in both engines (with a Wisp
+  # server on the runner), and #oci= from the site's own registry.
+  live:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.16.0
+      - name: e2e of the deployed site
+        env:
+          CHROME_FLAGS: --no-sandbox
+          URL: ${{ needs.deploy.outputs.url }}
+        run: |
+          url=${URL%/}/
+          zig build e2e -- --url "$url"
+          zig build e2e -- --url "$url" --mem 64 --smp 2
+          zig build e2e -- --url "$url" --oci "${url}registry/alpine:3.24"

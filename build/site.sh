@@ -4,6 +4,8 @@
 #   coi-serviceworker.js   cross-origin isolation without COOP/COEP headers (web/vendor/README.md)
 #   image/                 the demo, Alpine Linux (build/demo-image.sh): the page boots it by default
 #   bare/                  the bare test programs (?bare=bare/hello.elf)
+#   registry/              a static OCI registry with the demo OCI image (build/demo-oci.sh, its
+#                          layout in zig-out/oci/alpine): #oci=<the site's URL>registry/alpine:3.24
 # and checks GitHub Pages' limits: every file under 100 MB, the whole site under 1 GB.
 #   build/site.sh [out dir (default zig-out/site)] [work dir (default: build/demo-image.sh's)]
 # Extra `zig build` options in ZIG_BUILD_FLAGS (default: none, so ReleaseSafe).
@@ -17,6 +19,8 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 cp -R zig-out/web/. "$OUT/"
 cp -R zig-out/bare "$OUT/bare"
 build/demo-image.sh "$OUT/image" ${2:+"$2"}
+build/demo-oci.sh zig-out/oci/alpine ${2:+"$2"}
+build/static-registry.sh zig-out/oci/alpine alpine "$OUT/registry"
 
 max_file=$((100 * 1000 * 1000))
 max_site=$((1000 * 1000 * 1000))

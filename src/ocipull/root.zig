@@ -11,7 +11,8 @@
 //!
 //! The order of a pull (web/oci-worker.js):
 //!   start(ref) -> the manifest's URL; GET it (a 401's challenge -> `challenge` -> the token's
-//!   URL; GET it -> `token`, then again); `document` -> the platform's manifest's URL (an index:
+//!   URL; GET it -> `token`, then again; a 404 -> `nextBase` -> the URL with the registry under
+//!   a path prefix, while there is one); `document` -> the platform's manifest's URL (an index:
 //!   GET that) or the layers and the config's URL; GET the config -> `config`; each layer
 //!   downloaded with `hashBegin`/`hashUpdate`/`hashCheck`, then `layer` (all of them, base
 //!   first); `finish` -> the disk's chunks; `chunk` for each; `diskJson` and `runJson` to keep;
@@ -36,13 +37,21 @@ pub const default_max = 1536 << 20;
 
 /// An image reference as the page takes it: one as `wasm-vm image --oci` takes it, after an
 /// optional "http://" (a local registry) or "https://" (the default).
+///
+/// A registry may also live under a path rather than at its host's root (a static one on GitHub
+/// Pages: https://owner.github.io/site/registry/v2/...): "host/site/registry/name:tag" is first
+/// the repository "site/registry/name" at the root, as a registry reads it, and if that isn't
+/// found (`shorter`), the repository "registry/name" under "/site", then "name" under
+/// "/site/registry".
 pub const Ref = struct {
     ref: registry.Reference,
     scheme: []const u8,
-    /// The API's base URL: "https://host/v2/repository/".
+    /// The API's base URL: "https://host[/prefix]/v2/repository/".
     base: []const u8,
     /// The reference in full ("https://docker.io/library/alpine:latest"), the cache's key.
     name: []const u8,
+    /// The path before "/v2/" ("" at the host's root, else "/site/registry").
+    prefix: []const u8 = "",
 
     pub fn parse(arena: std.mem.Allocator, text: []const u8) registry.Reference.Error!Ref {
         var rest = std.mem.trim(u8, text, " ");
@@ -60,6 +69,17 @@ pub const Ref = struct {
             .base = try std.fmt.allocPrint(arena, "{s}://{s}/v2/{s}/", .{ scheme, ref.host(), ref.repository }),
             .name = try std.fmt.allocPrint(arena, "{s}://{f}", .{ scheme, ref }),
         };
+    }
+
+    /// The repository's first path segment as part of the registry's path prefix instead:
+    /// false if the repository has one segment only (or the registry is Docker Hub's).
+    pub fn shorter(r: *Ref, arena: std.mem.Allocator) error{OutOfMemory}!bool {
+        if (std.mem.eql(u8, r.ref.registry, registry.docker_hub)) return false;
+        const slash = std.mem.indexOfScalar(u8, r.ref.repository, '/') orelse return false;
+        r.prefix = try std.fmt.allocPrint(arena, "{s}/{s}", .{ r.prefix, r.ref.repository[0..slash] });
+        r.ref.repository = r.ref.repository[slash + 1 ..];
+        r.base = try std.fmt.allocPrint(arena, "{s}://{s}{s}/v2/{s}/", .{ r.scheme, r.ref.host(), r.prefix, r.ref.repository });
+        return true;
     }
 };
 
@@ -168,6 +188,13 @@ pub const Pull = struct {
         if (pin) |d| _ = oci.digestHex(d) catch try p.fail("{s}: a bad digest to pull ({s})", .{ p.ref.name, d });
         p.want = if (pin) |d| try p.arena().dupe(u8, d) else p.ref.ref.digest;
         return p.manifestUrl(p.want orelse p.ref.ref.tag);
+    }
+
+    /// The first request was a 404 (from a registry that wanted no token): the URL to try
+    /// instead, with the registry under a longer path (`Ref.shorter`), or null if there is none.
+    pub fn nextBase(p: *Pull) Error!?[]const u8 {
+        if (!try p.ref.shorter(p.arena())) return null;
+        return try p.manifestUrl(p.want orelse p.ref.ref.tag);
     }
 
     /// A 401's WWW-Authenticate header: the token endpoint's URL to GET (anonymously).
@@ -586,6 +613,15 @@ fn start(len: u32, pin_len: u32, max_mib: u32) callconv(.c) i32 {
     }.f(p, pin));
 }
 
+/// After a 404 for the first manifest: 1 with the next URL to try in `result` (the registry
+/// under a path prefix, Ref.shorter), or 0 if there is none (the 404 stands).
+fn nextBase() callconv(.c) i32 {
+    const p = pull.?;
+    const url = (p.nextBase() catch |err| return status(err)) orelse return 0;
+    setResult(url) catch |err| return status(err);
+    return 1;
+}
+
 fn challenge(len: u32) callconv(.c) i32 {
     const p = pull.?;
     return status(if (p.challenge(scratch.items[0..len])) |url| setResult(url) else |err| err);
@@ -723,6 +759,7 @@ comptime {
         @export(&scratchPtr, .{ .name = "scratch" });
         @export(&scratchFree, .{ .name = "scratch_free" });
         @export(&start, .{ .name = "start" });
+        @export(&nextBase, .{ .name = "next_base" });
         @export(&challenge, .{ .name = "challenge" });
         @export(&token, .{ .name = "token" });
         @export(&httpError, .{ .name = "http_error" });
