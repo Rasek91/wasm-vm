@@ -15,7 +15,8 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
 - `zig-out/bin/wasm-vm`: the command line tool, a static Linux binary (x86_64; another with e.g.
   `-Dtarget=aarch64-linux-musl`). `zig build cli` builds only this.
 - `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, `coi-serviceworker.js`),
-  `fetchnet.wasm` (the fetch network's end in the page, below) and the two engine builds:
+  `fetchnet.wasm` (the fetch network's end in the page, below), `ocipull.wasm` (the page's OCI
+  pull, below) and the two engine builds:
   `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
   to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
   picks one with `?mem=`.
@@ -91,8 +92,8 @@ zig-out/bin/wasm-vm serve --image img/
 (`--size`/`--free` set the filesystem's size, `--raw` also writes it as a plain file, e.g. for
 `e2fsck`; `wasm-vm image` alone lists the options.)
 
-Or boot an OCI (Docker) image. The CLI pulls it ahead of time, since registries don't allow the
-browser to fetch from them (no CORS):
+Or boot an OCI (Docker) image. The CLI pulls it ahead of time (most registries don't let a page
+fetch from them, no CORS; for those that do, the page can pull by itself: `#oci=`, below):
 ```sh
 zig-out/bin/wasm-vm image --oci alpine:latest --kernel vmlinuz-virt \
     --modules modloop/modules/6.18.60-0-virt --out img/
@@ -116,6 +117,48 @@ zig-out/bin/wasm-vm serve --image img/
 - `--shell` runs `/bin/sh` instead, `--entrypoint` and `--cmd` replace the image's (a JSON array,
   or a string for `/bin/sh -c`), and words after `--` on the kernel command line
   (`?append=console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw -- ls -l /`) replace the Cmd at boot.
+
+Or let the page pull an OCI image itself, with no host tool, from a registry that allows CORS:
+`#oci=<ref>` in the URL boots it on the kernel and initramfs of the page's image (the site's demo,
+`?image=`, or `?kernel=` and `?initrd=` of an image from `wasm-vm image`):
+```sh
+zig-out/bin/wasm-vm serve --image img/
+# http://localhost:8080/?image=/image/#oci=ghcr.io/owner/name:tag
+# http://localhost:8080/?image=/image/#oci=http://127.0.0.1:5000/test/app:v1&cmd=["ls","-l","/"]
+```
+- The reference is `--oci`'s (`name[:tag]`, `name@sha256:...`, a registry first unless it's Docker
+  Hub), with `http://` before it for a registry without TLS (a local one). The page resolves the
+  tag (OCI and Docker v2 media types, indexes and manifest lists), picks linux/arm64, answers the
+  registry's `WWW-Authenticate: Bearer realm=...` with an anonymous token from it, and fetches the
+  config and the layers (gzip or zstd) in a worker, checking every digest as they arrive.
+- It then builds the disk `wasm-vm image --oci` would build from the image (the same code, in
+  `ocipull.wasm`: the layers stacked with whiteouts and opaque directories, the container's files,
+  ext4, the chunks; for the same image the chunks are the same), and the image's `/init` gets what
+  to run (Entrypoint, Cmd, Env, WorkingDir, User) as a cpio archive appended to the initramfs.
+  `&cmd=`, `&entrypoint=` (a JSON array, or a string for `/bin/sh -c`) and `&shell=1` replace them
+  as `--cmd`, `--entrypoint` and `--shell` do. The hostname is `wasm-vm`; RAM and the command
+  line are the base image's (`?ram=`, `?append=`).
+- Everything is kept in the origin's OPFS under `wasm-vm/oci/`: the blobs by digest, what each
+  reference resolved to, and the built disk (its chunks uncompressed, each once) by manifest
+  digest. A reference resolved before boots from there without any request (`&pull=1` resolves
+  the tag again; a `name@sha256:` reference never needs to). Disk writes go to an overlay as
+  for any image (`#reset` discards them).
+- The status line shows the progress (resolving, each layer's bytes, unpacking, writing the disk);
+  `window.vmOci` has the counters. Errors say what went wrong: a registry without CORS (the
+  browser can't tell that from one it can't reach; the message says both, and that the host tool
+  or a CORS proxy is needed), credentials needed (anonymous pulls only), no linux/arm64 image (it
+  lists those there are), a digest mismatch (the blob isn't kept), or too large: the layers are
+  unpacked in the worker's memory, so at most 1536 MiB of them, compressed and unpacked
+  (`&max=<MiB>` changes that, up to 4095).
+- Check mode: the pull is an input like the others. The image is a function of its manifest's
+  digest (every blob is checked against its digest, and the build is deterministic), so the input
+  log records the digest, and `?replay=` boots that one (from OPFS, or pulled again by digest if
+  it isn't there), even if the tag has moved since.
+- Registries: the big public ones (Docker Hub, ghcr.io, quay.io, ...) send no CORS headers. One of
+  your own (or a reverse proxy in front of it) has to send `Access-Control-Allow-Origin`, answer
+  the preflight requests (`Access-Control-Allow-Headers: Authorization, Accept`) and expose
+  `WWW-Authenticate` (`Access-Control-Expose-Headers`), on the registry, its token endpoint and
+  wherever it redirects blobs to.
 
 Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2) with its own
 kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
@@ -333,6 +376,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   without it the guest has no shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
+- `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>`: an OCI image the page
+  pulls from a registry that allows CORS (above), on the kernel and initramfs of the image
 - `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then; the default in check
   mode, `?overlay=1` keeps them)
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting

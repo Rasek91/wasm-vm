@@ -9,6 +9,9 @@
 // virtio-gpu and the input devices and hands the page's input events to them (display.js
 // DisplayHost); the page reads the display from the shared memory itself.
 //
+// A disk the page pulled from an OCI registry (oci.js) is read from its pack in OPFS instead of
+// fetched, and the container's cpio (what to run) is appended to the initrd.
+//
 // Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (snapshot.js DISKS) unless the
 // page says not to or OPFS is busy (another tab has the disk), then in memory. Snapshots: the page
 // pauses every worker between slices ('pause', each answers 'paused'), has vCPU 0's save the machine
@@ -27,7 +30,7 @@
 // The PL011 output carries the instruction count of the slice it came from.
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
-import { SyncFiles, syncAccess } from './opfs.js';
+import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
 import { DISKS, resumeSnapshot, saveSnapshot } from './snapshot.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
@@ -169,6 +172,18 @@ async function openOverlay(spec, persist) {
   return new Overlay(new MemoryStore(), spec.chunk_size, n);
 }
 
+// A disk of the page's OCI pull (oci.js): its chunks in a file of OPFS, `pack`, chunk i in slot
+// `slots[i]` (each slot a chunk's size).
+async function packLoader({ pack, slots, chunk_size: chunkSize }) {
+  const names = pack.split('/');
+  const name = names.pop();
+  const file = await (await (await opfsDirectory(names.join('/'), false)).getFileHandle(name)).getFile();
+  return async (i) => {
+    const at = slots[i] * chunkSize;
+    return file.slice(at, at + chunkSize).arrayBuffer();
+  };
+}
+
 // vCPU 0's worker, every vCPU paused: saves the machine (snapshot.js saveSnapshot).
 async function snapshot(meta) {
   if (!machine) throw new Error('the machine is still starting');
@@ -190,7 +205,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null }) {
+  replay = null, fetchCa = null, container = null }) {
   thisCpu = cpu;
   // Before anything else: inputs that come in meanwhile wait for the first slice.
   if (check && cpu === 0) inputs = new InputLog(deliver, replay);
@@ -205,7 +220,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`).
     vm.setRtc(rtc ?? Math.floor(timeOrigin / 1000));
     for (const d of image?.disks ?? []) {
-      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay) });
+      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay), load: d.pack ? await packLoader(d) : null });
       disk.id = d.id;
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, { ordered: check }));
     }
@@ -222,9 +237,15 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     } else if (kernel) {
       const t0 = performance.now();
       vm.loadKernel(await fetchBytes(kernel));
-      // The fetch network's CA goes at the end of the initramfs (/wasm-vm/ca.pem), for the image's
-      // /init to add to the guest's CA bundle.
-      if (initrd) vm.loadInitrd(fetchCa ? appendCpio(await fetchBytes(initrd), caCpio(fetchCa)) : await fetchBytes(initrd));
+      // At the end of the initramfs: what an image of the page's OCI pull runs (/container/), and
+      // the fetch network's CA (/wasm-vm/ca.pem), for the image's /init to add to the guest's CA
+      // bundle.
+      if (initrd) {
+        let bytes = await fetchBytes(initrd);
+        if (container) bytes = appendCpio(bytes, container);
+        if (fetchCa) bytes = appendCpio(bytes, caCpio(fetchCa));
+        vm.loadInitrd(bytes);
+      }
       vm.boot(append, rngSeed);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
     } else if (image?.boot === 'disk') {

@@ -1,0 +1,249 @@
+// The page's OCI pull (ocipull.wasm, as web/oci-worker.js drives it) in node, on the installed
+// wasm32 build: a registry's answers made here (an index, a 401 with a bearer challenge, the token,
+// the manifest, the config, three layers: gzip, plain tar with whiteouts and an opaque directory,
+// zstd), the digests checked as the bytes come, the disk built, and its chunks compared with what
+// `wasm-vm image --oci-layout` makes from the same image (zig-out/bin/wasm-vm). Then the failures:
+// a corrupt blob, no arm64 image, no anonymous token, too large.
+//   node test/node/oci.mjs <zig install prefix, e.g. zig-out>
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+
+const prefix = process.argv[2] ?? 'zig-out';
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const digest = (b) => `sha256:${sha(b)}`;
+const work = mkdtempSync(join(tmpdir(), 'wasm-vm-oci-'));
+let failures = 0;
+
+function check(name, ok, detail = '') {
+  if (!ok) failures++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? `: ${detail}` : ''}`);
+}
+
+// A minimal ustar writer (the layers): entries { name, data?, type: '0' | '5', mode }.
+function tar(entries) {
+  const blocks = [];
+  for (const e of entries) {
+    const data = e.data === undefined ? Buffer.alloc(0) : Buffer.from(e.data);
+    const h = Buffer.alloc(512);
+    h.write(e.name, 0, 100);
+    h.write(`${(e.mode ?? (e.type === '5' ? 0o755 : 0o644)).toString(8).padStart(7, '0')}\0`, 100);
+    h.write('0000000\0', 108);
+    h.write('0000000\0', 116);
+    h.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124);
+    h.write(`${(1767225600).toString(8).padStart(11, '0')}\0`, 136);
+    h.write('        ', 148);
+    h.write(e.type ?? '0', 156);
+    h.write('ustar\0', 257);
+    h.write('00', 263);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+    blocks.push(h, data, Buffer.alloc((512 - (data.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
+}
+
+// The test image.
+const l1 = tar([
+  { name: 'etc/', type: '5' },
+  { name: 'etc/passwd', data: 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534::/:/bin/false\n' },
+  { name: 'etc/group', data: 'root:x:0:\nnogroup:x:65534:\n' },
+  { name: 'etc/motd', data: 'hi\n' },
+  { name: 'bin/', type: '5' },
+  { name: 'bin/tool', data: '#!/bin/sh\n', mode: 0o755 },
+  { name: 'data/', type: '5' },
+  { name: 'data/gone', data: 'x' },
+  { name: 'data/keep', data: 'kept' },
+  { name: 'opq/', type: '5' },
+  { name: 'opq/a', data: 'a' },
+  { name: 'big', data: Buffer.alloc(3 << 20, 'abcdefgh') },
+]);
+const l2 = tar([
+  { name: 'data/.wh.gone', data: '' },
+  { name: 'etc/.wh.motd', data: '' },
+  { name: 'opq/.wh..wh..opq', data: '' },
+  { name: 'opq/b', data: 'b' },
+]);
+const l3 = tar([{ name: 'z.txt', data: 'zstd layer\n' }]);
+const layers = [
+  { bytes: gzipSync(l1), diffId: digest(l1), type: 'application/vnd.oci.image.layer.v1.tar+gzip' },
+  { bytes: l2, diffId: digest(l2), type: 'application/vnd.oci.image.layer.v1.tar' },
+  { bytes: execFileSync('zstd', ['-q', '-c'], { input: l3 }), diffId: digest(l3), type: 'application/vnd.oci.image.layer.v1.tar+zstd' },
+];
+const config = Buffer.from(JSON.stringify({ architecture: 'arm64', os: 'linux',
+  config: { User: 'nobody', Env: ['PATH=/bin', 'A=1'], Entrypoint: ['/bin/tool'], Cmd: ['x'], WorkingDir: '/w' },
+  rootfs: { type: 'layers', diff_ids: layers.map((l) => l.diffId) } }));
+const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json',
+  config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: digest(config), size: config.length },
+  layers: layers.map((l) => ({ mediaType: l.type, digest: digest(l.bytes), size: l.bytes.length })) }));
+const indexOf = (platforms) => Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.index.v1+json',
+  manifests: platforms.map(([arch, d]) => ({ mediaType: 'application/vnd.oci.image.manifest.v1+json', digest: d, size: manifest.length,
+    platform: { architecture: arch, os: 'linux' } })) }));
+const blobs = new Map([[digest(manifest), manifest], [digest(config), config], ...layers.map((l) => [digest(l.bytes), l.bytes])]);
+
+// A registry in a function: url -> { status, type, auth, body }.
+const BASE = 'http://reg.test/v2/test/app/';
+function registry({ arm64 = true, corrupt = false, privateRepo = false } = {}) {
+  const index = indexOf(arm64 ? [['amd64', 'sha256:' + '1'.repeat(64)], ['arm64', digest(manifest)]] : [['amd64', 'sha256:' + '1'.repeat(64)]]);
+  const counts = { requests: 0 };
+  const get = (url, authorization) => {
+    counts.requests++;
+    if (url.startsWith('http://reg.test/token?')) {
+      if (privateRepo) return { status: 401, body: Buffer.alloc(0) };
+      return { status: 200, body: Buffer.from('{"token":"tok"}') };
+    }
+    if (authorization !== 'Bearer tok') return { status: 401, auth: 'Bearer realm="http://reg.test/token",service="reg.test"', body: Buffer.alloc(0) };
+    const rest = url.slice(BASE.length);
+    if (rest === 'manifests/latest') return { status: 200, type: 'application/vnd.oci.image.index.v1+json', body: index };
+    const d = rest.replace(/^(manifests|blobs)\//, '');
+    let body = blobs.get(d);
+    if (!body) return { status: 404, body: Buffer.alloc(0) };
+    if (corrupt && rest.startsWith('blobs/') && body.length > 4096) {
+      body = Buffer.from(body);
+      body[100] ^= 1;
+    }
+    return { status: 200, type: rest.startsWith('manifests/') ? 'application/vnd.oci.image.manifest.v1+json' : '', body };
+  };
+  return { get, counts };
+}
+
+const module = await WebAssembly.compile(readFileSync(join(prefix, 'web/ocipull.wasm')));
+
+// A pull as oci-worker.js makes it; returns { disk, run, cpio, chunks } or { error }.
+function pull(reg, { max = 0, options = {} } = {}) {
+  const w = new WebAssembly.Instance(module, {}).exports;
+  const put = (...parts) => {
+    const bytes = parts.map((p) => (typeof p === 'string' ? enc.encode(p) : p));
+    const ptr = w.scratch(bytes.reduce((n, b) => n + b.length, 0));
+    let at = ptr;
+    for (const b of bytes) {
+      new Uint8Array(w.memory.buffer, at, b.length).set(b);
+      at += b.length;
+    }
+    return bytes.map((b) => b.length);
+  };
+  const result = () => new Uint8Array(w.memory.buffer, w.result_ptr(), w.result_len()).slice();
+  const text = () => dec.decode(result());
+  const ok = (s) => {
+    if (s < 0) throw new Error(text());
+    return s;
+  };
+  let authorization = null;
+  const fetchUrl = (url, what) => {
+    for (let tries = 0; ; tries++) {
+      const r = reg.get(url, authorization);
+      if (r.status === 401 && tries === 0) {
+        put(r.auth);
+        ok(w.challenge(enc.encode(r.auth).length));
+        const t = reg.get(text(), null);
+        const [len] = put(t.body);
+        ok(w.token(t.status, len));
+        authorization = text();
+        continue;
+      }
+      if (r.status !== 200) {
+        const [len] = put(what);
+        ok(w.http_error(r.status, len));
+      }
+      return r;
+    }
+  };
+  try {
+    const [len, pinLen] = put('http://reg.test/test/app:latest', '');
+    ok(w.start(len, pinLen, max));
+    let [url] = text().split('\n');
+    let configUrl = null;
+    while (!configUrl) {
+      const r = fetchUrl(url, 'the manifest');
+      const [n, t] = put(r.body, r.type ?? '');
+      ok(w.document(n, t));
+      const [kind, next] = text().split(' ');
+      if (kind === 'config') configUrl = next;
+      else url = next;
+    }
+    const c = fetchUrl(configUrl, 'the config');
+    ok(w.config(put(c.body)[0]));
+    const m = JSON.parse(text());
+    const bodies = [];
+    for (const l of m.layers) {
+      const r = fetchUrl(l.url, 'a layer');
+      w.hash_begin();
+      for (let at = 0; at < r.body.length; at += 65536) w.hash_update(put(r.body.subarray(at, at + 65536))[0]);
+      ok(w.hash_check(put(l.digest)[0], l.size));
+      bodies.push(r.body);
+    }
+    for (const [i, b] of bodies.entries()) {
+      ok(w.layer(i, put(b)[0]));
+      w.scratch_free();
+    }
+    const n = ok(w.finish());
+    const chunks = [];
+    for (let i = 0; i < n; i++) {
+      const r = w.chunk(i);
+      ok(r === -2 ? 0 : r);
+      chunks.push(r === -2 ? null : sha(new Uint8Array(w.memory.buffer, w.chunk_ptr(), 128 << 10)).slice(0, 32));
+    }
+    ok(w.disk_json());
+    const disk = JSON.parse(text());
+    ok(w.run_json());
+    const run = text();
+    const [rl, ol] = put(run, JSON.stringify(options));
+    ok(w.container(rl, ol));
+    return { disk, run: JSON.parse(run), cpio: Buffer.from(result()), chunks, requests: reg.counts.requests };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+try {
+  const got = pull(registry());
+  check('a pull through the token flow builds a disk', !got.error, got.error ?? `${got.disk?.chunks.length} chunks, ${got.requests} requests`);
+  if (!got.error) {
+    // The same image through the host tool.
+    const layout = join(work, 'layout');
+    mkdirSync(join(layout, 'blobs/sha256'), { recursive: true });
+    writeFileSync(join(layout, 'oci-layout'), '{"imageLayoutVersion":"1.0.0"}');
+    writeFileSync(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, manifests: [{ mediaType: 'application/vnd.oci.image.manifest.v1+json',
+      digest: digest(manifest), size: manifest.length }] }));
+    for (const [d, b] of blobs) writeFileSync(join(layout, 'blobs/sha256', d.slice(7)), b);
+    writeFileSync(join(work, 'kernel'), 'kernel');
+    execFileSync(join(prefix, 'bin/wasm-vm'), ['image', '--oci-layout', layout, '--kernel', join(work, 'kernel'), '--out', join(work, 'out'),
+      '--cache', join(work, 'cache')], { stdio: 'ignore' });
+    const cli = JSON.parse(readFileSync(join(work, 'out/vm.json'), 'utf8')).disk;
+    check('the disk is the one wasm-vm image --oci-layout makes', JSON.stringify(cli.chunks) === JSON.stringify(got.disk.chunks) && cli.size === got.disk.size,
+      `${got.disk.chunks.filter((c) => c).length} chunks with data, ${cli.size} bytes`);
+    check('the chunks hash as disk.json says', JSON.stringify(got.chunks) === JSON.stringify(got.disk.chunks));
+    const slots = got.disk.slots;
+    check('every chunk with data has a slot, the same bytes the same slot', slots.every((s, i) => (s === null) === (got.disk.chunks[i] === null)) &&
+      got.disk.chunks.every((c, i) => c === null || got.disk.chunks.findIndex((x) => x === c) === i || slots[got.disk.chunks.indexOf(c)] === slots[i]));
+    check('what it runs', got.run.uid === 65534 && got.run.cwd === '/w' && got.run.env.includes('A=1') && got.run.entrypoint[0] === '/bin/tool',
+      JSON.stringify(got.run));
+    const cpio = got.cpio.toString('latin1');
+    check('the /container/ cpio', cpio.startsWith('070701') && cpio.includes('container/entrypoint') && cpio.includes('/bin/tool\0') &&
+      cpio.includes('65534 65534\n') && cpio.includes('TRAILER!!!'));
+    const over = pull(registry(), { options: { cmd: '["echo","hi"]' } });
+    check('&cmd= replaces the Cmd', over.cpio?.toString('latin1').includes('echo\0hi\0') && !over.cpio.toString('latin1').includes('x\0container'));
+  }
+  const failing = [
+    ['a corrupt blob', registry({ corrupt: true }), {}, /digest mismatch: the blob sha256:[0-9a-f]{64} the registry sent/],
+    ['no arm64 image', registry({ arm64: false }), {}, /has no linux\/arm64 image \(the machine is arm64\); it has: linux\/amd64$/],
+    ['no anonymous token', registry({ privateRepo: true }), {}, /authentication required/],
+    ['too large (unpacked)', registry(), { max: 1 }, /its layers unpack to more than 1 MiB/],
+  ];
+  // (Too large compressed is in the unit tests: these layers are under 1 MiB compressed.)
+  for (const [name, reg, opts, re] of failing) {
+    const r = pull(reg, opts);
+    check(`fails: ${name}`, re.test(r.error ?? ''), r.error);
+  }
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}
+console.log(failures ? `${failures} failed` : 'all passed');
+process.exit(failures ? 1 : 0);

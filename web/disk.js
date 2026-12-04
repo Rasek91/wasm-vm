@@ -7,6 +7,7 @@
 // vm.json's `disk`: { size, chunk_size, compression: 'deflate-raw' | 'none', chunks: [hash | null] }.
 // A null chunk is all zeros and isn't stored; the others are at `chunks/<hash>` next to vm.json,
 // where <hash> is the start of the SHA-256 of the chunk's (uncompressed) bytes, checked on arrival.
+// Or they come from `load(i)` (the page's OCI pull keeps its disks' chunks in OPFS: worker.js).
 //
 // Reads look at the overlay first, then the cache, then fetch. A write puts the whole chunk into the
 // overlay first (fetching it unless the write covers it all), so the overlay holds whole chunks.
@@ -201,9 +202,10 @@ export class MemoryStore {
 export class Disk {
   // `base`: the URL of the image directory (ending in '/'); `overlay`: where the writes go (default:
   // in memory).
-  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks }, { verify = true, overlay = null } = {}) {
+  // `load(i)`: chunk `i`'s stored bytes (a promise of an ArrayBuffer), instead of fetching them.
+  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks }, { verify = true, overlay = null, load = null } = {}) {
     if (chunks.length * chunkSize !== size) throw new Error(`the disk index has ${chunks.length} chunks of ${chunkSize} bytes for ${size} bytes`);
-    Object.assign(this, { base, size, chunkSize, compression, chunks, verify });
+    Object.assign(this, { base, size, chunkSize, compression, chunks, verify, load });
     this.cache = new Map(); // chunk index -> Uint8Array (insertion order = age)
     this.cached = 0;
     this.fetching = new Map(); // chunk index -> Promise<Uint8Array>
@@ -242,9 +244,14 @@ export class Disk {
   async fetchChunk(i) {
     const hash = this.chunks[i];
     const t0 = performance.now();
-    const response = await fetch(`${this.base}chunks/${hash}`);
-    if (!response.ok) throw new Error(`chunk ${i} (${hash}): ${response.status} ${response.statusText}`);
-    const raw = await response.arrayBuffer();
+    let raw;
+    if (this.load) {
+      raw = await this.load(i);
+    } else {
+      const response = await fetch(`${this.base}chunks/${hash}`);
+      if (!response.ok) throw new Error(`chunk ${i} (${hash}): ${response.status} ${response.statusText}`);
+      raw = await response.arrayBuffer();
+    }
     let bytes = new Uint8Array(raw);
     if (this.compression === 'deflate-raw') {
       const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));

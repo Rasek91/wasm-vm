@@ -70,6 +70,14 @@
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
 //                    page's button, see share.js. Without it the guest has no shared directory.
+//   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>
+//                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
+//                    layers made into the disk `wasm-vm image --oci` would make, booted on the kernel
+//                    and initramfs of the page's image (or ?kernel= and ?initrd=), running its
+//                    Entrypoint and Cmd (or &cmd=, &entrypoint=, &shell=1 for /bin/sh). The blobs and
+//                    the disk are kept in OPFS: a reference resolved before boots without any request
+//                    (&pull=1 resolves the tag again). In check mode the input log has the digest, and
+//                    a replay boots that.
 //   #display=1|<width>x<height>|auto
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
 //                    or the size of the page's display area), and a virtio-input keyboard, tablet and
@@ -106,6 +114,7 @@ import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
 import { diskId, hex, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { decodeLog, encodeLog } from './replay.js';
+import { ociOptions, pullOci } from './oci.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -211,6 +220,7 @@ async function main() {
   // The input log to replay.
   let replay = null;
   let replayCa = null;
+  let replayOci = null;
   if (params.has('replay')) {
     if (!check) throw new Error('?replay= needs check mode (?check=1)');
     const url = params.get('replay');
@@ -219,6 +229,7 @@ async function main() {
     const log = await response.json();
     replay = decodeLog(log);
     replayCa = log.fetchCa ?? null;
+    replayOci = log.oci ?? null;
   }
   let bare = params.get('bare');
   let kernel = params.get('kernel');
@@ -233,12 +244,13 @@ async function main() {
   // An image: vm.json gives the kernel, initrd, command line, RAM and disk.
   let image = null;
   let imageText = '';
+  let spec = null;
   if (imageUrl) {
     const json = absolute(imageUrl.endsWith('.json') ? imageUrl : `${imageUrl.replace(/\/?$/, '/')}vm.json`);
     const response = await fetch(json);
     if (!response.ok) throw new Error(`${json}: ${response.status} ${response.statusText}`);
     imageText = await response.text();
-    const spec = JSON.parse(imageText);
+    spec = JSON.parse(imageText);
     image = { base: absolute('./', json), disks: [spec.disk, ...(spec.disks ?? [])].filter((d) => d), boot: spec.boot ?? null };
     if (spec.boot === 'disk' && !kernel) {
       image.boot = 'disk';
@@ -253,6 +265,33 @@ async function main() {
     if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
   }
   const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
+
+  // #oci=: an image pulled by the page itself (oci.js), on the image's kernel and initramfs, its
+  // disk instead of the image's and what it runs appended to the initramfs. Replaying, the digest
+  // the recording pulled.
+  const oci = ociOptions(new URLSearchParams(location.hash.slice(1)));
+  let container = null;
+  let pulled = null;
+  if (oci) {
+    if (bare || !kernel) throw new Error('#oci= needs a kernel and an initramfs: the page\'s image (?image=, or the server\'s), or ?kernel= and ?initrd=');
+    if (image?.boot === 'disk') throw new Error('#oci= boots on the kernel and initramfs of an image from wasm-vm image (--rootfs or --oci), not of a full disk image');
+    if (!initrd) throw new Error('#oci= needs the initramfs of an image from wasm-vm image (its /init runs the container): ?image= or ?initrd=');
+    status(`oci: ${oci.ref}`);
+    const t0 = performance.now();
+    pulled = await pullOci(oci, { pin: replayOci?.digest ?? null, onProgress: (text) => status(`oci: ${text}`) });
+    if (replayOci && replayOci.name !== pulled.name) throw new Error(`?replay= is of #oci=${replayOci.name}, not ${pulled.name}`);
+    container = pulled.cpio;
+    window.vmOci = { name: pulled.name, digest: pulled.digest, cached: pulled.cached, requests: pulled.requests,
+      downloaded: pulled.downloaded, cachedBlobs: pulled.cachedBlobs, downloadedBlobs: pulled.downloadedBlobs, meta: pulled.meta,
+      ms: Math.round(performance.now() - t0) };
+    console.info(`oci: ${pulled.name} ${pulled.digest} ${pulled.cached ? 'from OPFS' : 'pulled and built'} in ${window.vmOci.ms} ms`);
+    imageText = `oci ${JSON.stringify({ name: pulled.name, digest: pulled.digest, kernel: absolute(kernel), initrd: absolute(initrd),
+      container: hex(await sha256(container)) })}`;
+    image = { base: null, disks: [pulled.disk], boot: null };
+    // `wasm-vm image --oci`'s command line and RAM, unless the image or the URL say.
+    if (!params.has('append')) params.set('append', 'console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw');
+    if (!params.has('ram') && !spec?.ram) ramMiB = 512;
+  }
 
   // What the snapshots are of: the image (its vm.json), or the kernel and initrd, or the program.
   const imageKey = image ? `image ${imageText}` : kernel ? `kernel ${absolute(kernel)} ${absolute(initrd)}` : `bare ${absolute(bare)}`;
@@ -344,7 +383,7 @@ async function main() {
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay,
+    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height } };
@@ -389,7 +428,7 @@ async function main() {
   // Check mode: the inputs from outside as the guest got them (replay.js), and the replay's state.
   const inputLog = [];
   let inputs = null;
-  window.vmInputLog = () => encodeLog(inputLog, fetchCa ? { fetchCa } : {});
+  window.vmInputLog = () => encodeLog(inputLog, { ...(fetchCa ? { fetchCa } : {}), ...(pulled ? { oci: { name: pulled.name, digest: pulled.digest } } : {}) });
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
@@ -416,7 +455,7 @@ async function main() {
         for (const w of workers) w.postMessage({ type: 'pause' });
       });
       const pauseMs = performance.now() - t0;
-      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: imageUrl ?? kernel ?? bare, search: location.search,
+      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB,
         devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       const done = await new Promise((resolve, reject) => {
