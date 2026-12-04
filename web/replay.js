@@ -8,6 +8,8 @@
 // A log: { version: 1, entries: [{ insns, type, ... }] } in the order delivered, with the worker
 // messages' own fields ('input': bytes; 'net-open': protocol; 'net-message': bytes; 'net-close';
 // 'display-input': device, events; 'display-resize': width, height); bytes as base64 strings.
+// With the fetch network, also `fetchCa`: the CA certificate the page put into the initramfs (it
+// is part of what the guest reads, so a replay needs the same one).
 
 const VERSION = 1;
 
@@ -62,9 +64,10 @@ export class InputLog {
   }
 }
 
-// A log's entries as JSON-able data.
-export function encodeLog(entries) {
+// A log's entries as JSON-able data, and `extra` fields (fetchCa).
+export function encodeLog(entries, extra = {}) {
   return {
+    ...extra,
     version: VERSION,
     entries: entries.map(({ bytes, ...rest }) => (bytes === undefined ? rest : { ...rest, bytes: base64(new Uint8Array(bytes)) })),
   };

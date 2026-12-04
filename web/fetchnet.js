@@ -1,0 +1,370 @@
+// The fetch network (#net=fetch): the guest's network without a Wisp server. The engine's stack
+// (net.js NetHost on vCPU 0's worker) talks Wisp as it does with a server, and the other end is
+// fetchnet.wasm (src/fetchnet/) in a worker of its own (fetch-worker.js): DNS gets made-up
+// addresses, TCP to the HTTP ports ends there (TLS too, with certificates from a CA of this browser
+// profile), and every HTTP request becomes a fetch() of the page. Other TCP ports are refused (an
+// RST), other UDP ports too (ICMP port unreachable).
+//
+// The browser's rules hold: only what a page may fetch works. Cross-origin servers must allow it
+// (CORS: Access-Control-Allow-Origin), the browser sets some headers itself (Cookie, User-Agent,
+// Accept-Encoding, Origin...), and its cookies aren't sent (credentials: 'omit'). A fetch() that
+// fails gets the guest a 502 that says why. Responses: the headers a cross-origin page may read,
+// the body decoded (gzip, br), chunked. Redirects: a GET or HEAD that the server redirects is
+// answered with a 302 to where the redirects ended (fetch() hides a redirect's Location, so the
+// browser follows them and the guest gets the end of the chain); other methods get the final
+// response. A page served over https:// can't fetch http:// URLs (mixed content): they're fetched
+// as https://, except for localhost.
+//
+// This file: the options (#net=fetch&ports=...), FetchBackend (fetchnet.wasm and fetch(), for the
+// worker and for node tests), FetchNet (the main thread's end, WispSocket's twin) and caCpio (the
+// CA's certificate as a newc cpio archive that the page appends to the image's initramfs, so the
+// image's /init can add it to the guest's CA bundle).
+
+const WINDOW = 1 << 20; // bytes of a response on their way to the engine before fetch() waits
+const READ_MAX = 256 << 10;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// The fetch network's options from the URL fragment's parameters, or null without #net=fetch.
+export function fetchOptions(params) {
+  if (params.get('net') !== 'fetch') return null;
+  const ports = (params.get('ports') ?? '80,443,8080,8443').split(',').filter(Boolean).map(Number);
+  if (ports.length === 0 || ports.some((p) => !(Number.isInteger(p) && p > 0 && p < 65536 && p !== 53))) {
+    throw new Error(`#ports= must list TCP ports (1-65535, not 53), not ${params.get('ports')}`);
+  }
+  return { mode: 'fetch', ports, resolver: '10.0.2.3', resolverPort: 53 };
+}
+
+// fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine
+// (ArrayBuffers); `fetch` is the fetch() to use.
+export class FetchBackend {
+  constructor(module, { ports, upgrade = false, fetch = globalThis.fetch.bind(globalThis), send }) {
+    Object.assign(this, { send, fetch, upgrade });
+    this.instance = new WebAssembly.Instance(module, {});
+    this.w = this.instance.exports;
+    this.active = new Map(); // request id -> AbortController
+    this.waiters = [];
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const args = new Uint8Array(32 + 2 * ports.length);
+    args.set(seed);
+    ports.forEach((p, i) => new DataView(args.buffer).setUint16(32 + 2 * i, p, true));
+    this.put(args);
+    this.call('init', args.length);
+  }
+
+  put(bytes) {
+    const ptr = this.w.scratch(bytes.length) >>> 0;
+    if (ptr === 0 && bytes.length > 0) throw new Error('fetchnet: out of memory');
+    new Uint8Array(this.w.memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  }
+
+  call(name, ...args) {
+    const r = this.w[name](...args);
+    if (r === -1) throw new Error(`fetchnet: ${name} failed`);
+    return r;
+  }
+
+  result() {
+    return new Uint8Array(this.w.memory.buffer, this.w.result_ptr() >>> 0, this.w.result_len() >>> 0).slice();
+  }
+
+  // The CA: `saved` (a Uint8Array from an earlier `ca().saved`) or a new one. Returns
+  // { saved, pem, fresh }.
+  ca(saved = null) {
+    let fresh = false;
+    if (!(saved && this.put(saved) && this.w.ca_load(saved.length) === 0)) {
+      this.call('ca_generate');
+      fresh = true;
+    }
+    this.call('ca_saved');
+    const kept = this.result();
+    this.call('ca_pem');
+    return { saved: kept, pem: dec.decode(this.result()), fresh };
+  }
+
+  // The engine is "connected": the handshake goes out.
+  open() {
+    for (const c of this.active.values()) c.abort();
+    this.active.clear();
+    this.call('open');
+    this.drain();
+  }
+
+  // Wisp packets from the engine.
+  input(packets) {
+    for (const p of packets) {
+      const bytes = new Uint8Array(p);
+      this.put(bytes);
+      this.call('input', bytes.length);
+      this.drain();
+    }
+  }
+
+  // The engine took these bytes ([[stream id, bytes], ...]).
+  credit(list) {
+    for (const [stream, bytes] of list) this.w.credit(stream, bytes);
+    this.wake();
+  }
+
+  wake() {
+    const w = this.waiters;
+    this.waiters = [];
+    for (const resolve of w) resolve();
+  }
+
+  stats() {
+    this.call('stats');
+    return { ...JSON.parse(dec.decode(this.result())), fetching: this.active.size };
+  }
+
+  // Sends what fetchnet put out and handles its events.
+  drain() {
+    const len = this.w.out_len() >>> 0;
+    const packets = [];
+    if (len > 0) {
+      const base = this.w.out_ptr() >>> 0;
+      const view = new DataView(this.w.memory.buffer, base, len);
+      for (let at = 0; at + 4 <= len;) {
+        const n = view.getUint32(at, true);
+        packets.push(new Uint8Array(this.w.memory.buffer, base + at + 4, n).slice().buffer);
+        at += 4 + n;
+      }
+    }
+    const events = (this.w.events_len() >>> 0) > 0
+      ? dec.decode(new Uint8Array(this.w.memory.buffer, this.w.events_ptr() >>> 0, this.w.events_len() >>> 0)).split('\n').filter(Boolean)
+      : [];
+    this.w.drained();
+    if (packets.length > 0) this.send(packets);
+    for (const line of events) {
+      const e = JSON.parse(line);
+      if (e.t === 'fetch') {
+        // The body is in fetchnet's memory only until the response starts: take it now.
+        const body = e.bodyLength > 0 && this.w.request_body(e.id) === 0 ? this.result() : null;
+        this.perform(e, body);
+      } else if (e.t === 'cancel') {
+        this.active.get(e.id)?.abort();
+        this.active.delete(e.id);
+        this.wake();
+      }
+    }
+  }
+
+  // The URL fetch() gets: http:// from a page on https:// would be blocked as mixed content.
+  target(url) {
+    if (!this.upgrade || !url.startsWith('http:')) return url;
+    const host = new URL(url).hostname;
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '[::1]') return url;
+    return `https:${url.slice(5)}`;
+  }
+
+  async perform({ id, method, url, headers }, body) {
+    const controller = new AbortController();
+    this.active.set(id, controller);
+    const safe = method === 'GET' || method === 'HEAD';
+    const target = this.target(url);
+    const init = (redirect) => {
+      const h = new Headers();
+      for (const [k, v] of headers) {
+        try {
+          h.append(k, v);
+        } catch {}
+      }
+      return { method, headers: h, body: safe ? undefined : body ?? undefined, redirect, signal: controller.signal,
+        credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', mode: 'cors' };
+    };
+    let response;
+    try {
+      response = await this.fetch(target, init('follow'));
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      let why = `fetch(${target}) failed: ${e.name}: ${e.message}. The browser refused the request or couldn't complete it: ` +
+        'the site may not allow cross-origin requests (CORS), the name may not exist, or the connection failed ' +
+        '(the browser console says which).';
+      // A redirect to somewhere fetch() may not go? fetch() hides where (redirect: manual).
+      if (safe) {
+        const r = await this.fetch(target, init('manual')).catch(() => null);
+        if (r?.type === 'opaqueredirect') {
+          why = `fetch(${target}): the server redirects, but following the redirect failed (CORS?), and fetch() doesn't ` +
+            'say where it goes.';
+        }
+      }
+      return this.fail(id, why);
+    }
+    if (controller.signal.aborted) return;
+    try {
+      if (safe && response.redirected) {
+        // Back to the guest as a redirect to where the chain ended.
+        response.body?.cancel().catch(() => {});
+        const text = enc.encode(`redirected to ${response.url}\n`);
+        if (!this.head(id, { status: 302, statusText: 'Found', headers: [['Location', response.url], ['Content-Type', 'text/plain']] })) return;
+        if (method === 'GET') this.body(id, text);
+        return this.finish(id, () => this.call('response_end', id));
+      }
+      if (!this.head(id, { status: response.status, statusText: response.statusText, headers: [...response.headers] })) {
+        response.body?.cancel().catch(() => {});
+        return this.finish(id);
+      }
+      if (method !== 'HEAD' && response.body) {
+        const reader = response.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          for (let at = 0; at < value.length; at += READ_MAX) {
+            let inflight = this.body(id, value.subarray(at, at + READ_MAX));
+            while (inflight > WINDOW) {
+              await new Promise((resolve) => this.waiters.push(resolve));
+              inflight = this.w.inflight(id);
+            }
+            if (inflight < 0) {
+              reader.cancel().catch(() => {});
+              return this.finish(id);
+            }
+          }
+        }
+      } else {
+        response.body?.cancel().catch(() => {});
+      }
+      this.finish(id, () => this.call('response_end', id));
+    } catch (e) {
+      if (controller.signal.aborted) return this.finish(id);
+      const why = `fetch(${target}): the response broke off: ${e.name}: ${e.message}`;
+      this.fail(id, why);
+    }
+  }
+
+  head(id, head) {
+    const json = enc.encode(JSON.stringify(head));
+    this.put(json);
+    const r = this.w.response_head(id, json.length);
+    this.drain();
+    return r === 0;
+  }
+
+  // Returns the bytes in flight on the request's connection, or -2 if it is gone.
+  body(id, bytes) {
+    this.put(bytes);
+    const r = this.w.response_body(id, bytes.length);
+    this.drain();
+    return r;
+  }
+
+  // fetch() failed: a 502 for the guest (or the connection cut, if the response had started).
+  fail(id, why) {
+    const bytes = enc.encode(why);
+    this.finish(id, () => {
+      this.put(bytes);
+      this.call('response_fail', id, bytes.length);
+    });
+  }
+
+  finish(id, last = null) {
+    this.active.delete(id);
+    last?.();
+    this.drain();
+  }
+}
+
+// The main thread's end: fetch-worker.js runs FetchBackend. The same interface as net.js
+// WispSocket: `deliver(message, transfer)` posts to vCPU 0's worker, `onStatus(state)` gets the
+// counters. `FetchNet.start` resolves once the CA is there (its PEM in `pem`), before the boot.
+export class FetchNet {
+  static start({ ports }, { deliver, onStatus }) {
+    const net = new FetchNet(deliver, onStatus);
+    net.worker = new Worker(new URL('./fetch-worker.js', import.meta.url), { type: 'module' });
+    return new Promise((resolve, reject) => {
+      net.worker.onerror = (e) => reject(new Error(`fetch network: ${e.message}`));
+      net.worker.onmessage = ({ data }) => {
+        switch (data.type) {
+          case 'ready':
+            net.pem = data.pem;
+            net.caNote = data.note;
+            net.worker.onmessage = ({ data: m }) => net.message(m);
+            resolve(net);
+            break;
+          case 'error':
+            reject(new Error(`fetch network: ${data.message}`));
+            break;
+        }
+      };
+      net.worker.postMessage({ type: 'init', ports, upgrade: location.protocol === 'https:' });
+    });
+  }
+
+  constructor(deliver, onStatus) {
+    Object.assign(this, { deliver, onStatus });
+    this.counters = {};
+  }
+
+  message(m) {
+    switch (m.type) {
+      case 'packets':
+        for (const bytes of m.packets) this.deliver({ type: 'net-message', bytes }, [bytes]);
+        break;
+      case 'stats':
+        this.counters = m.stats;
+        this.onStatus({ state: 'open', protocol: 'fetch', fetch: m.stats });
+        break;
+    }
+  }
+
+  // vCPU 0 is up: the engine's "WebSocket" opens.
+  open() {
+    this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
+    this.worker.postMessage({ type: 'open' });
+    this.onStatus({ state: 'open', protocol: 'fetch', fetch: this.counters });
+  }
+
+  send(packets) {
+    this.worker.postMessage({ type: 'input', packets }, packets);
+  }
+
+  credit(list) {
+    this.worker.postMessage({ type: 'credit', list });
+  }
+
+  // The engine found a protocol error: start over.
+  restart(why) {
+    console.warn(`fetch network: ${why}: starting over`);
+    this.deliver({ type: 'net-close' });
+    this.open();
+  }
+
+  stop() {
+    this.worker?.terminate();
+  }
+}
+
+// The CA's certificate as a newc cpio archive with /wasm-vm/ca.pem, for the end of an initramfs
+// (owned by root, time 0, so a check-mode run replays).
+export function caCpio(pem) {
+  const parts = [];
+  const entry = (ino, mode, nlink, name, data) => {
+    const nameBytes = enc.encode(`${name}\0`);
+    const fields = [ino, mode, 0, 0, nlink, 0, data.length, 0, 0, 0, 0, nameBytes.length, 0];
+    const head = enc.encode(`070701${fields.map((f) => f.toString(16).padStart(8, '0')).join('')}`);
+    parts.push(head, nameBytes, new Uint8Array((4 - ((head.length + nameBytes.length) % 4)) % 4));
+    parts.push(data, new Uint8Array((4 - (data.length % 4)) % 4));
+  };
+  entry(1, 0o40755, 2, 'wasm-vm', new Uint8Array(0));
+  entry(2, 0o100644, 1, 'wasm-vm/ca.pem', enc.encode(pem));
+  entry(0, 0, 1, 'TRAILER!!!', new Uint8Array(0));
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+// An initramfs with `cpio` after it: the kernel unpacks one archive after the other (the next one
+// starts at a multiple of 4 bytes; zeros in between are skipped).
+export function appendCpio(initrd, cpio) {
+  const pad = (4 - (initrd.length % 4)) % 4;
+  const out = new Uint8Array(initrd.length + pad + cpio.length);
+  out.set(initrd);
+  out.set(cpio, initrd.length + pad);
+  return out;
+}

@@ -10,7 +10,8 @@
 //   subprotocol `wisp-token.<token>` next to `wisp-v2`, which is what a browser can send; a URL
 //   with ?token= works too.
 // - dns: where the guest's DNS requests (to 10.0.2.3) go, default 1.1.1.1:53.
-// Without #wisp= the guest has no network card.
+// Or #net=fetch: no server, HTTP(S) through the page's fetch() (fetchnet.js). Without either the
+// guest has no network card.
 //
 // Main thread (WispSocket): the WebSocket, reconnecting with a growing delay after it closes; its
 // messages go to vCPU 0's worker as they come, and what the engine sends comes back from it.
@@ -20,23 +21,35 @@
 // guest is slower than the remote) is held here with the stream's packets after it, and offered
 // again after the next polls.
 
+import { fetchOptions } from './fetchnet.js';
+
 const DATA = 0x02;
 const CLOSE = 0x04;
 const MIN_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
 
-// The page's network options from its URL fragment, or null without #wisp=.
+// The page's network options from its URL fragment ({ mode: 'wisp' | 'fetch', ... }), or null
+// without #wisp= or #net=fetch.
 export function netOptions(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
+  const fetchNet = fetchOptions(params);
+  if (fetchNet) {
+    if (params.has('wisp')) throw new Error('#net=fetch and #wisp= exclude each other: pick one');
+    return fetchNet;
+  }
+  if (params.has('net') && params.get('net') !== 'wisp') throw new Error(`#net= is fetch, or wisp (with #wisp=), not ${params.get('net')}`);
   const url = params.get('wisp');
-  if (!url) return null;
+  if (!url) {
+    if (params.get('net') === 'wisp') throw new Error('#net=wisp needs #wisp=<url>');
+    return null;
+  }
   if (!/^wss?:\/\//.test(url)) throw new Error(`#wisp= must be a ws:// or wss:// URL, not ${url}`);
   const [ip, port = '53'] = (params.get('dns') ?? '1.1.1.1:53').split(':');
   const octets = ip.split('.').map(Number);
   if (octets.length !== 4 || octets.some((o) => !(o >= 0 && o <= 255 && o % 1 === 0)) || !(Number(port) > 0 && Number(port) < 65536)) {
     throw new Error(`#dns= must be an IPv4 address and optionally a port, not ${params.get('dns')}`);
   }
-  return { url, token: params.get('token'), resolver: ip, resolverPort: Number(port) };
+  return { mode: 'wisp', url, token: params.get('token'), resolver: ip, resolverPort: Number(port) };
 }
 
 // The WebSocket on the main thread. `deliver(message)` posts to vCPU 0's worker; `onStatus(state)`
@@ -134,13 +147,20 @@ export class WispSocket {
   }
 }
 
-// vCPU 0's worker: the engine's end. `post(message, transfer)` posts to the main thread.
+// vCPU 0's worker: the engine's end. `post(message, transfer)` posts to the main thread. With
+// `credit` (the fetch network), the DATA bytes the engine took are reported back after each poll
+// ('net-credit'): the page's end has flow control towards the engine, a Wisp server has none.
 export class NetHost {
-  constructor(vm, { resolver, resolverPort }, post) {
+  constructor(vm, { resolver, resolverPort, credit = false }, post) {
     Object.assign(this, { vm, post });
     this.held = new Map(); // stream id -> [message, ...]
     this.heldCount = 0;
+    this.credit = credit ? new Map() : null; // stream id -> bytes taken since the last report
     vm.attachNet(resolver, resolverPort);
+  }
+
+  took(id, bytes) {
+    if (this.credit && bytes[0] === DATA) this.credit.set(id, (this.credit.get(id) ?? 0) + bytes.length - 5);
   }
 
   // A message from the main thread ('net-open', 'net-message', 'net-close').
@@ -172,6 +192,7 @@ export class NetHost {
     const r = this.vm.netInput(bytes);
     if (r === 'held') this.held.set(id, [bytes]);
     else if (r === 'failed') this.post({ type: 'net-failed' });
+    else this.took(id, bytes);
   }
 
   // After every slice: the engine's work, the held packets that fit now, and the outbox.
@@ -179,7 +200,7 @@ export class NetHost {
     let pending = this.vm.netPoll(performance.now());
     if (this.held.size > 0) {
       for (const [id, queue] of this.held) {
-        while (queue.length > 0 && this.vm.netInput(queue[0]) !== 'held') queue.shift();
+        while (queue.length > 0 && this.vm.netInput(queue[0]) !== 'held') this.took(id, queue.shift());
         if (queue.length === 0) this.held.delete(id);
       }
       pending = this.vm.netPoll(performance.now());
@@ -187,6 +208,10 @@ export class NetHost {
     if (pending > 0) {
       const packets = this.vm.netOutput(pending);
       this.post({ type: 'net-send', packets }, packets);
+    }
+    if (this.credit?.size > 0) {
+      this.post({ type: 'net-credit', list: [...this.credit] });
+      this.credit.clear();
     }
   }
 

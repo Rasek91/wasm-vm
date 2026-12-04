@@ -11,6 +11,11 @@
 //! says), reaps orphans, and powers the machine off when the command exits. Arguments after
 //! `--` on the kernel command line replace the image's Cmd (as `docker run <image> <args>` does);
 //! an explicit init= boots that program instead.
+//!
+//! The page's fetch network (#net=fetch) appends /wasm-vm/ca.pem to the initramfs: its CA, which
+//! this init adds to the new root's CA bundle (/etc/ssl/certs/ca-certificates.crt, between marker
+//! lines, replacing an earlier one; nothing is written if it's there already), so TLS clients
+//! trust the certificates the page makes. A read-only root is left alone.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -84,6 +89,8 @@ fn run(envp: [*:null]const ?[*:0]const u8, args: []const [*:0]const u8) !void {
         @intFromPtr((try z(&flags_z, flags)).ptr),
     ));
 
+    installCa(read_only);
+
     // Hand /dev over, give back the initramfs's memory, and switch.
     _ = linux.mount("/dev", newroot ++ "/dev", null, linux.MS.MOVE, 0);
     _ = linux.umount("/proc");
@@ -101,6 +108,92 @@ fn run(envp: [*:null]const ?[*:0]const u8, args: []const [*:0]const u8) !void {
     const rc = linux.execve(path, &argv, envp);
     print("init: cannot run {s}\n", .{path});
     return checkError(rc);
+}
+
+const ca_bundle = newroot ++ "/etc/ssl/certs/ca-certificates.crt";
+const ca_begin = "# wasm-vm fetch network CA (added at boot by the image's /init)\n";
+const ca_end = "# end of the wasm-vm fetch network CA\n";
+var bundle_in: [4 << 20]u8 = undefined;
+var bundle_out: [4 << 20]u8 = undefined;
+
+/// Adds /wasm-vm/ca.pem (the fetch network's CA) to the new root's CA bundle. Failures are
+/// reported, not fatal.
+fn installCa(read_only: bool) void {
+    var pem_buffer: [16 << 10]u8 = undefined;
+    const pem = readFile("/wasm-vm/ca.pem", &pem_buffer) catch return;
+    if (read_only) {
+        print("init: the root is read-only: the fetch network's CA isn't added to its CA bundle\n", .{});
+        return;
+    }
+    const bundle = readFile(ca_bundle, &bundle_in) catch |err| switch (err) {
+        error.NotFound => if (exists(newroot ++ "/etc/ssl/certs")) "" else {
+            print("init: no /etc/ssl/certs: the fetch network's CA isn't added\n", .{});
+            return;
+        },
+        else => {
+            print("init: reading the CA bundle: {t}\n", .{err});
+            return;
+        },
+    };
+    const merged = mergeBundle(bundle, pem, &bundle_out) orelse return;
+    const tmp = ca_bundle ++ ".wasm-vm";
+    const fd = linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(fd) != .SUCCESS) {
+        print("init: writing the CA bundle: {t}\n", .{linux.errno(fd)});
+        return;
+    }
+    var n: usize = 0;
+    while (n < merged.len) {
+        const wrote = linux.write(@intCast(fd), merged[n..].ptr, merged.len - n);
+        if (linux.errno(wrote) != .SUCCESS or wrote == 0) break;
+        n += wrote;
+    }
+    _ = linux.fsync(@intCast(fd));
+    _ = linux.close(@intCast(fd));
+    if (n != merged.len or linux.errno(linux.rename(tmp, ca_bundle)) != .SUCCESS) {
+        _ = linux.unlink(tmp);
+        print("init: writing the CA bundle failed\n", .{});
+        return;
+    }
+    print("init: added the fetch network's CA to /etc/ssl/certs/ca-certificates.crt\n", .{});
+}
+
+/// `bundle` with `pem` between the markers at its end (an earlier marked block taken out), in
+/// `out`; null if it has exactly that already, or if it doesn't fit.
+fn mergeBundle(bundle: []const u8, pem: []const u8, out: []u8) ?[]u8 {
+    var rest = bundle;
+    var tail: []const u8 = "";
+    if (std.mem.indexOf(u8, bundle, ca_begin)) |b| {
+        const e = std.mem.indexOfPos(u8, bundle, b, ca_end) orelse bundle.len - ca_end.len;
+        if (std.mem.eql(u8, bundle[b + ca_begin.len .. @max(e, b + ca_begin.len)], pem)) return null;
+        rest = bundle[0..b];
+        tail = bundle[@min(e + ca_end.len, bundle.len)..];
+    }
+    const nl: []const u8 = if (rest.len > 0 and rest[rest.len - 1] != '\n') "\n" else "";
+    const pem_nl: []const u8 = if (pem.len > 0 and pem[pem.len - 1] != '\n') "\n" else "";
+    const total = rest.len + tail.len + nl.len + ca_begin.len + pem.len + pem_nl.len + ca_end.len;
+    if (total > out.len) return null;
+    var n: usize = 0;
+    for ([_][]const u8{ rest, tail, nl, ca_begin, pem, pem_nl, ca_end }) |part| {
+        @memcpy(out[n..][0..part.len], part);
+        n += part.len;
+    }
+    return out[0..n];
+}
+
+test "the CA goes at the end of the bundle once, and replaces an older one" {
+    var out: [512]u8 = undefined;
+    const a = mergeBundle("CERT1\nCERT2", "PEM-A\n", &out).?;
+    try std.testing.expectEqualStrings("CERT1\nCERT2\n" ++ ca_begin ++ "PEM-A\n" ++ ca_end, a);
+    var copy: [512]u8 = undefined;
+    @memcpy(copy[0..a.len], a);
+    try std.testing.expectEqual(@as(?[]u8, null), mergeBundle(copy[0..a.len], "PEM-A\n", &out));
+    const b = mergeBundle(copy[0..a.len], "PEM-B", &out).?;
+    try std.testing.expectEqualStrings("CERT1\nCERT2\n" ++ ca_begin ++ "PEM-B\n" ++ ca_end, b);
+    try std.testing.expectEqualStrings(ca_begin ++ "P\n" ++ ca_end, mergeBundle("", "P\n", &out).?);
+    // Certificates added after ours stay.
+    try std.testing.expectEqualStrings("X\nY\n" ++ ca_begin ++ "Q\n" ++ ca_end, mergeBundle("X\n" ++ ca_begin ++ "P\n" ++ ca_end ++ "Y\n", "Q\n", &out).?);
+    try std.testing.expectEqual(@as(?[]u8, null), mergeBundle("x" ** 600, "P", &out));
 }
 
 /// Loads /modules/<name> for each name in /modules/order, then deletes them.

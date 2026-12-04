@@ -35,7 +35,9 @@
 //                    window.vmInputLog(), see replay.js) at its instruction counts, and the live
 //                    ones are dropped (no Wisp connection is made), so the run replays the recorded
 //                    one exactly, network traffic included. The page needs the same image, seed,
-//                    ?rtc, shared files and devices (#wisp, #share, #display) as the recorded run.
+//                    ?rtc, shared files and devices (#wisp or #net, #share, #display) as the
+//                    recorded run. With #net=fetch the log also has the CA the recording put into
+//                    the initramfs, and the replay uses it (no fetch network is started).
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
 //   ?rtc=<s>|now     the real-time clock's time at boot in seconds since 1970 (default: now; in
 //                    check mode 1767225600, 2026-01-01, so it replays)
@@ -56,7 +58,14 @@
 //   #wisp=<url>&token=<token>&dns=<ip[:port]>
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
-//                    the page's server. Without it the guest has no network card.
+//                    the page's server. Without it (or #net=fetch) the guest has no network card.
+//   #net=fetch&ports=<port,...>
+//                    networking without a server: the guest's HTTP and HTTPS requests are made with
+//                    the page's fetch(), DNS answers made-up addresses, TLS ends in the page with a
+//                    CA of this browser profile (added to the guest's CA bundle by the image's
+//                    /init; http://ca.wasm-vm.internal/ serves it), other TCP and UDP are refused.
+//                    TCP to <ports> (default 80,443,8080,8443) is HTTP or TLS; see fetchnet.js for
+//                    what the browser allows (CORS). Fetch failures are 502s for the guest.
 //   #share=opfs[:<dir>]|pick&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
@@ -92,6 +101,7 @@
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
+import { FetchNet } from './fetchnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
 import { diskId, hex, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
@@ -127,7 +137,10 @@ const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
+// The network's end in the page: net.js WispSocket, or fetchnet.js FetchNet.
 let wisp = null;
+// The network's state for the status line and window.vmLive (set by main).
+let net = null;
 
 function status(text, error = false) {
   statusLine.textContent = `${build} · ${text}`;
@@ -197,12 +210,15 @@ async function main() {
   if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 53 && rtc % 1 === 0)) throw new Error(`?rtc must be now or whole seconds since 1970, not ${params.get('rtc')}`);
   // The input log to replay.
   let replay = null;
+  let replayCa = null;
   if (params.has('replay')) {
     if (!check) throw new Error('?replay= needs check mode (?check=1)');
     const url = params.get('replay');
     const response = await fetch(url);
     if (!response.ok) throw new Error(`?replay=${url}: ${response.status} ${response.statusText}`);
-    replay = decodeLog(await response.json());
+    const log = await response.json();
+    replay = decodeLog(log);
+    replayCa = log.fetchCa ?? null;
   }
   let bare = params.get('bare');
   let kernel = params.get('kernel');
@@ -292,6 +308,26 @@ async function main() {
   }
 
   const network = netOptions(location.hash);
+  // The fetch network starts before the boot: its CA goes into the initramfs. Replaying, the
+  // recording's CA does, and the network's messages come from the log.
+  let fetchCa = null;
+  if (network?.mode === 'fetch') {
+    if (replay) {
+      fetchCa = replayCa;
+    } else {
+      status('starting the fetch network');
+      wisp = await FetchNet.start(network, {
+        deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
+        onStatus: (s) => {
+          if (!net) return;
+          net.socket = s;
+          live();
+        },
+      });
+      fetchCa = wisp.pem;
+      console.info(`fetch network: ${wisp.caNote}`);
+    }
+  }
   const share = shareOptions(location.hash);
   if (share?.kind === 'pick') {
     status('click the button to pick the folder to share');
@@ -309,7 +345,7 @@ async function main() {
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay,
-    network: network && { resolver: network.resolver, resolverPort: network.resolverPort },
+    network: network && { resolver: network.resolver, resolverPort: network.resolverPort, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height } };
 
@@ -347,13 +383,13 @@ async function main() {
   let display = null; // the canvas (display.js Display), and the engine's counters
   let displayEngine = null;
   // The network: the WebSocket's state (net.js WispSocket) and the engine's counters.
-  const net = network && { socket: { state: 'connecting' }, engine: null };
+  net = network && { socket: { state: 'connecting' }, engine: null };
   const warnings = [];
   let readies = 0; // workers that have started
   // Check mode: the inputs from outside as the guest got them (replay.js), and the replay's state.
   const inputLog = [];
   let inputs = null;
-  window.vmInputLog = () => encodeLog(inputLog);
+  window.vmInputLog = () => encodeLog(inputLog, fetchCa ? { fetchCa } : {});
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
@@ -452,6 +488,12 @@ async function main() {
     if (!net) return '';
     if (replay) return ' · net: from the input log';
     const s = net.socket;
+    if (s.protocol === 'fetch') {
+      const f = s.fetch ?? {};
+      return ` · net: fetch, ${f.requests ?? 0} requests${f.failed ? `, ${f.failed} failed (502)` : ''}` +
+        `${f.refused ? `, ${f.refused} refused` : ''}, ${((f.down ?? 0) / 1e6).toFixed(1)} MB in, ${((f.up ?? 0) / 1e6).toFixed(1)} MB out` +
+        `${f.failed && f.last_error ? ` · last failure: ${f.last_error.slice(0, 120)}` : ''}`;
+    }
     if (s.state !== 'open') return ` · net: ${s.state === 'closed' ? `${s.error}, retrying in ${s.retryMs / 1000} s` : 'connecting'}`;
     const e = net.engine;
     return ` · net: wisp ${s.protocol ? 'v2' : 'v1'}${e ? `, ${e.tcp} TCP, ${e.udp} UDP, ${(e.down / 1e6).toFixed(1)} MB in, ` +
@@ -521,7 +563,8 @@ async function main() {
           document.getElementById('screen').focus();
         }
         // Replaying, the network's messages come from the log.
-        if (network && !replay) {
+        if (network?.mode === 'fetch' && !replay) wisp?.open();
+        if (network?.mode === 'wisp' && !replay) {
           wisp = new WispSocket(network, {
             deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
             onStatus: (s) => {
@@ -538,7 +581,10 @@ async function main() {
         wisp?.send(data.packets);
         break;
       case 'net-failed':
-        wisp?.restart('the Wisp server broke the protocol');
+        wisp?.restart(network.mode === 'fetch' ? 'the fetch network broke the protocol' : 'the Wisp server broke the protocol');
+        break;
+      case 'net-credit':
+        wisp?.credit?.(data.list);
         break;
       case 'running': {
         if (data.disk) disk = data.disk;
