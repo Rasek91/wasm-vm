@@ -46,6 +46,11 @@
 //! survive address space switches. A key also changes with everything that could make its
 //! links wrong (TLB maintenance that could reach them, dropped regions, moved blocks), which
 //! drops them all at once (`dropLinks`).
+//!
+//! Successors: the interpreter goes from a block straight on to the next one (vm/machine.zig
+//! `dispatch`). The block remembers the jump cache slot of the one it went on to last time
+//! (`Entry.successor`), so that it is looked up there without working out the context and the
+//! slot (`findJumpIn`), with all the checks of the jump cache.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -111,6 +116,8 @@ pub const BlockCache = struct {
         /// Dispatched again since it was translated or since the last eviction (blocks that ran
         /// once, like most of the boot code, go first).
         used: bool = false,
+        /// The jump cache slot of the block the interpreter went on to last time (`findJumpIn`).
+        successor: u32 = 0,
 
         pub fn ppage(e: *const Entry) u64 {
             return e.pa >> page_shift;
@@ -448,8 +455,24 @@ pub const BlockCache = struct {
         return f.entry;
     }
 
+    /// `findJump` in jump cache slot `index` (`slotOf`): the slot it looks at for `va` and `ctx`
+    /// has the block if `findJump` finds it, no other slot ever does.
+    pub fn findJumpIn(c: *BlockCache, index: u32, va: u64, ctx: u16, asid: u16) ?Found {
+        const f = c.jumpIn(&c.jumps[index], va, ctx, asid) orelse return null;
+        f.entry.used = true;
+        return f;
+    }
+
+    /// The index of jump cache slot `j`.
+    pub fn slotOf(c: *const BlockCache, j: *const Jump) u32 {
+        return @intCast((@intFromPtr(j) - @intFromPtr(&c.jumps)) / @sizeOf(Jump));
+    }
+
     fn jumpOf(c: *BlockCache, va: u64, ctx: u16, asid: u16) ?Found {
-        const j = c.jumpSlot(va, ctx);
+        return c.jumpIn(c.jumpSlot(va, ctx), va, ctx, asid);
+    }
+
+    fn jumpIn(c: *BlockCache, j: *Jump, va: u64, ctx: u16, asid: u16) ?Found {
         if (j.va != va or j.ctx != ctx or !(j.global or j.asid == asid)) return null;
         if (j.epoch != c.epochs[jumpClass(j.global, va)][j.bucket] or j.entry >= c.n_blocks) return null;
         if (!j.global and j.asid_epoch != c.asid_epochs[@as(u8, @truncate(asid))]) return null;
@@ -884,6 +907,26 @@ test "jump cache: by VA, ASID and context; TLB maintenance by class" {
     try std.testing.expectEqual(null, c.findJump(0xffff_0000_4012_3000, 3, 5));
     c.flushJumps(.{ .asid = 4 });
     try std.testing.expectEqual(null, c.findJump(0xffff_0000_4012_3000, 3, 4));
+}
+
+test "findJumpIn: findJump in the slot it would look at" {
+    const c = try std.testing.allocator.create(BlockCache);
+    defer std.testing.allocator.destroy(c);
+    c.reset();
+    c.counters = .{};
+
+    const e = addBlock(c, 0x4000_0000, 0);
+    const va = 0xffff_0000_0012_3000;
+    const at = c.slotOf(c.fillJump(va, 0, 1, false, 12, e).jump);
+    try std.testing.expectEqual(e, c.findJumpIn(at, va, 0, 1).?.entry);
+    // Not for another VA, context or ASID, nor in another slot.
+    try std.testing.expectEqual(null, c.findJumpIn(at, va + 4, 0, 1));
+    try std.testing.expectEqual(null, c.findJumpIn(at, va, 1, 1));
+    try std.testing.expectEqual(null, c.findJumpIn(at, va, 0, 2));
+    try std.testing.expectEqual(null, c.findJumpIn((at + 1) % BlockCache.jump_len, va, 0, 1));
+    // Nor after TLB maintenance.
+    c.flushJumps(.{ .asid = 1 });
+    try std.testing.expectEqual(null, c.findJumpIn(at, va, 0, 1));
 }
 
 test "links: by VA and context under the key of their EL; what drops them" {
