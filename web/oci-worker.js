@@ -123,13 +123,32 @@ class Puller {
   }
 
   // fetch() of a registry URL: the bearer-token flow on a 401 (the challenge and the token are
-  // the module's), a failed fetch() said in words (CORS, most likely).
-  async fetch(url, what, accept = null) {
+  // the module's), a failed fetch() said in words (CORS, most likely). `first`: the first
+  // manifest, whose 404 tries the registry under a path prefix (the module's next_base).
+  async fetch(url, what, accept = null, first = false) {
     for (let tries = 0; ; tries++) {
       const headers = {};
-      if (accept) headers.Accept = accept;
+      if (accept && !this.simple) headers.Accept = accept;
       if (this.authorization) headers.Authorization = this.authorization;
-      const response = await this.send(url, { headers });
+      let response;
+      try {
+        response = await this.send(url, { headers });
+      } catch (e) {
+        // A static registry (files on GitHub Pages, a bucket) allows CORS but answers no
+        // preflight, which the Accept header (longer than the 128 bytes of a "simple" request)
+        // needs: without it, a request is simple, and a static file is what it is anyway.
+        if (!headers.Accept || headers.Authorization) throw e;
+        delete headers.Accept;
+        response = await this.send(url, { headers });
+        this.simple = true;
+      }
+      if (response.status === 404 && first && !this.authorization) {
+        if (w.next_base() > 0) {
+          url = resultText();
+          tries = -1; // (a token, if the registry there wants one)
+          continue;
+        }
+      }
       if (response.status === 401 && tries === 0) {
         const challenge = response.headers.get('www-authenticate');
         if (!challenge) {
@@ -166,8 +185,8 @@ class Puller {
     }
   }
 
-  async bytes(url, what, accept) {
-    const r = await this.fetch(url, what, accept);
+  async bytes(url, what, accept, first = false) {
+    const r = await this.fetch(url, what, accept, first);
     const body = new Uint8Array(await r.arrayBuffer());
     this.counters.downloaded += body.length;
     return { body, type: r.headers.get('content-type') ?? '' };
@@ -195,7 +214,7 @@ class Puller {
     let configUrl = null;
     let manifestBytes = null;
     for (let depth = 0; !configUrl; depth++) {
-      const { body, type } = await this.bytes(url, depth === 0 ? (this.pin ? `the manifest ${this.pin}` : 'the tag') : 'the manifest', accept);
+      const { body, type } = await this.bytes(url, depth === 0 ? (this.pin ? `the manifest ${this.pin}` : 'the tag') : 'the manifest', accept, depth === 0);
       manifestBytes = body;
       const [len, typeLen] = put(body, type);
       check(w.document(len, typeLen));

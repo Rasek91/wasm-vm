@@ -27,6 +27,19 @@ test "references" {
     try testing.expectEqualStrings("https", r.scheme);
     try testing.expectEqualStrings("https://ghcr.io/v2/owner/name/", r.base);
     try testing.expectEqualStrings("sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", r.ref.manifestRef());
+    // A registry under a path: the repository's first segments become its prefix, one by one.
+    r = try root.Ref.parse(arena, "https://owner.github.io/site/registry/alpine:3.24");
+    try testing.expectEqualStrings("https://owner.github.io/v2/site/registry/alpine/", r.base);
+    try testing.expect(try r.shorter(arena));
+    try testing.expectEqualStrings("https://owner.github.io/site/v2/registry/alpine/", r.base);
+    try testing.expect(try r.shorter(arena));
+    try testing.expectEqualStrings("https://owner.github.io/site/registry/v2/alpine/", r.base);
+    try testing.expectEqualStrings("/site/registry", r.prefix);
+    try testing.expectEqualStrings("alpine", r.ref.repository);
+    try testing.expect(!try r.shorter(arena));
+    try testing.expectEqualStrings("https://owner.github.io/site/registry/alpine:3.24", r.name);
+    r = try root.Ref.parse(arena, "library/alpine");
+    try testing.expect(!try r.shorter(arena));
     try testing.expectError(error.BadReference, root.Ref.parse(arena, "http://"));
     try testing.expectError(error.BadReference, root.Ref.parse(arena, "Alpine"));
     try testing.expectError(error.BadReference, root.Ref.parse(arena, "ftp://x/y"));
@@ -126,9 +139,12 @@ const FakeRegistry = struct {
     img: *const TestImage,
     corrupt: bool = false,
     private: bool = false,
+    /// A static registry (files on GitHub Pages) under /site/registry: no tokens.
+    static: bool = false,
     requests: u32 = 0,
 
     const base = "http://reg.test/v2/test/app/";
+    const static_base = "http://reg.test/site/registry/v2/test/app/";
     const challenge = "Bearer realm=\"http://reg.test/token\",service=\"reg.test\"";
     const token = "secret-token.123";
 
@@ -141,9 +157,10 @@ const FakeRegistry = struct {
             if (f.private) return .{ .status = 401 };
             return .{ .status = 200, .body = "{\"token\":\"" ++ token ++ "\",\"expires_in\":300}" };
         }
-        if (!std.mem.eql(u8, authorization orelse "", "Bearer " ++ token)) return .{ .status = 401, .www_authenticate = challenge };
-        if (!std.mem.startsWith(u8, url, base)) return .{ .status = 404 };
-        const rest = url[base.len..];
+        if (!f.static and !std.mem.eql(u8, authorization orelse "", "Bearer " ++ token)) return .{ .status = 401, .www_authenticate = challenge };
+        const at = if (f.static) static_base else base;
+        if (!std.mem.startsWith(u8, url, at)) return .{ .status = 404 };
+        const rest = url[at.len..];
         if (std.mem.eql(u8, rest, "manifests/v1")) return .{ .status = 200, .content_type = oci.media.oci_index, .body = f.img.index };
         const digest = if (std.mem.startsWith(u8, rest, "manifests/")) rest["manifests/".len..] else if (std.mem.startsWith(u8, rest, "blobs/")) rest["blobs/".len..] else return .{ .status = 404 };
         const body = f.img.blobs.get(digest) orelse return .{ .status = 404 };
@@ -180,31 +197,41 @@ fn pullImage(arena: std.mem.Allocator, f: *FakeRegistry, text: []const u8, max: 
 fn pullSteps(arena: std.mem.Allocator, f: *FakeRegistry, p: *Pull) !Pulled {
     var authorization: ?[]const u8 = null;
     const get = struct {
-        fn f_(a: std.mem.Allocator, reg: *FakeRegistry, q: *Pull, auth: *?[]const u8, url: []const u8) !FakeRegistry.Response {
+        /// `first`: a 404 tries the registry under a path prefix (`nextBase`), changing `url`,
+        /// unless the registry wanted a token (it said what it has).
+        fn f_(a: std.mem.Allocator, reg: *FakeRegistry, q: *Pull, auth: *?[]const u8, url: *[]const u8, first: bool) !FakeRegistry.Response {
             var tries: u32 = 0;
-            while (true) : (tries += 1) {
-                const r = try reg.get(a, url, auth.*);
+            while (true) {
+                const r = try reg.get(a, url.*, auth.*);
                 if (r.status == 200) return r;
                 if (r.status == 401 and tries == 0) {
+                    tries += 1;
                     const token_url = try q.challenge(r.www_authenticate.?);
                     const t = try reg.get(a, token_url, null);
                     auth.* = try a.dupe(u8, try q.token(t.status, t.body));
                     continue;
                 }
-                try q.httpError(url, r.status);
+                if (r.status == 404 and first and auth.* == null) if (try q.nextBase()) |next| {
+                    url.* = next;
+                    tries = 0;
+                    continue;
+                };
+                try q.httpError(url.*, r.status);
                 unreachable;
             }
         }
     }.f_;
     var url = try p.first(null);
-    const config_url = while (true) {
-        const r = try get(arena, f, p, &authorization, url);
+    var depth: u32 = 0;
+    const config_url = while (true) : (depth += 1) {
+        const r = try get(arena, f, p, &authorization, &url, depth == 0);
         switch (try p.document(r.body, r.content_type)) {
             .manifest => |u| url = u,
             .config => |u| break u,
         }
     };
-    const c = try get(arena, f, p, &authorization, config_url);
+    var config_at = config_url;
+    const c = try get(arena, f, p, &authorization, &config_at, false);
     try p.setConfig(c.body);
     var manifest: std.ArrayList(u8) = .empty;
     defer manifest.deinit(testing.allocator);
@@ -213,7 +240,8 @@ fn pullSteps(arena: std.mem.Allocator, f: *FakeRegistry, p: *Pull) !Pulled {
     const m = try std.json.parseFromSliceLeaky(Layers, arena, manifest.items, .{ .ignore_unknown_fields = true });
     try testing.expectEqualStrings(p.manifest_digest.?, m.digest);
     for (m.layers, 0..) |l, i| {
-        const r = try get(arena, f, p, &authorization, l.url);
+        var layer_url = l.url;
+        const r = try get(arena, f, p, &authorization, &layer_url, false);
         p.hashBegin();
         // In pieces, as a download comes.
         var at: usize = 0;
@@ -334,6 +362,30 @@ test "a pull: token flow, index, layers, the disk the host tools make" {
     try testing.expectError(error.Failed, root.container(gpa, got.run, .{ .entrypoint = "[1]" }, &message));
     try testing.expectError(error.Failed, root.container(gpa, "{\"entrypoint\":[],\"cmd\":[],\"env\":[],\"cwd\":\"/\",\"uid\":0,\"gid\":0,\"groups\":[]}", .{}, &message));
     try testing.expect(std.mem.indexOf(u8, message.items, "no Entrypoint or Cmd") != null);
+}
+
+test "a pull: a static registry under a path (GitHub Pages)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const img = try TestImage.build(arena, true);
+    var reg: FakeRegistry = .{ .img = &img };
+    const want = try pullImage(arena, &reg, "http://reg.test/test/app:v1", root.default_max);
+    reg = .{ .img = &img, .static = true };
+    const got = try pullImage(arena, &reg, "http://reg.test/site/registry/test/app:v1", root.default_max);
+    if (got.message.len > 0) {
+        std.debug.print("{s}\n", .{got.message});
+        return error.TestUnexpectedResult;
+    }
+    // The tag at /v2/site/registry/test/app/, /site/v2/registry/test/app/ (404s), then
+    // /site/registry/v2/test/app/; the manifest, the config, three layers.
+    try testing.expectEqual(8, reg.requests);
+    try testing.expectEqualStrings(want.disk, got.disk);
+    // Not there at all: the 404 of the first try is what it says.
+    reg = .{ .img = &img, .static = true };
+    const missing = try pullImage(arena, &reg, "http://reg.test/site/registry/test/nothing:v1", root.default_max);
+    try testing.expect(std.mem.indexOf(u8, missing.message, "http://reg.test/site/registry/test/nothing:v1: not found (HTTP 404") != null);
+    try testing.expectEqual(4, reg.requests);
 }
 
 test "a pull: failures say why" {

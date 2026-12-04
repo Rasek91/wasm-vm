@@ -7,11 +7,13 @@
 //! in the guest, and checks what they print. A failure exits 1, after the guest's output, the page's
 //! status line and the servers' and the browser's logs.
 //!
-//!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--mem 32|64] [--smp <n>]
-//!       [--chrome <file>] [--timeout <s>] [--keep]
+//!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--mem 32|64]
+//!       [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
 //!   --image    an image for `wasm-vm serve --image` (default: none, the page boots the root's image/)
 //!   --url      the page at this URL instead (e.g. a plain static server): no `wasm-vm serve`
+//!   --oci      boot this OCI image (`#oci=<ref>`, e.g. the site's own static registry) instead,
+//!              with no network: `uname -a` and /etc/os-release are checked
 //!   --mem, --smp   ?mem= and ?smp= (default 32, 1)
 //!   --chrome   the browser (default: $CHROME, else google-chrome, chromium, ... on the PATH);
 //!              more flags in $CHROME_FLAGS (e.g. --no-sandbox where it has no sandbox)
@@ -23,8 +25,8 @@ const Io = std.Io;
 const Cdp = @import("cdp.zig").Cdp;
 
 const usage =
-    \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--mem 32|64]
-    \\           [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
+    \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
+    \\           [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
     \\
 ;
 
@@ -33,6 +35,7 @@ const Options = struct {
     root: []const u8 = "zig-out/web",
     image: ?[]const u8 = null,
     url: ?[]const u8 = null,
+    oci: ?[]const u8 = null,
     mem: []const u8 = "32",
     smp: u8 = 1,
     chrome: ?[]const u8 = null,
@@ -60,6 +63,8 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.image = if (value.len == 0) null else value;
         } else if (std.mem.eql(u8, flag, "--url")) {
             o.url = value;
+        } else if (std.mem.eql(u8, flag, "--oci")) {
+            o.oci = value;
         } else if (std.mem.eql(u8, flag, "--mem")) {
             if (!std.mem.eql(u8, value, "32") and !std.mem.eql(u8, value, "64")) return error.InvalidArgs;
             o.mem = value;
@@ -198,11 +203,14 @@ fn e2e(run: *Run) !void {
         page_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}", .{ port, if (run.options.image != null) "?image=/image/" else "" });
         run.log("wasm-vm serve: {s} on port {d}{s}{s}", .{ run.options.root, port, if (run.options.image != null) ", image " else "", run.options.image orelse "" });
     }
-    const wisp_port = try freePort(io);
-    const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{wisp_port});
-    run.wisp = try spawnLogged(run, &.{ run.options.wasm_vm, "wisp", "--token-file", try arena.dupe(u8, run.path(&buffer, "token")), "--port", wisp_port_text }, "wisp.log");
-    try waitListening(run, wisp_port, "wasm-vm wisp");
-    run.log("wasm-vm wisp: port {d}, a token, the default policy", .{wisp_port});
+    // The network (not for an OCI image: its /init configures none).
+    const wisp_port = if (run.options.oci == null) try freePort(io) else 0;
+    if (run.options.oci == null) {
+        const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{wisp_port});
+        run.wisp = try spawnLogged(run, &.{ run.options.wasm_vm, "wisp", "--token-file", try arena.dupe(u8, run.path(&buffer, "token")), "--port", wisp_port_text }, "wisp.log");
+        try waitListening(run, wisp_port, "wasm-vm wisp");
+        run.log("wasm-vm wisp: port {d}, a token, the default policy", .{wisp_port});
+    }
 
     // The browser, on the fresh profile; it tells its DevTools port in DevToolsActivePort.
     const chrome = try findChrome(run, arena);
@@ -236,7 +244,9 @@ fn e2e(run: *Run) !void {
     defer gpa.free(session);
 
     const sep: []const u8 = if (std.mem.findScalar(u8, page_url, '?') != null) "&" else "?";
-    const url = try std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}#wisp=ws://127.0.0.1:{d}/&token={s}", .{
+    const url = if (run.options.oci) |ref| try std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}#oci={s}", .{
+        page_url, sep, run.options.mem, run.options.smp, ref,
+    }) else try std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}#wisp=ws://127.0.0.1:{d}/&token={s}", .{
         page_url, sep, run.options.mem, run.options.smp, wisp_port, token,
     });
     run.log("opening {s}", .{try std.mem.replaceOwned(u8, arena, url, token, "<token>")});
@@ -256,11 +266,19 @@ fn e2e(run: *Run) !void {
         if (page.service_worker) " by the service worker" else " by the server's headers",
     });
 
-    const checks = [_]struct { command: []const u8, expect: []const []const u8, timeout_s: u32 }{
+    const Check = struct { command: []const u8, expect: []const []const u8, timeout_s: u32 };
+    const checks: []const Check = if (run.options.oci != null) &.{
+        .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" }, .timeout_s = 60 },
+        .{ .command = "cat /etc/os-release", .expect = &.{"NAME="}, .timeout_s = 60 },
+    } else &.{
         .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" }, .timeout_s = 60 },
         .{ .command = "wget -qO- http://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 },
         .{ .command = "wget -qO- https://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 },
     };
+    if (run.options.oci != null) {
+        const pulled = try cdp.evaluate(arena, session, "JSON.stringify(window.vmOci ?? null)");
+        run.log("oci: {s}", .{pulled});
+    }
     for (checks, 0..) |check, i| {
         const text, const s = try page.command(arena, check.command, i, check.timeout_s);
         for (check.expect) |e| {
@@ -554,11 +572,12 @@ fn dumpLogs(run: *Run) void {
 }
 
 test parseArgs {
-    const o = try parseArgs(&.{ "--wasm-vm", "w", "--mem", "64", "--smp", "4", "--image", "", "--keep" });
+    const o = try parseArgs(&.{ "--wasm-vm", "w", "--mem", "64", "--smp", "4", "--image", "", "--oci", "http://h/r/a:1", "--keep" });
     try std.testing.expectEqualStrings("w", o.wasm_vm);
     try std.testing.expectEqualStrings("64", o.mem);
     try std.testing.expectEqual(4, o.smp);
     try std.testing.expectEqual(null, o.image);
+    try std.testing.expectEqualStrings("http://h/r/a:1", o.oci.?);
     try std.testing.expect(o.keep);
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{}));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--mem", "16" }));

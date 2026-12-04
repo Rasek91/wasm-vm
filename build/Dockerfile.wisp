@@ -17,6 +17,7 @@
 #
 # Multi-platform: the builder runs on the build machine and cross-compiles for the target, e.g.
 #   docker buildx build --platform linux/amd64,linux/arm64 -f build/Dockerfile.wisp .
+# Built for both by .github/workflows/wisp.yml: docker pull ghcr.io/rasek91/wasm-vm/wisp:main
 
 FROM --platform=$BUILDPLATFORM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
 ARG BUILDARCH
@@ -44,6 +45,9 @@ RUN case "$TARGETARCH" in \
  && install -D zig-out/bin/wasm-vm /out/wasm-vm
 
 FROM scratch
+# (ghcr.io links the package to the repository by this label; .github/workflows/wisp.yml adds more.)
+LABEL org.opencontainers.image.source=https://github.com/Rasek91/wasm-vm \
+      org.opencontainers.image.licenses=Apache-2.0
 COPY --from=build /out/wasm-vm /wasm-vm
 # nobody: the server needs no privileges (8080 isn't a privileged port).
 USER 65534:65534

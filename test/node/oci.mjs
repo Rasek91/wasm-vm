@@ -88,9 +88,11 @@ const indexOf = (platforms) => Buffer.from(JSON.stringify({ schemaVersion: 2, me
     platform: { architecture: arch, os: 'linux' } })) }));
 const blobs = new Map([[digest(manifest), manifest], [digest(config), config], ...layers.map((l) => [digest(l.bytes), l.bytes])]);
 
-// A registry in a function: url -> { status, type, auth, body }.
+// A registry in a function: url -> { status, type, auth, body }. `staticFiles`: one made of files
+// under /site/registry (GitHub Pages): no tokens, every file application/octet-stream.
 const BASE = 'http://reg.test/v2/test/app/';
-function registry({ arm64 = true, corrupt = false, privateRepo = false } = {}) {
+const STATIC_BASE = 'http://reg.test/site/registry/v2/test/app/';
+function registry({ arm64 = true, corrupt = false, privateRepo = false, staticFiles = false } = {}) {
   const index = indexOf(arm64 ? [['amd64', 'sha256:' + '1'.repeat(64)], ['arm64', digest(manifest)]] : [['amd64', 'sha256:' + '1'.repeat(64)]]);
   const counts = { requests: 0 };
   const get = (url, authorization) => {
@@ -99,8 +101,14 @@ function registry({ arm64 = true, corrupt = false, privateRepo = false } = {}) {
       if (privateRepo) return { status: 401, body: Buffer.alloc(0) };
       return { status: 200, body: Buffer.from('{"token":"tok"}') };
     }
-    if (authorization !== 'Bearer tok') return { status: 401, auth: 'Bearer realm="http://reg.test/token",service="reg.test"', body: Buffer.alloc(0) };
-    const rest = url.slice(BASE.length);
+    if (!staticFiles && authorization !== 'Bearer tok') return { status: 401, auth: 'Bearer realm="http://reg.test/token",service="reg.test"', body: Buffer.alloc(0) };
+    const base = staticFiles ? STATIC_BASE : BASE;
+    if (!url.startsWith(base)) return { status: 404, body: Buffer.alloc(0) };
+    const rest = url.slice(base.length);
+    if (staticFiles) {
+      const body = rest === 'manifests/latest' ? index : blobs.get(rest.replace(/^(manifests|blobs)\//, ''));
+      return body ? { status: 200, type: 'application/octet-stream', body } : { status: 404, body: Buffer.alloc(0) };
+    }
     if (rest === 'manifests/latest') return { status: 200, type: 'application/vnd.oci.image.index.v1+json', body: index };
     const d = rest.replace(/^(manifests|blobs)\//, '');
     let body = blobs.get(d);
@@ -117,7 +125,7 @@ function registry({ arm64 = true, corrupt = false, privateRepo = false } = {}) {
 const module = await WebAssembly.compile(readFileSync(join(prefix, 'web/ocipull.wasm')));
 
 // A pull as oci-worker.js makes it; returns { disk, run, cpio, chunks } or { error }.
-function pull(reg, { max = 0, options = {} } = {}) {
+function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:latest' } = {}) {
   const w = new WebAssembly.Instance(module, {}).exports;
   const put = (...parts) => {
     const bytes = parts.map((p) => (typeof p === 'string' ? enc.encode(p) : p));
@@ -136,9 +144,14 @@ function pull(reg, { max = 0, options = {} } = {}) {
     return s;
   };
   let authorization = null;
-  const fetchUrl = (url, what) => {
+  const fetchUrl = (url, what, first = false) => {
     for (let tries = 0; ; tries++) {
       const r = reg.get(url, authorization);
+      if (r.status === 404 && first && !authorization && w.next_base() > 0) {
+        url = text();
+        tries = -1;
+        continue;
+      }
       if (r.status === 401 && tries === 0) {
         put(r.auth);
         ok(w.challenge(enc.encode(r.auth).length));
@@ -156,12 +169,12 @@ function pull(reg, { max = 0, options = {} } = {}) {
     }
   };
   try {
-    const [len, pinLen] = put('http://reg.test/test/app:latest', '');
+    const [len, pinLen] = put(ref, '');
     ok(w.start(len, pinLen, max));
     let [url] = text().split('\n');
     let configUrl = null;
-    while (!configUrl) {
-      const r = fetchUrl(url, 'the manifest');
+    for (let depth = 0; !configUrl; depth++) {
+      const r = fetchUrl(url, depth === 0 ? 'the tag' : 'the manifest', depth === 0);
       const [n, t] = put(r.body, r.type ?? '');
       ok(w.document(n, t));
       const [kind, next] = text().split(' ');
@@ -230,6 +243,13 @@ try {
       cpio.includes('65534 65534\n') && cpio.includes('TRAILER!!!'));
     const over = pull(registry(), { options: { cmd: '["echo","hi"]' } });
     check('&cmd= replaces the Cmd', over.cpio?.toString('latin1').includes('echo\0hi\0') && !over.cpio.toString('latin1').includes('x\0container'));
+    // The same image from static files under a path (GitHub Pages): two 404s find the prefix,
+    // then the index, the manifest, the config and three layers.
+    const pages = pull(registry({ staticFiles: true }), { ref: 'http://reg.test/site/registry/test/app:latest' });
+    check('a static registry under /site/registry: the same disk', !pages.error && JSON.stringify(pages.disk) === JSON.stringify(got.disk) &&
+      pages.requests === 8, pages.error ?? `${pages.requests} requests`);
+    const none = pull(registry({ staticFiles: true }), { ref: 'http://reg.test/site/registry/test/nothing:latest' });
+    check('fails: not in the static registry', /site\/registry\/test\/nothing:latest: not found \(HTTP 404 for the tag\)/.test(none.error ?? ''), none.error);
   }
   const failing = [
     ['a corrupt blob', registry({ corrupt: true }), {}, /digest mismatch: the blob sha256:[0-9a-f]{64} the registry sent/],

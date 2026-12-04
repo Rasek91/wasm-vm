@@ -24,11 +24,14 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
 
 The site, what GitHub Pages serves (below), is the page with a demo image:
 ```sh
-build/site.sh [<dir>]   # into zig-out/site: zig-out/web, the Alpine demo in image/, bare/
+build/site.sh [<dir>]   # into zig-out/site: zig-out/web, the Alpine demo in image/, bare/, registry/
 ```
 It downloads Alpine Linux for aarch64 from the Alpine mirror (build/demo-image.sh, kept in
-`~/.cache/wasm-vm/demo`), builds the demo image with `wasm-vm image`, and checks GitHub Pages'
-limits: every file under 100 MB and the site under 1 GB (it is about 61 MB, 450 files).
+`~/.cache/wasm-vm/demo`), builds the demo image with `wasm-vm image`, builds the demo OCI image
+(build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64 image, `alpine:3.24`, as an OCI
+image layout in zig-out/oci/alpine) and puts it into the site's static OCI registry, `registry/`
+(build/static-registry.sh, below), and checks GitHub Pages' limits: every file under 100 MB and
+the site under 1 GB (it is about 66 MB, 465 files).
 
 Tests:
 ```sh
@@ -49,11 +52,21 @@ the guest. It exits 1 on a failure, with the guest's output and the servers' and
   profile, the token and the logs), and `--url <url>` to open a page served by something else, e.g.
   `python3 -m http.server -d zig-out/site 8000` and `--url http://127.0.0.1:8000/`: without the
   COOP/COEP headers the page is isolated by coi-serviceworker (it says which).
+- `--oci <ref>` boots an OCI image (`#oci=<ref>`, no network) instead and checks `uname -a` and
+  `/etc/os-release`, e.g. from the site's own registry:
+  `--url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24`.
+- The live site: `zig build e2e -- --url https://rasek91.github.io/wasm-vm/` (the Wisp server runs
+  on your machine: a page on https may open ws:// to 127.0.0.1), and
+  `--oci https://rasek91.github.io/wasm-vm/registry/alpine:3.24`.
 
 CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and runs `zig build test`
-and `zig build test-node`; `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
-on it (engine32 from a static server through coi-serviceworker, engine64 with 2 vCPUs from
-`wasm-vm serve`), on pull requests too.
+and `zig build test-node`. `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
+on it (engine32 from a static server through coi-serviceworker, also `#oci=` from the site's
+registry there, and engine64 with 2 vCPUs from `wasm-vm serve`), on pull requests too; it pushes
+the demo images to ghcr.io, deploys the site from main and runs `zig build e2e` against the
+deployed site (both engines, and `#oci=` from its registry). `.github/workflows/wisp.yml` builds
+the Wisp server's container for amd64 and arm64, pushes it to ghcr.io and runs each on a runner
+of its architecture. (Deploy, below.)
 
 ## Usage
 ### The demo
@@ -159,6 +172,22 @@ zig-out/bin/wasm-vm serve --image img/
   the preflight requests (`Access-Control-Allow-Headers: Authorization, Accept`) and expose
   `WWW-Authenticate` (`Access-Control-Expose-Headers`), on the registry, its token endpoint and
   wherever it redirects blobs to.
+- Or a static registry: files on any static host that allows CORS (GitHub Pages does, with
+  `Access-Control-Allow-Origin: *`), laid out as the registry API's paths,
+  `<base>/v2/<name>/manifests/<tag or digest>` and `<base>/v2/<name>/blobs/<digest>`.
+  `build/static-registry.sh <OCI image layout> <name> <dir>` writes one from an OCI image layout
+  (e.g. one from `oras cp --platform linux/arm64 --to-oci-layout <image> <layout>:<tag>`) byte for
+  byte, so with the digests of the registry the image came from. The site has one (`registry/`,
+  Deploy below). A static host has no token endpoint, sends every file as
+  `application/octet-stream` (the page reads the media types from the documents) and answers no
+  CORS preflight: the page's `Accept` header for manifests is too long for a request without one,
+  so if the first request fails, the page asks again without it, and leaves it out from then on.
+- A registry under a path rather than at its host's root: the reference is the path and the
+  name, e.g. `#oci=https://owner.github.io/site/registry/alpine:3.24`. The page first asks as for
+  a registry at the root (the repository `site/registry/alpine`); if that is a 404 (from a
+  registry that wanted no token), it moves the path's segments one by one from the repository to
+  the registry's path (`/site/v2/registry/alpine/...`, then `/site/registry/v2/alpine/...`): a
+  request more per segment, and only when the reference wasn't resolved before.
 
 Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2) with its own
 kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
@@ -377,7 +406,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>`: an OCI image the page
-  pulls from a registry that allows CORS (above), on the kernel and initramfs of the image
+  pulls from a registry that allows CORS (above; or a static one under a path, e.g. the site's
+  `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and initramfs of
+  the image
 - `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then; the default in check
   mode, `?overlay=1` keeps them)
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting
@@ -402,14 +433,47 @@ The site is then at `https://<owner>.github.io/wasm-vm/` and boots the demo;
 `#wisp=wss://<your wisp server>/&token=<token>` gives it a network. Pages can't send the COOP/COEP
 headers that make the page cross-origin isolated (needed for the shared memory of the vCPUs):
 coi-serviceworker (`web/vendor/`) adds them from a service worker, so the first visit reloads
-once. The same goes for any other static host serving `zig-out/site` over https.
+once. The same goes for any other static host serving `zig-out/site` over https. After deploying,
+the workflow boots the live site with `zig build e2e` (both engines, and `#oci=` from its
+registry).
+
+### Images: ghcr.io, and the site's static registry
+The workflows push every image to the GitHub Container Registry, under
+`ghcr.io/<owner>/wasm-vm/`, with the `GITHUB_TOKEN` (`packages: write`), labelled with
+`org.opencontainers.image.source` (so the packages show on the repository's page):
+
+| what | where | how to use it |
+|---|---|---|
+| the site: the page and the demo | `https://rasek91.github.io/wasm-vm/` | a browser |
+| the demo OCI image (Alpine's minirootfs, linux/arm64) for `#oci=` | `https://rasek91.github.io/wasm-vm/registry/alpine:3.24` (static files in the site, `registry/`) | `#oci=` only: `https://rasek91.github.io/wasm-vm/#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24` |
+| the same image, the same digests | `ghcr.io/rasek91/wasm-vm/alpine:3.24` (`latest`) | `docker pull --platform linux/arm64`, podman, `oras`, `wasm-vm image --oci` |
+| the demo image (`zig-out/site/image`) as an OCI artifact | `ghcr.io/rasek91/wasm-vm/demo:main` | `oras pull ghcr.io/rasek91/wasm-vm/demo:main` gives `image/`; `wasm-vm serve --image image/` |
+| the Wisp server, linux/amd64 and linux/arm64 | `ghcr.io/rasek91/wasm-vm/wisp:main` | `docker run` (below) |
+
+- Tags: `main` and `sha-<commit>` from main, `1.2.3`, `1.2` and `latest` from a tag `v1.2.3`,
+  `pr-<number>` from a pull request of this repository (pull requests from forks only build). The
+  demo OCI image keeps its own tags, `3.24` and `latest` (it changes only with build/demo-oci.sh).
+- The site's registry is for the page only: GitHub Pages sends every file as
+  `application/octet-stream` and has no token endpoint, which the page doesn't need and docker and
+  podman do; they pull from ghcr.io, which the page can't (no CORS). Both have the same bytes:
+  build/demo-oci.sh makes the image from the Alpine release alone (no time stamps), the site has
+  it through build/static-registry.sh, and pages.yml pushes the same layout to ghcr.io with
+  `oras cp` and checks that the digests agree. Pages caches files for 10 minutes, so a moved tag
+  may take that long to show (digests never change).
+- Pages' limits: the site under 1 GB, each file under 100 MB (build/site.sh checks both; the
+  registry adds 4 MB), about 100 GB of traffic a month. Larger images belong on ghcr.io (or a
+  registry with CORS), not in the site.
+- Packages that a workflow creates on ghcr.io start private under a personal account: the owner
+  makes each public once, on the package's page (Package settings > Danger Zone > Change
+  visibility > Public). There is no API for it.
 
 ### The network: `wasm-vm wisp` in a container
 `build/Dockerfile.wisp` builds the static binary with Zig and puts it alone on an empty image
 (`FROM scratch`, about 11 MB, running as `nobody`). It listens on 0.0.0.0:8080 and takes the token
 from the `WISP_TOKEN` environment variable (`--token-env`; arguments after the image replace that):
 ```sh
-docker build -f build/Dockerfile.wisp -t wasm-vm-wisp .
+docker run --rm -p 8080:8080 -e WISP_TOKEN="$(openssl rand -hex 32)" ghcr.io/rasek91/wasm-vm/wisp:main
+docker build -f build/Dockerfile.wisp -t wasm-vm-wisp .     # or build it yourself
 docker run --rm -p 8080:8080 -e WISP_TOKEN="$(openssl rand -hex 32)" wasm-vm-wisp
 docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /token --origin https://<owner>.github.io
 ```
@@ -426,8 +490,8 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
   which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
 - Check the platform's terms first: some don't allow running a general-purpose proxy.
 
-On a platform (each builds the image from this repository's `build/Dockerfile.wisp`, or runs one you
-built and pushed to a registry of yours):
+On a platform (each builds the image from this repository's `build/Dockerfile.wisp`, or runs
+`ghcr.io/rasek91/wasm-vm/wisp:main` or one you built and pushed to a registry of yours):
 - **Hugging Face Docker Spaces**: a Space with the Docker SDK, its `README.md` header saying
   `sdk: docker` and `app_port: 8080`; the Space's repository needs the Dockerfile as `Dockerfile`
   at its top with `build.zig`, `build.zig.zon` and `src/` next to it. Add `WISP_TOKEN` as a secret
