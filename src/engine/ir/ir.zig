@@ -203,12 +203,25 @@ pub const Block = struct {
 };
 
 /// Appends the ops of one block to caller-provided storage.
+///
+/// Values the block already has are not emitted again: a register read after an earlier read or
+/// write of it in the block is that value (the JIT keeps registers in locals anyway, but the
+/// interpreter executes every op), and a constant is the earlier op with the same constant.
+/// Registers only change through `set` (ir.zig's design), so this holds for the rest of the
+/// block.
 pub const Builder = struct {
     pc: u64,
     ops: []Op,
     len: usize = 0,
     insns: u32 = 0,
     exit: ?Exit = null,
+    /// The value of each register so far (`none` if the block didn't read or write it yet).
+    regs: [Reg.count]Ref = @splat(none),
+    /// Recent constants, direct-mapped by value (`ref` `none` if unused).
+    imms: [imm_slots]struct { v: u64, ref: Ref } = @splat(.{ .v = 0, .ref = none }),
+
+    const none = std.math.maxInt(Ref);
+    const imm_slots = 16;
 
     pub fn init(pc: u64, storage: []Op) Builder {
         std.debug.assert(storage.len >= max_insn_ops);
@@ -230,8 +243,21 @@ pub const Builder = struct {
         return @intCast(b.len - 1);
     }
 
+    /// Drops the ops from `mark` on (an instruction that turned out to be lowered another way).
+    pub fn rewind(b: *Builder, mark: usize) void {
+        b.len = mark;
+        // Values from before `mark` are still right, but which register holds which isn't:
+        // read them again.
+        b.regs = @splat(none);
+        b.imms = @splat(.{ .v = 0, .ref = none });
+    }
+
     pub fn imm(b: *Builder, v: u64) Ref {
-        return b.emit(.{ .imm = v });
+        const slot = &b.imms[@intCast((v *% 0x9e37_79b9_7f4a_7c15) >> (64 - @ctz(@as(u64, imm_slots))))];
+        if (slot.ref != none and slot.v == v) return slot.ref;
+        const ref = b.emit(.{ .imm = v });
+        slot.* = .{ .v = v, .ref = ref };
+        return ref;
     }
 
     /// A PC-relative constant: `v` for the block at `b.pc`.
@@ -240,11 +266,14 @@ pub const Builder = struct {
     }
 
     pub fn get(b: *Builder, reg: Reg) Ref {
-        return b.emit(.{ .get = reg });
+        const known = &b.regs[@intFromEnum(reg)];
+        if (known.* == none) known.* = b.emit(.{ .get = reg });
+        return known.*;
     }
 
     pub fn set(b: *Builder, reg: Reg, v: Ref) void {
         _ = b.emit(.{ .set = .{ .reg = reg, .v = v } });
+        b.regs[@intFromEnum(reg)] = v;
     }
 
     pub fn bin(b: *Builder, comptime tag: std.meta.Tag(Op), x: Ref, y: Ref, width: Width) Ref {
@@ -332,4 +361,35 @@ test Builder {
     try std.testing.expectEqual(4, block.ops.len);
     try std.testing.expectEqual(Op{ .add = .{ .a = 0, .b = 1, .width = .w } }, block.ops[2]);
     try std.testing.expect(!block.isSelfLoop());
+}
+
+test "Builder: a register or constant the block already has is not emitted again" {
+    var storage: [2 * max_insn_ops]Op = undefined;
+    var b: Builder = .init(0x4000_0000, &storage);
+    const x1 = b.get(.x(1));
+    const five = b.imm(5);
+    const sum = b.bin(.add, x1, five, .x);
+    b.set(.x(0), sum);
+    // X1 again is the value read, X0 the value written, 5 the constant.
+    try std.testing.expectEqual(x1, b.get(.x(1)));
+    try std.testing.expectEqual(sum, b.get(.x(0)));
+    try std.testing.expectEqual(five, b.imm(5));
+    try std.testing.expectEqual(4, b.len);
+    // After a write, a register is the value written.
+    b.set(.x(1), five);
+    try std.testing.expectEqual(five, b.get(.x(1)));
+    // Other registers and constants are new ops.
+    try std.testing.expectEqual(5, b.get(.x(2)));
+    try std.testing.expectEqual(6, b.imm(6));
+    try std.testing.expectEqual(Op{ .get = .x(2) }, b.ops[5]);
+
+    // An instruction lowered another way after all: its ops go, and so does what the builder
+    // knew (its writes may be among them).
+    const mark = b.len;
+    b.set(.x(3), b.imm(7));
+    b.rewind(mark);
+    try std.testing.expectEqual(mark, b.len);
+    try std.testing.expectEqual(Op{ .get = .x(3) }, b.ops[b.get(.x(3))]);
+    try std.testing.expectEqual(Op{ .get = .x(1) }, b.ops[b.get(.x(1))]);
+    try std.testing.expectEqual(Op{ .imm = 5 }, b.ops[b.imm(5)]);
 }

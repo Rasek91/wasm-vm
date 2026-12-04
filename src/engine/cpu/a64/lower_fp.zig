@@ -59,7 +59,7 @@ pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
     const mark = b.len;
     try loadStoreOps(b, insn, pc);
     if (!ctx.fp) {
-        b.len = mark;
+        b.rewind(mark);
         trap(b, insn, pc);
     }
 }
