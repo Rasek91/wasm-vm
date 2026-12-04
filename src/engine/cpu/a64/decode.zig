@@ -83,7 +83,7 @@ fn translateUpTo(b: *ir.Builder, code: []const u8, ctx: Context, max_insns: u32)
         const insn = std.mem.readInt(u32, code[at..][0..4], .little);
         const mark = b.len;
         lower(b, insn, pc, ctx) catch {
-            b.len = mark;
+            b.rewind(mark);
             b.exit = .{ .undefined = pc };
             return;
         };
