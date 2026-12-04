@@ -51,6 +51,29 @@ pub fn build(b: *std.Build) void {
 
     // Disk images (src/image/), for `wasm-vm image`, with the guest's /init built for aarch64 Linux.
     const image = b.createModule(.{ .root_source_file = b.path("src/image/root.zig") });
+    // The page's OCI pull (#oci=): zig-out/web/ocipull.wasm, the image code of `wasm-vm image`
+    // for a worker of the page (src/ocipull/).
+    const ocipull = b.addExecutable(.{
+        .name = "ocipull",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ocipull/root.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .freestanding,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .simd128 }),
+            }),
+            .optimize = if (optimize == .Debug) .Debug else .ReleaseFast,
+            .strip = optimize != .Debug,
+            .imports = &.{.{ .name = "image", .module = image }},
+        }),
+    });
+    ocipull.entry = .disabled;
+    ocipull.rdynamic = true;
+    // Layers are unpacked in memory: as much of it as wasm32 has.
+    ocipull.max_memory = 4 << 30;
+    b.getInstallStep().dependOn(&b.addInstallArtifact(ocipull, .{
+        .dest_dir = .{ .override = .{ .custom = "web" } },
+    }).step);
     // WebSockets and the Wisp server, for `wasm-vm wisp`.
     const websocket = b.createModule(.{ .root_source_file = b.path("src/websocket/root.zig") });
     const wisp = b.createModule(.{
@@ -106,6 +129,8 @@ pub fn build(b: *std.Build) void {
     _ = addTest(b, test_step, "src/websocket/root.zig", optimize, build_options);
     // The guest's /init: what can run on the host (it's Linux code, built for aarch64 above).
     _ = addTest(b, test_step, "src/guest/init.zig", optimize, build_options);
+    const ocipull_tests = addTest(b, test_step, "src/ocipull/root.zig", optimize, build_options);
+    ocipull_tests.addImport("image", image);
     const fetchnet_tests = addTest(b, test_step, "src/fetchnet/root.zig", optimize, build_options);
     fetchnet_tests.addImport("wisp_client", wisp_client);
     const wisp_tests = addTest(b, test_step, "src/wisp/root.zig", optimize, build_options);
@@ -159,7 +184,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
-    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine, and the fetch network, in node");
+    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine, the fetch network and the OCI pull, in node");
     const node = b.addSystemCommand(&.{ "node", "test/node/bare.mjs", b.install_path });
     node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&node.step);
@@ -167,6 +192,11 @@ pub fn build(b: *std.Build) void {
     const fetch_node = b.addSystemCommand(&.{ "node", "test/node/fetch.mjs", b.install_path });
     fetch_node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&fetch_node.step);
+    // The page's OCI pull (ocipull.wasm) against a registry in node, its disk checked against the
+    // host tool's.
+    const oci_node = b.addSystemCommand(&.{ "node", "test/node/oci.mjs", b.install_path });
+    oci_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&oci_node.step);
 }
 
 /// Adds the tests of the module rooted at `path` to `test_step` and returns that module.

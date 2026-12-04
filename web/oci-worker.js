@@ -1,0 +1,358 @@
+// The page's OCI pull (#oci=, oci.js pullOci starts this worker): pulls an image from a registry
+// that allows CORS and builds the disk `wasm-vm image --oci` would, with ocipull.wasm (the image
+// tools' Zig code, src/ocipull/) doing everything but the fetch() calls and OPFS, which are here.
+//
+// OPFS (under wasm-vm/oci/):
+//   blobs/<hex>              the blobs pulled (layers, configs), by digest, each checked against it
+//                            (a download goes to <hex>.part first)
+//   refs/<hex>.json          what a reference (its SHA-256) resolved to: { name, digest, time }
+//   images/<hex>/            an image built from the manifest <hex>: chunks (the disk's chunks,
+//                            uncompressed, each unique one once: the pack), run.json (what it runs),
+//                            meta.json, and disk.json (vm.json's disk, with each chunk's slot in
+//                            the pack), written last: an image without one is unfinished
+// A reference that was resolved before boots from images/ without any request (#oci=...&pull=1
+// resolves it again); a digest reference needs none either way. A Web Lock keeps two tabs from
+// pulling at once.
+import { opfsDirectory, opfsRemove } from './opfs.js';
+
+const ROOT = 'wasm-vm/oci';
+const PROGRESS_MS = 200;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+let w = null; // ocipull.wasm's exports
+let memory = null;
+
+async function load() {
+  if (w) return;
+  const response = await fetch(new URL('./ocipull.wasm', import.meta.url));
+  if (!response.ok) throw new Error(`ocipull.wasm: ${response.status} ${response.statusText}`);
+  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
+  w = instance.exports;
+  memory = w.memory;
+}
+
+// Bytes into the module's scratch (several arguments one after the other).
+function put(...parts) {
+  const bytes = parts.map((p) => (typeof p === 'string' ? enc.encode(p) : p));
+  const len = bytes.reduce((n, b) => n + b.length, 0);
+  const ptr = w.scratch(len);
+  if (!ptr && len) throw new Error('out of memory');
+  let at = ptr;
+  for (const b of bytes) {
+    new Uint8Array(memory.buffer, at, b.length).set(b);
+    at += b.length;
+  }
+  return bytes.map((b) => b.length);
+}
+
+function resultBytes() {
+  return new Uint8Array(memory.buffer, w.result_ptr(), w.result_len()).slice();
+}
+
+function resultText() {
+  return dec.decode(resultBytes());
+}
+
+// A call's status: throws the module's message if it failed.
+function check(status) {
+  if (status < 0) throw new Error(resultText());
+  return status;
+}
+
+async function sha256Hex(text) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(text)));
+  return Array.from(d, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function readJson(dir, name) {
+  try {
+    return JSON.parse(await (await (await dir.getFileHandle(name)).getFile()).text());
+  } catch {
+    return null;
+  }
+}
+
+async function writeFile(dir, name, data) {
+  const access = await (await dir.getFileHandle(name, { create: true })).createSyncAccessHandle();
+  try {
+    const bytes = typeof data === 'string' ? enc.encode(data) : data;
+    access.truncate(0);
+    access.write(bytes, { at: 0 });
+    access.flush();
+  } finally {
+    access.close();
+  }
+}
+
+// The size of a file of `dir` (null: none).
+async function fileSize(dir, name) {
+  try {
+    return (await (await dir.getFileHandle(name)).getFile()).size;
+  } catch {
+    return null;
+  }
+}
+
+// An image built before: { disk, run, meta } (null: none, or unfinished).
+async function builtImage(hex) {
+  let dir;
+  try {
+    dir = await opfsDirectory(`${ROOT}/images/${hex}`, false);
+  } catch {
+    return null;
+  }
+  const disk = await readJson(dir, 'disk.json');
+  const run = await readJson(dir, 'run.json');
+  if (!disk || !run) return null;
+  return { disk, run, meta: await readJson(dir, 'meta.json') };
+}
+
+class Puller {
+  constructor({ ref, max, refresh, pin }, progress) {
+    Object.assign(this, { ref, max, refresh, pin, progress });
+    this.authorization = null;
+    this.counters = { requests: 0, downloaded: 0, cachedBlobs: 0, downloadedBlobs: 0 };
+    this.shown = 0;
+  }
+
+  say(text, force = false) {
+    if (!force && performance.now() - this.shown < PROGRESS_MS) return;
+    this.shown = performance.now();
+    this.progress(text);
+  }
+
+  // fetch() of a registry URL: the bearer-token flow on a 401 (the challenge and the token are
+  // the module's), a failed fetch() said in words (CORS, most likely).
+  async fetch(url, what, accept = null) {
+    for (let tries = 0; ; tries++) {
+      const headers = {};
+      if (accept) headers.Accept = accept;
+      if (this.authorization) headers.Authorization = this.authorization;
+      const response = await this.send(url, { headers });
+      if (response.status === 401 && tries === 0) {
+        const challenge = response.headers.get('www-authenticate');
+        if (!challenge) {
+          throw new Error(`${this.name}: authentication required (HTTP 401 for ${what}), and the registry doesn't let the page read ` +
+            'its challenge (WWW-Authenticate isn\'t in Access-Control-Expose-Headers)');
+        }
+        put(challenge);
+        check(w.challenge(enc.encode(challenge).length));
+        const tokenUrl = resultText();
+        const t = await this.send(tokenUrl, {});
+        const body = new Uint8Array(await t.arrayBuffer());
+        const [len] = put(body);
+        check(w.token(t.status, len));
+        this.authorization = resultText();
+        continue;
+      }
+      if (response.status !== 200) {
+        const [len] = put(what);
+        check(w.http_error(response.status, len));
+      }
+      return response;
+    }
+  }
+
+  async send(url, { headers }) {
+    this.counters.requests++;
+    try {
+      return await fetch(url, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
+    } catch (e) {
+      const origin = new URL(url).origin;
+      throw new Error(`${this.name}: the browser can't fetch ${url} (${e.message}): ${origin} doesn't allow CORS (no ` +
+        'Access-Control-Allow-Origin for this page), or it can\'t be reached. The page can only pull from registries that send CORS ' +
+        'headers: build the image with wasm-vm image --oci on the host and boot it with ?image=, or pull through a CORS proxy');
+    }
+  }
+
+  async bytes(url, what, accept) {
+    const r = await this.fetch(url, what, accept);
+    const body = new Uint8Array(await r.arrayBuffer());
+    this.counters.downloaded += body.length;
+    return { body, type: r.headers.get('content-type') ?? '' };
+  }
+
+  async run() {
+    await load();
+    const [refLen, pinLen] = put(this.ref, this.pin ?? '');
+    check(w.start(refLen, pinLen, this.max ?? 0));
+    const [firstUrl, name, accept] = resultText().split('\n');
+    this.name = name;
+    const refs = await opfsDirectory(`${ROOT}/refs`);
+    const refFile = `${(await sha256Hex(name)).slice(0, 32)}.json`;
+    const digestRef = /@sha256:[0-9a-f]{64}$/.exec(name)?.[0].slice(1) ?? null;
+    // Built before, by digest or as this reference resolved last time: no request at all.
+    const known = this.pin ?? digestRef ?? (this.refresh ? null : (await readJson(refs, refFile))?.digest);
+    if (known) {
+      const built = await builtImage(known.slice(7));
+      if (built) return { name, digest: known, cached: true, ...built };
+    }
+
+    // The manifest (through an index), the config.
+    this.say(`${name}: resolving`, true);
+    let url = firstUrl;
+    let configUrl = null;
+    let manifestBytes = null;
+    for (let depth = 0; !configUrl; depth++) {
+      const { body, type } = await this.bytes(url, depth === 0 ? (this.pin ? `the manifest ${this.pin}` : 'the tag') : 'the manifest', accept);
+      manifestBytes = body;
+      const [len, typeLen] = put(body, type);
+      check(w.document(len, typeLen));
+      const [kind, next] = resultText().split(' ');
+      if (kind === 'config') configUrl = next;
+      else url = next;
+    }
+    const config = await this.bytes(configUrl, 'the config');
+    const [configLen] = put(config.body);
+    check(w.config(configLen));
+    const manifest = JSON.parse(resultText());
+    const hex = manifest.digest.slice(7);
+    // (A pinned digest isn't what the tag resolves to now.)
+    if (!this.pin) await writeFile(refs, refFile, JSON.stringify({ name, digest: manifest.digest, time: Date.now() }));
+    const built = await builtImage(hex);
+    if (built) return { name, digest: manifest.digest, cached: true, ...built };
+
+    // The layers: from OPFS if they're there, else downloaded (and checked) into it.
+    const blobs = await opfsDirectory(`${ROOT}/blobs`);
+    await writeFile(blobs, manifest.digest.slice(7), manifestBytes);
+    await writeFile(blobs, manifest.config.slice(7), config.body);
+    const total = manifest.total;
+    let done = 0;
+    for (const [i, layer] of manifest.layers.entries()) {
+      const name = layer.digest.slice(7);
+      if ((await fileSize(blobs, name)) === layer.size) {
+        this.counters.cachedBlobs++;
+      } else {
+        await this.download(blobs, layer, i, manifest.layers.length, done, total);
+        this.counters.downloadedBlobs++;
+      }
+      done += layer.size;
+    }
+
+    // The disk: the layers stacked, the filesystem, its chunks into the pack.
+    const t0 = performance.now();
+    let unpacked = 0;
+    for (const [i, layer] of manifest.layers.entries()) {
+      this.say(`${this.name}: unpacking layer ${i + 1}/${manifest.layers.length} (${mb(unpacked)} MB so far)`, true);
+      const access = await (await blobs.getFileHandle(layer.digest.slice(7))).createSyncAccessHandle();
+      let size;
+      try {
+        size = access.getSize();
+        const ptr = w.scratch(size);
+        if (!ptr && size) throw new Error(`${this.name}: out of memory: the image is too large to build in the page`);
+        access.read(new Uint8Array(memory.buffer, ptr, size), { at: 0 });
+      } finally {
+        access.close();
+      }
+      const n = w.layer(i, size);
+      w.scratch_free();
+      if (n < 0) {
+        // A blob in OPFS that isn't what it should be: gone, so the next pull fetches it again.
+        const message = resultText();
+        if (/digest mismatch/.test(message)) await blobs.removeEntry(layer.digest.slice(7)).catch(() => {});
+        throw new Error(message);
+      }
+      unpacked += n;
+    }
+    const chunks = check(w.finish());
+    const dir = await opfsDirectory(`${ROOT}/images/${hex}`);
+    const pack = await (await dir.getFileHandle('chunks', { create: true })).createSyncAccessHandle();
+    let stored = 0;
+    try {
+      pack.truncate(0);
+      for (let i = 0; i < chunks; i++) {
+        const r = w.chunk(i);
+        if (r === -1) throw new Error(resultText());
+        if (r >= 0 && r % 2 === 1) {
+          const chunk = new Uint8Array(memory.buffer, w.chunk_ptr(), CHUNK);
+          pack.write(chunk, { at: ((r - 1) / 2) * CHUNK });
+          stored++;
+        }
+        if (i % 64 === 0) this.say(`${this.name}: writing the disk, ${Math.round((100 * i) / chunks)}% of ${mb(chunks * CHUNK)} MB`);
+      }
+      pack.flush();
+    } finally {
+      pack.close();
+    }
+    check(w.run_json());
+    const run = JSON.parse(resultText());
+    check(w.disk_json());
+    const diskText = resultText();
+    w.end();
+    const meta = { name, digest: manifest.digest, built: Date.now(), layers: manifest.layers.length, compressed: total, unpacked,
+      chunks, stored, buildMs: Math.round(performance.now() - t0) };
+    await writeFile(dir, 'run.json', JSON.stringify(run));
+    await writeFile(dir, 'meta.json', JSON.stringify(meta));
+    await writeFile(dir, 'disk.json', diskText);
+    return { name, digest: manifest.digest, cached: false, disk: JSON.parse(diskText), run, meta };
+  }
+
+  // Layer `i` into blobs/<hex>, through <hex>.part, its digest checked as it comes.
+  async download(blobs, layer, i, n, before, total) {
+    const name = layer.digest.slice(7);
+    const response = await this.fetch(layer.url, `layer ${i + 1} (${layer.digest})`);
+    const part = await blobs.getFileHandle(`${name}.part`, { create: true });
+    const access = await part.createSyncAccessHandle();
+    let at = 0;
+    try {
+      access.truncate(0);
+      w.hash_begin();
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (at + value.length > layer.size) {
+          reader.cancel();
+          throw new Error(`${this.name}: layer ${i + 1} (${layer.digest}) is larger than the ${layer.size} bytes the manifest says`);
+        }
+        access.write(value, { at });
+        const [len] = put(value);
+        w.hash_update(len);
+        at += value.length;
+        this.counters.downloaded += value.length;
+        this.say(`${this.name}: layer ${i + 1}/${n}, ${mb(before + at)} of ${mb(total)} MB`);
+      }
+      access.flush();
+    } finally {
+      access.close();
+    }
+    const [len] = put(layer.digest);
+    if (w.hash_check(len, layer.size) < 0) {
+      const message = resultText();
+      await blobs.removeEntry(`${name}.part`).catch(() => {});
+      throw new Error(message);
+    }
+    await opfsRemove(`${ROOT}/blobs/${name}`);
+    await part.move(name);
+  }
+}
+
+const CHUNK = 128 << 10; // src/ocipull/root.zig chunk_size
+
+function mb(n) {
+  return (n / 1e6).toFixed(1);
+}
+
+// The cpio with /container/ for the initramfs: what `run` runs, with the page's options.
+function containerCpio(run, options) {
+  const [runLen, optionsLen] = put(JSON.stringify(run), JSON.stringify(options));
+  check(w.container(runLen, optionsLen));
+  return resultBytes();
+}
+
+onmessage = async ({ data }) => {
+  const progress = (text) => postMessage({ type: 'progress', text });
+  const t0 = performance.now();
+  try {
+    const puller = new Puller(data, progress);
+    const pull = () => puller.run();
+    const image = navigator.locks ? await navigator.locks.request('wasm-vm-oci', pull) : await pull();
+    await load();
+    const cpio = containerCpio(image.run, data.options);
+    postMessage({ type: 'done', ...image, cpio, pack: `${ROOT}/images/${image.digest.slice(7)}/chunks`, ...puller.counters,
+      ms: performance.now() - t0 }, [cpio.buffer]);
+  } catch (e) {
+    postMessage({ type: 'failed', message: e.message });
+  }
+};
