@@ -189,7 +189,9 @@ zig-out/bin/wasm-vm serve --image img/
   a registry at the root (the repository `site/registry/alpine`); if that is a 404 (from a
   registry that wanted no token), it moves the path's segments one by one from the repository to
   the registry's path (`/site/v2/registry/alpine/...`, then `/site/registry/v2/alpine/...`): a
-  request more per segment, and only when the reference wasn't resolved before.
+  request more per segment, and only when the reference wasn't resolved before. A request at the
+  root that fails (no CORS there: on `owner.github.io` without a user site, a page of another
+  origin can't read the 404) moves on the same way.
 
 Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2) with its own
 kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
@@ -275,8 +277,9 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     device just for one file. The cost: only images with this `/init` take it automatically.
 - What the browser allows is what works: a page may read a cross-origin response only if the site
   allows it (CORS: `Access-Control-Allow-Origin`), so sites that send CORS headers (many APIs and
-  CDNs, e.g. `https://dl-cdn.alpinelinux.org`), the page's own origin and local servers you control
-  work, and most web pages don't (`https://example.com` doesn't). Requests that aren't "simple"
+  CDNs, e.g. `https://cdn.jsdelivr.net`), the page's own origin and local servers you control
+  work, and most web pages don't (`https://example.com` doesn't; nor do Alpine's mirrors, so
+  `apk` needs `#wisp=`). Requests that aren't "simple"
   (a JSON body, Authorization, PUT...) need the site to answer the CORS preflight. The browser sets
   some headers itself (Cookie, Origin, Referer, Accept-Encoding, ...) and the page leaves out
   User-Agent (it would make every request need a preflight); no cookies are sent (`credentials:

@@ -132,15 +132,26 @@ class Puller {
       if (this.authorization) headers.Authorization = this.authorization;
       let response;
       try {
-        response = await this.send(url, { headers });
+        try {
+          response = await this.send(url, { headers });
+        } catch (e) {
+          // A static registry (files on GitHub Pages, a bucket) allows CORS but answers no
+          // preflight, which the Accept header (longer than the 128 bytes of a "simple" request)
+          // needs: without it, a request is simple, and a static file is what it is anyway.
+          if (!headers.Accept || headers.Authorization) throw e;
+          delete headers.Accept;
+          response = await this.send(url, { headers });
+          this.simple = true;
+        }
       } catch (e) {
-        // A static registry (files on GitHub Pages, a bucket) allows CORS but answers no
-        // preflight, which the Accept header (longer than the 128 bytes of a "simple" request)
-        // needs: without it, a request is simple, and a static file is what it is anyway.
-        if (!headers.Accept || headers.Authorization) throw e;
-        delete headers.Accept;
-        response = await this.send(url, { headers });
-        this.simple = true;
+        // Under a path, the host's root may not allow CORS where the registry does (a GitHub
+        // Pages project site: no user site at the root): the next prefix, the first error if
+        // none works.
+        if (!(first && !this.authorization && w.next_base() > 0)) throw this.firstError ?? e;
+        this.firstError ??= e;
+        url = resultText();
+        tries = -1;
+        continue;
       }
       if (response.status === 404 && first && !this.authorization) {
         if (w.next_base() > 0) {
