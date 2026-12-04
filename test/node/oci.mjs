@@ -88,8 +88,9 @@ const indexOf = (platforms) => Buffer.from(JSON.stringify({ schemaVersion: 2, me
     platform: { architecture: arch, os: 'linux' } })) }));
 const blobs = new Map([[digest(manifest), manifest], [digest(config), config], ...layers.map((l) => [digest(l.bytes), l.bytes])]);
 
-// A registry in a function: url -> { status, type, auth, body }. `staticFiles`: one made of files
-// under /site/registry (GitHub Pages): no tokens, every file application/octet-stream.
+// A registry in a function: url -> { status, type, auth, body } (or { cors: false }: the browser
+// can't read the answer). `staticFiles`: one made of files under /site/registry (a GitHub Pages
+// project site): no tokens, every file application/octet-stream, no CORS outside /site/.
 const BASE = 'http://reg.test/v2/test/app/';
 const STATIC_BASE = 'http://reg.test/site/registry/v2/test/app/';
 function registry({ arm64 = true, corrupt = false, privateRepo = false, staticFiles = false } = {}) {
@@ -102,6 +103,7 @@ function registry({ arm64 = true, corrupt = false, privateRepo = false, staticFi
       return { status: 200, body: Buffer.from('{"token":"tok"}') };
     }
     if (!staticFiles && authorization !== 'Bearer tok') return { status: 401, auth: 'Bearer realm="http://reg.test/token",service="reg.test"', body: Buffer.alloc(0) };
+    if (staticFiles && !url.startsWith('http://reg.test/site/')) return { cors: false };
     const base = staticFiles ? STATIC_BASE : BASE;
     if (!url.startsWith(base)) return { status: 404, body: Buffer.alloc(0) };
     const rest = url.slice(base.length);
@@ -147,11 +149,12 @@ function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:late
   const fetchUrl = (url, what, first = false) => {
     for (let tries = 0; ; tries++) {
       const r = reg.get(url, authorization);
-      if (r.status === 404 && first && !authorization && w.next_base() > 0) {
+      if ((r.cors === false || r.status === 404) && first && !authorization && w.next_base() > 0) {
         url = text();
         tries = -1;
         continue;
       }
+      if (r.cors === false) throw new Error(`${url}: no CORS`);
       if (r.status === 401 && tries === 0) {
         put(r.auth);
         ok(w.challenge(enc.encode(r.auth).length));
@@ -243,8 +246,8 @@ try {
       cpio.includes('65534 65534\n') && cpio.includes('TRAILER!!!'));
     const over = pull(registry(), { options: { cmd: '["echo","hi"]' } });
     check('&cmd= replaces the Cmd', over.cpio?.toString('latin1').includes('echo\0hi\0') && !over.cpio.toString('latin1').includes('x\0container'));
-    // The same image from static files under a path (GitHub Pages): two 404s find the prefix,
-    // then the index, the manifest, the config and three layers.
+    // The same image from static files under a path (GitHub Pages): a failed request (the
+    // root) and a 404 find the prefix, then the index, the manifest, the config and three layers.
     const pages = pull(registry({ staticFiles: true }), { ref: 'http://reg.test/site/registry/test/app:latest' });
     check('a static registry under /site/registry: the same disk', !pages.error && JSON.stringify(pages.disk) === JSON.stringify(got.disk) &&
       pages.requests === 8, pages.error ?? `${pages.requests} requests`);
