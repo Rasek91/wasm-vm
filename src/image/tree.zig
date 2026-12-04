@@ -4,6 +4,7 @@
 //! builder (image/oci.zig) fills one from image layers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const linux = std.os.linux;
 
@@ -16,6 +17,13 @@ pub const Data = union(enum) {
     /// `Node.size` bytes at `offset` in a host file (a file in an uncompressed tar archive).
     range: struct { path: []const u8, offset: u64 },
 };
+
+/// Opens the host file of `Data.path` or `Data.range`. Freestanding code (the page's OCI pull,
+/// in wasm) has no files: its trees keep their data in memory (`Data.bytes`).
+pub fn openFile(io: Io, path: []const u8) Io.File.OpenError!Io.File {
+    if (builtin.os.tag == .freestanding) return error.FileNotFound;
+    return Io.Dir.cwd().openFile(io, path, .{});
+}
 
 pub const Node = struct {
     kind: Kind,

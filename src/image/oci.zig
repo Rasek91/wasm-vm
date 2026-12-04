@@ -16,6 +16,7 @@ const zstd = std.compress.zstd;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const tree_mod = @import("tree.zig");
 const tar = @import("tar.zig");
+const initramfs = @import("initramfs.zig");
 const Tree = tree_mod.Tree;
 const Node = tree_mod.Node;
 
@@ -308,7 +309,7 @@ pub const Files = struct {
 
 pub fn readBlob(arena: std.mem.Allocator, io: Io, blob: Blob, limit: usize) ![]u8 {
     if (blob.size > limit) return error.FileTooBig;
-    const file = try Io.Dir.cwd().openFile(io, blob.path, .{});
+    const file = try tree_mod.openFile(io, blob.path);
     defer file.close(io);
     const bytes = try arena.alloc(u8, @intCast(blob.size));
     if (try file.readPositionalAll(io, bytes, blob.offset) != bytes.len) return error.EndOfStream;
@@ -482,28 +483,8 @@ pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: [
     defer atomic.deinit(io);
     var out_buffer: [64 << 10]u8 = undefined;
     var out = atomic.file.writer(io, &out_buffer);
-    var size: u64 = 0;
-    switch (compression) {
-        .none => unreachable,
-        .gzip => {
-            const window = try arena.alloc(u8, flate.max_window_len);
-            // Several gzip members one after the other are one stream.
-            while (true) {
-                var d: flate.Decompress = .init(in, .gzip, window);
-                size += try copy(&d.reader, &out.interface, &diff_hash, &d.err);
-                const more = in.peek(2) catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    else => return err,
-                };
-                if (!std.mem.eql(u8, more, "\x1f\x8b")) break;
-            }
-        },
-        .zstd => {
-            const window = try arena.alloc(u8, zstd.default_window_len + zstd.block_size_max);
-            var d: zstd.Decompress = .init(in, window, .{});
-            size += try copy(&d.reader, &out.interface, &diff_hash, &d.err);
-        },
-    }
+    const window = try arena.alloc(u8, windowLen(compression));
+    const size = try decompress(in, compression, window, &out.interface, &diff_hash, std.math.maxInt(u64));
     try out.interface.flush();
     // The rest of the blob (gzip padding, say) counts for its digest.
     _ = try in.discardRemaining();
@@ -514,8 +495,73 @@ pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: [
     return .{ .blob = .{ .path = cached_path, .size = size }, .compression = compression, .cached = false };
 }
 
-/// Copies a decompressor's output to `out`, hashing it.
-fn copy(r: *Io.Reader, out: *Io.Writer, hash: *Sha256, err: anytype) !u64 {
+/// The window a decompressor of `compression` needs.
+pub fn windowLen(compression: Compression) usize {
+    return switch (compression) {
+        .none => 0,
+        .gzip => flate.max_window_len,
+        .zstd => zstd.default_window_len + zstd.block_size_max,
+    };
+}
+
+/// Decompresses a layer from `in` to `out` (at most `limit` bytes, else error.LayerTooLarge),
+/// hashing what comes out; returns its size. Several gzip members one after the other are one
+/// stream.
+pub fn decompress(in: *Io.Reader, compression: Compression, window: []u8, out: *Io.Writer, diff_hash: *Sha256, limit: u64) !u64 {
+    var size: u64 = 0;
+    switch (compression) {
+        .none => unreachable,
+        .gzip => while (true) {
+            var d: flate.Decompress = .init(in, .gzip, window);
+            size += try copy(&d.reader, out, diff_hash, &d.err, limit - size);
+            const more = in.peek(2) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (!std.mem.eql(u8, more, "\x1f\x8b")) break;
+        },
+        .zstd => {
+            var d: zstd.Decompress = .init(in, window, .{});
+            size += try copy(&d.reader, out, diff_hash, &d.err, limit);
+        },
+    }
+    return size;
+}
+
+/// A layer's uncompressed tar in memory (owned by `gpa`), from its blob's bytes: checks the
+/// blob's digest (if known) and the uncompressed digest (diff_id); error.LayerTooLarge if the tar
+/// is over `limit` bytes. The page's OCI pull builds images this way, without files.
+pub fn unpackBytes(gpa: std.mem.Allocator, blob: []const u8, layer: struct { digest: ?[]const u8, diff_id: []const u8, media_type: []const u8 = "" }, limit: u64) ![]u8 {
+    if (std.mem.indexOf(u8, layer.media_type, "encrypted") != null) return error.UnsupportedLayer;
+    _ = try digestHex(layer.diff_id);
+    if (layer.digest) |d| try verify(blob, d);
+    const compression = sniff(blob[0..@min(4, blob.len)]);
+    if (compression == .none) {
+        if (blob.len > limit) return error.LayerTooLarge;
+        if (!std.mem.eql(u8, layer.diff_id, &digestOf(blob))) return error.DiffIdMismatch;
+        return gpa.dupe(u8, blob);
+    }
+    var in: Io.Reader = .fixed(blob);
+    // gzip's trailer has the size (mod 2^32) of its last member: a good guess.
+    const hint: usize = if (compression == .gzip and blob.len >= 18)
+        @min(std.mem.readInt(u32, blob[blob.len - 4 ..][0..4], .little), limit)
+    else
+        blob.len * 3;
+    var out: Io.Writer.Allocating = try .initCapacity(gpa, @intCast(@min(hint, limit, 256 << 20) + 1));
+    errdefer out.deinit();
+    const window = try gpa.alloc(u8, windowLen(compression));
+    defer gpa.free(window);
+    var diff_hash = Sha256.init(.{});
+    _ = decompress(&in, compression, window, &out.writer, &diff_hash, limit) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    if (!std.mem.eql(u8, layer.diff_id, &digestText(diff_hash.finalResult()))) return error.DiffIdMismatch;
+    return out.toOwnedSlice();
+}
+
+/// Copies a decompressor's output to `out`, hashing it (error.LayerTooLarge past `limit` bytes).
+fn copy(r: *Io.Reader, out: *Io.Writer, hash: *Sha256, err: anytype, limit: u64) !u64 {
     var buffer: [64 << 10]u8 = undefined;
     var n: u64 = 0;
     while (true) {
@@ -523,6 +569,7 @@ fn copy(r: *Io.Reader, out: *Io.Writer, hash: *Sha256, err: anytype) !u64 {
             error.ReadFailed => return err.* orelse e,
         };
         if (got == 0) return n;
+        if (got > limit - n) return error.LayerTooLarge;
         hash.update(buffer[0..got]);
         try out.writeAll(buffer[0..got]);
         n += got;
@@ -576,6 +623,20 @@ pub const Merge = struct {
                 .{ .range = .{ .path = blob.path, .offset = blob.offset + e.offset } }
             else
                 .{ .bytes = "" };
+            try m.add(e, data);
+        }
+    }
+
+    /// Adds the layer whose uncompressed tar is `bytes` (in memory: its files' data stays there,
+    /// so `bytes` has to outlive the tree).
+    pub fn addTarBytes(m: *Merge, bytes: []const u8) !void {
+        m.touched.clearRetainingCapacity();
+        var in: Io.Reader = .fixed(bytes);
+        var r: tar.Reader = .init(m.gpa, &in);
+        defer r.deinit();
+        while (try r.next()) |e| {
+            if (e.kind == .file and e.size > bytes.len - @min(e.offset, bytes.len)) return error.EndOfStream;
+            const data: tree_mod.Data = .{ .bytes = if (e.kind == .file) bytes[@intCast(e.offset)..][0..@intCast(e.size)] else "" };
             try m.add(e, data);
         }
     }
@@ -789,14 +850,35 @@ pub const RunOptions = struct {
     entrypoint: ?[]const []const u8 = null,
     cmd: ?[]const []const u8 = null,
     hostname: []const u8 = "wasm-vm",
+    /// An image without Entrypoint and Cmd is error.NoCommand (false: it runs nothing yet, the
+    /// command comes later, `selectCommand`).
+    require_command: bool = true,
 };
+
+/// The entrypoint and command to run: `options`' if they say, else the image's. A new entrypoint
+/// drops the image's Cmd (as `docker run --entrypoint` does).
+pub fn selectCommand(entrypoint: ?[]const []const u8, cmd: ?[]const []const u8, options: RunOptions) error{NoCommand}!struct { []const []const u8, []const []const u8 } {
+    const e = options.entrypoint orelse entrypoint orelse &.{};
+    const c = options.cmd orelse if (options.entrypoint != null) &.{} else cmd orelse &.{};
+    if (e.len + c.len == 0) return error.NoCommand;
+    return .{ e, c };
+}
+
+/// A command given as text: a JSON array of strings as it is, or a string for /bin/sh -c.
+pub fn parseCommand(arena: std.mem.Allocator, text: []const u8) error{ BadCommand, OutOfMemory }![]const []const u8 {
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "[")) {
+        return std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BadCommand,
+        };
+    }
+    return arena.dupe([]const u8, &.{ "/bin/sh", "-c", text });
+}
 
 pub fn runConfig(arena: std.mem.Allocator, io: Io, t: *const Tree, config: Config, options: RunOptions) !Run {
     const c = config.config orelse Container{};
-    const entrypoint = options.entrypoint orelse c.Entrypoint orelse &.{};
-    // A new entrypoint drops the image's Cmd (as `docker run --entrypoint` does).
-    const cmd = options.cmd orelse if (options.entrypoint != null) &.{} else c.Cmd orelse &.{};
-    if (entrypoint.len + cmd.len == 0) return error.NoCommand;
+    const entrypoint, const cmd = selectCommand(c.Entrypoint, c.Cmd, options) catch |err|
+        if (options.require_command) return err else .{ &.{}, &.{} };
 
     // The user: "name" or "uid", with ":group" or ":gid".
     const user_spec = c.User orelse "";
@@ -893,6 +975,43 @@ fn readTreeFile(arena: std.mem.Allocator, io: Io, t: *const Tree, path: []const 
         .path => |p| readBlob(arena, io, .{ .path = p, .size = n.size }, 4 << 20),
         .range => |r| readBlob(arena, io, .{ .path = r.path, .offset = r.offset, .size = n.size }, 4 << 20),
     };
+}
+
+/// The tree's finishing touches for a container (`addRuntimeFiles`, the working directory) and
+/// what it runs.
+pub fn finishTree(arena: std.mem.Allocator, io: Io, t: *Tree, config: Config, options: RunOptions) !Run {
+    try addRuntimeFiles(t, options.hostname);
+    const run = try runConfig(arena, io, t, config, options);
+    // The working directory exists (as a runtime makes it).
+    if (t.lookup(run.cwd) == null) _ = try t.mkdirs(run.cwd);
+    return run;
+}
+
+/// The initramfs's /container/ for src/guest/init.zig: what `r` runs.
+pub fn containerFiles(arena: std.mem.Allocator, r: Run, hostname: []const u8) ![]const initramfs.File {
+    const strings = struct {
+        fn f(a: std.mem.Allocator, list: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (list) |s| {
+                if (std.mem.indexOfScalar(u8, s, 0) != null) return error.BadCommand;
+                try out.appendSlice(a, s);
+                try out.append(a, 0);
+            }
+            return out.items;
+        }
+    }.f;
+    var ids: std.ArrayList(u8) = .empty;
+    try ids.print(arena, "{d} {d}", .{ r.uid, r.gid });
+    for (r.groups) |g| try ids.print(arena, " {d}", .{g});
+    try ids.append(arena, '\n');
+    return arena.dupe(initramfs.File, &.{
+        .{ .name = "container/entrypoint", .data = try strings(arena, r.entrypoint) },
+        .{ .name = "container/cmd", .data = try strings(arena, r.cmd) },
+        .{ .name = "container/env", .data = try strings(arena, r.env) },
+        .{ .name = "container/cwd", .data = r.cwd },
+        .{ .name = "container/hostname", .data = hostname },
+        .{ .name = "container/ids", .data = ids.items },
+    });
 }
 
 /// What a container's root needs besides the image's files: the mount points /dev, /proc,

@@ -203,14 +203,6 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     return o;
 }
 
-/// A command: a JSON array of strings as it is, or a string for /bin/sh -c.
-fn command(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
-    if (std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "[")) {
-        return std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch error.BadCommand;
-    }
-    return arena.dupe([]const u8, &.{ "/bin/sh", "-c", text });
-}
-
 fn number(comptime T: type, text: []const u8, min: T) error{InvalidArgs}!T {
     const n = std.fmt.parseInt(T, text, 10) catch return error.InvalidArgs;
     return if (n < min) error.InvalidArgs else n;
@@ -252,16 +244,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     }
     const disk_start = Io.Clock.awake.now(io);
     if (tree) |*t| {
-        const time = newest(t.root);
-        var uuid: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&time), &uuid, .{});
-        fs = try image.ext4.plan(gpa, io, t, .{
-            .blocks = if (o.size_mib) |m| m << 20 >> 12 else null,
+        fs = try image.ext4.planRoot(gpa, io, t, .{
+            .size_bytes = if (o.size_mib) |m| m << 20 else null,
             .free_bytes = o.free_mib << 20,
-            .align_blocks = chunk_size / image.ext4.block_size,
-            .uuid = uuid[0..16].*,
-            .label = "root",
-            .time = time,
+            .chunk_size = chunk_size,
         });
         const f = &fs.?;
         try log.print("ext4: {d} MiB, {d} files, {d} directories, {d} inodes and {d} MiB used ({d:.1} s)\n", .{
@@ -319,7 +305,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         var names: std.ArrayList([]const u8) = .empty;
         var it = std.mem.tokenizeScalar(u8, o.load, ',');
         while (it.next()) |name| try names.append(arena, name);
-        const files = if (container) |c| try containerFiles(arena, c, o.hostname) else &.{};
+        const files = if (container) |c| try image.oci.containerFiles(arena, c, o.hostname) else &.{};
         break :initrd try image.initramfs.build(arena, io, init_elf, dir, if (dir != null) names.items else &.{}, files);
     } else null;
     if (initrd) |bytes| try out.writeFile(io, .{ .sub_path = "initrd", .data = bytes });
@@ -513,58 +499,18 @@ fn ociTree(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, o: Options,
     });
     if (s.xattrs > 0) try log.print("note: {d} extended attributes (file capabilities, ...) are not kept\n", .{s.xattrs});
 
-    try oci.addRuntimeFiles(t, o.hostname);
-    const entrypoint: ?[]const []const u8 = if (o.shell) &.{"/bin/sh"} else if (o.entrypoint) |e| try command(arena, e) else null;
-    const cmd: ?[]const []const u8 = if (o.cmd) |c| try command(arena, c) else null;
-    const run_config = oci.runConfig(arena, io, t, img.config, .{ .entrypoint = entrypoint, .cmd = cmd, .hostname = o.hostname }) catch |err| {
+    const entrypoint: ?[]const []const u8 = if (o.shell) &.{"/bin/sh"} else if (o.entrypoint) |e| try image.oci.parseCommand(arena, e) else null;
+    const cmd: ?[]const []const u8 = if (o.cmd) |c| try image.oci.parseCommand(arena, c) else null;
+    const run_config = oci.finishTree(arena, io, t, img.config, .{ .entrypoint = entrypoint, .cmd = cmd, .hostname = o.hostname }) catch |err| {
         if (err == error.NoCommand) try log.writeAll("the image has no Entrypoint or Cmd: give --cmd, --entrypoint or --shell\n");
         return err;
     };
-    // The working directory exists (as a runtime makes it).
-    if (t.lookup(run_config.cwd) == null) _ = try t.mkdirs(run_config.cwd);
     try log.print("runs: ", .{});
     for (run_config.entrypoint) |a| try log.print("{f} ", .{std.json.fmt(a, .{})});
     for (run_config.cmd) |a| try log.print("{f} ", .{std.json.fmt(a, .{})});
     try log.print("as {d}:{d} in {s}\n", .{ run_config.uid, run_config.gid, run_config.cwd });
     try log.flush();
     return run_config;
-}
-
-/// The initramfs's /container/ for src/guest/init.zig.
-fn containerFiles(arena: std.mem.Allocator, r: image.oci.Run, hostname: []const u8) ![]const image.initramfs.File {
-    const strings = struct {
-        fn f(a: std.mem.Allocator, list: []const []const u8) ![]const u8 {
-            var out: std.ArrayList(u8) = .empty;
-            for (list) |s| {
-                if (std.mem.indexOfScalar(u8, s, 0) != null) return error.BadCommand;
-                try out.appendSlice(a, s);
-                try out.append(a, 0);
-            }
-            return out.items;
-        }
-    }.f;
-    var ids: std.ArrayList(u8) = .empty;
-    try ids.print(arena, "{d} {d}", .{ r.uid, r.gid });
-    for (r.groups) |g| try ids.print(arena, " {d}", .{g});
-    try ids.append(arena, '\n');
-    return arena.dupe(image.initramfs.File, &.{
-        .{ .name = "container/entrypoint", .data = try strings(arena, r.entrypoint) },
-        .{ .name = "container/cmd", .data = try strings(arena, r.cmd) },
-        .{ .name = "container/env", .data = try strings(arena, r.env) },
-        .{ .name = "container/cwd", .data = r.cwd },
-        .{ .name = "container/hostname", .data = hostname },
-        .{ .name = "container/ids", .data = ids.items },
-    });
-}
-
-/// The newest modification time in the tree (the filesystem's times, so that the same files
-/// give the same image).
-fn newest(n: *const image.tree.Node) i64 {
-    var t = n.mtime;
-    if (n.kind == .dir) for (n.children.items) |e| {
-        t = @max(t, newest(e.node));
-    };
-    return t;
 }
 
 fn seconds(io: Io, start: Io.Timestamp) f64 {
@@ -662,12 +608,12 @@ test "parseArgs: OCI images" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const json = try command(arena, " [\"/bin/echo\", \"a b\"]");
+    const json = try image.oci.parseCommand(arena, " [\"/bin/echo\", \"a b\"]");
     try std.testing.expectEqualStrings("a b", json[1]);
-    const shell = try command(arena, "echo $HOME");
+    const shell = try image.oci.parseCommand(arena, "echo $HOME");
     try std.testing.expectEqualStrings("-c", shell[1]);
     try std.testing.expectEqualStrings("echo $HOME", shell[2]);
-    try std.testing.expectError(error.BadCommand, command(arena, "[1]"));
+    try std.testing.expectError(error.BadCommand, image.oci.parseCommand(arena, "[1]"));
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("HOME", "/home/u");
