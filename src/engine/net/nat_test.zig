@@ -271,6 +271,36 @@ test "UDP: DNS to the resolver, flows, idle close, fragments" {
     try t.expectCounts(0, 0);
 }
 
+test "UDP: a refused flow gets the guest an ICMP port unreachable; a clean close nothing" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connect(128);
+    t.guestUdp(5000, remote, 123, "ntp");
+    t.guestUdp(5001, remote, 9999, "x");
+    const sent = try t.sent();
+    try testing.expectEqual(4, sent.len);
+    try testing.expectEqual(.accepted, t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = .connection_refused } }));
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    const p = got[0].ipOf();
+    try testing.expectEqual(ipv4.proto_icmp, p.proto);
+    try testing.expectEqual(remote, p.src);
+    try testing.expectEqual(guest, p.dst);
+    try testing.expectEqual(0xffff, ipv4.fold(ipv4.sum(0, p.payload)));
+    try testing.expectEqualSlices(u8, &.{ 3, 3 }, p.payload[0..2]);
+    // The quoted datagram: from the guest's port to the remote's.
+    const quoted = ipv4.parse(p.payload[8..], false).?;
+    try testing.expectEqual(guest, quoted.src);
+    try testing.expectEqual(remote, quoted.dst);
+    try testing.expectEqual(5000, std.mem.readInt(u16, p.payload[28..30], .big));
+    try testing.expectEqual(123, std.mem.readInt(u16, p.payload[30..32], .big));
+    try t.expectCounts(0, 1);
+    try testing.expectEqual(.accepted, t.server(.{ .stream_id = sent[2].stream_id, .payload = .{ .close = .voluntary } }));
+    got = t.receive();
+    try testing.expectEqual(0, got.len);
+    try t.expectCounts(0, 0);
+}
+
 test "TCP through Wisp: connect, data both ways, a held packet, close" {
     const t = try T.create();
     defer t.destroy();
