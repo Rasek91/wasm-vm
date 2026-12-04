@@ -141,7 +141,7 @@ fn readData(io: Io, n: *const Node, at: u64, dst: []u8) Error!void {
         .bytes => |b| @memcpy(dst, b[@intCast(at)..][0..dst.len]),
         .path, .range => {
             const path, const base = source(n);
-            const f = try Io.Dir.cwd().openFile(io, path, .{});
+            const f = try tree_mod.openFile(io, path);
             defer f.close(io);
             const got = try f.readPositionalAll(io, dst, base + at);
             // A file that shrank since it was read: zeros.
@@ -363,7 +363,8 @@ pub fn plan(gpa: std.mem.Allocator, io: Io, t: *Tree, options: Options) Error!Im
 
     // Backup superblocks and descriptors.
     var reserved: std.ArrayList(Run) = .empty;
-    for (1..groups) |g| {
+    for (1..@intCast(groups)) |i| {
+        const g: u64 = i;
         if (hasSuper(g)) try reserved.append(arena, .{ .start = g * blocks_per_group, .len = 1 + gdt_blocks });
     }
     p.reserved = reserved.items;
@@ -382,7 +383,7 @@ pub fn plan(gpa: std.mem.Allocator, io: Io, t: *Tree, options: Options) Error!Im
         const nb = dirBlocks(n);
         var dr: std.ArrayList(Run) = .empty;
         try p.alloc(nb, &dr);
-        const bytes = try arena.alloc(u8, nb * block_size);
+        const bytes = try arena.alloc(u8, @intCast(nb * block_size));
         writeDir(n, p.parents[n.ino - 1], bytes);
         try p.addPieces(dr.items, bytes);
         try writeExtentInode(&p, n, inode_bytes, &.{.{ .logical = 0, .run = dr.items }}, nb * block_size);
@@ -443,18 +444,19 @@ pub fn plan(gpa: std.mem.Allocator, io: Io, t: *Tree, options: Options) Error!Im
 
     // Bitmaps and group descriptors.
     const free_inodes_total = groups * ipg - used_inodes;
-    const bitmaps = try arena.alloc(u8, 2 * groups * block_size);
+    const bitmaps = try arena.alloc(u8, @intCast(2 * groups * block_size));
     @memset(bitmaps, 0);
-    const gdt = try arena.alloc(u8, gdt_blocks * block_size);
+    const gdt = try arena.alloc(u8, @intCast(gdt_blocks * block_size));
     @memset(gdt, 0);
     // Used blocks: everything below the cursor except free gaps (none: allocation is dense up to
     // the cursor, the reserved runs are used too) and the reserved runs above it.
     var free_blocks_total: u64 = 0;
-    for (0..groups) |g| {
-        const bb = bitmaps[g * block_size ..][0..block_size];
-        const ib = bitmaps[(groups + g) * block_size ..][0..block_size];
+    for (0..@intCast(groups)) |gi| {
+        const g: u64 = gi;
+        const bb = bitmaps[@intCast(g * block_size)..][0..block_size];
+        const ib = bitmaps[@intCast((groups + g) * block_size)..][0..block_size];
         const first = g * blocks_per_group;
-        const count = @min(blocks_per_group, total - first);
+        const count: usize = @intCast(@min(blocks_per_group, total - first));
         var free: u64 = 0;
         for (0..count) |k| {
             const b = first + k;
@@ -470,18 +472,18 @@ pub fn plan(gpa: std.mem.Allocator, io: Io, t: *Tree, options: Options) Error!Im
         for (count..blocks_per_group) |k| bb[k / 8] |= @as(u8, 1) << @intCast(k % 8);
         var free_inodes: u64 = 0;
         var used_dirs: u64 = 0;
-        for (0..ipg) |k| {
+        for (0..@intCast(ipg)) |k| {
             const ino = g * ipg + k + 1;
             if (ino <= used_inodes) {
                 ib[k / 8] |= @as(u8, 1) << @intCast(k % 8);
-                if (p.inodes.items[ino - 1]) |n| {
+                if (p.inodes.items[@intCast(ino - 1)]) |n| {
                     if (n.kind == .dir) used_dirs += 1;
                 }
             } else free_inodes += 1;
         }
-        for (ipg..block_size * 8) |k| ib[k / 8] |= @as(u8, 1) << @intCast(k % 8);
+        for (@intCast(ipg)..block_size * 8) |k| ib[k / 8] |= @as(u8, 1) << @intCast(k % 8);
         free_blocks_total += free;
-        const d = gdt[g * desc_size ..][0..desc_size];
+        const d = gdt[gi * desc_size ..][0..desc_size];
         std.mem.writeInt(u32, d[0x00..0x04], @intCast(block_bitmaps + g), .little);
         std.mem.writeInt(u32, d[0x04..0x08], @intCast(inode_bitmaps + g), .little);
         std.mem.writeInt(u32, d[0x08..0x0c], @intCast(inode_tables + g * itable_blocks), .little);
@@ -554,6 +556,39 @@ pub fn plan(gpa: std.mem.Allocator, io: Io, t: *Tree, options: Options) Error!Im
     return img;
 }
 
+pub const RootOptions = struct {
+    /// The filesystem's size (null: what the files need plus `free_bytes`).
+    size_bytes: ?u64 = null,
+    free_bytes: u64 = 256 << 20,
+    /// The disk's chunk size: the size is a multiple of it.
+    chunk_size: u32 = 128 << 10,
+};
+
+/// `plan` for a root filesystem as `wasm-vm image` makes it (and the page's OCI pull): labelled
+/// "root", its times and UUID from the newest file, so the same files give the same image.
+pub fn planRoot(gpa: std.mem.Allocator, io: Io, t: *Tree, options: RootOptions) Error!Image {
+    const time = newest(t.root);
+    var uuid: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&time), &uuid, .{});
+    return plan(gpa, io, t, .{
+        .blocks = if (options.size_bytes) |s| s >> 12 else null,
+        .free_bytes = options.free_bytes,
+        .align_blocks = options.chunk_size / block_size,
+        .uuid = uuid[0..16].*,
+        .label = "root",
+        .time = time,
+    });
+}
+
+/// The newest modification time in the tree.
+fn newest(n: *const Node) i64 {
+    var t = n.mtime;
+    if (n.kind == .dir) for (n.children.items) |e| {
+        t = @max(t, newest(e.node));
+    };
+    return t;
+}
+
 fn resetInodes(n: *Node) void {
     n.ino = 0;
     n.links = 0;
@@ -592,7 +627,7 @@ fn dataRuns(arena: std.mem.Allocator, io: Io, n: *const Node) Error![]const Run 
     var runs: std.ArrayList(Run) = .empty;
     var buffer: [16 * block_size]u8 = undefined;
     var file: ?Io.File = switch (n.data) {
-        .path, .range => try Io.Dir.cwd().openFile(io, source(n)[0], .{}),
+        .path, .range => try tree_mod.openFile(io, source(n)[0]),
         .bytes => null,
     };
     defer if (file) |f| f.close(io);
@@ -608,7 +643,7 @@ fn dataRuns(arena: std.mem.Allocator, io: Io, n: *const Node) Error![]const Run 
                 @memset(dst[got..], 0);
             },
         }
-        for (0..chunk) |k| {
+        for (0..@intCast(chunk)) |k| {
             const blk = dst[k * block_size .. @min((k + 1) * block_size, want)];
             if (std.mem.allEqual(u8, blk, 0)) continue;
             const logical = b + k;
