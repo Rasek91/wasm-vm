@@ -55,9 +55,11 @@ the guest. It exits 1 on a failure, with the guest's output and the servers' and
 - `--oci <ref>` boots an OCI image (`#oci=<ref>`, no network) instead and checks `uname -a` and
   `/etc/os-release`, e.g. from the site's own registry:
   `--url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24`.
-- The live site: `zig build e2e -- --url https://rasek91.github.io/wasm-vm/` (the Wisp server runs
-  on your machine: a page on https may open ws:// to 127.0.0.1), and
-  `--oci https://rasek91.github.io/wasm-vm/registry/alpine:3.24`.
+- The live site: `zig build e2e -- --url https://rasek91.github.io/wasm-vm/`, and
+  `--oci https://rasek91.github.io/wasm-vm/registry/alpine:3.24`. The Wisp server runs on your
+  machine: a page on https may open ws:// to 127.0.0.1, but Chrome asks the user first whether a
+  site from the internet may reach the local network; the e2e browser runs with that check off
+  (`--disable-features=LocalNetworkAccessChecks`).
 
 CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and runs `zig build test`
 and `zig build test-node`. `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
@@ -463,9 +465,11 @@ The workflows push every image to the GitHub Container Registry, under
 - Pages' limits: the site under 1 GB, each file under 100 MB (build/site.sh checks both; the
   registry adds 4 MB), about 100 GB of traffic a month. Larger images belong on ghcr.io (or a
   registry with CORS), not in the site.
-- Packages that a workflow creates on ghcr.io start private under a personal account: the owner
-  makes each public once, on the package's page (Package settings > Danger Zone > Change
-  visibility > Public). There is no API for it.
+- Visibility: the packages a workflow of a public repository creates with its `GITHUB_TOKEN` are
+  public and linked to the repository from the start (so it was here: anonymous pulls work). If
+  one ends up private (a private repository, or one pushed by hand), its owner makes it public on
+  the package's page: Package settings > Danger Zone > Change visibility > Public (there is no API
+  for it).
 
 ### The network: `wasm-vm wisp` in a container
 `build/Dockerfile.wisp` builds the static binary with Zig and puts it alone on an empty image
@@ -488,6 +492,8 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
 - `GET /healthz` answers 200 without a token: the platform's health check.
 - It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
   which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
+  The exception is your own machine: the site on Pages may open `ws://127.0.0.1:8080/` (e.g. the
+  container above), after Chrome has asked you whether the site may reach your local network.
 - Check the platform's terms first: some don't allow running a general-purpose proxy.
 
 On a platform (each builds the image from this repository's `build/Dockerfile.wisp`, or runs

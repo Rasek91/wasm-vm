@@ -114,4 +114,6 @@ jobs:
             -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://127.0.0.1:8080/)
           echo "a WebSocket without the token: HTTP $code"
           [ "$code" = 401 ]
-          [ "$(docker top wisp -o user | tail -1)" = nobody ] || [ "$(docker top wisp -o user | tail -1)" = 65534 ]
+          user=$(docker top wisp -o user,pid | tail -1 | cut -d' ' -f1)
+          echo "it runs as $user"
+          [ "$user" = nobody ] || [ "$user" = 65534 ]

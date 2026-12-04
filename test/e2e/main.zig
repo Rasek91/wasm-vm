@@ -221,6 +221,9 @@ fn e2e(run: *Run) !void {
         "--no-first-run",                           "--no-default-browser-check",
         "--disable-background-timer-throttling",    "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
+        // A page from the internet (--url https://...) may connect to the Wisp server on
+        // 127.0.0.1 without the local network access prompt, which nobody answers here.
+        "--disable-features=LocalNetworkAccessChecks",
     });
     if (run.env.get("CHROME_FLAGS")) |flags| {
         var it = std.mem.tokenizeAny(u8, flags, " \t");
