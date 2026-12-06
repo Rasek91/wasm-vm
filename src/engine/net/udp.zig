@@ -26,12 +26,17 @@ pub fn parse(bytes: []const u8) ?Datagram {
 
 /// Writes the header for the `payload_len` bytes after it in `buf`, with the checksum.
 pub fn write(buf: []u8, src: ipv4.Addr, dst: ipv4.Addr, src_port: u16, dst_port: u16, payload_len: usize) void {
+    writeWithPseudo(buf, ipv4.pseudo(src, dst, ipv4.proto_udp, header_len + payload_len), src_port, dst_port, payload_len);
+}
+
+/// `write` with the pseudo-header's sum given (IPv6's, say).
+pub fn writeWithPseudo(buf: []u8, pseudo: u64, src_port: u16, dst_port: u16, payload_len: usize) void {
     const n = header_len + payload_len;
     std.mem.writeInt(u16, buf[0..2], src_port, .big);
     std.mem.writeInt(u16, buf[2..4], dst_port, .big);
     std.mem.writeInt(u16, buf[4..6], @intCast(n), .big);
     std.mem.writeInt(u16, buf[6..8], 0, .big);
-    const c = ~ipv4.fold(ipv4.sum(ipv4.pseudo(src, dst, ipv4.proto_udp, n), buf[0..n]));
+    const c = ~ipv4.fold(ipv4.sum(pseudo, buf[0..n]));
     std.mem.writeInt(u16, buf[6..8], if (c == 0) 0xffff else c, .big);
 }
 
