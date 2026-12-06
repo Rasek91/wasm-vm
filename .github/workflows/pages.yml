@@ -2,14 +2,16 @@ name: pages
 
 # The static site: build/site.sh builds the page, both engines, coi-serviceworker, the Alpine
 # demo image and the static OCI registry (registry/, the demo OCI image) into zig-out/site,
-# `zig build e2e` boots it in headless Chrome (from a plain static server through
-# coi-serviceworker, also with #oci= from its registry, and from `wasm-vm serve`), and the site is
+# `zig build e2e` boots it in headless Chrome (every scenario: from a plain static server through
+# coi-serviceworker, engine32, also with #oci= from its registry, and from `wasm-vm serve`,
+# engine64 with 2 vCPUs), and the site is
 # uploaded as the `github-pages` artifact. The demo image and the demo OCI image are pushed to
 # ghcr.io/<owner>/wasm-vm/demo and .../alpine (README.md, Deploy). On main the site is then
 # deployed to GitHub Pages, but only once Pages is set up for it (README.md, Deploy): Settings >
 # Pages > Source "GitHub Actions", and the repository variable PAGES_ENABLED = true. Until then the
 # deploy job is skipped, and pull requests never deploy. After a deployment `zig build e2e` boots
-# the live site (both engines, and #oci= from its registry).
+# the live site (every scenario in engine32, boot and snapshot in engine64, and #oci= from its
+# registry).
 
 on:
   push:
@@ -112,8 +114,9 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v5
 
-  # The live site, as deployed: the demo through coi-serviceworker in both engines (with a Wisp
-  # server on the runner), and #oci= from the site's own registry.
+  # The live site, as deployed: the demo through coi-serviceworker (with a Wisp server on the
+  # runner), every scenario in engine32 and those that depend on the engine build (boot, snapshot)
+  # in engine64, and #oci= from the site's own registry.
   live:
     needs: deploy
     runs-on: ubuntu-latest
@@ -129,5 +132,5 @@ jobs:
         run: |
           url=${URL%/}/
           zig build e2e -- --url "$url"
-          zig build e2e -- --url "$url" --mem 64 --smp 2
+          zig build e2e -- --url "$url" --mem 64 --smp 2 --only boot,snapshot
           zig build e2e -- --url "$url" --oci "${url}registry/alpine:3.24"

@@ -2,33 +2,57 @@
 //!
 //! Starts `wasm-vm serve` (the page and an image) and `wasm-vm wisp` (a fresh token, the default
 //! egress policy), launches Chrome (or Chromium) on a fresh profile, and drives it over the
-//! DevTools protocol (cdp.zig, on src/websocket/client.zig): it opens the page with `#wisp=`, waits
-//! for the shell prompt, runs `uname -a` and fetches http:// and https://example.com with `wget`
-//! in the guest, and checks what they print. A failure exits 1, after the guest's output, the page's
-//! status line and the servers' and the browser's logs.
+//! DevTools protocol (cdp.zig, on src/websocket/client.zig) through these scenarios, in this order
+//! (`--only` picks some; each runs alone too, on a page of its own when the one before isn't
+//! what it needs):
+//!   boot      the page with `#wisp=`: the shell prompt, `uname -a`, http:// and https://example.com
+//!             with `wget` in the guest
+//!   apk       the demo's apk database: `apk update`, every package of /etc/apk/world installed
+//!             (`apk info -e`), `apk add less` installs only less, `apk audit --system` and
+//!             `apk fix` find nothing to do
+//!   overlay   a file written and synced, the page reloaded: the file is still there (the disk
+//!             overlay in OPFS)
+//!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
+//!             after it; `?resume=1`: the variable is back, the later file is gone
+//!   share     `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
+//!             mounts the share (9p), reads it and writes one, which the page then reads
+//!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
+//!             reach tty1's shell (a command there writes to the serial console) and redraw it
+//! A failure exits 1, after the guest's output, the page's status line and the servers' and the
+//! browser's logs.
 //!
-//!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--mem 32|64]
-//!       [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
+//!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--only <list>]
+//!       [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
+//!       [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
 //!   --image    an image for `wasm-vm serve --image` (default: none, the page boots the root's image/)
 //!   --url      the page at this URL instead (e.g. a plain static server): no `wasm-vm serve`
 //!   --oci      boot this OCI image (`#oci=<ref>`, e.g. the site's own static registry) instead,
-//!              with no network: `uname -a` and /etc/os-release are checked
+//!              with no network: `uname -a` and /etc/os-release are checked (no other scenario)
+//!   --only     the scenarios to run, comma-separated (default: all of them)
 //!   --mem, --smp   ?mem= and ?smp= (default 32, 1)
 //!   --chrome   the browser (default: $CHROME, else google-chrome, chromium, ... on the PATH);
 //!              more flags in $CHROME_FLAGS (e.g. --no-sandbox where it has no sandbox)
-//!   --timeout  for the whole run (default 300 s)
+//!   --timeout  for the whole run (default 900 s)
 //!   --keep     keep the temporary directory (profile, token, logs)
+//!   --serve-port, --wisp-port, --devtools-port   the servers' and the browser's ports (default 0:
+//!              a free one each, picked by the system)
 
 const std = @import("std");
 const Io = std.Io;
-const Cdp = @import("cdp.zig").Cdp;
+const cdp_ = @import("cdp.zig");
+const Cdp = cdp_.Cdp;
+const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
+    \\           [--only boot,apk,overlay,snapshot,share,display] [--mem 32|64] [--smp <n>]
+    \\           [--chrome <file>] [--timeout <s>] [--keep]
+    \\           [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
     \\
 ;
+
+pub const Scenario = enum { boot, apk, overlay, snapshot, share, display };
 
 const Options = struct {
     wasm_vm: []const u8 = "",
@@ -36,11 +60,16 @@ const Options = struct {
     image: ?[]const u8 = null,
     url: ?[]const u8 = null,
     oci: ?[]const u8 = null,
+    only: std.EnumSet(Scenario) = .initFull(),
+    only_given: bool = false,
     mem: []const u8 = "32",
     smp: u8 = 1,
     chrome: ?[]const u8 = null,
-    timeout_s: u32 = 300,
+    timeout_s: u32 = 900,
     keep: bool = false,
+    serve_port: u16 = 0,
+    wisp_port: u16 = 0,
+    devtools_port: u16 = 0,
 };
 
 fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
@@ -65,6 +94,12 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.url = value;
         } else if (std.mem.eql(u8, flag, "--oci")) {
             o.oci = value;
+        } else if (std.mem.eql(u8, flag, "--only")) {
+            o.only = .initEmpty();
+            o.only_given = true;
+            var it = std.mem.tokenizeScalar(u8, value, ',');
+            while (it.next()) |name| o.only.insert(std.meta.stringToEnum(Scenario, name) orelse return error.InvalidArgs);
+            if (o.only.count() == 0) return error.InvalidArgs;
         } else if (std.mem.eql(u8, flag, "--mem")) {
             if (!std.mem.eql(u8, value, "32") and !std.mem.eql(u8, value, "64")) return error.InvalidArgs;
             o.mem = value;
@@ -75,9 +110,17 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.chrome = value;
         } else if (std.mem.eql(u8, flag, "--timeout")) {
             o.timeout_s = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--serve-port")) {
+            o.serve_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--wisp-port")) {
+            o.wisp_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--devtools-port")) {
+            o.devtools_port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidArgs;
         } else return error.InvalidArgs;
     }
     if (o.wasm_vm.len == 0) return error.InvalidArgs;
+    // An OCI image has its own checks, and no network.
+    if (o.oci != null and o.only_given) return error.InvalidArgs;
     return o;
 }
 
@@ -98,6 +141,11 @@ const Run = struct {
     /// The guest's output so far, and the page's last status line.
     output: std.ArrayList(u8) = .empty,
     status: std.ArrayList(u8) = .empty,
+    /// The page (without ?), the Wisp server's port and token, the shared directory's name.
+    page_url: []const u8 = "",
+    wisp_port: u16 = 0,
+    token: []const u8 = "",
+    share_dir: []const u8 = "",
 
     fn seconds(r: *const Run) f64 {
         const ns = r.t0.untilNow(r.io, .awake).nanoseconds;
@@ -175,6 +223,13 @@ fn watch(run: *Run) void {
     std.process.exit(1);
 }
 
+/// A fresh random name: `<prefix>` and 16 hex digits.
+fn randomName(run: *Run, arena: std.mem.Allocator, prefix: []const u8) ![]const u8 {
+    var bytes: [8]u8 = undefined;
+    run.io.random(&bytes);
+    return std.fmt.allocPrint(arena, "{s}{x}", .{ prefix, &bytes });
+}
+
 fn e2e(run: *Run) !void {
     const io = run.io;
     const gpa = run.gpa;
@@ -186,44 +241,48 @@ fn e2e(run: *Run) !void {
     // The token, for `wasm-vm wisp --token-file` and the page's #wisp=.
     var token_bytes: [24]u8 = undefined;
     io.random(&token_bytes);
-    const token = try std.fmt.allocPrint(arena, "{x}", .{&token_bytes});
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = run.path(&buffer, "token"), .data = token });
+    run.token = try std.fmt.allocPrint(arena, "{x}", .{&token_bytes});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = run.path(&buffer, "token"), .data = run.token });
+    run.share_dir = try randomName(run, arena, "e2e-");
 
-    var page_url: []const u8 = undefined;
     if (run.options.url) |url| {
-        page_url = url;
+        run.page_url = url;
     } else {
-        const port = try freePort(io);
+        const port = if (run.options.serve_port != 0) run.options.serve_port else try freePort(io);
         const port_text = try std.fmt.allocPrint(arena, "{d}", .{port});
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ run.options.wasm_vm, "serve", "--root", run.options.root, "--port", port_text });
         if (run.options.image) |image| try argv.appendSlice(arena, &.{ "--image", image });
         run.serve = try spawnLogged(run, argv.items, "serve.log");
         try waitListening(run, port, "wasm-vm serve");
-        page_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}", .{ port, if (run.options.image != null) "?image=/image/" else "" });
+        run.page_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}", .{ port, if (run.options.image != null) "?image=/image/" else "" });
         run.log("wasm-vm serve: {s} on port {d}{s}{s}", .{ run.options.root, port, if (run.options.image != null) ", image " else "", run.options.image orelse "" });
     }
-    // The network (not for an OCI image: its /init configures none).
-    const wisp_port = if (run.options.oci == null) try freePort(io) else 0;
-    if (run.options.oci == null) {
-        const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{wisp_port});
+    // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init
+    // configures none).
+    const only = run.options.only;
+    if (run.options.oci == null and (only.contains(.boot) or only.contains(.apk) or only.contains(.overlay) or only.contains(.snapshot))) {
+        run.wisp_port = if (run.options.wisp_port != 0) run.options.wisp_port else try freePort(io);
+        const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{run.wisp_port});
         run.wisp = try spawnLogged(run, &.{ run.options.wasm_vm, "wisp", "--token-file", try arena.dupe(u8, run.path(&buffer, "token")), "--port", wisp_port_text }, "wisp.log");
-        try waitListening(run, wisp_port, "wasm-vm wisp");
-        run.log("wasm-vm wisp: port {d}, a token, the default policy", .{wisp_port});
+        try waitListening(run, run.wisp_port, "wasm-vm wisp");
+        run.log("wasm-vm wisp: port {d}, a token, the default policy", .{run.wisp_port});
     }
 
     // The browser, on the fresh profile; it tells its DevTools port in DevToolsActivePort.
     const chrome = try findChrome(run, arena);
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
-        chrome,                                     "--headless=new",
-        "--remote-debugging-port=0",                try std.fmt.allocPrint(arena, "--user-data-dir={s}", .{run.profile}),
-        "--no-first-run",                           "--no-default-browser-check",
-        "--disable-background-timer-throttling",    "--disable-renderer-backgrounding",
+        chrome,                                                                                     "--headless=new",
+        try std.fmt.allocPrint(arena, "--remote-debugging-port={d}", .{run.options.devtools_port}), try std.fmt.allocPrint(arena, "--user-data-dir={s}", .{run.profile}),
+        "--no-first-run",                                                                           "--no-default-browser-check",
+        "--disable-background-timer-throttling",                                                    "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
         // A page from the internet (--url https://...) may connect to the Wisp server on
         // 127.0.0.1 without the local network access prompt, which nobody answers here.
-        "--disable-features=LocalNetworkAccessChecks",
+                                                        "--disable-features=LocalNetworkAccessChecks",
+        // Room for the display's 1024x768 canvas above the terminal.
+        "--window-size=1280,1200",
     });
     if (run.env.get("CHROME_FLAGS")) |flags| {
         var it = std.mem.tokenizeAny(u8, flags, " \t");
@@ -238,83 +297,167 @@ fn e2e(run: *Run) !void {
     try cdp.connect(gpa, io, port, ws_path);
     defer cdp.close();
     const version = try cdp.call(arena, null, "Browser.getVersion", .{});
-    run.log("browser: {s} ({s})", .{ @import("cdp.zig").getString(version, "product") orelse "?", chrome });
+    run.log("browser: {s} ({s})", .{ getString(version, "product") orelse "?", chrome });
 
     const target = try cdp.call(arena, null, "Target.createTarget", .{ .url = "about:blank" });
-    const target_id = @import("cdp.zig").getString(target, "targetId") orelse return error.BadAnswer;
+    const target_id = getString(target, "targetId") orelse return error.BadAnswer;
     const attached = try cdp.call(arena, null, "Target.attachToTarget", .{ .targetId = target_id, .flatten = true });
-    const session = try gpa.dupe(u8, @import("cdp.zig").getString(attached, "sessionId") orelse return error.BadAnswer);
+    const session = try gpa.dupe(u8, getString(attached, "sessionId") orelse return error.BadAnswer);
     defer gpa.free(session);
-
-    const sep: []const u8 = if (std.mem.findScalar(u8, page_url, '?') != null) "&" else "?";
-    const url = if (run.options.oci) |ref| try std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}#oci={s}", .{
-        page_url, sep, run.options.mem, run.options.smp, ref,
-    }) else try std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}#wisp=ws://127.0.0.1:{d}/&token={s}", .{
-        page_url, sep, run.options.mem, run.options.smp, wisp_port, token,
-    });
-    run.log("opening {s}", .{try std.mem.replaceOwned(u8, arena, url, token, "<token>")});
-    const navigated = try cdp.call(arena, session, "Page.navigate", .{ .url = url });
-    if (@import("cdp.zig").getString(navigated, "errorText")) |e| {
-        run.log("FAIL: opening the page: {s}", .{e});
-        return error.PageFailed;
-    }
 
     var page: Page = .{ .run = run, .cdp = &cdp, .session = session };
     defer page.stop_reason.deinit(gpa);
-    // The shell: root is logged in on the console.
-    const prompt_s = try page.waitFor(.prompt, 0, 240);
-    run.log("shell prompt after {d:.1} s, {s} (isolated{s})", .{
-        prompt_s,
-        page.status_text,
-        if (page.service_worker) " by the service worker" else " by the server's headers",
-    });
-
-    const Check = struct { command: []const u8, expect: []const []const u8, timeout_s: u32 };
-    const checks: []const Check = if (run.options.oci != null) &.{
-        .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" }, .timeout_s = 60 },
-        .{ .command = "cat /etc/os-release", .expect = &.{"NAME="}, .timeout_s = 60 },
-    } else &.{
-        .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" }, .timeout_s = 60 },
-        .{ .command = "wget -qO- http://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 },
-        .{ .command = "wget -qO- https://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 },
-    };
     if (run.options.oci != null) {
-        const pulled = try cdp.evaluate(arena, session, "JSON.stringify(window.vmOci ?? null)");
-        run.log("oci: {s}", .{pulled});
-    }
-    for (checks, 0..) |check, i| {
-        const text, const s = try page.command(arena, check.command, i, check.timeout_s);
-        for (check.expect) |e| {
-            if (std.mem.find(u8, text, e) == null) {
-                run.log("FAIL: `{s}` printed no \"{s}\":\n{s}", .{ check.command, e, text });
-                return error.CheckFailed;
+        try ociBoot(&page, arena);
+    } else {
+        // Every scenario asked for, even after one failed (on a fresh page then).
+        var failed: usize = 0;
+        var passed: std.ArrayList(u8) = .empty;
+        for (std.enums.values(Scenario)) |scenario| {
+            if (!only.contains(scenario)) continue;
+            const t0 = run.seconds();
+            run.log("== {t}", .{scenario});
+            const result = switch (scenario) {
+                .boot => boot(&page, arena),
+                .apk => apk(&page, arena),
+                .overlay => overlay(&page, arena),
+                .snapshot => snapshot(&page, arena),
+                .share => share(&page, arena),
+                .display => display(&page, arena),
+            };
+            if (result) {
+                run.log("ok: scenario {t} in {d:.1} s", .{ scenario, run.seconds() - t0 });
+                try passed.print(arena, " {t}", .{scenario});
+            } else |err| {
+                run.log("FAIL: scenario {t}: {t}, after {d:.1} s; the guest's output (last 2000 bytes):\n{s}\nstatus: {s}", .{
+                    scenario, err, run.seconds() - t0, tail(run.output.items, 2000), run.status.items,
+                });
+                failed += 1;
+                page.kind = null;
+                if (err == error.Timeout and run.seconds() + 120 > @as(f64, @floatFromInt(run.options.timeout_s))) break;
             }
         }
-        const first_line = std.mem.trim(u8, text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len], " \r");
-        run.log("ok: `{s}` in {d:.1} s, {d} bytes: {s}{s}", .{
-            check.command, s, text.len, first_line[0..@min(first_line.len, 100)], if (first_line.len > 100) "..." else "",
-        });
+        run.log("scenarios passed:{s}", .{if (passed.items.len > 0) passed.items else " none"});
+        if (failed > 0) return error.ScenarioFailed;
     }
     _ = cdp.call(arena, null, "Browser.close", .{}) catch {};
 }
+
+/// What a page was opened for: the network (#wisp=), a shared directory, a display, a resumed
+/// snapshot, an OCI image.
+const Kind = enum { net, share, display, resumed, oci };
+
+/// A command for the guest's shell and what its output must (and must not) have.
+const Check = struct {
+    command: []const u8,
+    expect: []const []const u8 = &.{},
+    reject: []const []const u8 = &.{},
+    timeout_s: u32 = 60,
+    /// Log the whole output, not its first line.
+    show: bool = false,
+};
 
 /// The page under test, polled over DevTools.
 const Page = struct {
     run: *Run,
     cdp: *Cdp,
     session: []const u8,
-    /// The page's performance.timeOrigin: a new one means the page was loaded again.
+    /// What the page in the tab was opened for (null: nothing usable).
+    kind: ?Kind = null,
+    /// The page's performance.timeOrigin: a new one means the page was loaded again. `stale` is
+    /// the one before a navigation, which doesn't count as the new page.
     origin: f64 = 0,
+    stale: f64 = 0,
     status_text: []const u8 = "",
     service_worker: bool = false,
+    resumed: bool = false,
     /// Set when the run ended (window.vmResult): an error, or the guest stopped.
     stopped: bool = false,
     stop_reason: std.ArrayList(u8) = .empty,
+    /// Commands typed so far: each one's marker has its number.
+    commands: usize = 0,
+    /// How much of the page's output (a JavaScript string: UTF-16 code units, not the bytes of
+    /// `run.output`) has been read.
+    read: usize = 0,
 
-    const Until = enum { prompt, marker };
+    const Until = enum { prompt, marker, resumed };
+
+    /// The page's URL for `kind`, with `extra` (`&name=value...`) after mem= and smp=.
+    fn url(p: *Page, arena: std.mem.Allocator, kind: Kind, extra: []const u8) ![]const u8 {
+        const run = p.run;
+        const sep: []const u8 = if (std.mem.findScalar(u8, run.page_url, '?') != null) "&" else "?";
+        const hash = switch (kind) {
+            .net, .resumed => try std.fmt.allocPrint(arena, "#wisp=ws://127.0.0.1:{d}/&token={s}", .{ run.wisp_port, run.token }),
+            .share => try std.fmt.allocPrint(arena, "#share=opfs:{s}", .{run.share_dir}),
+            .display => "#display=1",
+            .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
+        };
+        return std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}{s}{s}", .{ run.page_url, sep, run.options.mem, run.options.smp, extra, hash });
+    }
+
+    /// Opens `target` in the tab; the output starts over.
+    fn navigate(p: *Page, arena: std.mem.Allocator, target: []const u8) !void {
+        const run = p.run;
+        run.log("opening {s}", .{try std.mem.replaceOwned(u8, arena, target, run.token, "<token>")});
+        p.kind = null;
+        // Through about:blank: the page before is gone (its workers too) before the new one
+        // loads, and a URL that differs only in its fragment is loaded anew too.
+        _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
+        for (0..300) |_| {
+            const blank = p.cdp.evaluate(arena, p.session, "location.href === 'about:blank' ? String(performance.timeOrigin) : ''") catch "";
+            if (blank.len > 0) {
+                p.origin = std.fmt.parseFloat(f64, blank) catch return error.BadAnswer;
+                break;
+            }
+            try run.io.sleep(.fromMilliseconds(100), .awake);
+        } else return error.PageFailed;
+        const navigated = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = target });
+        if (getString(navigated, "errorText")) |e| {
+            run.log("FAIL: opening the page: {s}", .{e});
+            return error.PageFailed;
+        }
+        p.restart();
+    }
+
+    /// Loads the page again.
+    fn reload(p: *Page, arena: std.mem.Allocator) !void {
+        p.run.log("reloading the page", .{});
+        p.kind = null;
+        _ = try p.cdp.call(arena, p.session, "Page.reload", .{ .ignoreCache = false });
+        p.restart();
+    }
+
+    fn restart(p: *Page) void {
+        p.stale = p.origin;
+        p.origin = 0;
+        p.read = 0;
+        p.resumed = false;
+        p.stopped = false;
+        p.stop_reason.clearRetainingCapacity();
+        p.run.output.clearRetainingCapacity();
+    }
+
+    /// A page for `kind` at its shell prompt: the one in the tab, or a new one.
+    fn open(p: *Page, arena: std.mem.Allocator, kind: Kind) !void {
+        if (p.kind == kind) return;
+        try p.navigate(arena, try p.url(arena, kind, ""));
+        try p.prompt();
+        p.kind = kind;
+    }
+
+    /// Waits for the shell prompt of a page that boots.
+    fn prompt(p: *Page) !void {
+        const prompt_s = try p.waitFor(.prompt, 0, 240);
+        p.run.log("shell prompt after {d:.1} s, {s} (isolated{s})", .{
+            prompt_s,
+            p.status_text,
+            if (p.service_worker) " by the service worker" else " by the server's headers",
+        });
+    }
 
     /// Polls the page until the guest's output after `from` shows a shell prompt (or, for
-    /// `.marker`, the marker `command` waits for); returns the seconds since the run started.
+    /// `.marker`, the marker `command` waits for; for `.resumed`, until the page resumed a
+    /// snapshot); returns the seconds since the run started.
     fn waitFor(p: *Page, until: Until, from: usize, timeout_s: u32) !f64 {
         return p.waitForMarker(until, from, "", timeout_s);
     }
@@ -331,11 +474,7 @@ const Page = struct {
         var last_log: f64 = 0;
         while (true) {
             _ = arena_state.reset(.retain_capacity);
-            p.poll(arena_state.allocator()) catch |err| switch (err) {
-                // Mostly a navigation (the service worker's reload) between two polls.
-                error.Exception, error.CommandFailed, error.BadAnswer => {},
-                else => return err,
-            };
+            try p.pollOnce(arena_state.allocator());
             const running = std.mem.find(u8, run.status.items, " · running · ") != null;
             if (!std.mem.eql(u8, last_status.items, run.status.items) and (!running or run.seconds() - last_log >= 10)) {
                 run.log("status: {s}", .{run.status.items});
@@ -353,13 +492,27 @@ const Page = struct {
                 .marker => if (std.mem.find(u8, out, marker)) |at| {
                     if (atPrompt(out[at..])) return run.seconds();
                 },
+                .resumed => if (p.resumed) return run.seconds(),
             }
             if (run.seconds() > deadline) {
-                run.log("FAIL: no {s} within {d} s", .{ if (until == .prompt) "shell prompt" else marker, timeout_s });
+                run.log("FAIL: no {s} within {d} s", .{ switch (until) {
+                    .prompt => "shell prompt",
+                    .marker => marker,
+                    .resumed => "resumed snapshot",
+                }, timeout_s });
                 return error.Timeout;
             }
             try run.io.sleep(.fromMilliseconds(200), .awake);
         }
+    }
+
+    /// `poll`, but a page that isn't there yet (mostly a navigation, as the service worker's
+    /// reload, between two polls) is no error.
+    fn pollOnce(p: *Page, arena: std.mem.Allocator) !void {
+        p.poll(arena) catch |err| switch (err) {
+            error.Exception, error.CommandFailed, error.BadAnswer => {},
+            else => return err,
+        };
     }
 
     /// One look at the page: the new output, the status line, how it is isolated, whether it stopped.
@@ -369,23 +522,29 @@ const Page = struct {
             \\(() => {{ const l = window.vmLive, r = window.vmResult, o = l?.output ?? r?.output ?? '';
             \\  return JSON.stringify({{ origin: performance.timeOrigin, isolated: self.crossOriginIsolated,
             \\    sw: !!navigator.serviceWorker?.controller, status: document.getElementById('status')?.textContent ?? '',
-            \\    stopped: r ? String(r.error ?? r.reason ?? 'stopped') : null, out: o.slice({d}) }}); }})()
-        , .{run.output.items.len});
+            \\    resumed: !!window.vmResumed, stopped: r ? String(r.error ?? r.reason ?? 'stopped') : null,
+            \\    out: o.slice({d}), length: o.length }}); }})()
+        , .{p.read});
         const text = try p.cdp.evaluate(arena, p.session, expression);
-        const State = struct { origin: f64, isolated: bool, sw: bool, status: []const u8, stopped: ?[]const u8, out: []const u8 };
+        const State = struct { origin: f64, isolated: bool, sw: bool, status: []const u8, resumed: bool, stopped: ?[]const u8, out: []const u8, length: usize };
         const state = std.json.parseFromSliceLeaky(State, arena, text, .{}) catch return error.BadAnswer;
+        // The page before a navigation: not the one to look at.
+        if (state.origin == p.stale) return;
         if (state.origin != p.origin) {
             // A new page: its output starts over.
             if (p.origin != 0) run.log("the page loaded again (isolated: {})", .{state.isolated});
             p.origin = state.origin;
+            p.read = 0;
             run.output.clearRetainingCapacity();
             return;
         }
         try run.output.appendSlice(run.gpa, state.out);
+        p.read = state.length;
         run.status.clearRetainingCapacity();
         try run.status.appendSlice(run.gpa, state.status);
         p.status_text = run.status.items;
         p.service_worker = state.sw;
+        p.resumed = state.resumed;
         if (state.stopped) |why| {
             p.stopped = true;
             p.stop_reason.clearRetainingCapacity();
@@ -395,8 +554,10 @@ const Page = struct {
 
     /// Types `command`, then waits for it to finish: an `echo` after it prints a marker that the
     /// typed line itself doesn't contain. Returns what the command printed, and how long it took.
-    fn command(p: *Page, arena: std.mem.Allocator, text: []const u8, n: usize, timeout_s: u32) !struct { []const u8, f64 } {
+    fn command(p: *Page, arena: std.mem.Allocator, text: []const u8, timeout_s: u32) !struct { []const u8, f64 } {
         const run = p.run;
+        const n = p.commands;
+        p.commands += 1;
         const from = run.output.items.len;
         const t0 = run.seconds();
         _ = try p.cdp.evaluate(arena, p.session, "document.querySelector('.xterm-helper-textarea')?.focus(), ''");
@@ -411,7 +572,307 @@ const Page = struct {
         const start = if (std.mem.findScalarPos(u8, out[0..end], typed, '\n')) |nl| nl + 1 else 0;
         return .{ try arena.dupe(u8, out[start..end]), t1 - t0 };
     }
+
+    /// Runs a check: the command, then its output against what it must and must not have.
+    fn check(p: *Page, arena: std.mem.Allocator, c: Check) ![]const u8 {
+        const run = p.run;
+        const text, const s = try p.command(arena, c.command, c.timeout_s);
+        for (c.expect) |e| if (std.mem.find(u8, text, e) == null) {
+            run.log("FAIL: `{s}` printed no \"{s}\":\n{s}", .{ c.command, e, text });
+            return error.CheckFailed;
+        };
+        for (c.reject) |e| if (std.mem.find(u8, text, e) != null) {
+            run.log("FAIL: `{s}` printed \"{s}\":\n{s}", .{ c.command, e, text });
+            return error.CheckFailed;
+        };
+        if (c.show) {
+            run.log("ok: `{s}` in {d:.1} s:\n{s}", .{ c.command, s, std.mem.trimEnd(u8, text, "\r\n") });
+        } else {
+            const first_line = std.mem.trim(u8, text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len], " \r");
+            run.log("ok: `{s}` in {d:.1} s, {d} bytes: {s}{s}", .{
+                c.command, s, text.len, first_line[0..@min(first_line.len, 100)], if (first_line.len > 100) "..." else "",
+            });
+        }
+        return text;
+    }
+
+    /// The value of `expression` in the page (a string, or a promise of one).
+    fn evaluate(p: *Page, arena: std.mem.Allocator, expression: []const u8) ![]const u8 {
+        return p.cdp.evaluate(arena, p.session, expression) catch |err| {
+            if (err == error.Exception) p.run.log("the page threw: {s}", .{p.cdp.lastError()});
+            return err;
+        };
+    }
+
+    /// Evaluates `expression` every 250 ms until it gives a string that isn't empty (exceptions
+    /// count as not yet); null after `timeout_s`.
+    fn waitEvaluate(p: *Page, arena: std.mem.Allocator, expression: []const u8, timeout_s: u32) !?[]const u8 {
+        const run = p.run;
+        const deadline = run.seconds() + @as(f64, @floatFromInt(timeout_s));
+        while (true) {
+            try p.pollOnce(arena);
+            if (p.stopped) return error.PageStopped;
+            if (p.cdp.evaluate(arena, p.session, expression)) |value| {
+                if (value.len > 0) return value;
+            } else |err| switch (err) {
+                error.Exception, error.CommandFailed, error.BadAnswer => {},
+                else => return err,
+            }
+            if (run.seconds() > deadline) return null;
+            try run.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    /// Waits until the guest's output after `from` has `text`.
+    fn waitOutput(p: *Page, arena: std.mem.Allocator, from: usize, text: []const u8, timeout_s: u32) !f64 {
+        const run = p.run;
+        const deadline = run.seconds() + @as(f64, @floatFromInt(timeout_s));
+        while (true) {
+            try p.pollOnce(arena);
+            if (p.stopped) return error.PageStopped;
+            if (std.mem.find(u8, run.output.items[@min(from, run.output.items.len)..], text) != null) return run.seconds();
+            if (run.seconds() > deadline) {
+                run.log("FAIL: no \"{s}\" from the guest within {d} s", .{ text, timeout_s });
+                return error.Timeout;
+            }
+            try run.io.sleep(.fromMilliseconds(200), .awake);
+        }
+    }
 };
+
+// ---- The scenarios.
+
+/// `#oci=`: an OCI image boots, with its own checks.
+fn ociBoot(p: *Page, arena: std.mem.Allocator) !void {
+    try p.open(arena, .oci);
+    const pulled = try p.evaluate(arena, "JSON.stringify(window.vmOci ?? null)");
+    p.run.log("oci: {s}", .{pulled});
+    _ = try p.check(arena, .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" } });
+    _ = try p.check(arena, .{ .command = "cat /etc/os-release", .expect = &.{"NAME="} });
+}
+
+fn boot(p: *Page, arena: std.mem.Allocator) !void {
+    try p.open(arena, .net);
+    _ = try p.check(arena, .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" } });
+    _ = try p.check(arena, .{ .command = "wget -qO- http://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 });
+    _ = try p.check(arena, .{ .command = "wget -qO- https://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 });
+}
+
+/// The demo's apk database: what build/demo-image.sh installed is what apk sees installed.
+fn apk(p: *Page, arena: std.mem.Allocator) !void {
+    try p.open(arena, .net);
+    _ = try p.check(arena, .{ .command = "apk update", .expect = &.{"OK:"}, .reject = &.{ "ERROR", "WARNING" }, .timeout_s = 240, .show = true });
+    _ = try p.check(arena, .{
+        .command = "n=$(apk info -e $(cat /etc/apk/world) | wc -l); echo \"world: $n of $(wc -l < /etc/apk/world) installed, $(apk info | wc -l) packages\"; [ $n = $(wc -l < /etc/apk/world) ] && echo world-ok",
+        .expect = &.{"world-ok"},
+        .show = true,
+    });
+    // less needs nothing that isn't installed (libncursesw): only less is installed, nothing
+    // else is touched.
+    _ = try p.check(arena, .{
+        .command = "apk add less; echo apk-exit-$?",
+        .expect = &.{ "Installing less", "apk-exit-0" },
+        .reject = &.{ "Upgrading", "Downgrading", "Replacing", "Reinstalling", "Purging", "ERROR", "WARNING" },
+        .timeout_s = 240,
+        .show = true,
+    });
+    _ = try p.check(arena, .{ .command = "less --version | head -1", .expect = &.{"less "} });
+    // Every installed file is as its package has it (configuration files aside: the demo's own).
+    const audit = try p.check(arena, .{ .command = "apk audit --system; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
+    const audit_lines = std.mem.count(u8, audit, "\n");
+    if (audit_lines > 1) {
+        p.run.log("FAIL: apk audit --system found differences", .{});
+        return error.CheckFailed;
+    }
+    // Configuration files the demo changed (inittab, shadow, ...): listed, as apk sees them.
+    _ = try p.check(arena, .{ .command = "apk audit; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
+    _ = try p.check(arena, .{ .command = "apk fix; echo apk-exit-$?", .expect = &.{ "OK:", "apk-exit-0" }, .reject = &.{ "ERROR", "WARNING", "Reinstalling", "Purging" }, .timeout_s = 240, .show = true });
+}
+
+/// The disk overlay in OPFS: a file survives a reload.
+fn overlay(p: *Page, arena: std.mem.Allocator) !void {
+    try p.open(arena, .net);
+    const token = try randomName(p.run, arena, "overlay-");
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-overlay && sync && cat /root/e2e-overlay", .{token}), .expect = &.{token} });
+    try overlayInOpfs(p, arena);
+    try p.reload(arena);
+    try p.prompt();
+    p.kind = .net;
+    try overlayInOpfs(p, arena);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-overlay", .expect = &.{token} });
+}
+
+fn overlayInOpfs(p: *Page, arena: std.mem.Allocator) !void {
+    const overlay_state = try p.evaluate(arena, "JSON.stringify(window.vmLive?.disk?.overlay ?? null)");
+    if (std.mem.find(u8, overlay_state, "\"persistent\":true") == null) {
+        p.run.log("FAIL: the disk's overlay isn't in OPFS: {s}", .{overlay_state});
+        return error.CheckFailed;
+    }
+    p.run.log("ok: the disk's overlay is in OPFS: {s}", .{overlay_state});
+}
+
+/// A snapshot, and ?resume=1: the shell's state is back, the disk is as it was at the snapshot.
+fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
+    try p.open(arena, .net);
+    const token = try randomName(p.run, arena, "snapshot-");
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "E2E_SNAP={s}; echo $E2E_SNAP > /root/e2e-snap-before; rm -f /root/e2e-snap-after; sync", .{token}) });
+    const meta = try p.evaluate(arena, "window.vmSnapshot.take().then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, ms: Math.round(m.ms), pauseMs: Math.round(m.pauseMs) }))");
+    p.run.log("ok: snapshot {s}", .{meta});
+    _ = try p.check(arena, .{ .command = "echo after > /root/e2e-snap-after; sync; cat /root/e2e-snap-after", .expect = &.{"after"} });
+    const t0 = p.run.seconds();
+    try p.navigate(arena, try p.url(arena, .resumed, "&resume=1"));
+    const resumed_s = try p.waitFor(.resumed, 0, 120);
+    p.run.log("resumed {d:.1} s after the navigation: {s}", .{ resumed_s - t0, try p.evaluate(arena, "JSON.stringify(window.vmResumed)") });
+    p.kind = .resumed;
+    _ = try p.check(arena, .{
+        .command = "echo \"variable: $E2E_SNAP\"; cat /root/e2e-snap-before; test -e /root/e2e-snap-after || echo after-gone",
+        .expect = &.{ try std.fmt.allocPrint(arena, "variable: {s}", .{token}), "after-gone" },
+        .show = true,
+    });
+}
+
+/// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page.
+fn share(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .share);
+    const from_page = try randomName(run, arena, "from-the-page-");
+    const from_guest = try randomName(run, arena, "from-the-guest-");
+    const put = try std.fmt.allocPrint(arena,
+        \\(async () => {{ const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('{s}', {{ create: true }});
+        \\  const w = await (await d.getFileHandle('page.txt', {{ create: true }})).createWritable();
+        \\  await w.write('{s}\n'); await w.close(); return 'ok'; }})()
+    , .{ run.share_dir, from_page });
+    _ = try p.evaluate(arena, put);
+    run.log("ok: the page wrote page.txt into OPFS {s}/", .{run.share_dir});
+    _ = try p.check(arena, .{
+        .command = "mkdir -p /mnt/share && mount -t 9p -o trans=virtio share /mnt/share && cat /mnt/share/page.txt",
+        .expect = &.{from_page},
+        .timeout_s = 120,
+    });
+    _ = try p.check(arena, .{
+        .command = try std.fmt.allocPrint(arena, "echo {s} > /mnt/share/guest.txt && sync && ls /mnt/share", .{from_guest}),
+        .expect = &.{ "guest.txt", "page.txt" },
+    });
+    const get = try std.fmt.allocPrint(arena,
+        \\(async () => {{ const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('{s}');
+        \\  return (await (await d.getFileHandle('guest.txt')).getFile()).text(); }})()
+    , .{run.share_dir});
+    const got = try p.waitEvaluate(arena, get, 30) orelse "";
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, got, "\n"), from_guest)) {
+        run.log("FAIL: guest.txt in OPFS has \"{s}\", not {s}", .{ got, from_guest });
+        return error.CheckFailed;
+    }
+    run.log("ok: the page read guest.txt from OPFS: {s}", .{std.mem.trimEnd(u8, got, "\n")});
+    _ = try p.check(arena, .{ .command = "umount /mnt/share && echo unmounted", .expect = &.{"unmounted"} });
+}
+
+/// The canvas: its size, the pixels that aren't (nearly) black, and a hash; "" without a display.
+const canvas_js =
+    \\(() => { const c = document.getElementById('screen'); if (!c || !c.width || !window.vmDisplay) return '';
+    \\  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let lit = 0, hash = 0;
+    \\  for (let i = 0; i < d.length; i += 4) { if (d[i] + d[i + 1] + d[i + 2] > 60) lit++;
+    \\    hash = (Math.imul(hash, 31) + (d[i] << 16 | d[i + 1] << 8 | d[i + 2])) | 0; }
+    \\  return JSON.stringify({ width: c.width, height: c.height, lit, hash }); })()
+;
+const Canvas = struct { width: u32, height: u32, lit: u32, hash: i32 };
+
+fn canvasNow(p: *Page, arena: std.mem.Allocator) !?Canvas {
+    const text = try p.evaluate(arena, canvas_js);
+    if (text.len == 0) return null;
+    return std.json.parseFromSliceLeaky(Canvas, arena, text, .{}) catch error.BadAnswer;
+}
+
+/// Waits until the canvas shows something (`lit` pixels at least), or something else than
+/// `other`.
+fn waitCanvas(p: *Page, arena: std.mem.Allocator, lit: u32, other: ?i32, timeout_s: u32) !Canvas {
+    const run = p.run;
+    const deadline = run.seconds() + @as(f64, @floatFromInt(timeout_s));
+    var last: ?Canvas = null;
+    while (true) {
+        try p.pollOnce(arena);
+        if (p.stopped) return error.PageStopped;
+        last = try canvasNow(p, arena);
+        if (last) |c| if (c.lit >= lit and (other == null or c.hash != other.?)) return c;
+        if (run.seconds() > deadline) {
+            run.log("FAIL: the canvas didn't {s} within {d} s: {d} pixels lit, hash {d}", .{
+                if (other == null) "show anything" else "change", timeout_s, if (last) |c| c.lit else 0, if (last) |c| c.hash else 0,
+            });
+            return error.Timeout;
+        }
+        try run.io.sleep(.fromMilliseconds(250), .awake);
+    }
+}
+
+/// `#display=1`: fbcon on the canvas, and the keyboard into tty1.
+fn display(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .display);
+    _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", "1024,768" } });
+    const shown = try waitCanvas(p, arena, 1000, null, 60);
+    run.log("ok: the canvas shows the console: {d}x{d}, {d} pixels lit", .{ shown.width, shown.height, shown.lit });
+    // tty1's shell (root is logged in there too) at its prompt, before anything is typed.
+    const deadline = run.seconds() + 90;
+    while (true) {
+        const text, _ = try p.command(arena, "tr -s ' ' < /dev/vcs1 | grep -o 'wasm-vm:~#' | head -1", 30);
+        if (std.mem.find(u8, text, "wasm-vm:~#") != null) break;
+        if (run.seconds() > deadline) {
+            run.log("FAIL: no shell prompt on tty1 within 90 s: {s}", .{text});
+            return error.Timeout;
+        }
+        try run.io.sleep(.fromMilliseconds(500), .awake);
+    }
+    const before = (try canvasNow(p, arena)) orelse return error.BadAnswer;
+    const from = run.output.items.len;
+    const t0 = run.seconds();
+    _ = try p.evaluate(arena, "document.getElementById('screen').focus(), ''");
+    try typeOnCanvas(p, arena, "echo kbd-$((6*7)) > /dev/ttyAMA0\n");
+    _ = try p.waitOutput(arena, from, "kbd-42", 60);
+    run.log("ok: keys typed on the canvas reached tty1's shell: kbd-42 on the serial console {d:.1} s after the first key", .{run.seconds() - t0});
+    const after = try waitCanvas(p, arena, 0, before.hash, 30);
+    run.log("ok: the canvas redrew: {d} -> {d} pixels lit; display {s}", .{
+        before.lit, after.lit, try p.evaluate(arena, "JSON.stringify((({ frames, fps, flushes, width, height }) => ({ frames, fps, flushes, width, height }))(window.vmDisplay.stats()))"),
+    });
+}
+
+/// Types `text` on the display's canvas, a key at a time as a US keyboard has them (with Shift
+/// where needed): what display.js turns into the virtio keyboard's events.
+fn typeOnCanvas(p: *Page, arena: std.mem.Allocator, text: []const u8) !void {
+    for (text, 0..) |ch, i| {
+        const key = usKey(ch) orelse return error.NoSuchKey;
+        const code = switch (key.code) {
+            .letter => try std.fmt.allocPrint(arena, "Key{c}", .{std.ascii.toUpper(ch)}),
+            .digit => |d| try std.fmt.allocPrint(arena, "Digit{c}", .{d}),
+            .named => |name| name,
+        };
+        const name: []const u8 = if (ch == '\n') "Enter" else text[i..][0..1];
+        const modifiers: u32 = if (key.shift) 8 else 0;
+        if (key.shift) _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "rawKeyDown", .key = "Shift", .code = "ShiftLeft", .windowsVirtualKeyCode = 16, .modifiers = 8 });
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "rawKeyDown", .key = name, .code = code, .modifiers = modifiers });
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "keyUp", .key = name, .code = code, .modifiers = modifiers });
+        if (key.shift) _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "keyUp", .key = "Shift", .code = "ShiftLeft", .windowsVirtualKeyCode = 16 });
+    }
+}
+
+const Key = struct {
+    code: union(enum) { letter, digit: u8, named: []const u8 },
+    shift: bool = false,
+};
+
+/// The key (KeyboardEvent.code) for a character on a US keyboard.
+fn usKey(ch: u8) ?Key {
+    if (std.ascii.isLower(ch)) return .{ .code = .letter };
+    if (std.ascii.isUpper(ch)) return .{ .code = .letter, .shift = true };
+    if (std.ascii.isDigit(ch)) return .{ .code = .{ .digit = ch } };
+    const plain = "\n -=[]\\;',./`";
+    const plain_names = [_][]const u8{ "Enter", "Space", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash", "Backquote" };
+    if (std.mem.findScalar(u8, plain, ch)) |i| return .{ .code = .{ .named = plain_names[i] } };
+    const shifted = "_+{}|:\"<>?~";
+    const shifted_names = [_][]const u8{ "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash", "Backquote" };
+    if (std.mem.findScalar(u8, shifted, ch)) |i| return .{ .code = .{ .named = shifted_names[i] }, .shift = true };
+    // Shift and a digit: !@#$%^&*()
+    if (std.mem.findScalar(u8, ")!@#$%^&*(", ch)) |i| return .{ .code = .{ .digit = '0' + @as(u8, @intCast(i)) }, .shift = true };
+    return null;
+}
 
 /// Whether the terminal output ends at a root shell prompt (`... # `), terminal control
 /// sequences after it aside.
@@ -489,10 +950,13 @@ fn findChrome(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     return error.NoChrome;
 }
 
-/// The DevTools port and WebSocket path Chrome writes to <profile>/DevToolsActivePort.
+/// The DevTools port and WebSocket path Chrome writes to <profile>/DevToolsActivePort (with
+/// --remote-debugging-port=0), or else says on stderr ("DevTools listening on ws://...").
 fn devToolsPort(run: *Run, arena: std.mem.Allocator) !struct { u16, []const u8 } {
     var buffer: [4096]u8 = undefined;
     const file = try std.fmt.bufPrint(&buffer, "{s}/DevToolsActivePort", .{run.profile});
+    var log_buffer: [4096]u8 = undefined;
+    const log = run.path(&log_buffer, "chrome.log");
     for (0..300) |_| {
         if (Io.Dir.cwd().readFileAlloc(run.io, file, arena, .limited(4096))) |text| {
             var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -500,6 +964,16 @@ fn devToolsPort(run: *Run, arena: std.mem.Allocator) !struct { u16, []const u8 }
             const path = lines.next() orelse continue;
             const port = std.fmt.parseInt(u16, port_line, 10) catch continue;
             return .{ port, path };
+        } else |_| {}
+        if (Io.Dir.cwd().readFileAlloc(run.io, log, arena, .limited(1 << 20))) |text| {
+            const prefix = "DevTools listening on ws://127.0.0.1:";
+            if (std.mem.find(u8, text, prefix)) |at| {
+                const rest = text[at + prefix.len ..];
+                const slash = std.mem.findScalar(u8, rest, '/') orelse continue;
+                const end = std.mem.findAny(u8, rest, "\r\n") orelse continue;
+                const port = std.fmt.parseInt(u16, rest[0..slash], 10) catch continue;
+                return .{ port, rest[slash..end] };
+            }
         } else |_| {}
         try run.io.sleep(.fromMilliseconds(100), .awake);
     }
@@ -575,16 +1049,36 @@ fn dumpLogs(run: *Run) void {
 }
 
 test parseArgs {
-    const o = try parseArgs(&.{ "--wasm-vm", "w", "--mem", "64", "--smp", "4", "--image", "", "--oci", "http://h/r/a:1", "--keep" });
+    const o = try parseArgs(&.{ "--wasm-vm", "w", "--mem", "64", "--smp", "4", "--image", "", "--oci", "http://h/r/a:1", "--keep", "--wisp-port", "8999" });
     try std.testing.expectEqualStrings("w", o.wasm_vm);
     try std.testing.expectEqualStrings("64", o.mem);
     try std.testing.expectEqual(4, o.smp);
     try std.testing.expectEqual(null, o.image);
     try std.testing.expectEqualStrings("http://h/r/a:1", o.oci.?);
     try std.testing.expect(o.keep);
+    try std.testing.expectEqual(8999, o.wisp_port);
+    try std.testing.expectEqual(0, o.serve_port);
+    try std.testing.expectEqual(std.enums.values(Scenario).len, o.only.count());
+    const some = try parseArgs(&.{ "--wasm-vm", "w", "--only", "display,boot" });
+    try std.testing.expect(some.only.contains(.boot) and some.only.contains(.display) and !some.only.contains(.apk));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{}));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--mem", "16" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--smp", "9" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--only", "boot,nope" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--only", "" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--oci", "a", "--only", "boot" }));
+}
+
+test usKey {
+    try std.testing.expectEqual(Key{ .code = .letter }, usKey('e').?);
+    try std.testing.expectEqual(Key{ .code = .{ .digit = '4' }, .shift = true }, usKey('$').?);
+    try std.testing.expectEqual(Key{ .code = .{ .digit = '0' }, .shift = true }, usKey(')').?);
+    try std.testing.expectEqualStrings("Period", usKey('>').?.code.named);
+    try std.testing.expect(usKey('>').?.shift);
+    try std.testing.expectEqualStrings("Slash", usKey('/').?.code.named);
+    try std.testing.expect(!usKey('/').?.shift);
+    try std.testing.expectEqualStrings("Enter", usKey('\n').?.code.named);
+    try std.testing.expectEqual(null, usKey(0x7f));
 }
 
 test atPrompt {
