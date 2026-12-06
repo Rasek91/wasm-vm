@@ -168,10 +168,11 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     },
 
     // Gives the machine its network card (virtio-net in the next virtio-mmio slot, before boot),
-    // with DNS going to `resolver` ('a.b.c.d') port `port`. net.js's NetHost drives it.
-    attachNet(resolver, port) {
+    // with DNS going to `resolver` ('a.b.c.d') port `port`, and IPv6 on the segment unless `ipv6`
+    // is false. net.js's NetHost drives it.
+    attachNet(resolver, port, ipv6 = true) {
       const ip = resolver.split('.').reduce((v, o) => v * 256 + Number(o), 0);
-      expect('vm_net_attach', vm.vm_net_attach(ip, port));
+      expect('vm_net_attach', vm.vm_net_attach(ip, port, ipv6 ? 1 : 0));
     },
 
     // The WebSocket to the Wisp server opened / closed.

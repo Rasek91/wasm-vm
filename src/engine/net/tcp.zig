@@ -189,6 +189,8 @@ pub const Conn = struct {
     wl1: u32 = 0,
     wl2: u32 = 0,
     mss: u16 = 536,
+    /// The MSS the SYN-ACK offers.
+    max_seg: u16 = max_mss,
     snd_shift: u5 = 0,
     rcv_shift: u5 = 0,
     offered_scale: bool = false,
@@ -219,7 +221,8 @@ pub const Conn = struct {
     }
 
     /// Starts the connection from the guest's SYN, with our initial sequence number `iss`.
-    pub fn open(c: *Conn, now: i64, s: Segment, iss: u32) void {
+    /// `max_seg`: the largest payload that fits the MTU (`max_mss` over IPv4, less over IPv6).
+    pub fn open(c: *Conn, now: i64, s: Segment, iss: u32, max_seg: u16) void {
         const up = c.up.buf;
         const down = c.down.buf;
         c.* = init(up, down);
@@ -230,7 +233,8 @@ pub const Conn = struct {
         c.snd_una = iss;
         c.snd_nxt = iss;
         c.snd_max = iss;
-        c.mss = @min(s.mss orelse 536, max_mss);
+        c.mss = @min(s.mss orelse 536, max_seg);
+        c.max_seg = max_seg;
         if (s.wscale) |w| {
             c.offered_scale = true;
             c.snd_shift = @intCast(@min(w, 14));
@@ -469,7 +473,7 @@ pub const Conn = struct {
                     .ack = c.rcv_nxt,
                     .flags = syn | ack,
                     .wnd = @intCast(c.adv_wnd),
-                    .syn_options = .{ .mss = max_mss, .wscale = if (c.offered_scale) our_shift else null },
+                    .syn_options = .{ .mss = c.max_seg, .wscale = if (c.offered_scale) our_shift else null },
                 };
             },
             .established => {},
@@ -575,7 +579,7 @@ const TestConn = struct {
     /// Handshake with a guest offering window scale 7 and MSS 1000.
     fn establish(t: *TestConn, p: *Peer) !void {
         t.c = .init(&t.up, &t.down);
-        t.c.open(0, .{ .seq = p.seq, .ack = 0, .flags = syn, .wnd = 0xffff, .mss = 1000, .wscale = 7 }, 5000);
+        t.c.open(0, .{ .seq = p.seq, .ack = 0, .flags = syn, .wnd = 0xffff, .mss = 1000, .wscale = 7 }, 5000, max_mss);
         p.seq +%= 1;
         var buf: [2048]u8 = undefined;
         try testing.expectEqual(null, t.c.output(0, &buf));
@@ -706,18 +710,18 @@ test "resets: from the guest, from the remote, before the stream connects" {
     try testing.expect(c.finished());
 
     // The stream is refused while connecting: an RST that acknowledges the SYN.
-    c.open(0, .{ .seq = 900, .ack = 0, .flags = syn, .wnd = 1000 }, 77);
+    c.open(0, .{ .seq = 900, .ack = 0, .flags = syn, .wnd = 1000 }, 77, max_mss);
     c.remoteClosed(true);
     const refused = c.output(0, &buf).?;
     try testing.expectEqual(rst | ack, refused.flags);
     try testing.expectEqual(901, refused.ack);
     try testing.expectEqual(536, c.mss);
     // No scaling offered: none used.
-    c.open(0, .{ .seq = 900, .ack = 0, .flags = syn, .wnd = 1000 }, 77);
+    c.open(0, .{ .seq = 900, .ack = 0, .flags = syn, .wnd = 1000 }, 77, max_mss);
     c.connected(0);
     try testing.expectEqual(null, c.output(0, &buf).?.syn_options.?.wscale);
     // A connect that takes too long.
-    c.open(0, .{ .seq = 900, .ack = 0, .flags = syn, .wnd = 1000 }, 77);
+    c.open(0, .{ .seq = 900, .ack = 0, .flags = syn, .wnd = 1000 }, 77, max_mss);
     c.tick(connect_timeout_ms + 1);
     try testing.expectEqual(rst | ack, c.output(0, &buf).?.flags);
 }
@@ -727,7 +731,7 @@ test "a lost SYN-ACK is sent again; so is one for a retransmitted SYN" {
     t.c = .init(&t.up, &t.down);
     const c = &t.c;
     var buf: [2048]u8 = undefined;
-    c.open(0, .{ .seq = 10, .ack = 0, .flags = syn, .wnd = 1000, .mss = 1460 }, 300);
+    c.open(0, .{ .seq = 10, .ack = 0, .flags = syn, .wnd = 1000, .mss = 1460 }, 300, max_mss);
     // Retransmitted SYNs while connecting are ignored.
     _ = c.input(500, .{ .seq = 10, .ack = 0, .flags = syn, .wnd = 1000 });
     try testing.expectEqual(null, c.output(500, &buf));

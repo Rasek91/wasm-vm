@@ -1093,15 +1093,16 @@ export fn vm_blk_complete(disk: u32, id: u32, status: u32) void {
 
 /// Gives the machine its network card: virtio-net in the next virtio-mmio slot (before `vm_boot`),
 /// with the user-space network stack behind it on the engine heap (`net_heap_bytes`), whose DNS
-/// requests go to `resolver` (an IPv4 address, big-endian: 0x01010101 is 1.1.1.1) port `port`.
-/// Returns a `Status`. The host then connects the stack to a Wisp server: `vm_net_open` when its
+/// requests go to `resolver` (an IPv4 address, big-endian: 0x01010101 is 1.1.1.1) port `port`;
+/// `ipv6` 0 leaves the guest IPv4 only (no router advertisements; see net/nat.zig). Returns a
+/// `Status`. The host then connects the stack to a Wisp server: `vm_net_open` when its
 /// WebSocket is open, `vm_net_input` for every message, `vm_net_poll` regularly, and sends what
 /// `vm_net_output` holds.
-export fn vm_net_attach(resolver: u32, port: u32) u32 {
+export fn vm_net_attach(resolver: u32, port: u32, ipv6: u32) u32 {
     if (instance.net != null) return @intFromEnum(Status.no_slot);
     const bytes = alloc(@sizeOf(NetHost), 64) orelse return @intFromEnum(Status.bad_ram);
     const h: *NetHost = @ptrCast(@alignCast(bytes.ptr));
-    h.stack.init(.{ .resolver = std.mem.toBytes(std.mem.nativeToBig(u32, resolver)), .resolver_port = @truncate(port) });
+    h.stack.init(.{ .resolver = std.mem.toBytes(std.mem.nativeToBig(u32, resolver)), .resolver_port = @truncate(port), .ipv6 = ipv6 != 0 });
     if (!instance.attachNet(h)) return @intFromEnum(Status.no_slot);
     return @intFromEnum(Status.ok);
 }

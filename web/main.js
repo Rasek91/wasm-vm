@@ -57,10 +57,11 @@
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
-//   #wisp=<url>&token=<token>&dns=<ip[:port]>
+//   #wisp=<url>&token=<token>&dns=<ip[:port]>&ipv6=0
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
 //                    the page's server. Without it (or #net=fetch) the guest has no network card.
+//                    The guest gets IPv4 and IPv6 (SLAAC); ipv6=0 leaves it IPv4 only.
 //   #net=fetch&ports=<port,...>
 //                    networking without a server: the guest's HTTP and HTTPS requests are made with
 //                    the page's fetch(), DNS answers made-up addresses, TLS ends in the page with a
@@ -450,7 +451,7 @@ async function main() {
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container,
-    network: network && { resolver: network.resolver, resolverPort: network.resolverPort, credit: network.mode === 'fetch' }, fetchCa,
+    network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height } };
 

@@ -1,14 +1,27 @@
 //! The guest's network: a user-space TCP/IP stack and NAT behind its virtio-net, with Wisp as
 //! the way out. The guest sees one Ethernet segment with a gateway (QEMU's user networking
-//! addresses: 10.0.2.2, DNS 10.0.2.3, the guest 10.0.2.15/24):
+//! addresses: 10.0.2.2, DNS 10.0.2.3, the guest 10.0.2.15/24; for IPv6 the prefix
+//! 2001:db8::/64, the gateway fe80::2 and 2001:db8::2, DNS 2001:db8::3):
 //! - ARP: the gateway answers for its addresses.
 //! - DHCP (dhcp.zig): the guest gets its address, the gateway and the DNS server.
-//! - ICMP: echo requests to the gateway and the DNS address are answered; ICMP can't go out over
-//!   Wisp, so pings elsewhere get nothing.
+//! - IPv6 (`Config.ipv6`; ipv6.zig, ndp.zig): Neighbor Discovery for the gateway's addresses, and
+//!   router advertisements (at once, to a router solicitation, every 10 minutes) with the prefix for
+//!   SLAAC, the gateway as the default router, the MTU and the DNS address (RDNSS). The prefix
+//!   is a documentation one, but global: programs prefer IPv6 to destinations that have it, as
+//!   they would on a real network. The guest's addresses in it are whatever it makes up.
+//!   Whether the Wisp server can reach IPv6 at all is found out first: once it is ready, a TCP
+//!   stream to `Config.probe6` (Cloudflare's DNS, like the default resolver) is opened and
+//!   closed again. Only if it connects are there router advertisements; if not, the guest keeps
+//!   just its link-local address and uses IPv4 as before, so programs that try only the first
+//!   address of a name (busybox wget) don't fail on servers without IPv6.
+//! - ICMP and ICMPv6: echo requests to the gateway and the DNS address are answered; ICMP can't
+//!   go out over Wisp, so pings elsewhere get nothing.
 //! - TCP to anywhere else is terminated here (tcp.zig) and each connection becomes one Wisp TCP
-//!   stream to its destination; UDP flows (guest port, destination) one Wisp UDP stream each.
-//!   Connections to the gateway itself are refused.
-//! - DNS: what the guest sends to the DNS address (port 53, UDP or TCP) goes to the resolver
+//!   stream to its destination; UDP flows (guest address and port, destination) one Wisp UDP
+//!   stream each. IPv6 destinations go to the server as IPv6 literals: it connects over IPv6 if
+//!   it can, and if it can't, the stream is refused at once and the guest falls back to IPv4 (an
+//!   RST for TCP, an ICMPv6 unreachable for UDP). Connections to the gateway are refused.
+//! - DNS: what the guest sends to a DNS address (port 53, UDP or TCP) goes to the resolver
 //!   (`Config.resolver`, default 1.1.1.1:53), and the replies come back from the DNS address.
 //!
 //! The host feeds the guest's frames to `guestFrame`, the server's Wisp messages to `wispInput`,
@@ -22,13 +35,15 @@
 //! A UDP flow the server refuses (CLOSE with connection refused, host unreachable, blocked) gets
 //! the guest an ICMP destination unreachable for it, so its socket sees the error at once.
 //!
-//! Not handled: IP fragments from the guest (dropped; replies to the guest are fragmented),
-//! IPv6, and ICMP beyond the gateway.
+//! Not handled: IP fragments from the guest (dropped; datagrams to the guest are fragmented),
+//! DHCPv6, and ICMP beyond the gateway.
 
 const std = @import("std");
 const wisp = @import("wisp_client");
 const eth = @import("eth.zig");
 const ipv4 = @import("ipv4.zig");
+const ipv6 = @import("ipv6.zig");
+const ndp = @import("ndp.zig");
 const arp = @import("arp.zig");
 const udp = @import("udp.zig");
 const dhcp = @import("dhcp.zig");
@@ -36,6 +51,24 @@ const tcp = @import("tcp.zig");
 const Ring = @import("ring.zig").Ring;
 const Addr = ipv4.Addr;
 const CloseReason = wisp.frame.CloseReason;
+
+/// An address of either family; IPv4 ones IPv4-mapped (`::ffff:a.b.c.d`), which never appear in
+/// IPv6 packets on the wire (`ipv6.isIpv4Like`).
+pub const Ip = ipv6.Addr;
+
+pub fn mapped(a: Addr) Ip {
+    return .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ a;
+}
+
+/// The IPv4 address `a` stands for, if it is one.
+pub fn asIpv4(a: Ip) ?Addr {
+    if (!std.mem.eql(u8, a[0..12], &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) return null;
+    return a[12..16].*;
+}
+
+fn ip6(comptime text: []const u8) Ip {
+    return comptime (std.Io.net.Ip6Address.parse(text, 0) catch unreachable).bytes;
+}
 
 pub const Config = struct {
     guest_mac: eth.Mac = .{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 },
@@ -46,6 +79,27 @@ pub const Config = struct {
     netmask: Addr = .{ 255, 255, 255, 0 },
     resolver: Addr = .{ 1, 1, 1, 1 },
     resolver_port: u16 = 53,
+    /// IPv6 on the segment: off, the guest's IPv6 frames are dropped and it gets no router
+    /// advertisements (so no address or route beyond its link-local one).
+    ipv6: bool = true,
+    /// The /64 of the segment, and the gateway's and DNS addresses in it.
+    prefix: [8]u8 = ip6("2001:db8::")[0..8].*,
+    gateway6: Ip = ip6("2001:db8::2"),
+    dns6: Ip = ip6("2001:db8::3"),
+    /// The gateway's link-local address: the guest's default router.
+    gateway_link: Ip = ip6("fe80::2"),
+    /// Where the server must be able to connect for the guest to get IPv6 routes.
+    probe6: Ip = ip6("2606:4700:4700::1111"),
+    probe6_port: u16 = 53,
+};
+
+/// Whether the server reaches IPv6 (`Config.probe6`).
+pub const Reach6 = enum(u8) {
+    /// IPv6 is off, or not tried yet (the server isn't ready).
+    unknown,
+    probing,
+    yes,
+    no,
 };
 
 pub const max_tcp = 64;
@@ -57,16 +111,19 @@ pub const down_size = 256 << 10;
 pub const outbox_size = 1 << 20;
 /// Control frames waiting for the guest's receive buffers.
 pub const frames_size = 256 << 10;
-/// Ethernet + IPv4 + TCP/UDP headers of a full-sized frame, and its size.
+/// A full-sized frame (an MTU of 1500).
 pub const max_frame = eth.header_len + 1500;
-const tcp_payload_at = eth.header_len + ipv4.header_len + tcp.header_len;
 /// The largest UDP payload.
 pub const max_datagram = 65507;
 pub const udp_idle_ms = 60_000;
 pub const dns_idle_ms = 10_000;
 
-/// Wisp stream users: the connection's index, with this bit for UDP flows.
+/// Wisp stream users: the connection's index, with this bit for UDP flows; the IPv6 probe.
 const udp_user = 0x8000_0000;
+const probe_user = 0x4000_0000;
+
+/// Why a UDP flow's destination can't be reached.
+const Unreachable = enum { port, host, prohibited };
 
 /// What became of a Wisp message.
 pub const Feed = enum(u32) {
@@ -95,8 +152,10 @@ pub const Stats = struct {
 const TcpEntry = struct {
     conn: tcp.Conn,
     /// The destination as the guest addressed it (the DNS address for DNS over TCP).
-    addr: Addr = @splat(0),
+    addr: Ip = @splat(0),
     port: u16 = 0,
+    /// The guest's end (IPv6: one of its addresses).
+    guest: Ip = @splat(0),
     guest_port: u16 = 0,
     /// The Wisp stream while it is open (0: none, or it is closed).
     stream: u32 = 0,
@@ -105,11 +164,22 @@ const TcpEntry = struct {
 const UdpFlow = struct {
     /// 0: the slot is free.
     stream: u32 = 0,
+    guest: Ip = @splat(0),
     guest_port: u16 = 0,
-    addr: Addr = @splat(0),
+    addr: Ip = @splat(0),
     port: u16 = 0,
     last: i64 = 0,
 };
+
+/// An IP packet from the guest, of either family.
+const Packet = struct {
+    src: Ip,
+    dst: Ip,
+    payload: []const u8,
+};
+
+/// No timer.
+const never = std.math.maxInt(i64);
 
 pub const Stack = struct {
     cfg: Config,
@@ -119,6 +189,12 @@ pub const Stack = struct {
     frames: Ring,
     now: i64,
     ip_id: u16,
+    /// The identification of the next IPv6 datagram sent in fragments.
+    frag_id: u32,
+    /// When the next unsolicited router advertisement goes out (once there was one).
+    ra_at: i64,
+    reach6: Reach6,
+    probe_stream: u32,
     isn: u32,
     next_tcp: usize,
     stats: Stats,
@@ -139,6 +215,10 @@ pub const Stack = struct {
         s.frames = .{ .buf = &s.frames_buf };
         s.now = 0;
         s.ip_id = 0;
+        s.frag_id = 0;
+        s.ra_at = never;
+        s.reach6 = .unknown;
+        s.probe_stream = 0;
         s.isn = 0x1234_5678;
         s.next_tcp = 0;
         s.stats = .{};
@@ -153,6 +233,9 @@ pub const Stack = struct {
     /// The WebSocket is gone, and every stream with it: connections are reset, flows dropped.
     pub fn wispClosed(s: *Stack) void {
         s.client.reset();
+        // The next server is asked again.
+        s.reach6 = .unknown;
+        s.probe_stream = 0;
         for (&s.tcp) |*e| {
             e.stream = 0;
             e.conn.abort();
@@ -165,8 +248,11 @@ pub const Stack = struct {
         const ev = s.client.receive(bytes) catch return .failed;
         switch (ev) {
             .none, .ready, .window => {},
-            .connected => |user| if (user & udp_user == 0) s.tcp[user].conn.connected(s.now),
+            .connected => |user| if (user == probe_user) {
+                s.probed(true);
+            } else if (user & udp_user == 0) s.tcp[user].conn.connected(s.now),
             .data => |d| {
+                if (d.user == probe_user) return .accepted;
                 if (d.user & udp_user != 0) {
                     s.stats.down += d.bytes.len;
                     s.udpDown(&s.udp[d.user & ~@as(u32, udp_user)], d.bytes);
@@ -187,15 +273,18 @@ pub const Stack = struct {
                 s.stats.down += d.bytes.len;
             },
             .closed => |c| {
-                if (c.user & udp_user != 0) {
+                if (c.user == probe_user) {
+                    s.probe_stream = 0;
+                    s.probed(false);
+                } else if (c.user & udp_user != 0) {
                     const flow = &s.udp[c.user & ~@as(u32, udp_user)];
-                    const code: ?u8 = switch (c.reason) {
-                        .connection_refused => 3, // port unreachable
-                        .unreachable_host, .connect_timeout => 1, // host unreachable
-                        .blocked => 13, // administratively prohibited
+                    const why: ?Unreachable = switch (c.reason) {
+                        .connection_refused => .port,
+                        .unreachable_host, .connect_timeout => .host,
+                        .blocked => .prohibited,
                         else => null,
                     };
-                    if (code) |k| s.icmpUnreachable(flow, k);
+                    if (why) |w| s.icmpUnreachable(flow, w);
                     flow.* = .{};
                 } else {
                     const e = &s.tcp[c.user];
@@ -218,10 +307,24 @@ pub const Stack = struct {
             eth.type_ipv4 => {
                 const p = ipv4.parse(f.payload, gso) orelse return s.drop();
                 if (p.fragment or !std.mem.eql(u8, &f.src, &s.cfg.guest_mac)) return s.drop();
+                const q: Packet = .{ .src = mapped(p.src), .dst = mapped(p.dst), .payload = p.payload };
                 switch (p.proto) {
                     ipv4.proto_icmp => s.handleIcmp(p),
-                    ipv4.proto_udp => s.handleUdp(p),
-                    ipv4.proto_tcp => s.handleTcp(p),
+                    ipv4.proto_udp => s.handleUdp(q),
+                    ipv4.proto_tcp => s.handleTcp(q),
+                    else => s.drop(),
+                }
+            },
+            eth.type_ipv6 => {
+                if (!s.cfg.ipv6) return s.drop();
+                const p = ipv6.parse(f.payload, gso) orelse return s.drop();
+                if (p.fragment or !std.mem.eql(u8, &f.src, &s.cfg.guest_mac)) return s.drop();
+                if (ipv6.isIpv4Like(p.dst) or (ipv6.isIpv4Like(p.src) and p.next != ipv6.proto_icmp)) return s.drop();
+                const q: Packet = .{ .src = p.src, .dst = p.dst, .payload = p.payload };
+                switch (p.next) {
+                    ipv6.proto_icmp => s.handleIcmp6(f, p),
+                    ipv6.proto_udp => s.handleUdp(q),
+                    ipv6.proto_tcp => s.handleTcp(q),
                     else => s.drop(),
                 }
             },
@@ -259,6 +362,27 @@ pub const Stack = struct {
             const idle: i64 = if (u.port == 53) dns_idle_ms else udp_idle_ms;
             if (now - u.last >= idle and s.client.close(u.stream, .voluntary)) u.* = .{};
         }
+        if (s.cfg.ipv6 and s.reach6 == .unknown and s.client.ready()) s.probe();
+        if (s.probe_stream != 0 and s.reach6 != .probing and s.client.close(s.probe_stream, .voluntary)) s.probe_stream = 0;
+        if (now >= s.ra_at and s.reach6 == .yes) s.routerAdvertisement();
+    }
+
+    /// Asks the server for a TCP stream to `Config.probe6`.
+    fn probe(s: *Stack) void {
+        var host: [max_host]u8 = undefined;
+        const stream = s.client.connect(.tcp, hostName(&host, s.cfg.probe6), s.cfg.probe6_port, probe_user) orelse return;
+        s.probe_stream = stream;
+        s.reach6 = .probing;
+        // A server without stream confirmation (Wisp v1) can't say: assume it can.
+        if (s.client.find(stream).?.connected) s.probed(true);
+    }
+
+    /// The probe connected (the stream is closed again on the next poll), or it was refused.
+    fn probed(s: *Stack, yes: bool) void {
+        if (s.reach6 != .probing) return;
+        s.reach6 = if (yes) .yes else .no;
+        // Advertise at once: the guest may have asked already.
+        if (yes) s.routerAdvertisement();
     }
 
     /// Sends what the guest wrote, as far as the stream's window and the outbox allow.
@@ -292,9 +416,9 @@ pub const Stack = struct {
             const index = (s.next_tcp + i) % max_tcp;
             const e = &s.tcp[index];
             if (e.conn.state == .free) continue;
-            const o = e.conn.output(s.now, out[tcp_payload_at..][0..tcp.max_mss]) orelse continue;
+            const o = e.conn.output(s.now, out[tcpPayloadAt(e.addr)..max_frame]) orelse continue;
             s.next_tcp = index + 1;
-            return s.sent(s.tcpFrame(out, e.addr, e.port, e.guest_port, o));
+            return s.sent(s.tcpFrame(out, e.addr, e.port, e.guest, e.guest_port, o));
         }
         return null;
     }
@@ -305,17 +429,41 @@ pub const Stack = struct {
         return f;
     }
 
-    /// Wraps the segment `o` (payload in place at `tcp_payload_at`) into a frame from
-    /// `addr`:`port`.
-    fn tcpFrame(s: *Stack, out: []u8, addr: Addr, port: u16, guest_port: u16, o: tcp.Out) []u8 {
-        const at = eth.header_len + ipv4.header_len;
+    /// Where a frame from `addr` has its IP payload.
+    fn ipPayloadAt(addr: Ip) usize {
+        return eth.header_len + @as(usize, if (asIpv4(addr) != null) ipv4.header_len else ipv6.header_len);
+    }
+
+    /// Where a TCP segment from `addr` has its payload (the room after it is the MSS).
+    fn tcpPayloadAt(addr: Ip) usize {
+        return ipPayloadAt(addr) + tcp.header_len;
+    }
+
+    /// Wraps the segment `o` (payload in place at `tcpPayloadAt(addr)`) into a frame from
+    /// `addr`:`port` to `guest`:`guest_port`.
+    fn tcpFrame(s: *Stack, out: []u8, addr: Ip, port: u16, guest: Ip, guest_port: u16, o: tcp.Out) []u8 {
+        const at = ipPayloadAt(addr);
         const len = o.headerLen() + o.len;
         tcp.write(out[at..], port, guest_port, o);
-        const c = ~ipv4.fold(ipv4.sum(ipv4.pseudo(addr, s.cfg.guest, ipv4.proto_tcp, len), out[at..][0..len]));
-        std.mem.writeInt(u16, out[at + 16 ..][0..2], c, .big);
-        s.ipHeader(out, addr, s.cfg.guest, ipv4.proto_tcp, 0x4000, len);
-        eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
+        const sum = if (asIpv4(addr)) |a4|
+            ipv4.pseudo(a4, asIpv4(guest).?, ipv4.proto_tcp, len)
+        else
+            ipv6.pseudo(addr, guest, ipv6.proto_tcp, len);
+        std.mem.writeInt(u16, out[at + 16 ..][0..2], ~ipv4.fold(ipv4.sum(sum, out[at..][0..len])), .big);
+        s.ipFrame(out, addr, guest, ipv4.proto_tcp, len);
         return out[0 .. at + len];
+    }
+
+    /// Writes the IP and Ethernet headers for `len` bytes of `proto` from `src` to `dst`, in place
+    /// before `ipPayloadAt(src)` (IPv4: not to be fragmented).
+    fn ipFrame(s: *Stack, out: []u8, src: Ip, dst: Ip, proto: u8, len: usize) void {
+        if (asIpv4(src)) |a4| {
+            s.ipHeader(out, a4, asIpv4(dst).?, proto, 0x4000, len);
+            eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
+        } else {
+            ipv6.write(out[eth.header_len..], src, dst, proto, 64, len);
+            eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv6);
+        }
     }
 
     fn ipHeader(s: *Stack, out: []u8, src: Addr, dst: Addr, proto: u8, frag: u16, len: usize) void {
@@ -336,8 +484,21 @@ pub const Stack = struct {
         return std.mem.eql(u8, &a, &s.cfg.gateway) or std.mem.eql(u8, &a, &s.cfg.dns);
     }
 
-    /// Addresses that stay on the segment: the subnet, broadcast and multicast.
-    fn isLocal(s: *const Stack, a: Addr) bool {
+    fn isOurs6(s: *const Stack, a: Ip) bool {
+        return std.mem.eql(u8, &a, &s.cfg.gateway_link) or std.mem.eql(u8, &a, &s.cfg.gateway6) or
+            std.mem.eql(u8, &a, &s.cfg.dns6);
+    }
+
+    /// A DNS address of the gateway.
+    fn isDns(s: *const Stack, a: Ip) bool {
+        return std.mem.eql(u8, &a, &mapped(s.cfg.dns)) or std.mem.eql(u8, &a, &s.cfg.dns6);
+    }
+
+    /// Addresses that stay on the segment: the subnet, broadcast and multicast; for IPv6 also
+    /// link-local ones and the special ones.
+    fn isLocal(s: *const Stack, ip: Ip) bool {
+        const a = asIpv4(ip) orelse return ipv6.isMulticast(ip) or ipv6.isLinkLocal(ip) or
+            ipv6.isIpv4Like(ip) or std.mem.eql(u8, ip[0..8], &s.cfg.prefix);
         if (a[0] >= 224) return true;
         for (a, s.cfg.guest, s.cfg.netmask) |x, g, m| {
             if (x & m != g & m) return false;
@@ -377,58 +538,134 @@ pub const Stack = struct {
         s.queue(out[0 .. at + m.len]);
     }
 
-    /// An ICMP destination unreachable (`code`) for the flow's datagrams, from its destination:
-    /// it quotes an IP and UDP header like theirs, which is what the guest matches it by.
-    fn icmpUnreachable(s: *Stack, flow: *const UdpFlow, code: u8) void {
-        const at = eth.header_len + ipv4.header_len;
-        const len = 8 + ipv4.header_len + udp.header_len;
+    /// ICMPv6 from the guest: Neighbor Discovery and echo requests for the gateway's addresses.
+    /// (Checksums aren't checked, as for UDP.)
+    fn handleIcmp6(s: *Stack, f: eth.Frame, p: ipv6.Packet) void {
+        const m = p.payload;
+        if (m.len < 8) return s.drop();
+        switch (m[0]) {
+            ndp.type_router_solicitation => {
+                if (p.hop_limit != ndp.hop_limit) return s.drop();
+                if (s.reach6 == .yes) s.routerAdvertisement();
+            },
+            ndp.type_neighbor_solicitation => {
+                if (p.hop_limit != ndp.hop_limit) return s.drop();
+                const target = ndp.solicitedTarget(m) orelse return s.drop();
+                if (!s.isOurs6(target)) return;
+                // From the unspecified address: duplicate address detection, answered to all.
+                const dad = std.mem.eql(u8, &p.src, &ipv6.unspecified);
+                const dst = if (dad) ipv6.all_nodes else p.src;
+                const na = s.scratch[eth.header_len + ipv6.header_len ..][0..ndp.na_len];
+                ndp.writeNa(na, target, s.cfg.gateway_mac, !dad);
+                s.icmp6Frame(target, dst, if (dad) ipv6.multicastMac(dst) else f.src, ndp.hop_limit, na.len);
+            },
+            ndp.type_echo_request => {
+                if (!s.isOurs6(p.dst) or eth.header_len + ipv6.header_len + m.len > max_frame) return s.drop();
+                const reply = s.scratch[eth.header_len + ipv6.header_len ..][0..m.len];
+                @memcpy(reply, m);
+                reply[0] = ndp.type_echo_reply;
+                s.icmp6Frame(p.dst, p.src, f.src, 64, m.len);
+            },
+            // Multicast listener reports, the guest's own advertisements: nothing to do.
+            else => s.drop(),
+        }
+    }
+
+    /// Advertises the gateway as the router, to every node; the next one in 10 minutes.
+    fn routerAdvertisement(s: *Stack) void {
+        s.ra_at = s.now + ndp.ra_interval_ms;
+        const ra = s.scratch[eth.header_len + ipv6.header_len ..][0..ndp.ra_len];
+        ndp.writeRa(ra, .{ .mac = s.cfg.gateway_mac, .prefix = s.cfg.prefix, .dns = s.cfg.dns6 });
+        s.icmp6Frame(s.cfg.gateway_link, ipv6.all_nodes, ipv6.multicastMac(ipv6.all_nodes), ndp.hop_limit, ra.len);
+    }
+
+    /// Queues the ICMPv6 message of `len` bytes in place in `scratch`, from `src` to `dst` (at
+    /// `mac`), with its checksum.
+    fn icmp6Frame(s: *Stack, src: Ip, dst: Ip, mac: eth.Mac, hop_limit: u8, len: usize) void {
         const out = &s.scratch;
-        const m = out[at..][0..len];
-        @memset(m[0..8], 0);
-        m[0] = 3;
-        m[1] = code;
-        ipv4.write(m[8..], s.cfg.guest, flow.addr, ipv4.proto_udp, 0, 0x4000, udp.header_len);
-        std.mem.writeInt(u16, m[28..30], flow.guest_port, .big);
-        std.mem.writeInt(u16, m[30..32], flow.port, .big);
-        std.mem.writeInt(u16, m[32..34], udp.header_len, .big);
-        std.mem.writeInt(u16, m[34..36], 0, .big);
-        std.mem.writeInt(u16, m[2..4], ~ipv4.fold(ipv4.sum(0, m)), .big);
-        s.ipHeader(out, flow.addr, s.cfg.guest, ipv4.proto_icmp, 0, len);
-        eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
+        const at = eth.header_len + ipv6.header_len;
+        ndp.seal(out[at..][0..len], src, dst);
+        ipv6.write(out[eth.header_len..], src, dst, ipv6.proto_icmp, hop_limit, len);
+        eth.write(out, mac, s.cfg.gateway_mac, eth.type_ipv6);
         s.queue(out[0 .. at + len]);
     }
 
-    fn handleUdp(s: *Stack, p: ipv4.Packet) void {
+    /// An ICMP destination unreachable for the flow's datagrams, from its destination: it quotes
+    /// an IP and UDP header like theirs, which is what the guest matches it by.
+    fn icmpUnreachable(s: *Stack, flow: *const UdpFlow, why: Unreachable) void {
+        const out = &s.scratch;
+        const at = ipPayloadAt(flow.addr);
+        const m = out[at..];
+        @memset(m[0..8], 0);
+        var ports = m[8..];
+        if (asIpv4(flow.addr)) |a4| {
+            m[0] = 3;
+            m[1] = switch (why) {
+                .port => 3,
+                .host => 1,
+                .prohibited => 13,
+            };
+            ipv4.write(m[8..], asIpv4(flow.guest).?, a4, ipv4.proto_udp, 0, 0x4000, udp.header_len);
+            ports = m[8 + ipv4.header_len ..];
+        } else {
+            m[0] = ndp.type_unreachable;
+            m[1] = switch (why) {
+                .port => ndp.code_port_unreachable,
+                .host => ndp.code_address_unreachable,
+                .prohibited => ndp.code_prohibited,
+            };
+            ipv6.write(m[8..], flow.guest, flow.addr, ipv6.proto_udp, 64, udp.header_len);
+            ports = m[8 + ipv6.header_len ..];
+        }
+        std.mem.writeInt(u16, ports[0..2], flow.guest_port, .big);
+        std.mem.writeInt(u16, ports[2..4], flow.port, .big);
+        std.mem.writeInt(u16, ports[4..6], udp.header_len, .big);
+        std.mem.writeInt(u16, ports[6..8], 0, .big);
+        const len = @intFromPtr(ports.ptr) + udp.header_len - @intFromPtr(m.ptr);
+        if (asIpv4(flow.addr)) |a4| {
+            std.mem.writeInt(u16, m[2..4], ~ipv4.fold(ipv4.sum(0, m[0..len])), .big);
+            s.ipHeader(out, a4, asIpv4(flow.guest).?, ipv4.proto_icmp, 0, len);
+            eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
+        } else {
+            ndp.seal(m[0..len], flow.addr, flow.guest);
+            s.ipFrame(out, flow.addr, flow.guest, ipv6.proto_icmp, len);
+        }
+        s.queue(out[0 .. at + len]);
+    }
+
+    fn handleUdp(s: *Stack, p: Packet) void {
         const d = udp.parse(p.payload) orelse return s.drop();
-        if (d.dst_port == dhcp.server_port) return s.handleDhcp(d);
+        if (asIpv4(p.dst) != null and d.dst_port == dhcp.server_port) return s.handleDhcp(d);
         var dst = p.dst;
         var port = d.dst_port;
-        if (std.mem.eql(u8, &p.dst, &s.cfg.dns) and d.dst_port == 53) {
-            dst = s.cfg.resolver;
+        if (s.isDns(p.dst) and d.dst_port == 53) {
+            dst = mapped(s.cfg.resolver);
             port = s.cfg.resolver_port;
-        } else if (s.isLocal(p.dst) or std.mem.eql(u8, &p.dst, &ipv4.broadcast)) {
+        } else if (s.isLocal(p.dst) or std.mem.eql(u8, &p.dst, &mapped(ipv4.broadcast))) {
             return s.drop();
         }
-        const flow = s.findFlow(d.src_port, p.dst, d.dst_port) orelse s.openFlow(d.src_port, p.dst, d.dst_port, dst, port) orelse return s.drop();
+        const flow = s.findFlow(p.src, d.src_port, p.dst, d.dst_port) orelse
+            s.openFlow(p.src, d.src_port, p.dst, d.dst_port, dst, port) orelse return s.drop();
         flow.last = s.now;
         if (!s.client.send(flow.stream, &.{d.payload})) return s.drop();
         s.stats.up += d.payload.len;
     }
 
-    fn findFlow(s: *Stack, guest_port: u16, addr: Addr, port: u16) ?*UdpFlow {
+    fn findFlow(s: *Stack, guest: Ip, guest_port: u16, addr: Ip, port: u16) ?*UdpFlow {
         for (&s.udp) |*u| {
-            if (u.stream != 0 and u.guest_port == guest_port and u.port == port and std.mem.eql(u8, &u.addr, &addr)) return u;
+            if (u.stream != 0 and u.guest_port == guest_port and u.port == port and
+                std.mem.eql(u8, &u.addr, &addr) and std.mem.eql(u8, &u.guest, &guest)) return u;
         }
         return null;
     }
 
-    fn openFlow(s: *Stack, guest_port: u16, addr: Addr, port: u16, remote: Addr, remote_port: u16) ?*UdpFlow {
+    fn openFlow(s: *Stack, guest: Ip, guest_port: u16, addr: Ip, port: u16, remote: Ip, remote_port: u16) ?*UdpFlow {
         const index = for (s.udp, 0..) |u, i| {
             if (u.stream == 0) break i;
         } else return null;
-        var host: [16]u8 = undefined;
+        var host: [max_host]u8 = undefined;
         const stream = s.client.connect(.udp, hostName(&host, remote), remote_port, udp_user | @as(u32, @intCast(index))) orelse return null;
-        s.udp[index] = .{ .stream = stream, .guest_port = guest_port, .addr = addr, .port = port, .last = s.now };
+        s.udp[index] = .{ .stream = stream, .guest = guest, .guest_port = guest_port, .addr = addr, .port = port, .last = s.now };
         s.stats.udp_opened += 1;
         return &s.udp[index];
     }
@@ -439,8 +676,40 @@ pub const Stack = struct {
         flow.last = s.now;
         const total = udp.header_len + payload.len;
         @memcpy(s.datagram[udp.header_len..][0..payload.len], payload);
-        udp.write(&s.datagram, flow.addr, s.cfg.guest, flow.port, flow.guest_port, payload.len);
-        s.sendIp(flow.addr, ipv4.proto_udp, s.datagram[0..total]);
+        if (asIpv4(flow.addr)) |a4| {
+            udp.write(&s.datagram, a4, asIpv4(flow.guest).?, flow.port, flow.guest_port, payload.len);
+            s.sendIp(a4, ipv4.proto_udp, s.datagram[0..total]);
+        } else {
+            const sum = ipv6.pseudo(flow.addr, flow.guest, ipv6.proto_udp, total);
+            udp.writeWithPseudo(&s.datagram, sum, flow.port, flow.guest_port, payload.len);
+            s.sendIp6(flow.addr, flow.guest, ipv6.proto_udp, s.datagram[0..total]);
+        }
+    }
+
+    /// Queues an IPv6 packet to the guest; larger than the MTU, it goes in fragments of at
+    /// most 1448 bytes.
+    fn sendIp6(s: *Stack, src: Ip, dst: Ip, proto: u8, payload: []const u8) void {
+        const out = &s.scratch;
+        const at = eth.header_len + ipv6.header_len;
+        eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv6);
+        if (at + payload.len <= max_frame) {
+            ipv6.write(out[eth.header_len..], src, dst, proto, 64, payload.len);
+            @memcpy(out[at..][0..payload.len], payload);
+            return s.queue(out[0 .. at + payload.len]);
+        }
+        const max = (max_frame - at - ipv6.frag_header_len) / 8 * 8;
+        const id = s.frag_id;
+        s.frag_id +%= 1;
+        var off: usize = 0;
+        while (off < payload.len) {
+            const n = @min(payload.len - off, max);
+            const more = off + n < payload.len;
+            ipv6.write(out[eth.header_len..], src, dst, 44, 64, ipv6.frag_header_len + n);
+            ipv6.writeFragment(out[at..], proto, off, more, id);
+            @memcpy(out[at + ipv6.frag_header_len ..][0..n], payload[off..][0..n]);
+            s.queue(out[0 .. at + ipv6.frag_header_len + n]);
+            off += n;
+        }
     }
 
     /// Queues an IP packet to the guest, cut into fragments of at most 1480 bytes if needed.
@@ -478,10 +747,10 @@ pub const Stack = struct {
         s.queue(out[0 .. at + udp.header_len + r.len]);
     }
 
-    fn handleTcp(s: *Stack, p: ipv4.Packet) void {
+    fn handleTcp(s: *Stack, p: Packet) void {
         const t = tcp.parse(p.payload) orelse return s.drop();
         const seg = t.seg;
-        const e = s.findTcp(t.src_port, p.dst, t.dst_port) orelse return s.newTcp(p, t);
+        const e = s.findTcp(p.src, t.src_port, p.dst, t.dst_port) orelse return s.newTcp(p, t);
         const c = &e.conn;
         if (seg.flags & tcp.syn != 0 and seg.flags & tcp.ack == 0 and c.state != .connecting and c.state != .syn_received) {
             // The guest reuses the port pair: the old connection is over.
@@ -495,22 +764,23 @@ pub const Stack = struct {
         s.flushUp(e);
     }
 
-    fn findTcp(s: *Stack, guest_port: u16, addr: Addr, port: u16) ?*TcpEntry {
+    fn findTcp(s: *Stack, guest: Ip, guest_port: u16, addr: Ip, port: u16) ?*TcpEntry {
         for (&s.tcp) |*e| {
-            if (e.conn.state != .free and e.guest_port == guest_port and e.port == port and std.mem.eql(u8, &e.addr, &addr)) return e;
+            if (e.conn.state != .free and e.guest_port == guest_port and e.port == port and
+                std.mem.eql(u8, &e.addr, &addr) and std.mem.eql(u8, &e.guest, &guest)) return e;
         }
         return null;
     }
 
     /// A segment for no connection: a SYN opens one; anything else but an RST gets an RST.
-    fn newTcp(s: *Stack, p: ipv4.Packet, t: tcp.Parsed) void {
+    fn newTcp(s: *Stack, p: Packet, t: tcp.Parsed) void {
         const seg = t.seg;
         if (seg.flags & tcp.rst != 0) return;
         if (seg.flags & tcp.syn == 0 or seg.flags & tcp.ack != 0) return s.reset(p, t);
         var remote = p.dst;
         var remote_port = t.dst_port;
-        if (std.mem.eql(u8, &p.dst, &s.cfg.dns) and t.dst_port == 53) {
-            remote = s.cfg.resolver;
+        if (s.isDns(p.dst) and t.dst_port == 53) {
+            remote = mapped(s.cfg.resolver);
             remote_port = s.cfg.resolver_port;
         } else if (s.isLocal(p.dst)) {
             return s.reset(p, t);
@@ -519,21 +789,22 @@ pub const Stack = struct {
         const index = for (s.tcp, 0..) |e, i| {
             if (e.conn.state == .free) break i;
         } else return s.reset(p, t);
-        var host: [16]u8 = undefined;
+        var host: [max_host]u8 = undefined;
         const stream = s.client.connect(.tcp, hostName(&host, remote), remote_port, @intCast(index)) orelse return s.reset(p, t);
         const e = &s.tcp[index];
         e.addr = p.dst;
         e.port = t.dst_port;
+        e.guest = p.src;
         e.guest_port = t.src_port;
         e.stream = stream;
         s.isn = s.isn *% 1_103_515_245 +% 12_345 +% @as(u32, @truncate(@as(u64, @bitCast(s.now))));
-        e.conn.open(s.now, seg, s.isn);
+        e.conn.open(s.now, seg, s.isn, @intCast(max_frame - tcpPayloadAt(p.dst)));
         if (s.client.find(stream).?.connected) e.conn.connected(s.now);
         s.stats.tcp_opened += 1;
     }
 
     /// Answers a segment with an RST (RFC 9293 3.10.7.1).
-    fn reset(s: *Stack, p: ipv4.Packet, t: tcp.Parsed) void {
+    fn reset(s: *Stack, p: Packet, t: tcp.Parsed) void {
         const seg = t.seg;
         var len: u32 = @intCast(seg.data.len);
         if (seg.flags & tcp.syn != 0) len += 1;
@@ -542,7 +813,7 @@ pub const Stack = struct {
             .{ .seq = seg.ack, .ack = 0, .flags = tcp.rst, .wnd = 0 }
         else
             .{ .seq = 0, .ack = seg.seq +% len, .flags = tcp.rst | tcp.ack, .wnd = 0 };
-        s.queue(s.tcpFrame(&s.scratch, p.dst, t.dst_port, t.src_port, o));
+        s.queue(s.tcpFrame(&s.scratch, p.dst, t.dst_port, p.src, t.src_port, o));
     }
 
     /// Live connections and flows.
@@ -559,7 +830,11 @@ pub const Stack = struct {
     }
 };
 
-/// The dotted-quad form of `a`, for a CONNECT.
-fn hostName(buf: *[16]u8, a: Addr) []const u8 {
-    return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch unreachable;
+const max_host = 46;
+
+/// `a` as text for a CONNECT: dotted quad, or the IPv6 literal (no brackets).
+fn hostName(buf: *[max_host]u8, ip: Ip) []const u8 {
+    if (asIpv4(ip)) |a| return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch unreachable;
+    const u: std.Io.net.Ip6Address.Unresolved = .{ .bytes = ip, .interface_name = null };
+    return std.fmt.bufPrint(buf, "{f}", .{u}) catch unreachable;
 }

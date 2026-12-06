@@ -253,9 +253,20 @@ the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection a
 guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go to `&dns=<ip[:port]>`
 (default 1.1.1.1:53) through the server. The fragment stays in the browser (it isn't sent to the
 page's server). The page reconnects when the WebSocket closes (the guest's connections are reset);
-the status line and the console say how it's going. IPv4 only; no ICMP beyond the gateway, no
-inbound connections. The server decides where the guest may go (`wasm-vm wisp` alone lists its
-options: by default no private or loopback addresses).
+the status line and the console say how it's going. No ICMP beyond the gateway, no inbound
+connections. The server decides where the guest may go (`wasm-vm wisp` alone lists its options: by
+default no private or loopback addresses).
+
+IPv6 too, when the server has it: the gateway's router advertisements give the guest an address
+in 2001:db8::/64 (SLAAC; a documentation prefix, but global, so programs prefer IPv6 to the
+destinations that have it, as on a real network), the default route via fe80::2 (also 2001:db8::2)
+and the DNS server 2001:db8::3 (RDNSS; its requests go to the same `dns=`). The gateway answers
+Neighbor Discovery and ping on these addresses; IPv6 TCP and UDP become Wisp streams to the IPv6
+address, which the server connects to over its own IPv6. Whether it can is tried when the page
+connects (a TCP connection to Cloudflare's DNS, [2606:4700:4700::1111]:53, opened and closed
+again): if it can't (no IPv6 route, as in Docker's default network, or `--deny ::/0`), there are
+no router advertisements and the guest stays IPv4 only, as programs that try just the first
+address of a name (busybox `wget`) would fail otherwise. `&ipv6=0` turns IPv6 off for the guest.
 
 Or give the guest a network without any server: with `#net=fetch` the page itself is the far end
 of the guest's network, and HTTP and HTTPS go out through the browser's `fetch()`:
@@ -278,7 +289,8 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   the Host header's (or the TLS name's) with the port the guest connected to.
 - Any other TCP port is refused at once (the guest's connect gets "connection refused"), and so is
   UDP to any other port (an ICMP port unreachable, so e.g. `dig` says "connection refused" instead
-  of waiting). No ICMP beyond the gateway, no inbound connections, IPv4 only.
+  of waiting). No ICMP beyond the gateway, no inbound connections, IPv4 only (no router
+  advertisements: the guest has just its link-local IPv6 address, and the names no AAAA records).
 - HTTPS: the TLS connection ends in the page, in `fetchnet.wasm` (Zig and std.crypto, no
   third-party code). TLS 1.3 when the client offers it: TLS_CHACHA20_POLY1305_SHA256 or
   TLS_AES_128_GCM_SHA256, x25519 or secp256r1 (with a HelloRetryRequest if the client sent a share
@@ -471,8 +483,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   `#net=fetch` the log also has the CA the recording gave the guest)
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `?rtc=<seconds>|now`: the RTC's time at boot (default: now; 2026-01-01 in check mode)
-- `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>`: the guest's network through a
-  Wisp server (above); without it (or `#net=fetch`) the guest has no network card
+- `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>&ipv6=0`: the guest's network through
+  a Wisp server (above); without it (or `#net=fetch`) the guest has no network card. IPv4 and,
+  if the server reaches it, IPv6; `ipv6=0` keeps the guest IPv4 only
 - `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
   (above); `ports` are the TCP ports that take HTTP or TLS (default 80,443,8080,8443)
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
@@ -564,6 +577,9 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
   and `--allow-only` change that, `--origin https://<owner>.github.io` accepts only that page,
   and `--max-conns`, `--max-streams` and `--rate` limit the use (`wasm-vm wisp` lists them all).
 - `GET /healthz` answers 200 without a token: the platform's health check.
+- IPv6: the guests get it only if the server can connect over IPv6 (above). Docker's default
+  network has no IPv6, so there they stay IPv4 only; with a network that has it (`docker network
+  create --ipv6`, or `--network host`) they get IPv6 too. `--deny ::/0` turns it off for them.
 - It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
   which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
   The exception is your own machine: the site on Pages may open `ws://127.0.0.1:8080/` (e.g. the
