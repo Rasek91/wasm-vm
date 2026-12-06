@@ -32,7 +32,8 @@ export function fetchOptions(params) {
   if (ports.length === 0 || ports.some((p) => !(Number.isInteger(p) && p > 0 && p < 65536 && p !== 53))) {
     throw new Error(`#ports= must list TCP ports (1-65535, not 53), not ${params.get('ports')}`);
   }
-  return { mode: 'fetch', ports, resolver: '10.0.2.3', resolverPort: 53 };
+  if (params.has('ipv6')) throw new Error('#ipv6= is for #wisp=: the fetch network is IPv4 only');
+  return { mode: 'fetch', ports, resolver: '10.0.2.3', resolverPort: 53, ipv6: false };
 }
 
 // fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine

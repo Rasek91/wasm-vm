@@ -49,7 +49,9 @@ export function netOptions(hash) {
   if (octets.length !== 4 || octets.some((o) => !(o >= 0 && o <= 255 && o % 1 === 0)) || !(Number(port) > 0 && Number(port) < 65536)) {
     throw new Error(`#dns= must be an IPv4 address and optionally a port, not ${params.get('dns')}`);
   }
-  return { mode: 'wisp', url, token: params.get('token'), resolver: ip, resolverPort: Number(port) };
+  const ipv6 = params.get('ipv6') ?? '1';
+  if (ipv6 !== '0' && ipv6 !== '1') throw new Error(`#ipv6= is 1 (the default) or 0, not ${ipv6}`);
+  return { mode: 'wisp', url, token: params.get('token'), resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1' };
 }
 
 // The WebSocket on the main thread. `deliver(message)` posts to vCPU 0's worker; `onStatus(state)`
@@ -151,12 +153,12 @@ export class WispSocket {
 // `credit` (the fetch network), the DATA bytes the engine took are reported back after each poll
 // ('net-credit'): the page's end has flow control towards the engine, a Wisp server has none.
 export class NetHost {
-  constructor(vm, { resolver, resolverPort, credit = false }, post) {
+  constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false }, post) {
     Object.assign(this, { vm, post });
     this.held = new Map(); // stream id -> [message, ...]
     this.heldCount = 0;
     this.credit = credit ? new Map() : null; // stream id -> bytes taken since the last report
-    vm.attachNet(resolver, resolverPort);
+    vm.attachNet(resolver, resolverPort, ipv6);
   }
 
   took(id, bytes) {

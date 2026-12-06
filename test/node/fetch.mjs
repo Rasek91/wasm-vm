@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import { appendCpio, caCpio, FetchBackend, fetchOptions } from '../../web/fetchnet.js';
+import { netOptions } from '../../web/net.js';
 
 const out = process.argv[2] ?? 'zig-out';
 const module = new WebAssembly.Module(readFileSync(join(out, 'web/fetchnet.wasm')));
@@ -448,6 +449,12 @@ test('options, and the CA as a cpio archive after an initramfs', () => {
   assert.deepEqual(fetchOptions(new URLSearchParams('net=fetch')).ports, [80, 443, 8080, 8443]);
   assert.deepEqual(fetchOptions(new URLSearchParams('net=fetch&ports=80,9000')).ports, [80, 9000]);
   assert.throws(() => fetchOptions(new URLSearchParams('net=fetch&ports=53')));
+  // IPv6: on for a Wisp server unless ipv6=0; the fetch network is IPv4 only.
+  assert.equal(fetchOptions(new URLSearchParams('net=fetch')).ipv6, false);
+  assert.throws(() => fetchOptions(new URLSearchParams('net=fetch&ipv6=1')));
+  assert.equal(netOptions('#wisp=ws://x/').ipv6, true);
+  assert.equal(netOptions('#wisp=ws://x/&ipv6=0').ipv6, false);
+  assert.throws(() => netOptions('#wisp=ws://x/&ipv6=no'));
   const pem = '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n';
   const cpio = caCpio(pem);
   assert.equal(cpio.length % 4, 0);

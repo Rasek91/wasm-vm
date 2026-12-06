@@ -7,6 +7,8 @@ const frame = wisp.frame;
 const nat = @import("nat.zig");
 const eth = @import("eth.zig");
 const ipv4 = @import("ipv4.zig");
+const ipv6 = @import("ipv6.zig");
+const ndp = @import("ndp.zig");
 const arp = @import("arp.zig");
 const udp = @import("udp.zig");
 const dhcp = @import("dhcp.zig");
@@ -19,6 +21,17 @@ const gateway: Addr = .{ 10, 0, 2, 2 };
 const dns: Addr = .{ 10, 0, 2, 3 };
 const guest: Addr = .{ 10, 0, 2, 15 };
 const remote: Addr = .{ 93, 184, 215, 14 };
+
+fn ip6(comptime text: []const u8) ipv6.Addr {
+    return comptime (std.Io.net.Ip6Address.parse(text, 0) catch unreachable).bytes;
+}
+
+const guest6 = ip6("2001:db8::5054:ff:fe12:3456");
+const guest_link = ip6("fe80::5054:ff:fe12:3456");
+const gateway6 = ip6("2001:db8::2");
+const gateway_link = ip6("fe80::2");
+const dns6 = ip6("2001:db8::3");
+const remote6 = ip6("2606:2800:21f:cb07:6820:80da:af6b:8b2c");
 
 /// A frame the guest got, parsed.
 const Got = struct {
@@ -43,6 +56,29 @@ const Got = struct {
     fn udpOf(g: *const Got) udp.Datagram {
         return udp.parse(g.ipOf().payload).?;
     }
+
+    fn ip6Of(g: *const Got) ipv6.Packet {
+        const f = g.ethOf();
+        std.debug.assert(f.ethertype == eth.type_ipv6);
+        return ipv6.parse(f.payload, false).?;
+    }
+
+    /// The IPv6 packet's payload, its checksum checked.
+    fn upper6(g: *const Got) []const u8 {
+        const p = g.ip6Of();
+        std.debug.assert(ipv4.fold(ipv4.sum(ipv6.pseudo(p.src, p.dst, p.next, p.payload.len), p.payload)) == 0xffff);
+        return p.payload;
+    }
+
+    fn tcp6Of(g: *const Got) tcp.Parsed {
+        std.debug.assert(g.ip6Of().next == ipv6.proto_tcp);
+        return tcp.parse(g.upper6()).?;
+    }
+
+    fn udp6Of(g: *const Got) udp.Datagram {
+        std.debug.assert(g.ip6Of().next == ipv6.proto_udp);
+        return udp.parse(g.upper6()).?;
+    }
 };
 
 const T = struct {
@@ -55,11 +91,36 @@ const T = struct {
     /// Copies of the packets the client sent.
     arena: std.heap.ArenaAllocator,
 
+    /// A stack without IPv6 (whose probe would show up among the streams).
     fn create() !*T {
+        return createWith(.{ .ipv6 = false });
+    }
+
+    fn createWith(cfg: nat.Config) !*T {
         const t = try testing.allocator.create(T);
         t.* = .{ .s = undefined, .arena = .init(testing.allocator) };
-        t.s.init(.{});
+        t.s.init(cfg);
         return t;
+    }
+
+    /// With IPv6: connects to Wisp, and the server reaches the probe (`reach`) or refuses it.
+    fn connect6(t: *T, reach: bool) !void {
+        try t.connect(128);
+        const opened = try t.sent();
+        try testing.expectEqual(1, opened.len);
+        try testing.expectEqualStrings("2606:4700:4700::1111", opened[0].payload.connect.hostname);
+        try testing.expectEqual(53, opened[0].payload.connect.port);
+        try testing.expectEqual(nat.Reach6.probing, t.s.reach6);
+        const reply: frame.Packet = if (reach)
+            .{ .stream_id = opened[0].stream_id, .payload = .{ .@"continue" = 128 } }
+        else
+            .{ .stream_id = opened[0].stream_id, .payload = .{ .close = .unreachable_host } };
+        try testing.expectEqual(.accepted, t.server(reply));
+        try testing.expectEqual(if (reach) nat.Reach6.yes else nat.Reach6.no, t.s.reach6);
+        // The probe's stream is closed again.
+        const closed = try t.sent();
+        try testing.expectEqual(@intFromBool(reach), closed.len);
+        if (reach) try testing.expectEqual(opened[0].stream_id, closed[0].stream_id);
     }
 
     fn destroy(t: *T) void {
@@ -133,6 +194,41 @@ const T = struct {
         const at = eth.header_len + ipv4.header_len;
         tcp.write(t.buf[at..], src_port, dst_port, .{ .seq = seq, .ack = 0, .flags = tcp.syn, .wnd = 0xffff, .syn_options = .{ .mss = 1460, .wscale = 7 } });
         t.s.guestFrame(t.guestIp(dst, ipv4.proto_tcp, tcp.syn_header_len), false);
+    }
+
+    fn guestIp6(t: *T, src: ipv6.Addr, dst: ipv6.Addr, next: u8, hop_limit: u8, payload_len: usize) []u8 {
+        const at = eth.header_len + ipv6.header_len;
+        eth.write(&t.buf, .{ 0x52, 0x55, 0x0a, 0, 2, 2 }, guest_mac, eth.type_ipv6);
+        ipv6.write(t.buf[eth.header_len..], src, dst, next, hop_limit, payload_len);
+        return t.buf[0 .. at + payload_len];
+    }
+
+    fn guestIcmp6(t: *T, src: ipv6.Addr, dst: ipv6.Addr, msg: []const u8) void {
+        const at = eth.header_len + ipv6.header_len;
+        @memcpy(t.buf[at..][0..msg.len], msg);
+        ndp.seal(t.buf[at..][0..msg.len], src, dst);
+        t.s.guestFrame(t.guestIp6(src, dst, ipv6.proto_icmp, 255, msg.len), false);
+    }
+
+    fn guestUdp6(t: *T, src_port: u16, dst: ipv6.Addr, dst_port: u16, payload: []const u8) void {
+        const at = eth.header_len + ipv6.header_len;
+        @memcpy(t.buf[at + udp.header_len ..][0..payload.len], payload);
+        const n = udp.header_len + payload.len;
+        udp.writeWithPseudo(t.buf[at..], ipv6.pseudo(guest6, dst, ipv6.proto_udp, n), src_port, dst_port, payload.len);
+        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_udp, 64, n), false);
+    }
+
+    fn guestTcp6(t: *T, src_port: u16, dst: ipv6.Addr, dst_port: u16, seq: u32, ack_: u32, flags: u8, data: []const u8) void {
+        const at = eth.header_len + ipv6.header_len;
+        @memcpy(t.buf[at + tcp.header_len ..][0..data.len], data);
+        tcp.write(t.buf[at..], src_port, dst_port, .{ .seq = seq, .ack = ack_, .flags = flags, .wnd = 0xffff });
+        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_tcp, 64, tcp.header_len + data.len), false);
+    }
+
+    fn guestSyn6(t: *T, src_port: u16, dst: ipv6.Addr, dst_port: u16, seq: u32) void {
+        const at = eth.header_len + ipv6.header_len;
+        tcp.write(t.buf[at..], src_port, dst_port, .{ .seq = seq, .ack = 0, .flags = tcp.syn, .wnd = 0xffff, .syn_options = .{ .mss = 1440, .wscale = 7 } });
+        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_tcp, 64, tcp.syn_header_len), false);
     }
 
     /// Takes every frame the stack has for the guest.
@@ -498,4 +594,213 @@ test "NAT: each connection its own stream; DNS over TCP goes to the resolver" {
     try testing.expectEqual(53, got[1].tcpOf().src_port);
     // A protocol error from the server.
     try testing.expectEqual(.failed, t.s.wispInput("\x02\x01"));
+}
+
+test "IPv6: no router advertisements while the server can't reach IPv6" {
+    const t = try T.createWith(.{});
+    defer t.destroy();
+    const rs = [_]u8{ ndp.type_router_solicitation, 0, 0, 0, 0, 0, 0, 0 };
+    // Not connected yet: no answer.
+    t.guestIcmp6(guest_link, ip6("ff02::2"), &rs);
+    t.now = 3_600_000;
+    try testing.expectEqual(0, t.receive().len);
+    try t.connect6(false);
+    t.guestIcmp6(guest_link, ip6("ff02::2"), &rs);
+    t.now += 3_600_000;
+    try testing.expectEqual(0, t.receive().len);
+    // The gateway still answers on the link.
+    const ping = [_]u8{ ndp.type_echo_request, 0, 0, 0, 0x12, 0x34, 0, 1 };
+    t.guestIcmp6(guest_link, gateway_link, &ping);
+    try testing.expectEqual(1, t.receive().len);
+    // Another server is asked again.
+    t.s.wispClosed();
+    try t.connect6(true);
+    try testing.expectEqual(ndp.type_router_advertisement, t.receive()[0].upper6()[0]);
+}
+
+test "IPv6: router advertisements, neighbor discovery, ping" {
+    const t = try T.createWith(.{});
+    defer t.destroy();
+    // The server reaches IPv6: an advertisement at once, unasked.
+    try t.connect6(true);
+    t.now = 1000;
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(ndp.type_router_advertisement, got[0].upper6()[0]);
+
+    // A router solicitation gets an advertisement to all nodes: the prefix, the DNS address.
+    t.guestIcmp6(guest_link, ip6("ff02::2"), &.{ ndp.type_router_solicitation, 0, 0, 0, 0, 0, 0, 0 });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(eth.Mac{ 0x33, 0x33, 0, 0, 0, 1 }, got[0].ethOf().dst);
+    var p = got[0].ip6Of();
+    try testing.expectEqual(gateway_link, p.src);
+    try testing.expectEqual(ipv6.all_nodes, p.dst);
+    try testing.expectEqual(255, p.hop_limit);
+    const ra = got[0].upper6();
+    try testing.expectEqual(ndp.type_router_advertisement, ra[0]);
+    try testing.expectEqual(ndp.router_lifetime_s, std.mem.readInt(u16, ra[6..8], .big));
+    try testing.expectEqualSlices(u8, gateway6[0..8], ra[16 + 8 + 8 + 16 ..][0..8]);
+    try testing.expectEqualSlices(u8, &dns6, ra[ra.len - 16 ..]);
+    try testing.expectEqualSlices(u8, &t.s.cfg.gateway_mac, ra[18..24]);
+    // And again every 10 minutes.
+    t.now += ndp.ra_interval_ms - 1;
+    try testing.expectEqual(0, t.receive().len);
+    t.now += 1;
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(ndp.type_router_advertisement, got[0].upper6()[0]);
+
+    // Who has fe80::2, 2001:db8::3? The gateway (solicited, router, override). The guest's own
+    // address (duplicate address detection) and other addresses: nobody.
+    var ns: [32]u8 = @splat(0);
+    ns[0] = ndp.type_neighbor_solicitation;
+    for ([_]ipv6.Addr{ gateway_link, dns6, guest6, ip6("2001:db8::99") }) |target| {
+        ns[8..24].* = target;
+        t.guestIcmp6(guest_link, target, &ns);
+    }
+    ns[8..24].* = guest6;
+    t.guestIcmp6(ipv6.unspecified, ip6("ff02::1:ff12:3456"), &ns);
+    got = t.receive();
+    try testing.expectEqual(2, got.len);
+    for (got, [_]ipv6.Addr{ gateway_link, dns6 }) |*g, target| {
+        try testing.expectEqual(guest_mac, g.ethOf().dst);
+        p = g.ip6Of();
+        try testing.expectEqual(target, p.src);
+        try testing.expectEqual(guest_link, p.dst);
+        try testing.expectEqual(255, p.hop_limit);
+        const na = g.upper6();
+        try testing.expectEqual(ndp.type_neighbor_advertisement, na[0]);
+        try testing.expectEqual(0xe0, na[4]);
+        try testing.expectEqualSlices(u8, &target, na[8..24]);
+        try testing.expectEqualSlices(u8, &t.s.cfg.gateway_mac, na[26..32]);
+    }
+
+    // Echo requests to the gateway's addresses are answered; others aren't.
+    const ping = [_]u8{ ndp.type_echo_request, 0, 0, 0, 0x12, 0x34, 0, 1, 'a', 'b', 'c' };
+    t.guestIcmp6(guest6, gateway6, &ping);
+    t.guestIcmp6(guest_link, gateway_link, &ping);
+    t.guestIcmp6(guest6, remote6, &ping);
+    got = t.receive();
+    try testing.expectEqual(2, got.len);
+    for (got, [_]ipv6.Addr{ gateway6, gateway_link }, [_]ipv6.Addr{ guest6, guest_link }) |*g, from, to| {
+        p = g.ip6Of();
+        try testing.expectEqual(from, p.src);
+        try testing.expectEqual(to, p.dst);
+        const echo = g.upper6();
+        try testing.expectEqual(ndp.type_echo_reply, echo[0]);
+        try testing.expectEqualSlices(u8, ping[4..], echo[4..]);
+    }
+
+    // With IPv6 off, the guest's IPv6 frames go nowhere.
+    t.s.cfg.ipv6 = false;
+    t.guestIcmp6(guest_link, ip6("ff02::2"), &.{ ndp.type_router_solicitation, 0, 0, 0, 0, 0, 0, 0 });
+    t.guestIcmp6(guest6, gateway6, &ping);
+    try testing.expectEqual(0, t.receive().len);
+}
+
+test "IPv6: TCP and UDP through Wisp by address, DNS to the resolver, refusals" {
+    const t = try T.createWith(.{});
+    defer t.destroy();
+    try t.connect6(true);
+    _ = t.receive();
+    t.guestSyn6(40000, remote6, 443, 1000);
+    t.guestUdp6(4000, dns6, 53, "query");
+    t.guestUdp6(4001, remote6, 123, "ntp");
+    var sent = try t.sent();
+    try testing.expectEqual(5, sent.len);
+    try testing.expectEqual(frame.StreamType.tcp, sent[0].payload.connect.stream_type);
+    try testing.expectEqualStrings("2606:2800:21f:cb07:6820:80da:af6b:8b2c", sent[0].payload.connect.hostname);
+    try testing.expectEqual(443, sent[0].payload.connect.port);
+    try testing.expectEqualStrings("1.1.1.1", sent[1].payload.connect.hostname);
+    try testing.expectEqualStrings("query", sent[2].payload.data);
+    try testing.expectEqualStrings("2606:2800:21f:cb07:6820:80da:af6b:8b2c", sent[3].payload.connect.hostname);
+    const tcp_id = sent[0].stream_id;
+    const dns_id = sent[1].stream_id;
+    const ntp_id = sent[3].stream_id;
+
+    // The SYN-ACK comes from the IPv6 address and offers the IPv6 MSS.
+    _ = t.server(.{ .stream_id = tcp_id, .payload = .{ .@"continue" = 128 } });
+    _ = t.server(.{ .stream_id = dns_id, .payload = .{ .data = "answer" } });
+    var got = t.receive();
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(dns6, got[0].ip6Of().src);
+    try testing.expectEqual(guest6, got[0].ip6Of().dst);
+    try testing.expectEqual(53, got[0].udp6Of().src_port);
+    try testing.expectEqualStrings("answer", got[0].udp6Of().payload);
+    const sa = got[1].tcp6Of();
+    try testing.expectEqual(remote6, got[1].ip6Of().src);
+    try testing.expectEqual(tcp.syn | tcp.ack, sa.seg.flags);
+    try testing.expectEqual(1440, sa.seg.mss.?);
+    const ours = sa.seg.seq +% 1;
+
+    // Data both ways, full-sized segments within the MTU.
+    t.guestTcp6(40000, remote6, 443, 1001, ours, tcp.ack, "hello");
+    sent = try t.sent();
+    try testing.expectEqualStrings("hello", sent[0].payload.data);
+    var reply: [3000]u8 = undefined;
+    for (&reply, 0..) |*b, i| b.* = @truncate(i * 5);
+    _ = t.server(.{ .stream_id = tcp_id, .payload = .{ .data = &reply } });
+    got = t.receive();
+    var received: usize = 0;
+    for (got) |*g| {
+        try testing.expect(g.len <= nat.max_frame);
+        const seg = g.tcp6Of().seg;
+        try testing.expectEqualSlices(u8, reply[received..][0..seg.data.len], seg.data);
+        received += seg.data.len;
+    }
+    try testing.expectEqual(reply.len, received);
+
+    // A datagram larger than the MTU arrives in IPv6 fragments.
+    var big: [4000]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i * 7);
+    _ = t.server(.{ .stream_id = ntp_id, .payload = .{ .data = &big } });
+    got = t.receive();
+    try testing.expectEqual(3, got.len);
+    var whole: [udp.header_len + 4000]u8 = undefined;
+    var off: usize = 0;
+    for (got, 0..) |*g, i| {
+        try testing.expect(g.len <= nat.max_frame);
+        const p = g.ip6Of();
+        try testing.expect(p.fragment);
+        try testing.expectEqual(ipv6.proto_udp, p.next);
+        const fh = g.ethOf().payload[ipv6.header_len..][0..8];
+        try testing.expectEqual(off, std.mem.readInt(u16, fh[2..4], .big) & 0xfff8);
+        try testing.expectEqual(i < 2, fh[3] & 1 != 0);
+        @memcpy(whole[off..][0..p.payload.len], p.payload);
+        off += p.payload.len;
+    }
+    try testing.expectEqual(whole.len, off);
+    try testing.expectEqual(0xffff, ipv4.fold(ipv4.sum(ipv6.pseudo(remote6, guest6, ipv6.proto_udp, whole.len), &whole)));
+    try testing.expectEqualSlices(u8, &big, udp.parse(&whole).?.payload);
+
+    // The server can't reach the address: the flow gets an ICMPv6 unreachable quoting it, the
+    // connection an RST.
+    _ = t.server(.{ .stream_id = ntp_id, .payload = .{ .close = .unreachable_host } });
+    t.guestSyn6(40001, remote6, 80, 50);
+    sent = try t.sent();
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = .unreachable_host } });
+    got = t.receive();
+    try testing.expectEqual(2, got.len);
+    const icmp = got[0].upper6();
+    try testing.expectEqual(remote6, got[0].ip6Of().src);
+    try testing.expectEqualSlices(u8, &.{ ndp.type_unreachable, ndp.code_address_unreachable }, icmp[0..2]);
+    const quoted = ipv6.parse(icmp[8..], false).?;
+    try testing.expectEqual(guest6, quoted.src);
+    try testing.expectEqual(remote6, quoted.dst);
+    try testing.expectEqual(4001, std.mem.readInt(u16, quoted.payload[0..2], .big));
+    try testing.expectEqual(123, std.mem.readInt(u16, quoted.payload[2..4], .big));
+    try testing.expectEqual(tcp.rst | tcp.ack, got[1].tcp6Of().seg.flags);
+    try testing.expectEqual(51, got[1].tcp6Of().seg.ack);
+
+    // The segment's own addresses (the gateway, link-local, multicast) don't go out.
+    t.guestSyn6(40002, gateway6, 22, 50);
+    t.guestSyn6(40003, ip6("fe80::1"), 22, 50);
+    t.guestUdp6(4002, ip6("ff02::1:2"), 547, "dhcpv6");
+    t.guestUdp6(4003, ip6("2001:db8::99"), 9, "x");
+    try testing.expectEqual(0, (try t.sent()).len);
+    got = t.receive();
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(tcp.rst | tcp.ack, got[0].tcp6Of().seg.flags);
+    try testing.expectEqual(gateway6, got[0].ip6Of().src);
 }
