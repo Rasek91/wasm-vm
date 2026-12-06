@@ -1,7 +1,9 @@
 // The fetch network (web/fetchnet.js FetchBackend on zig-out/web/fetchnet.wasm) in node, with a
 // fake fetch(): the Wisp handshake, DNS, HTTP requests and responses, failures as 502s, redirects,
 // a 10 MB body with flow control, and TLS against node's own client (OpenSSL): TLS 1.3 with both
-// cipher suites, x25519, secp256r1 and a HelloRetryRequest, the certificate checked against the CA.
+// cipher suites, x25519, secp256r1 and a HelloRetryRequest, the certificate checked against the CA;
+// TLS 1.2 with each of its suites, with and without the extended master secret, and the clients it
+// refuses (CBC or RSA key exchange only, TLS 1.1, renegotiation).
 //   node test/node/fetch.mjs <zig-out>
 import assert from 'node:assert/strict';
 import { createHash, X509Certificate } from 'node:crypto';
@@ -304,14 +306,21 @@ test('TLS 1.3 (OpenSSL client): suites, groups, HelloRetryRequest, the certifica
   }), /self-signed|unable to get local issuer|unable to verify/);
   bad.destroy();
 
-  // TLS 1.2 only: refused by the server.
+  // TLS 1.1 and older: refused by the server.
   e.send(connect(31, true, '198.18.0.1', 443));
-  const old = tlsClient(e, 31, { servername: 'secure.test', ca: pem, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' });
+  const old = tlsClient(e, 31, { servername: 'secure.test', ca: pem, minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'DEFAULT@SECLEVEL=0' });
   await assert.rejects(new Promise((resolve, reject) => {
     old.once('secureConnect', resolve);
     old.once('error', reject);
   }), /protocol version|alert/i);
   old.destroy();
+
+  // A client that can do both gets TLS 1.3.
+  {
+    const { socket } = await tlsGet(e, 32, { servername: 'secure.test', ca: pem, minVersion: 'TLSv1.2' }, '');
+    assert.equal(socket.getProtocol(), 'TLSv1.3');
+    socket.destroy();
+  }
 
   // 10 MB, keep-alive, then another request on the same connection.
   const { socket, chunks } = await tlsGet(e, 40, { servername: 'secure.test', ca: pem },
@@ -330,8 +339,90 @@ test('TLS 1.3 (OpenSSL client): suites, groups, HelloRetryRequest, the certifica
   socket.destroy();
   console.log(`     (10 MB over TLS in ${ms} ms)`);
   const stats = e.backend.stats();
-  assert.equal(stats.tls, 6);
-  assert.equal(stats.tls_failed, 1); // the TLS 1.2 client (the other one hung up itself)
+  assert.equal(stats.tls, 7);
+  assert.equal(stats.tls_failed, 1); // the TLS 1.1 client (the other one hung up itself)
+});
+
+// OpenSSL's session (DER) has flags [13] with SSL_SESS_FLAG_EXTMS (1) when the extended master
+// secret was used.
+const usedEms = (socket) => /ad03020101/.test(socket.getSession().toString('hex'));
+// SSL_OP_NO_EXTENDED_MASTER_SECRET (OpenSSL 3; node doesn't name it).
+const noEms = 1;
+
+test('TLS 1.2 (OpenSSL client): its suites, groups, EMS or not, the refused ones, renegotiation, a 10 MB body', async () => {
+  const e = new Engine(fakeFetch([]));
+  const { pem } = e.backend.ca(null);
+  e.backend.open();
+  const v12 = { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' };
+  const variants = [
+    // (The certificate's key is on P-256: an OpenSSL client wants it in its own list.)
+    { ciphers: 'ECDHE-ECDSA-AES128-GCM-SHA256', ecdhCurve: 'P-256:X25519', name: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', group: 'X25519' },
+    { ciphers: 'ECDHE-ECDSA-CHACHA20-POLY1305', ecdhCurve: 'P-256', name: 'TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256', group: 'prime256v1' },
+    { ciphers: 'ECDHE-ECDSA-AES256-GCM-SHA384', ecdhCurve: 'X25519:P-256', name: 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384', group: 'X25519' },
+    // Node's default list (AES-128-GCM first).
+    { name: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', group: 'X25519' },
+    // Without the extended master secret, as busybox's TLS.
+    { ciphers: 'ECDHE-ECDSA-AES128-GCM-SHA256', ecdhCurve: 'P-256:X25519', secureOptions: noEms, name: 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', group: 'X25519', ems: false },
+  ];
+  let id = 10;
+  for (const { name, group, ems = true, ...v } of variants) {
+    const { socket, chunks, ended } = await tlsGet(e, ++id, { servername: 'secure.test', ca: pem, ALPNProtocols: ['h2', 'http/1.1'], ...v12, ...v },
+      'GET /hello HTTP/1.1\r\nHost: secure.test\r\nConnection: close\r\n\r\n');
+    await ended;
+    const r = parseResponse(Buffer.concat(chunks).toString());
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body, 'hello world');
+    assert.equal(socket.getProtocol(), 'TLSv1.2');
+    assert.equal(socket.getCipher().standardName, name);
+    assert.equal(socket.alpnProtocol, 'http/1.1');
+    assert.equal(usedEms(socket), ems, `${name}: EMS`);
+    assert.equal(socket.getEphemeralKeyInfo().name, group);
+    const cert = socket.getPeerX509Certificate();
+    assert.equal(cert.subjectAltName, 'DNS:secure.test');
+    assert.equal(cert.checkIssued(new X509Certificate(pem)), true);
+    socket.destroy();
+  }
+
+  // Refused with an alert: CBC only, RSA key exchange only, ECDHE-RSA only.
+  for (const ciphers of ['ECDHE-ECDSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA', 'AES128-GCM-SHA256:AES256-SHA256', 'ECDHE-RSA-AES128-GCM-SHA256']) {
+    e.send(connect(++id, true, '198.18.0.1', 443));
+    const bad = tlsClient(e, id, { servername: 'secure.test', ca: pem, ...v12, ciphers });
+    await assert.rejects(new Promise((resolve, reject) => {
+      bad.once('secureConnect', resolve);
+      bad.once('error', reject);
+    }), /handshake failure/i, ciphers);
+    bad.destroy();
+  }
+
+  // Renegotiation: refused (a no_renegotiation warning; OpenSSL gives up on the connection).
+  {
+    const { socket } = await tlsGet(e, ++id, { servername: 'secure.test', ca: pem, ...v12 }, '');
+    const err = await new Promise((resolve) => {
+      socket.on('error', resolve);
+      socket.renegotiate({}, resolve);
+    });
+    assert.match(String(err), /no renegotiation|renegotiat/i);
+    socket.destroy();
+  }
+
+  // 10 MB, then another request on the same connection.
+  const { socket, chunks } = await tlsGet(e, 40, { servername: 'secure.test', ca: pem, ...v12, ciphers: 'ECDHE-ECDSA-AES128-GCM-SHA256' },
+    'GET /big HTTP/1.1\r\nHost: secure.test\r\n\r\n');
+  const t0 = Date.now();
+  await until(() => Buffer.concat(chunks).toString('latin1').endsWith('0\r\n\r\n'), 'the 10 MB body', 60_000);
+  const r = parseResponse(Buffer.concat(chunks).toString('latin1'));
+  assert.equal(r.body.length, 10 << 20);
+  assert.equal(createHash('sha256').update(Buffer.from(r.body, 'latin1')).digest('hex'), bigHash());
+  const ms = Date.now() - t0;
+  chunks.length = 0;
+  socket.write('GET /hello HTTP/1.1\r\nHost: secure.test\r\n\r\n');
+  await until(() => Buffer.concat(chunks).toString().endsWith('0\r\n\r\n'), 'the next request');
+  assert.equal(parseResponse(Buffer.concat(chunks).toString()).body, 'hello world');
+  socket.destroy();
+  console.log(`     (10 MB over TLS 1.2 in ${ms} ms)`);
+  const stats = e.backend.stats();
+  assert.equal(stats.tls, 10);
+  assert.equal(stats.tls_failed, 3);
 });
 
 test('flow control: without credit, a body stops at the window', async () => {

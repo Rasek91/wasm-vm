@@ -250,12 +250,16 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   UDP to any other port (an ICMP port unreachable, so e.g. `dig` says "connection refused" instead
   of waiting). No ICMP beyond the gateway, no inbound connections, IPv4 only.
 - HTTPS: the TLS connection ends in the page, in `fetchnet.wasm` (Zig and std.crypto, no
-  third-party code): TLS 1.3 only, TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256, x25519
-  or secp256r1 (with a HelloRetryRequest if the client sent a share for neither), ALPN http/1.1,
-  no session resumption or 0-RTT. Clients that only speak TLS 1.2 (busybox's own TLS, old OpenSSL)
-  get a protocol_version alert; OpenSSL 1.1.1 and later (curl, wget with ssl_client, apk) are
-  fine. The page then fetches the `https://` URL itself, so the browser checks the real site's
-  certificate.
+  third-party code). TLS 1.3 when the client offers it: TLS_CHACHA20_POLY1305_SHA256 or
+  TLS_AES_128_GCM_SHA256, x25519 or secp256r1 (with a HelloRetryRequest if the client sent a share
+  for neither). TLS 1.2 for clients that only speak that (busybox's own TLS in `wget` without
+  `ssl_client`, older OpenSSL and language runtimes): ECDHE (x25519 or secp256r1) with the ECDSA
+  certificate and AEAD suites only, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, _AES_256_GCM_SHA384 or
+  _CHACHA20_POLY1305_SHA256 (no CBC, no RSA key exchange), the extended master secret when the
+  client offers it (busybox's TLS doesn't, so it isn't required), no renegotiation, and the
+  downgrade sentinel in ServerHello.random so a TLS 1.3 client notices a downgrade. ALPN
+  http/1.1, no session resumption or 0-RTT; TLS 1.1 and older get a protocol_version alert. The
+  page then fetches the `https://` URL itself, so the browser checks the real site's certificate.
 - The CA: the certificates the guest sees are issued, per name the client asks for (SNI), by a CA
   made in the browser the first time (P-256; its key and certificate are in the origin's OPFS,
   `wasm-vm/fetch-ca.bin`; deleting the site's data makes a new one). The guest has to trust it:
