@@ -1,0 +1,415 @@
+// The shared directory's metadata (web/sharemeta.js Meta) and its host (web/share.js ShareHost)
+// against an in-memory directory with the File System Access API's handles (a picked folder:
+// no sync access handles): modes, owners, times, symbolic links and device nodes kept in the
+// metadata file, which the guest doesn't see, across a reopen, renames and removals; check mode's
+// times from the guest's clock. Part of `zig build test`:
+//   node test/node/share.mjs
+import assert from 'node:assert/strict';
+import { ShareHost } from '../../web/share.js';
+import { META_NAME, Meta, SET, hidden } from '../../web/sharemeta.js';
+
+// The API's errors are DOMExceptions with these names.
+const fail = (name) => Object.assign(new Error(name), { name });
+
+let clock = 1_700_000_000_000;
+const tick = () => (clock += 1000);
+
+class FakeFile {
+  constructor(name, data = new Uint8Array(0)) {
+    Object.assign(this, { kind: 'file', name, data, lastModified: tick() });
+  }
+
+  async getFile() {
+    const { data, lastModified } = this;
+    const blob = (bytes) => ({
+      size: bytes.length,
+      lastModified,
+      text: async () => new TextDecoder().decode(bytes),
+      arrayBuffer: async () => bytes.slice().buffer,
+      slice: (a, b) => blob(bytes.slice(a, b)),
+    });
+    return blob(data);
+  }
+
+  // Like the browser's: the writes go to a copy, which replaces the file when the stream closes.
+  async createWritable({ keepExistingData = false } = {}) {
+    let copy = keepExistingData ? this.data.slice() : new Uint8Array(0);
+    const put = (at, bytes) => {
+      if (copy.length < at + bytes.length) {
+        const grown = new Uint8Array(at + bytes.length);
+        grown.set(copy);
+        copy = grown;
+      }
+      copy.set(bytes, at);
+    };
+    let at = 0;
+    return {
+      write: async (chunk) => {
+        if (typeof chunk === 'string') chunk = new TextEncoder().encode(chunk);
+        if (chunk?.type === 'write') {
+          put(chunk.position, chunk.data);
+          return;
+        }
+        put(at, chunk);
+        at += chunk.length;
+      },
+      truncate: async (n) => {
+        const t = new Uint8Array(n);
+        t.set(copy.subarray(0, n));
+        copy = t;
+      },
+      close: async () => {
+        this.data = copy;
+        this.lastModified = tick();
+      },
+      abort: async () => {},
+    };
+  }
+
+  async move(dir, name) {
+    this.parent.children.delete(this.name);
+    this.name = name;
+    this.parent = dir;
+    dir.children.set(name, this);
+  }
+}
+
+class FakeDir {
+  constructor(name) {
+    Object.assign(this, { kind: 'directory', name, children: new Map() });
+  }
+
+  get(name, kind, create, make) {
+    let h = this.children.get(name);
+    if (!h) {
+      if (!create) throw fail('NotFoundError');
+      h = make();
+      h.parent = this;
+      this.children.set(name, h);
+    }
+    if (h.kind !== kind) throw fail('TypeMismatchError');
+    return h;
+  }
+
+  async getFileHandle(name, { create = false } = {}) {
+    return this.get(name, 'file', create, () => new FakeFile(name));
+  }
+
+  async getDirectoryHandle(name, { create = false } = {}) {
+    return this.get(name, 'directory', create, () => new FakeDir(name));
+  }
+
+  async removeEntry(name, { recursive = false } = {}) {
+    const h = this.children.get(name);
+    if (!h) throw fail('NotFoundError');
+    if (h.kind === 'directory' && h.children.size > 0 && !recursive) throw fail('InvalidModificationError');
+    this.children.delete(name);
+  }
+
+  async *entries() {
+    for (const e of [...this.children]) yield e;
+  }
+}
+
+function fileAt(root, path) {
+  let h = root;
+  for (const name of path.split('/')) h = h.children.get(name);
+  return h;
+}
+
+const text = (f) => new TextDecoder().decode(f.data);
+
+// The engine's side of ShareHost: a ShareCall (main.zig) per operation in a memory of its own.
+const CALL = 0;
+const STRINGS = 4096;
+const DATA = 65536;
+const encoder = new TextEncoder();
+const OPS = ['forget', 'stat', 'walk', 'read', 'write', 'readdir', 'create', 'mkdir', 'remove', 'rename', 'truncate',
+  'fsync', 'close', 'statfs', 'setattr', 'symlink', 'readlink', 'mknod'];
+const ERRNO = { 0: 0, 1: 'EPERM', 2: 'ENOENT', 13: 'EACCES', 17: 'EEXIST', 22: 'EINVAL' };
+
+function host(root, options) {
+  const memory = { buffer: new ArrayBuffer(1 << 20) };
+  const vm = { attachShare() {}, shareNext: () => 0, shareDone() {}, shareStats: () => ({}) };
+  return ShareHost.open(vm, memory, { kind: 'pick', tag: 'share', handle: root }, options).then((h) => ({ h, memory }));
+}
+
+// Runs `op` with `fields` (path, path2, offset, count, flags, now, mode, uid, gid, valid, rdev, atime,
+// mtime: [s, ns], data: bytes) and returns { err, n, attrs, data }.
+async function op({ h, memory }, kind, fields = {}) {
+  const view = new DataView(memory.buffer);
+  new Uint8Array(memory.buffer, 0, DATA + 8192).fill(0);
+  let at = STRINGS;
+  const str = (offset, s) => {
+    const bytes = encoder.encode(s ?? '');
+    new Uint8Array(memory.buffer).set(bytes, at);
+    view.setUint32(offset, at, true);
+    view.setUint32(offset + 4, bytes.length, true);
+    at += bytes.length;
+  };
+  view.setUint32(0, OPS.indexOf(kind), true);
+  view.setUint32(4, fields.flags ?? 0, true);
+  str(8, fields.path);
+  str(16, fields.path2);
+  view.setFloat64(24, fields.offset ?? 0, true);
+  view.setUint32(32, DATA, true);
+  if (fields.data) new Uint8Array(memory.buffer).set(fields.data, DATA);
+  view.setUint32(36, fields.count ?? fields.data?.length ?? 4096, true);
+  view.setFloat64(64, fields.now ?? 0, true);
+  view.setUint32(72, fields.mode ?? 0, true);
+  view.setUint32(76, fields.uid ?? 0, true);
+  view.setUint32(80, fields.gid ?? 0, true);
+  view.setUint32(84, fields.valid ?? 0, true);
+  view.setFloat64(88, fields.rdev ?? 0, true);
+  view.setFloat64(96, fields.atime?.[0] ?? 0, true);
+  view.setFloat64(104, fields.mtime?.[0] ?? 0, true);
+  view.setUint32(112, fields.atime?.[1] ?? 0, true);
+  view.setUint32(116, fields.mtime?.[1] ?? 0, true);
+  await h.exec(CALL);
+  const attrs = [];
+  for (let i = 0; i < 16; i++) {
+    const a = 120 + 72 * i;
+    const time = (k) => [view.getFloat64(a + 32 + 8 * k, true), view.getUint32(a + 56 + 4 * k, true)];
+    attrs.push({ kind: view.getUint32(a, true), mode: view.getUint32(a + 4, true), uid: view.getUint32(a + 8, true),
+      gid: view.getUint32(a + 12, true), size: view.getFloat64(a + 16, true), rdev: view.getFloat64(a + 24, true),
+      atime: time(0), mtime: time(1), ctime: time(2) });
+  }
+  const n = view.getUint32(44, true);
+  return { err: ERRNO[view.getUint32(40, true)] ?? view.getUint32(40, true), n, attrs, data: new Uint8Array(memory.buffer, DATA, 8192) };
+}
+
+// readdir's entries as "name:kind".
+async function list(s, path) {
+  const r = await op(s, 'readdir', { path, count: 4096 });
+  const out = [];
+  let at = 0;
+  for (let i = 0; i < r.n; i++) {
+    const len = r.data[at + 1];
+    out.push(`${new TextDecoder().decode(r.data.slice(at + 2, at + 2 + len))}:${r.data[at]}`);
+    at += 2 + len;
+  }
+  return out;
+}
+
+const sec = (ms) => [Math.floor(ms / 1000), (ms % 1000) * 1e6];
+
+const tests = {
+  async 'a folder without metadata: defaults, and no file until something changes'() {
+    const root = new FakeDir('root');
+    root.children.set('a.txt', Object.assign(new FakeFile('a.txt', encoder.encode('abc')), { parent: root }));
+    const s = await host(root);
+    await op(s, 'forget');
+    const a = (await op(s, 'stat', { path: 'a.txt' })).attrs[0];
+    assert.deepEqual([a.kind, a.mode.toString(8), a.uid, a.gid, a.size], [1, '100644', 0, 0, 3]);
+    assert.deepEqual(a.mtime, sec(root.children.get('a.txt').lastModified));
+    const d = (await op(s, 'stat', { path: '' })).attrs[0];
+    assert.deepEqual([d.kind, d.mode.toString(8)], [2, '40755']);
+    assert.equal((await op(s, 'read', { path: 'a.txt', count: 10 })).n, 3);
+    assert.equal((await op(s, 'write', { path: 'a.txt', offset: 3, data: encoder.encode('d') })).n, 1);
+    await op(s, 'close', { path: 'a.txt' });
+    await s.h.flush();
+    assert.equal(root.children.has(META_NAME), false);
+    // A plain file made by root: only the directory's new time is kept.
+    assert.equal((await op(s, 'create', { path: 'b.txt', mode: 0o100644 })).err, 0);
+    await s.h.flush();
+    assert.deepEqual(Object.keys(JSON.parse(text(root.children.get(META_NAME))).files), ['']);
+  },
+
+  async 'modes, owners and times survive a reopen; the file is hidden'() {
+    const root = new FakeDir('root');
+    let s = await host(root);
+    await op(s, 'forget');
+    assert.equal((await op(s, 'create', { path: 'run.sh', mode: 0o100755, uid: 1000, gid: 100 })).attrs[0].mode, 0o100755);
+    await op(s, 'write', { path: 'run.sh', data: encoder.encode('#!/bin/sh\n') });
+    await op(s, 'mkdir', { path: 'priv', mode: 0o700 });
+    await op(s, 'setattr', { path: 'run.sh', valid: SET.mtime | SET.mtimeSet | SET.atime | SET.atimeSet, mtime: [1_500_000_000, 42], atime: [1_400_000_000, 7] });
+    await op(s, 'setattr', { path: 'priv', valid: SET.uid | SET.gid | SET.mtime | SET.mtimeSet, uid: 33, gid: 33, mtime: [1_234_567_890, 0] });
+    await s.h.flush();
+    const saved = JSON.parse(text(root.children.get(META_NAME)));
+    assert.equal(saved.version, 1);
+    assert.deepEqual(Object.keys(saved.files).sort(), ['', 'priv', 'run.sh']);
+
+    // A new page (the metadata from the file).
+    s = await host(root);
+    await op(s, 'forget');
+    const f = (await op(s, 'stat', { path: 'run.sh' })).attrs[0];
+    assert.deepEqual([f.mode.toString(8), f.uid, f.gid, f.size], ['100755', 1000, 100, 10]);
+    assert.deepEqual(f.mtime, [1_500_000_000, 42]);
+    assert.deepEqual(f.atime, [1_400_000_000, 7]);
+    assert.ok(f.ctime[0] > 1_600_000_000);
+    const d = (await op(s, 'stat', { path: 'priv' })).attrs[0];
+    assert.deepEqual([d.mode.toString(8), d.uid, d.gid, d.mtime[0]], ['40700', 33, 33, 1_234_567_890]);
+    // The guest doesn't see the file, and can't make, remove or rename onto it.
+    assert.deepEqual(await list(s, ''), ['priv:2', 'run.sh:1']);
+    assert.equal((await op(s, 'walk', { path: '', path2: META_NAME })).err, 'ENOENT');
+    assert.equal((await op(s, 'walk', { path: '', path2: `priv/../${META_NAME}` })).n, 2);
+    assert.equal((await op(s, 'stat', { path: META_NAME })).err, 'ENOENT');
+    assert.equal((await op(s, 'create', { path: META_NAME })).err, 'EACCES');
+    assert.equal((await op(s, 'remove', { path: META_NAME })).err, 'ENOENT');
+    assert.equal((await op(s, 'rename', { path: 'run.sh', path2: META_NAME })).err, 'EACCES');
+    assert.equal(hidden(`${META_NAME}.crswap`), true);
+    assert.equal(hidden(`sub/${META_NAME}`), false);
+  },
+
+  async "a guest's write, or a change made outside, ends the time it set"() {
+    const root = new FakeDir('root');
+    const s = await host(root);
+    await op(s, 'forget');
+    await op(s, 'create', { path: 'f' });
+    await op(s, 'write', { path: 'f', data: encoder.encode('x') });
+    const set = { valid: SET.mtime | SET.mtimeSet, mtime: [1_000_000_000, 0] };
+    await op(s, 'setattr', { path: 'f', ...set });
+    // Reads and stats keep it.
+    await op(s, 'read', { path: 'f', count: 10 });
+    assert.deepEqual((await op(s, 'stat', { path: 'f' })).attrs[0].mtime, [1_000_000_000, 0]);
+    await op(s, 'write', { path: 'f', offset: 1, data: encoder.encode('y') });
+    await op(s, 'close', { path: 'f' });
+    const after = (await op(s, 'stat', { path: 'f' })).attrs[0].mtime;
+    assert.deepEqual(after, sec(root.children.get('f').lastModified));
+    assert.equal(s.h.meta.get('f')?.mt, undefined);
+    // Set again, then changed outside.
+    await op(s, 'setattr', { path: 'f', ...set });
+    assert.deepEqual((await op(s, 'stat', { path: 'f' })).attrs[0].mtime, [1_000_000_000, 0]);
+    root.children.get('f').lastModified = tick();
+    assert.deepEqual((await op(s, 'stat', { path: 'f' })).attrs[0].mtime, sec(root.children.get('f').lastModified));
+    // A truncation by setattr is a write too; "now" times are the host's now.
+    await op(s, 'setattr', { path: 'f', ...set });
+    await op(s, 'setattr', { path: 'f', valid: SET.size, offset: 1 });
+    assert.equal((await op(s, 'stat', { path: 'f' })).attrs[0].size, 1);
+    assert.notDeepEqual((await op(s, 'stat', { path: 'f' })).attrs[0].mtime, [1_000_000_000, 0]);
+    const before = Date.now();
+    await op(s, 'setattr', { path: 'f', valid: SET.mtime | SET.atime });
+    assert.ok((await op(s, 'stat', { path: 'f' })).attrs[0].mtime[0] >= Math.floor(before / 1000));
+  },
+
+  async 'symbolic links: a file with the target, readlink, kinds in walks and listings'() {
+    const root = new FakeDir('root');
+    const s = await host(root);
+    await op(s, 'forget');
+    await op(s, 'mkdir', { path: 'd' });
+    const r = await op(s, 'symlink', { path: 'd/l', path2: '../target/ü', uid: 5, gid: 6 });
+    assert.equal(r.err, 0);
+    assert.deepEqual([r.attrs[0].kind, r.attrs[0].mode.toString(8), r.attrs[0].size, r.attrs[0].uid], [3, '120777', 12, 5]);
+    assert.equal(text(fileAt(root, 'd/l')), '../target/ü');
+    const rl = await op(s, 'readlink', { path: 'd/l', count: 100 });
+    assert.equal(new TextDecoder().decode(rl.data.slice(0, rl.n)), '../target/ü');
+    assert.equal((await op(s, 'readlink', { path: 'd', count: 100 })).err, 'EINVAL');
+    assert.equal((await op(s, 'symlink', { path: 'd/l', path2: 'x' })).err, 'EEXIST');
+    const w = await op(s, 'walk', { path: '', path2: 'd/l' });
+    assert.deepEqual([w.n, w.attrs[0].kind, w.attrs[1].kind], [2, 2, 3]);
+    // Device nodes and FIFOs: empty files with their type.
+    await op(s, 'mknod', { path: 'd/null', mode: 0o020666, rdev: 0x103 });
+    await op(s, 'mknod', { path: 'd/fifo', mode: 0o010600 });
+    const n = (await op(s, 'stat', { path: 'd/null' })).attrs[0];
+    assert.deepEqual([n.kind, n.mode.toString(8), n.rdev], [4, '20666', 0x103]);
+    assert.deepEqual(await list(s, 'd'), ['fifo:4', 'l:3', 'null:4']);
+    // chmod on a device keeps its type.
+    await op(s, 'setattr', { path: 'd/null', valid: SET.mode, mode: 0o600 });
+    assert.equal((await op(s, 'stat', { path: 'd/null' })).attrs[0].mode.toString(8), '20600');
+  },
+
+  async 'renames and removals take the metadata along; listings drop what is gone'() {
+    const root = new FakeDir('root');
+    const s = await host(root);
+    await op(s, 'forget');
+    await op(s, 'mkdir', { path: 'a', mode: 0o750 });
+    await op(s, 'mkdir', { path: 'a/b', mode: 0o755 });
+    await op(s, 'create', { path: 'a/b/x', mode: 0o100600 });
+    await op(s, 'symlink', { path: 'a/b/l', path2: 'x' });
+    await op(s, 'create', { path: 'y', mode: 0o100700 });
+    assert.equal((await op(s, 'rename', { path: 'a', path2: 'c' })).err, 0);
+    assert.deepEqual([...s.h.meta.files.keys()].sort(), ['', 'c', 'c/b', 'c/b/l', 'c/b/x', 'y']);
+    assert.equal((await op(s, 'stat', { path: 'c/b/x' })).attrs[0].mode.toString(8), '100600');
+    // Onto a file with metadata: the moved one's stays, the replaced one's goes.
+    await op(s, 'rename', { path: 'y', path2: 'c/b/x' });
+    assert.equal((await op(s, 'stat', { path: 'c/b/x' })).attrs[0].mode.toString(8), '100700');
+    assert.deepEqual([...s.h.meta.files.keys()].sort(), ['', 'c', 'c/b', 'c/b/l', 'c/b/x']);
+    await op(s, 'remove', { path: 'c/b/l' });
+    assert.equal(s.h.meta.get('c/b/l'), undefined);
+    // Removed outside: the next listing drops it (and what was below it).
+    await fileAt(root, 'c').removeEntry('b', { recursive: true });
+    assert.deepEqual(await list(s, 'c'), []);
+    assert.deepEqual([...s.h.meta.files.keys()].sort(), ['', 'c']);
+    // A new file where an old one had metadata starts afresh.
+    await op(s, 'create', { path: 'c/z', mode: 0o100755 });
+    await op(s, 'remove', { path: 'c/z' });
+    await op(s, 'create', { path: 'c/z', mode: 0o100644 });
+    assert.equal((await op(s, 'stat', { path: 'c/z' })).attrs[0].mode.toString(8), '100644');
+  },
+
+  async "check mode: times from the guest's clock, the host's unused"() {
+    const run = async () => {
+      const root = new FakeDir('root');
+      root.children.set('old', Object.assign(new FakeFile('old', encoder.encode('o')), { parent: root }));
+      const s = await host(root, { check: true });
+      await op(s, 'forget', { now: 1_767_225_600_000 });
+      const out = [];
+      out.push((await op(s, 'stat', { path: 'old', now: 1_767_225_601_000 })).attrs[0].mtime);
+      await op(s, 'create', { path: 'new', now: 1_767_225_602_500 });
+      out.push((await op(s, 'stat', { path: 'new', now: 1_767_225_603_000 })).attrs[0].mtime);
+      await op(s, 'write', { path: 'old', data: encoder.encode('p'), now: 1_767_225_604_250 });
+      out.push((await op(s, 'stat', { path: 'old' })).attrs[0].mtime);
+      await op(s, 'setattr', { path: 'new', valid: SET.mtime | SET.mode, mode: 0o755, now: 1_767_225_605_000 });
+      out.push((await op(s, 'stat', { path: 'new' })).attrs);
+      out.push((await op(s, 'stat', { path: '' })).attrs[0]);
+      tick();
+      return out;
+    };
+    const a = await run();
+    assert.deepEqual(a.slice(0, 3), [[1_767_225_600, 0], [1_767_225_602, 500_000_000], [1_767_225_604, 250_000_000]]);
+    assert.deepEqual(a[3][0].mtime, [1_767_225_605, 0]);
+    // The directory: when the guest last changed what is in it.
+    assert.deepEqual(a[4].mtime, [1_767_225_602, 500_000_000]);
+    // Another run, with the host's clock elsewhere: the same.
+    clock += 3_600_000;
+    assert.deepEqual(await run(), a);
+  },
+
+  async 'Meta: a damaged file is ignored, entries are checked, a failed save keeps the old file'() {
+    const root = new FakeDir('root');
+    root.children.set(META_NAME, Object.assign(new FakeFile(META_NAME, encoder.encode('{"version":1,"files":{"a":{"m":33261,"x":1,"mt":[1,2]},"b":{"m":"no"},".wasm-vm-meta.json":{"m":1}}}')), { parent: root }));
+    let m = await Meta.open(root);
+    assert.deepEqual([...m.files], [['a', { m: 33261, mt: [1, 2] }]]);
+    root.children.get(META_NAME).data = encoder.encode('{"version":1,"files":{"a":');
+    const warn = console.warn;
+    const warnings = [];
+    console.warn = (s) => warnings.push(s);
+    try {
+      m = await Meta.open(root);
+    } finally {
+      console.warn = warn;
+    }
+    assert.equal(m.size, 0);
+    assert.match(warnings[0], /starting without/);
+    // The writes reach the file only when the stream closes: a failed save leaves the old one.
+    m.created('k', { mode: 0o100700 }, { now: 0 });
+    const file = root.children.get(META_NAME);
+    const close = file.createWritable;
+    file.createWritable = async () => ({ write: async () => {}, close: async () => { throw fail('QuotaExceededError'); }, abort: async () => {} });
+    console.warn = () => {};
+    try {
+      await m.flush();
+    } finally {
+      console.warn = warn;
+      file.createWritable = close;
+    }
+    assert.equal(m.counters.saveErrors, 1);
+    assert.equal(text(file), '{"version":1,"files":{"a":');
+    await m.flush();
+    assert.deepEqual(JSON.parse(text(file)).files, { k: { m: 0o100700 }, '': { mt: [0, 0] } });
+    assert.equal(m.flush(), undefined);
+  },
+};
+
+let failed = 0;
+for (const [name, test] of Object.entries(tests)) {
+  try {
+    await test();
+    console.log(`ok   ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}\n${e.stack}`);
+  }
+}
+console.log(`${Object.keys(tests).length - failed} of ${Object.keys(tests).length} passed`);
+process.exit(failed > 0 ? 1 : 0);

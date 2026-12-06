@@ -66,10 +66,13 @@
 //                    /init; http://ca.wasm-vm.internal/ serves it), other TCP and UDP are refused.
 //                    TCP to <ports> (default 80,443,8080,8443) is HTTP or TLS; see fetchnet.js for
 //                    what the browser allows (CORS). Fetch failures are 502s for the guest.
-//   #share=opfs[:<dir>]|pick&tag=<tag>
+//   #share=opfs[:<dir>]|pick[:new]&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
-//                    page's button, see share.js. Without it the guest has no shared directory.
+//                    page's button (remembered: the next time it's used again, or offered again if the
+//                    browser asks for permission; pick:new picks another), see share.js. Modes,
+//                    owners, times and symbolic links are kept in the directory's .wasm-vm-meta.json
+//                    (sharemeta.js). Without it the guest has no shared directory.
 //   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>
 //                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
 //                    layers made into the disk `wasm-vm image --oci` would make, booted on the kernel
@@ -369,9 +372,9 @@ async function main() {
   }
   const share = shareOptions(location.hash);
   if (share?.kind === 'pick') {
-    status('click the button to pick the folder to share');
-    share.handle = await pickFolder(document.getElementById('pick'));
-    share.name = share.handle.name;
+    const picked = await pickFolder(document.getElementById('pick'), document.getElementById('pick-again'), { fresh: share.fresh, status });
+    share.handle = picked.handle;
+    share.name = picked.remembered ? `${picked.handle.name} (remembered; #share=pick:new picks another)` : picked.handle.name;
   }
   const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);

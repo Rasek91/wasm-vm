@@ -618,7 +618,8 @@ pub const ShareHost = struct {
 };
 
 /// An operation on the shared directory as JS sees it (web/share.js reads it by these offsets):
-/// `p9.Op` with addresses instead of slices and 64-bit numbers as f64.
+/// `p9.Op` with addresses instead of slices, 64-bit numbers as f64 and times as seconds (f64) and
+/// nanoseconds.
 pub const ShareCall = extern struct {
     kind: u32,
     flags: u32,
@@ -627,7 +628,7 @@ pub const ShareCall = extern struct {
     path2: u32,
     path2_len: u32,
     offset: f64,
-    /// read, readdir: where the bytes go; write: where they are.
+    /// read, readdir, readlink: where the bytes go; write: where they are.
     data: u32,
     count: u32,
     // What JS reports.
@@ -635,14 +636,37 @@ pub const ShareCall = extern struct {
     n: u32,
     total: f64,
     free: f64,
+    // More of the operation.
+    /// The guest's wall clock (its RTC), milliseconds since the epoch: check mode's "now".
+    now: f64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    valid: u32,
+    rdev: f64,
+    atime: f64,
+    mtime: f64,
+    atime_ns: u32,
+    mtime_ns: u32,
     attrs: [p9.max_walk]Attr,
 
     pub const Attr = extern struct {
-        /// 0 none, 1 file, 2 directory.
-        kind: u32,
+        /// p9.Kind: 0 none, 1 file, 2 directory, 3 symbolic link, 4 FIFO, socket or device.
+        kind: u32 = 0,
+        /// st_mode (0: the kind's default), owner, group.
+        mode: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        size: f64 = 0,
+        rdev: f64 = 0,
+        /// Seconds since the epoch, and nanoseconds.
+        atime: f64 = 0,
+        mtime: f64 = 0,
+        ctime: f64 = 0,
+        atime_ns: u32 = 0,
+        mtime_ns: u32 = 0,
+        ctime_ns: u32 = 0,
         _pad: u32 = 0,
-        size: f64,
-        mtime: f64,
     };
 };
 
@@ -652,8 +676,17 @@ comptime {
     std.debug.assert(@offsetOf(ShareCall, "data") == 32);
     std.debug.assert(@offsetOf(ShareCall, "err") == 40);
     std.debug.assert(@offsetOf(ShareCall, "total") == 48);
-    std.debug.assert(@offsetOf(ShareCall, "attrs") == 64);
-    std.debug.assert(@sizeOf(ShareCall.Attr) == 24);
+    std.debug.assert(@offsetOf(ShareCall, "now") == 64);
+    std.debug.assert(@offsetOf(ShareCall, "mode") == 72);
+    std.debug.assert(@offsetOf(ShareCall, "valid") == 84);
+    std.debug.assert(@offsetOf(ShareCall, "rdev") == 88);
+    std.debug.assert(@offsetOf(ShareCall, "atime") == 96);
+    std.debug.assert(@offsetOf(ShareCall, "atime_ns") == 112);
+    std.debug.assert(@offsetOf(ShareCall, "attrs") == 120);
+    std.debug.assert(@sizeOf(ShareCall.Attr) == 72);
+    std.debug.assert(@offsetOf(ShareCall.Attr, "size") == 16);
+    std.debug.assert(@offsetOf(ShareCall.Attr, "atime") == 32);
+    std.debug.assert(@offsetOf(ShareCall.Attr, "atime_ns") == 56);
 }
 
 /// What `vm_p9_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
@@ -1111,7 +1144,17 @@ export fn vm_p9_next() u32 {
         .n = 0,
         .total = 0,
         .free = 0,
-        .attrs = @splat(.{ .kind = 0, .size = 0, .mtime = 0 }),
+        .now = instance.machine.rtc.millis(0),
+        .mode = op.mode,
+        .uid = op.uid,
+        .gid = op.gid,
+        .valid = op.valid,
+        .rdev = @floatFromInt(op.rdev),
+        .atime = @floatFromInt(op.atime.sec),
+        .mtime = @floatFromInt(op.mtime.sec),
+        .atime_ns = op.atime.nsec,
+        .mtime_ns = op.mtime.nsec,
+        .attrs = @splat(.{}),
     };
     return address(&h.call);
 }
@@ -1126,11 +1169,23 @@ export fn vm_p9_done() void {
     op.total = toU64(c.total);
     op.free = toU64(c.free);
     for (&op.attrs, &c.attrs) |*a, ca| {
-        a.* = .{ .kind = switch (ca.kind) {
-            1 => .file,
-            2 => .dir,
-            else => .none,
-        }, .size = toU64(ca.size), .mtime_ms = if (std.math.isFinite(ca.mtime)) ca.mtime else 0 };
+        a.* = .{
+            .kind = switch (ca.kind) {
+                1 => .file,
+                2 => .dir,
+                3 => .symlink,
+                4 => .special,
+                else => .none,
+            },
+            .mode = ca.mode,
+            .uid = ca.uid,
+            .gid = ca.gid,
+            .rdev = toU64(ca.rdev),
+            .size = toU64(ca.size),
+            .atime = .{ .sec = toU64(ca.atime), .nsec = ca.atime_ns },
+            .mtime = .{ .sec = toU64(ca.mtime), .nsec = ca.mtime_ns },
+            .ctime = .{ .sec = toU64(ca.ctime), .nsec = ca.ctime_ns },
+        };
     }
     instance.shareDone();
 }

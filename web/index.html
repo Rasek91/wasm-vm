@@ -25,7 +25,8 @@
       color: #ddd; background: #333; border: 1px solid #555; }
     #snapshots table { border-collapse: collapse; }
     #snapshots td { padding: 2px 6px; white-space: nowrap; }
-    #pick { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); padding: 12px 20px; font: 16px sans-serif; }
+    #picker { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 8px; }
+    #picker button { padding: 12px 20px; font: 16px sans-serif; }
   </style>
 </head>
 <body>
@@ -42,7 +43,10 @@
     <button id="reset" title="Discard this image's disk writes and snapshots, and start over">Reset disk</button>
   </div>
   <div id="snapshots" hidden></div>
-  <button id="pick" hidden>Pick the folder to share</button>
+  <div id="picker">
+    <button id="pick-again" hidden></button>
+    <button id="pick" hidden>Pick the folder to share</button>
+  </div>
   <script type="module" src="main.js"></script>
 </body>
 </html>

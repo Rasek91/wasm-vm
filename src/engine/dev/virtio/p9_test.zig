@@ -18,6 +18,13 @@ const Fake = struct {
     const Entry = struct {
         kind: Kind,
         data: std.ArrayList(u8) = .empty,
+        // What share.js keeps in its metadata file (symbolic links' targets are their data).
+        mode: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        rdev: u64 = 0,
+        mtime: p9.Time = .{ .sec = 1_700_000_000, .nsec = 123_500_000 },
+        atime: ?p9.Time = null,
     };
 
     fn init(gpa: std.mem.Allocator) !Fake {
@@ -67,7 +74,22 @@ const Fake = struct {
     }
 
     fn attr(e: *const Entry) p9.Attr {
-        return .{ .kind = e.kind, .size = e.data.items.len, .mtime_ms = 1_700_000_000_123.5 };
+        return .{ .kind = e.kind, .mode = e.mode, .uid = e.uid, .gid = e.gid, .rdev = e.rdev, .size = e.data.items.len, .atime = e.atime orelse e.mtime, .mtime = e.mtime, .ctime = e.mtime };
+    }
+
+    /// A new entry at `op.path` (EEXIST if there is one).
+    fn make(f: *Fake, op: *p9.Op, kind: Kind, data: []const u8) !u32 {
+        if (f.get(op.path) != null) return E.exist;
+        const err = f.checkParent(op.path);
+        if (err != 0) return err;
+        try f.add(op.path, kind, data);
+        const e = f.get(op.path).?;
+        e.mode = op.mode;
+        e.uid = op.uid;
+        e.gid = op.gid;
+        e.rdev = op.rdev;
+        op.attrs[0] = attr(e);
+        return 0;
     }
 
     /// A parent that exists and is a directory, else the errno.
@@ -137,7 +159,7 @@ const Fake = struct {
                     const name = nameOf(k);
                     if (24 + name.len > budget) break;
                     budget -= 24 + name.len;
-                    op.out[at] = if (f.get(k).?.kind == .dir) 2 else 1;
+                    op.out[at] = @intCast(@intFromEnum(f.get(k).?.kind));
                     op.out[at + 1] = @intCast(name.len);
                     @memcpy(op.out[at + 2 ..][0..name.len], name);
                     at += 2 + name.len;
@@ -150,18 +172,31 @@ const Fake = struct {
                     if (op.flags & p9.Op.create_excl != 0) return E.exist;
                     if (op.flags & p9.Op.create_trunc != 0) e.data.clearRetainingCapacity();
                 } else {
-                    const err = f.checkParent(op.path);
-                    if (err != 0) return err;
-                    try f.add(op.path, .file, "");
+                    return f.make(op, .file, "");
                 }
                 op.attrs[0] = attr(f.get(op.path).?);
             },
-            .mkdir => {
-                if (f.get(op.path) != null) return E.exist;
-                const err = f.checkParent(op.path);
-                if (err != 0) return err;
-                try f.add(op.path, .dir, "");
-                op.attrs[0] = attr(f.get(op.path).?);
+            .mkdir => return f.make(op, .dir, ""),
+            .symlink => return f.make(op, .symlink, op.path2),
+            .mknod => return f.make(op, if (op.mode & 0o170000 == 0o100000) .file else .special, ""),
+            .readlink => {
+                const e = f.get(op.path) orelse return E.noent;
+                if (e.kind != .symlink) return E.inval;
+                const n = @min(op.count, e.data.items.len);
+                @memcpy(op.out[0..n], e.data.items[0..n]);
+                op.n = @intCast(n);
+            },
+            .setattr => {
+                const e = f.get(op.path) orelse return E.noent;
+                if (op.valid & p9.setattr_size != 0) {
+                    const size: usize = @intCast(op.offset);
+                    if (size < e.data.items.len) e.data.shrinkRetainingCapacity(size) else try e.data.appendNTimes(f.gpa, 0, size - e.data.items.len);
+                }
+                if (op.valid & p9.setattr_mode != 0) e.mode = op.mode;
+                if (op.valid & p9.setattr_uid != 0) e.uid = op.uid;
+                if (op.valid & p9.setattr_gid != 0) e.gid = op.gid;
+                if (op.valid & p9.setattr_mtime != 0) e.mtime = if (op.valid & p9.setattr_mtime_set != 0) op.mtime else .{ .sec = 1_800_000_000 };
+                if (op.valid & p9.setattr_atime != 0) e.atime = if (op.valid & p9.setattr_atime_set != 0) op.atime else .{ .sec = 1_800_000_000 };
             },
             .remove => {
                 const e = f.get(op.path) orelse return E.noent;
@@ -443,7 +478,7 @@ test "mount, walk, getattr, read" {
     try std.testing.expectEqual(4096, try c.size(5));
 
     // Unsupported things.
-    try c.fails(E.perm, T.symlink, .{ @as(u32, 0), s_("l"), s_("hello.txt"), @as(u32, 0) });
+    try c.fails(E.perm, T.link, .{ @as(u32, 0), @as(u32, 2), s_("hard") });
     try c.fails(E.opnotsupp, T.xattrwalk, .{ @as(u32, 0), @as(u32, 9), s_("user.x") });
     try c.fails(E.inval, T.readlink, .{@as(u32, 0)});
     try c.fails(E.opnotsupp, 0x7e, .{});
@@ -728,4 +763,140 @@ test "a snapshot of the server: the fids go on working after a load into a new s
     buf[3] = 0xff;
     var bad: snapshot.Reader = .{ .buf = buf[0..w.end] };
     try std.testing.expectError(error.Corrupt, t.server.load(&bad));
+}
+
+/// Getattr's mode, uid, gid, rdev, size and the three times.
+const Stat = struct { mode: u32, uid: u32, gid: u32, rdev: u64, size: u64, atime: p9.Time, mtime: p9.Time, ctime: p9.Time, qid_type: u8 };
+
+fn statOf(c: *Client, fid: u32) !Stat {
+    var r = try c.ok(T.getattr, .{ fid, @as(u64, 0x7ff) });
+    _ = try r.int(u64); // valid
+    const qid_type = try r.int(u8);
+    _ = try r.bytes(12);
+    var st: Stat = undefined;
+    st.qid_type = qid_type;
+    st.mode = try r.int(u32);
+    st.uid = try r.int(u32);
+    st.gid = try r.int(u32);
+    _ = try r.int(u64); // nlink
+    st.rdev = try r.int(u64);
+    st.size = try r.int(u64);
+    _ = try r.bytes(16); // blksize, blocks
+    for ([_]*p9.Time{ &st.atime, &st.mtime, &st.ctime }) |t| {
+        t.sec = try r.int(u64);
+        t.nsec = @intCast(try r.int(u64));
+    }
+    return st;
+}
+
+test "modes, owners, times, symbolic links and device nodes" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("plain", .file, "data");
+    try t.fake.add("dir", .dir, "");
+    try t.mount(64 << 10);
+    const c = &t.client;
+
+    // What the host reports nothing about: root's, 0644 and 0755, the host's time.
+    try std.testing.expectEqual(1, try c.walk(0, 1, &.{"plain"}));
+    var st = try statOf(c, 1);
+    try std.testing.expectEqual(0o100644, st.mode);
+    try std.testing.expectEqual(0, st.uid);
+    try std.testing.expectEqual(p9.Time{ .sec = 1_700_000_000, .nsec = 123_500_000 }, st.mtime);
+    try std.testing.expectEqual(1, try c.walk(0, 2, &.{"dir"}));
+    try std.testing.expectEqual(0o040755, (try statOf(c, 2)).mode);
+
+    // chmod, chown, utimes: passed on as the guest gives them (the type bits stay the kind's).
+    _ = try c.ok(T.setattr, .{ @as(u32, 1), @as(u32, p9.setattr_mode), @as(u32, 0o104755), @as(u32, 0), @as(u32, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0) });
+    _ = try c.ok(T.setattr, .{ @as(u32, 1), @as(u32, p9.setattr_uid | p9.setattr_gid), @as(u32, 0), @as(u32, 1000), @as(u32, 100), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0) });
+    const mt = p9.setattr_mtime | p9.setattr_mtime_set | p9.setattr_atime | p9.setattr_atime_set;
+    _ = try c.ok(T.setattr, .{ @as(u32, 1), @as(u32, mt), @as(u32, 0), @as(u32, 0), @as(u32, 0), @as(u64, 0), @as(u64, 1_600_000_000), @as(u64, 7), @as(u64, 1_500_000_000), @as(u64, 999_999_999) });
+    st = try statOf(c, 1);
+    try std.testing.expectEqual(0o104755, st.mode);
+    try std.testing.expectEqual(1000, st.uid);
+    try std.testing.expectEqual(100, st.gid);
+    try std.testing.expectEqual(p9.Time{ .sec = 1_600_000_000, .nsec = 7 }, st.atime);
+    try std.testing.expectEqual(p9.Time{ .sec = 1_500_000_000, .nsec = 999_999_999 }, st.mtime);
+    try std.testing.expectEqual(4, st.size);
+    // Nothing to set: no host operation.
+    const ops = t.fake.ops;
+    _ = try c.ok(T.setattr, .{ @as(u32, 1), @as(u32, 0), @as(u32, 0), @as(u32, 0), @as(u32, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0) });
+    try std.testing.expectEqual(ops, t.fake.ops);
+    try c.fails(E.isdir, T.setattr, .{ @as(u32, 2), @as(u32, p9.setattr_size), @as(u32, 0), @as(u32, 0), @as(u32, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0), @as(u64, 0) });
+
+    // A user's attach: what its fids make is that user's, in the group the guest gives.
+    _ = try c.ok(T.attach, .{ @as(u32, 10), @as(u32, std.math.maxInt(u32)), s_(""), s_(""), @as(u32, 1000) });
+    try std.testing.expectEqual(1, try c.walk(10, 11, &.{"dir"}));
+    try std.testing.expectEqual(0, try c.walk(11, 12, &.{}));
+    _ = try c.ok(T.lcreate, .{ @as(u32, 12), s_("run.sh"), @as(u32, 0o102), @as(u32, 0o100750), @as(u32, 50) });
+    try std.testing.expectEqual(0o100750, t.fake.get("dir/run.sh").?.mode);
+    st = try statOf(c, 12);
+    try std.testing.expectEqual(0o100750, st.mode);
+    try std.testing.expectEqual(1000, st.uid);
+    try std.testing.expectEqual(50, st.gid);
+    var r = try c.ok(T.mkdir, .{ @as(u32, 11), s_("sub"), @as(u32, 0o700), @as(u32, 50) });
+    try std.testing.expectEqual(0x80, try r.int(u8));
+    try std.testing.expectEqual(0o700, t.fake.get("dir/sub").?.mode);
+    try std.testing.expectEqual(1000, t.fake.get("dir/sub").?.uid);
+    try std.testing.expectEqual(0o040700, (try statOf(c, try walkTo(c, 11, 13, "sub"))).mode);
+
+    // A symbolic link: its qid, getattr, readlink; walks see it as a link, readdir too.
+    r = try c.ok(T.symlink, .{ @as(u32, 11), s_("link"), s_("../plain"), @as(u32, 50) });
+    try std.testing.expectEqual(0x02, try r.int(u8));
+    try std.testing.expectEqualStrings("../plain", t.fake.get("dir/link").?.data.items);
+    try std.testing.expectEqual(1, try c.walk(11, 14, &.{"link"}));
+    st = try statOf(c, 14);
+    try std.testing.expectEqual(0o120777, st.mode);
+    try std.testing.expectEqual(0x02, st.qid_type);
+    try std.testing.expectEqual(8, st.size);
+    try std.testing.expectEqual(1000, st.uid);
+    r = try c.ok(T.readlink, .{@as(u32, 14)});
+    try std.testing.expectEqualStrings("../plain", try r.str());
+    try c.fails(E.inval, T.readlink, .{@as(u32, 12)});
+    try c.fails(E.exist, T.symlink, .{ @as(u32, 11), s_("link"), s_("x"), @as(u32, 0) });
+    try c.fails(E.noent, T.symlink, .{ @as(u32, 11), s_("empty"), s_(""), @as(u32, 0) });
+    try c.open(11, 0);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    try listTypes(c, 11, gpa, &names);
+
+    // Device nodes and FIFOs keep their type and number; mknod of a regular file makes one.
+    r = try c.ok(T.mknod, .{ @as(u32, 11), s_("null"), @as(u32, 0o020666), @as(u32, 1), @as(u32, 3), @as(u32, 0) });
+    try std.testing.expectEqual(0, try r.int(u8));
+    st = try statOf(c, try walkTo(c, 11, 15, "null"));
+    try std.testing.expectEqual(0o020666, st.mode);
+    try std.testing.expectEqual((1 << 8) | 3, st.rdev);
+    _ = try c.ok(T.mknod, .{ @as(u32, 11), s_("big"), @as(u32, 0o060600), @as(u32, 259), @as(u32, 300), @as(u32, 0) });
+    try std.testing.expectEqual((300 & 0xff) | (259 << 8) | ((300 & 0xffff_ff00) << 12), t.fake.get("dir/big").?.rdev);
+    _ = try c.ok(T.mknod, .{ @as(u32, 11), s_("fifo"), @as(u32, 0o010644), @as(u32, 0), @as(u32, 0), @as(u32, 0) });
+    try std.testing.expectEqual(0o010644, (try statOf(c, try walkTo(c, 11, 16, "fifo"))).mode);
+    _ = try c.ok(T.mknod, .{ @as(u32, 11), s_("reg"), @as(u32, 0o100600), @as(u32, 0), @as(u32, 0), @as(u32, 0) });
+    try std.testing.expectEqual(Kind.file, t.fake.get("dir/reg").?.kind);
+    try c.fails(E.inval, T.mknod, .{ @as(u32, 11), s_("d"), @as(u32, 0o040755), @as(u32, 0), @as(u32, 0), @as(u32, 0) });
+    names.clearRetainingCapacity();
+    try listTypes(c, 11, gpa, &names);
+    try std.testing.expectEqualStrings("./4 ../4 big/0 fifo/0 link/10 null/0 reg/8 run.sh/8 sub/4 ", names.items);
+
+    for ([_]u32{ 0, 1, 2, 10, 11, 12, 13, 14, 15, 16 }) |fid| _ = try c.ok(T.clunk, .{fid});
+    try std.testing.expectEqual(1, t.server.nodeCount());
+}
+
+fn walkTo(c: *Client, from: u32, fid: u32, name: []const u8) !u32 {
+    try std.testing.expectEqual(1, try c.walk(from, fid, &.{name}));
+    return fid;
+}
+
+/// "name/d_type " for each entry of the open directory fid.
+fn listTypes(c: *Client, fid: u32, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    var r = try c.ok(T.readdir, .{ fid, @as(u64, 0), @as(u32, 4096) });
+    const n = try r.int(u32);
+    const end = r.at + n;
+    while (r.at < end) {
+        _ = try r.bytes(13 + 8);
+        const kind = try r.int(u8);
+        try out.appendSlice(gpa, try r.str());
+        var buf: [8]u8 = undefined;
+        try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "/{d} ", .{kind}));
+    }
 }

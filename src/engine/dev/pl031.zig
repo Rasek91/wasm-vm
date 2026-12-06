@@ -69,6 +69,14 @@ pub const Pl031 = struct {
         r.regs = try from.value(Regs);
     }
 
+    /// The time in milliseconds since the epoch (with the fraction), as `seconds` counts it.
+    pub fn millis(r: *const Pl031, cpu: u32) f64 {
+        const ticks = r.counter.f(r.counter.ctx, cpu);
+        const whole: i64 = @intCast(r.epoch + ticks / timer.frequency);
+        const frac: f64 = @as(f64, @floatFromInt(ticks % timer.frequency)) / timer.frequency;
+        return @max(0, (@as(f64, @floatFromInt(whole + r.offset)) + frac) * 1000);
+    }
+
     pub fn seconds(r: *const Pl031, cpu: u32) u64 {
         const t: i64 = @intCast(r.epoch + r.counter.f(r.counter.ctx, cpu) / timer.frequency);
         return @intCast(@max(0, t + r.offset));

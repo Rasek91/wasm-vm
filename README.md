@@ -312,14 +312,28 @@ mount -t 9p -o trans=virtio share /mnt                       # in the guest
 ```
 `opfs:<dir>` serves a directory of the page's origin private file system (made if it isn't there;
 `opfs` alone is `opfs:share`). `pick` shows a button, and the guest boots once you have picked a
-folder with it (read and write permission; Chrome and Edge only). `&tag=<tag>` changes the mount
-tag (default `share`); it can be combined with `#wisp=` (`#wisp=...&token=...&share=opfs`). The
-guest's kernel needs `9p` and `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads
-itself). Every file is root's with mode 0644 (directories 0755): chmod, chown and times are
-accepted but not kept. No symbolic or hard links, device nodes or extended attributes, and a file
-removed while the guest has it open is gone at once. OPFS files are read and written
-synchronously by vCPU 0's worker; a picked folder goes through the slower asynchronous File System
-Access calls, and a file's writes reach the disk when the guest closes it or calls fsync.
+folder with it (read and write permission; Chrome and Edge only). The page remembers the folder
+(its handle in IndexedDB): the next time it boots with it at once if the browser still allows it,
+else it offers "Share <folder> again" (one click to allow it) next to "Pick another folder";
+`pick:new` shows only the picker. `&tag=<tag>` changes the mount tag (default `share`); it can be
+combined with `#wisp=` (`#wisp=...&token=...&share=opfs`). The guest's kernel needs `9p` and
+`9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself).
+
+Modes, owners, times, symbolic links, FIFOs and device nodes are kept in a small file at the top
+of the shared directory, `.wasm-vm-meta.json` (OPFS and the File System Access API have no such
+fields); the guest doesn't see it. So `chmod +x`, `chown`, `touch -d`, `ln -s`, `mkfifo`, `tar x`,
+`cp -a` and git work as on a disk, and survive a remount and a reload. A symbolic link is a small
+file holding its target (on the host, too); a FIFO or device node is an empty file. A file without
+an entry is root's, mode 0644 (directories 0755), with the host's time, so a folder without the
+file works as before. A time the guest sets counts until the file is written (by the guest or
+outside); the guest's 9p client sends times to the second. Directories get their time from the
+file (when the guest last changed them). The file is rewritten whole, atomically (the browser puts
+the new one in place when it is complete), a second after a change, on fsync and when the page is
+hidden or closed; reads and writes of file data don't touch it. No hard links (EPERM, as on vfat)
+or extended attributes, and a file removed while the guest has it open is gone at once. OPFS files
+are read and written synchronously by vCPU 0's worker; a picked folder goes through the slower
+asynchronous File System Access calls, and a file's writes reach the disk when the guest closes it
+or calls fsync.
 
 Give the guest a screen: with `#display=` in the page's URL it gets a virtio-gpu (2D, one
 scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tablet and mouse fed
@@ -394,7 +408,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
   divergence (one vCPU only). A run replays exactly: the guest's clock follows the instructions, the
   RTC starts at a fixed time, disk writes stay in memory, and the disks' and the shared directory's
-  replies reach the guest at fixed instruction counts (the vCPU waits for slow fetches). Typing, the
+  replies reach the guest at fixed instruction counts (the vCPU waits for slow fetches), with the
+  shared directory's times from the guest's clock (not the host's). Typing, the
   network's traffic and display input are logged with the instruction count they reached the guest
   at (`window.vmInputLog()`)
 - `?replay=<url>`: check mode with a recorded input log instead of the live inputs (no Wisp
@@ -406,8 +421,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   Wisp server (above); without it (or `#net=fetch`) the guest has no network card
 - `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
   (above); `ports` are the TCP ports that take HTTP or TLS (default 80,443,8080,8443)
-- `#share=opfs[:<dir>]|pick&tag=<tag>`: a directory shared with the guest over virtio-9p (above);
-  without it the guest has no shared directory
+- `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
+  (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
+  shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>`: an OCI image the page
