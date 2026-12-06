@@ -31,7 +31,9 @@ It downloads Alpine Linux for aarch64 from the Alpine mirror (build/demo-image.s
 (build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64 image, `alpine:3.24`, as an OCI
 image layout in zig-out/oci/alpine) and puts it into the site's static OCI registry, `registry/`
 (build/static-registry.sh, below), and checks GitHub Pages' limits: every file under 100 MB and
-the site under 1 GB (it is about 66 MB, 465 files).
+the site under 1 GB (it is about 84 MB, 840 files). The demo image is reproducible: the same
+APKINDEX (the branch's packages at the time) gives the same image, byte for byte, on any machine
+(times are clamped to the newest package's build time).
 
 Tests:
 ```sh
@@ -40,20 +42,39 @@ zig build test-node     # the bare programs on the wasm32 engine, and the fetch 
 build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (needs the internet)
 ```
 `zig build e2e` starts `wasm-vm serve` with the page and zig-out/site/image and `wasm-vm wisp` with
-a fresh token and the default egress policy, launches headless Chrome on a fresh profile, drives it
-over the DevTools protocol (test/e2e, on the WebSocket client in src/websocket/client.zig), waits
-for the shell prompt, runs `uname -a`, and fetches http:// and https://example.com with `wget` in
-the guest. It exits 1 on a failure, with the guest's output and the servers' and the browser's logs.
+a fresh token and the default egress policy, launches headless Chrome on a fresh profile and drives
+it over the DevTools protocol (test/e2e, on the WebSocket client in src/websocket/client.zig)
+through these scenarios (`-- --only <list>` runs some of them; each also runs alone, on a page of
+its own; about 2 minutes for all of them here):
+- `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`.
+- `apk`: `apk update`, every package of `/etc/apk/world` installed (`apk info -e`), `apk add less`
+  installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` and `apk fix`
+  find nothing to do.
+- `overlay`: a file written and synced, the page reloaded: the file is still there, the disk's
+  overlay in OPFS.
+- `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
+  after it; `?resume=1`: the variable is back and the later file gone.
+- `share`: `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
+  mounts the share, reads it and writes one, and the page reads that.
+- `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
+  canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
+  redraws the canvas.
+
+It waits for what it checks (the prompt, a marker after each command, the page's state), with
+no fixed sleeps, and exits 1 on a failure, with the guest's output and the servers' and the
+browser's logs.
 - The browser is `$CHROME`, else the first of `google-chrome`, `chromium` and similar names on the
   PATH; `$CHROME_FLAGS` adds flags (e.g. `--no-sandbox` where Chrome can't use its sandbox).
 - `-De2e-image=<dir>` boots another image, `-De2e-root=<dir>` serves another page directory, and
   `-De2e-root=zig-out/site -De2e-image=` boots the site as it is (its `image/`).
-- Options after `--`: `--mem 64`, `--smp <n>`, `--timeout <s>` (default 300), `--keep` (keep the
-  profile, the token and the logs), and `--url <url>` to open a page served by something else, e.g.
+- Options after `--`: `--only <scenario,...>`, `--mem 64`, `--smp <n>`, `--timeout <s>` (default
+  900), `--keep` (keep the profile, the token and the logs), `--serve-port`, `--wisp-port` and
+  `--devtools-port` (default: free ones the system picks), and `--url <url>` to open a page served
+  by something else, e.g.
   `python3 -m http.server -d zig-out/site 8000` and `--url http://127.0.0.1:8000/`: without the
   COOP/COEP headers the page is isolated by coi-serviceworker (it says which).
-- `--oci <ref>` boots an OCI image (`#oci=<ref>`, no network) instead and checks `uname -a` and
-  `/etc/os-release`, e.g. from the site's own registry:
+- `--oci <ref>` boots an OCI image (`#oci=<ref>`, no network) instead of the scenarios and checks
+  `uname -a` and `/etc/os-release`, e.g. from the site's own registry:
   `--url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24`.
 - The live site: `zig build e2e -- --url https://rasek91.github.io/wasm-vm/`, and
   `--oci https://rasek91.github.io/wasm-vm/registry/alpine:3.24`. The Wisp server runs on your
@@ -63,10 +84,11 @@ the guest. It exits 1 on a failure, with the guest's output and the servers' and
 
 CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and runs `zig build test`
 and `zig build test-node`. `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
-on it (engine32 from a static server through coi-serviceworker, also `#oci=` from the site's
-registry there, and engine64 with 2 vCPUs from `wasm-vm serve`), on pull requests too; it pushes
-the demo images to ghcr.io, deploys the site from main and runs `zig build e2e` against the
-deployed site (both engines, and `#oci=` from its registry). `.github/workflows/wisp.yml` builds
+on it (every scenario in engine32 from a static server through coi-serviceworker, also `#oci=`
+from the site's registry there, and every scenario in engine64 with 2 vCPUs from `wasm-vm serve`),
+on pull requests too; it pushes the demo images to ghcr.io, deploys the site from main and runs
+`zig build e2e` against the deployed site (every scenario in engine32, `boot` and `snapshot` in
+engine64 with 2 vCPUs, and `#oci=` from its registry). `.github/workflows/wisp.yml` builds
 the Wisp server's container for amd64 and arm64, pushes it to ghcr.io and runs each on a runner
 of its architecture. (Deploy, below.)
 
@@ -81,7 +103,15 @@ openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
 # http://localhost:8080/#wisp=ws://127.0.0.1:8081/&token=<the token>    with a network
 ```
 Its disk writes stay in the browser ("Reset disk" starts over). With a network,
-`wget -qO- https://example.com` or `apk update` work in the guest.
+`wget -qO- https://example.com` works in the guest, and so does apk: the image is built as apk
+would install its packages (build/demo-image.sh writes the apk database from the packages
+themselves: `/lib/apk/db/installed`, `scripts.tar.gz`, `triggers`, `/etc/apk/world`), so
+`apk update && apk add <package>` installs just that package and what it needs, `apk info` lists
+what is installed, and `apk audit --system` and `apk fix` find nothing to do (`apk audit` lists the
+configuration files the demo changed: `/etc/inittab`, `/etc/shadow`, ...). apk needs `#wisp=`:
+under `#net=fetch` the page can't reach Alpine's mirrors (they send no CORS headers). With
+`#display=1` fbcon shows on the canvas and root is logged in on tty1 there too (OpenRC's hwdrivers
+loads the modules of the devices the page gives the guest).
 
 ### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz` or EFI zboot `vmlinuz`, e.g. Alpine's
