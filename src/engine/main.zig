@@ -1542,6 +1542,8 @@ test {
     _ = @import("net/ring.zig");
     _ = @import("net/eth.zig");
     _ = @import("net/ipv4.zig");
+    _ = @import("net/ipv6.zig");
+    _ = @import("net/ndp.zig");
     _ = @import("net/arp.zig");
     _ = @import("net/udp.zig");
     _ = @import("net/dhcp.zig");

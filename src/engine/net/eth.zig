@@ -8,6 +8,7 @@ pub const broadcast: Mac = @splat(0xff);
 
 pub const type_ipv4 = 0x0800;
 pub const type_arp = 0x0806;
+pub const type_ipv6 = 0x86dd;
 
 pub const Frame = struct {
     dst: Mac,
