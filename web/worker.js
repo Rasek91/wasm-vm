@@ -15,9 +15,10 @@
 // Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (snapshot.js DISKS) unless the
 // page says not to or OPFS is busy (another tab has the disk), then in memory. Snapshots: the page
 // pauses every worker between slices ('pause', each answers 'paused'), has vCPU 0's save the machine
-// ('snapshot': snapshot.js saveSnapshot), then lets them go on ('resume'). A page resuming a snapshot
-// gives vCPU 0's worker `resume` (its meta.json): it sets the machine up as usual, then loads the
-// snapshot instead of booting.
+// ('snapshot': snapshot.js saveSnapshot, its data compressed by a pool of workers this one starts,
+// snapshot.js Pool), then lets them go on ('resume'). A page resuming a snapshot gives vCPU 0's
+// worker `resume` (its meta.json): it sets the machine up as usual, then loads the snapshot instead
+// of booting (decompressed by the pool).
 //
 // Check mode (one vCPU) replays: the guest's clock follows its instructions, the RTC starts at a
 // fixed time, and the host's replies reach the guest at fixed instruction counts. After every
@@ -31,7 +32,6 @@
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
-import { DISKS, resumeSnapshot, saveSnapshot } from './snapshot.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
 import { ShareHost } from './share.js';
@@ -55,8 +55,16 @@ let display = null;
 // Paused for a snapshot: the next slice waits in `parked` until 'resume'.
 let paused = false;
 let parked = null;
-// vCPU 0's worker: what snapshots need (set by start).
+// vCPU 0's worker: what snapshots need (set by start), and the workers that compress and
+// decompress their data (snapshot.js Pool, started the first time it's needed).
 let machine = null;
+let pool = null;
+// snapshot.js, loaded by vCPU 0's worker only (when it has a disk, or a snapshot to take or resume).
+const snapshots = () => import('./snapshot.js');
+const getPool = () => (pool ??= snapshots().then((s) => s.Pool.start(machine.memory)).catch((e) => {
+  pool = null;
+  throw e;
+}));
 let thisCpu = -1;
 // vCPU 0's worker in check mode: the inputs from outside, delivered at the start of a slice.
 let inputs = null;
@@ -159,7 +167,7 @@ async function openOverlay(spec, persist) {
   const n = spec.size / spec.chunk_size;
   if (persist && syncAccess()) {
     try {
-      const store = await SyncFiles.open(`${DISKS}/${spec.id}`, ['index', 'data']);
+      const store = await SyncFiles.open(`${(await snapshots()).DISKS}/${spec.id}`, ['index', 'data']);
       try {
         return new Overlay(store, spec.chunk_size, n);
       } catch (e) {
@@ -196,9 +204,14 @@ async function snapshot(meta) {
   for (let tries = 0; ; tries++) {
     while (share?.pending) await share.pending;
     try {
-      return await saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta });
+      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta, pool: getPool });
     } catch (e) {
-      if (!/snapshot_busy/.test(e.message) || tries > 100) throw e;
+      if (!/snapshot_busy/.test(e.message) || tries > 100) {
+        // The pool may be stuck halfway: the next snapshot starts another.
+        pool?.then((p) => p.terminate(), () => {});
+        pool = null;
+        throw e;
+      }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
@@ -233,7 +246,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     if (screen) display = new DisplayHost(vm, screen);
     machine = { vm, memory, imageId, now, check };
     if (resume) {
-      const r = await resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume });
+      const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
       postMessage({ type: 'resumed', ...r });
     } else if (kernel) {
       const t0 = performance.now();

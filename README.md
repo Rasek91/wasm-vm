@@ -364,7 +364,7 @@ aren't reused until the overlay is reset.
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
 aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's
 buffers) and the disks' overlay indexes. The "Snapshot" button (or `window.vmSnapshot.take()`)
-pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume and Delete.
+pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, Export and Delete.
 `?resume=1` resumes the image's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs, RAM and engine build. `?mem`, `?smp`
 and `?ram` default to the snapshot's, and the engine says what doesn't match. After a resume:
@@ -376,6 +376,26 @@ and `?ram` default to the snapshot's, and the engine says what doesn't match. Af
 - The guest's clock continues from the snapshot's time, so its wall clock lags behind by however
   long the snapshot sat (`hwclock -s` or NTP fixes this; the RTC reads the real time).
 - Check mode (`?check=1`) has no snapshots.
+
+The snapshot's RAM pages and display buffers are compressed (deflate-raw, the browser's
+`CompressionStream`) in independent 1 MiB blocks, by a pool of workers (one per core, at most 8)
+that read and write the shared memory directly. So taking and resuming a snapshot uses every core.
+A booted Alpine shell snapshot is about 15 MB instead of 55 MB, and a Debian 13 one about 90 MB
+instead of 275 MB. Snapshots taken before compression (uncompressed) still resume.
+
+To move a snapshot to another browser, profile or machine, click "Export" next to it in
+"Snapshots" (or call `window.vmSnapshot.download(id)`). This downloads one file,
+`wasm-vm-<id>.snapshot`. The file holds the compressed snapshot and the disk overlay chunks it
+needs (compressed too), plus a manifest naming the image and the engine build, with a SHA-256 for
+every part. To bring it in, open a page of the same image (the same `vm.json`, e.g. the same site)
+and click "Import", or drop the file onto the page, or pass `?import=<url>` (same origin, or a
+server that allows CORS). The page checks the file, stores it in OPFS and resumes it, with
+`?resume=<id>` in the URL from then on. The first resume copies the snapshot's disk chunks into the
+local disk overlay. The import is refused with a message if the file isn't an export, has another
+format version, is truncated or damaged (a hash doesn't match), or is of another image or engine
+build. The engine build matters because snapshots only resume on the build that took them. A page
+of `?kernel=` URLs (instead of an image) names its image by those URLs, so its exports only import
+on the same URLs.
 
 Or run a bare test program:
 ```sh
@@ -433,6 +453,7 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then; the default in check
   mode, `?overlay=1` keeps them)
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting
+- `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
