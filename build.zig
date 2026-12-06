@@ -176,9 +176,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(e2e_tests).step);
 
     // The disk overlay and check mode's ordered disk host (web/disk.js) against a store in memory,
-    // check mode's input log (web/replay.js), and the shared directory's host and metadata
-    // (web/share.js, web/sharemeta.js) against a directory in memory, in node.
-    for ([_][]const u8{ "test/node/disk.mjs", "test/node/replay.mjs", "test/node/share.mjs" }) |script| {
+    // check mode's input log (web/replay.js), the shared directory's host and metadata
+    // (web/share.js, web/sharemeta.js) against a directory in memory, and snapshot compression and
+    // export files (web/pack.js), in node.
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs" }) |script| {
         const node_tests = b.addSystemCommand(&.{ "node", script });
         node_tests.has_side_effects = true;
         test_step.dependOn(&node_tests.step);

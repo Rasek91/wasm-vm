@@ -39,7 +39,9 @@
   <div id="bar">
     <div id="status">loading</div>
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
-    <button id="snaps" title="List this image's snapshots, to resume or delete">Snapshots</button>
+    <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
+    <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
+    <input id="import-file" type="file" hidden>
     <button id="reset" title="Discard this image's disk writes and snapshots, and start over">Reset disk</button>
   </div>
   <div id="snapshots" hidden></div>

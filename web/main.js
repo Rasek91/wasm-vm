@@ -53,6 +53,8 @@
 //                    The page needs the same image, devices (#wisp, #share, #display), vCPUs, RAM and
 //                    engine build as when it was taken (?mem, ?smp and ?ram default to the
 //                    snapshot's); the disks go back to what they were then.
+//   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
+//                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
 //   #wisp=<url>&token=<token>&dns=<ip[:port]>
@@ -98,9 +100,12 @@
 // (for headless tests).
 //
 // Snapshots (snapshot.js): the "Snapshot" button (window.vmSnapshot.take()) pauses every vCPU
-// between slices and saves the machine (CPU state, the RAM that isn't zeros, every device) and the
-// disks' overlay indexes to OPFS; "Snapshots" lists them, to resume or delete (vmSnapshot.list(),
-// .remove(id)). After a resume the guest goes on where it was, with these differences:
+// between slices and saves the machine (CPU state, the RAM that isn't zeros, compressed, every
+// device) and the disks' overlay indexes to OPFS; "Snapshots" lists them, to resume, export or
+// delete (vmSnapshot.list(), .exportBlob(id), .download(id), .remove(id)). An export is one file
+// (pack.js) with the disks' chunks the snapshot needs; "Import" (or dropping the file on the page,
+// or ?import=<url>; vmSnapshot.import(blob)) brings it into another browser's page of the same image
+// and resumes it. After a resume the guest goes on where it was, with these differences:
 //   - the network starts over: the TCP connections the guest had get resets (RSTs), UDP flows are
 //     gone; its address and DHCP lease stay valid (the network hands out fixed ones);
 //   - the shared directory's open files are opened again by path when the guest next uses them (one
@@ -115,7 +120,7 @@ import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
-import { diskId, hex, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
+import { diskId, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { decodeLog, encodeLog } from './replay.js';
 import { ociOptions, pullOci } from './oci.js';
 
@@ -138,7 +143,7 @@ let nCpus = Number(params.get('smp') ?? 1);
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
 const overlay = params.has('overlay') ? params.get('overlay') !== '0' : !check;
 const rtc = !params.has('rtc') ? (check ? CHECK_RTC : null) : params.get('rtc') === 'now' ? null : Number(params.get('rtc'));
-const resume = params.get('resume');
+let resume = params.get('resume');
 const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 let build = buildName();
 const statusLine = document.getElementById('status');
@@ -153,6 +158,21 @@ let workers = [];
 let wisp = null;
 // The network's state for the status line and window.vmLive (set by main).
 let net = null;
+
+// The SHA-256 (hex) of engine build `m` (32 or 64), fetched once.
+const engineHashes = new Map();
+function engineOf(m) {
+  if (!engineHashes.has(String(m))) {
+    engineHashes.set(String(m), (async () => {
+      const response = await fetch(`engine${m}.wasm`);
+      if (!response.ok) throw new Error(`engine${m}.wasm: ${response.status} ${response.statusText}`);
+      return hex(await sha256(new Uint8Array(await response.arrayBuffer())));
+    })());
+  }
+  return engineHashes.get(String(m));
+}
+
+const mb = (n) => (n / 1e6).toFixed(1);
 
 function status(text, error = false) {
   statusLine.textContent = `${build} · ${text}`;
@@ -316,6 +336,49 @@ async function main() {
     const rest = hashParams.toString();
     history.replaceState(null, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`);
   }
+  // Importing a snapshot: the export file dropped on the page, picked with "Import", or ?import=.
+  const importFile = async (blob, name) => {
+    status(`importing snapshot ${name}`);
+    const t0 = performance.now();
+    const m = await importSnapshot(blob, { imageId: imageHex, disks: image?.disks ?? [], engineOf, name });
+    console.info(`imported snapshot ${m.id} (${mb(blob.size)} MB) in ${Math.round(performance.now() - t0)} ms`);
+    return m;
+  };
+  // This page resuming snapshot `id`, with the snapshot's ?mem, ?smp and ?ram.
+  const resumeHere = (id) => {
+    const search = new URLSearchParams(location.search);
+    for (const name of ['import', 'mem', 'smp', 'ram']) search.delete(name);
+    search.set('resume', id);
+    return `${location.pathname}?${search}${location.hash}`;
+  };
+  const importAndResume = (blob, name) =>
+    importFile(blob, name).then((m) => location.assign(resumeHere(m.id)), (e) => status(`import: ${e.message}`, true));
+  addEventListener('dragover', (e) => e.preventDefault());
+  addEventListener('drop', (e) => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (file) importAndResume(file, file.name);
+  });
+  const picker = document.getElementById('import-file');
+  document.getElementById('import').onclick = () => picker.click();
+  picker.onchange = () => {
+    if (picker.files[0]) importAndResume(picker.files[0], picker.files[0].name);
+  };
+  window.vmImport = (blob, name = 'blob') => importFile(blob, name);
+  if (params.has('import')) {
+    const url = absolute(params.get('import'));
+    status(`fetching snapshot ${url}`);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`?import=${url}: ${response.status} ${response.statusText}`);
+    const m = await importFile(await response.blob(), url);
+    window.vmImported = m;
+    resume = m.id;
+    // The page's own URL (`params` has the image's defaults by now).
+    const search = new URLSearchParams(location.search);
+    search.delete('import');
+    search.set('resume', m.id);
+    history.replaceState(null, '', `${location.pathname}?${search}${location.hash}`);
+  }
   let snapshot = null; // the meta.json of the snapshot to resume
   if (resume) {
     const all = await listSnapshots(imageHex);
@@ -478,11 +541,32 @@ async function main() {
     search.set('resume', id);
     return `${location.pathname}?${search}${location.hash}`;
   };
+  const exportBlob = async (id) => {
+    const m = (await listSnapshots(imageHex)).find((s) => s.id === id);
+    if (!m) throw new Error(`no snapshot ${id} of this image`);
+    return exportSnapshot(m);
+  };
+  // Saves the export file of snapshot `id` (a download).
+  const download = async (id) => {
+    const t0 = performance.now();
+    const blob = await exportBlob(id);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `wasm-vm-${id}.snapshot`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    return { bytes: blob.size, ms: performance.now() - t0, name: a.download };
+  };
   window.vmSnapshot = {
     take: takeSnapshot,
     list: () => listSnapshots(imageHex),
     remove: removeSnapshot,
     resumeUrl,
+    exportBlob,
+    download,
+    import: (blob, name) => window.vmImport(blob, name),
   };
   const panel = document.getElementById('snapshots');
   const showSnapshots = async () => {
@@ -493,18 +577,30 @@ async function main() {
     for (const m of list) {
       const row = table.insertRow();
       row.insertCell().textContent = new Date(m.created).toLocaleString();
-      row.insertCell().textContent = `${(m.bytes / 1e6).toFixed(1)} MB`;
+      row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}`;
       row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}`;
       const go = document.createElement('button');
       go.textContent = 'Resume';
       go.onclick = () => location.assign(resumeUrl(m.id));
+      const out = document.createElement('button');
+      out.textContent = 'Export';
+      out.title = 'Download it as one file, to import into another browser';
+      out.onclick = async () => {
+        status(`exporting snapshot ${m.id}`);
+        try {
+          const d = await download(m.id);
+          status(`exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB in ${Math.round(d.ms)} ms`);
+        } catch (e) {
+          status(`exporting snapshot ${m.id}: ${e.message}`, true);
+        }
+      };
       const del = document.createElement('button');
       del.textContent = 'Delete';
       del.onclick = async () => {
         await removeSnapshot(m.id).catch((e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
         showSnapshots();
       };
-      row.insertCell().append(go, ' ', del);
+      row.insertCell().append(go, ' ', out, ' ', del);
     }
     panel.append(table);
   };
@@ -516,7 +612,7 @@ async function main() {
     status('taking a snapshot');
     try {
       const m = await takeSnapshot();
-      status(`snapshot ${m.id}: ${(m.bytes / 1e6).toFixed(1)} MB in ${Math.round(m.ms)} ms`);
+      status(`snapshot ${m.id}: ${mb(m.bytes)} MB (${mb(m.rawBytes)} MB uncompressed) in ${Math.round(m.ms)} ms`);
       if (!panel.hidden) showSnapshots();
     } catch (e) {
       status(`snapshot: ${e.message}`, true);
@@ -574,7 +670,8 @@ async function main() {
         break;
       case 'resumed':
         window.vmResumed = { id: snapshot.id, ...data };
-        status(`resumed snapshot ${snapshot.id} (${(data.bytes / 1e6).toFixed(1)} MB in ${Math.round(data.ms)} ms)`);
+        status(`resumed snapshot ${snapshot.id} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
+          `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''})`);
         break;
       case 'warning':
         warnings.push(data.message);

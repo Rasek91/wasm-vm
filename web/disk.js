@@ -123,6 +123,22 @@ export class Overlay {
     return this.slots.slice();
   }
 
+  // Importing a snapshot: a new slot holding `bytes` (a whole chunk) for no chunk yet; returns it
+  // (+ 1, as in the index). `seal` once they're all in.
+  append(bytes) {
+    const slot = this.nSlots++;
+    this.store.write('data', slot * this.chunkSize, bytes);
+    this.counters.slotWrites++;
+    return slot + 1;
+  }
+
+  // The appended slots frozen (a snapshot's), and durable.
+  seal() {
+    this.frozen = this.nSlots;
+    this.writeIndex();
+    this.flush();
+  }
+
   // Resuming a snapshot: back to the index `freeze` gave it.
   adopt(slots) {
     if (slots.length !== this.nChunks || slots.some((s) => s > this.nSlots)) throw new Error('the snapshot\'s disk index doesn\'t fit the disk overlay');
