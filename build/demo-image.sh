@@ -8,7 +8,13 @@
 # with their dependencies from its APKINDEX. Downloads are kept in the work dir (default
 # ${XDG_CACHE_HOME:-~/.cache}/wasm-vm/demo); nothing from them runs on the host (the .apk files are
 # only extracted with tar). <out dir>/SOURCES.txt lists every file used, with its sha256.
-# Needs: curl, tar (GNU), awk, sha256sum, and zig-out/bin/wasm-vm (`zig build`; or $WASM_VM).
+# The packages are installed as apk would install them, but for their scripts (the minirootfs ran
+# the ones that matter, busybox's links): the apk database (/lib/apk/db/installed, scripts.tar.gz,
+# triggers, /etc/apk/world) records every one of them, from the APKINDEX, their .PKGINFO and their
+# files, so apk in the guest sees them installed. Times are clamped to the newest package's build
+# time: the same index gives the same image, byte for byte, on any machine.
+# Needs: curl, tar (GNU), gzip, awk, sha1sum, sha256sum, base64, od, and zig-out/bin/wasm-vm
+# (`zig build`; or $WASM_VM).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$(realpath -m "$1")
@@ -19,6 +25,8 @@ MINIROOTFS=alpine-minirootfs-3.24.0-aarch64.tar.gz
 MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
 B=$MIRROR/$BRANCH
 PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt"
+umask 022
+export LC_ALL=C
 mkdir -p "$WORK"
 
 # fetch <dir> <url>...: downloads into <dir> once (a fresh directory each time it isn't complete).
@@ -37,10 +45,15 @@ rm -rf "$WORK/index" && mkdir -p "$WORK/index"
 curl -fsSL --retry 3 -o "$WORK/index/APKINDEX.tar.gz" "$B/main/aarch64/APKINDEX.tar.gz"
 tar -xzf "$WORK/index/APKINDEX.tar.gz" -C "$WORK/index" APKINDEX
 
+# The packages wanted: ours, and the minirootfs's (in their latest versions, so every package
+# installed is of the index); /etc/apk/world: ours and the minirootfs's.
+MINI_PACKAGES=$(tar -xOzf "$WORK/release/$MINIROOTFS" ./lib/apk/db/installed | sed -n 's/^P://p' | tr '\n' ' ')
+WORLD=$( (tar -xOzf "$WORK/release/$MINIROOTFS" ./etc/apk/world; printf '%s\n' $PACKAGES) | sort -u)
+
 # The packages and their dependencies: "<name>-<version>.apk<tab><licence>" per line. A dependency is a package
 # name or something one provides (so:libc.musl-aarch64.so.1, cmd:sh, ...); a package of that name
 # wins, else the provider with the highest k: (provider priority). "!name" (conflicts) is skipped.
-awk -v want="$PACKAGES" '
+awk -v want="$PACKAGES $MINI_PACKAGES" '
   BEGIN { RS = ""; FS = "\n" }
   {
     pkg = ""; ver = ""; deps = ""; provides = ""; prio = 0; lic = ""
@@ -81,25 +94,116 @@ while IFS=$'\t' read -r apk _; do
   mv "$WORK/apk/$apk.part" "$WORK/apk/$apk"
 done < "$WORK/packages.txt"
 
-# The root filesystem: the minirootfs, then every package but the kernel on top.
+# The root filesystem: the minirootfs (its packages' scripts have run: busybox's links), then
+# every package on top, the kernel too (/boot, /lib/modules).
 R=$WORK/rootfs
-K=$WORK/kernel
-rm -rf "$R" "$K" && mkdir -p "$R" "$K"
+P=$WORK/pkg
+rm -rf "$R" "$P" "$WORK/db" && mkdir -p "$R" "$WORK/db/scripts"
 tar -xpzf "$WORK/release/$MINIROOTFS" -C "$R"
-extract() {
-  tar -xpzf "$1" -C "$2" --warning=no-unknown-keyword \
-    --exclude=.PKGINFO --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude=.trigger
-}
+: > "$WORK/db/installed"
+: > "$WORK/db/triggers"
 while IFS=$'\t' read -r apk _; do
-  case $apk in
-    linux-virt-*) extract "$WORK/apk/$apk" "$K" ;;
-    *) extract "$WORK/apk/$apk" "$R" ;;
-  esac
+  # The package's signature, control files (.PKGINFO, its scripts) and files, in a directory of
+  # its own: its database entry is made from them, then its files go on top of the root.
+  rm -rf "$P" && mkdir -p "$P"
+  tar -xpzf "$WORK/apk/$apk" -C "$P" --warning=no-unknown-keyword
+  # Files the owner can't read (bin/bbsuid is 4111) get u+r: they are read here and by the image builder.
+  find "$P" -type f ! -perm -u=r -exec chmod u+r {} +
+  pkginfo() { sed -n "s/^$1 = //p" "$P/.PKGINFO"; }
+  name=$(pkginfo pkgname)
+  # The identity apk knows the package by (the APKINDEX's C:, the SHA-1 of its control part), in hex.
+  csum=$(awk -v p="$name" 'BEGIN { RS = ""; FS = "\n" } { for (i = 1; i <= NF; i++) if ($i == "P:" p) for (i = 1; i <= NF; i++) if ($i ~ /^C:/) print substr($i, 3) }' "$WORK/index/APKINDEX")
+  hex=$(printf '%s' "${csum#Q1}" | base64 -d | od -An -v -tx1 | tr -d ' \n')
+  for s in "$P"/.pre-* "$P"/.post-* "$P"/.trigger; do
+    if [ -e "$s" ]; then install -m 755 "$s" "$WORK/db/scripts/$name-$(pkginfo pkgver).X1$hex.${s##*/.}"; fi
+  done
+  triggers=$(pkginfo triggers | tr '\n' ' ')
+  replaces=$(pkginfo replaces | tr '\n' ' ')
+  priority=$(pkginfo replaces_priority)
+  if [ -e "$P/.trigger" ] && [ -n "$triggers" ]; then echo "$csum ${triggers% }" >> "$WORK/db/triggers"; fi
+  # The SHA-1 of every file's data and every symlink's target: "<hex> <path>".
+  rm -f "$P"/.PKGINFO "$P"/.SIGN.* "$P"/.pre-* "$P"/.post-* "$P"/.trigger
+  (cd "$P" && find . -type f -print0 | sort -z | xargs -0r sha1sum | sed 's|^\([0-9a-f]*\)  \./|\1 |') > "$WORK/db/sums"
+  (cd "$P" && find . -type l -printf '%P\0%l\0') | while IFS= read -r -d '' path && IFS= read -r -d '' target; do
+    echo "$(printf '%s' "$target" | sha1sum | cut -d' ' -f1) $path"
+  done >> "$WORK/db/sums"
+  # Its entry in /lib/apk/db/installed: the APKINDEX's lines, r: and q: from .PKGINFO, then its
+  # directories (F:, with M:uid:gid:mode when not 0:0:755) in the archive's order, each with its
+  # files (R:, a:uid:gid:mode when not 0:0:644, Z: the SHA-1 as Q1 and base64).
+  tar -tvzf "$WORK/apk/$apk" --numeric-owner --quoting-style=literal --warning=no-unknown-keyword |
+    awk -v p="$name" -v replaces="$replaces" -v priority="$priority" \
+      -v index_file="$WORK/index/APKINDEX" -v sums="$WORK/db/sums" '
+    function mode(perm,   m, i, c) {
+      m = 0
+      for (i = 2; i <= 10; i++) {
+        c = substr(perm, i, 1)
+        m = m * 2 + (c != "-" && c != "S" && c != "T")
+      }
+      if (substr(perm, 4, 1) ~ /[sS]/) m += 2048
+      if (substr(perm, 7, 1) ~ /[sS]/) m += 1024
+      if (substr(perm, 10, 1) ~ /[tT]/) m += 512
+      return sprintf("%o", m)
+    }
+    function b64(h,   chars, out, i, n, v, k, bytes) {
+      chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+      out = ""
+      for (i = 1; i <= length(h); i += 6) {
+        n = length(substr(h, i, 6)) / 2; v = 0
+        for (k = 0; k < 3; k++) v = v * 256 + (k < n ? hexval[substr(h, i + 2 * k, 2)] : 0)
+        for (k = 0; k < 4; k++) out = out (k <= n ? substr(chars, int(v / 2 ^ (18 - 6 * k)) % 64 + 1, 1) : "=")
+      }
+      return out
+    }
+    BEGIN {
+      for (i = 0; i < 256; i++) hexval[sprintf("%02x", i)] = i
+      while ((getline line < sums) > 0) sum[substr(line, 42)] = substr(line, 1, 40)
+      RS = ""; FS = "\n"
+      while ((getline < index_file) > 0) for (i = 1; i <= NF; i++) if ($i == "P:" p) print
+      RS = "\n"; FS = " "
+      sub(/ $/, "", replaces)
+      if (replaces != "") print "r:" replaces
+      if (priority != "") print "q:" priority
+    }
+    {
+      # "<perm> <uid>/<gid> <size> <date> <time> <name>[ -> <target>]"
+      perm = $1; split($2, owner, "/")
+      line = $0; for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", line)
+      if (line ~ /^\.[^\/]*$/) next
+      kind = substr(perm, 1, 1)
+      if (kind == "l") sub(/ -> .*/, "", line)
+      if (kind == "h") sub(/ link to .*/, "", line)
+      acl = owner[1] ":" owner[2] ":" mode(perm)
+      if (kind == "d") {
+        sub(/\/$/, "", line)
+        if (!(line in seen)) { seen[line] = 1; dirs[++ndirs] = line }
+        if (acl != "0:0:755") dacl[line] = acl
+        next
+      }
+      dir = line; file = line
+      if (sub(/\/[^\/]*$/, "", dir)) sub(/^.*\//, "", file); else dir = ""
+      if (!(dir in seen)) { seen[dir] = 1; dirs[++ndirs] = dir }
+      if (!(line in sum)) { print "no checksum for " line > "/dev/stderr"; exit 1 }
+      files[dir] = files[dir] "R:" file "\n" (acl != "0:0:644" ? "a:" acl "\n" : "") "Z:Q1" b64(sum[line]) "\n"
+    }
+    END {
+      for (i = 1; i <= ndirs; i++) {
+        print "F:" dirs[i]
+        if (dirs[i] in dacl) print "M:" dacl[dirs[i]]
+        printf "%s", files[dirs[i]]
+      }
+      print ""
+    }' >> "$WORK/db/installed"
+  tar -cf - -C "$P" . | tar -xpf - -C "$R"
 done < "$WORK/packages.txt"
-# Files the owner can't read (bin/bbsuid is 4111) get u+r: the image builder reads them.
-find "$R" -type f ! -perm -u=r -exec chmod u+r {} +
-KVER=$(basename "$(ls -d "$K"/lib/modules/[0-9]*)")
-mkdir -p "$R/lib/modules" && cp -a "$K/lib/modules/$KVER" "$R/lib/modules/"
+rm -rf "$P"
+install -m 644 "$WORK/db/installed" "$WORK/db/triggers" "$R/lib/apk/db/"
+rm -f "$R/lib/apk/db/scripts.tar.gz"
+EPOCH=$(awk '/^t:/ { t = substr($0, 3) + 0; if (t > max) max = t } END { print max }' "$WORK/db/installed")
+(cd "$WORK/db/scripts" && tar -cf - --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -- *) |
+  gzip -9n > "$R/lib/apk/db/scripts.tar.gz"
+chmod 644 "$R/lib/apk/db/scripts.tar.gz"
+printf '%s\n' $WORLD > "$R/etc/apk/world"
+KVER=$(basename "$(ls -d "$R"/lib/modules/[0-9]*)")
 
 cat > "$R/etc/inittab" <<'EOT'
 ::sysinit:/sbin/openrc sysinit
@@ -124,7 +228,8 @@ server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`), then try
   wget -qO- https://example.com     curl -I https://alpinelinux.org     apk update
 
 EOT
-# Networking: virtio_net at boot, eth0 on DHCP (busybox udhcpc through ifupdown-ng).
+# Networking: virtio_net at boot, eth0 on DHCP (busybox udhcpc through ifupdown-ng). hwdrivers
+# loads the modules of the devices there are (#display=: virtio-gpu, virtio-input, evdev).
 echo virtio_net > "$R/etc/modules"
 cat > "$R/etc/network/interfaces" <<'EOT'
 auto lo
@@ -133,15 +238,19 @@ iface lo inet loopback
 auto eth0
 iface eth0 inet dhcp
 EOT
-for s in sysinit:devfs sysinit:dmesg boot:modules boot:hostname boot:bootmisc boot:syslog boot:networking; do
+for s in sysinit:devfs sysinit:dmesg sysinit:hwdrivers boot:modules boot:hostname boot:bootmisc boot:syslog boot:networking; do
   lvl=${s%%:*}; svc=${s#*:}
   mkdir -p "$R/etc/runlevels/$lvl" && ln -sf "/etc/init.d/$svc" "$R/etc/runlevels/$lvl/$svc"
 done
 mkdir -p "$R/etc/runlevels/default" "$R/etc/runlevels/shutdown"
 grep -qx /bin/bash "$R/etc/shells" || echo /bin/bash >> "$R/etc/shells"
 
+# The same files with the same times give the same image: everything the build touched gets the
+# newest package's build time (as SOURCE_DATE_EPOCH clamps).
+find "$R" -newermt "@$EPOCH" -print0 | xargs -0r touch -h -d "@$EPOCH"
+
 rm -rf "$OUT"
-"$WASM_VM" image --rootfs "$R" --kernel "$K/boot/vmlinuz-virt" --modules "$R/lib/modules/$KVER" --out "$OUT"
+"$WASM_VM" image --rootfs "$R" --kernel "$R/boot/vmlinuz-virt" --modules "$R/lib/modules/$KVER" --out "$OUT"
 {
   echo "The demo image of wasm-vm (build/demo-image.sh): Alpine Linux $BRANCH for aarch64, kernel $KVER,"
   echo "made of the files below from $B, each under its own licence (SPDX, from the"
