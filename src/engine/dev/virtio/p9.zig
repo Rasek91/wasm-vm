@@ -13,9 +13,12 @@
 //! fid points to a node of a name tree (`Node`: parent and name), which holds the nodes it walks
 //! through; renaming a directory therefore moves the fids below it too. A qid's path is the hash
 //! of the file's path when its node was made (or last renamed), so a file keeps its inode number
-//! while the guest uses it and gets the same one when it comes back. There is no ownership: every
-//! file is root's, mode 0644 (directories 0755), and chmod and chown are accepted but change
-//! nothing. Symlinks, hard links, device nodes and extended attributes aren't supported (EPERM,
+//! while the guest uses it and gets the same one when it comes back.
+//!
+//! Modes, owners, times, symbolic links and device nodes are the host's business: it reports them
+//! in `Attr` (web/share.js keeps them in a metadata file of the directory) and the server passes
+//! on what the guest sets (setattr, and the mode, owner and group of what it makes: the owner is
+//! the user the fid was attached as). Hard links and extended attributes aren't supported (EPERM,
 //! EOPNOTSUPP).
 //!
 //! The device (`P9`): `take` gives the host the next request (copied out of the chain), `reply`
@@ -47,9 +50,11 @@ pub const max_name = 255;
 pub const node_max = 16384;
 const fid_slots = 2 * node_max;
 
-/// What the guest sees of every file.
+/// What the guest sees of a file the host reports no mode for.
 const file_mode = 0o100644;
 const dir_mode = 0o040755;
+const symlink_mode = 0o120777;
+const s_ifmt = 0o170000;
 const block = 4096;
 
 /// Message types (9P2000.L, and the 9P2000 ones it keeps).
@@ -109,18 +114,39 @@ const o_accmode = 3;
 const o_excl = 0o200;
 const o_trunc = 0o1000;
 const o_directory = 0o200000;
-const setattr_size = 1 << 3;
+pub const setattr_mode = 1 << 0;
+pub const setattr_uid = 1 << 1;
+pub const setattr_gid = 1 << 2;
+pub const setattr_size = 1 << 3;
+pub const setattr_atime = 1 << 4;
+pub const setattr_mtime = 1 << 5;
+pub const setattr_ctime = 1 << 6;
+/// With atime/mtime: the time given (else the host's "now").
+pub const setattr_atime_set = 1 << 7;
+pub const setattr_mtime_set = 1 << 8;
 const at_removedir = 0x200;
 const getattr_basic = 0x7ff;
+const dt_unknown = 0;
 const dt_dir = 4;
 const dt_reg = 8;
+const dt_lnk = 10;
 const qt_dir = 0x80;
+const qt_symlink = 0x02;
+/// Tattach's n_uname when the client sends none.
+const no_uname = std.math.maxInt(u32);
 const v9fs_magic = 0x01021997;
 const header_len = 7;
 /// size, type, tag and the count of an Rread or Rreaddir.
 const io_header = header_len + 4;
 
-pub const Kind = enum(u32) { none, file, dir };
+/// What a path is: `special` is a FIFO, socket or device node (its mode says which).
+pub const Kind = enum(u32) { none, file, dir, symlink, special };
+
+/// A time: seconds since the epoch and nanoseconds.
+pub const Time = struct {
+    sec: u64 = 0,
+    nsec: u32 = 0,
+};
 
 pub const Qid = struct {
     kind: Kind,
@@ -130,9 +156,15 @@ pub const Qid = struct {
 /// A file's attributes as the host reports them.
 pub const Attr = struct {
     kind: Kind = .none,
+    /// st_mode with the file type; 0: the default for the kind (0644 files, 0755 directories).
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    rdev: u64 = 0,
     size: u64 = 0,
-    /// Last modification, milliseconds since the epoch.
-    mtime_ms: f64 = 0,
+    atime: Time = .{},
+    mtime: Time = .{},
+    ctime: Time = .{},
 };
 
 /// One operation on the host's directory. Paths are relative to it ("" is the directory itself),
@@ -142,24 +174,39 @@ pub const Op = struct {
     /// remove: `remove_dir`; create: `create_excl`, `create_trunc`.
     flags: u32 = 0,
     path: []const u8 = "",
-    /// rename: the new path; walk: the names, '/'-separated ("." and ".." among them).
+    /// rename: the new path; walk: the names, '/'-separated ("." and ".." among them); symlink:
+    /// the link's target.
     path2: []const u8 = "",
-    /// read, write: where in the file; truncate: the size; readdir: the first entry's index.
+    /// read, write: where in the file; truncate, setattr: the size; readdir: the first entry's
+    /// index.
     offset: u64 = 0,
     /// read: the bytes wanted, into `out`; write: the bytes, in `in`; readdir: the most 9P
-    /// directory entry bytes (24 + the name's length each) the entries may take.
+    /// directory entry bytes (24 + the name's length each) the entries may take; readlink: the
+    /// longest target that fits.
     count: u32 = 0,
-    /// read: the file's bytes go here; readdir: the entries, each a kind byte (1 file, 2
-    /// directory), the name's length (a byte) and the name.
+    /// read: the file's bytes go here; readdir: the entries, each a kind byte (`Kind`), the name's
+    /// length (a byte) and the name; readlink: the target.
     out: []u8 = &.{},
     in: []const u8 = "",
+    /// create, mkdir, symlink, mknod: the new file's mode (mknod: with its type), owner and group;
+    /// setattr: the ones `valid` says.
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    /// setattr: Linux's P9_ATTR_* bits (`setattr_*`).
+    valid: u32 = 0,
+    /// mknod: the device number (Linux's encoding: major << 8 | minor, larger ones spread).
+    rdev: u64 = 0,
+    /// setattr: the times, with `setattr_atime_set`, `setattr_mtime_set`.
+    atime: Time = .{},
+    mtime: Time = .{},
 
     // What the host reports.
     /// 0, or a Linux errno.
     err: u32 = 0,
     /// read, write: bytes moved; walk: names found; readdir: entries written.
     n: u32 = 0,
-    /// stat, create, mkdir: attrs[0]; walk: one per name found.
+    /// stat, create, mkdir, symlink, mknod: attrs[0]; walk: one per name found (the kinds).
     attrs: [max_walk]Attr = @splat(.{}),
     /// statfs: bytes in all, and free.
     total: u64 = 0,
@@ -188,6 +235,14 @@ pub const OpKind = enum(u32) {
     /// The guest closed the file (its last open fid).
     close,
     statfs,
+    /// The attributes `valid` says (the size: a truncation).
+    setattr,
+    /// A symbolic link at `path` to `path2`.
+    symlink,
+    /// The target of the symbolic link at `path`, into `out` (`n` bytes).
+    readlink,
+    /// A FIFO, socket or device node (`mode`, `rdev`) at `path`.
+    mknod,
 };
 
 pub const Outcome = union(enum) {
@@ -255,7 +310,11 @@ pub const Writer = struct {
     }
 
     pub fn qid(w: *Writer, q: Qid) Error!void {
-        try w.int(u8, if (q.kind == .dir) qt_dir else 0);
+        try w.int(u8, switch (q.kind) {
+            .dir => qt_dir,
+            .symlink => qt_symlink,
+            else => 0,
+        });
         try w.int(u32, 0); // version
         try w.int(u64, q.path);
     }
@@ -291,6 +350,8 @@ const Node = struct {
 const Fid = struct {
     fid: u32 = 0,
     node: u32 = 0,
+    /// The user it was attached as (its walks' fids too): the owner of what it makes.
+    uid: u32 = 0,
     used: bool = false,
     open: bool = false,
 };
@@ -480,6 +541,9 @@ pub const Server = struct {
             T.walk => s.walk(r, w),
             T.getattr => s.getattr(r, w),
             T.setattr => s.setattr(r),
+            T.symlink => s.symlink(r, w),
+            T.mknod => s.mknod(r, w),
+            T.readlink => s.readlink(r, w),
             T.lopen => s.lopen(r, w),
             T.lcreate => s.lcreate(r, w),
             T.read => s.read(r, w),
@@ -496,8 +560,8 @@ pub const Server = struct {
             T.flush => .{ .reply = T.flush + 1 },
             T.lock => s.lock(r, w),
             T.getlock => s.getlock(r, w),
-            T.readlink => error.Invalid,
-            T.symlink, T.mknod, T.link => error.Perm,
+            // No hard links: what vfat says.
+            T.link => error.Perm,
             else => error.NotSupported,
         };
     }
@@ -533,12 +597,12 @@ pub const Server = struct {
         _ = try r.int(u32); // afid
         _ = try r.str(); // uname
         _ = try r.str(); // aname
-        _ = try r.int(u32); // n_uname
+        const uid = try r.int(u32); // n_uname
         if (s.findFid(fid) != null) return error.BadFid;
         if (s.phase == .start) return s.call(.{ .kind = .stat });
         try s.hostResult();
         if (s.op.attrs[0].kind != .dir) return error.NotDir;
-        _ = try s.putFid(fid, 0);
+        _ = try s.putFid(fid, 0, if (uid == no_uname) 0 else uid);
         try w.qid(s.qidOf(0));
         return .{ .reply = T.attach + 1 };
     }
@@ -640,40 +704,110 @@ pub const Server = struct {
         node.kind = a.kind;
         const dir = a.kind == .dir;
         const size: u64 = if (dir) block else a.size;
-        const ms = @max(a.mtime_ms, 0);
-        const sec: u64 = @intFromFloat(@floor(ms / 1000));
-        const nsec: u64 = @intFromFloat(@min((ms - @floor(ms / 1000) * 1000) * 1e6, 999_999_999));
         try w.int(u64, getattr_basic);
         try w.qid(s.qidOf(f.node));
-        try w.int(u32, if (dir) dir_mode else file_mode);
-        try w.int(u32, 0); // uid
-        try w.int(u32, 0); // gid
+        try w.int(u32, modeOf(a));
+        try w.int(u32, a.uid);
+        try w.int(u32, a.gid);
         try w.int(u64, if (dir) 2 else 1); // nlink
-        try w.int(u64, 0); // rdev
+        try w.int(u64, a.rdev);
         try w.int(u64, size);
         try w.int(u64, block); // blksize
         try w.int(u64, std.math.divCeil(u64, size, 512) catch unreachable);
-        for (0..3) |_| {
-            // atime, mtime, ctime
-            try w.int(u64, sec);
-            try w.int(u64, nsec);
+        for ([_]Time{ a.atime, a.mtime, a.ctime }) |t| {
+            try w.int(u64, t.sec);
+            try w.int(u64, @min(t.nsec, 999_999_999));
         }
         for (0..4) |_| try w.int(u64, 0); // btime, gen, data_version
         return .{ .reply = T.getattr + 1 };
     }
 
+    /// The mode the guest sees: the host's, with the file type of its kind.
+    fn modeOf(a: Attr) u32 {
+        const kind_mode: u32 = switch (a.kind) {
+            .dir => dir_mode,
+            .symlink => symlink_mode,
+            else => file_mode,
+        };
+        if (a.mode == 0) return kind_mode;
+        // A special file's type is its own; the others' follow the kind.
+        const ifmt = if (a.kind == .special) a.mode & s_ifmt else kind_mode & s_ifmt;
+        return ifmt | (a.mode & 0o7777);
+    }
+
     fn setattr(s: *Server, r: *Reader) Error!Step {
         const f = try s.fidOf(try r.int(u32));
         const valid = try r.int(u32);
-        _ = try r.bytes(12); // mode, uid, gid
+        const mode = try r.int(u32);
+        const uid = try r.int(u32);
+        const gid = try r.int(u32);
         const size = try r.int(u64);
-        _ = try r.bytes(32); // atime, mtime
-        if (valid & setattr_size != 0) {
-            if (s.nodes[f.node].kind == .dir) return error.IsDir;
-            if (s.phase == .start) return s.call(.{ .kind = .truncate, .path = try s.pathOf(f.node, 0), .offset = size });
-            try s.hostResult();
-        }
+        const atime: Time = .{ .sec = try r.int(u64), .nsec = @truncate(try r.int(u64)) };
+        const mtime: Time = .{ .sec = try r.int(u64), .nsec = @truncate(try r.int(u64)) };
+        const known = setattr_mode | setattr_uid | setattr_gid | setattr_size | setattr_atime | setattr_mtime | setattr_ctime;
+        if (valid & known == 0) return .{ .reply = T.setattr + 1 };
+        if (valid & setattr_size != 0 and s.nodes[f.node].kind == .dir) return error.IsDir;
+        if (s.phase == .start) return s.call(.{
+            .kind = .setattr,
+            .path = try s.pathOf(f.node, 0),
+            .valid = valid,
+            .mode = mode,
+            .uid = uid,
+            .gid = gid,
+            .offset = size,
+            .atime = atime,
+            .mtime = mtime,
+        });
+        try s.hostResult();
         return .{ .reply = T.setattr + 1 };
+    }
+
+    fn symlink(s: *Server, r: *Reader, w: *Writer) Error!Step {
+        const f = try s.fidOf(try r.int(u32));
+        const name = try r.str();
+        const target = try r.str();
+        const gid = try r.int(u32);
+        if (target.len == 0) return error.NoEnt;
+        if (target.len > max_path / 2 or std.mem.indexOfScalar(u8, target, 0) != null) return error.NameTooLong;
+        const path = try s.childPath(f.node, name, 0);
+        if (s.phase == .start) return s.call(.{ .kind = .symlink, .path = path, .path2 = target, .uid = f.uid, .gid = gid, .mode = symlink_mode });
+        try s.hostResult();
+        try w.qid(.{ .kind = .symlink, .path = pathHash(path) });
+        return .{ .reply = T.symlink + 1 };
+    }
+
+    fn mknod(s: *Server, r: *Reader, w: *Writer) Error!Step {
+        const f = try s.fidOf(try r.int(u32));
+        const name = try r.str();
+        const mode = try r.int(u32);
+        const major = try r.int(u32);
+        const minor = try r.int(u32);
+        const gid = try r.int(u32);
+        const kind: Kind = switch (mode & s_ifmt) {
+            0o100000 => .file,
+            0o010000, 0o020000, 0o060000, 0o140000 => .special,
+            else => return error.Invalid,
+        };
+        const path = try s.childPath(f.node, name, 0);
+        // Linux's new_encode_dev.
+        const rdev: u64 = (minor & 0xff) | (@as(u64, major & 0xfff) << 8) | (@as(u64, minor & ~@as(u32, 0xff)) << 12);
+        if (s.phase == .start) return s.call(.{ .kind = .mknod, .path = path, .mode = mode, .rdev = rdev, .uid = f.uid, .gid = gid });
+        try s.hostResult();
+        try w.qid(.{ .kind = kind, .path = pathHash(path) });
+        return .{ .reply = T.mknod + 1 };
+    }
+
+    fn readlink(s: *Server, r: *Reader, w: *Writer) Error!Step {
+        const f = try s.fidOf(try r.int(u32));
+        if (s.nodes[f.node].kind != .symlink) return error.Invalid;
+        const room = @min(w.buf.len - header_len - 2, max_path);
+        const out = w.buf[header_len + 2 ..][0..room];
+        if (s.phase == .start) return s.call(.{ .kind = .readlink, .path = try s.pathOf(f.node, 0), .count = @intCast(room), .out = out });
+        try s.hostResult();
+        const n = @min(s.op.n, room);
+        try w.int(u16, @intCast(n));
+        w.at += n;
+        return .{ .reply = T.readlink + 1 };
     }
 
     fn lopen(s: *Server, r: *Reader, w: *Writer) Error!Step {
@@ -696,14 +830,15 @@ pub const Server = struct {
         const f = try s.fidOf(try r.int(u32));
         const name = try r.str();
         const flags = try r.int(u32);
-        _ = try r.bytes(8); // mode, gid
+        const mode = try r.int(u32);
+        const gid = try r.int(u32);
         const dir = f.node;
         const path = try s.childPath(dir, name, 0);
         if (s.phase == .start) {
             var cf: u32 = 0;
             if (flags & o_excl != 0) cf |= Op.create_excl;
             if (flags & o_trunc != 0) cf |= Op.create_trunc;
-            return s.call(.{ .kind = .create, .path = path, .flags = cf });
+            return s.call(.{ .kind = .create, .path = path, .flags = cf, .mode = mode, .uid = f.uid, .gid = gid });
         }
         try s.hostResult();
         const child = s.lookup(dir, name) orelse s.insert(dir, name, .file, pathHash(path)) orelse return error.TooMany;
@@ -784,7 +919,12 @@ pub const Server = struct {
         var at: usize = 0;
         for (0..s.op.n) |i| {
             if (s.scratch.len - at < 2) break;
-            const kind: Kind = if (s.scratch[at] == 2) .dir else .file;
+            const kind: Kind = switch (s.scratch[at]) {
+                2 => .dir,
+                3 => .symlink,
+                4 => .special,
+                else => .file,
+            };
             const len = s.scratch[at + 1];
             if (s.scratch.len - at - 2 < len) break;
             const name = s.scratch[at + 2 ..][0..len];
@@ -800,16 +940,22 @@ pub const Server = struct {
     fn dirent(_: *Server, w: *Writer, q: Qid, next: u64, name: []const u8) Error!void {
         try w.qid(q);
         try w.int(u64, next);
-        try w.int(u8, if (q.kind == .dir) dt_dir else dt_reg);
+        try w.int(u8, switch (q.kind) {
+            .dir => dt_dir,
+            .symlink => dt_lnk,
+            .special => dt_unknown,
+            else => dt_reg,
+        });
         try w.str(name);
     }
 
     fn mkdir(s: *Server, r: *Reader, w: *Writer) Error!Step {
         const f = try s.fidOf(try r.int(u32));
         const name = try r.str();
-        _ = try r.bytes(8); // mode, gid
+        const mode = try r.int(u32);
+        const gid = try r.int(u32);
         const path = try s.childPath(f.node, name, 0);
-        if (s.phase == .start) return s.call(.{ .kind = .mkdir, .path = path });
+        if (s.phase == .start) return s.call(.{ .kind = .mkdir, .path = path, .mode = mode, .uid = f.uid, .gid = gid });
         try s.hostResult();
         try w.qid(.{ .kind = .dir, .path = pathHash(path) });
         return .{ .reply = T.mkdir + 1 };
@@ -961,12 +1107,12 @@ pub const Server = struct {
         return s.findFid(fid) orelse error.BadFid;
     }
 
-    /// A new fid for `node` (which it retains).
-    fn putFid(s: *Server, fid: u32, node: u32) Error!*Fid {
+    /// A new fid for `node` (which it retains), of user `uid`.
+    fn putFid(s: *Server, fid: u32, node: u32, uid: u32) Error!*Fid {
         if (s.n_fids == node_max) return error.TooMany;
         var i = home(fid);
         while (s.fids[i].used) i = (i + 1) % fid_slots;
-        s.fids[i] = .{ .fid = fid, .node = node, .used = true };
+        s.fids[i] = .{ .fid = fid, .node = node, .uid = uid, .used = true };
         s.n_fids += 1;
         s.retain(node);
         return &s.fids[i];
@@ -975,7 +1121,7 @@ pub const Server = struct {
     /// Points `newfid` (`f` itself, or a new fid) at `node`.
     fn setFid(s: *Server, f: *Fid, newfid: u32, node: u32) Error!void {
         if (newfid != f.fid) {
-            _ = try s.putFid(newfid, node);
+            _ = try s.putFid(newfid, node, f.uid);
             return;
         }
         if (node == f.node) return;

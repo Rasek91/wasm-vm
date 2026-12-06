@@ -34,7 +34,7 @@ import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
 import { DISKS, resumeSnapshot, saveSnapshot } from './snapshot.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
-import { ShareHost, openTree } from './share.js';
+import { ShareHost } from './share.js';
 import { DisplayHost } from './display.js';
 import { InputLog } from './replay.js';
 
@@ -80,6 +80,7 @@ onmessage = ({ data }) => {
       return;
     case 'flush':
       for (const d of disks) d.disk.flush();
+      share?.flush();
       return;
   }
   if (data.type === 'input' || data.type?.startsWith('net-') || data.type?.startsWith('display-')) {
@@ -227,7 +228,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // The network card goes into the slot after the disks.
     if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));
     // The shared directory after it.
-    if (shared) share = new ShareHost(vm, memory, await openTree(shared), shared.tag);
+    if (shared) share = await ShareHost.open(vm, memory, shared, { check });
     // The display and its input devices after that.
     if (screen) display = new DisplayHost(vm, screen);
     machine = { vm, memory, imageId, now, check };
