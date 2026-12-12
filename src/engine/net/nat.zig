@@ -14,8 +14,11 @@
 //!   closed again. Only if it connects are there router advertisements; if not, the guest keeps
 //!   just its link-local address and uses IPv4 as before, so programs that try only the first
 //!   address of a name (busybox wget) don't fail on servers without IPv6.
-//! - ICMP and ICMPv6: echo requests to the gateway and the DNS address are answered; ICMP can't
-//!   go out over Wisp, so pings elsewhere get nothing.
+//! - ICMP and ICMPv6: echo requests to the gateway and the DNS address are answered here. Wisp has
+//!   no ICMP: pings elsewhere get nothing, unless the server has wasm-vm's ICMP extension
+//!   (wisp/frame.zig) for the destination's family. Then each (guest address, echo identifier,
+//!   destination) is an ICMP stream, closed after `icmp_idle_ms` without requests, and the
+//!   replies come back with the guest's identifier.
 //! - TCP to anywhere else is terminated here (tcp.zig) and each connection becomes one Wisp TCP
 //!   stream to its destination; UDP flows (guest address and port, destination) one Wisp UDP
 //!   stream each. IPv6 destinations go to the server as IPv6 literals: it connects over IPv6 if
@@ -33,10 +36,18 @@
 //! later (the server has no flow control towards the client).
 //!
 //! A UDP flow the server refuses (CLOSE with connection refused, host unreachable, blocked) gets
-//! the guest an ICMP destination unreachable for it, so its socket sees the error at once.
+//! the guest an ICMP destination unreachable for it, so its socket sees the error at once. So does
+//! a TCP connection the server can't open because the host is unreachable, the connect timed out
+//! or the policy blocks it (a host unreachable, or administratively prohibited): the guest's
+//! connect fails with "no route to host" rather than "connection refused". A refused port (and any
+//! other failure) gets the guest an RST, as from a real host.
+//!
+//! The guest's FIN: with wasm-vm's half-close extension it goes to the server as a SHUTDOWN, and
+//! the connection stays open for the reply (tcp.zig); without it, it lingers until the remote has
+//! been quiet for a while.
 //!
 //! Not handled: IP fragments from the guest (dropped; datagrams to the guest are fragmented),
-//! DHCPv6, and ICMP beyond the gateway.
+//! DHCPv6, ICMP beyond echo, and ICMP errors from beyond the gateway.
 
 const std = @import("std");
 const wisp = @import("wisp_client");
@@ -117,10 +128,15 @@ pub const max_frame = eth.header_len + 1500;
 pub const max_datagram = 65507;
 pub const udp_idle_ms = 60_000;
 pub const dns_idle_ms = 10_000;
+/// ICMP echo flows (the ICMP extension).
+pub const max_icmp = 16;
+pub const icmp_idle_ms = 30_000;
 
-/// Wisp stream users: the connection's index, with this bit for UDP flows; the IPv6 probe.
+/// Wisp stream users: the connection's index, with this bit for UDP flows, this one for ICMP
+/// flows; the IPv6 probe.
 const udp_user = 0x8000_0000;
 const probe_user = 0x4000_0000;
+const icmp_user = 0x2000_0000;
 
 /// Why a UDP flow's destination can't be reached.
 const Unreachable = enum { port, host, prohibited };
@@ -143,6 +159,7 @@ pub const Stats = struct {
     dropped: u64 = 0,
     tcp_opened: u64 = 0,
     udp_opened: u64 = 0,
+    icmp_opened: u64 = 0,
     /// Payload bytes through Wisp streams: to the remotes and from them.
     up: u64 = 0,
     down: u64 = 0,
@@ -159,6 +176,8 @@ const TcpEntry = struct {
     guest_port: u16 = 0,
     /// The Wisp stream while it is open (0: none, or it is closed).
     stream: u32 = 0,
+    /// The guest's FIN went out as a SHUTDOWN (the half-close extension).
+    shut: bool = false,
 };
 
 const UdpFlow = struct {
@@ -169,6 +188,28 @@ const UdpFlow = struct {
     addr: Ip = @splat(0),
     port: u16 = 0,
     last: i64 = 0,
+};
+
+/// Echo requests from one guest address with one identifier to one destination.
+const IcmpFlow = struct {
+    /// 0: the slot is free.
+    stream: u32 = 0,
+    guest: Ip = @splat(0),
+    addr: Ip = @splat(0),
+    ident: u16 = 0,
+    last: i64 = 0,
+};
+
+/// What an ICMP destination unreachable quotes of the packet it is about: an IP header from
+/// `guest` to `addr` and the first 8 bytes of a `proto` header between the ports, whose second
+/// half is `word` (UDP: length and checksum, TCP: the sequence number).
+const Quote = struct {
+    guest: Ip,
+    guest_port: u16,
+    addr: Ip,
+    port: u16,
+    proto: u8,
+    word: u32,
 };
 
 /// An IP packet from the guest, of either family.
@@ -186,6 +227,7 @@ pub const Stack = struct {
     client: wisp.Client,
     tcp: [max_tcp]TcpEntry,
     udp: [max_udp]UdpFlow,
+    icmp: [max_icmp]IcmpFlow,
     frames: Ring,
     now: i64,
     ip_id: u16,
@@ -212,6 +254,7 @@ pub const Stack = struct {
         s.client = .init(&s.out_buf);
         for (&s.tcp, 0..) |*e, i| e.* = .{ .conn = .init(&s.up_bufs[i], &s.down_bufs[i]) };
         s.udp = @splat(.{});
+        s.icmp = @splat(.{});
         s.frames = .{ .buf = &s.frames_buf };
         s.now = 0;
         s.ip_id = 0;
@@ -241,6 +284,7 @@ pub const Stack = struct {
             e.conn.abort();
         }
         s.udp = @splat(.{});
+        s.icmp = @splat(.{});
     }
 
     /// Handles a message from the Wisp server.
@@ -256,6 +300,11 @@ pub const Stack = struct {
                 if (d.user & udp_user != 0) {
                     s.stats.down += d.bytes.len;
                     s.udpDown(&s.udp[d.user & ~@as(u32, udp_user)], d.bytes);
+                    return .accepted;
+                }
+                if (d.user & icmp_user != 0) {
+                    s.stats.down += d.bytes.len;
+                    s.echoDown(&s.icmp[d.user & ~@as(u32, icmp_user)], d.bytes);
                     return .accepted;
                 }
                 const e = &s.tcp[d.user];
@@ -284,12 +333,37 @@ pub const Stack = struct {
                         .blocked => .prohibited,
                         else => null,
                     };
-                    if (why) |w| s.icmpUnreachable(flow, w);
+                    if (why) |w| s.icmpUnreachable(.{
+                        .guest = flow.guest,
+                        .guest_port = flow.guest_port,
+                        .addr = flow.addr,
+                        .port = flow.port,
+                        .proto = ipv4.proto_udp,
+                        .word = @as(u32, udp.header_len) << 16,
+                    }, w);
                     flow.* = .{};
+                } else if (c.user & icmp_user != 0) {
+                    s.icmp[c.user & ~@as(u32, icmp_user)] = .{};
                 } else {
                     const e = &s.tcp[c.user];
                     e.stream = 0;
-                    e.conn.remoteClosed(c.reason == .voluntary);
+                    // A connect that failed for the host: an ICMP error for the guest's SYN.
+                    const why: ?Unreachable = if (e.conn.state != .connecting) null else switch (c.reason) {
+                        .unreachable_host, .connect_timeout => .host,
+                        .blocked => .prohibited,
+                        else => null,
+                    };
+                    if (why) |w| {
+                        s.icmpUnreachable(.{
+                            .guest = e.guest,
+                            .guest_port = e.guest_port,
+                            .addr = e.addr,
+                            .port = e.port,
+                            .proto = ipv4.proto_tcp,
+                            .word = e.conn.rcv_nxt -% 1,
+                        }, w);
+                        e.conn.state = .free;
+                    } else e.conn.remoteClosed(c.reason == .voluntary);
                 }
             },
         }
@@ -344,7 +418,8 @@ pub const Stack = struct {
             const c = &e.conn;
             if (c.state == .free) continue;
             c.tick(now);
-            if (c.wantsStreamClose(now)) {
+            const give_up = if (s.client.half_close) e.shut and c.halfClosedIdle(now) else c.wantsStreamClose(now);
+            if (give_up) {
                 s.closeStream(e, .voluntary);
                 if (e.stream == 0) c.remoteClosed(true);
             }
@@ -352,6 +427,7 @@ pub const Stack = struct {
             if (e.stream == 0 and c.up.len > 0) c.abort();
             if (c.state == .closed) s.closeStream(e, .voluntary);
             s.flushUp(e);
+            s.shutdownUp(e);
             if (c.finished()) {
                 s.closeStream(e, .voluntary);
                 if (e.stream == 0) c.state = .free;
@@ -361,6 +437,9 @@ pub const Stack = struct {
             if (u.stream == 0) continue;
             const idle: i64 = if (u.port == 53) dns_idle_ms else udp_idle_ms;
             if (now - u.last >= idle and s.client.close(u.stream, .voluntary)) u.* = .{};
+        }
+        for (&s.icmp) |*f| {
+            if (f.stream != 0 and now - f.last >= icmp_idle_ms and s.client.close(f.stream, .voluntary)) f.* = .{};
         }
         if (s.cfg.ipv6 and s.reach6 == .unknown and s.client.ready()) s.probe();
         if (s.probe_stream != 0 and s.reach6 != .probing and s.client.close(s.probe_stream, .voluntary)) s.probe_stream = 0;
@@ -395,6 +474,12 @@ pub const Stack = struct {
             s.stats.up += n;
             c.drained(n);
         }
+    }
+
+    /// Passes the guest's FIN on (the half-close extension), once what came before it went out.
+    fn shutdownUp(s: *Stack, e: *TcpEntry) void {
+        if (!s.client.half_close or e.shut or e.stream == 0 or !e.conn.wantsShutdown()) return;
+        if (s.client.shutdown(e.stream)) e.shut = true;
     }
 
     fn closeStream(s: *Stack, e: *TcpEntry, reason: CloseReason) void {
@@ -522,9 +607,10 @@ pub const Stack = struct {
     }
 
     fn handleIcmp(s: *Stack, p: ipv4.Packet) void {
-        // Echo requests to the gateway's addresses.
+        // Echo requests: to the gateway's addresses answered here, others through Wisp.
         const m = p.payload;
-        if (m.len < 8 or m[0] != 8 or !s.isOurs(p.dst)) return s.drop();
+        if (m.len < 8 or m[0] != 8) return s.drop();
+        if (!s.isOurs(p.dst)) return s.echoOut(mapped(p.src), mapped(p.dst), m);
         const at = eth.header_len + ipv4.header_len;
         if (at + m.len > max_frame) return s.drop();
         const out = &s.scratch;
@@ -560,7 +646,8 @@ pub const Stack = struct {
                 s.icmp6Frame(target, dst, if (dad) ipv6.multicastMac(dst) else f.src, ndp.hop_limit, na.len);
             },
             ndp.type_echo_request => {
-                if (!s.isOurs6(p.dst) or eth.header_len + ipv6.header_len + m.len > max_frame) return s.drop();
+                if (!s.isOurs6(p.dst)) return s.echoOut(p.src, p.dst, m);
+                if (eth.header_len + ipv6.header_len + m.len > max_frame) return s.drop();
                 const reply = s.scratch[eth.header_len + ipv6.header_len ..][0..m.len];
                 @memcpy(reply, m);
                 reply[0] = ndp.type_echo_reply;
@@ -590,22 +677,24 @@ pub const Stack = struct {
         s.queue(out[0 .. at + len]);
     }
 
-    /// An ICMP destination unreachable for the flow's datagrams, from its destination: it quotes
-    /// an IP and UDP header like theirs, which is what the guest matches it by.
-    fn icmpUnreachable(s: *Stack, flow: *const UdpFlow, why: Unreachable) void {
+    /// An ICMP destination unreachable from `q.addr`: it quotes an IP header and the first 8
+    /// bytes of a UDP or TCP header like those of the guest's packets, which is what the guest
+    /// matches it by.
+    fn icmpUnreachable(s: *Stack, q: Quote, why: Unreachable) void {
         const out = &s.scratch;
-        const at = ipPayloadAt(flow.addr);
+        const at = ipPayloadAt(q.addr);
         const m = out[at..];
         @memset(m[0..8], 0);
         var ports = m[8..];
-        if (asIpv4(flow.addr)) |a4| {
+        const quoted_len: usize = if (q.proto == ipv4.proto_tcp) tcp.header_len else udp.header_len;
+        if (asIpv4(q.addr)) |a4| {
             m[0] = 3;
             m[1] = switch (why) {
                 .port => 3,
                 .host => 1,
                 .prohibited => 13,
             };
-            ipv4.write(m[8..], asIpv4(flow.guest).?, a4, ipv4.proto_udp, 0, 0x4000, udp.header_len);
+            ipv4.write(m[8..], asIpv4(q.guest).?, a4, q.proto, 0, 0x4000, quoted_len);
             ports = m[8 + ipv4.header_len ..];
         } else {
             m[0] = ndp.type_unreachable;
@@ -614,23 +703,69 @@ pub const Stack = struct {
                 .host => ndp.code_address_unreachable,
                 .prohibited => ndp.code_prohibited,
             };
-            ipv6.write(m[8..], flow.guest, flow.addr, ipv6.proto_udp, 64, udp.header_len);
+            ipv6.write(m[8..], q.guest, q.addr, q.proto, 64, quoted_len);
             ports = m[8 + ipv6.header_len ..];
         }
-        std.mem.writeInt(u16, ports[0..2], flow.guest_port, .big);
-        std.mem.writeInt(u16, ports[2..4], flow.port, .big);
-        std.mem.writeInt(u16, ports[4..6], udp.header_len, .big);
-        std.mem.writeInt(u16, ports[6..8], 0, .big);
-        const len = @intFromPtr(ports.ptr) + udp.header_len - @intFromPtr(m.ptr);
-        if (asIpv4(flow.addr)) |a4| {
+        std.mem.writeInt(u16, ports[0..2], q.guest_port, .big);
+        std.mem.writeInt(u16, ports[2..4], q.port, .big);
+        std.mem.writeInt(u32, ports[4..8], q.word, .big);
+        const len = @intFromPtr(ports.ptr) + 8 - @intFromPtr(m.ptr);
+        if (asIpv4(q.addr)) |a4| {
             std.mem.writeInt(u16, m[2..4], ~ipv4.fold(ipv4.sum(0, m[0..len])), .big);
-            s.ipHeader(out, a4, asIpv4(flow.guest).?, ipv4.proto_icmp, 0, len);
+            s.ipHeader(out, a4, asIpv4(q.guest).?, ipv4.proto_icmp, 0, len);
             eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
         } else {
-            ndp.seal(m[0..len], flow.addr, flow.guest);
-            s.ipFrame(out, flow.addr, flow.guest, ipv6.proto_icmp, len);
+            ndp.seal(m[0..len], q.addr, q.guest);
+            s.ipFrame(out, q.addr, q.guest, ipv6.proto_icmp, len);
         }
         s.queue(out[0 .. at + len]);
+    }
+
+    /// An echo request (`m`, ICMP or ICMPv6) from the guest to `dst` beyond the segment: out on
+    /// the flow's ICMP stream if the server can ping that family, else dropped (no reply, as
+    /// without the extension).
+    fn echoOut(s: *Stack, src: Ip, dst: Ip, m: []const u8) void {
+        const family = if (asIpv4(dst) != null) wisp.frame.icmp_ipv4 else wisp.frame.icmp_ipv6;
+        if (s.client.icmp & family == 0 or s.isLocal(dst) or m.len > wisp.max_data) return s.drop();
+        const ident = std.mem.readInt(u16, m[4..6], .big);
+        const flow = for (&s.icmp) |*f| {
+            if (f.stream != 0 and f.ident == ident and std.mem.eql(u8, &f.addr, &dst) and std.mem.eql(u8, &f.guest, &src)) break f;
+        } else s.openEcho(src, ident, dst) orelse return s.drop();
+        flow.last = s.now;
+        if (!s.client.send(flow.stream, &.{m})) return s.drop();
+        s.stats.up += m.len;
+    }
+
+    fn openEcho(s: *Stack, guest: Ip, ident: u16, addr: Ip) ?*IcmpFlow {
+        const index = for (s.icmp, 0..) |f, i| {
+            if (f.stream == 0) break i;
+        } else return null;
+        var host: [max_host]u8 = undefined;
+        const stream = s.client.connect(.icmp, hostName(&host, addr), 0, icmp_user | @as(u32, @intCast(index))) orelse return null;
+        s.icmp[index] = .{ .stream = stream, .guest = guest, .addr = addr, .ident = ident, .last = s.now };
+        s.stats.icmp_opened += 1;
+        return &s.icmp[index];
+    }
+
+    /// An echo reply from the flow's destination: to the guest, with its identifier.
+    fn echoDown(s: *Stack, flow: *IcmpFlow, bytes: []const u8) void {
+        if (bytes.len < 8 or bytes.len > max_datagram) return s.drop();
+        const v4 = asIpv4(flow.addr);
+        const reply: u8 = if (v4 != null) 0 else ndp.type_echo_reply;
+        if (bytes[0] != reply or bytes[1] != 0) return s.drop();
+        flow.last = s.now;
+        const m = s.datagram[0..bytes.len];
+        @memcpy(m, bytes);
+        std.mem.writeInt(u16, m[4..6], flow.ident, .big);
+        if (v4) |a4| {
+            m[2] = 0;
+            m[3] = 0;
+            std.mem.writeInt(u16, m[2..4], ~ipv4.fold(ipv4.sum(0, m)), .big);
+            s.sendIp(a4, ipv4.proto_icmp, m);
+        } else {
+            ndp.seal(m, flow.addr, flow.guest);
+            s.sendIp6(flow.addr, flow.guest, ipv6.proto_icmp, m);
+        }
     }
 
     fn handleUdp(s: *Stack, p: Packet) void {
@@ -762,6 +897,7 @@ pub const Stack = struct {
         if (c.input(s.now, seg) == .reset) s.closeStream(e, .voluntary);
         if (e.stream == 0 and c.up.len > 0) c.abort();
         s.flushUp(e);
+        s.shutdownUp(e);
     }
 
     fn findTcp(s: *Stack, guest: Ip, guest_port: u16, addr: Ip, port: u16) ?*TcpEntry {
@@ -797,6 +933,7 @@ pub const Stack = struct {
         e.guest = p.src;
         e.guest_port = t.src_port;
         e.stream = stream;
+        e.shut = false;
         s.isn = s.isn *% 1_103_515_245 +% 12_345 +% @as(u32, @truncate(@as(u64, @bitCast(s.now))));
         e.conn.open(s.now, seg, s.isn, @intCast(max_frame - tcpPayloadAt(p.dst)));
         if (s.client.find(stream).?.connected) e.conn.connected(s.now);
@@ -817,7 +954,7 @@ pub const Stack = struct {
     }
 
     /// Live connections and flows.
-    pub fn counts(s: *const Stack) struct { tcp: u32, udp: u32 } {
+    pub fn counts(s: *const Stack) struct { tcp: u32, udp: u32, icmp: u32 } {
         var n: u32 = 0;
         for (&s.tcp) |*e| {
             if (e.conn.state != .free) n += 1;
@@ -826,7 +963,11 @@ pub const Stack = struct {
         for (&s.udp) |*u| {
             if (u.stream != 0) m += 1;
         }
-        return .{ .tcp = n, .udp = m };
+        var k: u32 = 0;
+        for (&s.icmp) |*f| {
+            if (f.stream != 0) k += 1;
+        }
+        return .{ .tcp = n, .udp = m, .icmp = k };
     }
 };
 

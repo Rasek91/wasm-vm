@@ -17,10 +17,13 @@
 //! with a duplicate ACK; the guest retransmits), up to the room in `up`, which is the advertised
 //! window. ACKs are delayed only until the next `output`, so a batch of segments gets one.
 //!
-//! Closing: Wisp has no half-close. The remote's clean close (`remoteClosed`) becomes a FIN after
-//! the last byte. The guest's FIN can't be passed on as such: the connection lingers so a reply
-//! to a half-closed request can still come back (`wantsStreamClose`), and then the stream is
-//! closed and a FIN follows. Errors on either side become an RST.
+//! Closing: the remote's clean close (`remoteClosed`) becomes a FIN after the last byte. Wisp
+//! itself has no half-close, so without wasm-vm's half-close extension the guest's FIN can't be
+//! passed on as such: the connection lingers so a reply to a half-closed request can still come
+//! back (`wantsStreamClose`), and then the stream is closed and a FIN follows. With it, the FIN
+//! goes on as a SHUTDOWN once everything before it went out (`wantsShutdown`), and the stream
+//! stays open until the remote closes, or has been silent for `half_closed_idle_ms`
+//! (`halfClosedIdle`). Errors on either side become an RST.
 
 const std = @import("std");
 const Ring = @import("ring.zig").Ring;
@@ -49,6 +52,10 @@ pub const connect_timeout_ms = 30_000;
 /// exchange).
 pub const linger_ms = 30_000;
 pub const linger_after_data_ms = 1000;
+/// With the half-close extension: how long a half-closed connection may stay without data from
+/// the remote before the stream is closed after all (a remote that never closes would hold its
+/// slot forever; conntrack gives such connections 2 minutes).
+pub const half_closed_idle_ms = 600_000;
 /// How long the guest may take to close its side after the remote's FIN was acknowledged.
 pub const fin_wait_ms = 120_000;
 
@@ -526,6 +533,18 @@ pub const Conn = struct {
         if (!c.guest_fin or c.up.len > 0 or c.remote_fin) return false;
         const quiet: i64 = if (c.down_before_fin) linger_after_data_ms else linger_ms;
         return now - @max(c.fin_at, c.last_down) >= quiet;
+    }
+
+    /// Whether the guest's FIN can go to the remote (the half-close extension): it came, and
+    /// everything before it went out.
+    pub fn wantsShutdown(c: *const Conn) bool {
+        return c.state == .established and c.guest_fin and c.up.len == 0 and !c.remote_fin;
+    }
+
+    /// Whether a half-closed connection's remote has been silent for too long.
+    pub fn halfClosedIdle(c: *const Conn, now: i64) bool {
+        if (!c.guest_fin or c.remote_fin) return false;
+        return now - @max(c.fin_at, c.last_down) >= half_closed_idle_ms;
     }
 
     /// Whether the connection is over and its slot can go: closed (after the RST), or both FINs

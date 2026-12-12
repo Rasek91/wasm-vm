@@ -16,7 +16,7 @@ const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
   'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links']; // main.zig vm_stat
 const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'framesOut', 'bytesIn', 'bytesOut', 'dropped',
-  'tcpOpened', 'udpOpened', 'up', 'down', 'held']; // main.zig vm_net_stat
+  'tcpOpened', 'udpOpened', 'up', 'down', 'held', 'icmp', 'icmpOpened', 'extensions']; // main.zig vm_net_stat
 const WISP_STATES = ['none', 'handshake', 'ready'];
 const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
 const SHARE_STATS = ['requests', 'hostOps', 'errors', 'readBytes', 'writtenBytes', 'fids']; // main.zig vm_p9_stat
