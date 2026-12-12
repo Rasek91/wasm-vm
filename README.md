@@ -235,7 +235,8 @@ zig-out/bin/wasm-vm serve --image img/
 ```
 `--cidata <dir>` adds a second disk, a FAT filesystem labelled `CIDATA` with the directory's files:
 a cloud-init NoCloud seed (`meta-data`, and `user-data` with e.g. a password for root) for images
-that are configured by cloud-init. `?extra=` replaces the arguments added to the entry's command
+that are configured by cloud-init, plus a `vendor-data` of wasm-vm's if the directory has none (it
+makes the guest trust the fetch network's CA, below). `?extra=` replaces the arguments added to the entry's command
 line, `?append=` the whole command line, and `?entry=<n|title>` picks another boot entry.
 
 Give the guest a network: `wasm-vm wisp` is a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
@@ -329,29 +330,61 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   page then fetches the `https://` URL itself, so the browser checks the real site's certificate.
 - The CA: the certificates the guest sees are issued, per name the client asks for (SNI), by a CA
   made in the browser the first time (P-256; its key and certificate are in the origin's OPFS,
-  `wasm-vm/fetch-ca.bin`; deleting the site's data makes a new one). The guest has to trust it:
-  - Images from `wasm-vm image --rootfs` or `--oci`: the page appends `/wasm-vm/ca.pem` to the
-    image's initramfs (a second cpio archive after it), and the image's `/init` adds it to
-    `/etc/ssl/certs/ca-certificates.crt` on the root filesystem (between marker lines, replacing an
-    earlier one; nothing is written if it's there already). OpenSSL, curl, `wget` (through
-    `ssl_client`) and `apk` read that file. Images built before this need rebuilding with
-    `wasm-vm image` for the new `/init`. A root mounted read-only isn't changed (the console says
-    so). `update-ca-certificates` in the guest rewrites the bundle without it, until the next boot.
-  - Any other system (a full disk image with its own initrd, or by hand): the page serves the CA at
-    `http://ca.wasm-vm.internal/ca.pem` (and `/ca.der`), e.g. on Debian
-    `wget -O /usr/local/share/ca-certificates/wasm-vm.crt http://ca.wasm-vm.internal/ca.pem` and
-    `update-ca-certificates`.
+  `wasm-vm/fetch-ca.bin`; deleting the site's data makes a new one). The guest has to trust it, and
+  only while it's on the fetch network: the page hands the CA over at every boot under
+  `#net=fetch` (and not otherwise), in two places: in the device tree, as
+  `/sys/firmware/devicetree/base/chosen/wasm-vm,fetch-ca` (the PEM text and a NUL; any Linux guest
+  can read it), and as `/wasm-vm/ca.pem` in a second cpio archive after the initramfs of a page
+  that boots a kernel (`?kernel=`, images from `--rootfs` or `--oci`).
+  - Images from `wasm-vm image --rootfs` or `--oci`: their `/init` adds `/wasm-vm/ca.pem` to
+    `/etc/ssl/certs/ca-certificates.crt` on the root filesystem (between marker lines; nothing is
+    written if it's there already), which OpenSSL, curl, `wget` (through `ssl_client`) and `apk`
+    read, and puts it in `/usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt` too if the root
+    has that directory (Alpine's `ca-certificates`, Debian's), so `update-ca-certificates` keeps it
+    in the bundle it writes. Images built before this need rebuilding with `wasm-vm image` for the
+    new `/init`. A root mounted read-only isn't changed (the console says so).
+  - Full disk images with cloud-init (`wasm-vm image --disk --cidata <dir>`): the `vendor-data`
+    the CLI adds runs [src/cli/fetch-ca.sh](src/cli/fetch-ca.sh) at every boot (cloud-init's
+    `bootcmd`, before the logins). It does what `/init` does, from the device tree: the CA goes to
+    `/usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt` and into the bundle (between marker
+    lines, with the links `update-ca-certificates` would make in `/etc/ssl/certs`), so curl,
+    wget, OpenSSL, apt (GnuTLS) and the rest trust it from the first boot on, and a later
+    `update-ca-certificates` keeps it. It doesn't run `update-ca-certificates` itself: on Debian
+    that takes 15-30 s of the emulated CPU, the script under a second (the hooks of
+    `/etc/ca-certificates/update.d`, e.g. Java's keystore, see the CA once you run it). A boot
+    with the same CA as the last one costs a `cmp`. Your own `vendor-data` in the directory
+    replaces it; so does a `bootcmd` in your `user-data` (add the script's lines to it then), and
+    `vendor_data: {enabled: false}` in `user-data` turns it off.
+  - Other full disk images (with the bundle in `/etc/ssl/certs`: Debian, Ubuntu, Alpine...): run
+    fetch-ca.sh as root at every boot, before what needs https: e.g. copy it to
+    `/usr/local/sbin/wasm-vm-fetch-ca` and add a systemd unit (`Type=oneshot`,
+    `ExecStart=/usr/local/sbin/wasm-vm-fetch-ca`, `After=local-fs.target`,
+    `Before=network-online.target systemd-user-sessions.service`, `WantedBy=multi-user.target`)
+    or an OpenRC `/etc/local.d/wasm-vm-fetch-ca.start`. Or once, by hand: `tr -d '\000' <
+    /sys/firmware/devicetree/base/chosen/wasm-vm,fetch-ca >
+    /usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt && update-ca-certificates` (that CA
+    stays trusted until you delete the file and run `update-ca-certificates` again). The page
+    also serves the CA at `http://ca.wasm-vm.internal/ca.pem` (and `/ca.der`).
+  - Another browser profile has another CA: the next boot under `#net=fetch` replaces the old one
+    (`/init` and fetch-ca.sh take the old CA out of the bundle, wherever it is, and out of
+    `/usr/local/share/ca-certificates`), so they don't pile up. A boot under `#wisp=` or without a
+    network takes the CA out again, the same way: a guest trusts it only while the page that has
+    its private key is its network. (A snapshot resumes with what its boot had.)
   - Why this way: a CA put into images when they're built would need its private key in the page
     for anyone to use, which makes it a CA anybody can sign with; a CA per browser profile that the
     page hands over at boot is trusted only by the guests of that profile. The kernel command line
-    would be too short for it and shows in /proc/cmdline; a 9p share or an extra disk would be a
-    device just for one file. The cost: only images with this `/init` take it automatically.
+    shows in /proc/cmdline and has little room; a 9p share or an extra disk would be a device just
+    for one file; fetching `ca.wasm-vm.internal` at boot needs the network up first, and a guest
+    can't tell that answer from one of another network's DNS, while only the page writes the
+    device tree and the initramfs. The cost: a full disk image needs the hook (cloud-init's, with
+    `--cidata`, or the script), as an image needs the new `/init`.
 - What the browser allows is what works: a page may read a cross-origin response only if the site
   allows it (CORS: `Access-Control-Allow-Origin`), so sites that send CORS headers (many APIs and
   CDNs, e.g. `https://cdn.jsdelivr.net`), the page's own origin and local servers you control
-  work, and most web pages don't (`https://example.com` doesn't; nor do Alpine's mirrors, so
-  `apk` needs `#wisp=`). Requests that aren't "simple"
-  (a JSON body, Authorization, PUT...) need the site to answer the CORS preflight. The browser sets
+  work, and most web pages don't (`https://example.com` doesn't; nor do Alpine's and Debian's
+  mirrors, so `apk` and `apt` need `#wisp=`, or a mirror behind a proxy that adds CORS headers).
+  Requests that aren't "simple" (a JSON body, Authorization, PUT...) need the site to answer the
+  CORS preflight. The browser sets
   some headers itself (Cookie, Origin, Referer, Accept-Encoding, ...) and the page leaves out
   User-Agent (it would make every request need a preflight); no cookies are sent (`credentials:
   omit`). The guest sees the response headers a cross-origin page may read (Content-Type,
@@ -372,7 +405,7 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   1 MiB on its way per connection).
 - Check mode records the network's messages like the Wisp server's, so `?check=1#net=fetch`
   replays with `?replay=` (no network then), and the log carries the CA the recording put into the
-  initramfs.
+  initramfs and the device tree.
 
 Share a directory with the guest: with `#share=` in the page's URL the guest gets a virtio-9p
 device, and mounts it with 9P2000.L:
