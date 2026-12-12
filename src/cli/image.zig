@@ -12,6 +12,26 @@ const image = @import("image");
 /// The guest's /init (src/guest/init.zig, built for aarch64 Linux).
 const init_elf = @embedFile("init.elf");
 
+/// What `--cidata` adds to the seed when it has no vendor-data of its own: cloud-init runs
+/// fetch-ca.sh at every boot (bootcmd: before logins), so the guest trusts the page's fetch
+/// network CA (#net=fetch) while it's on that network, and only then.
+pub const vendor_data = blk: {
+    @setEvalBranchQuota(200_000);
+    var out: []const u8 =
+        \\#cloud-config
+        \\# From wasm-vm image --cidata (a vendor-data file in the seed directory replaces it): trust
+        \\# the page's fetch network CA (#net=fetch) while the guest is on that network. User-data
+        \\# with a bootcmd of its own replaces this one (add these lines to it, or turn this off
+        \\# there with "vendor_data: {enabled: false}").
+        \\bootcmd:
+        \\  - |
+        \\
+    ;
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, @embedFile("fetch-ca.sh"), "\n"), '\n');
+    while (lines.next()) |line| out = out ++ (if (line.len > 0) "    " ++ line else "") ++ "\n";
+    break :blk out;
+};
+
 pub const usage =
     \\usage: wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir>
     \\                     [--modules <dir> | --initrd <file>] [--load <module,...>]
@@ -43,7 +63,8 @@ pub const usage =
     \\  --append    with --disk: added to the boot entry's command line (default:
     \\              console=ttyAMA0)
     \\  --cidata    a second disk: a FAT filesystem labelled CIDATA with the files of this
-    \\              directory (user-data, meta-data, ...: a cloud-init NoCloud seed)
+    \\              directory (user-data, meta-data, ...: a cloud-init NoCloud seed), and
+    \\              vendor-data that trusts the fetch network's CA if it has none
     \\  --raw       with --disk: also write the converted disk as a raw (sparse) file
     \\ OCI images (the disk gets the image's files; the initramfs's /init runs its command):
     \\  --oci         an image in a registry: alpine, debian:trixie-slim, ghcr.io/owner/repo:tag,
@@ -370,11 +391,14 @@ fn runDisk(gpa: std.mem.Allocator, io: Io, o: Options, out: Io.Dir, log: *Io.Wri
     var seed: ?image.chunk.Index = null;
     defer if (seed) |*s| s.deinit(gpa);
     if (o.cidata) |dir| {
-        const fat = try cidataDisk(gpa, io, dir, chunk_size);
+        var vendor = false;
+        const fat = try cidataDisk(gpa, io, dir, chunk_size, &vendor);
         defer gpa.free(fat);
         const fat_slice: []const u8 = fat;
         seed = try image.chunk.write(gpa, io, image.chunk.memorySource(&fat_slice), out, .{ .chunk_size = chunk_size });
-        try log.print("cidata: a {d} KiB FAT disk labelled CIDATA with the files of {s}\n", .{ fat.len >> 10, dir });
+        try log.print("cidata: a {d} KiB FAT disk labelled CIDATA with the files of {s}{s}\n", .{
+            fat.len >> 10, dir, if (vendor) " and vendor-data that trusts the fetch network's CA (#net=fetch)" else "",
+        });
     }
 
     var json: Io.Writer.Allocating = try .initCapacity(gpa, 64 << 10);
@@ -419,8 +443,9 @@ fn diskError(err: anyerror) []const u8 {
 }
 
 /// The cloud-init NoCloud seed: a FAT disk labelled CIDATA with the regular files of `path`
-/// (user-data, meta-data, network-config, vendor-data).
-fn cidataDisk(gpa: std.mem.Allocator, io: Io, path: []const u8, chunk_size: u32) ![]u8 {
+/// (user-data, meta-data, network-config, vendor-data), and `vendor_data` if it has no
+/// vendor-data (`vendor` says so).
+fn cidataDisk(gpa: std.mem.Allocator, io: Io, path: []const u8, chunk_size: u32, vendor: *bool) ![]u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -434,6 +459,13 @@ fn cidataDisk(gpa: std.mem.Allocator, io: Io, path: []const u8, chunk_size: u32)
         const data = try dir.readFileAlloc(io, e.name, arena, .limited(64 << 20));
         try files.append(arena, .{ .name = try arena.dupe(u8, e.name), .data = data });
         bytes += data.len;
+    }
+    vendor.* = for (files.items) |f| {
+        if (std.mem.eql(u8, f.name, "vendor-data")) break false;
+    } else true;
+    if (vendor.*) {
+        try files.append(arena, .{ .name = "vendor-data", .data = vendor_data });
+        bytes += vendor_data.len;
     }
     std.mem.sortUnstable(image.fat.File, files.items, {}, struct {
         fn lt(_: void, a: image.fat.File, b: image.fat.File) bool {
@@ -784,4 +816,28 @@ test "OCI layouts and docker archives" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "cidata: wasm-vm's vendor-data, unless the seed has its own" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expect(std.mem.startsWith(u8, vendor_data, "#cloud-config\n"));
+    try std.testing.expect(std.mem.indexOf(u8, vendor_data, "\nbootcmd:\n  - |\n    #!/bin/sh\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vendor_data, "\n    ca=/sys/firmware/devicetree/base/chosen/wasm-vm,fetch-ca\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, vendor_data, "\n    exit 0\n"));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(base);
+    try tmp.dir.writeFile(io, .{ .sub_path = "user-data", .data = "#cloud-config\n" });
+    var vendor = false;
+    const with = try cidataDisk(gpa, io, base, 128 << 10, &vendor);
+    defer gpa.free(with);
+    try std.testing.expect(vendor);
+    try std.testing.expect(std.mem.indexOf(u8, with, vendor_data) != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor-data", .data = "#cloud-config\n{}\n" });
+    const own = try cidataDisk(gpa, io, base, 128 << 10, &vendor);
+    defer gpa.free(own);
+    try std.testing.expect(!vendor);
+    try std.testing.expect(std.mem.indexOf(u8, own, "wasm-vm,fetch-ca") == null);
 }
