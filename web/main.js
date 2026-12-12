@@ -414,8 +414,8 @@ async function main() {
   }
 
   const network = netOptions(location.hash);
-  // The fetch network starts before the boot: its CA goes into the initramfs. Replaying, the
-  // recording's CA does, and the network's messages come from the log.
+  // The fetch network starts before the boot: its CA goes into the initramfs and the device tree.
+  // Replaying, the recording's CA does, and the network's messages come from the log.
   let fetchCa = null;
   if (network?.mode === 'fetch') {
     if (replay) {

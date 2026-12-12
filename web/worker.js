@@ -143,7 +143,7 @@ const diskHost = {
 
 // Boots a full disk with the direct loader: runs it until the chunks it reads have all arrived,
 // then boots the entry it found with its command line (or `append` instead), plus `extra`.
-async function bootDisk(vm, memory, { append, extra, entry, seed }) {
+async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
   const t0 = performance.now();
   vm.onDiskRead((d, offset, len, dst) => disks[d].disk.readNow(offset, len, dst ? new Uint8Array(memory.buffer, dst, len) : null));
   let rounds = 0;
@@ -156,7 +156,7 @@ async function bootDisk(vm, memory, { append, extra, entry, seed }) {
   const newline = result.text.indexOf('\n');
   const found = result.text.slice(0, newline);
   const cmdline = [append ?? found, extra].filter((s) => s).join(' ');
-  vm.boot(cmdline, seed);
+  vm.boot(cmdline, seed, fetchCa);
   const s = disks[0].disk.stats();
   postMessage({ type: 'loaded', what: result.text.slice(newline + 1), cmdline, rounds, ms: performance.now() - t0,
     fetches: s.fetches, fetchedBytes: s.fetchedBytes });
@@ -253,17 +253,17 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       vm.loadKernel(await fetchBytes(kernel));
       // At the end of the initramfs: what an image of the page's OCI pull runs (/container/), and
       // the fetch network's CA (/wasm-vm/ca.pem), for the image's /init to add to the guest's CA
-      // bundle.
+      // bundle. The CA is in the device tree too (for any guest, also from the disk: below).
       if (initrd) {
         let bytes = await fetchBytes(initrd);
         if (container) bytes = appendCpio(bytes, container);
         if (fetchCa) bytes = appendCpio(bytes, caCpio(fetchCa));
         vm.loadInitrd(bytes);
       }
-      vm.boot(append, rngSeed);
+      vm.boot(append, rngSeed, fetchCa);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
     } else if (image?.boot === 'disk') {
-      await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed });
+      await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed, fetchCa });
     } else {
       vm.load(await fetchBytes(bare));
     }

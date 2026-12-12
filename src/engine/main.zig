@@ -252,8 +252,9 @@ pub const Vm = struct {
         text.print("{s}\n\"{s}\" from {s} on {f} ({s})", .{ p.cmdline, p.title, p.config, loader.volumeName(p.volume.*), p.volume.kind() }) catch {};
     }
 
-    /// Generates the device tree and resets vCPU 0 to the kernel's entry, with PSCI on.
-    pub fn boot(vm: *Vm, cmdline: []const u8, seed: []const u8) (dtb.Error || error{NoKernel})!void {
+    /// Generates the device tree (with the fetch network's CA `fetch_ca`, PEM, if not empty) and
+    /// resets vCPU 0 to the kernel's entry, with PSCI on.
+    pub fn boot(vm: *Vm, cmdline: []const u8, seed: []const u8, fetch_ca: []const u8) (dtb.Error || error{NoKernel})!void {
         const kernel = vm.kernel orelse return error.NoKernel;
         const ram = vm.machine.bus.ram;
         const initrd: ?[2]u64 = if (vm.initrd) |r| .{ machine.ram_base + r[0], machine.ram_base + r[1] } else null;
@@ -263,6 +264,7 @@ pub const Vm = struct {
             .bootargs = cmdline,
             .initrd = initrd,
             .seed = seed,
+            .fetch_ca = fetch_ca,
             .virtio_slots = vm.machine.virtioSlots(),
         }, ram[0..image.dtb_max]);
         vm.machine.psci = true;
@@ -725,7 +727,7 @@ comptime {
 var instance: Vm = undefined;
 var check_instance: Check = undefined;
 var elf_buffer: [1 << 20]u8 = undefined;
-/// Where JS puts the kernel command line and the RNG seed for `vm_boot`.
+/// Where JS puts the kernel command line, the RNG seed and the fetch network's CA for `vm_boot`.
 var boot_buffer: [4096]u8 = undefined;
 /// The free memory between the engine's data and the guest RAM, handed out by `vm_init` and
 /// `vm_check_init` (vCPUs, stacks, code maps).
@@ -904,7 +906,7 @@ export fn vm_set_initrd(len: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
-/// Where JS writes the command line and then the RNG seed for `vm_boot`, and how much fits.
+/// Where JS writes the command line, the RNG seed and the CA for `vm_boot`, and how much fits.
 export fn vm_boot_buffer() u32 {
     return @intCast(@intFromPtr(&boot_buffer));
 }
@@ -913,11 +915,12 @@ export fn vm_boot_capacity() u32 {
     return boot_buffer.len;
 }
 
-/// Boots the loaded kernel with the command line and seed in the boot buffer. Returns a
-/// `Status`.
-export fn vm_boot(cmdline_len: u32, seed_len: u32) u32 {
-    if (@as(u64, cmdline_len) + seed_len > boot_buffer.len) return @intFromEnum(Status.too_large);
-    instance.boot(boot_buffer[0..cmdline_len], boot_buffer[cmdline_len..][0..seed_len]) catch |err| return @intFromEnum(switch (err) {
+/// Boots the loaded kernel with the command line, the seed and the fetch network's CA (PEM, none
+/// if `ca_len` is 0), one after the other in the boot buffer. Returns a `Status`.
+export fn vm_boot(cmdline_len: u32, seed_len: u32, ca_len: u32) u32 {
+    if (@as(u64, cmdline_len) + seed_len + ca_len > boot_buffer.len) return @intFromEnum(Status.too_large);
+    const ca_at = cmdline_len + seed_len;
+    instance.boot(boot_buffer[0..cmdline_len], boot_buffer[cmdline_len..][0..seed_len], boot_buffer[ca_at..][0..ca_len]) catch |err| return @intFromEnum(switch (err) {
         error.NoKernel => Status.no_kernel,
         error.NoSpace => Status.too_large,
     });
@@ -1677,7 +1680,7 @@ test "Vm boots boot.img like a Linux kernel" {
     const at = image.stageOffset(ram.len, file.len).?;
     @memcpy(ram[at..][0..file.len], file);
     try t.loadKernel(at, file.len);
-    try t.boot("console=ttyAMA0 boot-test", "seed");
+    try t.boot("console=ttyAMA0 boot-test", "seed", "");
     try std.testing.expectEqual(machine.ram_base + image.kernel_offset, t.cpuState(0).pc);
     try std.testing.expectEqual(machine.Stop.poweroff, t.run(0, 1_000_000, 0));
     try std.testing.expectEqualStrings("boot ok console=ttyAMA0 boot-test\n", t.takeUart(0));

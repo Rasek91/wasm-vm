@@ -92,15 +92,19 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       expect('vm_set_initrd', vm.vm_set_initrd(file.length));
     },
 
-    // Generates the device tree (with the command line and an RNG seed) and resets the vCPU to
-    // the kernel's entry.
-    boot(cmdline, seed) {
-      const bytes = new TextEncoder().encode(cmdline);
-      if (bytes.length + seed.length > vm.vm_boot_capacity() >>> 0) throw new Error('the command line is too long');
-      const buffer = new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length + seed.length);
+    // Generates the device tree (with the command line, an RNG seed and the fetch network's CA,
+    // PEM, if there is one: /chosen/wasm-vm,fetch-ca) and resets the vCPU to the kernel's entry.
+    boot(cmdline, seed, fetchCa = null) {
+      const enc = new TextEncoder();
+      const bytes = enc.encode(cmdline);
+      const ca = enc.encode(fetchCa ?? '');
+      const len = bytes.length + seed.length + ca.length;
+      if (len > vm.vm_boot_capacity() >>> 0) throw new Error('the command line is too long');
+      const buffer = new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, len);
       buffer.set(bytes);
       buffer.set(seed, bytes.length);
-      expect('vm_boot', vm.vm_boot(bytes.length, seed.length));
+      buffer.set(ca, bytes.length + seed.length);
+      expect('vm_boot', vm.vm_boot(bytes.length, seed.length, ca.length));
     },
 
     // Runs this vCPU for about `budget` instructions at host time `nowMs` (milliseconds on a clock

@@ -1,6 +1,6 @@
 //! The device tree that describes the board to Linux: a flattened device tree blob (DTB,
 //! version 17) built from scratch, with the memory, the CPUs, PSCI, the GIC, the generic timer,
-//! the PL011 and /chosen (command line, console, initrd, RNG seed).
+//! the PL011 and /chosen (command line, console, initrd, RNG seed, the fetch network's CA).
 //!
 //! `Builder` writes the structure and strings blocks; `generate` describes the board with it.
 //! `property` walks a DTB to find a property (the tests use it to read the tree back).
@@ -176,6 +176,9 @@ pub const Board = struct {
     initrd: ?[2]u64 = null,
     /// Entropy for the kernel's RNG (`rng-seed`), if any.
     seed: []const u8 = "",
+    /// The fetch network's CA certificate (PEM), if the page has that network: `wasm-vm,fetch-ca`
+    /// in /chosen, which the guest reads from /sys/firmware/devicetree/base/chosen.
+    fetch_ca: []const u8 = "",
     /// virtio-mmio slots 0 to n - 1 hold devices.
     virtio_slots: u32 = 0,
 };
@@ -207,6 +210,7 @@ pub fn generate(b: *Builder, board: Board, out: []u8) Error![]u8 {
         b.propU64("linux,initrd-end", r[1]);
     }
     if (board.seed.len > 0) b.prop("rng-seed", board.seed);
+    if (board.fetch_ca.len > 0) b.propString("wasm-vm,fetch-ca", board.fetch_ca);
     b.end();
 
     var name: [32]u8 = undefined;
@@ -418,6 +422,7 @@ test generate {
         .bootargs = "console=ttyAMA0 earlycon",
         .initrd = .{ 0x4400_0000, 0x4410_0000 },
         .seed = "0123456789abcdef",
+        .fetch_ca = "-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----\n",
     }, &out);
     const p = struct {
         fn f(d: []const u8, path: []const u8, name: []const u8) ![]const u8 {
@@ -433,6 +438,7 @@ test generate {
     try std.testing.expectEqual(0x4400_0000, cellsOf(try p(dtb, "/chosen", "linux,initrd-start"))[1]);
     try std.testing.expectEqual(0x4410_0000, cellsOf(try p(dtb, "/chosen", "linux,initrd-end"))[1]);
     try std.testing.expectEqualStrings("0123456789abcdef", try p(dtb, "/chosen", "rng-seed"));
+    try std.testing.expectEqualStrings("-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----\n\x00", try p(dtb, "/chosen", "wasm-vm,fetch-ca"));
     try std.testing.expectEqualSlices(u32, &.{ 0, 0x4000_0000, 0, 256 << 20 }, cellsOf(try p(dtb, "/memory@40000000", "reg"))[0..4]);
     try std.testing.expectEqualStrings("memory\x00", try p(dtb, "/memory@40000000", "device_type"));
     try std.testing.expectEqualStrings("psci\x00", try p(dtb, "/cpus/cpu@0", "enable-method"));
@@ -458,6 +464,7 @@ test generate {
     try std.testing.expectEqual(0xf04, cellsOf(property(smp, "/timer", "interrupts").?)[2]);
     try std.testing.expectEqual(null, property(smp, "/chosen", "linux,initrd-start"));
     try std.testing.expectEqual(null, property(smp, "/chosen", "rng-seed"));
+    try std.testing.expectEqual(null, property(smp, "/chosen", "wasm-vm,fetch-ca"));
     try std.testing.expectEqual(null, property(smp, "/virtio_mmio@a000000", "reg"));
 
     // A disk: virtio-mmio slot 0 with SPI 16.
