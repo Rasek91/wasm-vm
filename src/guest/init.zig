@@ -14,8 +14,11 @@
 //!
 //! The page's fetch network (#net=fetch) appends /wasm-vm/ca.pem to the initramfs: its CA, which
 //! this init adds to the new root's CA bundle (/etc/ssl/certs/ca-certificates.crt, between marker
-//! lines, replacing an earlier one; nothing is written if it's there already), so TLS clients
-//! trust the certificates the page makes. A read-only root is left alone.
+//! lines; nothing is written if it's there already), so TLS clients trust the certificates the
+//! page makes, and to /usr/local/share/ca-certificates (if the root has it), so that
+//! update-ca-certificates keeps it. An older CA (of another browser profile) is replaced, and a
+//! boot without the CA (another network, or none) takes it out of both. A read-only root is left
+//! alone.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -89,7 +92,7 @@ fn run(envp: [*:null]const ?[*:0]const u8, args: []const [*:0]const u8) !void {
         @intFromPtr((try z(&flags_z, flags)).ptr),
     ));
 
-    installCa(read_only);
+    syncCa(read_only);
 
     // Hand /dev over, give back the initramfs's memory, and switch.
     _ = linux.mount("/dev", newroot ++ "/dev", null, linux.MS.MOVE, 0);
@@ -113,87 +116,147 @@ fn run(envp: [*:null]const ?[*:0]const u8, args: []const [*:0]const u8) !void {
 const ca_bundle = newroot ++ "/etc/ssl/certs/ca-certificates.crt";
 const ca_begin = "# wasm-vm fetch network CA (added at boot by the image's /init)\n";
 const ca_end = "# end of the wasm-vm fetch network CA\n";
+/// update-ca-certificates' directory for local CAs (Alpine's ca-certificates, Debian's): the CA
+/// there too, so that update-ca-certificates keeps it in the bundle it writes.
+const ca_local_dir = newroot ++ "/usr/local/share/ca-certificates";
+const ca_local = ca_local_dir ++ "/wasm-vm-fetch-ca.crt";
 var bundle_in: [4 << 20]u8 = undefined;
 var bundle_out: [4 << 20]u8 = undefined;
 
-/// Adds /wasm-vm/ca.pem (the fetch network's CA) to the new root's CA bundle. Failures are
-/// reported, not fatal.
-fn installCa(read_only: bool) void {
+/// Makes the new root trust the fetch network's CA for this boot only: with /wasm-vm/ca.pem (the
+/// page appends it under #net=fetch) the CA goes into the CA bundle and into
+/// /usr/local/share/ca-certificates if the root has it, and an older CA (of another browser
+/// profile) out of both; without it (another network, or none) the CA is taken out of both.
+/// Failures are reported, not fatal.
+fn syncCa(read_only: bool) void {
     var pem_buffer: [16 << 10]u8 = undefined;
-    const pem = readFile("/wasm-vm/ca.pem", &pem_buffer) catch return;
+    const pem: ?[]const u8 = readFile("/wasm-vm/ca.pem", &pem_buffer) catch null;
     if (read_only) {
-        print("init: the root is read-only: the fetch network's CA isn't added to its CA bundle\n", .{});
+        if (pem != null) print("init: the root is read-only: the fetch network's CA isn't added to its CA bundle\n", .{});
         return;
     }
-    const bundle = readFile(ca_bundle, &bundle_in) catch |err| switch (err) {
-        error.NotFound => if (exists(newroot ++ "/etc/ssl/certs")) "" else {
-            print("init: no /etc/ssl/certs: the fetch network's CA isn't added\n", .{});
-            return;
+    var old_buffer: [16 << 10]u8 = undefined;
+    const old: ?[]const u8 = readFile(ca_local, &old_buffer) catch null;
+    const bundle: ?[]const u8 = readFile(ca_bundle, &bundle_in) catch |err| switch (err) {
+        error.NotFound => if (exists(newroot ++ "/etc/ssl/certs")) "" else blk: {
+            if (pem != null) print("init: no /etc/ssl/certs: the fetch network's CA isn't added\n", .{});
+            break :blk null;
         },
-        else => {
+        else => blk: {
             print("init: reading the CA bundle: {t}\n", .{err});
-            return;
+            break :blk null;
         },
     };
-    const merged = mergeBundle(bundle, pem, &bundle_out) orelse return;
-    const tmp = ca_bundle ++ ".wasm-vm";
-    const fd = linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    if (linux.errno(fd) != .SUCCESS) {
-        print("init: writing the CA bundle: {t}\n", .{linux.errno(fd)});
-        return;
-    }
+    if (bundle) |b| if (syncBundle(b, pem, old, &bundle_out)) |merged| {
+        if (writeFile(ca_bundle, merged.bytes)) {
+            if (merged.added) {
+                print("init: added the fetch network's CA to /etc/ssl/certs/ca-certificates.crt\n", .{});
+            } else if (pem == null) {
+                print("init: not on the fetch network: took its CA out of /etc/ssl/certs/ca-certificates.crt\n", .{});
+            }
+        } else print("init: writing the CA bundle failed\n", .{});
+    };
+    if (pem) |p| {
+        const same = if (old) |o| std.mem.eql(u8, o, p) else false;
+        if (!same and exists(ca_local_dir) and !writeFile(ca_local, p)) print("init: writing {s} failed\n", .{ca_local[newroot.len..]});
+    } else if (old != null) _ = linux.unlink(ca_local);
+}
+
+const Synced = struct { bytes: []u8, added: bool };
+
+/// `bundle` in step with this boot's CA `pem` (null: none) and the CA of the last boot that had
+/// one, `old` (/usr/local/share/ca-certificates' copy, null if none), in `out`: the marked block
+/// and `old` (if it isn't `pem`) taken out, and `pem` added between the markers at the end
+/// unless the bundle has it already (update-ca-certificates put it in from the local copy).
+/// Null if that's `bundle` as it is, or if it doesn't fit.
+fn syncBundle(bundle: []const u8, pem: ?[]const u8, old: ?[]const u8, out: []u8) ?Synced {
+    const stale: ?[]const u8 = if (old) |o| if (o.len == 0 or (pem != null and std.mem.eql(u8, o, pem.?))) null else o else null;
     var n: usize = 0;
-    while (n < merged.len) {
-        const wrote = linux.write(@intCast(fd), merged[n..].ptr, merged.len - n);
+    var i: usize = 0;
+    // Line by line: the block and the certificates start at the start of a line.
+    while (i < bundle.len) {
+        const rest = bundle[i..];
+        if (std.mem.startsWith(u8, rest, ca_begin)) {
+            i = if (std.mem.indexOfPos(u8, bundle, i, ca_end)) |e| e + ca_end.len else bundle.len;
+            continue;
+        }
+        if (stale) |o| if (std.mem.startsWith(u8, rest, o)) {
+            i += o.len;
+            continue;
+        };
+        const line = rest[0..if (std.mem.indexOfScalar(u8, rest, '\n')) |e| e + 1 else rest.len];
+        if (line.len > out.len - n) return null;
+        @memcpy(out[n..][0..line.len], line);
+        n += line.len;
+        i += line.len;
+    }
+    var added = false;
+    if (pem) |p| if (std.mem.indexOf(u8, out[0..n], p) == null) {
+        const nl: []const u8 = if (n > 0 and out[n - 1] != '\n') "\n" else "";
+        const pem_nl: []const u8 = if (p.len > 0 and p[p.len - 1] != '\n') "\n" else "";
+        if (nl.len + ca_begin.len + p.len + pem_nl.len + ca_end.len > out.len - n) return null;
+        for ([_][]const u8{ nl, ca_begin, p, pem_nl, ca_end }) |part| {
+            @memcpy(out[n..][0..part.len], part);
+            n += part.len;
+        }
+        added = true;
+    };
+    if (std.mem.eql(u8, out[0..n], bundle)) return null;
+    return .{ .bytes = out[0..n], .added = added };
+}
+
+test "the CA goes into the bundle once, replaces an older one, and goes when there's none" {
+    var out: [512]u8 = undefined;
+    const S = struct {
+        fn f(bundle: []const u8, pem: ?[]const u8, old: ?[]const u8, o: []u8) ?[]const u8 {
+            return if (syncBundle(bundle, pem, old, o)) |r| r.bytes else null;
+        }
+    };
+    const sync = S.f;
+    const a = sync("CERT1\nCERT2", "PEM-A\n", null, &out).?;
+    try std.testing.expectEqualStrings("CERT1\nCERT2\n" ++ ca_begin ++ "PEM-A\n" ++ ca_end, a);
+    var copy: [512]u8 = undefined;
+    @memcpy(copy[0..a.len], a);
+    try std.testing.expect(syncBundle("CERT1\n", "PEM-A\n", null, &out).?.added);
+    const marked = copy[0..a.len];
+    try std.testing.expectEqual(null, sync(marked, "PEM-A\n", "PEM-A\n", &out));
+    try std.testing.expectEqual(null, sync(marked, "PEM-A\n", null, &out));
+    // Another browser profile: its CA replaces the old one.
+    try std.testing.expectEqualStrings("CERT1\nCERT2\n" ++ ca_begin ++ "PEM-B\n" ++ ca_end, sync(marked, "PEM-B", "PEM-A\n", &out).?);
+    try std.testing.expectEqualStrings(ca_begin ++ "P\n" ++ ca_end, sync("", "P\n", null, &out).?);
+    // Certificates added after ours stay.
+    try std.testing.expectEqualStrings("X\nY\n" ++ ca_begin ++ "Q\n" ++ ca_end, sync("X\n" ++ ca_begin ++ "P\n" ++ ca_end ++ "Y\n", "Q\n", "P\n", &out).?);
+    // update-ca-certificates put the CA in from /usr/local/share/ca-certificates: it stays once,
+    // unmarked; another profile's CA replaces it.
+    try std.testing.expectEqual(null, sync("X\nPEM-A\nY\n", "PEM-A\n", "PEM-A\n", &out));
+    try std.testing.expectEqualStrings("X\nPEM-A\n", sync("X\nPEM-A\n" ++ ca_begin ++ "PEM-A\n" ++ ca_end, "PEM-A\n", "PEM-A\n", &out).?);
+    try std.testing.expectEqualStrings("X\nY\n" ++ ca_begin ++ "PEM-B\n" ++ ca_end, sync("X\nPEM-A\nY\n", "PEM-B\n", "PEM-A\n", &out).?);
+    // Not on the fetch network: the CA goes, marked or not.
+    try std.testing.expectEqualStrings("X\nY\n", sync("X\n" ++ ca_begin ++ "P\n" ++ ca_end ++ "Y\n", null, null, &out).?);
+    try std.testing.expectEqualStrings("X\nY\n", sync("X\nPEM-A\nY\n", null, "PEM-A\n", &out).?);
+    try std.testing.expectEqual(null, sync("X\nY\n", null, null, &out));
+    try std.testing.expectEqual(null, sync("X\nY\n", null, "PEM-A\n", &out));
+    try std.testing.expectEqual(null, sync("x" ** 600, "P", null, &out));
+}
+
+/// Writes `data` to `path` through a temporary file next to it (renamed over it).
+fn writeFile(comptime path: [:0]const u8, data: []const u8) bool {
+    const tmp = path ++ ".wasm-vm";
+    const fd = linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(fd) != .SUCCESS) return false;
+    var n: usize = 0;
+    while (n < data.len) {
+        const wrote = linux.write(@intCast(fd), data[n..].ptr, data.len - n);
         if (linux.errno(wrote) != .SUCCESS or wrote == 0) break;
         n += wrote;
     }
     _ = linux.fsync(@intCast(fd));
     _ = linux.close(@intCast(fd));
-    if (n != merged.len or linux.errno(linux.rename(tmp, ca_bundle)) != .SUCCESS) {
+    if (n != data.len or linux.errno(linux.rename(tmp, path)) != .SUCCESS) {
         _ = linux.unlink(tmp);
-        print("init: writing the CA bundle failed\n", .{});
-        return;
+        return false;
     }
-    print("init: added the fetch network's CA to /etc/ssl/certs/ca-certificates.crt\n", .{});
-}
-
-/// `bundle` with `pem` between the markers at its end (an earlier marked block taken out), in
-/// `out`; null if it has exactly that already, or if it doesn't fit.
-fn mergeBundle(bundle: []const u8, pem: []const u8, out: []u8) ?[]u8 {
-    var rest = bundle;
-    var tail: []const u8 = "";
-    if (std.mem.indexOf(u8, bundle, ca_begin)) |b| {
-        const e = std.mem.indexOfPos(u8, bundle, b, ca_end) orelse bundle.len - ca_end.len;
-        if (std.mem.eql(u8, bundle[b + ca_begin.len .. @max(e, b + ca_begin.len)], pem)) return null;
-        rest = bundle[0..b];
-        tail = bundle[@min(e + ca_end.len, bundle.len)..];
-    }
-    const nl: []const u8 = if (rest.len > 0 and rest[rest.len - 1] != '\n') "\n" else "";
-    const pem_nl: []const u8 = if (pem.len > 0 and pem[pem.len - 1] != '\n') "\n" else "";
-    const total = rest.len + tail.len + nl.len + ca_begin.len + pem.len + pem_nl.len + ca_end.len;
-    if (total > out.len) return null;
-    var n: usize = 0;
-    for ([_][]const u8{ rest, tail, nl, ca_begin, pem, pem_nl, ca_end }) |part| {
-        @memcpy(out[n..][0..part.len], part);
-        n += part.len;
-    }
-    return out[0..n];
-}
-
-test "the CA goes at the end of the bundle once, and replaces an older one" {
-    var out: [512]u8 = undefined;
-    const a = mergeBundle("CERT1\nCERT2", "PEM-A\n", &out).?;
-    try std.testing.expectEqualStrings("CERT1\nCERT2\n" ++ ca_begin ++ "PEM-A\n" ++ ca_end, a);
-    var copy: [512]u8 = undefined;
-    @memcpy(copy[0..a.len], a);
-    try std.testing.expectEqual(@as(?[]u8, null), mergeBundle(copy[0..a.len], "PEM-A\n", &out));
-    const b = mergeBundle(copy[0..a.len], "PEM-B", &out).?;
-    try std.testing.expectEqualStrings("CERT1\nCERT2\n" ++ ca_begin ++ "PEM-B\n" ++ ca_end, b);
-    try std.testing.expectEqualStrings(ca_begin ++ "P\n" ++ ca_end, mergeBundle("", "P\n", &out).?);
-    // Certificates added after ours stay.
-    try std.testing.expectEqualStrings("X\nY\n" ++ ca_begin ++ "Q\n" ++ ca_end, mergeBundle("X\n" ++ ca_begin ++ "P\n" ++ ca_end ++ "Y\n", "Q\n", &out).?);
-    try std.testing.expectEqual(@as(?[]u8, null), mergeBundle("x" ** 600, "P", &out));
+    return true;
 }
 
 /// Loads /modules/<name> for each name in /modules/order, then deletes them.
