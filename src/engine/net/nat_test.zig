@@ -143,10 +143,17 @@ const T = struct {
 
     /// The v2 handshake with UDP and stream confirmation, and a window of `window`.
     fn connect(t: *T, window: u32) !void {
+        return t.connectWith(window, false, 0);
+    }
+
+    /// `connect` with wasm-vm's extensions: half-close, and ICMP for the families `icmp`.
+    fn connectWith(t: *T, window: u32, half_close: bool, icmp: u8) !void {
         t.s.wispOpen();
-        var exts: [16]u8 = undefined;
+        var exts: [32]u8 = undefined;
         var n = try frame.putExtension(&exts, 0, .udp, "");
         n = try frame.putExtension(&exts, n, .stream_confirmation, "");
+        if (half_close) n = try frame.putExtension(&exts, n, .half_close, "");
+        if (icmp != 0) n = try frame.putExtension(&exts, n, .icmp, &.{icmp});
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .@"continue" = window } }));
         try testing.expect(t.s.client.ready());
@@ -194,6 +201,17 @@ const T = struct {
         const at = eth.header_len + ipv4.header_len;
         tcp.write(t.buf[at..], src_port, dst_port, .{ .seq = seq, .ack = 0, .flags = tcp.syn, .wnd = 0xffff, .syn_options = .{ .mss = 1460, .wscale = 7 } });
         t.s.guestFrame(t.guestIp(dst, ipv4.proto_tcp, tcp.syn_header_len), false);
+    }
+
+    /// An echo request from the guest to `dst` with identifier `ident`.
+    fn guestPing(t: *T, dst: Addr, ident: u16, seq: u16) void {
+        const at = eth.header_len + ipv4.header_len;
+        const m = t.buf[at..][0..12];
+        m.* = .{ 8, 0, 0, 0, 0, 0, 0, 0, 'p', 'i', 'n', 'g' };
+        std.mem.writeInt(u16, m[4..6], ident, .big);
+        std.mem.writeInt(u16, m[6..8], seq, .big);
+        std.mem.writeInt(u16, m[2..4], ~ipv4.fold(ipv4.sum(0, m)), .big);
+        t.s.guestFrame(t.guestIp(dst, ipv4.proto_icmp, m.len), false);
     }
 
     fn guestIp6(t: *T, src: ipv6.Addr, dst: ipv6.Addr, next: u8, hop_limit: u8, payload_len: usize) []u8 {
@@ -497,13 +515,35 @@ test "TCP: refused, not ready, the gateway, a lost WebSocket, the guest's FIN an
     try testing.expectEqual(51, got[0].tcpOf().seg.ack);
 
     try t.connect(128);
-    // The server refuses (policy, unreachable, ...): RST.
+    // The server refuses the port: RST.
     t.guestSyn(40001, remote, 443, 50);
     var sent = try t.sent();
-    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = .blocked } });
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = .connection_refused } });
     got = t.receive();
     try testing.expectEqual(1, got.len);
     try testing.expectEqual(tcp.rst | tcp.ack, got[0].tcpOf().seg.flags);
+    // The policy blocks the host, or it is unreachable: an ICMP error quoting the SYN (its ports
+    // and sequence number), and the connection is gone.
+    for ([_]struct { frame.CloseReason, u8 }{ .{ .blocked, 13 }, .{ .unreachable_host, 1 }, .{ .connect_timeout, 1 } }) |case| {
+        t.guestSyn(40001, remote, 443, 50);
+        sent = try t.sent();
+        _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = case[0] } });
+        got = t.receive();
+        try testing.expectEqual(1, got.len);
+        const p = got[0].ipOf();
+        try testing.expectEqual(ipv4.proto_icmp, p.proto);
+        try testing.expectEqual(remote, p.src);
+        try testing.expectEqual(0xffff, ipv4.fold(ipv4.sum(0, p.payload)));
+        try testing.expectEqualSlices(u8, &.{ 3, case[1] }, p.payload[0..2]);
+        const quoted = ipv4.parse(p.payload[8..], true).?;
+        try testing.expectEqual(ipv4.proto_tcp, quoted.proto);
+        try testing.expectEqual(guest, quoted.src);
+        try testing.expectEqual(remote, quoted.dst);
+        try testing.expectEqual(40001, std.mem.readInt(u16, quoted.payload[0..2], .big));
+        try testing.expectEqual(443, std.mem.readInt(u16, quoted.payload[2..4], .big));
+        try testing.expectEqual(50, std.mem.readInt(u32, quoted.payload[4..8], .big));
+        try t.expectCounts(0, 0);
+    }
     // Connections to the gateway itself are refused here; stray segments get an RST.
     t.guestSyn(40002, gateway, 22, 50);
     t.guestTcp(40003, remote, 80, 5, 77, tcp.ack, "x");
@@ -774,8 +814,8 @@ test "IPv6: TCP and UDP through Wisp by address, DNS to the resolver, refusals" 
     try testing.expectEqual(0xffff, ipv4.fold(ipv4.sum(ipv6.pseudo(remote6, guest6, ipv6.proto_udp, whole.len), &whole)));
     try testing.expectEqualSlices(u8, &big, udp.parse(&whole).?.payload);
 
-    // The server can't reach the address: the flow gets an ICMPv6 unreachable quoting it, the
-    // connection an RST.
+    // The server can't reach the address: the flow gets an ICMPv6 unreachable quoting it, and so
+    // does the connection's SYN.
     _ = t.server(.{ .stream_id = ntp_id, .payload = .{ .close = .unreachable_host } });
     t.guestSyn6(40001, remote6, 80, 50);
     sent = try t.sent();
@@ -790,8 +830,13 @@ test "IPv6: TCP and UDP through Wisp by address, DNS to the resolver, refusals" 
     try testing.expectEqual(remote6, quoted.dst);
     try testing.expectEqual(4001, std.mem.readInt(u16, quoted.payload[0..2], .big));
     try testing.expectEqual(123, std.mem.readInt(u16, quoted.payload[2..4], .big));
-    try testing.expectEqual(tcp.rst | tcp.ack, got[1].tcp6Of().seg.flags);
-    try testing.expectEqual(51, got[1].tcp6Of().seg.ack);
+    const icmp_tcp = got[1].upper6();
+    try testing.expectEqualSlices(u8, &.{ ndp.type_unreachable, ndp.code_address_unreachable }, icmp_tcp[0..2]);
+    const quoted_tcp = ipv6.parse(icmp_tcp[8..], true).?;
+    try testing.expectEqual(ipv6.proto_tcp, quoted_tcp.next);
+    try testing.expectEqual(40001, std.mem.readInt(u16, quoted_tcp.payload[0..2], .big));
+    try testing.expectEqual(80, std.mem.readInt(u16, quoted_tcp.payload[2..4], .big));
+    try testing.expectEqual(50, std.mem.readInt(u32, quoted_tcp.payload[4..8], .big));
 
     // The segment's own addresses (the gateway, link-local, multicast) don't go out.
     t.guestSyn6(40002, gateway6, 22, 50);
@@ -803,4 +848,140 @@ test "IPv6: TCP and UDP through Wisp by address, DNS to the resolver, refusals" 
     try testing.expectEqual(2, got.len);
     try testing.expectEqual(tcp.rst | tcp.ack, got[0].tcp6Of().seg.flags);
     try testing.expectEqual(gateway6, got[0].ip6Of().src);
+}
+
+test "half-close extension: the guest's FIN goes out as a SHUTDOWN, the reply comes whenever" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connectWith(128, true, 0);
+    try testing.expect(t.s.client.half_close);
+    t.guestSyn(40000, remote, 7, 1000);
+    var sent = try t.sent();
+    const id = sent[0].stream_id;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .@"continue" = 128 } });
+    const ours = t.receive()[0].tcpOf().seg.seq +% 1;
+    // A request and a FIN (`printf x | nc -N`): DATA, then SHUTDOWN, in order.
+    t.guestTcp(40000, remote, 7, 1001, ours, tcp.ack | tcp.fin, "x");
+    sent = try t.sent();
+    try testing.expectEqual(2, sent.len);
+    try testing.expectEqualStrings("x", sent[0].payload.data);
+    try testing.expectEqual(frame.Payload.shutdown, sent[1].payload);
+    try testing.expectEqual(id, sent[1].stream_id);
+    try testing.expectEqual(1003, t.receive()[0].tcpOf().seg.ack);
+    // A minute later the stream is still open (without the extension it would have closed after
+    // 30 s), and the answer gets through, then the remote's FIN.
+    t.now += 60_000;
+    try testing.expectEqual(0, (try t.sent()).len);
+    _ = t.server(.{ .stream_id = id, .payload = .{ .data = "late answer" } });
+    var got = t.receive();
+    try testing.expectEqualStrings("late answer", got[0].tcpOf().seg.data);
+    _ = t.server(.{ .stream_id = id, .payload = .{ .close = .voluntary } });
+    got = t.receive();
+    try testing.expectEqual(tcp.fin | tcp.ack, got[got.len - 1].tcpOf().seg.flags);
+    t.guestTcp(40000, remote, 7, 1003, ours +% 12, tcp.ack, "");
+    _ = t.receive();
+    try testing.expectEqual(0, (try t.sent()).len);
+    try t.expectCounts(0, 0);
+
+    // A remote that never answers nor closes: the stream goes after `half_closed_idle_ms`.
+    t.guestSyn(40001, remote, 7, 1000);
+    sent = try t.sent();
+    const id2 = sent[0].stream_id;
+    _ = t.server(.{ .stream_id = id2, .payload = .{ .@"continue" = 128 } });
+    const ours2 = t.receive()[0].tcpOf().seg.seq +% 1;
+    t.guestTcp(40001, remote, 7, 1001, ours2, tcp.ack | tcp.fin, "");
+    sent = try t.sent();
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqual(frame.Payload.shutdown, sent[0].payload);
+    _ = t.receive();
+    t.now += tcp.half_closed_idle_ms - 1;
+    try testing.expectEqual(0, (try t.sent()).len);
+    t.now += 1;
+    sent = try t.sent();
+    try testing.expectEqual(frame.CloseReason.voluntary, sent[0].payload.close);
+    try testing.expectEqual(tcp.fin | tcp.ack, t.receive()[0].tcpOf().seg.flags);
+}
+
+test "ICMP extension: echo beyond the gateway, by identifier; without it, nothing" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connectWith(128, false, frame.icmp_ipv4);
+    t.guestPing(remote, 0x1234, 1);
+    t.guestPing(remote, 0x1234, 2);
+    t.guestPing(remote, 0x4321, 1);
+    t.guestPing(gateway, 0x1234, 1);
+    t.guestPing(.{ 10, 0, 2, 77 }, 0x1234, 1);
+    // One stream per identifier and destination; the gateway answers itself, the segment stays.
+    const sent = try t.sent();
+    try testing.expectEqual(5, sent.len);
+    try testing.expectEqualDeep(frame.Connect{ .stream_type = .icmp, .port = 0, .hostname = "93.184.215.14" }, sent[0].payload.connect);
+    const id = sent[0].stream_id;
+    try testing.expectEqual(id, sent[1].stream_id);
+    try testing.expectEqual(id, sent[2].stream_id);
+    try testing.expectEqualSlices(u8, &.{ 8, 0 }, sent[1].payload.data[0..2]);
+    try testing.expectEqual(2, std.mem.readInt(u16, sent[2].payload.data[6..8], .big));
+    try testing.expect(sent[3].stream_id != id);
+    try testing.expectEqual(frame.StreamType.icmp, sent[3].payload.connect.stream_type);
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(gateway, got[0].ipOf().src);
+    try testing.expectEqual(2, t.s.counts().icmp);
+
+    // The reply comes with the server socket's identifier and checksum: the guest gets its own.
+    var reply = [_]u8{ 0, 0, 0xde, 0xad, 0x99, 0x99, 0, 2, 'p', 'i', 'n', 'g' };
+    _ = t.server(.{ .stream_id = id, .payload = .{ .data = &reply } });
+    // Not an echo reply: dropped.
+    reply[0] = 3;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .data = &reply } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    const p = got[0].ipOf();
+    try testing.expectEqual(ipv4.proto_icmp, p.proto);
+    try testing.expectEqual(remote, p.src);
+    try testing.expectEqual(guest, p.dst);
+    try testing.expectEqual(0xffff, ipv4.fold(ipv4.sum(0, p.payload)));
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, p.payload[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 0, 2, 'p', 'i', 'n', 'g' }, p.payload[4..]);
+
+    // Idle flows close.
+    t.now += nat.icmp_idle_ms;
+    const closed = try t.sent();
+    try testing.expectEqual(2, closed.len);
+    try testing.expectEqual(frame.CloseReason.voluntary, closed[0].payload.close);
+    try testing.expectEqual(0, t.s.counts().icmp);
+
+    // A server that can't ping IPv4 (or doesn't have the extension): pings go nowhere, silently.
+    for ([_]u8{ frame.icmp_ipv6, 0 }) |families| {
+        try t.connectWith(128, false, families);
+        t.guestPing(remote, 0x1234, 3);
+        try testing.expectEqual(0, (try t.sent()).len);
+        try testing.expectEqual(0, t.receive().len);
+    }
+}
+
+test "ICMP extension: ICMPv6 echo" {
+    const t = try T.createWith(.{});
+    defer t.destroy();
+    try t.connectWith(128, false, frame.icmp_ipv4 | frame.icmp_ipv6);
+    // No probe in this test.
+    t.s.reach6 = .no;
+    const ping = [_]u8{ ndp.type_echo_request, 0, 0, 0, 0x12, 0x34, 0, 7, 'v', '6' };
+    t.guestIcmp6(guest6, remote6, &ping);
+    // Multicast and the segment stay here.
+    t.guestIcmp6(guest6, ip6("ff02::1"), &ping);
+    t.guestIcmp6(guest6, ip6("2001:db8::99"), &ping);
+    const sent = try t.sent();
+    try testing.expectEqual(2, sent.len);
+    try testing.expectEqualDeep(frame.Connect{ .stream_type = .icmp, .port = 0, .hostname = "2606:2800:21f:cb07:6820:80da:af6b:8b2c" }, sent[0].payload.connect);
+    try testing.expectEqualSlices(u8, &.{ ndp.type_echo_request, 0 }, sent[1].payload.data[0..2]);
+    try testing.expectEqualSlices(u8, ping[4..], sent[1].payload.data[4..]);
+    const reply = [_]u8{ ndp.type_echo_reply, 0, 0, 0, 0x77, 0x77, 0, 7, 'v', '6' };
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .data = &reply } });
+    const got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(remote6, got[0].ip6Of().src);
+    try testing.expectEqual(guest6, got[0].ip6Of().dst);
+    const m = got[0].upper6();
+    try testing.expectEqual(ndp.type_echo_reply, m[0]);
+    try testing.expectEqualSlices(u8, ping[4..], m[4..]);
 }

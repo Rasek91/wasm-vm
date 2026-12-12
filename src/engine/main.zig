@@ -1357,7 +1357,8 @@ export fn vm_net_output_done() void {
 /// connection, 1 handshake, 2 ready), 1 the Wisp version, 2 open streams, 3 TCP connections,
 /// 4 UDP flows, 5 frames from the guest, 6 frames to it, 7 bytes from it, 8 bytes to it,
 /// 9 frames dropped, 10 TCP connections opened, 11 UDP flows opened, 12 bytes to the remotes,
-/// 13 bytes from them, 14 messages held.
+/// 13 bytes from them, 14 messages held, 15 ICMP echo flows, 16 ICMP flows opened, 17 the Wisp
+/// extensions of wasm-vm's in use (1 half-close, 2 ICMP to IPv4, 4 ICMP to IPv6).
 export fn vm_net_stat(index: u32) u64 {
     const h = instance.net orelse return 0;
     const s = &h.stack;
@@ -1378,6 +1379,9 @@ export fn vm_net_stat(index: u32) u64 {
         12 => st.up,
         13 => st.down,
         14 => st.held,
+        15 => s.counts().icmp,
+        16 => st.icmp_opened,
+        17 => @as(u64, @intFromBool(s.client.half_close)) | @as(u64, s.client.icmp) << 1,
         else => 0,
     };
 }

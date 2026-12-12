@@ -253,9 +253,34 @@ the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection a
 guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go to `&dns=<ip[:port]>`
 (default 1.1.1.1:53) through the server. The fragment stays in the browser (it isn't sent to the
 page's server). The page reconnects when the WebSocket closes (the guest's connections are reset);
-the status line and the console say how it's going. No ICMP beyond the gateway, no inbound
-connections. The server decides where the guest may go (`wasm-vm wisp` alone lists its options: by
-default no private or loopback addresses).
+the status line and the console say how it's going. No inbound connections. The server decides
+where the guest may go (`wasm-vm wisp` alone lists its options: by default no private or loopback
+addresses).
+
+Wisp itself has no half-close and no ICMP, so `wasm-vm wisp` and the engine add two Wisp v2
+extensions of their own, which they use only when both list them in the handshake (other Wisp
+servers work as before, without them):
+- TCP half-close: when the guest closes its sending side first (`shutdown(SHUT_WR)`: `printf x |
+  nc -N host port`, busybox `nc`, some HTTP/1.0 and RPC clients), the server shuts down the sending
+  side of its socket too, so the remote sees the end at once, and its answer comes back however
+  long it takes; the connection ends when the remote closes (or after 10 minutes without a byte
+  from it). Without the extension the engine can't pass the end on: the connection stays open
+  until the remote has been quiet for 30 s (1 s if it had sent something already), then closes; a
+  later answer is lost, and a remote that waits for the end sees it only then, as a full close.
+- ICMP echo: `ping` to hosts beyond the gateway (IPv4, and IPv6 when the guest has it) goes out
+  through the server, which needs ping sockets (Linux allows them to the groups in
+  `sysctl net.ipv4.ping_group_range`, for both families; most distributions and Docker allow every
+  group) or raw sockets (`CAP_NET_RAW`); it logs what it found at the start (`icmp ipv4 ping, ipv6
+  ping`) and offers the extension for those families. The egress policy applies as for TCP and
+  UDP. Without it, pings beyond the gateway and the DNS address get no answer. There are no ICMP
+  errors from beyond (a ping to an unreachable host just goes unanswered).
+- `--no-half-close` and `--no-icmp` turn them off. The protocol is described in
+  src/wisp/frame.zig.
+
+A TCP connection the server can't open because the host is unreachable, the connect timed out or
+the policy blocks it gets the guest an ICMP host unreachable (administratively prohibited for the
+policy), so its connect fails at once with "No route to host"; a refused port gets an RST
+("Connection refused"), as from a real host.
 
 IPv6 too, when the server has it: the gateway's router advertisements give the guest an address
 in 2001:db8::/64 (SLAAC; a documentation prefix, but global, so programs prefer IPv6 to the
@@ -484,7 +509,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `?rtc=<seconds>|now`: the RTC's time at boot (default: now; 2026-01-01 in check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>&ipv6=0`: the guest's network through
-  a Wisp server (above); without it (or `#net=fetch`) the guest has no network card. IPv4 and,
+  a Wisp server (above, with `wasm-vm wisp`'s half-close and ping); without it (or `#net=fetch`)
+  the guest has no network card. IPv4 and,
   if the server reaches it, IPv6; `ipv6=0` keeps the guest IPv4 only
 - `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
   (above); `ports` are the TCP ports that take HTTP or TLS (default 80,443,8080,8443)
@@ -580,6 +606,12 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
 - IPv6: the guests get it only if the server can connect over IPv6 (above). Docker's default
   network has no IPv6, so there they stay IPv4 only; with a network that has it (`docker network
   create --ipv6`, or `--network host`) they get IPv6 too. `--deny ::/0` turns it off for them.
+- Ping (the ICMP extension, above): Docker sets `net.ipv4.ping_group_range` to every group in a
+  container's network, so `nobody` can open ping sockets and the log says `icmp ipv4 ping, ipv6
+  ping`. Where a platform doesn't, the log warns and the guests' pings beyond the gateway go
+  unanswered; `--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run` (or the
+  platform's equivalent) allows them, as would running as root with `CAP_NET_RAW` (raw sockets),
+  which the image doesn't.
 - It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
   which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
   The exception is your own machine: the site on Pages may open `ws://127.0.0.1:8080/` (e.g. the
