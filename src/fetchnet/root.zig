@@ -240,7 +240,8 @@ pub const Net = struct {
     pub fn input(n: *Net, bytes: []const u8) !void {
         const p = frame.decode(bytes) catch return;
         switch (p.payload) {
-            .info, .@"continue" => {},
+            // SHUTDOWN only comes with the half-close extension, which this server doesn't offer.
+            .info, .@"continue", .shutdown => {},
             .connect => |c| try n.connect(p.stream_id, c),
             .data => |d| {
                 const s = n.streams.get(p.stream_id) orelse return;
@@ -269,7 +270,7 @@ pub const Net = struct {
         const kind: ?Kind = switch (c.stream_type) {
             .tcp => if (c.port == 53) .dns_tcp else if (std.mem.indexOfScalar(u16, n.ports, c.port) != null) .http else null,
             .udp => if (c.port == 53) .dns_udp else null,
-            _ => null,
+            .icmp, _ => null,
         };
         if (kind == null) {
             n.stats.refused += 1;

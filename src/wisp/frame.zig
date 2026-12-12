@@ -5,6 +5,23 @@
 //!
 //! Every packet is a type byte, a little-endian u32 stream id and a payload. Stream 0 is the
 //! connection itself: the server's initial CONTINUE (and in v2 the INFO handshake before it).
+//!
+//! Two v2 extensions of wasm-vm's own (ids 0xe0 and 0xe1, used only when both sides list them in
+//! their INFO, so other servers and clients never see them):
+//! - TCP half-close (`ExtensionId.half_close`, no payload either way): the client may send
+//!   SHUTDOWN (type 0xe0, no payload) on a TCP stream after its last DATA, for the FIN of its
+//!   end: the server shuts down the writing side of the stream's socket (`shutdown(SHUT_WR)`)
+//!   once everything buffered before it went out, and goes on relaying what the destination
+//!   sends until it closes (CLOSE 0x02, as without the extension). SHUTDOWN takes nothing from
+//!   the window; DATA after it is dropped; a server ignores it on other streams.
+//! - ICMP echo (`ExtensionId.icmp`): the server's payload is one byte saying which families it
+//!   can ping (`icmp_ipv4`, `icmp_ipv6`), the client's is empty. A CONNECT of stream type 0xe1
+//!   (`StreamType.icmp`; the port is ignored, 0) opens an ICMP stream to the host, which the
+//!   egress policy judges like any address. Each DATA is one ICMP message: from the client an
+//!   echo request (ICMP type 8 to an IPv4 host, ICMPv6 type 128 to an IPv6 one, code 0; its
+//!   identifier and checksum don't matter, the server's socket sets its own), from the server an
+//!   echo reply (type 0 or 129) to one of them, whose identifier and checksum the client sets
+//!   for its own requester. No flow control (like UDP), no CONTINUE, no ICMP errors.
 
 const std = @import("std");
 
@@ -18,12 +35,16 @@ pub const PacketType = enum(u8) {
     close = 0x04,
     /// v2 only: the handshake on stream 0.
     info = 0x05,
+    /// The half-close extension: the client is done sending on the TCP stream.
+    shutdown = 0xe0,
     _,
 };
 
 pub const StreamType = enum(u8) {
     tcp = 0x01,
     udp = 0x02,
+    /// The ICMP echo extension.
+    icmp = 0xe1,
     _,
 };
 
@@ -62,8 +83,16 @@ pub const ExtensionId = enum(u8) {
     motd = 0x04,
     /// The server sends a CONTINUE on a stream once its socket is connected.
     stream_confirmation = 0x05,
+    /// wasm-vm's: SHUTDOWN, the half-close of a TCP stream's uplink.
+    half_close = 0xe0,
+    /// wasm-vm's: ICMP echo streams; the server's payload is a byte of `icmp_ipv4 | icmp_ipv6`.
+    icmp = 0xe1,
     _,
 };
+
+/// The families of the ICMP extension's payload.
+pub const icmp_ipv4: u8 = 0x01;
+pub const icmp_ipv6: u8 = 0x02;
 
 pub const Connect = struct {
     stream_type: StreamType,
@@ -86,6 +115,7 @@ pub const Payload = union(enum) {
     @"continue": u32,
     close: CloseReason,
     info: Info,
+    shutdown,
 };
 
 /// A decoded packet. Its slices point into the bytes it was decoded from.
@@ -100,6 +130,7 @@ pub const Packet = struct {
             .@"continue" => .@"continue",
             .close => .close,
             .info => .info,
+            .shutdown => .shutdown,
         };
     }
 
@@ -111,6 +142,7 @@ pub const Packet = struct {
             .@"continue" => 4,
             .close => 1,
             .info => |i| 2 + i.extensions.len,
+            .shutdown => 0,
         };
     }
 
@@ -134,6 +166,7 @@ pub const Packet = struct {
                 body[1] = i.minor;
                 @memcpy(body[2..], i.extensions);
             },
+            .shutdown => {},
         }
         return buffer[0..n];
     }
@@ -178,6 +211,7 @@ pub fn decode(bytes: []const u8) DecodeError!Packet {
             .minor = body[1],
             .extensions = body[2..],
         } },
+        .shutdown => .shutdown,
         _ => return error.UnknownType,
     };
     return .{ .stream_id = stream_id, .payload = payload };
@@ -312,6 +346,11 @@ test "packets round-trip" {
         .{
             .{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } },
             "\x05\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x00\x04\x02\x00\x00\x00hi",
+        },
+        .{ .{ .stream_id = 7, .payload = .shutdown }, "\xe0\x07\x00\x00\x00" },
+        .{
+            .{ .stream_id = 8, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = "1.1.1.1" } } },
+            "\x01\x08\x00\x00\x00\xe1\x00\x001.1.1.1",
         },
     };
     var buffer: [64]u8 = undefined;

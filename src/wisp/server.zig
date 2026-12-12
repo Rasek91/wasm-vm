@@ -6,9 +6,19 @@
 //!    is refused (404/426/400), then the Origin allowlist (403) and the token (401) are checked
 //!    before upgrading. Nothing is allocated for a connection before that but its buffers.
 //! 2. Wisp v2 when the client sent `Sec-WebSocket-Protocol` (INFO handshake: UDP and stream
-//!    confirmation extensions), else v1; then the CONTINUE on stream 0 with the per-stream window.
+//!    confirmation extensions, and wasm-vm's half-close and ICMP echo ones, see frame.zig), else
+//!    v1; then the CONTINUE on stream 0 with the per-stream window.
 //! 3. Packets are decoded as they arrive. CONNECT opens a stream: the egress policy, DNS, a
-//!    non-blocking connect (with a timeout), then DATA both ways until either side closes.
+//!    non-blocking connect (with a timeout), then DATA both ways until either side closes. With
+//!    the half-close extension, a SHUTDOWN from the client shuts down the writing side of the
+//!    socket once the buffered DATA went out; the destination's EOF still ends the stream.
+//!
+//! ICMP echo streams use ping sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`/`IPPROTO_ICMPV6`), which
+//! Linux allows the groups in `net.ipv4.ping_group_range` (both families), or raw sockets
+//! (`CAP_NET_RAW`); `detectIcmp` finds out which, per family, and the server offers the
+//! extension for those it can ping. One socket per stream, connected to the destination: the
+//! kernel picks the echo identifier of a ping socket and passes it only its replies; with a raw
+//! socket the server picks one and filters the replies by it.
 //!
 //! Threads: one event loop (epoll, edge-triggered, non-blocking sockets) runs every connection
 //! and every stream. Name lookups block in Zig 0.16's resolver, so they run on a small pool of
@@ -47,6 +57,10 @@ pub const Config = struct {
     /// Bytes per second per connection and direction; 0 is unlimited.
     rate: u64 = 0,
     udp: bool = true,
+    /// wasm-vm's half-close extension (SHUTDOWN).
+    half_close: bool = true,
+    /// wasm-vm's ICMP echo extension: the sockets to ping with (`detectIcmp`), none: not offered.
+    icmp: IcmpSockets = .{},
     /// The per-stream CONTINUE window, in packets.
     window: u32 = 128,
     /// The largest WebSocket message (one Wisp packet) a client may send.
@@ -63,6 +77,57 @@ pub const Config = struct {
     /// Name lookups at once (each on a thread of its own while it runs).
     dns_threads: u32 = 8,
 };
+
+/// How the server can send echo requests to one family.
+pub const IcmpSocket = enum {
+    none,
+    /// Unprivileged ICMP sockets (`net.ipv4.ping_group_range`).
+    ping,
+    /// Raw sockets (`CAP_NET_RAW`).
+    raw,
+};
+
+pub const IcmpSockets = struct {
+    ipv4: IcmpSocket = .none,
+    ipv6: IcmpSocket = .none,
+
+    /// The ICMP extension's payload: the families there are sockets for.
+    pub fn families(i: IcmpSockets) u8 {
+        return (if (i.ipv4 != .none) wisp.icmp_ipv4 else 0) | (if (i.ipv6 != .none) wisp.icmp_ipv6 else 0);
+    }
+
+    fn of(i: IcmpSockets, address: net.IpAddress) IcmpSocket {
+        return switch (address) {
+            .ip4 => i.ipv4,
+            .ip6 => i.ipv6,
+        };
+    }
+};
+
+/// Which sockets this process may ping with: a ping socket if it can open one, else a raw one.
+/// (Whether there is a route, e.g. for IPv6, shows only when the pings go out.)
+pub fn detectIcmp() IcmpSockets {
+    return .{
+        .ipv4 = icmpSocketKind(linux.AF.INET, linux.IPPROTO.ICMP),
+        .ipv6 = icmpSocketKind(linux.AF.INET6, linux.IPPROTO.ICMPV6),
+    };
+}
+
+fn icmpSocketKind(family: u32, protocol: u32) IcmpSocket {
+    for ([_]IcmpSocket{ .ping, .raw }) |kind| {
+        const fd = openIcmp(family, protocol, kind) catch continue;
+        _ = linux.close(fd);
+        return kind;
+    }
+    return .none;
+}
+
+fn openIcmp(family: u32, protocol: u32, kind: IcmpSocket) error{Unavailable}!Fd {
+    const mode: u32 = if (kind == .raw) linux.SOCK.RAW else linux.SOCK.DGRAM;
+    const rc = linux.socket(family, mode | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, protocol);
+    if (linux.errno(rc) != .SUCCESS) return error.Unavailable;
+    return @intCast(rc);
+}
 
 /// The stack size of the server's threads (the event loop and the DNS workers), and of the Io
 /// pool `wasm-vm wisp` runs it on. Below 2 MiB, transparent huge pages cannot back the stacks.
@@ -278,6 +343,8 @@ const Loop = struct {
     /// Set when `run` returns.
     finished: Io.Event = .unset,
     sessions: std.DoublyLinkedList = .{},
+    /// The echo identifier of the next ICMP stream on a raw socket.
+    next_ident: u16 = 1,
     /// Sources with work to do; `batch` is the part being worked through, `generation` the
     /// queue's (`generation - 1` the batch's).
     queue: std.DoublyLinkedList = .{},
@@ -583,6 +650,10 @@ const Session = struct {
     udp: bool,
     /// v2 stream confirmation: a CONTINUE once a TCP stream's socket is connected.
     confirm: bool = false,
+    /// wasm-vm's extensions, if both sides announced them: SHUTDOWN, and the families of ICMP
+    /// streams.
+    half_close: bool = false,
+    icmp: u8 = 0,
     started: i64,
     /// The handshake must be over by then, or (closing) the queue sent.
     deadline: i64,
@@ -683,10 +754,13 @@ const Session = struct {
         s.loop.enqueue(&s.src);
         if (!a.v2) return s.ready();
         s.phase = .info;
-        var extensions: [16]u8 = undefined;
+        var extensions: [32]u8 = undefined;
         var n: usize = 0;
         if (s.udp) n = wisp.putExtension(&extensions, n, .udp, "") catch unreachable;
         n = wisp.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
+        if (s.config().half_close) n = wisp.putExtension(&extensions, n, .half_close, "") catch unreachable;
+        const families = s.config().icmp.families();
+        if (families != 0) n = wisp.putExtension(&extensions, n, .icmp, &.{families}) catch unreachable;
         s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
     }
 
@@ -712,6 +786,8 @@ const Session = struct {
                 }) |ext| switch (ext.id) {
                     .udp => client_udp = true,
                     .stream_confirmation => s.confirm = true,
+                    .half_close => s.half_close = s.config().half_close,
+                    .icmp => s.icmp = s.config().icmp.families(),
                     else => {},
                 };
                 s.udp = s.udp and client_udp;
@@ -772,6 +848,7 @@ const Session = struct {
             .connect => |c| s.connect(packet.stream_id, c),
             .data => |d| return s.data(packet.stream_id, d),
             .close => |reason| s.clientClose(packet.stream_id, reason),
+            .shutdown => s.clientShutdown(packet.stream_id),
             // Servers only send CONTINUE; INFO belongs to the handshake.
             .@"continue", .info => {},
         }
@@ -785,9 +862,11 @@ const Session = struct {
         const kind: wisp.StreamType = switch (c.stream_type) {
             .tcp => .tcp,
             .udp => if (s.udp) .udp else return s.refuse(id, c, .invalid_info),
+            .icmp => if (s.icmp != 0) .icmp else return s.refuse(id, c, .invalid_info),
             _ => return s.refuse(id, c, .invalid_info),
         };
-        if (c.port == 0 or host.len == 0 or host.len > 255) return s.refuse(id, c, .invalid_info);
+        // ICMP has no ports.
+        if ((c.port == 0 and kind != .icmp) or host.len == 0 or host.len > 255) return s.refuse(id, c, .invalid_info);
         if (s.streams.contains(id)) {
             // A duplicate id belongs to a stream that is still open: leave it alone.
             return log.debug("conn {d}: duplicate stream {d}", .{ s.id, id });
@@ -831,7 +910,8 @@ const Session = struct {
         // The connection-wide budget: wait for the uplinks rather than buffer more.
         if (s.buffered > 0 and s.buffered + payload.len > s.config().session_buffer) return false;
         const st = s.streams.get(id) orelse return true;
-        if (st.state != .open) return true;
+        // Nothing may follow a SHUTDOWN.
+        if (st.state != .open or st.shutdown) return true;
         switch (st.kind) {
             .tcp => st.window.receive() catch {
                 // The client ignores CONTINUE: the stream ends (0x49).
@@ -898,6 +978,16 @@ const Session = struct {
         // Not connected yet: nothing buffered can go anywhere.
         if (st.phase != .connected) return st.finish();
         s.loop.enqueue(&st.src);
+    }
+
+    /// The client is done sending on a TCP stream (the half-close extension): once what is
+    /// buffered went out, the socket's writing side is shut down (`Stream.uplink`).
+    fn clientShutdown(s: *Session, id: u32) void {
+        if (!s.half_close) return;
+        const st = s.streams.get(id) orelse return;
+        if (st.kind != .tcp or st.state != .open or st.shutdown) return;
+        st.shutdown = true;
+        if (st.phase == .connected) s.loop.enqueue(&st.src);
     }
 
     /// Queues a packet on the connection (not for stream DATA/CLOSE: see `Stream.send`).
@@ -1125,6 +1215,12 @@ const Stream = struct {
     overrun: bool = false,
     /// The destination closed its side (or failed).
     remote_done: bool = false,
+    /// The client sent SHUTDOWN; `shut` once the socket's writing side is shut down.
+    shutdown: bool = false,
+    shut: bool = false,
+    /// ICMP: the stream pings through a raw socket, with this echo identifier.
+    raw: bool = false,
+    ident: u16 = 0,
 
     fn host(st: *const Stream) []const u8 {
         return st.host_buffer[0..st.host_len];
@@ -1158,7 +1254,7 @@ const Stream = struct {
     fn tick(st: *Stream, t: i64) void {
         switch (st.phase) {
             .resolving, .connecting => if (t > st.deadline) st.openFailed(error.Timeout),
-            .connected => if (st.kind == .udp and st.state == .open and
+            .connected => if (st.kind != .tcp and st.state == .open and
                 t - st.last_active > nanoseconds(st.session.config().udp_idle_timeout)) st.end(.data_timeout),
         }
     }
@@ -1241,7 +1337,7 @@ const Stream = struct {
             error.SessionGone => return st.end(.network_error),
         };
         st.down += bytes.len;
-        if (st.kind == .udp) st.last_active = now(st.session.loop.io);
+        if (st.kind != .tcp) st.last_active = now(st.session.loop.io);
     }
 
     /// Client → destination, from the buffer, until the socket would block.
@@ -1253,7 +1349,12 @@ const Stream = struct {
             // The CLOSE carries the reason.
             if (st.overrun) return st.end(.throttled);
             if (st.count == 0) {
-                if (st.state == .client_closed) st.end(.voluntary);
+                if (st.state == .client_closed) return st.end(.voluntary);
+                if (st.shutdown and !st.shut) {
+                    st.shut = true;
+                    _ = linux.shutdown(st.fd.?, linux.SHUT.WR);
+                    log.debug("conn {d} stream {d}: half-closed", .{ s.id, st.id });
+                }
                 return;
             }
             if (sent == max_packets_per_turn) return l.enqueue(&st.src);
@@ -1310,6 +1411,22 @@ const Stream = struct {
                         },
                     }
                 },
+                .icmp => {
+                    const message = st.echoRequest(bytes) orelse return bytes.len;
+                    const rc = linux.sendto(fd, message.ptr, message.len, 0, null, 0);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        .AGAIN => {
+                            st.src.writable = false;
+                            return 0;
+                        },
+                        // No route, ICMP errors: pings get lost too.
+                        else => |e| log.debug("conn {d} stream {d}: send: {t}", .{ s.id, st.id, e }),
+                    }
+                    st.last_active = now(s.loop.io);
+                    return bytes.len;
+                },
                 else => {
                     var storage: Io.Threaded.PosixAddress = undefined;
                     const len = Io.Threaded.addressToPosix(&st.resolved.?, &storage);
@@ -1329,6 +1446,23 @@ const Stream = struct {
                 },
             }
         }
+    }
+
+    /// The client's echo request in `bytes`, ready for the stream's socket; null if it isn't one
+    /// (dropped). A ping socket sets the identifier and checksum itself; for a raw one they are
+    /// set here (the kernel does the ICMPv6 checksum).
+    fn echoRequest(st: *Stream, bytes: []const u8) ?[]const u8 {
+        const v4 = st.resolved.? == .ip4;
+        const request: u8 = if (v4) 8 else 128;
+        if (bytes.len < 8 or bytes.len > max_datagram or bytes[0] != request or bytes[1] != 0) return null;
+        if (!st.raw) return bytes;
+        const m = st.session.loop.scratch[0..bytes.len];
+        @memcpy(m, bytes);
+        std.mem.writeInt(u16, m[4..6], st.ident, .big);
+        m[2] = 0;
+        m[3] = 0;
+        if (v4) std.mem.writeInt(u16, m[2..4], internetChecksum(m), .big);
+        return m;
     }
 
     /// A packet of `len` bytes went to the destination: count it and open a new window if due.
@@ -1377,6 +1511,20 @@ const Stream = struct {
                     if (rc == 0) return st.remoteDone(.voluntary);
                     break :tcp rc;
                 },
+                .icmp => icmp: {
+                    const rc = linux.recvfrom(fd, into.ptr, into.len, 0, null, null);
+                    switch (linux.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        .AGAIN => {
+                            st.src.readable = false;
+                            return;
+                        },
+                        // An ICMP error queued for the socket: nothing for the client.
+                        else => continue,
+                    }
+                    break :icmp st.echoReply(into[0..rc]) orelse continue;
+                },
                 else => udp: {
                     var from: Io.Threaded.PosixAddress = undefined;
                     var from_len: linux.socklen_t = @sizeOf(Io.Threaded.PosixAddress);
@@ -1406,8 +1554,27 @@ const Stream = struct {
             s.ws.endFrame(wisp.header_len + n);
             l.markDirty(s);
             st.down += n;
-            if (st.kind == .udp) st.last_active = t;
+            if (st.kind != .tcp) st.last_active = t;
         }
+    }
+
+    /// What the stream's ICMP socket received, moved to the front of `bytes` as the echo reply
+    /// for the client; its length, or null if it isn't one (a raw socket gets every ICMP message
+    /// from the destination, after the IPv4 header).
+    fn echoReply(st: *const Stream, bytes: []u8) ?usize {
+        const v4 = st.resolved.? == .ip4;
+        var m = bytes;
+        if (st.raw and v4) {
+            if (m.len < 20) return null;
+            const ihl = @as(usize, m[0] & 0x0f) * 4;
+            if (ihl < 20 or ihl > m.len) return null;
+            m = m[ihl..];
+        }
+        const reply: u8 = if (v4) 0 else 129;
+        if (m.len < 8 or m[0] != reply or m[1] != 0) return null;
+        if (st.raw and std.mem.readInt(u16, m[4..6], .big) != st.ident) return null;
+        std.mem.copyForwards(u8, bytes[0..m.len], m);
+        return m.len;
     }
 
     /// The destination closed or failed: end the stream, unless the client closed it and the
@@ -1429,7 +1596,7 @@ const Stream = struct {
     /// connects right away.
     fn start(st: *Stream) void {
         const policy = &st.session.config().policy;
-        if (!policy.allowsPort(st.port)) return st.openFailed(error.Blocked);
+        if (st.kind != .icmp and !policy.allowsPort(st.port)) return st.openFailed(error.Blocked);
         if (parseLiteral(st.host(), st.port)) |address| {
             st.addresses[0] = address;
             st.address_count = 1;
@@ -1482,6 +1649,10 @@ const Stream = struct {
                 .ip4 => linux.AF.INET,
                 .ip6 => linux.AF.INET6,
             };
+            if (st.kind == .icmp) {
+                if (st.openEcho(address)) return;
+                continue;
+            }
             const mode: u32 = if (st.kind == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
             const rc = linux.socket(family, mode | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
             if (linux.errno(rc) != .SUCCESS) {
@@ -1534,6 +1705,46 @@ const Stream = struct {
             }
         }
         st.openFailed(st.failure);
+    }
+
+    /// An ICMP socket connected to `address` (so it gets only what comes from there); false (and
+    /// `failure`) if there is none for its family or it can't be set up.
+    fn openEcho(st: *Stream, address: net.IpAddress) bool {
+        const l = st.session.loop;
+        const kind = l.config.icmp.of(address);
+        if (kind == .none) {
+            st.failure = error.Unreachable;
+            return false;
+        }
+        const fd = switch (address) {
+            .ip4 => openIcmp(linux.AF.INET, linux.IPPROTO.ICMP, kind),
+            .ip6 => openIcmp(linux.AF.INET6, linux.IPPROTO.ICMPV6, kind),
+        } catch {
+            st.failure = error.Network;
+            return false;
+        };
+        var storage: Io.Threaded.PosixAddress = undefined;
+        const len = Io.Threaded.addressToPosix(&address, &storage);
+        const e = linux.errno(linux.connect(fd, &storage.any, len));
+        if (e != .SUCCESS) {
+            _ = linux.close(fd);
+            st.failure = connectError(e);
+            return false;
+        }
+        l.watch(fd, @intFromPtr(&st.src)) catch {
+            _ = linux.close(fd);
+            st.failure = error.Network;
+            return false;
+        };
+        st.fd = fd;
+        st.raw = kind == .raw;
+        if (st.raw) {
+            st.ident = l.next_ident;
+            l.next_ident +%= 1;
+        }
+        st.src.writable = true;
+        st.connected();
+        return true;
     }
 
     /// A non-blocking connect finished, one way or the other.
@@ -1820,8 +2031,19 @@ fn streamTypeName(t: wisp.StreamType) []const u8 {
     return switch (t) {
         .tcp => "tcp",
         .udp => "udp",
+        .icmp => "icmp",
         _ => "type?",
     };
+}
+
+/// The checksum of ICMP (RFC 1071) over `bytes`, whose checksum field is zero.
+fn internetChecksum(bytes: []const u8) u16 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < bytes.len) : (i += 2) sum += std.mem.readInt(u16, bytes[i..][0..2], .big);
+    if (i < bytes.len) sum += @as(u32, bytes[i]) << 8;
+    while (sum > 0xffff) sum = (sum & 0xffff) + (sum >> 16);
+    return ~@as(u16, @truncate(sum));
 }
 
 fn now(io: Io) i64 {

@@ -12,6 +12,10 @@
 #   docker run ... wasm-vm-wisp --token-env WISP_TOKEN --origin https://user.github.io --rate 2M
 #
 # It listens on 0.0.0.0:8080 with plain ws://; the platform in front terminates TLS (wss://).
+# Ping for the guests (the ICMP extension) uses ping sockets, which Docker allows every group in a
+# container (net.ipv4.ping_group_range); where a runtime doesn't, the log warns at the start, and
+#   docker run --sysctl net.ipv4.ping_group_range="0 2147483647" ...
+# allows them (`nobody` has no CAP_NET_RAW for raw sockets).
 # GET /healthz answers 200 without a token: point the platform's HTTP health check at it (there is
 # no HEALTHCHECK here, as the image has no program to run one with).
 #

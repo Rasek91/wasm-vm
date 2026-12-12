@@ -518,3 +518,116 @@ test "packets sent along with the upgrade request" {
     try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
     try c.expectPacket(.{ .stream_id = 3, .payload = .{ .data = "early" } });
 }
+
+/// Accepts one connection, reads it to the end, then sends back what it read and closes.
+fn answerAtEof(listener: *net.Server, io: Io) Io.Cancelable!void {
+    const stream = listener.accept(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    defer stream.close(io);
+    var buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &buffer);
+    var got: [256]u8 = undefined;
+    var n: usize = 0;
+    while (reader.interface.peekGreedy(1)) |bytes| {
+        const k = @min(bytes.len, got.len - n);
+        @memcpy(got[n..][0..k], bytes[0..k]);
+        n += k;
+        reader.interface.tossBuffered();
+    } else |_| {}
+    var writer = stream.writer(io, &.{});
+    writer.interface.writeAll(got[0..n]) catch {};
+}
+
+/// The next packet that isn't a CONTINUE.
+fn nextNotContinue(c: *Client) !wisp.Packet {
+    while (true) {
+        const p = (try c.receive()) orelse return error.ConnectionClosed;
+        if (p.payload != .@"continue") return p;
+    }
+}
+
+test "wasm-vm's extensions: half-close and ICMP echo, and without them" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const icmp = server.detectIcmp();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null, .icmp = icmp });
+    defer f.stop();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var eof = try loopback.listen(io, .{});
+    defer eof.deinit(io);
+    var eof_future = try io.concurrent(answerAtEof, .{ &eof, io });
+    defer eof_future.cancel(io) catch {};
+
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    defer c.close();
+    const info = (try c.receive()).?;
+    var server_half_close = false;
+    var server_icmp: ?[]const u8 = null;
+    var it: wisp.ExtensionIterator = .{ .bytes = info.payload.info.extensions };
+    while (try it.next()) |ext| switch (ext.id) {
+        .half_close => server_half_close = true,
+        .icmp => server_icmp = ext.payload,
+        else => {},
+    };
+    try testing.expect(server_half_close);
+    if (icmp.families() == 0) {
+        try testing.expectEqual(null, server_icmp);
+    } else {
+        try testing.expectEqualSlices(u8, &.{icmp.families()}, server_icmp.?);
+    }
+    var exts: [32]u8 = undefined;
+    var n = try wisp.putExtension(&exts, 0, .udp, "");
+    n = try wisp.putExtension(&exts, n, .stream_confirmation, "");
+    n = try wisp.putExtension(&exts, n, .half_close, "");
+    n = try wisp.putExtension(&exts, n, .icmp, "");
+    try c.send(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } });
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+
+    // A destination that answers only once it sees the end: DATA, SHUTDOWN (DATA after it is
+    // dropped), then the answer and the destination's close.
+    try c.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = eof.socket.address.getPort(), .hostname = "127.0.0.1" } } });
+    try c.send(.{ .stream_id = 1, .payload = .{ .data = "hello" } });
+    try c.send(.{ .stream_id = 1, .payload = .shutdown });
+    try c.send(.{ .stream_id = 1, .payload = .{ .data = "dropped" } });
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .data = "hello" } }, try nextNotContinue(&c));
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, try nextNotContinue(&c));
+
+    // ICMP: blocked like any address; an echo there and back for each family the server can
+    // ping (and only echo requests go out).
+    try c.send(.{ .stream_id = 2, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = "10.0.0.1" } } });
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 2, .payload = .{ .close = if (icmp.families() == 0) .invalid_info else .blocked } }, try nextNotContinue(&c));
+    for ([_]struct { server.IcmpSocket, []const u8, u8, u8 }{ .{ icmp.ipv4, "127.0.0.1", 8, 0 }, .{ icmp.ipv6, "::1", 128, 129 } }, 3..) |case, id| {
+        if (case[0] == .none) continue;
+        const stream_id: u32 = @intCast(id);
+        try c.send(.{ .stream_id = stream_id, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = case[1] } } });
+        try c.send(.{ .stream_id = stream_id, .payload = .{ .data = &.{ 3, 0, 0, 0, 0, 0, 0, 9 } } });
+        try c.send(.{ .stream_id = stream_id, .payload = .{ .data = &.{ case[2], 0, 0, 0, 0x12, 0x34, 0, 5, 'w', 'v' } } });
+        const p = try nextNotContinue(&c);
+        try testing.expectEqual(stream_id, p.stream_id);
+        const reply = p.payload.data;
+        try testing.expectEqual(10, reply.len);
+        try testing.expectEqual(case[3], reply[0]);
+        try testing.expectEqualSlices(u8, &.{ 0, 5, 'w', 'v' }, reply[6..]);
+    }
+
+    // A client without the extensions: SHUTDOWN is ignored, ICMP streams refused.
+    var plain: Client = undefined;
+    try testing.expectEqual(101, try plain.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    defer plain.close();
+    _ = (try plain.receive()).?;
+    n = try wisp.putExtension(&exts, 0, .stream_confirmation, "");
+    try plain.send(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } });
+    try plain.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+    const echo_port = f.echo.listener.socket.address.getPort();
+    try plain.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } } });
+    try plain.send(.{ .stream_id = 1, .payload = .shutdown });
+    try plain.send(.{ .stream_id = 1, .payload = .{ .data = "still open" } });
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .data = "still open" } }, try nextNotContinue(&plain));
+    try plain.send(.{ .stream_id = 2, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = "127.0.0.1" } } });
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 2, .payload = .{ .close = .invalid_info } }, try nextNotContinue(&plain));
+}
