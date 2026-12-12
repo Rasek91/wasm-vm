@@ -5,14 +5,15 @@
 //!
 //! Handshake: the first packet tells the version. A v2 server (the page offered the `wisp-v2`
 //! subprotocol and the server took it) starts with INFO; the client answers with its own INFO
-//! (UDP and stream confirmation) and then waits for the CONTINUE on stream 0, as a v1 server
+//! (UDP and stream confirmation, and wasm-vm's half-close and ICMP extensions if the server
+//! listed them: see frame.zig) and then waits for the CONTINUE on stream 0, as a v1 server
 //! sends it first. That CONTINUE carries the window every TCP stream starts with.
 //!
 //! Streams: ids count up from 1, picked so that `id % max_streams` is a free slot, which makes
 //! the lookup a single index. With stream confirmation (v2), a TCP stream is connected when its
 //! first CONTINUE arrives (`Event.connected`); without it, as soon as it is opened. A CONTINUE
-//! replaces the stream's allowance. UDP streams have no flow control. A CLOSE from the server
-//! frees the slot; one from the client too (the server sends nothing back).
+//! replaces the stream's allowance. UDP and ICMP streams have no flow control. A CLOSE from the
+//! server frees the slot; one from the client too (the server sends nothing back).
 //!
 //! The outbox holds records of a little-endian u32 length and that many bytes of one packet.
 
@@ -74,6 +75,11 @@ pub const Client = struct {
     udp: bool = true,
     /// v2 stream confirmation is on.
     confirm: bool = false,
+    /// The half-close extension is on (`shutdown`).
+    half_close: bool = false,
+    /// The families the server can ping (`frame.icmp_ipv4 | frame.icmp_ipv6`), 0 without the
+    /// ICMP extension.
+    icmp: u8 = 0,
     /// The window every TCP stream starts with (the CONTINUE on stream 0).
     buffer_size: u32 = 0,
     next_id: u32 = 1,
@@ -125,10 +131,11 @@ pub const Client = struct {
     }
 
     /// Opens a stream to `host`:`port` (an IP literal or a name) and returns its id; null if the
-    /// client isn't ready, the table or the outbox is full, or the server has no UDP.
+    /// client isn't ready, the table or the outbox is full, or the server has no UDP (no ICMP).
     pub fn connect(c: *Client, kind: frame.StreamType, host: []const u8, port: u16, user: u32) ?u32 {
         if (c.state != .ready or c.live == max_streams) return null;
         if (kind == .udp and !c.udp) return null;
+        if (kind == .icmp and c.icmp == 0) return null;
         const packet_len = frame.header_len + 3 + host.len;
         if (!c.room(packet_len)) return null;
         var id = c.next_id;
@@ -138,7 +145,7 @@ pub const Client = struct {
             .id = id,
             .kind = kind,
             .window = .init(c.buffer_size),
-            .connected = kind == .udp or !c.confirm,
+            .connected = kind != .tcp or !c.confirm,
             .user = user,
         };
         c.live += 1;
@@ -149,7 +156,7 @@ pub const Client = struct {
     /// Whether DATA can go out on the stream now: it is connected and (TCP) has allowance.
     pub fn canSend(c: *Client, id: u32) bool {
         const s = c.find(id) orelse return false;
-        return s.connected and (s.kind == .udp or s.window.remaining > 0);
+        return s.connected and (s.kind != .tcp or s.window.remaining > 0);
     }
 
     /// Queues one DATA packet with the bytes of `parts` (at most `max_data` in all), taking one
@@ -165,6 +172,17 @@ pub const Client = struct {
         c.putRecord(frame.header_len + n);
         c.append(&frame.header(.data, id));
         for (parts) |p| c.append(p);
+        return true;
+    }
+
+    /// Half-closes the TCP stream (the half-close extension): nothing more is sent on it, the
+    /// server passes the end on to the destination and the stream stays open for what comes
+    /// back. False if the outbox has no room for it.
+    pub fn shutdown(c: *Client, id: u32) bool {
+        std.debug.assert(c.half_close);
+        if (c.find(id) == null) return true;
+        if (!c.room(frame.header_len)) return false;
+        c.put(.{ .stream_id = id, .payload = .shutdown });
         return true;
     }
 
@@ -215,8 +233,8 @@ pub const Client = struct {
                 c.live -= 1;
                 return .{ .closed = .{ .user = user, .reason = reason } };
             },
-            // Servers don't open streams; INFO belongs to the handshake.
-            .connect, .info => return .none,
+            // Servers don't open streams or half-close them; INFO belongs to the handshake.
+            .connect, .info, .shutdown => return .none,
         }
     }
 
@@ -231,12 +249,18 @@ pub const Client = struct {
                 while (it.next() catch return error.Protocol) |ext| switch (ext.id) {
                     .udp => server_udp = true,
                     .stream_confirmation => c.confirm = true,
+                    .half_close => c.half_close = true,
+                    .icmp => c.icmp = if (ext.payload.len > 0) ext.payload[0] & (frame.icmp_ipv4 | frame.icmp_ipv6) else 0,
                     else => {},
                 };
                 c.udp = server_udp;
-                var extensions: [16]u8 = undefined;
+                // wasm-vm's own extensions only for a server that has them: other servers get
+                // the INFO they always did.
+                var extensions: [32]u8 = undefined;
                 var n = frame.putExtension(&extensions, 0, .udp, "") catch unreachable;
                 n = frame.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
+                if (c.half_close) n = frame.putExtension(&extensions, n, .half_close, "") catch unreachable;
+                if (c.icmp != 0) n = frame.putExtension(&extensions, n, .icmp, "") catch unreachable;
                 c.put(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } });
                 return .none;
             },
@@ -324,6 +348,66 @@ test "v2 handshake: INFO both ways, then the CONTINUE on stream 0" {
     try testing.expectEqual(Event.ready, try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } })));
     try testing.expectEqual(.v2, c.version);
     try testing.expectEqual(128, c.buffer_size);
+}
+
+test "v2 handshake with wasm-vm's extensions: half-close and ICMP" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    c.open();
+    var exts: [32]u8 = undefined;
+    var n = try frame.putExtension(&exts, 0, .udp, "");
+    n = try frame.putExtension(&exts, n, .stream_confirmation, "");
+    n = try frame.putExtension(&exts, n, .half_close, "");
+    n = try frame.putExtension(&exts, n, .icmp, &.{frame.icmp_ipv4});
+    _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
+    try testing.expect(c.half_close);
+    try testing.expectEqual(frame.icmp_ipv4, c.icmp);
+    var packets: [8]frame.Packet = undefined;
+    var sent = try Fake.sent(&c, &packets);
+    var it: frame.ExtensionIterator = .{ .bytes = sent[0].payload.info.extensions };
+    var ids: [4]frame.ExtensionId = undefined;
+    for (&ids) |*id| id.* = (try it.next()).?.id;
+    try testing.expectEqual(null, try it.next());
+    try testing.expectEqualSlices(frame.ExtensionId, &.{ .udp, .stream_confirmation, .half_close, .icmp }, &ids);
+    c.drained();
+    _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }));
+
+    // ICMP streams are ready at once, without flow control.
+    const ping = c.connect(.icmp, "1.1.1.1", 0, 3).?;
+    try testing.expect(c.canSend(ping));
+    for (0..20) |_| try testing.expect(c.send(ping, &.{"\x08\x00\x00\x00\x00\x00\x00\x01"}));
+    const ev = try c.receive(f.packet(.{ .stream_id = ping, .payload = .{ .data = "\x00\x00\x00\x00\x00\x00\x00\x01" } }));
+    try testing.expectEqual(3, ev.data.user);
+    c.drained();
+
+    // SHUTDOWN after the stream's data.
+    const id = c.connect(.tcp, "1.2.3.4", 80, 4).?;
+    _ = try c.receive(f.packet(.{ .stream_id = id, .payload = .{ .@"continue" = 8 } }));
+    try testing.expect(c.send(id, &.{"x"}));
+    try testing.expect(c.shutdown(id));
+    sent = try Fake.sent(&c, &packets);
+    try testing.expectEqual(3, sent.len);
+    try testing.expectEqual(frame.Payload.shutdown, sent[2].payload);
+    try testing.expectEqual(id, sent[2].stream_id);
+    // The stream stays open for the reply.
+    try testing.expect(c.find(id) != null);
+
+    // Without the extensions (a server that doesn't list them) the INFO is as before and there
+    // is no ICMP.
+    var plain: Client = .init(&out);
+    plain.open();
+    n = try frame.putExtension(&exts, 0, .udp, "");
+    _ = try plain.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
+    sent = try Fake.sent(&plain, &packets);
+    it = .{ .bytes = sent[0].payload.info.extensions };
+    try testing.expectEqual(frame.ExtensionId.udp, (try it.next()).?.id);
+    try testing.expectEqual(frame.ExtensionId.stream_confirmation, (try it.next()).?.id);
+    try testing.expectEqual(null, try it.next());
+    plain.drained();
+    _ = try plain.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }));
+    try testing.expect(!plain.half_close);
+    try testing.expectEqual(null, plain.connect(.icmp, "1.1.1.1", 0, 3));
 }
 
 test "v1 fallback: the server starts with CONTINUE" {
