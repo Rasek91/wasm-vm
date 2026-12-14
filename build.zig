@@ -21,10 +21,20 @@ pub fn build(b: *std.Build) void {
 
     // The Wisp client, for the engine's network stack.
     const wisp_client = b.createModule(.{ .root_source_file = b.path("src/wisp/client.zig") });
+    // The engines go out without their DWARF (build/wasm-strip-dwarf.zig), except in Debug builds.
+    const strip_dwarf_module = b.createModule(.{
+        .root_source_file = b.path("build/wasm-strip-dwarf.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const strip_dwarf = if (optimize == .Debug) null else b.addExecutable(.{
+        .name = "wasm-strip-dwarf",
+        .root_module = strip_dwarf_module,
+    });
     if (memory) |m| {
-        addEngine(b, m, optimize, build_options, wisp_client);
+        addEngine(b, m, optimize, build_options, wisp_client, strip_dwarf);
     } else for (std.enums.values(Memory)) |m| {
-        addEngine(b, m, optimize, build_options, wisp_client);
+        addEngine(b, m, optimize, build_options, wisp_client, strip_dwarf);
     }
 
     // The fetch network's end in the page (#net=fetch): zig-out/web/fetchnet.wasm, a Wisp server
@@ -127,6 +137,7 @@ pub fn build(b: *std.Build) void {
 
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = strip_dwarf_module })).step);
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
     engine_tests.addImport("wisp_client", wisp_client);
     _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
@@ -256,13 +267,14 @@ fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Bu
     return exe;
 }
 
-/// Installs zig-out/web/engine32.wasm or zig-out/web/engine64.wasm.
+/// Installs zig-out/web/engine32.wasm or zig-out/web/engine64.wasm, through `strip_dwarf` if any.
 fn addEngine(
     b: *std.Build,
     memory: Memory,
     optimize: std.builtin.OptimizeMode,
     build_options: *std.Build.Module,
     wisp_client: *std.Build.Module,
+    strip_dwarf: ?*std.Build.Step.Compile,
 ) void {
     const arch: std.Target.Cpu.Arch, const max_memory: u64 = switch (memory) {
         .@"32" => .{ .wasm32, 4 << 30 },
@@ -295,9 +307,18 @@ fn addEngine(
     // JS creates the funcref table too, and the JIT's modules add their functions to it.
     engine.import_table = true;
 
-    b.getInstallStep().dependOn(&b.addInstallArtifact(engine, .{
-        .dest_dir = .{ .override = .{ .custom = "web" } },
-    }).step);
+    // DWARF is most of the engine's size (about 4.5 MB of engine32's 6 MB, 6 MB of engine64's
+    // 7.6 MB), and it has the checkout's absolute path: without it, the same commit gives the same
+    // engine in every checkout and on CI, and snapshots (which check the engine's hash) move
+    // between them. The code and data stay byte for byte what the linker wrote; function names
+    // stay too (the `name` section, for stack traces). Debug builds keep it, for DevTools.
+    const file_name = b.fmt("{s}.wasm", .{engine.name});
+    const wasm = if (strip_dwarf) |tool| stripped: {
+        const run = b.addRunArtifact(tool);
+        run.addFileArg(engine.getEmittedBin());
+        break :stripped run.addOutputFileArg(file_name);
+    } else engine.getEmittedBin();
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm, .{ .custom = "web" }, file_name).step);
 
     // The code the engine shares with the CLI (Wisp and WebSocket framing) must keep building
     // for the engine's target, every function of it.

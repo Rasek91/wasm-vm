@@ -19,7 +19,10 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
   pull, below) and the two engine builds:
   `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
   to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
-  picks one with `?mem=`.
+  picks one with `?mem=`. The engines are about 1.6 MB each: they go out without their DWARF debug
+  info (build/wasm-strip-dwarf.zig; `-Doptimize=Debug` builds keep it, for DevTools), and so they
+  are reproducible: the same commit and Zig version give the same engines, byte for byte, in any
+  checkout's directory and on CI, so snapshots move between them.
 - `zig-out/bare/`: the bare test programs (below).
 
 The site, what GitHub Pages serves (below), is the page with a demo image:
@@ -31,7 +34,7 @@ It downloads Alpine Linux for aarch64 from the Alpine mirror (build/demo-image.s
 (build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64 image, `alpine:3.24`, as an OCI
 image layout in zig-out/oci/alpine) and puts it into the site's static OCI registry, `registry/`
 (build/static-registry.sh, below), and checks GitHub Pages' limits: every file under 100 MB and
-the site under 1 GB (it is about 84 MB, 840 files). The demo image is reproducible: the same
+the site under 1 GB (it is about 74 MB, 840 files). The demo image is reproducible: the same
 APKINDEX (the branch's packages at the time) gives the same image, byte for byte, on any machine
 (times are clamped to the newest package's build time). The image keeps the index it was built
 from, `image/APKINDEX.tar.gz`, and `image/SOURCES.txt` has its sha256 and version (e.g.
@@ -680,7 +683,9 @@ import holds the whole file in memory), and resumes it, with
 `?resume=<id>` in the URL from then on. The first resume copies the snapshot's disk chunks into the
 local disk overlay. The import is refused with a message (and nothing kept) if the file isn't an export, has
 a format version this page doesn't read (it reads versions 1 and 2), is truncated or damaged (a hash doesn't match), or is of another image or engine
-build. The engine build matters because snapshots only resume on the build that took them. A page
+build. The engine build matters because snapshots only resume on the build that took them (the
+same commit's engines are the same everywhere, above, so a local build's exports import on the
+site of that commit and the other way round). A page
 of `?kernel=` URLs (instead of an image) names its image by those URLs, so its exports only import
 on the same URLs.
 
