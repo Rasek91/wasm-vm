@@ -19,10 +19,30 @@ pub const Data = union(enum) {
 };
 
 /// Opens the host file of `Data.path` or `Data.range`. Freestanding code (the page's OCI pull,
-/// in wasm) has no files: its trees keep their data in memory (`Data.bytes`).
+/// in wasm) has no files: its trees keep their data in memory (`Data.bytes`), or in files that
+/// `reader` reads (`readAt`).
 pub fn openFile(io: Io, path: []const u8) Io.File.OpenError!Io.File {
     if (builtin.os.tag == .freestanding) return error.FileNotFound;
     return Io.Dir.cwd().openFile(io, path, .{});
+}
+
+/// Files that aren't the host's: what `Data.path` and `Data.range` name is read by `read` instead
+/// (synchronously: the page's OCI pull reads OPFS files through JS, see src/ocipull/). Null (the
+/// host tools): the host's files.
+pub const Reader = struct {
+    ctx: *anyopaque,
+    /// Up to `dst.len` bytes of `path` at `offset` (fewer only at its end).
+    read: *const fn (ctx: *anyopaque, path: []const u8, offset: u64, dst: []u8) error{InputOutput}!usize,
+};
+pub var reader: ?Reader = null;
+
+/// Up to `dst.len` bytes of the file `path` at `offset` (fewer only at its end): `reader`'s, else
+/// the host's.
+pub fn readAt(io: Io, path: []const u8, offset: u64, dst: []u8) (Io.File.OpenError || Io.File.ReadPositionalError)!usize {
+    if (reader) |r| return r.read(r.ctx, path, offset, dst);
+    const f = try openFile(io, path);
+    defer f.close(io);
+    return f.readPositionalAll(io, dst, offset);
 }
 
 pub const Node = struct {

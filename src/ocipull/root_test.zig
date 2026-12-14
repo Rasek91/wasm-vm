@@ -173,6 +173,44 @@ const FakeRegistry = struct {
     }
 };
 
+/// The files of a pull in memory (OPFS files in the page), read in small pieces.
+const MemFiles = struct {
+    data: std.ArrayList(std.ArrayList(u8)) = .empty,
+    /// Bytes per read at most.
+    const piece = 7000;
+
+    fn files(m: *MemFiles) root.Files {
+        return .{ .ctx = m, .read = read, .write = write };
+    }
+
+    fn deinit(m: *MemFiles) void {
+        for (m.data.items) |*d| d.deinit(testing.allocator);
+        m.data.deinit(testing.allocator);
+    }
+
+    fn get(m: *MemFiles, id: u32) *std.ArrayList(u8) {
+        while (m.data.items.len <= id) m.data.append(testing.allocator, .empty) catch @panic("out of memory");
+        return &m.data.items[id];
+    }
+
+    fn read(ctx: ?*anyopaque, id: u32, dst: []u8, at: u64) error{InputOutput}!usize {
+        const m: *MemFiles = @ptrCast(@alignCast(ctx.?));
+        const b = m.get(id).items;
+        if (at >= b.len) return 0;
+        const n: usize = @intCast(@min(dst.len, b.len - at, piece));
+        @memcpy(dst[0..n], b[@intCast(at)..][0..n]);
+        return n;
+    }
+
+    fn write(ctx: ?*anyopaque, id: u32, src: []const u8, at: u64) error{InputOutput}!void {
+        const m: *MemFiles = @ptrCast(@alignCast(ctx.?));
+        const b = m.get(id);
+        const end: usize = @intCast(at + src.len);
+        if (b.items.len < end) b.appendNTimes(testing.allocator, 0, end - b.items.len) catch return error.InputOutput;
+        @memcpy(b.items[@intCast(at)..end], src);
+    }
+};
+
 /// What a pull gives: the disk's chunks and the run, or the failure's message.
 const Pulled = struct {
     disk: []const u8 = "",
@@ -185,16 +223,19 @@ const Pulled = struct {
 /// A pull as web/oci-worker.js makes one (GETs with the token flow, then the layers, the
 /// filesystem, the chunks).
 fn pullImage(arena: std.mem.Allocator, f: *FakeRegistry, text: []const u8, max: u64) !Pulled {
+    var files: MemFiles = .{};
+    defer files.deinit();
     const p = try Pull.init(testing.allocator, text, max);
     defer p.deinit();
     if (p.failed()) return .{ .message = try arena.dupe(u8, p.message.items) };
-    return pullSteps(arena, f, p) catch |err| switch (err) {
+    p.setFiles(files.files());
+    return pullSteps(arena, f, p, &files) catch |err| switch (err) {
         error.Failed => .{ .message = try arena.dupe(u8, p.message.items) },
         else => err,
     };
 }
 
-fn pullSteps(arena: std.mem.Allocator, f: *FakeRegistry, p: *Pull) !Pulled {
+fn pullSteps(arena: std.mem.Allocator, f: *FakeRegistry, p: *Pull, files: *MemFiles) !Pulled {
     var authorization: ?[]const u8 = null;
     const get = struct {
         /// `first`: a 404 tries the registry under a path prefix (`nextBase`), changing `url`,
@@ -247,14 +288,35 @@ fn pullSteps(arena: std.mem.Allocator, f: *FakeRegistry, p: *Pull) !Pulled {
         var at: usize = 0;
         while (at < r.body.len) : (at += 1000) p.hashUpdate(r.body[at..@min(at + 1000, r.body.len)]);
         try p.hashCheck(l.digest, l.size);
-        _ = try p.layer(i, r.body);
+        const blob = try p.file(try std.fmt.allocPrint(arena, "blobs/{s}", .{l.digest[7..]}));
+        try MemFiles.write(files, blob, r.body, 0);
+        const tar_file = try p.file(try std.fmt.allocPrint(arena, "tars/{s}", .{p.config.?.rootfs.diff_ids[i][7..]}));
+        const got = try p.layer(i, blob, tar_file);
+        // A compressed layer's tar is in its file; an uncompressed one is its blob.
+        try testing.expectEqual(got.in_tar, files.get(tar_file).items.len > 0);
+        if (got.in_tar) try testing.expectEqual(got.size, files.get(tar_file).items.len);
     }
     const n = try p.finish();
     var unique: u32 = 0;
+    var pack: std.ArrayList(u8) = .empty;
+    defer pack.deinit(testing.allocator);
+    const window = try testing.allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer testing.allocator.free(window);
     for (0..n) |i| switch (try p.renderChunk(i)) {
         .zero => {},
-        .data => |d| unique += @intFromBool(d.new),
+        .data => |d| if (d.new) {
+            unique += 1;
+            // The pack's bytes: the chunk, compressed (deflate-raw), at its offset.
+            try testing.expectEqual(pack.items.len, p.offsets.items[d.slot]);
+            try pack.appendSlice(testing.allocator, p.packed_bytes[0..p.packed_len]);
+            var in: Io.Reader = .fixed(p.packed_bytes[0..p.packed_len]);
+            var decompress: std.compress.flate.Decompress = .init(&in, .raw, window);
+            var back: [root.chunk_size]u8 = undefined;
+            try decompress.reader.readSliceAll(&back);
+            try testing.expectEqualSlices(u8, p.buffer, &back);
+        },
     };
+    try testing.expectEqual(pack.items.len, p.offsets.items[p.offsets.items.len - 1]);
     var disk: std.ArrayList(u8) = .empty;
     defer disk.deinit(testing.allocator);
     try p.diskJson(&disk);
@@ -285,10 +347,10 @@ test "a pull: token flow, index, layers, the disk the host tools make" {
     // index (401, token, again), manifest, config, three layers.
     try testing.expectEqual(8, reg.requests);
 
-    // The disk's JSON: vm.json's disk, uncompressed, with the slots.
-    const Disk = struct { size: u64, chunk_size: u32, compression: []const u8, chunks: []const ?[]const u8, slots: []const ?u32 };
+    // The disk's JSON: vm.json's disk, the pack compressed, with the slots and their offsets.
+    const Disk = struct { size: u64, chunk_size: u32, compression: []const u8, chunks: []const ?[]const u8, slots: []const ?u32, offsets: []const u64 };
     const disk = try std.json.parseFromSliceLeaky(Disk, arena, got.disk, .{});
-    try testing.expectEqualStrings("none", disk.compression);
+    try testing.expectEqualStrings("deflate-raw", disk.compression);
     try testing.expectEqual(disk.size, disk.chunks.len * disk.chunk_size);
     try testing.expectEqual(disk.chunks.len, disk.slots.len);
     var max_slot: u32 = 0;
@@ -297,6 +359,7 @@ test "a pull: token flow, index, layers, the disk the host tools make" {
         if (s) |v| max_slot = @max(max_slot, v);
     }
     try testing.expectEqual(got.unique, max_slot + 1);
+    try testing.expectEqual(got.unique + 1, disk.offsets.len);
 
     // The same image through the host's code (an OCI layout, files, the cache): the same chunks.
     var tmp = testing.tmpDir(.{});

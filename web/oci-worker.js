@@ -3,16 +3,27 @@
 // tools' Zig code, src/ocipull/) doing everything but the fetch() calls and OPFS, which are here.
 //
 // OPFS (under wasm-vm/oci/):
-//   blobs/<hex>              the blobs pulled (layers, configs), by digest, each checked against it
-//                            (a download goes to <hex>.part first)
+//   blobs/<hex>              the blobs pulled (manifests, configs, layers), by digest, each checked
+//                            against it (a download goes to <hex>.part first)
 //   refs/<hex>.json          what a reference (its SHA-256) resolved to: { name, digest, time }
-//   images/<hex>/            an image built from the manifest <hex>: chunks (the disk's chunks,
-//                            uncompressed, each unique one once: the pack), run.json (what it runs),
-//                            meta.json, and disk.json (vm.json's disk, with each chunk's slot in
-//                            the pack), written last: an image without one is unfinished
+//   tars/<hex>               while a disk is built: a compressed layer's tar (by diff_id), which
+//                            the tree's files point into; removed when the build ends
+//   images/<hex>/            an image built from the manifest <hex>: chunks (the pack: the disk's
+//                            chunks compressed with deflate-raw, each unique one once, back to
+//                            back), run.json (what it runs), meta.json, and disk.json (vm.json's
+//                            disk, with each chunk's slot in the pack and the slots' offsets),
+//                            written last: an image without one is unfinished (older builds: an
+//                            uncompressed pack, a slot per chunk size, no offsets)
 // A reference that was resolved before boots from images/ without any request (#oci=...&pull=1
 // resolves it again); a digest reference needs none either way. A Web Lock keeps two tabs from
-// pulling at once.
+// pulling at once (and the storage list from removing what a pull uses, oci.js).
+//
+// The build streams: one layer at a time, ocipull.wasm reads its blob and writes its tar through
+// sync access handles (file_read and file_write, called from inside the module), and the tree it
+// stacks keeps where each file's data is in those files, not the data; the filesystem's chunks are
+// made one at a time from them. The module's memory holds the tree and the filesystem's metadata
+// (its size grows with the number of files, not their bytes); the storage holds the blobs, the
+// tars while the disk is built, and the pack.
 //
 // Credentials (#oci=...&auth=, oci.js): `auth` { user, secret } comes with the message and lives in
 // this worker's memory only, for the pull: as Basic on the token endpoint's request (a Bearer
@@ -29,13 +40,77 @@ const dec = new TextDecoder();
 let w = null; // ocipull.wasm's exports
 let memory = null;
 
+// The build's files, by the module's ids (Files.open): sync access handles.
+let files = null;
+
+class Files {
+  constructor(onIo) {
+    this.handles = [];
+    this.onIo = onIo;
+    this.error = null;
+    this.read = 0;
+    this.written = 0;
+  }
+
+  // The module's id for the file `name` (of the module: "blobs/<hex>", "tars/<hex>"), `dir`'s
+  // `file`, opened.
+  async open(name, dir, file, create = false) {
+    const [len] = put(name);
+    const id = check(w.file(len));
+    this.handles[id] ??= await (await dir.getFileHandle(file, { create })).createSyncAccessHandle();
+    return id;
+  }
+
+  close() {
+    for (const h of this.handles) h?.close();
+    this.handles = [];
+  }
+}
+
+// ocipull.wasm's imports: the build's files, read and written synchronously (-1: failed, the
+// error in files.error).
+const imports = {
+  env: {
+    file_read(id, ptr, len, at) {
+      try {
+        const n = files.handles[id].read(new Uint8Array(memory.buffer, ptr, len), { at });
+        files.read += n;
+        files.onIo();
+        return n;
+      } catch (e) {
+        files.error ??= e;
+        return -1;
+      }
+    },
+    file_write(id, ptr, len, at) {
+      try {
+        const n = files.handles[id].write(new Uint8Array(memory.buffer, ptr, len), { at });
+        files.written += n;
+        files.onIo();
+        return n;
+      } catch (e) {
+        files.error ??= e;
+        return -1;
+      }
+    },
+  },
+};
+
 async function load() {
   if (w) return;
   const response = await fetch(new URL('./ocipull.wasm', import.meta.url));
   if (!response.ok) throw new Error(`ocipull.wasm: ${response.status} ${response.statusText}`);
-  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
+  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
   w = instance.exports;
   memory = w.memory;
+}
+
+// The browser's storage for the page is full (or the error as it is).
+async function storageError(e, what) {
+  if (e?.name !== 'QuotaExceededError') return e;
+  const { usage = 0, quota = 0 } = await navigator.storage.estimate().catch(() => ({}));
+  return new Error(`${what}: the browser's storage for this page is full (${mb(usage)} MB used of the ${mb(quota)} MB it allows): ` +
+    'remove pulled images or snapshots in Storage, or free disk space');
 }
 
 // Bytes into the module's scratch (several arguments one after the other).
@@ -296,6 +371,15 @@ class Puller {
     await writeFile(blobs, manifest.digest.slice(7), manifestBytes);
     await writeFile(blobs, manifest.config.slice(7), config.body);
     const total = manifest.total;
+    // Room for the layers to download at least (the tars and the pack need more: the build says
+    // when the storage is full).
+    let missing = 0;
+    for (const layer of manifest.layers) if ((await fileSize(blobs, layer.digest.slice(7))) !== layer.size) missing += layer.size;
+    const { usage = 0, quota = Infinity } = await navigator.storage.estimate().catch(() => ({}));
+    if (missing > quota - usage) {
+      throw new Error(`${this.name}: ${mb(missing)} MB of layers to download, but the browser's storage for this page has ${mb(quota - usage)} MB free ` +
+        `(${mb(usage)} used of ${mb(quota)} MB): remove pulled images or snapshots in Storage, or free disk space`);
+    }
     let done = 0;
     for (const [i, layer] of manifest.layers.entries()) {
       const name = layer.digest.slice(7);
@@ -308,58 +392,83 @@ class Puller {
       done += layer.size;
     }
 
-    // The disk: the layers stacked, the filesystem, its chunks into the pack.
+    // The disk: the layers stacked (each from its blob, a compressed one through its tar), the
+    // filesystem, its chunks compressed into the pack.
     const t0 = performance.now();
-    let unpacked = 0;
-    for (const [i, layer] of manifest.layers.entries()) {
-      this.say(`${this.name}: unpacking layer ${i + 1}/${manifest.layers.length} (${mb(unpacked)} MB so far)`, true);
-      const access = await (await blobs.getFileHandle(layer.digest.slice(7))).createSyncAccessHandle();
-      let size;
-      try {
-        size = access.getSize();
-        const ptr = w.scratch(size);
-        if (!ptr && size) throw new Error(`${this.name}: out of memory: the image is too large to build in the page`);
-        access.read(new Uint8Array(memory.buffer, ptr, size), { at: 0 });
-      } finally {
-        access.close();
-      }
-      const n = w.layer(i, size);
-      w.scratch_free();
-      if (n < 0) {
-        // A blob in OPFS that isn't what it should be: gone, so the next pull fetches it again.
-        const message = resultText();
-        if (/digest mismatch/.test(message)) await blobs.removeEntry(layer.digest.slice(7)).catch(() => {});
-        throw new Error(message);
-      }
-      unpacked += n;
-    }
-    const chunks = check(w.finish());
+    const tars = await opfsDirectory(`${ROOT}/tars`);
+    await clearDirectory(tars); // (a build that didn't end)
     const dir = await opfsDirectory(`${ROOT}/images/${hex}`);
-    const pack = await (await dir.getFileHandle('chunks', { create: true })).createSyncAccessHandle();
+    files = new Files(() => this.say(this.building()));
+    let unpacked = 0;
     let stored = 0;
+    let packBytes = 0;
+    let chunks = 0;
+    let diskText;
+    let run;
     try {
-      pack.truncate(0);
-      for (let i = 0; i < chunks; i++) {
-        const r = w.chunk(i);
-        if (r === -1) throw new Error(resultText());
-        if (r >= 0 && r % 2 === 1) {
-          const chunk = new Uint8Array(memory.buffer, w.chunk_ptr(), CHUNK);
-          pack.write(chunk, { at: ((r - 1) / 2) * CHUNK });
-          stored++;
+      for (const [i, layer] of manifest.layers.entries()) {
+        this.building = () => `${this.name}: unpacking layer ${i + 1}/${manifest.layers.length} (${mb(unpacked + files.written)} MB so far)`;
+        this.say(this.building(), true);
+        const blobHex = layer.digest.slice(7);
+        const diffHex = manifest.diff_ids[i].slice(7);
+        const blob = await files.open(`blobs/${blobHex}`, blobs, blobHex);
+        const tar = await files.open(`tars/${diffHex}`, tars, diffHex, true);
+        files.written = 0;
+        const n = w.layer(i, blob, tar);
+        if (n < 0) {
+          if (files.error) throw await storageError(files.error, this.name);
+          // A blob in OPFS that isn't what it should be: gone, so the next pull fetches it again.
+          const message = resultText();
+          if (/digest mismatch/.test(message)) {
+            files.close();
+            await blobs.removeEntry(blobHex).catch(() => {});
+          }
+          throw new Error(message);
         }
-        if (i % 64 === 0) this.say(`${this.name}: writing the disk, ${Math.round((100 * i) / chunks)}% of ${mb(chunks * CHUNK)} MB`);
+        unpacked += n;
       }
-      pack.flush();
+      this.building = () => `${this.name}: planning the filesystem (${mb(files.read)} MB read)`;
+      this.say(this.building(), true);
+      chunks = w.finish();
+      if (chunks < 0) throw files.error ? await storageError(files.error, this.name) : new Error(resultText());
+      const pack = await (await dir.getFileHandle('chunks', { create: true })).createSyncAccessHandle();
+      try {
+        pack.truncate(0);
+        let i = 0;
+        this.building = () => `${this.name}: writing the disk, ${Math.round((100 * i) / chunks)}% of ${mb(chunks * CHUNK)} MB (${mb(packBytes)} MB compressed)`;
+        for (; i < chunks; i++) {
+          const r = w.chunk(i);
+          if (r === -1) throw files.error ? await storageError(files.error, this.name) : new Error(resultText());
+          if (r >= 0 && r % 2 === 1) {
+            const len = w.packed_len();
+            try {
+              pack.write(new Uint8Array(memory.buffer, w.packed_ptr(), len), { at: packBytes });
+            } catch (e) {
+              throw await storageError(e, this.name);
+            }
+            packBytes += len;
+            stored++;
+          }
+          if (i % 64 === 0) this.say(this.building());
+        }
+        pack.flush();
+      } finally {
+        pack.close();
+      }
+      check(w.run_json());
+      run = JSON.parse(resultText());
+      check(w.disk_json());
+      diskText = resultText();
     } finally {
-      pack.close();
+      files.close();
+      // The tars were for the build only (the pack has the disk now).
+      await clearDirectory(tars).catch(() => {});
     }
-    check(w.run_json());
-    const run = JSON.parse(resultText());
-    check(w.disk_json());
-    const diskText = resultText();
+    const wasmBytes = memory.buffer.byteLength;
     w.end();
     const meta = { name, digest: manifest.digest, built: Date.now(), layers: manifest.layers.length, compressed: total, unpacked,
-      chunks, stored, buildMs: Math.round(performance.now() - t0) };
+      chunks, stored, packBytes, wasmBytes, ioRead: files.read, buildMs: Math.round(performance.now() - t0),
+      blobs: [manifest.digest, manifest.config, ...manifest.layers.map((l) => l.digest)] };
     await writeFile(dir, 'run.json', JSON.stringify(run));
     await writeFile(dir, 'meta.json', JSON.stringify(meta));
     await writeFile(dir, 'disk.json', diskText);
@@ -384,7 +493,12 @@ class Puller {
           reader.cancel();
           throw new Error(`${this.name}: layer ${i + 1} (${layer.digest}) is larger than the ${layer.size} bytes the manifest says`);
         }
-        access.write(value, { at });
+        try {
+          access.write(value, { at });
+        } catch (e) {
+          reader.cancel();
+          throw await storageError(e, this.name);
+        }
         const [len] = put(value);
         w.hash_update(len);
         at += value.length;
@@ -407,6 +521,13 @@ class Puller {
 }
 
 const CHUNK = 128 << 10; // src/ocipull/root.zig chunk_size
+
+// Removes the files of `dir` (the tars of a build).
+async function clearDirectory(dir) {
+  const names = [];
+  for await (const name of dir.keys()) names.push(name);
+  for (const name of names) await dir.removeEntry(name, { recursive: true }).catch(() => {});
+}
 
 function mb(n) {
   return (n / 1e6).toFixed(1);

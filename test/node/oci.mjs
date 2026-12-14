@@ -2,15 +2,16 @@
 // wasm32 build: a registry's answers made here (an index, a 401 with a bearer challenge, the token,
 // the manifest, the config, three layers: gzip, plain tar with whiteouts and an opaque directory,
 // zstd), the digests checked as the bytes come, the disk built, and its chunks compared with what
-// `wasm-vm image --oci-layout` makes from the same image (zig-out/bin/wasm-vm). Then the failures:
-// a corrupt blob, no arm64 image, no anonymous token, too large.
+// `wasm-vm image --oci-layout` makes from the same image (zig-out/bin/wasm-vm), the pack's chunks
+// (compressed) decompressing to them. The build's files (OPFS in the page) are buffers here, read
+// in small pieces. Then the failures: a corrupt blob, no arm64 image, no anonymous token, too large.
 //   node test/node/oci.mjs <zig install prefix, e.g. zig-out>
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gzipSync, inflateRawSync } from 'node:zlib';
 
 const prefix = process.argv[2] ?? 'zig-out';
 const enc = new TextEncoder();
@@ -126,9 +127,32 @@ function registry({ arm64 = true, corrupt = false, privateRepo = false, staticFi
 
 const module = await WebAssembly.compile(readFileSync(join(prefix, 'web/ocipull.wasm')));
 
-// A pull as oci-worker.js makes it; returns { disk, run, cpio, chunks } or { error }.
+// A pull as oci-worker.js makes it; returns { disk, run, cpio, chunks, pack, files } or { error }.
 function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:latest' } = {}) {
-  const w = new WebAssembly.Instance(module, {}).exports;
+  // The build's files by id: growing buffers ({ bytes, size }).
+  const files = [];
+  const fileOf = (id) => (files[id] ??= { bytes: Buffer.alloc(0), size: 0 });
+  let w = null;
+  const env = {
+    file_read(id, ptr, len, at) {
+      const f = fileOf(id);
+      const n = Math.max(0, Math.min(len, f.size - at, 5000));
+      new Uint8Array(w.memory.buffer, ptr, n).set(f.bytes.subarray(at, at + n));
+      return n;
+    },
+    file_write(id, ptr, len, at) {
+      const f = fileOf(id);
+      if (at + len > f.bytes.length) {
+        const grown = Buffer.alloc(Math.max(at + len, 2 * f.bytes.length));
+        f.bytes.copy(grown);
+        f.bytes = grown;
+      }
+      f.bytes.set(new Uint8Array(w.memory.buffer, ptr, len), at);
+      f.size = Math.max(f.size, at + len);
+      return len;
+    },
+  };
+  w = new WebAssembly.Instance(module, { env }).exports;
   const put = (...parts) => {
     const bytes = parts.map((p) => (typeof p === 'string' ? enc.encode(p) : p));
     const ptr = w.scratch(bytes.reduce((n, b) => n + b.length, 0));
@@ -174,6 +198,11 @@ function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:late
   try {
     const [len, pinLen] = put(ref, '');
     ok(w.start(len, pinLen, max, 0));
+    const file = (name, bytes = null) => {
+      const id = ok(w.file(put(name)[0]));
+      if (bytes) Object.assign(fileOf(id), { bytes: Buffer.from(bytes), size: bytes.length });
+      return id;
+    };
     let [url] = text().split('\n');
     let configUrl = null;
     for (let depth = 0; !configUrl; depth++) {
@@ -195,16 +224,21 @@ function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:late
       ok(w.hash_check(put(l.digest)[0], l.size));
       bodies.push(r.body);
     }
+    const where = [];
     for (const [i, b] of bodies.entries()) {
-      ok(w.layer(i, put(b)[0]));
-      w.scratch_free();
+      const blob = file(`blobs/${m.layers[i].digest.slice(7)}`, b);
+      const tar = file(`tars/${m.diff_ids[i].slice(7)}`);
+      ok(w.layer(i, blob, tar));
+      where.push(`${text()} ${fileOf(tar).size}`);
     }
     const n = ok(w.finish());
     const chunks = [];
+    const pack = [];
     for (let i = 0; i < n; i++) {
       const r = w.chunk(i);
       ok(r === -2 ? 0 : r);
       chunks.push(r === -2 ? null : sha(new Uint8Array(w.memory.buffer, w.chunk_ptr(), 128 << 10)).slice(0, 32));
+      if (r >= 0 && r % 2 === 1) pack.push(Buffer.from(new Uint8Array(w.memory.buffer, w.packed_ptr(), w.packed_len())));
     }
     ok(w.disk_json());
     const disk = JSON.parse(text());
@@ -212,7 +246,7 @@ function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:late
     const run = text();
     const [rl, ol] = put(run, JSON.stringify(options));
     ok(w.container(rl, ol));
-    return { disk, run: JSON.parse(run), cpio: Buffer.from(result()), chunks, requests: reg.counts.requests };
+    return { disk, run: JSON.parse(run), cpio: Buffer.from(result()), chunks, pack: Buffer.concat(pack), where, requests: reg.counts.requests };
   } catch (e) {
     return { error: e.message };
   }
@@ -236,7 +270,15 @@ try {
     check('the disk is the one wasm-vm image --oci-layout makes', JSON.stringify(cli.chunks) === JSON.stringify(got.disk.chunks) && cli.size === got.disk.size,
       `${got.disk.chunks.filter((c) => c).length} chunks with data, ${cli.size} bytes`);
     check('the chunks hash as disk.json says', JSON.stringify(got.chunks) === JSON.stringify(got.disk.chunks));
-    const slots = got.disk.slots;
+    // The layers: gzip and zstd into their tar files (the size of their tars), the plain tar from its blob.
+    check('the layers\' data: the compressed ones in their tar files, the plain one in its blob', got.where[0] === `tar ${l1.length}` &&
+      got.where[1] === 'blob 0' && got.where[2] === `tar ${l3.length}`, got.where.join(', '));
+    // The pack: each slot at its offset, deflate-raw, decompressing to the chunk.
+    const { offsets, slots } = got.disk;
+    const packOk = got.disk.compression === 'deflate-raw' && offsets[0] === 0 && offsets.at(-1) === got.pack.length &&
+      got.disk.chunks.every((c, i) => c === null || sha(inflateRawSync(got.pack.subarray(offsets[slots[i]], offsets[slots[i] + 1]))).slice(0, 32) === c);
+    check('the pack: compressed chunks at their slots\' offsets', packOk, `${offsets.length - 1} slots, ${got.pack.length} bytes for ` +
+      `${(offsets.length - 1) * (128 << 10)} bytes of chunks`);
     check('every chunk with data has a slot, the same bytes the same slot', slots.every((s, i) => (s === null) === (got.disk.chunks[i] === null)) &&
       got.disk.chunks.every((c, i) => c === null || got.disk.chunks.findIndex((x) => x === c) === i || slots[got.disk.chunks.indexOf(c)] === slots[i]));
     check('what it runs', got.run.uid === 65534 && got.run.cwd === '/w' && got.run.env.includes('A=1') && got.run.entrypoint[0] === '/bin/tool',

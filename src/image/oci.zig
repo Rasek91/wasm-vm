@@ -309,10 +309,8 @@ pub const Files = struct {
 
 pub fn readBlob(arena: std.mem.Allocator, io: Io, blob: Blob, limit: usize) ![]u8 {
     if (blob.size > limit) return error.FileTooBig;
-    const file = try tree_mod.openFile(io, blob.path);
-    defer file.close(io);
     const bytes = try arena.alloc(u8, @intCast(blob.size));
-    if (try file.readPositionalAll(io, bytes, blob.offset) != bytes.len) return error.EndOfStream;
+    if (try tree_mod.readAt(io, blob.path, blob.offset, bytes) != bytes.len) return error.EndOfStream;
     return bytes;
 }
 
@@ -528,38 +526,6 @@ pub fn decompress(in: *Io.Reader, compression: Compression, window: []u8, out: *
     return size;
 }
 
-/// A layer's uncompressed tar in memory (owned by `gpa`), from its blob's bytes: checks the
-/// blob's digest (if known) and the uncompressed digest (diff_id); error.LayerTooLarge if the tar
-/// is over `limit` bytes. The page's OCI pull builds images this way, without files.
-pub fn unpackBytes(gpa: std.mem.Allocator, blob: []const u8, layer: struct { digest: ?[]const u8, diff_id: []const u8, media_type: []const u8 = "" }, limit: u64) ![]u8 {
-    if (std.mem.indexOf(u8, layer.media_type, "encrypted") != null) return error.UnsupportedLayer;
-    _ = try digestHex(layer.diff_id);
-    if (layer.digest) |d| try verify(blob, d);
-    const compression = sniff(blob[0..@min(4, blob.len)]);
-    if (compression == .none) {
-        if (blob.len > limit) return error.LayerTooLarge;
-        if (!std.mem.eql(u8, layer.diff_id, &digestOf(blob))) return error.DiffIdMismatch;
-        return gpa.dupe(u8, blob);
-    }
-    var in: Io.Reader = .fixed(blob);
-    // gzip's trailer has the size (mod 2^32) of its last member: a good guess.
-    const hint: usize = if (compression == .gzip and blob.len >= 18)
-        @min(std.mem.readInt(u32, blob[blob.len - 4 ..][0..4], .little), limit)
-    else
-        blob.len * 3;
-    var out: Io.Writer.Allocating = try .initCapacity(gpa, @intCast(@min(hint, limit, 256 << 20) + 1));
-    errdefer out.deinit();
-    const window = try gpa.alloc(u8, windowLen(compression));
-    defer gpa.free(window);
-    var diff_hash = Sha256.init(.{});
-    _ = decompress(&in, compression, window, &out.writer, &diff_hash, limit) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-        else => return err,
-    };
-    if (!std.mem.eql(u8, layer.diff_id, &digestText(diff_hash.finalResult()))) return error.DiffIdMismatch;
-    return out.toOwnedSlice();
-}
-
 /// Copies a decompressor's output to `out`, hashing it (error.LayerTooLarge past `limit` bytes).
 fn copy(r: *Io.Reader, out: *Io.Writer, hash: *Sha256, err: anytype, limit: u64) !u64 {
     var buffer: [64 << 10]u8 = undefined;
@@ -608,7 +574,6 @@ pub const Merge = struct {
 
     /// Adds the layer whose uncompressed tar is `blob`; its files' data stays there.
     pub fn addLayer(m: *Merge, io: Io, blob: Blob) !void {
-        m.touched.clearRetainingCapacity();
         const file = try Io.Dir.cwd().openFile(io, blob.path, .{});
         defer file.close(io);
         var buffer: [64 << 10]u8 = undefined;
@@ -616,27 +581,20 @@ pub const Merge = struct {
         try file_reader.seekTo(blob.offset);
         var limited_buffer: [4096]u8 = undefined;
         var limited = file_reader.interface.limited(.limited64(blob.size), &limited_buffer);
-        var r: tar.Reader = .init(m.gpa, &limited.interface);
+        try m.addTar(&limited.interface, blob.path, blob.offset);
+    }
+
+    /// Adds the layer whose uncompressed tar `in` reads: that tar is at `offset` in the file
+    /// `path` (a host file, or one of `tree.reader`), where its files' data stays.
+    pub fn addTar(m: *Merge, in: *Io.Reader, path: []const u8, offset: u64) !void {
+        m.touched.clearRetainingCapacity();
+        var r: tar.Reader = .init(m.gpa, in);
         defer r.deinit();
         while (try r.next()) |e| {
             const data: tree_mod.Data = if (e.kind == .file)
-                .{ .range = .{ .path = blob.path, .offset = blob.offset + e.offset } }
+                .{ .range = .{ .path = path, .offset = offset + e.offset } }
             else
                 .{ .bytes = "" };
-            try m.add(e, data);
-        }
-    }
-
-    /// Adds the layer whose uncompressed tar is `bytes` (in memory: its files' data stays there,
-    /// so `bytes` has to outlive the tree).
-    pub fn addTarBytes(m: *Merge, bytes: []const u8) !void {
-        m.touched.clearRetainingCapacity();
-        var in: Io.Reader = .fixed(bytes);
-        var r: tar.Reader = .init(m.gpa, &in);
-        defer r.deinit();
-        while (try r.next()) |e| {
-            if (e.kind == .file and e.size > bytes.len - @min(e.offset, bytes.len)) return error.EndOfStream;
-            const data: tree_mod.Data = .{ .bytes = if (e.kind == .file) bytes[@intCast(e.offset)..][0..@intCast(e.size)] else "" };
             try m.add(e, data);
         }
     }

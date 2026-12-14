@@ -2,13 +2,15 @@
 //! made into the disk `wasm-vm image --oci` would make, in the browser (web/oci-worker.js runs
 //! this module, ocipull.wasm, in a worker of its own).
 //!
-//! JS does the I/O (fetch() and OPFS) and this module the rest, with the image tools' own code
+//! JS does the I/O (fetch() and OPFS: the build reads and writes OPFS files through `Files`, JS's
+//! sync access handles) and this module the rest, with the image tools' own code
 //! (src/image): the reference, the WWW-Authenticate challenge and the bearer token (anonymous,
 //! or for credentials the page was given: those stay in JS, this module only knows there are some),
 //! the index (picking linux/arm64) and the manifest, the config, every digest, the layers
 //! (gzip or zstd) stacked with whiteouts and opaque directories, the container's runtime files
 //! and what it runs, the ext4 filesystem, its chunks (as vm.json lists them), and the
-//! initramfs's /container/ that the image's /init runs.
+//! initramfs's /container/ that the image's /init runs. The tree refers to the files' data where
+//! it is (the blobs, the tars decompressed next to them), so the memory holds metadata only.
 //!
 //! The order of a pull (web/oci-worker.js):
 //!   start(ref) -> the manifest's URL; GET it (a 401's challenge -> `challenge` -> the token's
@@ -17,7 +19,8 @@
 //!   a path prefix, while there is one); `document` -> the platform's manifest's URL (an index:
 //!   GET that) or the layers and the config's URL; GET the config -> `config`; each layer
 //!   downloaded with `hashBegin`/`hashUpdate`/`hashCheck`, then `layer` (all of them, base
-//!   first); `finish` -> the disk's chunks; `chunk` for each; `diskJson` and `runJson` to keep;
+//!   first, each from its blob in a file of JS, decompressed into another); `finish` -> the
+//!   disk's chunks; `chunk` for each (compressed for the pack); `diskJson` and `runJson` to keep;
 //!   `container` (any time later, with the kept run) -> the cpio for the initramfs.
 //! Failures leave a message for the page (`Pull.message`).
 
@@ -34,8 +37,13 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const chunk_size = 128 << 10;
 pub const free_bytes = 256 << 20;
 pub const hostname = "wasm-vm";
-/// The default limit on the layers (compressed and unpacked; `#oci=...&max=<MiB>`).
-pub const default_max = 1536 << 20;
+/// The default limit on the layers (compressed and unpacked; `#oci=...&max=<MiB>`): what the
+/// browser's storage for the page has to hold, about twice over while the disk is built (the
+/// layers' tars, then the disk).
+pub const default_max = 8192 << 20;
+/// The pack's compression (deflate-raw, the chunks of `wasm-vm image`'s format): a fast level,
+/// the build compresses every chunk of the disk.
+pub const pack_level: std.compress.flate.Compress.Options = .level_1;
 
 /// An image reference as the page takes it: one as `wasm-vm image --oci` takes it, after an
 /// optional "http://" (a local registry) or "https://" (the default).
@@ -99,6 +107,98 @@ pub fn secure(scheme: []const u8, host: []const u8) bool {
     return true;
 }
 
+/// The files of a pull: JS's OPFS files (sync access handles), by id (`Pull.file`).
+pub const Files = struct {
+    ctx: ?*anyopaque = null,
+    /// Up to `dst.len` bytes at `at` (fewer: the file's end).
+    read: *const fn (ctx: ?*anyopaque, id: u32, dst: []u8, at: u64) error{InputOutput}!usize,
+    write: *const fn (ctx: ?*anyopaque, id: u32, src: []const u8, at: u64) error{InputOutput}!void,
+};
+
+/// `dst.len` bytes of file `id` at `at`, fewer only at its end.
+fn readAll(files: Files, id: u32, dst: []u8, at: u64) error{InputOutput}!usize {
+    var n: usize = 0;
+    while (n < dst.len) {
+        const got = try files.read(files.ctx, id, dst[n..], at + n);
+        if (got == 0) break;
+        n += got;
+    }
+    return n;
+}
+
+/// The first `size` bytes of a file as a reader; `discard` skips without reading.
+const FileReader = struct {
+    files: Files,
+    id: u32,
+    pos: u64 = 0,
+    size: u64,
+    /// A read failed (rather than the data being bad).
+    failed: bool = false,
+    interface: std.Io.Reader,
+
+    fn init(files: Files, id: u32, size: u64, buffer: []u8) FileReader {
+        return .{ .files = files, .id = id, .size = size, .interface = .{
+            .vtable = &.{ .stream = stream, .discard = discard },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        } };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const f: *FileReader = @alignCast(@fieldParentPtr("interface", r));
+        if (f.pos >= f.size) return error.EndOfStream;
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        const want: usize = @intCast(@min(dest.len, f.size - f.pos));
+        const n = f.files.read(f.files.ctx, f.id, dest[0..want], f.pos) catch {
+            f.failed = true;
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+        f.pos += n;
+        w.advance(n);
+        return n;
+    }
+
+    fn discard(r: *std.Io.Reader, limit: std.Io.Limit) std.Io.Reader.Error!usize {
+        const f: *FileReader = @alignCast(@fieldParentPtr("interface", r));
+        if (f.pos >= f.size) return error.EndOfStream;
+        const n: usize = @intCast(@min(f.size - f.pos, limit.toInt() orelse std.math.maxInt(usize)));
+        f.pos += n;
+        return n;
+    }
+};
+
+/// A file as a writer, from its start.
+const FileWriter = struct {
+    files: Files,
+    id: u32,
+    pos: u64 = 0,
+    interface: std.Io.Writer,
+
+    fn init(files: Files, id: u32, buffer: []u8) FileWriter {
+        return .{ .files = files, .id = id, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn put(f: *FileWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        f.files.write(f.files.ctx, f.id, bytes, f.pos) catch return error.WriteFailed;
+        f.pos += bytes.len;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const f: *FileWriter = @alignCast(@fieldParentPtr("interface", w));
+        try f.put(w.buffered());
+        w.end = 0;
+        if (data.len > 1) {
+            try f.put(data[0]);
+            return data[0].len;
+        }
+        for (0..splat) |_| try f.put(data[0]);
+        return data[0].len * splat;
+    }
+};
+
 pub const Pull = struct {
     gpa: std.mem.Allocator,
     arena_state: std.heap.ArenaAllocator,
@@ -119,10 +219,14 @@ pub const Pull = struct {
     /// A download's digest, as it comes in.
     hash: Sha256 = .init(.{}),
     hashed: u64 = 0,
-    /// The build: the layers' tars (owned, the tree's file data is in them), stacked into `tree`.
+    /// The build's files (JS's, in OPFS): the layers' blobs and their uncompressed tars, by id
+    /// (`file`), their names in `names`. The tree's file data stays in them (`tree.Data.range`,
+    /// the path being the file's name), read through `tree.reader` when the disk is made.
+    files: ?Files = null,
+    names: std.ArrayList([]const u8) = .empty,
+    /// The build: the layers stacked into `tree`.
     tree: ?image.tree.Tree = null,
     merge: ?oci.Merge = null,
-    tars: std.ArrayList([]u8) = .empty,
     layers_added: usize = 0,
     unpacked: u64 = 0,
     run: ?oci.Run = null,
@@ -132,7 +236,14 @@ pub const Pull = struct {
     slots: []?u32 = &.{},
     seen: std.AutoHashMapUnmanaged(chunk.Hash, u32) = .empty,
     n_slots: u32 = 0,
+    /// The chunk rendered last, and the same compressed (deflate-raw: the pack's).
     buffer: []u8 = &.{},
+    packed_bytes: []u8 = &.{},
+    packed_len: usize = 0,
+    compress: ?*std.compress.flate.Compress = null,
+    window: []u8 = &.{},
+    /// Where each slot starts in the pack, and where the pack ends (after the last slot).
+    offsets: std.ArrayList(u64) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, text: []const u8, max: u64) Error!*Pull {
         const p = try gpa.create(Pull);
@@ -163,14 +274,20 @@ pub const Pull = struct {
 
     pub fn deinit(p: *Pull) void {
         const gpa = p.gpa;
+        if (image.tree.reader) |r| if (r.ctx == @as(*anyopaque, p)) {
+            image.tree.reader = null;
+        };
         if (p.merge) |*m| m.deinit();
         if (p.fs) |*f| f.deinit();
-        for (p.tars.items) |t| gpa.free(t);
-        p.tars.deinit(gpa);
+        p.names.deinit(gpa);
         p.seen.deinit(gpa);
         gpa.free(p.chunks);
         gpa.free(p.slots);
         gpa.free(p.buffer);
+        gpa.free(p.packed_bytes);
+        gpa.free(p.window);
+        if (p.compress) |c| gpa.destroy(c);
+        p.offsets.deinit(gpa);
         p.message.deinit(gpa);
         p.arena_state.deinit();
         gpa.destroy(p);
@@ -355,12 +472,17 @@ pub const Pull = struct {
     }
 
     /// The manifest as JSON for the page: its digest, the config's digest, the layers' digests,
-    /// sizes and URLs, and their total size.
+    /// sizes and URLs, their total size, and their diff_ids (the config's, once it is set).
     pub fn manifestJson(p: *Pull, out: *std.ArrayList(u8)) Error!void {
         const m = p.manifest.?;
         var total: u64 = 0;
         for (m.layers) |l| total += l.size;
-        try out.print(p.gpa, "{{\"digest\":\"{s}\",\"config\":\"{s}\",\"total\":{d},\"layers\":[", .{ p.manifest_digest.?, m.config.digest, total });
+        try out.print(p.gpa, "{{\"digest\":\"{s}\",\"config\":\"{s}\",\"total\":{d},\"diff_ids\":[", .{ p.manifest_digest.?, m.config.digest, total });
+        if (p.config) |c| for (c.rootfs.diff_ids, 0..) |d, i| {
+            if (i > 0) try out.append(p.gpa, ',');
+            try out.print(p.gpa, "{f}", .{std.json.fmt(d, .{})});
+        };
+        try out.appendSlice(p.gpa, "],\"layers\":[");
         for (m.layers, 0..) |l, i| {
             if (i > 0) try out.append(p.gpa, ',');
             try out.print(p.gpa, "{{\"digest\":\"{s}\",\"size\":{d},\"url\":{f},\"media_type\":{f}}}", .{
@@ -408,47 +530,121 @@ pub const Pull = struct {
             try p.fail("{s}: the blob {s} has {d} bytes, the manifest says {d}", .{ p.ref.name, digest, p.hashed, size });
     }
 
-    /// Layer `i` (the next one, base first) from its blob's bytes: checked, unpacked and stacked
-    /// on the layers before it. Returns its tar's size.
-    pub fn layer(p: *Pull, i: usize, blob: []const u8) Error!u64 {
+    /// The files the build reads and writes (JS's, by id).
+    pub fn setFiles(p: *Pull, files: Files) void {
+        p.files = files;
+        image.tree.reader = .{ .ctx = p, .read = readTreeFile };
+    }
+
+    /// The id of the file `name` (a blob, "blobs/<hex>", or a tar, "tars/<hex>"), the same for
+    /// the same name.
+    pub fn file(p: *Pull, name: []const u8) Error!u32 {
+        for (p.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @intCast(i);
+        try p.names.append(p.gpa, try p.arena().dupe(u8, name));
+        return @intCast(p.names.items.len - 1);
+    }
+
+    /// `tree.reader`: the tree's file data, in the build's files (a path is a name of `names`).
+    fn readTreeFile(ctx: *anyopaque, path: []const u8, offset: u64, dst: []u8) error{InputOutput}!usize {
+        const p: *Pull = @ptrCast(@alignCast(ctx));
+        const id = for (p.names.items, 0..) |n, i| {
+            if (n.ptr == path.ptr or std.mem.eql(u8, n, path)) break i;
+        } else return error.InputOutput;
+        return readAll(p.files.?, @intCast(id), dst, offset);
+    }
+
+    pub const Layer = struct {
+        /// Its tar's size.
+        size: u64,
+        /// Whether its files' data is in its tar file (a compressed blob, decompressed there) or
+        /// in its blob (an uncompressed one: the tar file isn't used).
+        in_tar: bool,
+    };
+
+    /// Layer `i` (the next one, base first): its blob (file `blob`, as downloaded and checked
+    /// against its digest) checked again, decompressed into the file `tar` (unless it is a tar
+    /// already) and checked against the config's diff_id, and stacked on the layers before it, one
+    /// tar entry at a time (the data isn't read: the tree refers to it where it is).
+    pub fn layer(p: *Pull, i: usize, blob: u32, tar_file: u32) Error!Layer {
         const m = p.manifest.?;
         const c = p.config.?;
+        const files = p.files.?;
         if (i != p.layers_added or i >= m.layers.len) try p.fail("layer {d} out of order", .{i});
         if (p.tree == null) {
             p.tree = image.tree.Tree.init(p.arena()) catch return error.OutOfMemory;
             p.merge = .init(p.gpa, &p.tree.?);
         }
         const d = m.layers[i];
-        const tar = oci.unpackBytes(p.gpa, blob, .{ .digest = d.digest, .diff_id = c.rootfs.diff_ids[i], .media_type = d.mediaType }, p.max - p.unpacked) catch |err| switch (err) {
+        const diff_id = c.rootfs.diff_ids[i];
+        _ = oci.digestHex(diff_id) catch try p.fail("{s}: a bad diff_id in the config ({s})", .{ p.ref.name, diff_id });
+        const limit = p.max - p.unpacked;
+        const gpa = p.gpa;
+        var head: [4]u8 = @splat(0);
+        _ = readAll(files, blob, head[0..@intCast(@min(4, d.size))], 0) catch try p.unreadable(i, d.digest);
+        const compression = oci.sniff(&head);
+
+        const in_buffer = try gpa.alloc(u8, 64 << 10);
+        defer gpa.free(in_buffer);
+        const hashed_buffer = try gpa.alloc(u8, 256 << 10);
+        defer gpa.free(hashed_buffer);
+        var in: FileReader = .init(files, blob, d.size, in_buffer);
+        var compressed = in.interface.hashed(Sha256.init(.{}), hashed_buffer);
+        var diff_hash = Sha256.init(.{});
+        var size: u64 = 0;
+        if (compression == .none) {
+            if (d.size > limit) try p.tooLarge(null);
+            // (Discarding through the hashed reader hashes what it skips.)
+            size = compressed.reader.discardRemaining() catch try p.unreadable(i, d.digest);
+        } else {
+            const out_buffer = try gpa.alloc(u8, 256 << 10);
+            defer gpa.free(out_buffer);
+            var out: FileWriter = .init(files, tar_file, out_buffer);
+            const window = try gpa.alloc(u8, oci.windowLen(compression));
+            defer gpa.free(window);
+            size = oci.decompress(&compressed.reader, compression, window, &out.interface, &diff_hash, limit) catch |err| switch (err) {
+                error.LayerTooLarge => {
+                    try p.tooLarge(null);
+                    unreachable;
+                },
+                error.WriteFailed => {
+                    try p.fail("{s}: layer {d} ({s}) can't be written to the browser's storage", .{ p.ref.name, i + 1, d.digest });
+                    unreachable;
+                },
+                else => {
+                    if (in.failed) try p.unreadable(i, d.digest);
+                    try p.fail("{s}: layer {d} ({s}) can't be unpacked: {t}", .{ p.ref.name, i + 1, d.digest, err });
+                    unreachable;
+                },
+            };
+            out.interface.flush() catch try p.fail("{s}: layer {d} ({s}) can't be written to the browser's storage", .{ p.ref.name, i + 1, d.digest });
+            // The rest of the blob (gzip padding, say) counts for its digest.
+            _ = compressed.reader.discardRemaining() catch try p.unreadable(i, d.digest);
+        }
+        const got = oci.digestText(compressed.hasher.finalResult());
+        if (!std.mem.eql(u8, &got, d.digest))
+            try p.fail("{s}: digest mismatch: layer {d} ({s}) has the digest {s}", .{ p.ref.name, i + 1, d.digest, &got });
+        const diff_got = if (compression == .none) got else oci.digestText(diff_hash.finalResult());
+        if (!std.mem.eql(u8, &diff_got, diff_id))
+            try p.fail("{s}: digest mismatch: layer {d} ({s}) unpacks to something other than the config's diff_id {s}", .{ p.ref.name, i + 1, d.digest, diff_id });
+        p.unpacked += size;
+
+        // Its entries, from the tar where it is (`discard` skips the data).
+        const source = if (compression == .none) blob else tar_file;
+        var tar_in: FileReader = .init(files, source, size, in_buffer);
+        p.merge.?.addTar(&tar_in.interface, p.names.items[source], 0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.DigestMismatch => {
-                try p.fail("{s}: digest mismatch: layer {d} ({s}) has the digest {s}", .{ p.ref.name, i + 1, d.digest, &oci.digestOf(blob) });
-                unreachable;
-            },
-            error.DiffIdMismatch => {
-                try p.fail("{s}: digest mismatch: layer {d} ({s}) unpacks to something other than the config's diff_id {s}", .{ p.ref.name, i + 1, d.digest, c.rootfs.diff_ids[i] });
-                unreachable;
-            },
-            error.LayerTooLarge => {
-                try p.tooLarge(null);
-                unreachable;
-            },
             else => {
-                try p.fail("{s}: layer {d} ({s}) can't be unpacked: {t}", .{ p.ref.name, i + 1, d.digest, err });
-                unreachable;
+                if (tar_in.failed) try p.unreadable(i, d.digest);
+                try p.fail("{s}: layer {d} ({s}) isn't a good tar archive: {t}", .{ p.ref.name, i + 1, d.digest, err });
             },
-        };
-        p.tars.append(p.gpa, tar) catch |err| {
-            p.gpa.free(tar);
-            return err;
-        };
-        p.unpacked += tar.len;
-        p.merge.?.addTarBytes(tar) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => try p.fail("{s}: layer {d} ({s}) isn't a good tar archive: {t}", .{ p.ref.name, i + 1, d.digest, err }),
         };
         p.layers_added += 1;
-        return tar.len;
+        return .{ .size = size, .in_tar = compression != .none };
+    }
+
+    fn unreadable(p: *Pull, i: usize, digest: []const u8) Error!noreturn {
+        try p.fail("{s}: layer {d} ({s}) can't be read from the browser's storage", .{ p.ref.name, i + 1, digest });
+        unreachable;
     }
 
     /// After the last layer: the container's files and what it runs, and the ext4 filesystem.
@@ -479,6 +675,10 @@ pub const Pull = struct {
         };
         p.fs = ext4.planRoot(p.gpa, io, t, .{ .free_bytes = free_bytes, .chunk_size = chunk_size }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.InputOutput => {
+                try p.fail("{s}: the filesystem can't be made: a layer's file can't be read from the browser's storage", .{p.ref.name});
+                unreachable;
+            },
             else => {
                 try p.fail("{s}: the filesystem can't be made: {t}", .{ p.ref.name, err });
                 unreachable;
@@ -488,20 +688,30 @@ pub const Pull = struct {
         p.chunks = try p.gpa.alloc(?chunk.Hash, n);
         p.slots = try p.gpa.alloc(?u32, n);
         p.buffer = try p.gpa.alloc(u8, chunk_size);
+        // Deflate can grow incompressible data a little (image/chunk.zig's room).
+        p.packed_bytes = try p.gpa.alloc(u8, chunk_size + chunk_size / 8 + 1024);
+        p.window = try p.gpa.alloc(u8, std.compress.flate.max_window_len);
+        p.compress = try p.gpa.create(std.compress.flate.Compress);
+        p.offsets.clearRetainingCapacity();
+        try p.offsets.append(p.gpa, 0);
         return n;
     }
 
     pub const Chunk = union(enum) {
         zero,
-        /// Its slot in the pack; `new`: the first chunk with these bytes (`buffer` has them, to
-        /// write there).
+        /// Its slot in the pack; `new`: the first chunk with these bytes (`buffer` has them, and
+        /// `packed_bytes[0..packed_len]` compressed, to write at the pack's end, `offsets[slot]`).
         data: struct { slot: u32, new: bool },
     };
 
-    /// Renders chunk `i` (in order) into `buffer`.
+    /// Renders chunk `i` (in order) into `buffer` (and a new one compressed into `packed_bytes`).
     pub fn renderChunk(p: *Pull, i: usize) Error!Chunk {
         p.fs.?.render(std.Io.failing, @as(u64, i) * chunk_size, p.buffer) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.InputOutput => {
+                try p.fail("{s}: chunk {d} of the disk: a layer's file can't be read from the browser's storage", .{ p.ref.name, i });
+                unreachable;
+            },
             else => {
                 try p.fail("chunk {d}: {t}", .{ i, err });
                 unreachable;
@@ -518,15 +728,23 @@ pub const Pull = struct {
         if (!entry.found_existing) {
             entry.value_ptr.* = p.n_slots;
             p.n_slots += 1;
+            var out: std.Io.Writer = .fixed(p.packed_bytes);
+            const c = p.compress.?;
+            c.* = std.compress.flate.Compress.init(&out, p.window, .raw, pack_level) catch return error.OutOfMemory;
+            c.writer.writeAll(p.buffer) catch return error.OutOfMemory;
+            c.finish() catch return error.OutOfMemory;
+            p.packed_len = out.buffered().len;
+            try p.offsets.append(p.gpa, p.offsets.items[p.offsets.items.len - 1] + p.packed_len);
         }
         p.slots[i] = entry.value_ptr.*;
         return .{ .data = .{ .slot = entry.value_ptr.*, .new = !entry.found_existing } };
     }
 
-    /// vm.json's `disk` (image/chunk.zig Index, uncompressed chunks), with `slots`: where each
-    /// chunk is in the pack (in chunks; null for a zero chunk).
+    /// vm.json's `disk` (image/chunk.zig Index, the chunks compressed with deflate-raw), with
+    /// `slots`: each chunk's slot in the pack (null for a zero chunk), and `offsets`: where each
+    /// slot starts in the pack, and after the last one, where it ends.
     pub fn diskJson(p: *Pull, out: *std.ArrayList(u8)) Error!void {
-        const index: chunk.Index = .{ .size = p.fs.?.size(), .chunk_size = chunk_size, .compression = .none, .chunks = p.chunks };
+        const index: chunk.Index = .{ .size = p.fs.?.size(), .chunk_size = chunk_size, .compression = .@"deflate-raw", .chunks = p.chunks };
         var w: std.Io.Writer.Allocating = .fromArrayList(p.gpa, out);
         defer out.* = w.toArrayList();
         const writer = &w.writer;
@@ -536,6 +754,11 @@ pub const Pull = struct {
         for (p.slots, 0..) |s, i| {
             if (i > 0) writer.writeByte(',') catch return error.OutOfMemory;
             if (s) |v| writer.print("{d}", .{v}) catch return error.OutOfMemory else writer.writeAll("null") catch return error.OutOfMemory;
+        }
+        writer.writeAll("],\"offsets\":[") catch return error.OutOfMemory;
+        for (p.offsets.items, 0..) |o, i| {
+            if (i > 0) writer.writeByte(',') catch return error.OutOfMemory;
+            writer.print("{d}", .{o}) catch return error.OutOfMemory;
         }
         writer.writeAll("]}") catch return error.OutOfMemory;
     }
@@ -626,11 +849,6 @@ fn scratchPtr(len: u32) callconv(.c) ?[*]u8 {
     scratch.clearRetainingCapacity();
     scratch.resize(gpa_wasm, len) catch return null;
     return scratch.items.ptr;
-}
-
-/// Lets go of `scratch`'s memory (after a large layer).
-fn scratchFree() callconv(.c) void {
-    scratch.clearAndFree(gpa_wasm);
 }
 
 /// Starts a pull of the reference in scratch (`len` bytes, then `pin_len` bytes of a digest to
@@ -739,11 +957,40 @@ fn hashCheck(len: u32, size: f64) callconv(.c) i32 {
     return status(pull.?.hashCheck(scratch.items[0..len], @intFromFloat(size)));
 }
 
-/// Layer `i`'s blob in scratch: returns its tar's size (or -1).
-fn layer(i: u32, len: u32) callconv(.c) f64 {
+// The build's files: JS's (web/oci-worker.js), read and written synchronously.
+extern "env" fn file_read(id: u32, ptr: [*]u8, len: u32, at: f64) i32;
+extern "env" fn file_write(id: u32, ptr: [*]const u8, len: u32, at: f64) i32;
+
+const wasm_files: Files = .{
+    .read = struct {
+        fn f(_: ?*anyopaque, id: u32, dst: []u8, at: u64) error{InputOutput}!usize {
+            const n = file_read(id, dst.ptr, @intCast(dst.len), @floatFromInt(at));
+            if (n < 0) return error.InputOutput;
+            return @intCast(n);
+        }
+    }.f,
+    .write = struct {
+        fn f(_: ?*anyopaque, id: u32, src: []const u8, at: u64) error{InputOutput}!void {
+            if (file_write(id, src.ptr, @intCast(src.len), @floatFromInt(at)) != @as(i32, @intCast(src.len))) return error.InputOutput;
+        }
+    }.f,
+};
+
+/// The id of the file whose name is in scratch (JS opens it for that id).
+fn file(len: u32) callconv(.c) i32 {
     const p = pull.?;
-    const n = p.layer(i, scratch.items[0..len]) catch |err| return @floatFromInt(status(err));
-    return @floatFromInt(n);
+    if (p.files == null) p.setFiles(wasm_files);
+    return @intCast(p.file(scratch.items[0..len]) catch |err| return status(err));
+}
+
+/// Layer `i` from the file `blob` (into the file `tar` if it is compressed): returns its tar's
+/// size (or -1), `result` "tar" if its data is in `tar`, "blob" if in `blob` (`tar` unused).
+fn layer(i: u32, blob: u32, tar_file: u32) callconv(.c) f64 {
+    const p = pull.?;
+    if (p.files == null) p.setFiles(wasm_files);
+    const l = p.layer(i, blob, tar_file) catch |err| return @floatFromInt(status(err));
+    setResult(if (l.in_tar) "tar" else "blob") catch |err| return @floatFromInt(status(err));
+    return @floatFromInt(l.size);
 }
 
 /// Returns the disk's chunk count.
@@ -754,7 +1001,8 @@ fn finish() callconv(.c) i32 {
 }
 
 /// Renders chunk `i`: -2 zero, -1 failed, else slot * 2 + 1 if the chunk's bytes are new (at
-/// `chunkPtr`, for the pack's slot), slot * 2 if they are in the pack already.
+/// `chunkPtr`, and compressed for the pack's end at `packedPtr`, `packedLen` bytes), slot * 2 if
+/// they are in the pack already.
 fn renderChunk(i: u32) callconv(.c) i32 {
     const c = pull.?.renderChunk(i) catch |err| return status(err);
     return switch (c) {
@@ -765,6 +1013,14 @@ fn renderChunk(i: u32) callconv(.c) i32 {
 
 fn chunkPtr() callconv(.c) [*]u8 {
     return pull.?.buffer.ptr;
+}
+
+fn packedPtr() callconv(.c) [*]u8 {
+    return pull.?.packed_bytes.ptr;
+}
+
+fn packedLen() callconv(.c) u32 {
+    return @intCast(pull.?.packed_len);
 }
 
 fn diskJson() callconv(.c) i32 {
@@ -799,7 +1055,7 @@ fn containerCpio(run_len: u32, options_len: u32) callconv(.c) i32 {
     return 0;
 }
 
-/// Lets go of the pull (its tree and tars).
+/// Lets go of the pull (its tree).
 fn end() callconv(.c) void {
     if (pull) |p| p.deinit();
     pull = null;
@@ -816,7 +1072,6 @@ fn resultLen() callconv(.c) u32 {
 comptime {
     if (is_wasm) {
         @export(&scratchPtr, .{ .name = "scratch" });
-        @export(&scratchFree, .{ .name = "scratch_free" });
         @export(&start, .{ .name = "start" });
         @export(&nextBase, .{ .name = "next_base" });
         @export(&challenge, .{ .name = "challenge" });
@@ -828,10 +1083,13 @@ comptime {
         @export(&hashBegin, .{ .name = "hash_begin" });
         @export(&hashUpdate, .{ .name = "hash_update" });
         @export(&hashCheck, .{ .name = "hash_check" });
+        @export(&file, .{ .name = "file" });
         @export(&layer, .{ .name = "layer" });
         @export(&finish, .{ .name = "finish" });
         @export(&renderChunk, .{ .name = "chunk" });
         @export(&chunkPtr, .{ .name = "chunk_ptr" });
+        @export(&packedPtr, .{ .name = "packed_ptr" });
+        @export(&packedLen, .{ .name = "packed_len" });
         @export(&diskJson, .{ .name = "disk_json" });
         @export(&runJson, .{ .name = "run_json" });
         @export(&containerCpio, .{ .name = "container" });
