@@ -8,6 +8,7 @@
 //! Content-Encoding.
 
 const std = @import("std");
+const wsf = @import("ws_frame");
 
 pub const max_head = 64 << 10;
 pub const max_headers = 128;
@@ -61,7 +62,7 @@ fn isToken(c: u8) bool {
     };
 }
 
-fn isTokenText(s: []const u8) bool {
+pub fn isTokenText(s: []const u8) bool {
     if (s.len == 0) return false;
     for (s) |c| if (!isToken(c)) return false;
     return true;
@@ -228,6 +229,21 @@ pub const Chunked = struct {
         return i;
     }
 };
+
+pub const Upgrade = enum { none, websocket, bad };
+
+/// Whether a request asks for a WebSocket (`Connection: Upgrade`, `Upgrade: websocket`), and if
+/// it does, whether it's a valid one (RFC 6455 4.1: an HTTP/1.1 GET without a body, version 13, a
+/// key of 16 bytes in base64).
+pub fn webSocketUpgrade(h: *const Head) Upgrade {
+    const upgrade = h.header("upgrade") orelse return .none;
+    if (!hasToken(upgrade, "websocket") or !hasToken(h.header("connection") orelse "", "upgrade")) return .none;
+    if (h.minor != 1 or !std.mem.eql(u8, h.method, "GET") or h.body != .none) return .bad;
+    const version = h.header("sec-websocket-version") orelse return .bad;
+    if (!std.mem.eql(u8, version, "13")) return .bad;
+    if (!wsf.validKey(h.header("sec-websocket-key") orelse return .bad)) return .bad;
+    return .websocket;
+}
 
 /// Request headers that don't go to fetch(): hop-by-hop ones, the ones the browser sets itself
 /// (it ignores them, or refuses the request), and User-Agent (it would make most cross-origin
@@ -479,6 +495,21 @@ test "URLs and headers for fetch()" {
     try testing.expect(dropRequestHeader("Host") and dropRequestHeader("sec-fetch-mode") and dropRequestHeader("Proxy-Authorization"));
     try testing.expect(dropRequestHeader("User-Agent") and !dropRequestHeader("Accept") and !dropRequestHeader("Authorization"));
     try testing.expect(forbiddenMethod("connect") and !forbiddenMethod("PATCH"));
+}
+
+test "WebSocket upgrades" {
+    const ok = "GET /chat HTTP/1.1\r\nHost: a.test\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    try testing.expectEqual(Upgrade.websocket, webSocketUpgrade(&(try parseHead(ok)).?));
+    try testing.expectEqual(Upgrade.none, webSocketUpgrade(&(try parseHead("GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n")).?));
+    try testing.expectEqual(Upgrade.none, webSocketUpgrade(&(try parseHead("GET / HTTP/1.1\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n")).?));
+    const bad = [_][]const u8{
+        "POST /chat HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    };
+    for (bad) |b| try testing.expectEqual(Upgrade.bad, webSocketUpgrade(&(try parseHead(b)).?));
 }
 
 test "response heads and chunks" {

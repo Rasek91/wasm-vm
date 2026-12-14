@@ -403,6 +403,29 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   redirect the browser may not follow (to a site without CORS) is a 502 that says so.
 - Flow control: a response is read from `fetch()` only as fast as the guest takes it (at most
   1 MiB on its way per connection).
+- WebSockets: `fetch()` can't upgrade a connection, so a WebSocket request from the guest
+  (`Connection: Upgrade`, `Upgrade: websocket`, over http:// or https://) is opened with the
+  browser's own `new WebSocket("ws(s)://host[:port]/path?query", <the guest's
+  Sec-WebSocket-Protocol list>)`. Once that is open, the guest gets the `101 Switching Protocols`
+  (the Sec-WebSocket-Accept for its key, and the subprotocol the server chose); if it doesn't open
+  (no server, the server refuses the upgrade or the subprotocols), a `502` that says so. Then the
+  guest's frames become the WebSocket's messages (text stays text, binary stays binary, fragments
+  are joined, up to 64 MiB a message) and the server's messages become frames for the guest, of any
+  length. A close from either side reaches the other with its code and reason. The limits:
+  - None of the guest's headers go along (Authorization, Cookie, its own ones): the browser sends
+    its own (the page's Origin, its User-Agent, its cookies for the site), as for any WebSocket of
+    a page. CORS doesn't apply; the server checks Origin if it cares.
+  - No extensions: the guest's offer (e.g. `permessage-deflate`) is ignored and the 101 has none
+    (the browser may compress with the server, which the guest doesn't see).
+  - Pings: the guest's are answered by the page, and the server's by the browser (they don't reach
+    the guest).
+  - Close codes: the browser can only send 1000 and 3000-4999, so the guest's other codes (1001,
+    1002...) reach the server as 1000 (the reason goes along). A server connection that breaks
+    without a close (1006) breaks the guest's connection too.
+  - The server's messages go to the guest only as fast as it takes them (at most 1 MiB on its way;
+    the rest waits in the page, since a WebSocket of a page can't slow the server down); the
+    guest's go out as they come.
+  - A page on https:// opens wss:// for ws:// (mixed content), except localhost, as for `fetch()`.
 - Check mode records the network's messages like the Wisp server's, so `?check=1#net=fetch`
   replays with `?replay=` (no network then), and the log carries the CA the recording put into the
   initramfs and the device tree.
@@ -546,7 +569,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   the guest has no network card. IPv4 and,
   if the server reaches it, IPv6; `ipv6=0` keeps the guest IPv4 only
 - `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
-  (above); `ports` are the TCP ports that take HTTP or TLS (default 80,443,8080,8443)
+  (above; WebSockets through the browser's WebSocket); `ports` are the TCP ports that take HTTP
+  or TLS (default 80,443,8080,8443)
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
