@@ -19,10 +19,12 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
   pull, below) and the two engine builds:
   `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
   to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
-  picks one with `?mem=`. The engines are about 1.6 MB each: they go out without their DWARF debug
-  info (build/wasm-strip-dwarf.zig; `-Doptimize=Debug` builds keep it, for DevTools), and so they
-  are reproducible: the same commit and Zig version give the same engines, byte for byte, in any
-  checkout's directory and on CI, so snapshots move between them.
+  picks one with `?mem=`. The engines are about 1.6 MB each, and reproducible: the same commit and
+  Zig version give the same engines, byte for byte, in any checkout's directory, on any machine
+  and on CI, so snapshots move between them. They go out without their DWARF debug info (it has
+  the checkout's path) and without the numbers the compiler gives to anonymous functions' names
+  (they change with the number of CPUs): build/wasm-reproducible.zig. `-Doptimize=Debug` builds
+  keep both, for DevTools.
 - `zig-out/bare/`: the bare test programs (below).
 
 The site, what GitHub Pages serves (below), is the page with a demo image:
