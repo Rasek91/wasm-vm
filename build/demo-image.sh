@@ -7,7 +7,12 @@
 # minirootfs release (checked against its .sha256) and the latest packages of the branch, resolved
 # with their dependencies from its APKINDEX. Downloads are kept in the work dir (default
 # ${XDG_CACHE_HOME:-~/.cache}/wasm-vm/demo); nothing from them runs on the host (the .apk files are
-# only extracted with tar). <out dir>/SOURCES.txt lists every file used, with its sha256.
+# only extracted with tar). <out dir>/SOURCES.txt lists every file used, with its sha256, the
+# APKINDEX's too (and its version, e.g. v3.24.4-272-g271f7eddc5f), and <out dir>/APKINDEX.tar.gz is
+# that index. ALPINE_INDEX=<an APKINDEX.tar.gz> builds from that index instead of the branch's
+# current one (an image's own APKINDEX.tar.gz rebuilds it exactly, with this script as it was):
+# its packages come from the work dir's apk/ if they are there, else from the mirror, as long as
+# it still has them (it keeps only a branch's latest versions).
 # The packages are installed as apk would install them, but for their scripts (the minirootfs ran
 # the ones that matter, busybox's links): the apk database (/lib/apk/db/installed, scripts.tar.gz,
 # triggers, /etc/apk/world) records every one of them, from the APKINDEX, their .PKGINFO and their
@@ -40,10 +45,16 @@ fetch() {
 
 fetch "$WORK/release" "$B/releases/aarch64/$MINIROOTFS" "$B/releases/aarch64/$MINIROOTFS.sha256"
 (cd "$WORK/release" && sha256sum -c --quiet "$MINIROOTFS.sha256")
-# The index changes as the branch gets updates: fetched every time.
+# The index changes as the branch gets updates: fetched every time, unless one is given.
+if [ -n "${ALPINE_INDEX:-}" ]; then
+  cp "$ALPINE_INDEX" "$WORK/APKINDEX.tar.gz.part"
+else
+  curl -fsSL --retry 3 -o "$WORK/APKINDEX.tar.gz.part" "$B/main/aarch64/APKINDEX.tar.gz"
+fi
 rm -rf "$WORK/index" && mkdir -p "$WORK/index"
-curl -fsSL --retry 3 -o "$WORK/index/APKINDEX.tar.gz" "$B/main/aarch64/APKINDEX.tar.gz"
-tar -xzf "$WORK/index/APKINDEX.tar.gz" -C "$WORK/index" APKINDEX
+mv "$WORK/APKINDEX.tar.gz.part" "$WORK/index/APKINDEX.tar.gz"
+tar -xzf "$WORK/index/APKINDEX.tar.gz" -C "$WORK/index" APKINDEX DESCRIPTION
+INDEX_VERSION=$(cat "$WORK/index/DESCRIPTION")
 
 # The packages wanted: ours, and the minirootfs's (in their latest versions, so every package
 # installed is of the index); /etc/apk/world: ours and the minirootfs's.
@@ -90,7 +101,10 @@ awk -v want="$PACKAGES $MINI_PACKAGES" '
 mkdir -p "$WORK/apk"
 while IFS=$'\t' read -r apk _; do
   [ -s "$WORK/apk/$apk" ] && continue
-  curl -fsSL --retry 3 -o "$WORK/apk/$apk.part" "$B/main/aarch64/$apk"
+  if ! curl -fsSL --retry 3 -o "$WORK/apk/$apk.part" "$B/main/aarch64/$apk"; then
+    echo "$apk is not on $B/main/aarch64 (any more): put it into $WORK/apk/" >&2
+    exit 1
+  fi
   mv "$WORK/apk/$apk.part" "$WORK/apk/$apk"
 done < "$WORK/packages.txt"
 
@@ -256,11 +270,14 @@ rm -rf "$OUT"
   echo "The demo image of wasm-vm (build/demo-image.sh): Alpine Linux $BRANCH for aarch64, kernel $KVER,"
   echo "made of the files below from $B, each under its own licence (SPDX, from the"
   echo "APKINDEX). Their sources: https://gitlab.alpinelinux.org/alpine/aports (branch ${BRANCH#v}-stable) and"
-  echo "https://distfiles.alpinelinux.org. Columns: sha256, file, licence."
+  echo "https://distfiles.alpinelinux.org. Columns: sha256, file, licence. The package index it was built"
+  echo "from is APKINDEX.tar.gz next to this file: ALPINE_INDEX=<it> build/demo-image.sh builds this image again."
   echo
+  echo "$(sha256sum "$WORK/index/APKINDEX.tar.gz" | cut -d' ' -f1)  main/aarch64/APKINDEX.tar.gz  (the package index, $INDEX_VERSION)"
   (cd "$WORK/release" && echo "$(sha256sum "$MINIROOTFS" | cut -d' ' -f1)  releases/aarch64/$MINIROOTFS  (the packages below it)")
   while IFS=$'\t' read -r apk lic; do
     echo "$(sha256sum "$WORK/apk/$apk" | cut -d' ' -f1)  main/aarch64/$apk  $lic"
   done < "$WORK/packages.txt"
 } > "$OUT/SOURCES.txt"
+cp "$WORK/index/APKINDEX.tar.gz" "$OUT/APKINDEX.tar.gz"
 du -sh "$OUT"
