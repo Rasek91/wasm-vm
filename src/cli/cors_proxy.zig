@@ -1,0 +1,1068 @@
+//! `wasm-vm cors-proxy`: a small HTTP proxy that adds CORS headers, for the page's fetch network
+//! (`#net=fetch&proxy=http://127.0.0.1:8082/`). Package mirrors (deb.debian.org,
+//! dl-cdn.alpinelinux.org and the others) send no CORS headers, so the page's fetch() can't read
+//! them; through this proxy it can.
+//!
+//! A request is `GET` or `HEAD /[<token>/]<url>`, the URL as it is (`/https://host/path?query`)
+//! or percent-encoded (`/https%3A%2F%2Fhost%2Fpath`); `OPTIONS` answers the browser's CORS
+//! preflight. The proxy fetches the URL (http or https; it follows up to 5 redirects itself,
+//! checking each), and streams the response back with `Access-Control-Allow-Origin` and the
+//! headers apt and apk read exposed (Content-Length, Content-Range, ETag, Last-Modified...). It
+//! passes on the request headers that make downloads resumable and cacheable (Range, If-Range,
+//! If-Modified-Since, If-None-Match, Cache-Control...), never cookies or credentials.
+//!
+//! Safe by default, so it doesn't become an open proxy:
+//! - it listens on 127.0.0.1; any other address needs a token (`--token-file`, `--token-env`) or
+//!   an allow-list (`--allow <host> --allow-only`), or it refuses to start;
+//! - only http:// and https:// URLs, to ports 80 and 443 (others with `--allow port:N`);
+//! - the egress policy of `wasm-vm wisp` (src/wisp/policy.zig): private, loopback, link-local
+//!   (cloud metadata) and other non-public addresses are refused unless `--allow` names them,
+//!   every address a name resolves to is checked, and the proxy connects only to a checked one
+//!   (so a name pointed at a private address stays blocked);
+//! - only GET and HEAD; `--origin` limits the pages that may use it.
+//!
+//! The proxy sees what the guest fetches in plain text: under #net=fetch TLS ends in the page
+//! anyway, and the proxy makes its own https connection to the server.
+
+const std = @import("std");
+const Io = std.Io;
+const net = Io.net;
+const http = std.http;
+const wisp = @import("wisp");
+const wisp_cli = @import("wisp.zig");
+const Policy = wisp.policy.Policy;
+const log = std.log.scoped(.cors_proxy);
+
+pub const usage =
+    \\usage: wasm-vm cors-proxy [options]
+    \\  --addr <ip>         address to listen on (default: 127.0.0.1). Any other address needs
+    \\                      a token or --allow-only: no open proxy on a network
+    \\  --port <port>       port to listen on (default: 8082)
+    \\  --token-file <f>    file holding a token (>= 16 characters of A-Z a-z 0-9 . _ ~ -) that
+    \\                      requests must start with: /<token>/https://...
+    \\  --token-env <name>  environment variable holding the token
+    \\  --allow <rule>      allow a CIDR / IP (lifts the default denial of private, loopback and
+    \\                      link-local ranges), a port (port:8080; default: 80 and 443 only) or a
+    \\                      hostname (deb.debian.org, *.debian.org; with --allow-only); repeatable
+    \\  --deny <rule>       deny a CIDR / IP, port or hostname; wins over --allow; repeatable
+    \\  --allow-only        allow only the hosts and CIDRs --allow names
+    \\  --origin <origin>   allowed page Origin (e.g. https://user.github.io); repeatable;
+    \\                      default: any
+    \\  --max-conns <n>     connections at once (default: 64)
+    \\The page uses it with #net=fetch&proxy=http://127.0.0.1:8082/ (with a token:
+    \\proxy=http://127.0.0.1:8082/<token>/), all hosts or the ones &proxyhosts= lists, e.g.
+    \\  wasm-vm cors-proxy --allow deb.debian.org --allow security.debian.org --allow-only
+    \\The proxy sees the guest's requests and responses in plain text (TLS ends in the page).
+    \\
+;
+
+pub const Options = struct {
+    addr: []const u8 = "127.0.0.1",
+    port: u16 = 8082,
+    token_file: ?[]const u8 = null,
+    token_env: ?[]const u8 = null,
+    allow: []const wisp.policy.Rule = &.{},
+    deny: []const wisp.policy.Rule = &.{},
+    allow_only: bool = false,
+    origins: []const []const u8 = &.{},
+    max_connections: u32 = 64,
+};
+
+pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ InvalidArgs, OutOfMemory }!Options {
+    var options: Options = .{};
+    var allow: std.ArrayList(wisp.policy.Rule) = .empty;
+    var deny: std.ArrayList(wisp.policy.Rule) = .empty;
+    var origins: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const flag = args[i];
+        if (std.mem.eql(u8, flag, "--allow-only")) {
+            options.allow_only = true;
+            continue;
+        }
+        i += 1;
+        if (i == args.len) return error.InvalidArgs;
+        const value = args[i];
+        if (std.mem.eql(u8, flag, "--addr")) {
+            _ = net.IpAddress.parse(value, 0) catch return error.InvalidArgs;
+            options.addr = value;
+        } else if (std.mem.eql(u8, flag, "--port")) {
+            options.port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--token-file")) {
+            options.token_file = value;
+        } else if (std.mem.eql(u8, flag, "--token-env")) {
+            if (value.len == 0) return error.InvalidArgs;
+            options.token_env = value;
+        } else if (std.mem.eql(u8, flag, "--allow")) {
+            try allow.append(arena, wisp.policy.Rule.parse(value) catch return error.InvalidArgs);
+        } else if (std.mem.eql(u8, flag, "--deny")) {
+            try deny.append(arena, wisp.policy.Rule.parse(value) catch return error.InvalidArgs);
+        } else if (std.mem.eql(u8, flag, "--origin")) {
+            try origins.append(arena, value);
+        } else if (std.mem.eql(u8, flag, "--max-conns")) {
+            options.max_connections = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
+            if (options.max_connections == 0) return error.InvalidArgs;
+        } else return error.InvalidArgs;
+    }
+    if (options.token_file != null and options.token_env != null) return error.InvalidArgs;
+    options.allow = allow.items;
+    options.deny = deny.items;
+    options.origins = origins.items;
+    return options;
+}
+
+/// Whether the proxy may listen on `address` with these options: a loopback address always,
+/// any other only with a token or an allow-list.
+pub fn safeToListen(address: net.IpAddress, token: bool, allow_only: bool) bool {
+    return token or allow_only or isLoopback(address);
+}
+
+fn isLoopback(address: net.IpAddress) bool {
+    return switch (address) {
+        .ip4 => |a| a.bytes[0] == 127,
+        .ip6 => |a| std.mem.eql(u8, &a.bytes, &(.{0} ** 15 ++ .{1})),
+    };
+}
+
+/// Serves until the process is killed.
+pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.process.Environ.Map) !void {
+    var contents: []u8 = &.{};
+    defer gpa.free(contents);
+    var token: ?[]const u8 = null;
+    if (options.token_file) |path| {
+        contents = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch |err| {
+            log.err("--token-file {s}: {t}", .{ path, err });
+            return err;
+        };
+        token = std.mem.trim(u8, contents, " \t\r\n");
+    } else if (options.token_env) |name| {
+        token = std.mem.trim(u8, env.get(name) orelse {
+            log.err("--token-env {s}: the variable is not set", .{name});
+            return error.InvalidToken;
+        }, " \t\r\n");
+    }
+    if (token) |t| if (!wisp_cli.validToken(t)) {
+        log.err("the token must be 16 to 256 characters of A-Z a-z 0-9 . _ ~ -", .{});
+        return error.InvalidToken;
+    };
+
+    const address = try net.IpAddress.parse(options.addr, options.port);
+    if (!safeToListen(address, token != null, options.allow_only)) {
+        log.err("--addr {s} is not a loopback address: anyone who reaches it could use the proxy. " ++
+            "Give it a token (--token-file, --token-env) or an allow-list (--allow <host> ... --allow-only)", .{options.addr});
+        return error.OpenProxy;
+    }
+
+    var proxy: Proxy = try .init(gpa, io, .{
+        .policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only },
+        .token = token,
+        .origins = options.origins,
+        .max_connections = options.max_connections,
+    });
+    defer proxy.deinit();
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    log.info("listening on http://{f}/ ({s}, {d} allow / {d} deny rules{s}, {d} origins): use #net=fetch&proxy=http://{f}/{s}", .{
+        address,
+        if (token != null) "token required" else "no token",
+        options.allow.len,
+        options.deny.len,
+        if (options.allow_only) ", allow-only" else "",
+        options.origins.len,
+        address,
+        if (token != null) "<token>/" else "",
+    });
+    try proxy.serve(&listener);
+}
+
+pub const Config = struct {
+    policy: Policy = .{},
+    /// What request paths must start with (/<token>/); null: nothing.
+    token: ?[]const u8 = null,
+    /// Allowed `Origin` values; empty allows any. Requests without an Origin (not from a page)
+    /// are allowed either way.
+    origins: []const []const u8 = &.{},
+    max_connections: u32 = 64,
+};
+
+/// Request headers passed on to the server (the browser's User-Agent too, as the one header
+/// http.Client writes).
+const forwarded = [_][]const u8{
+    "accept",            "accept-language", "range",               "if-range",
+    "if-modified-since", "if-none-match",   "if-unmodified-since", "cache-control",
+    "pragma",
+};
+
+/// Response headers passed back (Content-Length is the response's own); a page may read them.
+const passed_back = [_][]const u8{
+    "content-type",     "content-range",       "accept-ranges", "etag", "last-modified",
+    "cache-control",    "expires",             "date",          "age",  "content-encoding",
+    "content-language", "content-disposition",
+};
+const exposed = "Content-Length, Content-Type, Content-Range, Accept-Ranges, ETag, Last-Modified, " ++
+    "Cache-Control, Expires, Date, Age, Content-Encoding, Content-Language, Content-Disposition";
+
+const max_redirects = 5;
+const max_url = 8 << 10;
+
+pub const Proxy = struct {
+    io: Io,
+    config: Config,
+    client: http.Client,
+    connections: std.atomic.Value(u32) = .init(0),
+
+    pub fn init(gpa: std.mem.Allocator, io: Io, config: Config) !Proxy {
+        var p: Proxy = .{
+            .io = io,
+            .config = config,
+            .client = .{ .allocator = gpa, .io = io, .read_buffer_size = 16 << 10 },
+        };
+        // The system's CA certificates, once: connections to https servers are made here with
+        // the address the policy checked, so http.Client doesn't load them itself.
+        const now = Io.Clock.real.now(io);
+        p.client.ca_bundle.rescan(gpa, io, now) catch |err| {
+            log.err("loading the system's CA certificates: {t}", .{err});
+            return err;
+        };
+        p.client.now = now;
+        return p;
+    }
+
+    pub fn deinit(p: *Proxy) void {
+        p.client.deinit();
+    }
+
+    pub fn serve(p: *Proxy, listener: *net.Server) Io.Cancelable!void {
+        const io = p.io;
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        while (true) {
+            const stream = listener.accept(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            group.concurrent(io, serveConnection, .{ p, stream }) catch {
+                stream.close(io);
+            };
+        }
+    }
+
+    fn serveConnection(p: *Proxy, stream: net.Stream) Io.Cancelable!void {
+        const io = p.io;
+        defer stream.close(io);
+        var recv_buffer: [16 << 10]u8 = undefined;
+        var send_buffer: [16 << 10]u8 = undefined;
+        var reader = stream.reader(io, &recv_buffer);
+        var writer = stream.writer(io, &send_buffer);
+        if (p.connections.fetchAdd(1, .monotonic) >= p.config.max_connections) {
+            _ = p.connections.fetchSub(1, .monotonic);
+            writer.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") catch {};
+            writer.interface.flush() catch {};
+            return;
+        }
+        defer _ = p.connections.fetchSub(1, .monotonic);
+        var server: http.Server = .init(&reader.interface, &writer.interface);
+        while (server.reader.state == .ready) {
+            var request = server.receiveHead() catch return;
+            p.handle(&request) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+        }
+    }
+
+    /// One request; an error closes the connection.
+    fn handle(p: *Proxy, request: *http.Server.Request) !void {
+        var origin: ?[]const u8 = null;
+        var preflight_headers: ?[]const u8 = null;
+        var private_network = false;
+        var user_agent: []const u8 = "wasm-vm-cors-proxy";
+        var passed: [forwarded.len]http.Header = undefined;
+        var nf: usize = 0;
+        var it = request.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
+                origin = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "access-control-request-headers")) {
+                preflight_headers = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "access-control-request-private-network")) {
+                private_network = std.ascii.eqlIgnoreCase(h.value, "true");
+            } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                user_agent = h.value;
+            } else for (forwarded) |name| {
+                if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
+                if (nf < passed.len) {
+                    passed[nf] = .{ .name = name, .value = h.value };
+                    nf += 1;
+                }
+                break;
+            }
+        }
+        var cors: Cors = .{};
+        if (p.config.origins.len > 0) {
+            if (origin) |o| {
+                for (p.config.origins) |allowed| {
+                    if (std.mem.eql(u8, o, allowed)) break;
+                } else return fail(request, &cors, .forbidden, "wasm-vm cors-proxy: pages of {s} may not use this proxy\n", .{o});
+                cors.origin = o;
+            }
+        }
+
+        const target = request.head.target;
+        if (std.mem.eql(u8, target, "/healthz")) return request.respond("ok\n", .{ .extra_headers = cors.headers() });
+        var url_buffer: [max_url]u8 = undefined;
+        const url = parseTarget(target, p.config.token, &url_buffer) catch |err| switch (err) {
+            error.Unauthorized => return fail(request, &cors, .unauthorized, "wasm-vm cors-proxy: no token or a wrong one: requests are /<token>/<url>\n", .{}),
+            error.BadUrl => return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: requests are /{s}<http or https URL>\n", .{if (p.config.token != null) "<token>/" else ""}),
+        };
+
+        switch (request.head.method) {
+            .OPTIONS => return preflight(request, &cors, preflight_headers, private_network),
+            .GET, .HEAD => {},
+            else => return fail(request, &cors, .method_not_allowed, "wasm-vm cors-proxy: only GET and HEAD\n", .{}),
+        }
+        return p.forward(request, &cors, url, passed[0..nf], user_agent);
+    }
+
+    /// Fetches `url` (following redirects) and streams the response back.
+    fn forward(p: *Proxy, request: *http.Server.Request, cors: *Cors, first_url: []u8, headers: []const http.Header, user_agent: []const u8) !void {
+        const io = p.io;
+        const method = request.head.method;
+        var urls: [2][max_url]u8 = undefined;
+        var url: []const u8 = first_url;
+        var redirects: u32 = 0;
+        while (true) {
+            const uri = std.Uri.parse(url) catch return fail(request, cors, .bad_request, "wasm-vm cors-proxy: not a URL: {s}\n", .{url});
+            var host_buffer: [net.HostName.max_len]u8 = undefined;
+            const dest = destination(uri, &host_buffer) catch return fail(request, cors, .bad_request, "wasm-vm cors-proxy: only http and https URLs with a host, not {s}\n", .{url});
+            var addresses: [16]net.IpAddress = undefined;
+            const n = resolve(io, &p.config.policy, &dest, &addresses) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Blocked => {
+                    log.info("{t} {s}:{d}: refused by the policy", .{ method, dest.host, dest.port });
+                    return fail(request, cors, .forbidden, "wasm-vm cors-proxy: {s} port {d} is not allowed (private and local addresses, ports but 80 and 443, " ++
+                        "and with --allow-only the hosts not listed are refused)\n", .{ dest.host, dest.port });
+                },
+                error.Unresolvable => return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s} doesn't resolve\n", .{dest.host}),
+            };
+            p.refreshClock();
+            var upstream: Fetch = undefined;
+            p.open(&upstream, method, uri, &dest, addresses[0..n], headers, user_agent) catch |err| {
+                log.info("{t} {s}:{d}: {t}", .{ method, dest.host, dest.port, err });
+                return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: {t}\n", .{ url, err });
+            };
+            defer upstream.request.deinit();
+            const head = &upstream.response.head;
+            const status = @intFromEnum(head.status);
+            if (head.location != null and switch (status) {
+                301, 302, 303, 307, 308 => true,
+                else => false,
+            }) {
+                if (redirects == max_redirects) return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: more than {d} redirects\n", .{ url, max_redirects });
+                // The next URL, resolved against this one, written out in the other buffer.
+                const next = &urls[redirects % 2];
+                var aux: [max_url]u8 = undefined;
+                const location = head.location.?;
+                if (location.len > aux.len) return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect too long\n", .{url});
+                @memcpy(aux[0..location.len], location);
+                var aux_rest: []u8 = &aux;
+                const resolved = uri.resolveInPlace(location.len, &aux_rest) catch return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect to a bad URL\n", .{url});
+                var w: Io.Writer = .fixed(next);
+                resolved.writeToStream(&w, .{ .scheme = true, .authority = true, .path = true, .query = true }) catch
+                    return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect too long\n", .{url});
+                url = w.buffered();
+                redirects += 1;
+                continue;
+            }
+            return respond(request, cors, &upstream, &dest);
+        }
+    }
+
+    const Fetch = struct {
+        request: http.Client.Request,
+        response: http.Client.Response,
+    };
+
+    /// Connects to the first of `addresses` that answers, sends the request and receives the
+    /// response's head into `fetch` (in place: the response points to the request).
+    fn open(p: *Proxy, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8) !void {
+        var last: anyerror = error.ConnectionRefused;
+        const connection = for (addresses) |address| {
+            var text: [64]u8 = undefined;
+            break p.client.connectTcpOptions(.{
+                .host = .{ .bytes = ipText(address, &text) },
+                .port = dest.port,
+                .protocol = dest.protocol,
+                .proxied_host = .{ .bytes = dest.host },
+                .proxied_port = dest.port,
+            }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => {
+                    last = err;
+                    continue;
+                },
+            };
+        } else return last;
+        fetch.request = p.client.request(method, uri, .{
+            .connection = connection,
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .user_agent = .{ .override = user_agent },
+                .accept_encoding = .{ .override = "identity" },
+                .authorization = .omit,
+            },
+            .extra_headers = headers,
+        }) catch |err| {
+            p.client.connection_pool.release(connection, p.io);
+            return err;
+        };
+        errdefer fetch.request.deinit();
+        try fetch.request.sendBodiless();
+        fetch.response = try fetch.request.receiveHead(&.{});
+    }
+
+    fn respond(request: *http.Server.Request, cors: *Cors, upstream: *Fetch, dest: *const Destination) !void {
+        const head = upstream.response.head;
+        const status = @intFromEnum(head.status);
+        // The headers to pass back, copied: the head's memory goes once the body is read.
+        var copy: [8 << 10]u8 = undefined;
+        var used: usize = 0;
+        var headers: [passed_back.len + Cors.max]http.Header = undefined;
+        var n: usize = 0;
+        for (cors.headers()) |h| {
+            headers[n] = h;
+            n += 1;
+        }
+        var it = head.iterateHeaders();
+        while (it.next()) |h| {
+            for (passed_back) |name| {
+                if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
+                if (n == headers.len or h.value.len > copy.len - used) break;
+                @memcpy(copy[used..][0..h.value.len], h.value);
+                headers[n] = .{ .name = name, .value = copy[used..][0..h.value.len] };
+                used += h.value.len;
+                n += 1;
+                break;
+            }
+        }
+        const no_body = request.head.method == .HEAD or status == 204 or status == 304 or status < 200;
+        var send_buffer: [64 << 10]u8 = undefined;
+        var body = try request.respondStreaming(&send_buffer, .{
+            .content_length = if (status == 204 or status == 304 or status < 200) 0 else head.content_length,
+            .respond_options = .{ .status = head.status, .extra_headers = headers[0..n] },
+        });
+        if (no_body) {
+            log.info("{t} {s}:{d}: {d}", .{ request.head.method, dest.host, dest.port, status });
+            try body.writer.flush();
+            try request.server.out.flush();
+            return;
+        }
+        var transfer_buffer: [64 << 10]u8 = undefined;
+        const reader = upstream.response.reader(&transfer_buffer);
+        const bytes = reader.streamRemaining(&body.writer) catch |err| {
+            log.info("{t} {s}:{d}: {d}, broke off: {t}", .{ request.head.method, dest.host, dest.port, status, err });
+            return err;
+        };
+        try body.end();
+        log.info("{t} {s}:{d}: {d}, {d} bytes", .{ request.head.method, dest.host, dest.port, status, bytes });
+    }
+
+    /// Certificates are checked against `client.now`: keep it within an hour.
+    fn refreshClock(p: *Proxy) void {
+        const now = Io.Clock.real.now(p.io);
+        const last = p.client.now orelse return;
+        if (now.nanoseconds - last.nanoseconds < std.time.ns_per_hour) return;
+        p.client.ca_bundle_lock.lockUncancelable(p.io);
+        defer p.client.ca_bundle_lock.unlock(p.io);
+        p.client.now = now;
+    }
+};
+
+/// The CORS headers of a response.
+const Cors = struct {
+    /// The page's Origin, when `--origin` lists it; else any (`*`).
+    origin: ?[]const u8 = null,
+    list: [max]http.Header = undefined,
+
+    const max = 3;
+
+    fn headers(c: *Cors) []const http.Header {
+        c.list[0] = .{ .name = "access-control-allow-origin", .value = c.origin orelse "*" };
+        c.list[1] = .{ .name = "access-control-expose-headers", .value = exposed };
+        if (c.origin == null) return c.list[0..2];
+        c.list[2] = .{ .name = "vary", .value = "Origin" };
+        return c.list[0..3];
+    }
+};
+
+fn fail(request: *http.Server.Request, cors: *Cors, status: http.Status, comptime fmt: []const u8, args: anytype) !void {
+    var buffer: [1024]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, fmt, args) catch fmt;
+    var headers: [Cors.max + 1]http.Header = undefined;
+    const c = cors.headers();
+    @memcpy(headers[0..c.len], c);
+    headers[c.len] = .{ .name = "content-type", .value = "text/plain; charset=utf-8" };
+    try request.respond(text, .{ .status = status, .extra_headers = headers[0 .. c.len + 1] });
+}
+
+/// The answer to a CORS preflight: GET and HEAD, with whatever headers the page asks for (only
+/// the ones in `forwarded` reach the server).
+fn preflight(request: *http.Server.Request, cors: *Cors, asked: ?[]const u8, private_network: bool) !void {
+    var headers: [Cors.max + 4]http.Header = undefined;
+    const c = cors.headers();
+    @memcpy(headers[0..c.len], c);
+    var n = c.len;
+    headers[n] = .{ .name = "access-control-allow-methods", .value = "GET, HEAD" };
+    headers[n + 1] = .{ .name = "access-control-max-age", .value = "600" };
+    n += 2;
+    if (asked) |names| if (headerList(names)) {
+        headers[n] = .{ .name = "access-control-allow-headers", .value = names };
+        n += 1;
+    };
+    // Chrome's Private Network Access: a public page asking a proxy on this machine.
+    if (private_network) {
+        headers[n] = .{ .name = "access-control-allow-private-network", .value = "true" };
+        n += 1;
+    }
+    try request.respond("", .{ .status = .no_content, .extra_headers = headers[0..n] });
+}
+
+/// Whether `text` is a comma-separated list of header names (safe to echo).
+fn headerList(text: []const u8) bool {
+    if (text.len == 0 or text.len > 1024) return false;
+    for (text) |ch| switch (ch) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', ',', ' ' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// The URL in a request target `/[<token>/]<url>` (the URL as it is, or percent-encoded),
+/// written to `buffer` with a lowercase scheme and the `//` after it (a slash merged on the
+/// way is put back).
+pub fn parseTarget(target: []const u8, token: ?[]const u8, buffer: []u8) error{ Unauthorized, BadUrl }![]u8 {
+    if (target.len == 0 or target[0] != '/') return error.BadUrl;
+    var rest = target[1..];
+    if (token) |t| {
+        if (rest.len <= t.len or rest[t.len] != '/' or !timingSafeEql(rest[0..t.len], t)) return error.Unauthorized;
+        rest = rest[t.len + 1 ..];
+    }
+    if (rest.len > buffer.len - 1) return error.BadUrl;
+    @memcpy(buffer[0..rest.len], rest);
+    var url = buffer[0..rest.len];
+    if (startsWithIgnoreCase(url, "http%3a") or startsWithIgnoreCase(url, "https%3a")) url = std.Uri.percentDecodeInPlace(url);
+    const scheme_len: usize = if (startsWithIgnoreCase(url, "https:")) 5 else if (startsWithIgnoreCase(url, "http:")) 4 else return error.BadUrl;
+    for (url[0..scheme_len]) |*ch| ch.* = std.ascii.toLower(ch.*);
+    const after = url[scheme_len + 1 ..];
+    if (std.mem.startsWith(u8, after, "//")) {
+        if (after.len == 2 or after[2] == '/') return error.BadUrl;
+    } else if (std.mem.startsWith(u8, after, "/") and after.len > 1 and after[1] != '/') {
+        std.mem.copyBackwards(u8, buffer[scheme_len + 2 .. url.len + 1], buffer[scheme_len + 1 .. url.len]);
+        buffer[scheme_len + 1] = '/';
+        url = buffer[0 .. url.len + 1];
+    } else return error.BadUrl;
+    const uri = std.Uri.parse(url) catch return error.BadUrl;
+    if (uri.user != null or uri.password != null or uri.host == null) return error.BadUrl;
+    // A fragment isn't sent to a server.
+    if (std.mem.findScalar(u8, url, '#')) |i| url = url[0..i];
+    return url;
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+fn timingSafeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+/// Where a URL points.
+pub const Destination = struct {
+    /// The host as in the URL (no brackets around an IPv6 address).
+    host: []const u8,
+    port: u16,
+    protocol: http.Client.Protocol,
+    /// The host is an IP address.
+    literal: ?net.IpAddress,
+};
+
+pub fn destination(uri: std.Uri, host_buffer: *[net.HostName.max_len]u8) error{BadUrl}!Destination {
+    const protocol: http.Client.Protocol = if (std.mem.eql(u8, uri.scheme, "https"))
+        .tls
+    else if (std.mem.eql(u8, uri.scheme, "http")) .plain else return error.BadUrl;
+    const component = uri.host orelse return error.BadUrl;
+    var host = component.toRaw(host_buffer) catch return error.BadUrl;
+    if (host.len == 0) return error.BadUrl;
+    const port = uri.port orelse @as(u16, if (protocol == .tls) 443 else 80);
+    var literal: ?net.IpAddress = null;
+    if (host.len > 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        host = host[1 .. host.len - 1];
+        literal = net.IpAddress.parseIp6(host, port) catch return error.BadUrl;
+    } else if (net.IpAddress.parseIp4(host, port)) |a| {
+        literal = a;
+    } else |_| {
+        net.HostName.validate(host) catch return error.BadUrl;
+    }
+    return .{ .host = host, .port = port, .protocol = protocol, .literal = literal };
+}
+
+/// Ports 80 and 443, and the ones an allow rule names; never the denied ones.
+pub fn allowsPort(policy: *const Policy, port: u16) bool {
+    if (!policy.allowsPort(port)) return false;
+    if (port == 80 or port == 443) return true;
+    for (policy.allow) |rule| if (rule == .ports and rule.ports.contains(port)) return true;
+    return false;
+}
+
+/// Checks `dest` against the policy and resolves it: the addresses to connect to (IPv4 first),
+/// each of them allowed.
+pub fn resolve(io: Io, policy: *const Policy, dest: *const Destination, out: []net.IpAddress) error{ Blocked, Unresolvable, Canceled }!usize {
+    if (!allowsPort(policy, dest.port)) return error.Blocked;
+    if (dest.literal) |address| {
+        if (!policy.allowsAddress(address, false)) return error.Blocked;
+        out[0] = address;
+        return 1;
+    }
+    if (!policy.allowsHost(dest.host)) return error.Blocked;
+    const named = policy.hostAllowed(dest.host);
+    const name = net.HostName.init(dest.host) catch return error.Unresolvable;
+    var results: [64]net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(net.HostName.LookupResult) = .init(&results);
+    name.lookup(io, &queue, .{ .port = dest.port }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return error.Unresolvable,
+    };
+    var n: usize = 0;
+    while (queue.getOne(io)) |result| switch (result) {
+        .address => |address| {
+            // Every address must pass: one name may not lead into the private network.
+            if (!policy.allowsAddress(address, named)) return error.Blocked;
+            if (n < out.len) {
+                out[n] = address;
+                n += 1;
+            }
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => {},
+    }
+    if (n == 0) return error.Unresolvable;
+    std.mem.sort(net.IpAddress, out[0..n], {}, struct {
+        fn lessThan(_: void, a: net.IpAddress, b: net.IpAddress) bool {
+            return a == .ip4 and b == .ip6;
+        }
+    }.lessThan);
+    return n;
+}
+
+/// An address as http.Client's resolver takes it (no port, no brackets).
+fn ipText(address: net.IpAddress, buffer: *[64]u8) []const u8 {
+    return switch (address) {
+        .ip4 => |a| std.fmt.bufPrint(buffer, "{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }),
+        .ip6 => |a| std.fmt.bufPrint(buffer, "{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}", .{
+            std.mem.readInt(u16, a.bytes[0..2], .big),   std.mem.readInt(u16, a.bytes[2..4], .big),
+            std.mem.readInt(u16, a.bytes[4..6], .big),   std.mem.readInt(u16, a.bytes[6..8], .big),
+            std.mem.readInt(u16, a.bytes[8..10], .big),  std.mem.readInt(u16, a.bytes[10..12], .big),
+            std.mem.readInt(u16, a.bytes[12..14], .big), std.mem.readInt(u16, a.bytes[14..16], .big),
+        }),
+    } catch unreachable;
+}
+
+const testing = std.testing;
+
+test parseArgs {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const defaults = try parseArgs(arena, &.{});
+    try testing.expectEqualStrings("127.0.0.1", defaults.addr);
+    try testing.expectEqual(8082, defaults.port);
+    try testing.expectEqual(null, defaults.token_file);
+    try testing.expect(!defaults.allow_only);
+
+    const o = try parseArgs(arena, &.{
+        "--addr",  "0.0.0.0",   "--port",       "9000",   "--token-env", "T",        "--allow",     "deb.debian.org",
+        "--allow", "port:8080", "--allow-only", "--deny", "1.1.1.1",     "--origin", "https://a.b", "--max-conns",
+        "8",
+    });
+    try testing.expectEqualStrings("0.0.0.0", o.addr);
+    try testing.expectEqual(9000, o.port);
+    try testing.expectEqualStrings("T", o.token_env.?);
+    try testing.expectEqual(2, o.allow.len);
+    try testing.expectEqual(1, o.deny.len);
+    try testing.expect(o.allow_only);
+    try testing.expectEqualStrings("https://a.b", o.origins[0]);
+    try testing.expectEqual(8, o.max_connections);
+
+    const invalid = [_][]const []const u8{
+        &.{ "--token-file", "t", "--token-env", "T" },
+        &.{ "--token-env", "" },
+        &.{ "--addr", "localhost" },
+        &.{ "--allow", "nope_" },
+        &.{ "--max-conns", "0" },
+        &.{"--port"},
+        &.{ "--bogus", "1" },
+    };
+    for (invalid) |args| {
+        var z: [8][:0]const u8 = undefined;
+        for (args, 0..) |a, i| z[i] = try arena.dupeZ(u8, a);
+        try testing.expectError(error.InvalidArgs, parseArgs(arena, z[0..args.len]));
+    }
+}
+
+test "no open proxy: other addresses than loopback need a token or an allow-list" {
+    const ip = struct {
+        fn f(text: []const u8) net.IpAddress {
+            return net.IpAddress.parse(text, 0) catch unreachable;
+        }
+    }.f;
+    try testing.expect(safeToListen(ip("127.0.0.1"), false, false));
+    try testing.expect(safeToListen(ip("::1"), false, false));
+    try testing.expect(!safeToListen(ip("0.0.0.0"), false, false));
+    try testing.expect(!safeToListen(ip("::"), false, false));
+    try testing.expect(!safeToListen(ip("192.168.1.2"), false, false));
+    try testing.expect(safeToListen(ip("0.0.0.0"), true, false));
+    try testing.expect(safeToListen(ip("0.0.0.0"), false, true));
+}
+
+test parseTarget {
+    var buffer: [256]u8 = undefined;
+    const t = "0123456789abcdef";
+    try testing.expectEqualStrings("https://deb.debian.org/debian/dists/trixie/InRelease", try parseTarget("/https://deb.debian.org/debian/dists/trixie/InRelease", null, &buffer));
+    try testing.expectEqualStrings("http://a.b/x?y=1&z=2", try parseTarget("/http%3A%2F%2Fa.b%2Fx%3Fy%3D1%26z%3D2", null, &buffer));
+    try testing.expectEqualStrings("https://a.b/c", try parseTarget("/HTTPS:/a.b/c", null, &buffer));
+    try testing.expectEqualStrings("https://a.b/c", try parseTarget("/" ++ t ++ "/https://a.b/c#frag", t, &buffer));
+    try testing.expectEqualStrings("https://a.b/c", try parseTarget("/" ++ t ++ "/https%3a%2f%2fa.b%2fc", t, &buffer));
+    try testing.expectError(error.Unauthorized, parseTarget("/https://a.b/c", t, &buffer));
+    try testing.expectError(error.Unauthorized, parseTarget("/0123456789abcdeX/https://a.b/c", t, &buffer));
+    try testing.expectError(error.Unauthorized, parseTarget("/" ++ t, t, &buffer));
+    for ([_][]const u8{
+        "",          "/",             "/a.b/c",     "/ftp://a.b/c",          "/file:///etc/passwd", "/gopher://a.b/", "/javascript:alert(1)",
+        "/https://", "/https:///etc", "/https:a.b", "/https://user:pw@a.b/", "/https://user@a.b/",  "x/https://a.b/",
+    }) |target| {
+        _ = parseTarget(target, null, &buffer) catch |err| {
+            try testing.expectEqual(error.BadUrl, err);
+            continue;
+        };
+        std.debug.print("{s} accepted\n", .{target});
+        return error.TestUnexpectedResult;
+    }
+    var small: [8]u8 = undefined;
+    try testing.expectError(error.BadUrl, parseTarget("/https://a.b/long", null, &small));
+}
+
+fn destinationOf(url: []const u8, buffer: *[net.HostName.max_len]u8) !Destination {
+    return destination(try std.Uri.parse(url), buffer);
+}
+
+test "the policy: private destinations are refused, allow rules and --allow-only" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var buffer: [net.HostName.max_len]u8 = undefined;
+    var out: [16]net.IpAddress = undefined;
+    const default: Policy = .{};
+    // Private, loopback, link-local (cloud metadata), and names that resolve to them.
+    for ([_][]const u8{
+        "http://127.0.0.1/",       "http://10.1.2.3/",   "http://192.168.0.1/", "http://172.16.0.1/",
+        "http://169.254.169.254/", "http://[::1]/",      "http://[fe80::1]/",   "http://[::ffff:127.0.0.1]/",
+        "http://0.0.0.0/",         "http://localhost/",  "http://a.localhost/", "https://100.64.0.1/",
+        // Ports but 80 and 443, and SMTP.
+        "http://1.1.1.1:8080/",    "http://1.1.1.1:25/", "https://1.1.1.1:22/",
+    }) |url| {
+        const dest = try destinationOf(url, &buffer);
+        if (resolve(io, &default, &dest, &out)) |_| {
+            std.debug.print("{s} allowed\n", .{url});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Blocked, err);
+    }
+    for ([_][]const u8{ "http://1.1.1.1/", "https://1.1.1.1/", "https://[2606:4700:4700::1111]/" }) |url| {
+        const dest = try destinationOf(url, &buffer);
+        try testing.expectEqual(1, try resolve(io, &default, &dest, &out));
+    }
+
+    // An allow CIDR and port lift the defaults; deny wins.
+    const local: Policy = .{
+        .allow = &.{ try .parse("127.0.0.0/8"), try .parse("::1"), try .parse("port:8080") },
+        .deny = &.{ try .parse("127.0.0.9"), try .parse("port:8081") },
+    };
+    try testing.expectEqual(1, try resolve(io, &local, &(try destinationOf("http://127.0.0.1:8080/", &buffer)), &out));
+    try testing.expect(try resolve(io, &local, &(try destinationOf("http://localhost:8080/", &buffer)), &out) >= 1);
+    try testing.expectError(error.Blocked, resolve(io, &local, &(try destinationOf("http://127.0.0.9/", &buffer)), &out));
+    try testing.expectError(error.Blocked, resolve(io, &local, &(try destinationOf("http://127.0.0.1:8081/", &buffer)), &out));
+    try testing.expectError(error.Blocked, resolve(io, &local, &(try destinationOf("http://10.0.0.1/", &buffer)), &out));
+
+    // An allow-list: only the hosts it names, and a listed name still may not lead to a private
+    // address (localhost resolves to 127.0.0.1 without DNS).
+    const only: Policy = .{
+        .allow = &.{ try .parse("localhost"), try .parse("*.example.com") },
+        .deny = &.{try .parse("bad.example.com")},
+        .allow_only = true,
+    };
+    try testing.expectError(error.Blocked, resolve(io, &only, &(try destinationOf("http://localhost/", &buffer)), &out));
+    try testing.expectError(error.Blocked, resolve(io, &only, &(try destinationOf("http://1.1.1.1/", &buffer)), &out));
+    try testing.expectError(error.Blocked, resolve(io, &only, &(try destinationOf("http://deb.debian.org/", &buffer)), &out));
+    try testing.expectError(error.Blocked, resolve(io, &only, &(try destinationOf("http://bad.example.com/", &buffer)), &out));
+    try testing.expect(only.allowsHost("www.example.com"));
+
+    try testing.expectError(error.BadUrl, destinationOf("ftp://a.b/", &buffer));
+    try testing.expectError(error.BadUrl, destinationOf("http://a_b/", &buffer));
+}
+
+test ipText {
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("1.2.3.4", ipText(try net.IpAddress.parse("1.2.3.4", 0), &buffer));
+    const v6 = ipText(try net.IpAddress.parse("2001:db8::1", 0), &buffer);
+    try testing.expectEqualStrings("2001:db8:0:0:0:0:0:1", v6);
+    try testing.expect((try net.IpAddress.parse(v6, 0)).eql(&(try net.IpAddress.parse("2001:db8::1", 0))));
+}
+
+/// The upstream of the end-to-end test: /file (Range: bytes=a-b gives a 206), /redirect (a 302
+/// to /file), /notmodified (304), /headers (the request headers it got, as the body).
+const Upstream = struct {
+    listener: net.Server,
+
+    const file = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+    fn run(u: *Upstream, io: Io) Io.Cancelable!void {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        while (true) {
+            const stream = u.listener.accept(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            group.concurrent(io, serveOne, .{ io, stream }) catch stream.close(io);
+        }
+    }
+
+    fn serveOne(io: Io, stream: net.Stream) Io.Cancelable!void {
+        defer stream.close(io);
+        var rb: [8192]u8 = undefined;
+        var wb: [8192]u8 = undefined;
+        var r = stream.reader(io, &rb);
+        var w = stream.writer(io, &wb);
+        var server: http.Server = .init(&r.interface, &w.interface);
+        while (server.reader.state == .ready) {
+            var request = server.receiveHead() catch return;
+            const target = request.head.target;
+            const ok = if (std.mem.eql(u8, target, "/file")) blk: {
+                var range: ?[]const u8 = null;
+                var it = request.iterateHeaders();
+                while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "range")) {
+                    range = h.value;
+                };
+                const common = [_]http.Header{ .{ .name = "etag", .value = "\"v1\"" }, .{ .name = "x-secret", .value = "s" } };
+                if (range) |value| {
+                    const spec = value["bytes=".len..];
+                    const dash = std.mem.indexOfScalar(u8, spec, '-').?;
+                    const a = std.fmt.parseInt(usize, spec[0..dash], 10) catch 0;
+                    const b = std.fmt.parseInt(usize, spec[dash + 1 ..], 10) catch file.len - 1;
+                    var cr: [64]u8 = undefined;
+                    const headers = common ++ [_]http.Header{.{ .name = "content-range", .value = std.fmt.bufPrint(&cr, "bytes {d}-{d}/{d}", .{ a, b, file.len }) catch unreachable }};
+                    break :blk request.respond(file[a .. b + 1], .{ .status = .partial_content, .extra_headers = &headers });
+                }
+                break :blk request.respond(file, .{ .extra_headers = &common });
+            } else if (std.mem.eql(u8, target, "/redirect"))
+                request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = "/file" }} })
+            else if (std.mem.eql(u8, target, "/away"))
+                request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = "http://169.254.169.254/latest/meta-data/" }} })
+            else if (std.mem.eql(u8, target, "/notmodified"))
+                request.respond("", .{ .status = .not_modified, .transfer_encoding = .none })
+            else if (std.mem.eql(u8, target, "/headers")) blk: {
+                var out: [2048]u8 = undefined;
+                var ow: Io.Writer = .fixed(&out);
+                var it = request.iterateHeaders();
+                while (it.next()) |h| ow.print("{s}: {s}\n", .{ h.name, h.value }) catch {};
+                break :blk request.respond(ow.buffered(), .{});
+            } else request.respond("", .{ .status = .not_found });
+            ok catch return;
+            if (std.mem.eql(u8, target, "/notmodified")) return;
+        }
+    }
+};
+
+/// A request to the proxy: the status, the headers (lowercase names) and the body.
+const Got = struct {
+    status: u16,
+    head: [4096]u8 = undefined,
+    head_len: usize = 0,
+    body: [4096]u8 = undefined,
+    body_len: usize = 0,
+
+    fn header(g: *const Got, name: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, g.head[0..g.head_len], "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " ");
+        }
+        return null;
+    }
+
+    fn bodyText(g: *const Got) []const u8 {
+        return g.body[0..g.body_len];
+    }
+};
+
+fn ask(io: Io, port: u16, method: []const u8, target: []const u8, headers: []const u8) !Got {
+    const address: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wb: [4096]u8 = undefined;
+    var w = stream.writer(io, &wb);
+    try w.interface.print("{s} {s} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n{s}\r\n", .{ method, target, headers });
+    try w.interface.flush();
+    var rb: [16384]u8 = undefined;
+    var r = stream.reader(io, &rb);
+    var got: Got = .{ .status = 0 };
+    const all = try r.interface.allocRemaining(testing.allocator, .limited(64 << 10));
+    defer testing.allocator.free(all);
+    const end = std.mem.indexOf(u8, all, "\r\n\r\n") orelse return error.NoHead;
+    got.status = try std.fmt.parseInt(u16, all[9..12], 10);
+    @memcpy(got.head[0..end], all[0..end]);
+    got.head_len = end;
+    var body = all[end + 4 ..];
+    if (got.header("transfer-encoding") != null) {
+        // Chunked: one chunk is enough here.
+        const nl = std.mem.indexOf(u8, body, "\r\n").?;
+        const n = try std.fmt.parseInt(usize, body[0..nl], 16);
+        body = body[nl + 2 ..][0..n];
+    }
+    @memcpy(got.body[0..body.len], body);
+    got.body_len = body.len;
+    return got;
+}
+
+test "end to end: CORS headers, ranges, HEAD, redirects, preflight, tokens and refusals" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+
+    var port_rule: [16]u8 = undefined;
+    const token = "test-token-0123456789";
+    var proxy: Proxy = try .init(testing.allocator, io, .{
+        .policy = .{ .allow = &.{ try .parse("127.0.0.1"), try .parse(try std.fmt.bufPrint(&port_rule, "port:{d}", .{up_port})) } },
+        .token = token,
+    });
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+
+    var url_buffer: [256]u8 = undefined;
+    const base = try std.fmt.bufPrint(&url_buffer, "/{s}/http://127.0.0.1:{d}", .{ token, up_port });
+    var t: [512]u8 = undefined;
+
+    // A GET: the body, CORS headers, the server's ETag but not its other headers.
+    var got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/file", .{base}), "Origin: http://page.test\r\n");
+    try testing.expectEqual(200, got.status);
+    try testing.expectEqualStrings(Upstream.file, got.bodyText());
+    try testing.expectEqualStrings("*", got.header("access-control-allow-origin").?);
+    try testing.expect(std.mem.indexOf(u8, got.header("access-control-expose-headers").?, "ETag") != null);
+    try testing.expectEqualStrings("\"v1\"", got.header("etag").?);
+    try testing.expectEqual(null, got.header("x-secret"));
+    try testing.expectEqualStrings("36", got.header("content-length").?);
+
+    // Percent-encoded, with a Range: a 206 with its Content-Range.
+    var enc: [256]u8 = undefined;
+    var ew: Io.Writer = .fixed(&enc);
+    try std.Uri.Component.percentEncode(&ew, try std.fmt.bufPrint(&t, "http://127.0.0.1:{d}/file", .{up_port}), struct {
+        fn f(c: u8) bool {
+            return std.ascii.isAlphanumeric(c);
+        }
+    }.f);
+    var t2: [512]u8 = undefined;
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t2, "/{s}/{s}", .{ token, ew.buffered() }), "Range: bytes=2-5\r\n");
+    try testing.expectEqual(206, got.status);
+    try testing.expectEqualStrings("2345", got.bodyText());
+    try testing.expectEqualStrings("bytes 2-5/36", got.header("content-range").?);
+
+    // HEAD: the length, no body.
+    got = try ask(io, port, "HEAD", try std.fmt.bufPrint(&t, "{s}/file", .{base}), "");
+    try testing.expectEqual(200, got.status);
+    try testing.expectEqualStrings("36", got.header("content-length").?);
+    try testing.expectEqual(0, got.body_len);
+
+    // A redirect is followed (and checked) here.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/redirect", .{base}), "");
+    try testing.expectEqual(200, got.status);
+    try testing.expectEqualStrings(Upstream.file, got.bodyText());
+
+    // 304 passes through without a body.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/notmodified", .{base}), "If-None-Match: \"v1\"\r\n");
+    try testing.expectEqual(304, got.status);
+
+    // Only the listed request headers go on, never cookies or credentials.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/headers", .{base}), "Range: bytes=0-\r\nCookie: c=1\r\nAuthorization: Basic eDp5\r\nX-Other: 1\r\nUser-Agent: test-agent\r\n");
+    try testing.expectEqual(200, got.status);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "range: bytes=0-") != null);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "user-agent: test-agent") != null);
+    try testing.expect(std.ascii.indexOfIgnoreCase(got.bodyText(), "cookie") == null);
+    try testing.expect(std.ascii.indexOfIgnoreCase(got.bodyText(), "authorization") == null);
+    try testing.expect(std.ascii.indexOfIgnoreCase(got.bodyText(), "x-other") == null);
+
+    // The preflight.
+    got = try ask(io, port, "OPTIONS", try std.fmt.bufPrint(&t, "{s}/file", .{base}), "Origin: https://page.test\r\nAccess-Control-Request-Method: GET\r\n" ++
+        "Access-Control-Request-Headers: cache-control, range\r\nAccess-Control-Request-Private-Network: true\r\n");
+    try testing.expectEqual(204, got.status);
+    try testing.expectEqualStrings("GET, HEAD", got.header("access-control-allow-methods").?);
+    try testing.expectEqualStrings("cache-control, range", got.header("access-control-allow-headers").?);
+    try testing.expectEqualStrings("true", got.header("access-control-allow-private-network").?);
+
+    // Refused: no token, a wrong one, other methods and schemes, private and local destinations
+    // the allow rules don't name (with CORS headers, so the page can read why).
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/file", .{up_port}), "");
+    try testing.expectEqual(401, got.status);
+    try testing.expectEqualStrings("*", got.header("access-control-allow-origin").?);
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/wrong-token-0123456789/http://127.0.0.1:{d}/file", .{up_port}), "");
+    try testing.expectEqual(401, got.status);
+    got = try ask(io, port, "POST", try std.fmt.bufPrint(&t, "{s}/file", .{base}), "Content-Length: 0\r\n");
+    try testing.expectEqual(405, got.status);
+    got = try ask(io, port, "GET", "/" ++ token ++ "/file:///etc/passwd", "");
+    try testing.expectEqual(400, got.status);
+    for ([_][]const u8{ "http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/", "http://127.0.0.2/", "http://[::1]/", "http://127.0.0.1:22/" }) |url| {
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/{s}/{s}", .{ token, url }), "");
+        try testing.expectEqual(403, got.status);
+    }
+    // A redirect to a refused destination is refused too; the server's errors pass through.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/away", .{base}), "");
+    try testing.expectEqual(403, got.status);
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/nothing", .{base}), "");
+    try testing.expectEqual(404, got.status);
+    got = try ask(io, port, "GET", "/healthz", "");
+    try testing.expectEqual(200, got.status);
+}
+
+test "--origin: other pages are refused" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var proxy: Proxy = try .init(testing.allocator, io, .{ .origins = &.{"https://ok.test"} });
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+    var got = try ask(io, port, "GET", "/http://10.0.0.1/", "Origin: https://evil.test\r\n");
+    try testing.expectEqual(403, got.status);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "evil.test may not use") != null);
+    got = try ask(io, port, "OPTIONS", "/http://10.0.0.1/", "Origin: https://ok.test\r\n");
+    try testing.expectEqual(204, got.status);
+    try testing.expectEqualStrings("https://ok.test", got.header("access-control-allow-origin").?);
+    try testing.expectEqualStrings("Origin", got.header("vary").?);
+}

@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const serve = @import("serve.zig");
 const image = @import("image.zig");
 const wisp = @import("wisp.zig");
+const cors_proxy = @import("cors_proxy.zig");
 
 const usage =
     \\usage: wasm-vm --version
@@ -12,6 +13,7 @@ const usage =
     \\       wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir> [...]
     \\       wasm-vm image --oci <ref> --kernel <file> --modules <dir> --out <dir> [...]
     \\       wasm-vm wisp --token-file <file> | --token-env <name> [--addr <ip>] [--port <port>] [...]
+    \\       wasm-vm cors-proxy [--addr <ip>] [--port <port>] [--token-file <file>] [--allow <host>] [...]
     \\
 ;
 
@@ -57,6 +59,14 @@ pub fn main(init: std.process.Init) !u8 {
             };
             break :status 0;
         },
+        .cors_proxy => |options| status: {
+            try stderr.interface.flush();
+            cors_proxy.run(init.gpa, init.io, options, init.environ_map) catch |err| {
+                try stderr.interface.print("wasm-vm cors-proxy: {t}\n", .{err});
+                break :status 1;
+            };
+            break :status 0;
+        },
     };
     try stdout.interface.flush();
     try stderr.interface.flush();
@@ -69,6 +79,7 @@ const Command = union(enum) {
     serve: serve.Options,
     image: image.Options,
     wisp: wisp.Options,
+    cors_proxy: cors_proxy.Options,
 };
 
 fn parse(arena: std.mem.Allocator, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) error{ WriteFailed, OutOfMemory }!Command {
@@ -95,6 +106,13 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8, stdout: *Io.Write
             return .{ .exit = 2 };
         }
     }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "cors-proxy")) {
+        if (cors_proxy.parseArgs(arena, args[1..])) |options| return .{ .cors_proxy = options } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try stderr.writeAll(cors_proxy.usage);
+            return .{ .exit = 2 };
+        }
+    }
     try stderr.writeAll(usage);
     return .{ .exit = 2 };
 }
@@ -103,6 +121,7 @@ test {
     _ = serve;
     _ = image;
     _ = wisp;
+    _ = cors_proxy;
 }
 
 test parse {
@@ -141,4 +160,9 @@ test parse {
     const wisp_command = try parse(arena_state.allocator(), &.{ "wisp", "--insecure-no-token", "--port", "9000" }, &out, &err);
     try std.testing.expect(wisp_command.wisp.insecure_no_token);
     try std.testing.expectEqual(9000, wisp_command.wisp.port);
+    const proxy_command = try parse(arena_state.allocator(), &.{ "cors-proxy", "--port", "9001" }, &out, &err);
+    try std.testing.expectEqual(9001, proxy_command.cors_proxy.port);
+    err = .fixed(&err_buffer);
+    try std.testing.expectEqual(Command{ .exit = 2 }, try parse(arena_state.allocator(), &.{ "cors-proxy", "--bogus" }, &out, &err));
+    try std.testing.expectEqualStrings(cors_proxy.usage, err.buffered());
 }

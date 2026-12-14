@@ -823,6 +823,64 @@ test('WebSocketStream: read only as fast as the engine takes the messages; the g
   assert.ok(up.sent.every((b, i) => b.length === 10_000 && b[0] === i));
 });
 
+test('a CORS proxy (#proxy=): its hosts\' URLs go through it, a redirect comes back as the guest\'s URL', async () => {
+  const opts = (h) => fetchOptions(new URLSearchParams(h)).proxy;
+  assert.equal(opts('net=fetch'), null);
+  assert.deepEqual(opts('net=fetch&proxy=http://127.0.0.1:8082/'), { prefix: 'http://127.0.0.1:8082/', hosts: null, host: '127.0.0.1:8082' });
+  assert.deepEqual(opts('net=fetch&proxy=https://p.test/?url=&proxyhosts=deb.debian.org,*.alpinelinux.org.').hosts, ['deb.debian.org', '*.alpinelinux.org']);
+  assert.throws(() => opts('net=fetch&proxyhosts=deb.debian.org'), /proxy=/);
+  assert.throws(() => opts('net=fetch&proxy=ftp://p.test/'));
+  assert.throws(() => opts('net=fetch&proxy=nope'));
+  assert.throws(() => opts('net=fetch&proxy=http://p.test/&proxyhosts=,'));
+  assert.throws(() => opts('net=fetch&proxy=http://p.test/&proxyhosts=a/b'));
+
+  const backend = (proxy, upgrade = false) => new FetchBackend(module, { ports: [80, 443], upgrade, proxy, fetch: async () => null, send: () => {} });
+  const all = backend(opts('net=fetch&proxy=http://127.0.0.1:8082/tok/'));
+  assert.equal(all.target('https://deb.debian.org/debian/dists/trixie/InRelease'), 'http://127.0.0.1:8082/tok/https://deb.debian.org/debian/dists/trixie/InRelease');
+  assert.equal(all.target('http://a.test/x?y=1'), 'http://127.0.0.1:8082/tok/http://a.test/x?y=1');
+  assert.equal(all.unproxied('http://127.0.0.1:8082/tok/https://deb.debian.org/b'), 'https://deb.debian.org/b');
+  assert.equal(all.unproxied('https://elsewhere.test/'), 'https://elsewhere.test/');
+  const some = backend(opts('net=fetch&proxy=https://p.test/?url=&proxyhosts=deb.debian.org,*.alpinelinux.org'), true);
+  assert.equal(some.target('https://deb.debian.org/a b'), `https://p.test/?url=${encodeURIComponent('https://deb.debian.org/a b')}`);
+  assert.equal(some.target('http://dl-cdn.alpinelinux.org/x'), `https://p.test/?url=${encodeURIComponent('http://dl-cdn.alpinelinux.org/x')}`);
+  assert.equal(some.unproxied(`https://p.test/?url=${encodeURIComponent('https://deb.debian.org/z')}`), 'https://deb.debian.org/z');
+  // Other hosts as without a proxy (http:// as https:// on an https:// page).
+  assert.equal(some.target('http://alpinelinux.org/'), 'https://alpinelinux.org/');
+  assert.equal(some.target('https://cdn.test/'), 'https://cdn.test/');
+  // An https:// page can't use an http:// proxy but on localhost.
+  assert.throws(() => backend(opts('net=fetch&proxy=http://p.test/'), true), /mixed content/);
+  backend(opts('net=fetch&proxy=http://localhost:8082/'), true);
+
+  // A request through it, and a redirect the proxy let the browser follow.
+  const log = [];
+  const e = new Engine(async (url, init) => {
+    log.push(url);
+    if (url.endsWith('/moved')) {
+      const r = new Response('final', { status: 200 });
+      Object.defineProperty(r, 'redirected', { value: true });
+      Object.defineProperty(r, 'url', { value: 'http://127.0.0.1:8082/https://deb.debian.org/final' });
+      return r;
+    }
+    return new Response('via proxy', { status: 200, headers: { 'content-type': 'text/plain' } });
+  });
+  e.backend.proxy = opts('net=fetch&proxy=http://127.0.0.1:8082/&proxyhosts=deb.debian.org');
+  e.backend.ca(null);
+  e.backend.open();
+  e.send(connect(1, true, '198.18.0.1', 80));
+  e.send(data(1, 'GET /debian/x HTTP/1.1\r\nHost: deb.debian.org\r\n\r\n'));
+  await until(() => (e.streams.get(1) ?? []).length > 0 && /via proxy/.test(Buffer.concat(e.streams.get(1)).toString()), 'the proxied GET');
+  e.streams.set(1, []);
+  e.send(data(1, 'GET /moved HTTP/1.1\r\nHost: deb.debian.org\r\n\r\n'));
+  await until(() => /redirected/.test(Buffer.concat(e.streams.get(1) ?? []).toString()), 'the redirect');
+  const r = parseResponse(e.text(1));
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.location, 'https://deb.debian.org/final');
+  e.send(connect(2, true, '198.18.0.2', 80));
+  e.send(data(2, 'GET /y HTTP/1.1\r\nHost: other.test\r\n\r\n'));
+  await until(() => log.length === 3, 'the direct GET');
+  assert.deepEqual(log, ['http://127.0.0.1:8082/http://deb.debian.org/debian/x', 'http://127.0.0.1:8082/http://deb.debian.org/moved', 'http://other.test/y']);
+});
+
 test('options, and the CA as a cpio archive after an initramfs', () => {
   assert.equal(fetchOptions(new URLSearchParams('wisp=x')), null);
   assert.deepEqual(fetchOptions(new URLSearchParams('net=fetch')).ports, [80, 443, 8080, 8443]);

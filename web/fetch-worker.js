@@ -54,6 +54,7 @@ onmessage = async ({ data }) => {
         backend = new FetchBackend(module, {
           ports: data.ports,
           upgrade: data.upgrade,
+          proxy: data.proxy,
           send: (packets) => postMessage({ type: 'packets', packets }, packets),
         });
         const { pem, note } = await setUpCa();

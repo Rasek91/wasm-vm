@@ -4,7 +4,7 @@ and compiled to WebAssembly. It boots arm64 Linux in a Chrome tab with several v
 each, on one shared memory), a JIT to wasm, virtio disks, a network through a Wisp server (or HTTP
 and HTTPS through the page's own fetch(), no server needed), a shared folder and a display, and
 keeps disk writes and snapshots in the browser (OPFS). The `wasm-vm` command line tool serves the
-page, builds disk images and is the Wisp server.
+page, builds disk images, and is the Wisp server and a CORS proxy for the fetch network.
 
 ## Build
 Needs [Zig](https://ziglang.org) 0.16.0; the tests also need node 22 or later, and `zig build e2e`
@@ -120,8 +120,9 @@ themselves: `/lib/apk/db/installed`, `scripts.tar.gz`, `triggers`, `/etc/apk/wor
 what is installed, and `apk audit --system` and `apk fix` find nothing to do (`apk audit` lists the
 configuration files the demo changed: `/etc/inittab`, `/etc/shadow`, ...; `--check-permissions`
 adds only the filesystems mounted at boot, `/proc`, `/sys`, `/dev/shm` and `/run/lock`, as on any
-Alpine). apk needs `#wisp=`: under `#net=fetch` the page can't reach Alpine's mirrors
-(they send no CORS headers). With `#display=1` fbcon shows on the canvas and root is logged in
+Alpine). apk needs `#wisp=`, or under `#net=fetch` a CORS proxy: the page can't read Alpine's
+mirrors by itself (they send no CORS headers), so `wasm-vm cors-proxy` relays them
+(`#net=fetch&proxy=http://127.0.0.1:8082/`, below). With `#display=1` fbcon shows on the canvas and root is logged in
 on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
 
 ### Linux, images, devices
@@ -471,7 +472,7 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   allows it (CORS: `Access-Control-Allow-Origin`), so sites that send CORS headers (many APIs and
   CDNs, e.g. `https://cdn.jsdelivr.net`), the page's own origin and local servers you control
   work, and most web pages don't (`https://example.com` doesn't; nor do Alpine's and Debian's
-  mirrors, so `apk` and `apt` need `#wisp=`, or a mirror behind a proxy that adds CORS headers).
+  mirrors, so `apk` and `apt` need `#wisp=`, or a CORS proxy, below).
   Requests that aren't "simple" (a JSON body, Authorization, PUT...) need the site to answer the
   CORS preflight. The browser sets
   some headers itself (Cookie, Origin, Referer, Accept-Encoding, ...) and the page leaves out
@@ -484,6 +485,45 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
 - A `fetch()` that fails (CORS, a name that doesn't exist, no connection) gets the guest a
   `502 Bad Gateway` whose body says why, and the status line counts it ("net: fetch, N requests,
   M failed (502)", with the last failure; `window.vmLive.net.socket.fetch` has every counter).
+- A CORS proxy for the sites that send no CORS headers (package mirrors, for `apt` and `apk`):
+  `#net=fetch&proxy=<url prefix>` fetches every URL as `<prefix><url>` (`<prefix><url, encoded>`
+  if the prefix ends in `=`, as `https://proxy.example/?url=`), and `&proxyhosts=` limits that to
+  some hosts (`deb.debian.org,security.debian.org` or `*.debian.org`; the others are fetched
+  directly). `wasm-vm cors-proxy` is one to run yourself:
+  ```sh
+  zig-out/bin/wasm-vm cors-proxy        # http://127.0.0.1:8082/
+  # http://localhost:8080/?image=/image/#net=fetch&proxy=http://127.0.0.1:8082/&proxyhosts=deb.debian.org,security.debian.org
+  apt-get update && apt-get install hello                 # in the guest (or apk update && apk add ...)
+  ```
+  It takes `GET` and `HEAD /<url>` (http or https, as it is or percent-encoded), answers the CORS
+  preflight, follows redirects itself (up to 5), and streams the response back with
+  `Access-Control-Allow-Origin` and the headers `apt` and `apk` read exposed (Content-Length,
+  Content-Range, ETag, Last-Modified, ...). It passes on Range, If-Range, If-Modified-Since,
+  If-None-Match, Cache-Control and a few more, never cookies or credentials. Safe by default, so
+  it's no open proxy:
+  - It listens on 127.0.0.1 (`--addr`, `--port`). Any other address needs a token
+    (`--token-file`, `--token-env`; the page then uses `proxy=http://<host>:8082/<token>/`) or an
+    allow-list (`--allow deb.debian.org --allow security.debian.org --allow-only`), or it refuses
+    to start.
+  - Only http:// and https:// URLs, to ports 80 and 443 (`--allow port:8080` adds one), `GET` and
+    `HEAD` only.
+  - The egress policy of `wasm-vm wisp` (`--allow`, `--deny`, `--allow-only`, above): private,
+    loopback, link-local (cloud metadata), CGNAT and other non-public addresses are refused (403),
+    also when a name resolves to one or a redirect leads there; the proxy checks every address a
+    name resolves to and connects only to a checked one.
+  - `--origin https://<owner>.github.io` accepts only that page; `--max-conns` limits the
+    connections.
+
+  The trade-off: the proxy sees what the guest fetches through it in plain text (the URLs and the
+  bodies): TLS ends in the page under `#net=fetch` anyway, and the proxy makes its own https
+  connection to the site (checking its certificate). Use a proxy you run or trust, and
+  `proxyhosts=` to send it only what needs it; package managers check their downloads' signatures
+  themselves (apt's `InRelease`, apk's signed index), so a proxy can't slip them other packages,
+  but it sees which ones they fetch. Third-party public CORS proxies see everything and often
+  limit sizes; `wasm-vm cors-proxy` on your machine is the safe choice. A page on https:// (the
+  site on Pages) can use a proxy on `http://127.0.0.1` or `http://localhost` (Chrome asks first
+  whether the site may reach your local network), others only over https://. WebSockets don't go
+  through it (CORS doesn't apply to them).
 - Redirects: `fetch()` never shows a redirect's Location (`redirect: "manual"` gives an opaque
   response), so for GET and HEAD the browser follows the redirects and the guest gets a
   `302 Found` with Location set to where they ended (the guest then asks for that; `curl` without
@@ -671,9 +711,11 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   a Wisp server (above, with `wasm-vm wisp`'s half-close, ping and traceroute); without it (or
   `#net=fetch`) the guest has no network card. IPv4 and, if the server reaches it, IPv6; `ipv6=0`
   keeps the guest IPv4 only
-- `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
-  (above; WebSockets through the browser's WebSocketStream or WebSocket); `ports` are the TCP
-  ports that take HTTP or TLS (default 80,443,8080,8443)
+- `#net=fetch&ports=<port,...>&proxy=<url prefix>&proxyhosts=<host,...>`: the guest's network
+  through the page's `fetch()`, no server (above; WebSockets through the browser's
+  WebSocketStream or WebSocket); `ports` are the TCP ports that take HTTP or TLS (default
+  80,443,8080,8443); `proxy` a CORS proxy for the URLs of all hosts or of `proxyhosts` (e.g.
+  `wasm-vm cors-proxy`, above)
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
