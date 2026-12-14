@@ -58,7 +58,8 @@ its own; about 2 minutes for all of them here):
 - `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`.
 - `apk`: `apk update`, every package of `/etc/apk/world` installed (`apk info -e`), `apk add less`
   installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` (also with
-  `--check-permissions`: owners and modes, `/bin/bbsuid`'s 4111) and `apk fix` find nothing to do.
+  `--check-permissions`, owners and modes, on the disk: `/bin/bbsuid`'s 4111) and `apk fix` find
+  nothing to do.
 - `overlay`: a file written and synced, the page reloaded: the file is still there, the disk's
   overlay in OPFS.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
@@ -116,9 +117,10 @@ Its disk writes stay in the browser ("Reset disk" starts over). With a network,
 would install its packages (build/demo-image.sh writes the apk database from the packages
 themselves: `/lib/apk/db/installed`, `scripts.tar.gz`, `triggers`, `/etc/apk/world`), so
 `apk update && apk add <package>` installs just that package and what it needs, `apk info` lists
-what is installed, and `apk audit --system` (with `--check-permissions` too) and `apk fix` find
-nothing to do (`apk audit` lists the configuration files the demo changed: `/etc/inittab`,
-`/etc/shadow`, ...). apk needs `#wisp=`: under `#net=fetch` the page can't reach Alpine's mirrors
+what is installed, and `apk audit --system` and `apk fix` find nothing to do (`apk audit` lists the
+configuration files the demo changed: `/etc/inittab`, `/etc/shadow`, ...; `--check-permissions`
+adds only the filesystems mounted at boot, `/proc`, `/sys`, `/dev/shm` and `/run/lock`, as on any
+Alpine). apk needs `#wisp=`: under `#net=fetch` the page can't reach Alpine's mirrors
 (they send no CORS headers). With `#display=1` fbcon shows on the canvas and root is logged in
 on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
 
