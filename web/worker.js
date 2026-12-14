@@ -30,7 +30,9 @@
 // the engine refuses to run before that, `host`). Inputs from outside (terminal input, the Wisp
 // server's messages, the display's input events) reach the guest only at the start of a slice
 // and are logged with its instruction count, or come from a recorded log instead (replay.js).
-// The PL011 output carries the instruction count of the slice it came from.
+// The PL011 output carries the instruction count of the slice it came from. A snapshot waits until
+// the host owes the guest nothing, and keeps the disks' writes (in memory here): a run resumed
+// from it goes on in lockstep.
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
@@ -198,16 +200,17 @@ async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }
   };
 }
 
-// vCPU 0's worker, every vCPU paused: saves the machine (snapshot.js saveSnapshot).
+// vCPU 0's worker, every vCPU paused: saves the machine (snapshot.js saveSnapshot). Check mode's
+// disks keep their writes in memory: the snapshot keeps them.
 async function snapshot(meta) {
   if (!machine) throw new Error('the machine is still starting');
-  if (machine.check) throw new Error('check mode has no snapshots');
   const volatile = disks.find((d) => !d.disk.overlay.store.persistent);
-  if (volatile) throw new Error("a disk's overlay is in memory (?overlay=0, or OPFS was busy): the snapshot couldn't go back to its writes");
+  if (volatile && !machine.check) throw new Error("a disk's overlay is in memory (?overlay=0, or OPFS was busy): the snapshot couldn't go back to its writes");
   // The shared directory's host finishes what it's doing first (with no vCPU running, nothing new
-  // comes in).
+  // comes in), and in check mode the disks' too: their replies reach the guest at fixed points.
   for (let tries = 0; ; tries++) {
     while (share?.pending) await share.pending;
+    if (machine.check) await hostOwed();
     try {
       return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta, pool: getPool,
         saved: () => postMessage({ type: 'snapshot-saved' }) });
@@ -238,7 +241,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
   if (cpu === 0) {
     const rngSeed = seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed);
     // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`).
-    vm.setRtc(rtc ?? Math.floor(timeOrigin / 1000));
+    vm.setRtc(rtc ?? timeOrigin / 1000);
     for (const d of image?.disks ?? []) {
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay), load: d.pack ? await packLoader(d) : null });
       disk.id = d.id;

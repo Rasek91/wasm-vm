@@ -15,9 +15,12 @@
 //!   itself: the engine only says where they are (`Extent`).
 //!
 //! What isn't saved: translations (block cache, JIT regions, TLBs: rebuilt after a load), the
-//! exclusive monitors (cleared: a store-exclusive after a load fails, and the guest tries again),
-//! what vCPUs queued for each other (moot without translations), the host's side of the network
-//! (its connections can't be restored: net/nat.zig starts over) and anything the page keeps.
+//! exclusive monitors (cleared: a store-exclusive after a load fails, and the guest tries again;
+//! kept in check mode, which goes on exactly as it would have), what vCPUs queued for each other
+//! (moot without translations), the host's side of the network (its connections can't be
+//! restored: net/nat.zig starts over), check mode's reference machine (the same as the vCPU's at a
+//! snapshot: main.zig `Vm.snapshot` checks, and a load copies it again) and anything the page
+//! keeps.
 
 const std = @import("std");
 const machine = @import("machine.zig");
@@ -462,7 +465,7 @@ fn saveCpu(s: *const State, mb: *smp.Mailbox, w: *Writer) Error!void {
     try w.value(mb.context);
 }
 
-fn loadCpu(s: *State, mb: *smp.Mailbox, r: *Reader) Error!void {
+fn loadCpu(s: *State, mb: *smp.Mailbox, r: *Reader, virtual_time: bool) Error!void {
     const mpidr = s.get(.mpidr_el1);
     s.regs = try r.value(@TypeOf(s.regs));
     if (s.get(.mpidr_el1) != mpidr) return error.Corrupt;
@@ -480,9 +483,14 @@ fn loadCpu(s: *State, mb: *smp.Mailbox, r: *Reader) Error!void {
     mb.entry = try r.value(u64);
     mb.context = try r.value(u64);
     // The exclusive monitor is clear; the time until the next sync isn't the vCPU's (no rate
-    // measurement from it); nothing is translated.
-    s.set(.excl_addr, state.excl_none);
-    s.timer.idled = 1;
+    // measurement from it); nothing is translated. Check mode (one vCPU on the virtual clock)
+    // goes on exactly as the run would have: the monitor stays (it compares values, and RAM is
+    // the same), and whether the vCPU waited for an interrupt decides whether its counter skips
+    // ahead to the next timer (dev/timer.zig `syncVirtual`).
+    if (!virtual_time) {
+        s.set(.excl_addr, state.excl_none);
+        s.timer.idled = 1;
+    }
     s.limit = 0;
     s.fast_tlb.flush();
 }
@@ -517,7 +525,7 @@ pub fn load(m: *Machine, parts: Parts, engine: u32, image: [32]u8, bytes: []cons
     if (parts.cpus.len != m.n_cpus) return error.Corrupt;
     for (parts.cpus, 0..) |cpu, i| {
         sec = try r.section("cpu ");
-        try loadCpu(cpu, &m.cpus[i], &sec);
+        try loadCpu(cpu, &m.cpus[i], &sec, m.virtual_time);
         try sec.done();
     }
     m.bus.lock.acquire();

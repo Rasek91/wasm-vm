@@ -12,17 +12,20 @@
 //   snapshots/<id>/import<k>          an imported snapshot's chunks of disk k (the export's
 //                                     chunks part as it came, pack.js chunks layout 1 or 2), until
 //                                     its first resume moves them into the disk's overlay (and
-//                                     writes disk<k>)
+//                                     writes disk<k>); a check mode snapshot's chunks of a disk
+//                                     whose overlay is in memory (layout 2), which every resume
+//                                     puts into a fresh one
 //   snapshots/<id>/meta.json          what it is of: written last, so a snapshot without one is
 //                                     unfinished (left out of the list)
 // meta.json: { id, created (epoch ms), imageId (hex), image (what the page ran), search (its
 // ?query), engine (the SHA-256 of the engine's wasm), mem, smp, ram (MiB), devices: { net, share,
 // display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
-// true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay), nowMs (the page's clock then), bytes (the machine
-// file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
-// pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for it),
-// engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs, workers, imported:
-// { name, at } (an import) }.
+// true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
+// in memory: { id, pending: true, layout: 2 }), nowMs (the page's clock then), check (taken in
+// check mode), bytes (the machine file's size), rawBytes (what it would be uncompressed), dataBytes
+// (the data uncompressed), pack: { format, blockBytes, blocks, tableOffset } (format 2 only),
+// saveMs (the vCPUs paused for it), engineMs, copyMs, copiedBytes, packMs (compressed and written
+// after), openMs, poolMs, workers, imported: { name, at } (an import) }.
 //
 // Compressing and decompressing the data is spread over a pool of workers (Pool, pack-worker.js)
 // that read and write the shared memory themselves. Taking a snapshot, they first copy the data
@@ -304,14 +307,16 @@ export class Pool {
 }
 
 // vCPU 0's worker, every vCPU paused between slices: saves the machine as snapshot `meta.id` with
-// the disks' overlays (disk.js Disk, persistent ones) frozen, its data compressed by `pool()`'s
-// workers (a promise of a Pool). The data is copied aside (up to copyBudget() bytes; the rest is
-// compressed right away), then `saved()` says the vCPUs may go on while the copies are compressed
-// and written. Returns meta, with the sizes and times, once it's all written.
+// the disks' overlays (disk.js Disk) frozen, its data compressed by `pool()`'s workers (a promise of
+// a Pool). The data is copied aside (up to copyBudget() bytes; the rest is compressed right away),
+// then `saved()` says the vCPUs may go on while the copies are compressed and written. An overlay
+// in memory (check mode) has its chunks saved with the snapshot after that, as an imported
+// snapshot's are. Returns meta, with the sizes and times, once it's all written.
 export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool: getPool, saved: release = () => {} }) {
   const t0 = performance.now();
   await pack();
-  const names = ['machine', ...disks.map((_, k) => `disk${k}`), 'meta.json'];
+  const inMemory = disks.map((d) => !d.overlay.store.persistent);
+  const names = ['machine', ...disks.map((_, k) => `disk${k}`), ...disks.flatMap((_, k) => (inMemory[k] ? [`import${k}`] : [])), 'meta.json'];
   const files = await SyncFiles.open(`${SNAPSHOTS}/${meta.id}`, names);
   let pool = null;
   let copies = false;
@@ -323,7 +328,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
     // copy and compress meanwhile, this one waits for them blocked).
     const nowMs = now();
     const state = vm.snapshotSave(imageId, nowMs);
-    if (state.status !== 'ok') throw new Error(`the engine: ${state.status}`);
+    if (state.status !== 'ok') throw new Error(`the engine: ${state.status}${state.text ? ` (${state.text})` : ''}`);
     const head = new DataView(state.head.buffer, state.head.byteOffset, HEADER);
     const dataOffset = head.getFloat64(32, true);
     const tEngine = performance.now();
@@ -344,19 +349,30 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
     pool.copyBlocking(blocks, aside);
     const tCopy = performance.now();
     pool.deflateBlocking(blocks.slice(aside.length), (b, bytes) => put(aside.length + b, bytes));
-    const diskMeta = disks.map((d, k) => {
+    const frozen = disks.map((d, k) => {
       const slots = d.overlay.freeze();
       files.truncate(`disk${k}`, 0);
-      files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
+      if (!inMemory[k]) files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
       d.flush();
-      return { id: d.id, instance: d.overlay.instance };
+      return slots;
     });
+    const diskMeta = disks.map((d, k) => (inMemory[k] ? { id: d.id, pending: true, layout: 2 } : { id: d.id, instance: d.overlay.instance }));
     files.flush();
     const t2 = performance.now();
     release();
-    // The vCPUs go on: the copies compressed and written as they come.
+    // The vCPUs go on: the copies compressed and written as they come. Then an overlay in memory's
+    // chunks (its frozen slots don't change any more).
     await pool.pack(aside.length, put);
     copies = false;
+    for (const [k, d] of disks.entries()) {
+      if (!inMemory[k]) continue;
+      files.truncate(`import${k}`, 0);
+      let to = 0;
+      for (const part of await encodeOverlay(d.overlay, frozen[k])) {
+        files.write(`import${k}`, to, part);
+        to += part.length;
+      }
+    }
     const tableOffset = at;
     files.write('machine', at, P.encodeTable(table));
     at += table.length * P.TABLE_ENTRY;
@@ -390,28 +406,36 @@ export function copyBudget() {
 
 // vCPU 0's worker, the machine set up (devices attached) but not booted: loads snapshot `meta`
 // into it, the disks' overlays back to what they were then (an imported snapshot's chunks moved
-// into them first). A compressed one is decompressed by `pool()`'s workers. Throws (saying why)
-// if it doesn't fit.
+// into them first; an overlay in memory gets the snapshot's chunks, every time). A compressed one
+// is decompressed by `pool()`'s workers. Throws (saying why) if it doesn't fit.
 export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: getPool }) {
   const t0 = performance.now();
   await pack();
   if (meta.disks.length !== disks.length) throw new Error(`the snapshot has ${meta.disks.length} disks, the image ${disks.length}`);
+  const inMemory = disks.map((d) => !d.overlay.store.persistent);
   disks.forEach((d, k) => {
     if (meta.disks[k].id !== d.id) throw new Error(`disk ${k} isn't the one the snapshot was taken with (the image changed)`);
-    if (!d.overlay.store.persistent) throw new Error(`disk ${k}'s overlay is in memory (?overlay=0, or OPFS is busy): it can't go back to the snapshot's`);
+    if (inMemory[k] && !meta.disks[k].pending) throw new Error(`disk ${k}'s overlay is in memory (?overlay=0, or OPFS is busy): it can't go back to the snapshot's`);
     if (!meta.disks[k].pending && meta.disks[k].instance !== d.overlay.instance) throw new Error(`disk ${k}'s overlay was reset since the snapshot was taken`);
   });
   const imports = meta.disks.flatMap((d, k) => (d.pending ? [`import${k}`] : []));
-  const names = ['machine', ...disks.map((_, k) => `disk${k}`), ...(imports.length > 0 ? ['meta.json', ...imports] : [])];
+  const merging = meta.disks.some((d, k) => d.pending && !inMemory[k]);
+  const names = ['machine', ...disks.map((_, k) => `disk${k}`), ...(merging ? ['meta.json'] : []), ...imports];
   const dir = `${SNAPSHOTS}/${meta.id}`;
   const files = await SyncFiles.open(dir, names, { create: false });
   const timing = { openMs: 0, mergeMs: 0, poolMs: 0, dataMs: 0, workers: 0 };
   timing.openMs = performance.now() - t0;
   let merged = false;
+  const loaded = new Set(); // disks whose overlay in memory got the snapshot's chunks
   try {
-    if (imports.length > 0) {
+    for (const [k, d] of disks.entries()) {
+      if (!inMemory[k] || !meta.disks[k].pending) continue;
+      d.overlay.adopt(await overlayFrom(files, k, d.overlay, meta.disks[k].layout ?? 1));
+      loaded.add(k);
+    }
+    if (merging) {
       const t = performance.now();
-      meta = await mergeImport(files, disks, meta);
+      meta = await mergeImport(files, disks, meta, inMemory);
       merged = true;
       timing.mergeMs = performance.now() - t;
     }
@@ -423,13 +447,13 @@ export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: g
     const buffer = vm.snapshotBuffer();
     const len = Math.min(HEADER_MAX + sectionsLen, dataOffset, buffer.length);
     if (files.read('machine', 0, buffer.subarray(0, len)) !== len) throw new Error('the snapshot is damaged (too short)');
-    const loaded = vm.snapshotLoad(imageId, len);
-    if (loaded.status !== 'ok') throw new Error(`the snapshot doesn't fit: ${loaded.text || loaded.status}`);
+    const load = vm.snapshotLoad(imageId, len);
+    if (load.status !== 'ok') throw new Error(`the snapshot doesn't fit: ${load.text || load.status}`);
     let at = dataOffset;
     if (meta.pack) {
       if (meta.pack.format !== P.FORMAT) throw new Error(`the snapshot is compressed with ${meta.pack.format}, which this page doesn't read`);
       const fileBytes = files.size('machine');
-      const blocks = P.blocksOf(loaded.extents, meta.pack.blockBytes);
+      const blocks = P.blocksOf(load.extents, meta.pack.blockBytes);
       const tableBytes = new Uint8Array(Math.max(0, fileBytes - meta.pack.tableOffset));
       files.read('machine', meta.pack.tableOffset, tableBytes);
       const table = P.decodeTable(tableBytes, { blocks, dataOffset, tableOffset: meta.pack.tableOffset, fileBytes });
@@ -447,12 +471,13 @@ export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: g
       timing.dataMs = performance.now() - tData;
       at = fileBytes;
     } else {
-      for (const [addr, n] of loaded.extents) {
+      for (const [addr, n] of load.extents) {
         if (files.read('machine', at, new Uint8Array(memory.buffer, addr, n)) !== n) throw new Error('the snapshot is damaged (its data is short)');
         at += n;
       }
     }
     disks.forEach((d, k) => {
+      if (loaded.has(k)) return;
       const slots = new Uint32Array(d.overlay.nChunks);
       if (files.read(`disk${k}`, 0, new Uint8Array(slots.buffer)) !== slots.byteLength) throw new Error(`the snapshot's disk ${k} is damaged`);
       d.overlay.adopt(slots);
@@ -461,28 +486,56 @@ export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: g
     return { ms: performance.now() - t0, bytes: at, ...timing };
   } finally {
     files.close();
-    if (merged) for (const name of imports) await opfsRemove(`${dir}/${name}`).catch(() => {});
+    if (merged) for (const [k, d] of meta.disks.entries()) if (!d.pending && !inMemory[k]) await opfsRemove(`${dir}/import${k}`).catch(() => {});
   }
 }
 
-// An imported snapshot's first resume: its chunks go into the disks' overlays (new slots, frozen),
-// its disk<k> files get their index, and meta.json says it's done. Returns the new meta.
-async function mergeImport(files, disks, meta) {
+// The chunks in the snapshot's file import<k> (chunks `layout` 1 or 2) put into overlay `o`: its
+// index for them.
+function overlayFrom(files, k, o, layout) {
+  const name = `import${k}`;
+  const read = async (at, n) => {
+    const bytes = new Uint8Array(n);
+    return bytes.subarray(0, files.read(name, at, bytes));
+  };
+  return chunksInto(read, files.size(name), layout, o, `the snapshot's disk ${k}`);
+}
+
+// A chunks part (pack.js readChunks: `read`, `size`, `layout`) put into overlay `o` (new slots,
+// frozen): the overlay's index for them (for Overlay.adopt).
+export async function chunksInto(read, size, layout, o, what) {
+  await pack();
+  const slots = new Uint32Array(o.nChunks);
+  for await (const { index, bytes } of P.readChunks(read, size, layout, o.chunkSize, o.nChunks, what)) {
+    slots[index] = o.append(await P.inflate(bytes, o.chunkSize, `${what} chunk ${index}`));
+  }
+  o.seal();
+  return slots;
+}
+
+// The chunks of overlay `o` that index `slots` (frozen: Overlay.freeze) points to, compressed, as a
+// chunks part (layout 2): its pieces.
+export async function encodeOverlay(o, slots) {
+  await pack();
+  const pieces = [P.chunksHead(o.chunkSize)];
+  for (const [index, slot] of slots.entries()) {
+    if (slot === 0) continue;
+    const bytes = new Uint8Array(o.chunkSize);
+    o.store.read('data', (slot - 1) * o.chunkSize, bytes);
+    const packed = await P.deflate(bytes);
+    pieces.push(P.chunkHead(index, packed.length), packed);
+  }
+  return pieces;
+}
+
+// An imported snapshot's first resume: its chunks go into the disks' overlays in OPFS (new slots,
+// frozen), its disk<k> files get their index, and meta.json says it's done. Returns the new meta.
+async function mergeImport(files, disks, meta, inMemory) {
   const merged = { ...meta, disks: [...meta.disks] };
   for (const [k, d] of disks.entries()) {
-    if (!meta.disks[k].pending) continue;
+    if (!meta.disks[k].pending || inMemory[k]) continue;
     const o = d.overlay;
-    const name = `import${k}`;
-    const read = async (at, n) => {
-      const bytes = new Uint8Array(n);
-      return bytes.subarray(0, files.read(name, at, bytes));
-    };
-    const slots = new Uint32Array(o.nChunks);
-    const what = `the snapshot's disk ${k}`;
-    for await (const { index, bytes } of P.readChunks(read, files.size(name), meta.disks[k].layout ?? 1, o.chunkSize, o.nChunks, what)) {
-      slots[index] = o.append(await P.inflate(bytes, o.chunkSize, `${what} chunk ${index}`));
-    }
-    o.seal();
+    const slots = await overlayFrom(files, k, o, meta.disks[k].layout ?? 1);
     files.truncate(`disk${k}`, 0);
     files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
     merged.disks[k] = { id: d.id, instance: o.instance };

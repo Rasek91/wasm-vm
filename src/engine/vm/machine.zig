@@ -603,7 +603,7 @@ pub const Machine = struct {
         m.uart.rx = other.uart.rx;
         m.uart.rx_head = other.uart.rx_head;
         m.uart.rx_len = other.uart.rx_len;
-        m.rtc.epoch = other.rtc.epoch;
+        m.rtc.epoch_ms = other.rtc.epoch_ms;
         m.rtc.offset = other.rtc.offset;
         m.rtc.regs = other.rtc.regs;
         for (&m.blks, &other.blks) |*b, *o| b.copyFrom(o);

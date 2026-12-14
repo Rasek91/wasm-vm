@@ -578,7 +578,20 @@ and `?ram` default to the snapshot's, and the engine says what doesn't match. Af
   the host removed or renamed in the meantime gives an error.
 - The guest's clock continues from the snapshot's time, so its wall clock lags behind by however
   long the snapshot sat (`hwclock -s` or NTP fixes this; the RTC reads the real time).
-- Check mode (`?check=1`) has no snapshots.
+
+Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
+snapshot taken in check mode (and only those; a normal page resumes only normal ones). The
+snapshot is taken once the host owes the guest no disk or shared directory replies, after
+comparing the reference interpreter with the vCPU in full (registers and all of RAM: if they
+differ, the snapshot is refused with the difference). It saves the vCPU's machine only; a resume
+makes the reference a copy of it again. The disks' writes, in memory in check mode, are saved
+with the snapshot (compressed) and loaded into memory again on every resume. The run then goes
+on in lockstep, the reference checking every slice as before. A resumed run's input log
+(`window.vmInputLog()`) names the snapshot (`resumed`), and `?check=1&resume=<id>&replay=<url>`
+replays it exactly, so a divergence found in a run resumed from a snapshot reproduces from that
+snapshot. The log of the run that took the snapshot replays from boot only: a resumed run's JIT
+starts afresh, so its slices (where inputs reach the guest) end at other instructions. The
+network starts over after a resume, as always.
 
 The snapshot's RAM pages and display buffers are compressed (deflate-raw, the browser's
 `CompressionStream`) in independent 1 MiB blocks, by a pool of workers (one per core, at most 8)
@@ -636,17 +649,18 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?smp=<n>`: vCPUs, 1 to 8 (default 1), each on a Web Worker of its own
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
-  divergence (one vCPU only). A run replays exactly: the guest's clock follows the instructions, the
-  RTC starts at a fixed time, disk writes stay in memory, and the disks' and the shared directory's
-  replies reach the guest at fixed instruction counts (the vCPU waits for slow fetches), with the
-  shared directory's times from the guest's clock (not the host's). Typing, the
-  network's traffic and display input are logged with the instruction count they reached the guest
-  at (`window.vmInputLog()`)
+  divergence (one vCPU only), with snapshots too (above). A run replays exactly: the guest's clock
+  follows the instructions, the RTC starts at a fixed time, disk writes stay in memory, and the
+  disks' and the shared directory's replies reach the guest at fixed instruction counts (the vCPU
+  waits for slow fetches), with the shared directory's times from the guest's clock (not the
+  host's). Typing, the network's traffic and display input are logged with the instruction count
+  they reached the guest at (`window.vmInputLog()`)
 - `?replay=<url>`: check mode with a recorded input log instead of the live inputs (no Wisp
   connection or fetches), so the recorded run, network included, replays exactly (with
   `#net=fetch` the log also has the CA the recording gave the guest)
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
-- `?rtc=<seconds>|now`: the RTC's time at boot (default: now; 2026-01-01 in check mode)
+- `?rtc=<seconds>|now`: the RTC's time at boot, to the millisecond (default: now; 2026-01-01 in
+  check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>&ipv6=0`: the guest's network through
   a Wisp server (above, with `wasm-vm wisp`'s half-close, ping and traceroute); without it (or
   `#net=fetch`) the guest has no network card. IPv4 and, if the server reaches it, IPv6; `ipv6=0`
@@ -663,9 +677,11 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
   e.g. the site's `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and
   initramfs of the image; `&auth=`: credentials for a private one (above)
-- `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then; the default in check
-  mode, `?overlay=1` keeps them)
-- `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting
+- `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then, but in check mode,
+  where it's the default and snapshots keep the writes; `?overlay=1` keeps them in OPFS)
+- `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting; with
+  `?check=1` the latest one taken in check mode, and with `?replay=` too a log of a run resumed
+  from it
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a

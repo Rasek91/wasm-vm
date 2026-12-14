@@ -9,7 +9,7 @@ import { Jit } from './jit.js';
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset', 'host']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
-  'no_disk', 'no_slot', 'bad_device', 'snapshot_check', 'snapshot_busy', 'snapshot_too_large', 'snapshot_corrupt',
+  'no_disk', 'no_slot', 'bad_device', 'snapshot_diverged', 'snapshot_busy', 'snapshot_too_large', 'snapshot_corrupt',
   'snapshot_mismatch']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
@@ -270,11 +270,14 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // page's clock `nowMs`. Returns { status, head, extents }: on 'ok', `head` is the snapshot's
     // header and sections (a view of the engine's buffer, valid until the next snapshot call) and
     // `extents` where its data is in the memory ([address, length], in order), which goes into
-    // the snapshot from the header's data offset on (snapshot.js).
+    // the snapshot from the header's data offset on (snapshot.js). Check mode's 'snapshot_diverged'
+    // comes with `text`: the difference.
     snapshotSave(imageId, nowMs) {
       new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, 32).set(imageId);
       const status = STATUS[vm.vm_snapshot_save(nowMs)];
-      if (status !== 'ok') return { status };
+      if (status !== 'ok') {
+        return { status, text: new TextDecoder().decode(new Uint8Array(memory.buffer, vm.vm_snapshot_text() >>> 0, vm.vm_snapshot_text_len()).slice()) };
+      }
       const head = new Uint8Array(memory.buffer, vm.vm_snapshot_buffer() >>> 0, vm.vm_snapshot_len() >>> 0);
       return { status, head, extents: this.snapshotExtents() };
     },
@@ -302,7 +305,7 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // The snapshot's data is in place: the machine can run.
     snapshotLoaded: () => vm.vm_snapshot_loaded(),
 
-    // The real-time clock: the epoch time (seconds) when the counter was zero.
+    // The real-time clock: the epoch time (seconds, with a fraction) when the counter was zero.
     setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),
 
     // Where guest RAM starts in the memory.
