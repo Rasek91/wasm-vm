@@ -9,7 +9,7 @@
 //!             with `wget` in the guest
 //!   apk       the demo's apk database: `apk update`, every package of /etc/apk/world installed
 //!             (`apk info -e`), `apk add less` installs only less, `apk audit --system` (also
-//!             with `--check-permissions`: owners and modes, /bin/bbsuid's 4111) and
+//!             with `--check-permissions`, owners and modes, on the disk: /bin/bbsuid's 4111) and
 //!             `apk fix` find nothing to do
 //!   overlay   a file written and synced, the page reloaded: the file is still there (the disk
 //!             overlay in OPFS)
@@ -678,24 +678,31 @@ fn apk(p: *Page, arena: std.mem.Allocator) !void {
         .show = true,
     });
     _ = try p.check(arena, .{ .command = "less --version | head -1", .expect = &.{"less "} });
-    // Every installed file is as its package has it (configuration files aside: the demo's own),
-    // with its package's owner and mode too (busybox-suid's bbsuid, which its owner may not read,
-    // is 4111).
-    for ([_][]const u8{ "apk audit --system", "apk audit --system --check-permissions" }) |audit_command| {
-        const command = try std.fmt.allocPrint(arena, "{s}; echo apk-exit-$?", .{audit_command});
-        const audit = try p.check(arena, .{ .command = command, .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
-        if (std.mem.count(u8, audit, "\n") > 1) {
-            p.run.log("FAIL: {s} found differences", .{audit_command});
-            return error.CheckFailed;
-        }
+    // Every installed file is as its package has it (configuration files aside: the demo's own).
+    const audit = try p.check(arena, .{ .command = "apk audit --system; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
+    if (std.mem.count(u8, audit, "\n") > 1) {
+        p.run.log("FAIL: apk audit --system found differences", .{});
+        return error.CheckFailed;
     }
+    // With its package's owner and mode too (busybox-suid's bbsuid, which its owner may not read,
+    // is 4111): nothing on the disk. The filesystems mounted at boot have their own (proc/ and
+    // sys/ 555, dev/shm/ 1777, /run's run/lock/ 775), as on any Alpine: listed, not counted.
+    _ = try p.check(arena, .{
+        .command = "apk audit --system --check-permissions > /tmp/audit-p; echo apk-exit-$?; cat /tmp/audit-p; " ++
+            "root=$(stat -c %d /); n=0; while read -r s f; do [ \"$(stat -c %d \"/$f\")\" = \"$root\" ] && echo \"on the disk: $s $f\" && n=$((n + 1)); done < /tmp/audit-p; " ++
+            "echo \"$(wc -l < /tmp/audit-p) listed, $n on the disk\"; echo audit-disk-$((n + 100))",
+        .expect = &.{ "apk-exit-0", "audit-disk-100" },
+        .timeout_s = 240,
+        .show = true,
+    });
     _ = try p.check(arena, .{ .command = "stat -c '%a %u:%g %n' /bin/bbsuid", .expect = &.{"4111 0:0 /bin/bbsuid"} });
     // Configuration files the demo changed (inittab, shadow, ...): listed, as apk sees them.
     _ = try p.check(arena, .{ .command = "apk audit; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
-    // The same with owners and modes: nothing more.
+    // The same with owners and modes: nothing more. (The markers are computed, so the echo of a
+    // long command line, wrapped, never has them.)
     _ = try p.check(arena, .{
-        .command = "apk audit > /tmp/audit; apk audit --check-permissions > /tmp/audit-p; cmp /tmp/audit /tmp/audit-p && echo audit-permissions-ok",
-        .expect = &.{"audit-permissions-ok"},
+        .command = "apk audit > /tmp/audit; apk audit --check-permissions > /tmp/audit-p; cmp /tmp/audit /tmp/audit-p && echo audit-permissions-$((40 + 2))",
+        .expect = &.{"audit-permissions-42"},
         .timeout_s = 240,
     });
     _ = try p.check(arena, .{ .command = "apk fix; echo apk-exit-$?", .expect = &.{ "OK:", "apk-exit-0" }, .reject = &.{ "ERROR", "WARNING", "Reinstalling", "Purging" }, .timeout_s = 240, .show = true });

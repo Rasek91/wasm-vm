@@ -211,6 +211,13 @@ while IFS=$'\t' read -r apk _; do
     --exclude=.PKGINFO --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude=.trigger
 done < "$WORK/packages.txt"
 rm -rf "$P"
+# A directory of several packages has the mode of the first one (apk's owner of the directory,
+# unless one replaces the other: none here), not the last one's: var/empty is alpine-baselayout's
+# 555, not openssh-client-common's 755.
+awk '/^F:/ { d = substr($0, 3); n[d]++; if (n[d] == 1) mode[d] = "755"; next }
+     /^M:/ { if (n[d] == 1) { split(substr($0, 3), a, ":"); mode[d] = a[3] } }
+     END { for (d in n) if (n[d] > 1 && d != "") print mode[d], d }' "$WORK/db/installed" |
+  while read -r mode dir; do chmod "$mode" "$R/$dir"; done
 install -m 644 "$WORK/db/installed" "$WORK/db/triggers" "$R/lib/apk/db/"
 rm -f "$R/lib/apk/db/scripts.tar.gz"
 EPOCH=$(awk '/^t:/ { t = substr($0, 3) + 0; if (t > max) max = t } END { print max }' "$WORK/db/installed")
