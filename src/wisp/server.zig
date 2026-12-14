@@ -11,7 +11,9 @@
 //! 3. Packets are decoded as they arrive. CONNECT opens a stream: the egress policy, DNS, a
 //!    non-blocking connect (with a timeout), then DATA both ways until either side closes. With
 //!    the half-close extension, a SHUTDOWN from the client shuts down the writing side of the
-//!    socket once the buffered DATA went out; the destination's EOF still ends the stream.
+//!    socket once the buffered DATA went out; the destination's EOF ends the stream, unless the
+//!    downlink half-close extension is on too: then the client gets a SHUTDOWN and the stream
+//!    goes on until the client is done as well.
 //!
 //! ICMP echo streams use ping sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`/`IPPROTO_ICMPV6`), which
 //! Linux allows the groups in `net.ipv4.ping_group_range` (both families), or raw sockets
@@ -57,8 +59,10 @@ pub const Config = struct {
     /// Bytes per second per connection and direction; 0 is unlimited.
     rate: u64 = 0,
     udp: bool = true,
-    /// wasm-vm's half-close extension (SHUTDOWN).
+    /// wasm-vm's half-close extension (SHUTDOWN from the client).
     half_close: bool = true,
+    /// wasm-vm's downlink half-close extension (SHUTDOWN from the server).
+    downlink_half_close: bool = true,
     /// wasm-vm's ICMP echo extension: the sockets to ping with (`detectIcmp`), none: not offered.
     icmp: IcmpSockets = .{},
     /// The per-stream CONTINUE window, in packets.
@@ -654,6 +658,7 @@ const Session = struct {
     /// streams.
     half_close: bool = false,
     icmp: u8 = 0,
+    downlink_half_close: bool = false,
     started: i64,
     /// The handshake must be over by then, or (closing) the queue sent.
     deadline: i64,
@@ -754,13 +759,14 @@ const Session = struct {
         s.loop.enqueue(&s.src);
         if (!a.v2) return s.ready();
         s.phase = .info;
-        var extensions: [32]u8 = undefined;
+        var extensions: [48]u8 = undefined;
         var n: usize = 0;
         if (s.udp) n = wisp.putExtension(&extensions, n, .udp, "") catch unreachable;
         n = wisp.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
         if (s.config().half_close) n = wisp.putExtension(&extensions, n, .half_close, "") catch unreachable;
         const families = s.config().icmp.families();
         if (families != 0) n = wisp.putExtension(&extensions, n, .icmp, &.{families}) catch unreachable;
+        if (s.config().downlink_half_close) n = wisp.putExtension(&extensions, n, .downlink_half_close, "") catch unreachable;
         s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
     }
 
@@ -788,6 +794,7 @@ const Session = struct {
                     .stream_confirmation => s.confirm = true,
                     .half_close => s.half_close = s.config().half_close,
                     .icmp => s.icmp = s.config().icmp.families(),
+                    .downlink_half_close => s.downlink_half_close = s.config().downlink_half_close,
                     else => {},
                 };
                 s.udp = s.udp and client_udp;
@@ -1354,6 +1361,8 @@ const Stream = struct {
                     st.shut = true;
                     _ = linux.shutdown(st.fd.?, linux.SHUT.WR);
                     log.debug("conn {d} stream {d}: half-closed", .{ s.id, st.id });
+                    // The destination was done already (downlink half-close): both are.
+                    if (st.remote_done) return st.end(.voluntary);
                 }
                 return;
             }
@@ -1480,6 +1489,15 @@ const Stream = struct {
         const s = st.session;
         const l = s.loop;
         const fd = st.fd.?;
+        if (st.remote_done and st.src.readable and !st.close_sent and st.state == .open) {
+            // Downlink half-closed: the socket stays for the uplink. Only a failure (the
+            // destination resets the connection) is news now.
+            st.src.readable = false;
+            var err: i32 = 0;
+            var len: linux.socklen_t = @sizeOf(i32);
+            _ = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&err), &len);
+            if (err != 0) return st.end(.network_error);
+        }
         if (st.close_sent or st.remote_done or st.state != .open) return;
         var chunks: usize = 0;
         while (st.src.readable) {
@@ -1578,10 +1596,20 @@ const Stream = struct {
     }
 
     /// The destination closed or failed: end the stream, unless the client closed it and the
-    /// uplink is still flushing.
+    /// uplink is still flushing. With the downlink half-close, the destination's clean end (its
+    /// FIN) goes to the client as a SHUTDOWN instead, and the stream stays for the client's data
+    /// until it is done too.
     fn remoteDone(st: *Stream, reason: wisp.CloseReason) void {
         st.remote_done = true;
-        if (st.state != .client_closed) st.end(reason);
+        if (st.state == .client_closed) return;
+        if (reason != .voluntary or st.kind != .tcp or !st.session.downlink_half_close or st.shut) return st.end(reason);
+        st.send(.shutdown, "") catch |err| switch (err) {
+            error.StreamClosed => return,
+            error.SessionGone => return st.end(.network_error),
+        };
+        // Until something happens on the socket again (see `downlink`).
+        st.src.readable = false;
+        log.debug("conn {d} stream {d}: the destination half-closed", .{ st.session.id, st.id });
     }
 
     const OpenError = error{ Invalid, Blocked, Unreachable, Timeout, Refused, Network, Throttled } || Io.Cancelable;

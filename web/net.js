@@ -25,6 +25,8 @@ import { fetchOptions } from './fetchnet.js';
 
 const DATA = 0x02;
 const CLOSE = 0x04;
+// wasm-vm's downlink half-close: the remote's FIN, after its last DATA.
+const SHUTDOWN = 0xe0;
 const MIN_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
 
@@ -186,8 +188,9 @@ export class NetHost {
   input(bytes) {
     const id = bytes.length >= 5 ? new DataView(bytes.buffer, bytes.byteOffset, 5).getUint32(1, true) : 0;
     const queued = this.held.get(id);
-    // Behind a held packet of its stream: DATA and CLOSE wait their turn (CONTINUE needn't).
-    if (queued && (bytes[0] === DATA || bytes[0] === CLOSE)) {
+    // Behind a held packet of its stream: DATA, SHUTDOWN and CLOSE wait their turn (CONTINUE
+    // needn't).
+    if (queued && (bytes[0] === DATA || bytes[0] === SHUTDOWN || bytes[0] === CLOSE)) {
       queued.push(bytes);
       return;
     }

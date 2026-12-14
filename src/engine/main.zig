@@ -1329,8 +1329,9 @@ export fn vm_net_input_capacity() u32 {
 }
 
 /// Handles the message of `len` bytes in the input buffer: 0 taken, 1 held (a DATA packet its
-/// connection has no room for: offer it again after a `vm_net_poll`, and the stream's later DATA
-/// and CLOSE packets only after it), 2 the server broke the protocol (close the WebSocket).
+/// connection has no room for: offer it again after a `vm_net_poll`, and the stream's later
+/// DATA, SHUTDOWN and CLOSE packets only after it), 2 the server broke the protocol (close the
+/// WebSocket).
 export fn vm_net_input(len: u32) u32 {
     const h = instance.net orelse return @intFromEnum(nat.Feed.accepted);
     return @intFromEnum(h.stack.wispInput(h.input[0..@min(len, h.input.len)]));
@@ -1361,7 +1362,8 @@ export fn vm_net_output_done() void {
 /// 4 UDP flows, 5 frames from the guest, 6 frames to it, 7 bytes from it, 8 bytes to it,
 /// 9 frames dropped, 10 TCP connections opened, 11 UDP flows opened, 12 bytes to the remotes,
 /// 13 bytes from them, 14 messages held, 15 ICMP echo flows, 16 ICMP flows opened, 17 the Wisp
-/// extensions of wasm-vm's in use (1 half-close, 2 ICMP to IPv4, 4 ICMP to IPv6).
+/// extensions of wasm-vm's in use (1 half-close, 2 ICMP to IPv4, 4 ICMP to IPv6, 8 downlink
+/// half-close).
 export fn vm_net_stat(index: u32) u64 {
     const h = instance.net orelse return 0;
     const s = &h.stack;
@@ -1384,7 +1386,8 @@ export fn vm_net_stat(index: u32) u64 {
         14 => st.held,
         15 => s.counts().icmp,
         16 => st.icmp_opened,
-        17 => @as(u64, @intFromBool(s.client.half_close)) | @as(u64, s.client.icmp) << 1,
+        17 => @as(u64, @intFromBool(s.client.half_close)) | @as(u64, s.client.icmp) << 1 |
+            @as(u64, @intFromBool(s.client.downlink_half_close)) << 3,
         else => 0,
     };
 }
