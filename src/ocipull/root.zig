@@ -3,7 +3,8 @@
 //! this module, ocipull.wasm, in a worker of its own).
 //!
 //! JS does the I/O (fetch() and OPFS) and this module the rest, with the image tools' own code
-//! (src/image): the reference, the WWW-Authenticate challenge and the anonymous bearer token,
+//! (src/image): the reference, the WWW-Authenticate challenge and the bearer token (anonymous,
+//! or for credentials the page was given: those stay in JS, this module only knows there are some),
 //! the index (picking linux/arm64) and the manifest, the config, every digest, the layers
 //! (gzip or zstd) stacked with whiteouts and opaque directories, the container's runtime files
 //! and what it runs, the ext4 filesystem, its chunks (as vm.json lists them), and the
@@ -11,7 +12,8 @@
 //!
 //! The order of a pull (web/oci-worker.js):
 //!   start(ref) -> the manifest's URL; GET it (a 401's challenge -> `challenge` -> the token's
-//!   URL; GET it -> `token`, then again; a 404 -> `nextBase` -> the URL with the registry under
+//!   URL (GET it, with the credentials if any -> `token`, then again), or Basic: the credentials
+//!   on every request from then on; a 404 -> `nextBase` -> the URL with the registry under
 //!   a path prefix, while there is one); `document` -> the platform's manifest's URL (an index:
 //!   GET that) or the layers and the config's URL; GET the config -> `config`; each layer
 //!   downloaded with `hashBegin`/`hashUpdate`/`hashCheck`, then `layer` (all of them, base
@@ -85,6 +87,18 @@ pub const Ref = struct {
 
 pub const Error = error{ Failed, OutOfMemory };
 
+/// Whether credentials may go to `host` (with its port, if any) over `scheme`: over https, or to
+/// this machine (a local registry).
+pub fn secure(scheme: []const u8, host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(scheme, "https")) return true;
+    const name = if (std.mem.startsWith(u8, host, "[")) host[0 .. (std.mem.indexOfScalar(u8, host, ']') orelse host.len - 1) + 1] else host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "[::1]")) return true;
+    // 127.0.0.0/8 as an address (not a name that starts so).
+    if (!std.mem.startsWith(u8, name, "127.")) return false;
+    for (name) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return false;
+    return true;
+}
+
 pub const Pull = struct {
     gpa: std.mem.Allocator,
     arena_state: std.heap.ArenaAllocator,
@@ -92,6 +106,9 @@ pub const Pull = struct {
     platform: oci.Platform = .{},
     /// The most layer bytes, compressed and unpacked.
     max: u64,
+    /// Whether the page has credentials for the registry (`#oci=...&auth=`): JS has them and
+    /// sends them; this only changes what a challenge asks for and what the failures say.
+    credentials: bool = false,
     /// Why the last call failed.
     message: std.ArrayList(u8) = .empty,
     /// The manifest being fetched: its digest if it is known (fetched by digest).
@@ -186,8 +203,15 @@ pub const Pull = struct {
     /// `pin` (a digest the tag had before: a replay pulls what the recording did).
     pub fn first(p: *Pull, pin: ?[]const u8) Error![]const u8 {
         if (pin) |d| _ = oci.digestHex(d) catch try p.fail("{s}: a bad digest to pull ({s})", .{ p.ref.name, d });
+        if (p.credentials) try p.checkCredentials();
         p.want = if (pin) |d| try p.arena().dupe(u8, d) else p.ref.ref.digest;
         return p.manifestUrl(p.want orelse p.ref.ref.tag);
+    }
+
+    /// Fails if the credentials can't go to the registry: not over https, nor to this machine.
+    pub fn checkCredentials(p: *Pull) Error!void {
+        if (!secure(p.ref.scheme, p.ref.ref.host()))
+            try p.fail("{s}: &auth= isn't sent to a registry without TLS: only to https:// registries, or to one on this machine (localhost, 127.0.0.1, [::1])", .{p.ref.name});
     }
 
     /// The first request was a 404 (from a registry that wanted no token): the URL to try
@@ -197,8 +221,15 @@ pub const Pull = struct {
         return try p.manifestUrl(p.want orelse p.ref.ref.tag);
     }
 
-    /// A 401's WWW-Authenticate header: the token endpoint's URL to GET (anonymously).
-    pub fn challenge(p: *Pull, header: []const u8) Error![]const u8 {
+    pub const Answer = union(enum) {
+        /// GET the token endpoint at this URL (with the credentials as Basic, if there are any).
+        token_url: []const u8,
+        /// Send the credentials (Basic) with every request to the registry.
+        basic,
+    };
+
+    /// A 401's WWW-Authenticate header: how to answer it.
+    pub fn challenge(p: *Pull, header: []const u8) Error!Answer {
         const c = registry.Challenge.parse(p.arena(), header) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadChallenge => {
@@ -208,21 +239,32 @@ pub const Pull = struct {
         };
         switch (c.scheme) {
             .bearer => {},
-            .basic => try p.fail("{s}: the registry wants a user name and password (no anonymous pulls): the page pulls anonymously only; use wasm-vm image --oci --auth on the host", .{p.ref.name}),
+            .basic => {
+                if (p.credentials) return .basic;
+                try p.fail("{s}: authentication required: the registry wants a user name and password (no anonymous pulls): give them with #oci=...&auth=<user>:<token> (or &auth=<user> to be asked), or use wasm-vm image --oci --auth on the host", .{p.ref.name});
+            },
             .other => try p.fail("{s}: the registry wants an authentication the page doesn't do ({s})", .{ p.ref.name, header }),
         }
         const scope = try std.fmt.allocPrint(p.arena(), "repository:{s}:pull", .{p.ref.ref.repository});
         const url = try registry.tokenUrl(p.arena(), c, scope);
         if (std.mem.eql(u8, p.ref.scheme, "https") and !std.ascii.startsWithIgnoreCase(url, "https://"))
             try p.fail("{s}: the registry's token endpoint isn't https ({s})", .{ p.ref.name, url });
-        return url;
+        if (p.credentials) {
+            const after = (std.mem.indexOf(u8, url, "://") orelse 0) + 3;
+            const stop = std.mem.indexOfAnyPos(u8, url, after, "/?#") orelse url.len;
+            if (!secure(url[0 .. after - 3], url[after..stop]))
+                try p.fail("{s}: &auth= isn't sent to a token endpoint without TLS ({s}): only over https, or to one on this machine", .{ p.ref.name, url[0..stop] });
+        }
+        return .{ .token_url = url };
     }
 
     /// The token endpoint's answer (`status`, the body): the Authorization header's value to
     /// send from now on.
     pub fn token(p: *Pull, http_status: u16, body: []const u8) Error![]const u8 {
+        if ((http_status == 401 or http_status == 403) and p.credentials)
+            try p.fail("{s}: authentication required: the registry's token endpoint refused the credentials of &auth= (HTTP {d}): a wrong user name or token, or no access to the image", .{ p.ref.name, http_status });
         if (http_status == 401 or http_status == 403)
-            try p.fail("{s}: authentication required: the registry gives no anonymous token for it (a private image?); use wasm-vm image --oci --auth on the host", .{p.ref.name});
+            try p.fail("{s}: authentication required: the registry gives no anonymous token for it (a private image? give credentials with #oci=...&auth=<user>:<token>, or use wasm-vm image --oci --auth on the host)", .{p.ref.name});
         if (http_status != 200) try p.fail("{s}: the registry's token endpoint said HTTP {d}", .{ p.ref.name, http_status });
         const Token = struct { token: ?[]const u8 = null, access_token: ?[]const u8 = null };
         const t = std.json.parseFromSliceLeaky(Token, p.arena(), body, .{ .ignore_unknown_fields = true }) catch {
@@ -240,7 +282,10 @@ pub const Pull = struct {
     /// An HTTP status other than 200 (and 401, which `challenge` answers) for `what`.
     pub fn httpError(p: *Pull, what: []const u8, http_status: u16) Error!void {
         switch (http_status) {
-            401, 403 => try p.fail("{s}: authentication required (HTTP {d} for {s}): a private image? use wasm-vm image --oci --auth on the host", .{ p.ref.name, http_status, what }),
+            401, 403 => if (p.credentials)
+                try p.fail("{s}: authentication required (HTTP {d} for {s}): the registry refused the credentials of &auth= (a wrong user name or token, or no access to the image)", .{ p.ref.name, http_status, what })
+            else
+                try p.fail("{s}: authentication required (HTTP {d} for {s}): a private image? give credentials with #oci=...&auth=<user>:<token>, or use wasm-vm image --oci --auth on the host", .{ p.ref.name, http_status, what }),
             404 => try p.fail("{s}: not found (HTTP 404 for {s})", .{ p.ref.name, what }),
             429 => try p.fail("{s}: the registry says too many requests (HTTP 429): try again later", .{p.ref.name}),
             else => try p.fail("{s}: HTTP {d} for {s}", .{ p.ref.name, http_status, what }),
@@ -589,10 +634,10 @@ fn scratchFree() callconv(.c) void {
 }
 
 /// Starts a pull of the reference in scratch (`len` bytes, then `pin_len` bytes of a digest to
-/// pull instead of the tag's) with at most `max_mib` MiB of layers (0: the default): into
-/// `result` the first manifest's URL, the reference in full and the Accept header for
-/// manifests, a line each.
-fn start(len: u32, pin_len: u32, max_mib: u32) callconv(.c) i32 {
+/// pull instead of the tag's) with at most `max_mib` MiB of layers (0: the default), `credentials`
+/// 1 if the page has some for the registry: into `result` the first manifest's URL, the reference
+/// in full and the Accept header for manifests, a line each.
+fn start(len: u32, pin_len: u32, max_mib: u32, credentials: u32) callconv(.c) i32 {
     if (pull) |p| p.deinit();
     pull = null;
     const max: u64 = if (max_mib == 0) default_max else @as(u64, max_mib) << 20;
@@ -603,6 +648,7 @@ fn start(len: u32, pin_len: u32, max_mib: u32) callconv(.c) i32 {
     };
     const p = pull.?;
     if (p.failed()) return status(error.Failed);
+    p.credentials = credentials != 0;
     const pin: ?[]const u8 = if (pin_len > 0) scratch.items[len..][0..pin_len] else null;
     return status(struct {
         fn f(q: *Pull, d: ?[]const u8) Error!void {
@@ -611,6 +657,14 @@ fn start(len: u32, pin_len: u32, max_mib: u32) callconv(.c) i32 {
             try result.print(gpa_wasm, "{s}\n{s}\n{s}", .{ url, q.ref.name, oci.media.accept });
         }
     }.f(p, pin));
+}
+
+/// The page has credentials now (asked for when the registry wanted some): fails if they can't go
+/// to the registry.
+fn setCredentials() callconv(.c) i32 {
+    const p = pull.?;
+    p.credentials = true;
+    return status(p.checkCredentials());
 }
 
 /// After a 404 for the first manifest: 1 with the next URL to try in `result` (the registry
@@ -622,9 +676,14 @@ fn nextBase() callconv(.c) i32 {
     return 1;
 }
 
+/// A 401's WWW-Authenticate header in scratch: `result` is "token <url>" (GET the token there) or
+/// "basic" (send the credentials to the registry).
 fn challenge(len: u32) callconv(.c) i32 {
     const p = pull.?;
-    return status(if (p.challenge(scratch.items[0..len])) |url| setResult(url) else |err| err);
+    return status(if (p.challenge(scratch.items[0..len])) |answer| switch (answer) {
+        .token_url => |url| setResultPrefixed("token ", url),
+        .basic => setResult("basic"),
+    } else |err| err);
 }
 
 fn token(http_status: u32, len: u32) callconv(.c) i32 {
@@ -761,6 +820,7 @@ comptime {
         @export(&start, .{ .name = "start" });
         @export(&nextBase, .{ .name = "next_base" });
         @export(&challenge, .{ .name = "challenge" });
+        @export(&setCredentials, .{ .name = "credentials" });
         @export(&token, .{ .name = "token" });
         @export(&httpError, .{ .name = "http_error" });
         @export(&document, .{ .name = "document" });

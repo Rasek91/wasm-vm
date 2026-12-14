@@ -206,7 +206,7 @@ fn pullSteps(arena: std.mem.Allocator, f: *FakeRegistry, p: *Pull) !Pulled {
                 if (r.status == 200) return r;
                 if (r.status == 401 and tries == 0) {
                     tries += 1;
-                    const token_url = try q.challenge(r.www_authenticate.?);
+                    const token_url = (try q.challenge(r.www_authenticate.?)).token_url;
                     const t = try reg.get(a, token_url, null);
                     auth.* = try a.dupe(u8, try q.token(t.status, t.body));
                     continue;
@@ -432,7 +432,7 @@ test "a pull: failures say why" {
     try testing.expect(std.mem.indexOf(u8, p.message.items, "user name and password") != null);
     try testing.expectError(error.Failed, p.challenge("Bearer realm=\"http://ghcr.io/token\""));
     try testing.expect(std.mem.indexOf(u8, p.message.items, "isn't https") != null);
-    try testing.expectEqualStrings("https://ghcr.io/token?service=ghcr.io&scope=repository%3Ao%2Fn%3Apull", try p.challenge("Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\""));
+    try testing.expectEqualStrings("https://ghcr.io/token?service=ghcr.io&scope=repository%3Ao%2Fn%3Apull", (try p.challenge("Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\"")).token_url);
     try testing.expectEqualStrings("Bearer abc", try p.token(200, "{\"access_token\":\"abc\"}"));
     try testing.expectError(error.Failed, p.token(200, "{\"token\":\"a b\"}"));
     try testing.expectError(error.Failed, p.token(200, "<html>"));
@@ -441,4 +441,48 @@ test "a pull: failures say why" {
     // A schema 1 manifest.
     try testing.expectError(error.Failed, p.document("{\"schemaVersion\":1,\"fsLayers\":[]}", null));
     try testing.expect(std.mem.indexOf(u8, p.message.items, "schema 1") != null);
+}
+
+test "credentials: where they may go, what the challenges and failures say" {
+    const gpa = testing.allocator;
+    try testing.expect(root.secure("https", "ghcr.io"));
+    try testing.expect(root.secure("http", "127.0.0.1:5000"));
+    try testing.expect(root.secure("http", "localhost"));
+    try testing.expect(root.secure("http", "[::1]:5000"));
+    try testing.expect(!root.secure("http", "reg.test"));
+    try testing.expect(!root.secure("http", "10.0.0.1:5000"));
+    try testing.expect(!root.secure("http", "127.example.com"));
+
+    // Credentials for a registry without TLS that isn't this machine: refused before any request.
+    var p = try Pull.init(gpa, "http://reg.test/test/app:v1", root.default_max);
+    p.credentials = true;
+    try testing.expectError(error.Failed, p.first(null));
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "&auth= isn't sent to a registry without TLS") != null);
+    p.deinit();
+
+    // A Basic challenge: the credentials go to the registry itself (without them, a failure that
+    // says how to give them).
+    p = try Pull.init(gpa, "ghcr.io/o/n", root.default_max);
+    defer p.deinit();
+    try testing.expectError(error.Failed, p.challenge("Basic realm=\"r\""));
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "authentication required: the registry wants a user name and password") != null);
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "&auth=<user>:<token>") != null);
+    p.credentials = true;
+    try testing.expectEqual(.basic, try p.challenge("Basic realm=\"r\""));
+    // A token endpoint over http (but on this machine) is fine for an http registry there.
+    var local = try Pull.init(gpa, "http://127.0.0.1:5000/test/app", root.default_max);
+    defer local.deinit();
+    local.credentials = true;
+    _ = try local.first(null);
+    try testing.expectEqualStrings("http://127.0.0.1:5000/token?scope=repository%3Atest%2Fapp%3Apull", (try local.challenge("Bearer realm=\"http://127.0.0.1:5000/token\"")).token_url);
+    try testing.expectError(error.Failed, local.challenge("Bearer realm=\"http://auth.example.com/token\""));
+    try testing.expect(std.mem.indexOf(u8, local.message.items, "isn't sent to a token endpoint without TLS (http://auth.example.com)") != null);
+    // Refused credentials.
+    try testing.expectError(error.Failed, p.token(401, ""));
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "authentication required: the registry's token endpoint refused the credentials") != null);
+    try testing.expectError(error.Failed, p.httpError("the tag", 401));
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "authentication required (HTTP 401 for the tag): the registry refused the credentials") != null);
+    p.credentials = false;
+    try testing.expectError(error.Failed, p.token(401, ""));
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "authentication required: the registry gives no anonymous token") != null);
 }
