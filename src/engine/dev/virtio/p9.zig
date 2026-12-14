@@ -18,8 +18,11 @@
 //! Modes, owners, times, symbolic links and device nodes are the host's business: it reports them
 //! in `Attr` (web/share.js keeps them in a metadata file of the directory) and the server passes
 //! on what the guest sets (setattr, and the mode, owner and group of what it makes: the owner is
-//! the user the fid was attached as). Hard links and extended attributes aren't supported (EPERM,
-//! EOPNOTSUPP).
+//! the user the fid was attached as). Hard links and extended attributes are the host's too: a link
+//! is an operation on two paths (the host reports the names' count and a shared inode number in
+//! `Attr`), and an extended attribute is read or written through a fid of its own (Txattrwalk,
+//! Txattrcreate): the host keeps the value for that fid between the requests (`Op.fid`) and sets
+//! it when the fid is clunked.
 //!
 //! The device (`P9`): `take` gives the host the next request (copied out of the chain), `reply`
 //! writes the answer into the chain's writable part and gives it back, both with the bus's device
@@ -104,8 +107,10 @@ pub const E = struct {
     pub const inval = 22;
     pub const nfile = 23;
     pub const nospc = 28;
+    pub const range = 34;
     pub const nametoolong = 36;
     pub const notempty = 39;
+    pub const nodata = 61;
     pub const opnotsupp = 95;
 };
 
@@ -165,20 +170,29 @@ pub const Attr = struct {
     atime: Time = .{},
     mtime: Time = .{},
     ctime: Time = .{},
+    /// Names of the file (hard links); 0: 1 (2 for a directory).
+    nlink: u32 = 0,
+    /// The qid path shared by the names of a hard-linked file; 0: the path's own.
+    ino: u64 = 0,
 };
+
+/// The longest extended attribute value (Linux's XATTR_SIZE_MAX), and the longest list of names.
+pub const xattr_max = 64 << 10;
 
 /// One operation on the host's directory. Paths are relative to it ("" is the directory itself),
 /// '/'-separated, without a leading '/'.
 pub const Op = struct {
     kind: OpKind,
-    /// remove: `remove_dir`; create: `create_excl`, `create_trunc`.
+    /// remove: `remove_dir`; create: `create_excl`, `create_trunc`; xattrcreate: Linux's
+    /// XATTR_CREATE (1), XATTR_REPLACE (2).
     flags: u32 = 0,
     path: []const u8 = "",
     /// rename: the new path; walk: the names, '/'-separated ("." and ".." among them); symlink:
-    /// the link's target.
+    /// the link's target; link: the new name's path; xattrwalk, xattrcreate: the attribute's name
+    /// (xattrwalk: "" for the list of names).
     path2: []const u8 = "",
-    /// read, write: where in the file; truncate, setattr: the size; readdir: the first entry's
-    /// index.
+    /// read, write, xattrread, xattrwrite: where in the file (value); truncate, setattr: the
+    /// size; readdir: the first entry's index; xattrcreate: the value's size.
     offset: u64 = 0,
     /// read: the bytes wanted, into `out`; write: the bytes, in `in`; readdir: the most 9P
     /// directory entry bytes (24 + the name's length each) the entries may take; readlink: the
@@ -200,11 +214,14 @@ pub const Op = struct {
     /// setattr: the times, with `setattr_atime_set`, `setattr_mtime_set`.
     atime: Time = .{},
     mtime: Time = .{},
+    /// xattrwalk, xattrcreate, xattrread, xattrwrite, xattrclunk: the fid the value belongs to.
+    fid: u32 = 0,
 
     // What the host reports.
     /// 0, or a Linux errno.
     err: u32 = 0,
-    /// read, write: bytes moved; walk: names found; readdir: entries written.
+    /// read, write, xattrread, xattrwrite: bytes moved; walk: names found; readdir: entries
+    /// written; xattrwalk: the value's size.
     n: u32 = 0,
     /// stat, create, mkdir, symlink, mknod: attrs[0]; walk: one per name found (the kinds).
     attrs: [max_walk]Attr = @splat(.{}),
@@ -243,6 +260,20 @@ pub const OpKind = enum(u32) {
     readlink,
     /// A FIFO, socket or device node (`mode`, `rdev`) at `path`.
     mknod,
+    /// Another name (`path2`) for the file at `path`.
+    link,
+    /// The value of extended attribute `path2` of `path` (the list of names if it's ""), kept for
+    /// `fid`; its size in `n` (ENODATA if there is none).
+    xattrwalk,
+    /// Attribute `path2` of `path` will be set to `offset` bytes, written through `fid` (the flags
+    /// are checked now: EEXIST, ENODATA).
+    xattrcreate,
+    /// `count` bytes of the value kept for `fid` from `offset`, into `out`.
+    xattrread,
+    /// `in` into the value being written through `fid`, at `offset`.
+    xattrwrite,
+    /// `fid` was clunked: the value written through it is set on `path` (removed if it's empty).
+    xattrclunk,
 };
 
 pub const Outcome = union(enum) {
@@ -264,6 +295,8 @@ pub const Error = error{
     Busy,
     Perm,
     NotSupported,
+    /// A name or value too long for an extended attribute.
+    Range,
     /// The host's operation failed: its errno is in `op.err`.
     Host,
 };
@@ -354,6 +387,8 @@ const Fid = struct {
     uid: u32 = 0,
     used: bool = false,
     open: bool = false,
+    /// A fid of an extended attribute: its value is read (Txattrwalk) or written (Txattrcreate).
+    xattr: enum(u8) { none, read, write } = .none,
 };
 
 pub const Stats = struct {
@@ -521,6 +556,7 @@ pub const Server = struct {
     fn errnoOf(s: *const Server, err: Error) u32 {
         return switch (err) {
             error.Malformed, error.Invalid => E.inval,
+            error.Range => E.range,
             error.BadFid => E.badf,
             error.NoEnt => E.noent,
             error.NotDir => E.notdir,
@@ -560,8 +596,9 @@ pub const Server = struct {
             T.flush => .{ .reply = T.flush + 1 },
             T.lock => s.lock(r, w),
             T.getlock => s.getlock(r, w),
-            // No hard links: what vfat says.
-            T.link => error.Perm,
+            T.link => s.hardLink(r),
+            T.xattrwalk => s.xattrwalk(r, w),
+            T.xattrcreate => s.xattrcreate(r),
             else => error.NotSupported,
         };
     }
@@ -650,10 +687,12 @@ pub const Server = struct {
                 if (path.at > 0) try s.append(&path, "/");
                 try s.append(&path, name);
             }
-            try w.qid(.{ .kind = kind, .path = pathHash(path.buf[0..path.at]) });
+            const ino = s.op.attrs[i].ino;
+            const qid = if (ino != 0) ino else pathHash(path.buf[0..path.at]);
+            try w.qid(.{ .kind = kind, .path = qid });
             // Nodes only when the whole walk succeeded (newfid gets the last one).
             if (found < n or node == none) continue;
-            node = s.walkStep(node, name, kind, path.buf[0..path.at]);
+            node = s.walkStep(node, name, kind, qid, ino != 0);
         }
         if (found < n) return .{ .reply = T.walk + 1 };
         if (node == none) {
@@ -668,8 +707,9 @@ pub const Server = struct {
         return .{ .reply = T.walk + 1 };
     }
 
-    /// The node for `name` under `node` (made if needed, with this kind and path), or `none`.
-    fn walkStep(s: *Server, node: u32, name: []const u8, kind: Kind, path: []const u8) u32 {
+    /// The node for `name` under `node` (made if needed, with this kind and qid path; an existing
+    /// one takes the qid path if it's a hard link's, `shared`), or `none`.
+    fn walkStep(s: *Server, node: u32, name: []const u8, kind: Kind, qid: u64, shared: bool) u32 {
         if (std.mem.eql(u8, name, ".")) return node;
         if (std.mem.eql(u8, name, "..")) {
             // `node` may be one this walk made: it goes if nothing else holds it, the parent stays
@@ -683,9 +723,10 @@ pub const Server = struct {
         }
         if (s.lookup(node, name)) |c| {
             s.nodes[c].kind = kind;
+            if (shared) s.nodes[c].qid = qid;
             return c;
         }
-        return s.insert(node, name, kind, pathHash(path)) orelse {
+        return s.insert(node, name, kind, qid) orelse {
             // Nodes made earlier in this walk have no references yet: drop them.
             s.retain(node);
             s.release(node);
@@ -702,6 +743,7 @@ pub const Server = struct {
         if (a.kind == .none) return error.NoEnt;
         const node = &s.nodes[f.node];
         node.kind = a.kind;
+        if (a.ino != 0) node.qid = a.ino;
         const dir = a.kind == .dir;
         const size: u64 = if (dir) block else a.size;
         try w.int(u64, getattr_basic);
@@ -709,7 +751,7 @@ pub const Server = struct {
         try w.int(u32, modeOf(a));
         try w.int(u32, a.uid);
         try w.int(u32, a.gid);
-        try w.int(u64, if (dir) 2 else 1); // nlink
+        try w.int(u64, if (a.nlink != 0) a.nlink else if (dir) 2 else 1);
         try w.int(u64, a.rdev);
         try w.int(u64, size);
         try w.int(u64, block); // blksize
@@ -858,13 +900,18 @@ pub const Server = struct {
         const f = try s.fidOf(try r.int(u32));
         const offset = try r.int(u64);
         const count = try r.int(u32);
-        if (s.nodes[f.node].kind == .dir) return error.IsDir;
+        const value = f.xattr == .read;
+        if (f.xattr == .write) return error.BadFid;
+        if (!value and s.nodes[f.node].kind == .dir) return error.IsDir;
         const n = @min(count, w.buf.len - io_header);
         const out = w.buf[io_header..][0..n];
-        if (s.phase == .start) return s.call(.{ .kind = .read, .path = try s.pathOf(f.node, 0), .offset = offset, .count = @intCast(n), .out = out });
+        if (s.phase == .start) {
+            if (value) return s.call(.{ .kind = .xattrread, .fid = f.fid, .offset = offset, .count = @intCast(n), .out = out });
+            return s.call(.{ .kind = .read, .path = try s.pathOf(f.node, 0), .offset = offset, .count = @intCast(n), .out = out });
+        }
         try s.hostResult();
         const got = @min(s.op.n, n);
-        s.stats.read_bytes += got;
+        if (!value) s.stats.read_bytes += got;
         try w.int(u32, got);
         w.at += got;
         return .{ .reply = T.read + 1 };
@@ -875,11 +922,16 @@ pub const Server = struct {
         const offset = try r.int(u64);
         const count = try r.int(u32);
         const data = try r.bytes(count);
-        if (s.nodes[f.node].kind == .dir) return error.IsDir;
-        if (s.phase == .start) return s.call(.{ .kind = .write, .path = try s.pathOf(f.node, 0), .offset = offset, .count = count, .in = data });
+        const value = f.xattr == .write;
+        if (f.xattr == .read) return error.BadFid;
+        if (!value and s.nodes[f.node].kind == .dir) return error.IsDir;
+        if (s.phase == .start) {
+            if (value) return s.call(.{ .kind = .xattrwrite, .fid = f.fid, .offset = offset, .count = count, .in = data });
+            return s.call(.{ .kind = .write, .path = try s.pathOf(f.node, 0), .offset = offset, .count = count, .in = data });
+        }
         try s.hostResult();
         const n = @min(s.op.n, count);
-        s.stats.written_bytes += n;
+        if (!value) s.stats.written_bytes += n;
         try w.int(u32, n);
         return .{ .reply = T.write + 1 };
     }
@@ -1057,6 +1109,7 @@ pub const Server = struct {
 
     fn clunk(s: *Server, r: *Reader) Error!Step {
         const f = try s.fidOf(try r.int(u32));
+        if (f.xattr == .write) return s.setXattr(f);
         const n = &s.nodes[f.node];
         // The last open fid of a file: the host may let go of it.
         if (s.phase == .start and f.open and n.kind == .file and n.opens == 1 and n.state == .linked) {
@@ -1087,6 +1140,63 @@ pub const Server = struct {
         try w.int(u32, proc_id);
         try w.str(client_id);
         return .{ .reply = T.getlock + 1 };
+    }
+
+    fn hardLink(s: *Server, r: *Reader) Error!Step {
+        const dir = (try s.fidOf(try r.int(u32))).node;
+        const f = try s.fidOf(try r.int(u32));
+        const name = try r.str();
+        // No hard links to directories (as on every Linux file system).
+        if (s.nodes[f.node].kind == .dir) return error.Perm;
+        const from = try s.pathOf(f.node, 0);
+        const to = try s.childPath(dir, name, 1);
+        if (s.phase == .start) return s.call(.{ .kind = .link, .path = from, .path2 = to });
+        try s.hostResult();
+        return .{ .reply = T.link + 1 };
+    }
+
+    /// The value of an extended attribute (or the list of names, for ""): newfid reads it.
+    fn xattrwalk(s: *Server, r: *Reader, w: *Writer) Error!Step {
+        const f = try s.fidOf(try r.int(u32));
+        const newfid = try r.int(u32);
+        const name = try r.str();
+        if (name.len > max_name) return error.Range;
+        if (newfid == f.fid or s.findFid(newfid) != null) return error.BadFid;
+        if (s.phase == .start) return s.call(.{ .kind = .xattrwalk, .path = try s.pathOf(f.node, 0), .path2 = name, .fid = newfid });
+        try s.hostResult();
+        const nf = try s.putFid(newfid, f.node, f.uid);
+        nf.xattr = .read;
+        try w.int(u64, s.op.n);
+        return .{ .reply = T.xattrwalk + 1 };
+    }
+
+    /// The fid becomes the attribute's: its writes are the value, set when it's clunked.
+    fn xattrcreate(s: *Server, r: *Reader) Error!Step {
+        const f = try s.fidOf(try r.int(u32));
+        const name = try r.str();
+        const size = try r.int(u64);
+        const flags = try r.int(u32);
+        if (name.len == 0 or name.len > max_name) return error.Range;
+        if (size > xattr_max) return error.Range;
+        if (f.open or f.xattr != .none) return error.BadFid;
+        if (s.phase == .start) return s.call(.{ .kind = .xattrcreate, .path = try s.pathOf(f.node, 0), .path2 = name, .offset = size, .flags = flags, .fid = f.fid });
+        try s.hostResult();
+        f.xattr = .write;
+        return .{ .reply = T.xattrcreate + 1 };
+    }
+
+    /// The clunk of an attribute's fid: the host sets what was written. The fid goes in any case.
+    fn setXattr(s: *Server, f: *Fid) Error!Step {
+        const step: Error!Step = blk: {
+            if (s.phase == .start) {
+                const path = s.pathOf(f.node, 0) catch |err| break :blk err;
+                return s.call(.{ .kind = .xattrclunk, .path = path, .fid = f.fid });
+            }
+            s.hostResult() catch |err| break :blk err;
+            break :blk .{ .reply = T.clunk + 1 };
+        };
+        s.clunkFid(f);
+        return step;
     }
 
     // Fids.

@@ -19,19 +19,28 @@
 // directory (vm_p9_next: the server answers what it can itself) and carries it out. Operations on
 // open files of an OPFS directory are synchronous (sync access handles) and done at once; the others
 // are promises, and the next request waits until the operation is done (vm_p9_done).
+//
+// Hard links (sharemeta.js): a file's other names are empty files on the host, and the operations
+// on its data and attributes go to the name holding them (Meta.resolve). Extended attributes are
+// kept in the metadata too: a value being read or written lives here, by the guest's fid, between
+// the requests (`values`).
 import { Tree, FsError, errorCode, opfsDirectory } from './opfs.js';
-import { Meta, SET, hidden } from './sharemeta.js';
+import { Meta, SET, XATTR_TOTAL, hidden } from './sharemeta.js';
 
 const DEFAULT_TAG = 'share';
 const DEFAULT_DIR = 'share';
 const OPS = ['forget', 'stat', 'walk', 'read', 'write', 'readdir', 'create', 'mkdir', 'remove', 'rename', 'truncate',
-  'fsync', 'close', 'statfs', 'setattr', 'symlink', 'readlink', 'mknod']; // p9.zig OpKind
+  'fsync', 'close', 'statfs', 'setattr', 'symlink', 'readlink', 'mknod', 'link', 'xattrwalk', 'xattrcreate',
+  'xattrread', 'xattrwrite', 'xattrclunk']; // p9.zig OpKind
 const ERRNO = { EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EACCES: 13, EBUSY: 16, EEXIST: 17, ENOTDIR: 20, EISDIR: 21,
-  EINVAL: 22, ENOSPC: 28, ENAMETOOLONG: 36, ENOTEMPTY: 39 };
+  EINVAL: 22, ENOSPC: 28, ERANGE: 34, ENAMETOOLONG: 36, ENOTEMPTY: 39, ENODATA: 61 };
 const MAX_NAME = 255;
+// Values of extended attributes being read kept at most (by fid; the server doesn't say when it's
+// done with one).
+const MAX_VALUES = 64;
 // main.zig ShareCall: its size and where its attributes start (each ATTR bytes).
-const CALL_ATTRS = 120;
-const ATTR = 72;
+const CALL_ATTRS = 128;
+const ATTR = 80;
 const CALL_SIZE = CALL_ATTRS + 16 * ATTR;
 
 // The page's shared directory from its URL fragment, or null without #share=.
@@ -171,6 +180,7 @@ export class ShareHost {
     this.encoder = new TextEncoder();
     this.pending = null; // the operation in progress (a promise), if any
     this.listing = null; // { path, entries }: the directory being read
+    this.values = new Map(); // fid -> extended attribute value being read (bytes) or written
     this.counters = { ops: 0, asyncOps: 0, hostErrors: 0 };
     // The time of what has no time of its own (directories the guest hasn't changed; in check mode
     // files it hasn't written): when the share was first opened, kept in the metadata (check
@@ -253,7 +263,7 @@ export class ShareHost {
   }
 
   stat(path) {
-    return then(this.tree.stat(path), (host) => this.attr(path, host));
+    return then(this.tree.stat(this.meta.resolve(path)), (host) => this.attr(path, host));
   }
 
   // Starts the operation: a value or a promise of one.
@@ -268,6 +278,7 @@ export class ShareHost {
     switch (op) {
       case 'forget':
         this.listing = null;
+        this.values.clear();
         this.clock(view);
         return t.forget();
       case 'stat':
@@ -275,11 +286,13 @@ export class ShareHost {
       case 'walk':
         return this.walk(path, this.string(view, 16).split('/'));
       case 'read':
-        return t.read(path, offset, this.data(view));
-      case 'write':
-        // Only a Map lookup unless the guest set the file's time (or in check mode).
-        if (this.check || this.meta.get(path)?.mt) this.meta.written(path, this.clock(view));
-        return t.write(path, offset, this.data(view));
+        return t.read(this.meta.resolve(path), offset, this.data(view));
+      case 'write': {
+        const data = this.meta.resolve(path);
+        // Only Map lookups unless the guest set the file's time (or in check mode).
+        if (this.check || this.meta.get(data)?.mt) this.meta.written(data, this.clock(view));
+        return t.write(data, offset, this.data(view));
+      }
       case 'readdir':
         // A new listing when the guest starts from the beginning (or another directory).
         if (offset === 0 || this.listing?.path !== path) return this.list(path);
@@ -287,6 +300,13 @@ export class ShareHost {
       case 'create': {
         const flags = view.getUint32(4, true);
         const clock = this.clock(view);
+        const linked = this.meta.get(path);
+        if ((flags & 1) === 0 && (linked?.h !== undefined || linked?.ln)) {
+          // An open of another name of a hard-linked file: its data and attributes stay.
+          const data = this.meta.resolve(path);
+          if (flags & 2) this.meta.written(data, clock);
+          return t.create(data, { trunc: (flags & 2) !== 0 }).then((host) => this.attr(path, host));
+        }
         return t.create(path, { excl: (flags & 1) !== 0, trunc: (flags & 2) !== 0 }).then((host) => {
           this.meta.created(path, this.owner(view), clock);
           return this.attr(path, host);
@@ -299,23 +319,22 @@ export class ShareHost {
           return this.attr(path, host);
         });
       }
-      case 'remove': {
-        const clock = this.clock(view);
-        return t.remove(path, (view.getUint32(4, true) & 1) !== 0).then(() => this.meta.removed(path, clock));
-      }
+      case 'remove':
+        return this.remove(path, (view.getUint32(4, true) & 1) !== 0, this.clock(view));
       case 'rename': {
         const to = this.string(view, 16);
         if (hidden(to)) throw new FsError('EACCES');
-        const clock = this.clock(view);
-        return t.rename(path, to).then(() => this.renamed(path, to, clock));
+        return this.rename(path, to, this.clock(view));
       }
-      case 'truncate':
-        this.meta.written(path, this.clock(view));
-        return t.truncate(path, offset);
+      case 'truncate': {
+        const data = this.meta.resolve(path);
+        this.meta.written(data, this.clock(view));
+        return t.truncate(data, offset);
+      }
       case 'fsync':
-        return then(t.flush(path), () => this.meta.flush());
+        return then(t.flush(this.meta.resolve(path)), () => this.meta.flush());
       case 'close':
-        return t.close(path);
+        return t.close(this.meta.resolve(path));
       case 'statfs':
         return t.space();
       case 'setattr':
@@ -326,6 +345,34 @@ export class ShareHost {
         return this.readlink(view, path);
       case 'mknod':
         return this.mknod(view, path);
+      case 'link': {
+        const to = this.string(view, 16);
+        if (hidden(to)) throw new FsError('EACCES');
+        return this.link(path, to, this.clock(view));
+      }
+      case 'xattrwalk':
+        return this.xattrwalk(view, path, this.string(view, 16));
+      case 'xattrcreate':
+        return this.xattrcreate(view, path, this.string(view, 16), offset);
+      case 'xattrread': {
+        const value = this.values.get(view.getUint32(120, true));
+        if (!(value instanceof Uint8Array)) throw new FsError('EBADF');
+        const out = this.data(view);
+        const bytes = value.subarray(Math.min(offset, value.length), Math.min(offset + out.length, value.length));
+        out.set(bytes);
+        return bytes.length;
+      }
+      case 'xattrwrite': {
+        const w = this.values.get(view.getUint32(120, true));
+        if (!w || w instanceof Uint8Array) throw new FsError('EBADF');
+        const src = this.data(view);
+        if (offset + src.length > w.bytes.length) throw new FsError('ENOSPC');
+        w.bytes.set(src, offset);
+        w.end = Math.max(w.end, offset + src.length);
+        return src.length;
+      }
+      case 'xattrclunk':
+        return this.xattrclunk(view, path);
       default:
         throw new Error(`share: unknown operation ${view.getUint32(0, true)}`);
     }
@@ -349,6 +396,7 @@ export class ShareHost {
     }
     return this.tree.walk(path, names.slice(0, paths.length)).then((r) => ({
       kinds: r.kinds.map((kind, i) => this.meta.kind(paths[i], kind)),
+      inos: r.kinds.map((_, i) => this.meta.ino(paths[i])),
       error: r.error ?? (paths.length < names.length ? 'ENOENT' : null),
     }));
   }
@@ -369,6 +417,86 @@ export class ShareHost {
     });
   }
 
+  // Removes a file, or (`dir`) an empty directory. A hard-linked file's data moves to its next
+  // name if this name held it; another name is just removed.
+  async remove(path, dir, clock) {
+    const heir = dir ? null : this.meta.heir(path);
+    if (heir !== null) {
+      await this.tree.rename(path, heir);
+      this.meta.promoted(path, heir, clock);
+      return;
+    }
+    await this.tree.remove(path, dir);
+    this.meta.removed(path, clock);
+  }
+
+  // Moves `from` to `to` (POSIX rename): nothing if both are names of one file; a hard-linked
+  // file's data that was at `to` moves to its next name first.
+  async rename(from, to, clock) {
+    if (from !== to && this.meta.resolve(from) === this.meta.resolve(to) && (this.meta.get(from)?.h !== undefined || this.meta.get(to)?.h !== undefined)) return;
+    const heir = this.meta.heir(to);
+    if (heir !== null) {
+      await this.tree.rename(to, heir);
+      this.meta.promoted(to, heir, clock);
+    }
+    await this.tree.rename(from, to);
+    await this.renamed(from, to, clock);
+  }
+
+  // `to` becomes another name of the file `from`: an empty file on the host.
+  async link(from, to, clock) {
+    const data = this.meta.resolve(from);
+    const host = await this.tree.stat(data);
+    if (host.kind === 'directory') throw new FsError('EPERM');
+    await this.tree.create(to, { excl: true });
+    this.meta.linked(data, to, clock);
+  }
+
+  // Extended attribute `name` of `path` ('' the list of names): kept for the fid, its size.
+  xattrwalk(view, path, name) {
+    return then(this.tree.stat(this.meta.resolve(path)), () => {
+      const value = this.meta.xattr(path, name);
+      if (value === undefined) throw new FsError('ENODATA');
+      this.keep(view.getUint32(120, true), value);
+      return value.length;
+    });
+  }
+
+  // Attribute `name` of `path` is to be `size` bytes, written through the fid (flags: 1
+  // XATTR_CREATE, 2 XATTR_REPLACE).
+  xattrcreate(view, path, name, size) {
+    const flags = view.getUint32(4, true);
+    const there = this.meta.xattr(path, name) !== undefined;
+    if (flags & 1 && there) throw new FsError('EEXIST');
+    if (flags & 2 && !there) throw new FsError('ENODATA');
+    if (size + name.length > XATTR_TOTAL) throw new FsError('ENOSPC');
+    return then(this.tree.stat(this.meta.resolve(path)), () => {
+      this.keep(view.getUint32(120, true), { name, bytes: new Uint8Array(size), end: 0 });
+      return 0;
+    });
+  }
+
+  // The fid written to was clunked: the value is set (an empty one removes the attribute).
+  xattrclunk(view, path) {
+    const fid = view.getUint32(120, true);
+    const w = this.values.get(fid);
+    this.values.delete(fid);
+    if (!w || w instanceof Uint8Array) throw new FsError('EBADF');
+    if (w.end !== w.bytes.length) throw new FsError('EINVAL');
+    this.meta.setXattr(path, w.name, w.bytes.length > 0 ? w.bytes : null, this.clock(view));
+    return 0;
+  }
+
+  keep(fid, value) {
+    this.values.delete(fid);
+    this.values.set(fid, value);
+    // The oldest values read go (one being written stays until its clunk).
+    for (const [f, v] of this.values) {
+      if (this.values.size <= MAX_VALUES) break;
+      if (v instanceof Uint8Array) this.values.delete(f);
+    }
+  }
+
   // The metadata follows a rename. A directory is renamed by a copy (opfs.js Tree): the times the
   // guest set on the files in it count for the copies.
   async renamed(from, to, clock) {
@@ -383,8 +511,9 @@ export class ShareHost {
     }
   }
 
-  async setattr(view, path, size) {
+  async setattr(view, name, size) {
     const t = this.tree;
+    const path = this.meta.resolve(name);
     const valid = view.getUint32(84, true);
     const clock = this.clock(view);
     const host = await t.stat(path);
@@ -417,7 +546,7 @@ export class ShareHost {
   }
 
   readlink(view, path) {
-    const e = this.meta.get(path);
+    const e = this.meta.inode(path);
     if (e?.l === undefined) throw new FsError('EINVAL');
     const bytes = this.encoder.encode(e.l);
     const out = this.data(view);
@@ -447,6 +576,9 @@ export class ShareHost {
         view.setFloat64(at + 32 + 8 * t, a[k]?.[0] ?? 0, true);
         view.setUint32(at + 56 + 4 * t, a[k]?.[1] ?? 0, true);
       }
+      view.setUint32(at + 68, a.nlink ?? 0, true);
+      view.setUint32(at + 72, a.ino ? parseInt(a.ino.slice(8), 16) : 0, true);
+      view.setUint32(at + 76, a.ino ? parseInt(a.ino.slice(0, 8), 16) : 0, true);
     };
     switch (op) {
       case 'stat':
@@ -457,13 +589,16 @@ export class ShareHost {
         attr(0, r);
         break;
       case 'walk':
-        r.kinds.forEach((kind, i) => attr(i, { kind }));
+        r.kinds.forEach((kind, i) => attr(i, { kind, ino: r.inos[i] }));
         view.setUint32(44, r.kinds.length, true);
         if (r.error) view.setUint32(40, ERRNO[r.error] ?? ERRNO.EIO, true);
         break;
       case 'read':
       case 'write':
       case 'readlink':
+      case 'xattrwalk':
+      case 'xattrread':
+      case 'xattrwrite':
         view.setUint32(44, r, true);
         break;
       case 'readdir':

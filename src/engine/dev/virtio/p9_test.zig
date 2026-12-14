@@ -14,6 +14,16 @@ const Fake = struct {
     ops: u32 = 0,
     closes: u32 = 0,
     forgets: u32 = 0,
+    /// Extended attributes by "<path>\x00<name>", and the values kept for xattr fids.
+    xattrs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    values: std.AutoArrayHashMapUnmanaged(u32, Value) = .empty,
+
+    const Value = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        /// Being written: the attribute's key, the size announced.
+        key: ?[]u8 = null,
+        size: usize = 0,
+    };
 
     const Entry = struct {
         kind: Kind,
@@ -25,6 +35,8 @@ const Fake = struct {
         rdev: u64 = 0,
         mtime: p9.Time = .{ .sec = 1_700_000_000, .nsec = 123_500_000 },
         atime: ?p9.Time = null,
+        /// Another name of the file at this path (a hard link).
+        link_of: ?[]u8 = null,
     };
 
     fn init(gpa: std.mem.Allocator) !Fake {
@@ -38,8 +50,38 @@ const Fake = struct {
         while (it.next()) |e| {
             f.gpa.free(e.key_ptr.*);
             e.value_ptr.data.deinit(f.gpa);
+            if (e.value_ptr.link_of) |l| f.gpa.free(l);
         }
         f.entries.deinit(f.gpa);
+        for (f.xattrs.keys(), f.xattrs.values()) |k, v| {
+            f.gpa.free(k);
+            f.gpa.free(v);
+        }
+        f.xattrs.deinit(f.gpa);
+        for (f.values.values()) |*v| f.dropValue(v);
+        f.values.deinit(f.gpa);
+    }
+
+    fn dropValue(f: *Fake, v: *Value) void {
+        v.bytes.deinit(f.gpa);
+        if (v.key) |k| f.gpa.free(k);
+    }
+
+    /// Keeps `v` for xattr fid `fid` (replacing what it had).
+    fn keep(f: *Fake, fid: u32, v: Value) !void {
+        const gop = try f.values.getOrPut(f.gpa, fid);
+        if (gop.found_existing) f.dropValue(gop.value_ptr);
+        gop.value_ptr.* = v;
+    }
+
+    fn xattrKey(f: *Fake, path: []const u8, name: []const u8) ![]u8 {
+        return std.mem.concat(f.gpa, u8, &.{ f.primary(path), "\x00", name });
+    }
+
+    /// The path holding the data of the file at `path` (itself unless it's another name).
+    fn primary(f: *Fake, path: []const u8) []const u8 {
+        const e = f.entries.getPtr(path) orelse return path;
+        return e.link_of orelse path;
     }
 
     fn add(f: *Fake, path: []const u8, kind: Kind, data: []const u8) !void {
@@ -49,7 +91,24 @@ const Fake = struct {
     }
 
     fn get(f: *Fake, path: []const u8) ?*Entry {
-        return f.entries.getPtr(path);
+        return f.entries.getPtr(f.primary(path));
+    }
+
+    fn drop(f: *Fake, path: []const u8) void {
+        var kv = f.entries.fetchOrderedRemove(path).?;
+        f.gpa.free(kv.key);
+        kv.value.data.deinit(f.gpa);
+        if (kv.value.link_of) |l| f.gpa.free(l);
+    }
+
+    /// The names of the file at `path`.
+    fn linkCount(f: *Fake, path: []const u8) u32 {
+        const p = f.primary(path);
+        var n: u32 = 0;
+        for (f.entries.keys(), f.entries.values()) |k, e| {
+            if (std.mem.eql(u8, k, p) or (e.link_of != null and std.mem.eql(u8, e.link_of.?, p))) n += 1;
+        }
+        return n;
     }
 
     fn parentOf(path: []const u8) []const u8 {
@@ -108,7 +167,14 @@ const Fake = struct {
             .forget => f.forgets += 1,
             .close => f.closes += 1,
             .fsync => {},
-            .stat => op.attrs[0] = attr(f.get(op.path) orelse return E.noent),
+            .stat => {
+                op.attrs[0] = attr(f.get(op.path) orelse return E.noent);
+                const n = f.linkCount(op.path);
+                if (n > 1) {
+                    op.attrs[0].nlink = n;
+                    op.attrs[0].ino = p9.pathHash(f.primary(op.path));
+                }
+            },
             .walk => {
                 var path: std.ArrayList(u8) = .empty;
                 defer path.deinit(f.gpa);
@@ -124,6 +190,7 @@ const Fake = struct {
                     }
                     const e = f.get(path.items) orelse return E.noent;
                     op.attrs[op.n] = attr(e);
+                    if (f.linkCount(path.items) > 1) op.attrs[op.n].ino = p9.pathHash(f.primary(path.items));
                     op.n += 1;
                 }
             },
@@ -207,10 +274,7 @@ const Fake = struct {
                 defer names.deinit(f.gpa);
                 try f.children(op.path, &names);
                 if (names.items.len > 0) return E.notempty;
-                const kv = f.entries.fetchOrderedRemove(op.path).?;
-                f.gpa.free(kv.key);
-                var data = kv.value.data;
-                data.deinit(f.gpa);
+                f.drop(op.path);
             },
             .rename => {
                 const src = f.get(op.path) orelse return E.noent;
@@ -223,10 +287,7 @@ const Fake = struct {
                     defer names.deinit(f.gpa);
                     try f.children(op.path2, &names);
                     if (names.items.len > 0) return E.notempty;
-                    const kv = f.entries.fetchOrderedRemove(op.path2).?;
-                    f.gpa.free(kv.key);
-                    var data = kv.value.data;
-                    data.deinit(f.gpa);
+                    f.drop(op.path2);
                 }
                 // The entry and everything below it.
                 var moved: std.ArrayList([]const u8) = .empty;
@@ -245,6 +306,73 @@ const Fake = struct {
             .statfs => {
                 op.total = 1 << 30;
                 op.free = 1 << 29;
+            },
+            .link => {
+                const e = f.get(op.path) orelse return E.noent;
+                if (e.kind == .dir) return E.perm;
+                if (f.entries.getPtr(op.path2) != null) return E.exist;
+                const err = f.checkParent(op.path2);
+                if (err != 0) return err;
+                try f.entries.put(f.gpa, try f.gpa.dupe(u8, op.path2), .{ .kind = e.kind, .link_of = try f.gpa.dupe(u8, f.primary(op.path)) });
+            },
+            .xattrwalk => {
+                if (f.get(op.path) == null) return E.noent;
+                var v: Value = .{};
+                errdefer v.bytes.deinit(f.gpa);
+                if (op.path2.len == 0) {
+                    const prefix = try std.mem.concat(f.gpa, u8, &.{ f.primary(op.path), "\x00" });
+                    defer f.gpa.free(prefix);
+                    for (f.xattrs.keys()) |k| {
+                        if (!std.mem.startsWith(u8, k, prefix)) continue;
+                        try v.bytes.appendSlice(f.gpa, k[prefix.len..]);
+                        try v.bytes.append(f.gpa, 0);
+                    }
+                } else {
+                    const key = try f.xattrKey(op.path, op.path2);
+                    defer f.gpa.free(key);
+                    try v.bytes.appendSlice(f.gpa, f.xattrs.get(key) orelse return E.nodata);
+                }
+                op.n = @intCast(v.bytes.items.len);
+                try f.keep(op.fid, v);
+            },
+            .xattrcreate => {
+                if (f.get(op.path) == null) return E.noent;
+                const key = try f.xattrKey(op.path, op.path2);
+                const there = f.xattrs.contains(key);
+                if ((op.flags & 1 != 0 and there) or (op.flags & 2 != 0 and !there)) {
+                    f.gpa.free(key);
+                    return if (there) E.exist else E.nodata;
+                }
+                errdefer f.gpa.free(key);
+                try f.keep(op.fid, .{ .key = key, .size = @intCast(op.offset) });
+            },
+            .xattrread => {
+                const v = f.values.getPtr(op.fid) orelse return E.badf;
+                const data = v.bytes.items;
+                if (op.offset >= data.len) return 0;
+                const n = @min(op.count, data.len - op.offset);
+                @memcpy(op.out[0..n], data[@intCast(op.offset)..][0..n]);
+                op.n = @intCast(n);
+            },
+            .xattrwrite => {
+                const v = f.values.getPtr(op.fid) orelse return E.badf;
+                const end: usize = @intCast(op.offset + op.in.len);
+                if (end > v.size) return E.nospc;
+                if (v.bytes.items.len < end) try v.bytes.appendNTimes(f.gpa, 0, end - v.bytes.items.len);
+                @memcpy(v.bytes.items[@intCast(op.offset)..end], op.in);
+                op.n = @intCast(op.in.len);
+            },
+            .xattrclunk => {
+                var kv = f.values.fetchSwapRemove(op.fid) orelse return E.badf;
+                defer f.dropValue(&kv.value);
+                const key = kv.value.key orelse return 0;
+                if (kv.value.bytes.items.len != kv.value.size) return E.inval;
+                if (f.xattrs.fetchSwapRemove(key)) |old| {
+                    f.gpa.free(old.key);
+                    f.gpa.free(old.value);
+                }
+                if (kv.value.size == 0) return 0;
+                try f.xattrs.put(f.gpa, try f.gpa.dupe(u8, key), try f.gpa.dupe(u8, kv.value.bytes.items));
             },
         }
         return 0;
@@ -478,8 +606,8 @@ test "mount, walk, getattr, read" {
     try std.testing.expectEqual(4096, try c.size(5));
 
     // Unsupported things.
-    try c.fails(E.perm, T.link, .{ @as(u32, 0), @as(u32, 2), s_("hard") });
-    try c.fails(E.opnotsupp, T.xattrwalk, .{ @as(u32, 0), @as(u32, 9), s_("user.x") });
+    try c.fails(E.perm, T.link, .{ @as(u32, 0), @as(u32, 5), s_("hard") });
+    try c.fails(E.nodata, T.xattrwalk, .{ @as(u32, 0), @as(u32, 9), s_("user.x") });
     try c.fails(E.inval, T.readlink, .{@as(u32, 0)});
     try c.fails(E.opnotsupp, 0x7e, .{});
     // A message shorter than its size field says.
@@ -585,6 +713,86 @@ test "create, write, truncate, readdir in pieces" {
 
     for ([_]u32{ 0, 1, 2 }) |fid| _ = try c.ok(T.clunk, .{fid});
     try std.testing.expectEqual(1, t.server.nodeCount());
+}
+
+/// getattr's qid path and nlink.
+fn inode(c: *Client, fid: u32) ![2]u64 {
+    var r = try c.ok(T.getattr, .{ fid, @as(u64, 0x7ff) });
+    _ = try r.int(u64); // valid
+    const qid = try Client.qidPath(&r);
+    _ = try r.bytes(12); // mode, uid, gid
+    return .{ qid, try r.int(u64) };
+}
+
+test "hard links and extended attributes" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("a", .file, "data");
+    try t.fake.add("d", .dir, "");
+    try t.mount(128 << 10);
+    const c = &t.client;
+
+    // ln a d/b: both names are one file, with two names and one inode number.
+    try std.testing.expectEqual(1, try c.walk(0, 1, &.{"a"}));
+    try std.testing.expectEqual([2]u64{ p9.pathHash("a"), 1 }, try inode(c, 1));
+    try std.testing.expectEqual(1, try c.walk(0, 2, &.{"d"}));
+    _ = try c.ok(T.link, .{ @as(u32, 2), @as(u32, 1), s_("b") });
+    var r = try c.ok(T.walk, .{ @as(u32, 2), @as(u32, 3), @as([]const []const u8, &.{"b"}) });
+    try std.testing.expectEqual(1, try r.int(u16));
+    try std.testing.expectEqual(p9.pathHash("a"), try Client.qidPath(&r));
+    try std.testing.expectEqual([2]u64{ p9.pathHash("a"), 2 }, try inode(c, 1));
+    try std.testing.expectEqual([2]u64{ p9.pathHash("a"), 2 }, try inode(c, 3));
+    try c.open(3, 2);
+    r = try c.ok(T.write, .{ @as(u32, 3), @as(u64, 4), @as(u32, 4), Raw{ .bytes = "more" } });
+    try std.testing.expectEqual(4, try r.int(u32));
+    try c.open(1, 0);
+    const data = try c.readAll(1, gpa, 64);
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings("datamore", data);
+    // Onto a name that is there, of a directory.
+    try c.fails(E.exist, T.link, .{ @as(u32, 0), @as(u32, 3), s_("a") });
+    try c.fails(E.perm, T.link, .{ @as(u32, 0), @as(u32, 2), s_("d2") });
+
+    // setfattr -n user.x -v 1 a: a clone becomes the attribute's fid, its write the value, the
+    // clunk sets it.
+    try std.testing.expectEqual(0, try c.walk(1, 4, &.{}));
+    _ = try c.ok(T.xattrcreate, .{ @as(u32, 4), s_("user.x"), @as(u64, 1), @as(u32, 0) });
+    try c.fails(E.badf, T.read, .{ @as(u32, 4), @as(u64, 0), @as(u32, 8) });
+    r = try c.ok(T.write, .{ @as(u32, 4), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "1" } });
+    try std.testing.expectEqual(1, try r.int(u32));
+    _ = try c.ok(T.clunk, .{@as(u32, 4)});
+    // getfattr through the other name: the size, then the value; the list of names.
+    r = try c.ok(T.xattrwalk, .{ @as(u32, 3), @as(u32, 5), s_("user.x") });
+    try std.testing.expectEqual(1, try r.int(u64));
+    try c.fails(E.badf, T.write, .{ @as(u32, 5), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "2" } });
+    const value = try c.readAll(5, gpa, 64);
+    defer gpa.free(value);
+    try std.testing.expectEqualStrings("1", value);
+    _ = try c.ok(T.clunk, .{@as(u32, 5)});
+    r = try c.ok(T.xattrwalk, .{ @as(u32, 1), @as(u32, 5), s_("") });
+    try std.testing.expectEqual(7, try r.int(u64));
+    const list = try c.readAll(5, gpa, 64);
+    defer gpa.free(list);
+    try std.testing.expectEqualStrings("user.x\x00", list);
+    _ = try c.ok(T.clunk, .{@as(u32, 5)});
+    // XATTR_CREATE of one that is there; newfid in use; a name too long.
+    try std.testing.expectEqual(0, try c.walk(1, 6, &.{}));
+    try c.fails(E.exist, T.xattrcreate, .{ @as(u32, 6), s_("user.x"), @as(u64, 1), @as(u32, 1) });
+    try c.fails(E.badf, T.xattrwalk, .{ @as(u32, 1), @as(u32, 6), s_("user.x") });
+    try c.fails(E.range, T.xattrwalk, .{ @as(u32, 1), @as(u32, 9), s_("user." ++ "x" ** 251) });
+    // Removal (size 0, XATTR_REPLACE); then it's gone.
+    _ = try c.ok(T.xattrcreate, .{ @as(u32, 6), s_("user.x"), @as(u64, 0), @as(u32, 2) });
+    _ = try c.ok(T.clunk, .{@as(u32, 6)});
+    try c.fails(E.nodata, T.xattrwalk, .{ @as(u32, 1), @as(u32, 6), s_("user.x") });
+    // A value written only in part: the clunk fails, and the fid is gone anyway.
+    try std.testing.expectEqual(0, try c.walk(1, 6, &.{}));
+    _ = try c.ok(T.xattrcreate, .{ @as(u32, 6), s_("user.y"), @as(u64, 4), @as(u32, 0) });
+    _ = try c.ok(T.write, .{ @as(u32, 6), @as(u64, 0), @as(u32, 2), Raw{ .bytes = "ab" } });
+    try c.fails(E.inval, T.clunk, .{@as(u32, 6)});
+    try c.fails(E.badf, T.clunk, .{@as(u32, 6)});
+    // Only the values read are still kept (the host lets go of them on its own).
+    for (t.fake.values.values()) |v| try std.testing.expectEqual(null, v.key);
 }
 
 test "mkdir, unlinkat, rename and renameat, remove" {
