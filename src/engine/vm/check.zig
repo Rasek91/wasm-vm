@@ -90,6 +90,14 @@ pub const Check = struct {
         c.next_full_compare = s.insns + full_compare_insns;
     }
 
+    /// Compares the vCPU with the reference in full (registers, PL011 output, all of RAM), between
+    /// run slices: before a snapshot, which saves only the vCPU's machine. On a difference `text`
+    /// says what it is.
+    pub fn verify(c: *Check, m: *const Machine, s: *const State) bool {
+        c.report.end = 0;
+        return c.same(m, s, true);
+    }
+
     /// The divergence found, if any.
     pub fn text(c: *const Check) []const u8 {
         return c.report.buffered();

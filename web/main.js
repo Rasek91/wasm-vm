@@ -39,20 +39,22 @@
 //                    recorded run. With #net=fetch the log also has the CA the recording put into
 //                    the initramfs, and the replay uses it (no fetch network is started).
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
-//   ?rtc=<s>|now     the real-time clock's time at boot in seconds since 1970 (default: now; in
-//                    check mode 1767225600, 2026-01-01, so it replays)
+//   ?rtc=<s>|now     the real-time clock's time at boot in seconds since 1970, to the millisecond
+//                    (default: now; in check mode 1767225600, 2026-01-01, so it replays)
 //   ?threshold=<n>   interpreted runs before a block is compiled (default 1024 for a kernel, 512 for
 //                    a ?bare= program, which is short; 1 in check mode)
 //   ?overlay=0       the disks' writes stay in memory (gone with the page) instead of going to their
-//                    OPFS overlay; no snapshots then (the default in check mode, so every run starts
-//                    from the same disk). The default (1) keeps them in OPFS, per disk
-//                    (keyed by its content: a changed image starts with a fresh overlay), so they
-//                    survive a reload. If another tab has the disk open, its writes stay in memory
-//                    (the status line says so).
+//                    OPFS overlay; no snapshots then, except in check mode (the default there, so
+//                    every run starts from the same disk), whose snapshots keep the writes. The
+//                    default (1) keeps them in OPFS, per disk (keyed by its content: a changed image
+//                    starts with a fresh overlay), so they survive a reload. If another tab has the
+//                    disk open, its writes stay in memory (the status line says so).
 //   ?resume=1|<id>   resumes the latest snapshot of this image (or snapshot <id>) instead of booting.
 //                    The page needs the same image, devices (#wisp, #share, #display), vCPUs, RAM and
 //                    engine build as when it was taken (?mem, ?smp and ?ram default to the
-//                    snapshot's); the disks go back to what they were then.
+//                    snapshot's); the disks go back to what they were then. With ?check=1 it resumes
+//                    a snapshot taken in check mode (only those), and the run goes on in lockstep;
+//                    with ?replay= too, the log of a run resumed from that snapshot.
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
@@ -119,7 +121,8 @@
 //   - the guest's clock goes on from the snapshot's time: its wall clock lags by the time between
 //     snapshot and resume (hwclock -s or NTP fixes it; the RTC reads the real time);
 //   - the disks go back to the snapshot (the writes since are discarded);
-//   - check mode has no snapshots.
+//   - check mode's snapshots also have the disks' writes (in memory there); a resumed run's input
+//     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
 //
 // Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
 // their disks, layers and writes; all the disk writes and snapshots; what no image uses) with the
@@ -251,11 +254,11 @@ async function main() {
   // #oci=...&auth=: out of the URL before anything else reads it (after the reloads above, which
   // need it still).
   const ociAuth = takeAuth();
-  if (check && resume) throw new Error('check mode has no snapshots: ?check=1 can\'t ?resume=');
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
-  if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 53 && rtc % 1 === 0)) throw new Error(`?rtc must be now or whole seconds since 1970, not ${params.get('rtc')}`);
-  // The input log to replay.
+  if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 43)) throw new Error(`?rtc must be now or seconds since 1970, not ${params.get('rtc')}`);
+  // The input log to replay, and the snapshot its run resumed (null: a run from boot).
   let replay = null;
+  let replayResumed = null;
   let replayCa = null;
   let replayOci = null;
   if (params.has('replay')) {
@@ -265,6 +268,7 @@ async function main() {
     if (!response.ok) throw new Error(`?replay=${url}: ${response.status} ${response.statusText}`);
     const log = await response.json();
     replay = decodeLog(log);
+    replayResumed = log.resumed ?? null;
     replayCa = log.fetchCa ?? null;
     replayOci = log.oci ?? null;
   }
@@ -402,9 +406,14 @@ async function main() {
   }
   let snapshot = null; // the meta.json of the snapshot to resume
   if (resume) {
+    // Check mode resumes the snapshots taken in check mode, and only those.
     const all = await listSnapshots(imageHex);
-    snapshot = resume === '1' ? all[0] : all.find((m) => m.id === resume);
-    if (!snapshot) throw new Error(resume === '1' ? 'no snapshot of this image to resume' : `no snapshot ${resume} of this image`);
+    snapshot = resume === '1' ? all.find((m) => !!m.check === check) : all.find((m) => m.id === resume);
+    if (!snapshot) throw new Error(resume === '1' ? `no snapshot of this image${check ? ' taken in check mode' : ''} to resume` : `no snapshot ${resume} of this image`);
+    if (!!snapshot.check !== check) {
+      throw new Error(check ? `snapshot ${snapshot.id} wasn't taken in check mode: it resumes without ?check=1` :
+        `snapshot ${snapshot.id} was taken in check mode: it resumes with ?check=1`);
+    }
     const adopt = (name, value, current, set) => {
       if (!params.has(name)) set(value);
       else if (String(current) !== String(value)) throw new Error(`snapshot ${snapshot.id} is of ?${name}=${value}, not ${current}`);
@@ -417,6 +426,13 @@ async function main() {
   if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
   if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
   if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
+  // A log replays the way its run started: from boot, or from the snapshot it resumed. (Not the
+  // log of the run that took the snapshot: a resumed run's JIT starts afresh, so its slices, where
+  // the inputs reach the guest, end at other instructions.)
+  if (replay && replayResumed !== (snapshot?.id ?? null)) {
+    throw new Error(replayResumed ? `the input log is of a run resumed from snapshot ${replayResumed}: it replays with ?resume=${replayResumed}` :
+      'the input log is of a run from boot: it replays without ?resume=');
+  }
   const ramPages = ramMiB * 16;
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
   // A full disk's command line is the boot entry's, unless ?append= replaces it.
@@ -515,7 +531,8 @@ async function main() {
   // Check mode: the inputs from outside as the guest got them (replay.js), and the replay's state.
   const inputLog = [];
   let inputs = null;
-  window.vmInputLog = () => encodeLog(inputLog, { ...(fetchCa ? { fetchCa } : {}), ...(pulled ? { oci: { name: pulled.name, digest: pulled.digest } } : {}) });
+  window.vmInputLog = () => encodeLog(inputLog, { ...(fetchCa ? { fetchCa } : {}), ...(pulled ? { oci: { name: pulled.name, digest: pulled.digest } } : {}),
+    ...(snapshot ? { resumed: snapshot.id } : {}) });
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
@@ -526,7 +543,6 @@ async function main() {
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
   const snapshots = { busy: false, paused: null, done: null };
   const takeSnapshot = async () => {
-    if (check) throw new Error('check mode has no snapshots');
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
     if (readies < nCpus) throw new Error('the machine is still starting');
     if (snapshots.busy) throw new Error('a snapshot is being taken');
@@ -550,7 +566,7 @@ async function main() {
         for (const w of workers) w.postMessage({ type: 'resume' });
       };
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare, search: location.search,
-        engine: engineHash, mem, smp: nCpus, ram: ramMiB,
+        engine: engineHash, mem, smp: nCpus, ram: ramMiB, ...(check ? { check: true } : {}),
         devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
         const done = await new Promise((resolve, reject) => {
@@ -567,9 +583,14 @@ async function main() {
       snapshots.busy = false;
     }
   };
-  const resumeUrl = (id) => {
+  // This page resuming snapshot `id`, in check mode if it was taken in it (`inCheck`; default: as
+  // this page runs).
+  const resumeUrl = (id, inCheck = check) => {
     const search = new URLSearchParams(location.search);
     search.set('resume', id);
+    if (inCheck) search.set('check', '1');
+    else search.delete('check');
+    search.delete('replay');
     return `${location.pathname}?${search}${location.hash}`;
   };
   const metaOf = async (id) => {
@@ -635,10 +656,10 @@ async function main() {
       const row = table.insertRow();
       row.insertCell().textContent = new Date(m.created).toLocaleString();
       row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}`;
-      row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}`;
+      row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}${m.check ? ' check' : ''}`;
       const go = document.createElement('button');
       go.textContent = 'Resume';
-      go.onclick = () => location.assign(resumeUrl(m.id));
+      go.onclick = () => location.assign(resumeUrl(m.id, m.check));
       const out = document.createElement('button');
       out.textContent = 'Export';
       out.title = 'Save it as one file, to import into another browser';
@@ -755,7 +776,7 @@ async function main() {
         break;
       case 'ready':
         readies++;
-        if (readies === nCpus && !check) document.getElementById('snap').disabled = false;
+        if (readies === nCpus) document.getElementById('snap').disabled = false;
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);

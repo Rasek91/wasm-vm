@@ -10,6 +10,7 @@ import { MemoryStore, Overlay } from '../../web/disk.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { ChunksCheck, ExportWriter, MAGIC, RECORD_BYTES, Sha256, TABLE_ENTRY, blocksOf, chunkHead, chunksHead, decodeTable, deflate, encodeTable,
   inflate, piecesBytes, readChunks, readExport } from '../../web/pack.js';
+import { chunksInto, encodeOverlay } from '../../web/snapshot.js';
 
 const concat = (pieces) => {
   const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
@@ -316,6 +317,35 @@ function encodeExportV1(meta, parts) {
   assert.deepEqual(out, new Uint8Array(512).fill(0xaa));
   assert.equal(again.has(5), false);
   assert.equal(again.writable(1), false, 'an imported chunk is frozen');
+}
+
+// Check mode's disks keep their writes in memory: a snapshot keeps the chunks of the frozen index
+// (later writes copy theirs to new slots and don't change it), and a resume puts them into a fresh
+// overlay in memory, which reads what the disk had at the snapshot.
+{
+  const o = new Overlay(new MemoryStore(), 512, 8);
+  o.put(1, new Uint8Array(512).fill(0x11));
+  o.put(6, null);
+  o.write(6, 0, new Uint8Array(100).fill(0x66));
+  const frozen = o.freeze();
+  o.put(1, new Uint8Array(512).fill(0x99));
+  o.put(3, new Uint8Array(512).fill(0x33));
+  const raw = concat(await encodeOverlay(o, frozen));
+  const readOf = (bytes) => async (from, n) => bytes.slice(from, from + n);
+  const listed = [];
+  for await (const c of readChunks(readOf(raw), raw.length, 2, 512, 8)) listed.push(c.index);
+  assert.deepEqual(listed, [1, 6]);
+  const fresh = new Overlay(new MemoryStore(), 512, 8);
+  fresh.adopt(await chunksInto(readOf(raw), raw.length, 2, fresh, 'disk 0'));
+  const out = new Uint8Array(512);
+  fresh.read(1, 0, out);
+  assert.deepEqual(out, new Uint8Array(512).fill(0x11));
+  fresh.read(6, 0, out);
+  assert.deepEqual(out, Uint8Array.from({ length: 512 }, (_, i) => (i < 100 ? 0x66 : 0)));
+  assert.equal(fresh.has(3), false);
+  assert.deepEqual([fresh.has(0), fresh.has(2), fresh.has(7)], [false, false, false]);
+  assert.equal(fresh.writable(1), false, 'its chunks are frozen: a write copies them');
+  await assert.rejects(chunksInto(readOf(raw), raw.length - 1, 2, new Overlay(new MemoryStore(), 512, 8), 'disk 0'), /disk 0's chunks are damaged/);
 }
 
 console.log('snapshot.mjs: all passed');

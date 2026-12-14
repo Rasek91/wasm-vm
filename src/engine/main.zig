@@ -89,8 +89,9 @@ pub const Status = enum(u32) {
     /// `vm_gpu_attach`, `vm_gpu_resize`: a display mode out of range; `vm_input_attach`: no such
     /// kind of input device.
     bad_device,
-    /// `vm_snapshot_save`, `vm_snapshot_load`: check mode has no snapshots.
-    snapshot_check,
+    /// `vm_snapshot_save` in check mode: the reference interpreter's registers or RAM differ from
+    /// the vCPU's (`vm_snapshot_text` says where).
+    snapshot_diverged,
     /// `vm_snapshot_save`: the shared directory's host is carrying out a request (save once it's
     /// done).
     snapshot_busy,
@@ -521,26 +522,32 @@ pub const Vm = struct {
         return sent;
     }
 
-    pub const SnapshotError = snap.Error || error{ CheckMode, Busy };
+    pub const SnapshotError = snap.Error || error{ Diverged, Busy };
 
     /// Saves the machine into `buf` (vm/snapshot.zig `save`), with the image id `image` and the
-    /// page's clock `now_ms`. No vCPU may run meanwhile. Not in check mode, and not while the
-    /// shared directory's host has a request.
-    pub fn snapshot(vm: *Vm, image_id: [32]u8, now_ms: f64, buf: []u8) SnapshotError!snap.Saved {
-        if (vm.check != null) return error.CheckMode;
+    /// page's clock `now_ms`. No vCPU may run meanwhile. Not while the shared directory's host has
+    /// a request, nor in check mode while the host owes the guest a reply (the run takes them at
+    /// fixed points). In check mode the reference machine isn't saved: it must be the same as the
+    /// vCPU's machine here (its registers and all of RAM are compared first: `why` says what differs
+    /// otherwise), and a load makes it a copy again (`restored`).
+    pub fn snapshot(vm: *Vm, image_id: [32]u8, now_ms: f64, buf: []u8, why: *std.Io.Writer) SnapshotError!snap.Saved {
         if (vm.share) |h| if (h.current != null) return error.Busy;
+        if (vm.check) |c| {
+            if (vm.hostOwes()) return error.Busy;
+            if (!c.verify(&vm.machine, vm.cpuState(0))) {
+                why.writeAll(c.text()) catch {};
+                return error.Diverged;
+            }
+        }
         var states: [smp.max_cpus]*state.State = undefined;
         for (vm.cpus[0..vm.n_cpus], states[0..vm.n_cpus]) |c, *st| st.* = &c.slot.state;
         return snap.save(&vm.machine, vm.parts(&states), comptime pack(build_options.version), image_id, now_ms, buf);
     }
 
-    pub const RestoreError = snap.LoadError || error{CheckMode};
-
     /// Loads a snapshot's header and sections (`bytes`) into the machine, which is set up like the
     /// one it was taken of (its devices attached, nothing booted, no vCPU run). Returns the extents
     /// the snapshot's data goes to (in `out`); once it's there, `restored`.
-    pub fn restore(vm: *Vm, image_id: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) RestoreError![]const snap.Extent {
-        if (vm.check != null) return error.CheckMode;
+    pub fn restore(vm: *Vm, image_id: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) snap.LoadError![]const snap.Extent {
         var states: [smp.max_cpus]*state.State = undefined;
         for (vm.cpus[0..vm.n_cpus], states[0..vm.n_cpus]) |c, *st| st.* = &c.slot.state;
         return snap.load(&vm.machine, vm.parts(&states), comptime pack(build_options.version), image_id, bytes, out, why);
@@ -551,7 +558,9 @@ pub const Vm = struct {
     }
 
     /// After a snapshot's data is in place: no translations (block caches, TLBs, code map), the
-    /// timers' lines and deadlines from their state, and every vCPU looks at its mailbox.
+    /// timers' lines and deadlines from their state, and every vCPU looks at its mailbox. In check
+    /// mode the reference machine starts over as a copy of the vCPU's (as it was when the snapshot
+    /// was taken: `snapshot` checked).
     pub fn restored(vm: *Vm) void {
         @memset(vm.machine.code.pages, 0);
         for (vm.cpus[0..vm.n_cpus]) |c| {
@@ -566,6 +575,7 @@ pub const Vm = struct {
             vm.machine.gic.update();
         }
         for (vm.machine.cpus[0..vm.n_cpus]) |*mb| mb.kick(smp.event_irq, true);
+        if (vm.check) |c| c.reset(&vm.machine, vm.cpuState(0));
     }
 
     /// Takes the PL011 output since the last call (of any vCPU) into vCPU `cpu`'s buffer. Valid
@@ -1411,11 +1421,14 @@ export fn vm_snapshot_capacity() u32 {
 /// Saves the machine, between run slices of every vCPU, with the page's clock at `now_ms` and the
 /// 32-byte image id at `vm_boot_buffer`. Returns a `Status`. On success the snapshot buffer holds
 /// its first `vm_snapshot_len` bytes, and `vm_snapshot_extents` says where the rest is (the
-/// snapshot's data, from the header's data offset on).
+/// snapshot's data, from the header's data offset on). In check mode `snapshot_diverged` comes with
+/// the difference in `vm_snapshot_text`.
 export fn vm_snapshot_save(now_ms: f64) u32 {
     snapshot_extents = &.{};
-    const saved = instance.snapshot(boot_buffer[0..32].*, now_ms, &snapshot_buffer) catch |err| return @intFromEnum(switch (err) {
-        error.CheckMode => Status.snapshot_check,
+    var why: std.Io.Writer = .fixed(&snapshot_text);
+    defer snapshot_text_len = why.end;
+    const saved = instance.snapshot(boot_buffer[0..32].*, now_ms, &snapshot_buffer, &why) catch |err| return @intFromEnum(switch (err) {
+        error.Diverged => Status.snapshot_diverged,
         error.Busy => Status.snapshot_busy,
         error.NoSpace, error.Corrupt => Status.snapshot_too_large,
     });
@@ -1449,7 +1462,6 @@ export fn vm_snapshot_load(len: u32) u32 {
     const n = @min(len, snapshot_buffer.len);
     const out = snapshot_buffer[std.mem.alignForward(usize, n, 16)..];
     snapshot_extents = instance.restore(boot_buffer[0..32].*, snapshot_buffer[0..n], out, &why) catch |err| return @intFromEnum(switch (err) {
-        error.CheckMode => Status.snapshot_check,
         error.Mismatch => Status.snapshot_mismatch,
         error.NoSpace, error.Corrupt => Status.snapshot_corrupt,
     });
@@ -1469,12 +1481,13 @@ export fn vm_snapshot_text_len() u32 {
     return @intCast(snapshot_text_len);
 }
 
-/// Sets the real-time clock (PL031): the host's time in seconds since the epoch when the
-/// counter was zero (for the page, its time origin), on both machines in check mode.
+/// Sets the real-time clock (PL031): the host's time in seconds since the epoch (with a fraction,
+/// to the millisecond) when the counter was zero (for the page, its time origin), on both machines
+/// in check mode.
 export fn vm_set_rtc(epoch_seconds: f64) void {
-    const epoch: u64 = @intFromFloat(@max(epoch_seconds, 0));
-    instance.machine.rtc.epoch = epoch;
-    if (instance.check) |c| c.machine.rtc.epoch = epoch;
+    const epoch_ms: u64 = @intFromFloat(@round(@max(epoch_seconds, 0) * 1000));
+    instance.machine.rtc.epoch_ms = epoch_ms;
+    if (instance.check) |c| c.machine.rtc.epoch_ms = epoch_ms;
 }
 
 /// Where JS puts terminal input for `vm_uart_input`.
@@ -1858,7 +1871,9 @@ test "Vm snapshot: a program waiting for input resumes on a new machine" {
     const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
     defer gpa.free(buf);
     const id: [32]u8 = @splat(7);
-    const saved = try a.vm.snapshot(id, 5, buf);
+    var why_buf: [256]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+    const saved = try a.vm.snapshot(id, 5, buf, &why);
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(gpa);
     for (saved.extents) |e| {
@@ -1870,8 +1885,6 @@ test "Vm snapshot: a program waiting for input resumes on a new machine" {
 
     const b = try TestVm.create(gpa, 1 << 20, 1);
     defer b.destroy(gpa);
-    var why_buf: [256]u8 = undefined;
-    var why: std.Io.Writer = .fixed(&why_buf);
     // Another image's snapshot isn't taken.
     try std.testing.expectError(error.Mismatch, b.vm.restore(@splat(8), bytes, buf, &why));
     const extents = try b.vm.restore(id, bytes, buf, &why);
@@ -2047,4 +2060,143 @@ test "check mode: the network stack runs on the guest's clock" {
     t.cpuState(0).timer.base = 42 * timer.frequency / 1000;
     t.netPoll(999_999);
     try std.testing.expectEqual(42, h.stack.now);
+}
+
+/// A snapshot of a test's machine: its header and sections, and its data.
+const TestSnapshot = struct {
+    head: []u8,
+    data: []u8,
+
+    fn take(gpa: std.mem.Allocator, vm: *Vm, buf: []u8, why: *std.Io.Writer) !TestSnapshot {
+        const saved = try vm.snapshot(@splat(7), 0, buf, why);
+        var data: std.ArrayList(u8) = .empty;
+        errdefer data.deinit(gpa);
+        for (saved.extents) |e| {
+            const p: [*]const u8 = @ptrFromInt(@as(usize, @intFromFloat(e.addr)));
+            try data.appendSlice(gpa, p[0..@intFromFloat(e.len)]);
+        }
+        const head = try gpa.dupe(u8, buf[0..saved.len]);
+        return .{ .head = head, .data = try data.toOwnedSlice(gpa) };
+    }
+
+    fn load(s: TestSnapshot, vm: *Vm, buf: []u8) !void {
+        var why_buf: [256]u8 = undefined;
+        var why: std.Io.Writer = .fixed(&why_buf);
+        const extents = try vm.restore(@splat(7), s.head, buf, &why);
+        var at: usize = 0;
+        for (extents) |e| {
+            const p: [*]u8 = @ptrFromInt(@as(usize, @intFromFloat(e.addr)));
+            const len: usize = @intFromFloat(e.len);
+            @memcpy(p[0..len], s.data[at..][0..len]);
+            at += len;
+        }
+        vm.restored();
+    }
+
+    fn free(s: TestSnapshot, gpa: std.mem.Allocator) void {
+        gpa.free(s.head);
+        gpa.free(s.data);
+    }
+};
+
+test "check mode snapshot: the run goes on in lockstep on a new machine, the same as it would have" {
+    // The timer test (its interrupts from the virtual clock, WFIs) in slices, snapshotted after a
+    // slice that ran out of budget and after one that waited for an interrupt: each resumed run
+    // agrees with its reference and ends exactly as the original, at the same instruction.
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
+    defer gpa.free(buf);
+    for ([_]std.meta.Tag(machine.Stop){ .budget, .idle }) |at| {
+        const a = try TestVm.create(gpa, 1 << 20, 1);
+        defer a.destroy(gpa);
+        const ca = try a.checkMode(gpa);
+        defer a.destroyCheck(gpa, ca);
+        try a.vm.loadElf(@embedFile("timer.elf"));
+        var why_buf: [512]u8 = undefined;
+        var why: std.Io.Writer = .fixed(&why_buf);
+        var snapshot: ?TestSnapshot = null;
+        defer if (snapshot) |s| s.free(gpa);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var after: usize = 0; // where the output after the snapshot starts
+        var slices: u32 = 0;
+        const end = while (true) : (slices += 1) {
+            const stop = a.vm.run(0, 5000, 0);
+            try out.appendSlice(gpa, a.vm.takeUart(0));
+            // With a timer armed, so that skipping ahead to it would show.
+            const armed = timer.ticksToNext(a.vm.cpuState(0)) != null;
+            if (snapshot == null and slices > 2 and armed and std.meta.activeTag(stop) == at) {
+                snapshot = try TestSnapshot.take(gpa, a.vm, buf, &why);
+                after = out.items.len;
+            }
+            if (stop != .budget and stop != .idle) break stop;
+        };
+        try std.testing.expectEqual(machine.Stop.self_loop, end);
+        try std.testing.expect(snapshot != null);
+        try std.testing.expectEqualStrings("", ca.text());
+        try std.testing.expect(std.mem.endsWith(u8, out.items, "timer ok\n"));
+
+        const b = try TestVm.create(gpa, 1 << 20, 1);
+        defer b.destroy(gpa);
+        const cb = try b.checkMode(gpa);
+        defer b.destroyCheck(gpa, cb);
+        try snapshot.?.load(b.vm, buf);
+        var resumed: std.ArrayList(u8) = .empty;
+        defer resumed.deinit(gpa);
+        const stop = while (true) {
+            const stop = b.vm.run(0, 5000, 0);
+            try resumed.appendSlice(gpa, b.vm.takeUart(0));
+            if (stop != .budget and stop != .idle) break stop;
+        };
+        try std.testing.expectEqual(machine.Stop.self_loop, stop);
+        try std.testing.expectEqualStrings("", cb.text());
+        try std.testing.expectEqualStrings(out.items[after..], resumed.items);
+        try std.testing.expectEqual(a.vm.cpuState(0).insns, b.vm.cpuState(0).insns);
+        try std.testing.expectEqual(timer.count(a.vm.cpuState(0)), timer.count(b.vm.cpuState(0)));
+    }
+}
+
+test "check mode snapshot: refused while the reference differs, or the host owes a reply" {
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
+    defer gpa.free(buf);
+    const tv = try TestVm.create(gpa, 1 << 20, 1);
+    defer tv.destroy(gpa);
+    const t = tv.vm;
+    const c = try tv.checkMode(gpa);
+    defer tv.destroyCheck(gpa, c);
+    try std.testing.expectEqual(0, t.attachDisk(2048, false));
+    try t.loadElf(@embedFile("uart.elf"));
+    try std.testing.expectEqual(machine.Stop.idle, t.run(0, 10_000_000, 0));
+    try std.testing.expectEqualStrings("uart ready\n", t.takeUart(0));
+    var why_buf: [512]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+
+    // A byte of RAM the reference doesn't have: the snapshot says where.
+    tv.ram[0x8000] ^= 1;
+    try std.testing.expectError(error.Diverged, t.snapshot(@splat(7), 0, buf, &why));
+    try std.testing.expect(std.mem.startsWith(u8, why.buffered(), "RAM at 0x40008000"));
+    tv.ram[0x8000] ^= 1;
+    why.end = 0;
+    _ = try t.snapshot(@splat(7), 0, buf, &why);
+
+    // A disk request the host hasn't answered.
+    const q: TestQueue = .{ .ram = tv.ram, .table = 0x80000 };
+    const b = &t.machine.blks[0];
+    q.setUp(&b.transport.regs.queues[0]);
+    b.transport.regs.status = 0xf;
+    std.mem.writeInt(u32, tv.ram[0x90000..][0..4], blk.t_in, .little);
+    std.mem.writeInt(u64, tv.ram[0x90008..][0..8], 0, .little);
+    q.desc(0, 0x90000, 16, 1, 1);
+    q.desc(1, 0x90200, 512, 1 | 2, 2);
+    q.desc(2, 0x90800, 1, 2, 0);
+    q.offer(0);
+    try std.testing.expect(t.machine.bus.write(machine.virtio_base + 0x050, .b32, 0, 0));
+    c.reset(&t.machine, t.cpuState(0));
+    try std.testing.expectEqual(1, t.blkWaiting(0));
+    try std.testing.expectError(error.Busy, t.snapshot(@splat(7), 0, buf, &why));
+    const id = t.blkTake(0).?.id;
+    try std.testing.expectError(error.Busy, t.snapshot(@splat(7), 0, buf, &why));
+    t.blkComplete(0, id, blk.s_ok);
+    _ = try t.snapshot(@splat(7), 0, buf, &why);
 }
