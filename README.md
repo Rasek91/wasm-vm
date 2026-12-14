@@ -417,8 +417,12 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     bundle elsewhere and link to it (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,
     `/var/lib/ca-certificates/ca-bundle.pem`, `/etc/ca-certificates/extracted/tls-ca-bundle.pem`):
     `/init` adds the CA to that file (never through a link) for the boot, and `update-ca-trust`
-    rewrites it without the CA (fetch-ca.sh, below, puts it among the anchors so it stays). Images
-    built before this need rebuilding with `wasm-vm image` for the new `/init`. A root mounted
+    rewrites it without the CA (fetch-ca.sh, below, puts it among the anchors so it stays). On
+    its own that covers the programs that read the bundle file (curl, wget), not the ones that
+    look a CA up in the hashed directory (OpenSSL's default paths on Fedora 45, so Python's
+    `ssl`) or in p11-kit's anchors (GnuTLS on Fedora): a root without cloud-init can run
+    fetch-ca.sh at boot itself (a oneshot systemd unit before `network-online.target`) for all
+    of them. Images built before this need rebuilding with `wasm-vm image` for the new `/init`. A root mounted
     read-only isn't changed (the console says so).
   - Full disk images with cloud-init (`wasm-vm image --disk --cidata <dir>`): the `vendor-data`
     the CLI adds runs [src/cli/fetch-ca.sh](src/cli/fetch-ca.sh) at every boot (cloud-init's
