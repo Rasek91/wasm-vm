@@ -15,8 +15,10 @@
 // Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (snapshot.js DISKS) unless the
 // page says not to or OPFS is busy (another tab has the disk), then in memory. Snapshots: the page
 // pauses every worker between slices ('pause', each answers 'paused'), has vCPU 0's save the machine
-// ('snapshot': snapshot.js saveSnapshot, its data compressed by a pool of workers this one starts,
-// snapshot.js Pool), then lets them go on ('resume'). A page resuming a snapshot gives vCPU 0's
+// ('snapshot': snapshot.js saveSnapshot, its data copied aside and compressed by a pool of workers
+// this one starts, snapshot.js Pool), and lets them go on ('resume') once vCPU 0's says the state is
+// saved ('snapshot-saved'), while the copies are still being compressed ('snapshot-done' when the
+// snapshot is written). A page resuming a snapshot gives vCPU 0's
 // worker `resume` (its meta.json): it sets the machine up as usual, then loads the snapshot instead
 // of booting (decompressed by the pool).
 //
@@ -207,7 +209,8 @@ async function snapshot(meta) {
   for (let tries = 0; ; tries++) {
     while (share?.pending) await share.pending;
     try {
-      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta, pool: getPool });
+      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta, pool: getPool,
+        saved: () => postMessage({ type: 'snapshot-saved' }) });
     } catch (e) {
       if (!/snapshot_busy/.test(e.message) || tries > 100) {
         // The pool may be stuck halfway: the next snapshot starts another.
