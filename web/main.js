@@ -104,7 +104,9 @@
 //
 // Snapshots (snapshot.js): the "Snapshot" button (window.vmSnapshot.take()) pauses every vCPU
 // between slices and saves the machine (CPU state, the RAM that isn't zeros, compressed, every
-// device) and the disks' overlay indexes to OPFS; "Snapshots" lists them, to resume, export or
+// device) and the disks' overlay indexes to OPFS: the vCPUs go on once the RAM is copied aside,
+// while it's compressed and written (vmSnapshot.take() resolves then, `pausedMs` saying how long
+// they were paused); "Snapshots" lists them, to resume, export or
 // delete (vmSnapshot.list(), .exportBlob(id), .download(id), .remove(id)). An export is one file
 // (pack.js) with the disks' chunks the snapshot needs; "Import" (or dropping the file on the page,
 // or ?import=<url>; vmSnapshot.import(blob)) brings it into another browser's page of the same image
@@ -538,18 +540,28 @@ async function main() {
         for (const w of workers) w.postMessage({ type: 'pause' });
       });
       const pauseMs = performance.now() - t0;
+      // The vCPUs go on once the state is saved (its data copied aside), before it's all written.
+      let pausedMs = null;
+      const release = () => {
+        if (pausedMs !== null) return;
+        pausedMs = performance.now() - t0;
+        for (const w of workers) w.postMessage({ type: 'resume' });
+      };
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB,
         devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
-      const done = await new Promise((resolve, reject) => {
-        snapshots.done = { resolve, reject };
-        workers[0].postMessage({ type: 'snapshot', meta });
-      });
-      return { ...done, pauseMs, ms: performance.now() - t0 };
+      try {
+        const done = await new Promise((resolve, reject) => {
+          snapshots.done = { resolve, reject, saved: release };
+          workers[0].postMessage({ type: 'snapshot', meta });
+        });
+        return { ...done, pauseMs, pausedMs, ms: performance.now() - t0 };
+      } finally {
+        release();
+      }
     } finally {
       snapshots.paused = null;
       snapshots.done = null;
-      for (const w of workers) w.postMessage({ type: 'resume' });
       snapshots.busy = false;
     }
   };
@@ -698,6 +710,9 @@ async function main() {
         break;
       case 'paused':
         snapshots.paused?.(data.cpu);
+        break;
+      case 'snapshot-saved':
+        snapshots.done?.saved();
         break;
       case 'snapshot-done':
         snapshots.done?.resolve(data.meta);

@@ -19,11 +19,13 @@
 // display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true } until its chunks are in the overlay), nowMs (the page's clock then), bytes (the machine
 // file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
-// pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs, openMs, imported:
+// pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for it),
+// engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs, workers, imported:
 // { name, at } (an import) }.
 //
 // Compressing and decompressing the data is spread over a pool of workers (Pool, pack-worker.js)
-// that read and write the shared memory themselves.
+// that read and write the shared memory themselves. Taking a snapshot, they first copy the data
+// aside (up to copyBudget()), so the vCPUs go on while it's compressed and written.
 //
 // The engine checks the rest (vm/snapshot.zig Header): the image id, its own version and layout,
 // the memory model, the vCPUs, the RAM and the devices in their slots.
@@ -180,6 +182,85 @@ export class Pool {
     }
   }
 
+  // Copies `blocks` (indexes into `all`, pack.js blocksOf) aside, spread over the workers, blocked
+  // until they're all copied (the vCPUs are paused meanwhile). `pack` compresses them afterwards.
+  copyBlocking(all, blocks) {
+    const shares = this.workers.map(() => []);
+    blocks.forEach((b, k) => shares[k % shares.length].push({ block: b, pieces: all[b] }));
+    const busy = [];
+    for (const [k, w] of this.workers.entries()) {
+      if (shares[k].length === 0) continue;
+      w.block = -1;
+      Atomics.store(w.control, 0, P.BUSY);
+      w.worker.postMessage({ type: 'copy', jobs: shares[k] });
+      busy.push(w);
+    }
+    let since = performance.now();
+    while (busy.length > 0) {
+      const seq = Atomics.load(this.signal, 0);
+      let any = false;
+      for (let k = busy.length - 1; k >= 0; k--) {
+        const state = Atomics.load(busy[k].control, 0);
+        if (state !== P.DONE && state !== P.FAILED) continue;
+        if (state === P.FAILED) throw new Error('copying the snapshot\'s data aside failed');
+        Atomics.store(busy[k].control, 0, P.IDLE);
+        busy.splice(k, 1);
+        any = true;
+      }
+      if (any) {
+        since = performance.now();
+      } else if (busy.length > 0) {
+        Atomics.wait(this.signal, 0, seq, 1000);
+        if (performance.now() - since > STALL_MS) throw new Error('copying the snapshot stalled');
+      }
+    }
+  }
+
+  // Compresses the blocks `copyBlocking` copied aside (`count` of them), the vCPUs going on
+  // meanwhile: put(b, bytes) for each block as it's done, in any order. A failure leaves the pool
+  // unusable (terminate it).
+  pack(count, put) {
+    return new Promise((resolve, reject) => {
+      let done = 0;
+      let failed = false;
+      let timer = null;
+      const fail = (e) => {
+        if (failed) return;
+        failed = true;
+        clearTimeout(timer);
+        for (const w of this.workers) w.worker.postMessage({ type: 'drop' });
+        reject(e);
+      };
+      const watch = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => fail(new Error('compressing the snapshot stalled')), STALL_MS);
+      };
+      if (count === 0) return resolve();
+      for (const w of this.workers) {
+        w.worker.onmessage = ({ data }) => {
+          if (data.type !== 'packed' || failed) return;
+          if (data.error) return fail(new Error(`compressing block ${data.block} failed: ${data.error}`));
+          try {
+            put(data.block, data.bytes);
+          } catch (e) {
+            return fail(e);
+          }
+          if (++done === count) {
+            clearTimeout(timer);
+            resolve();
+          } else {
+            watch();
+          }
+          return undefined;
+        };
+        w.worker.onerror = (e) => fail(new Error(`a snapshot worker: ${e.message}`));
+        w.worker.postMessage({ type: 'pack' });
+      }
+      watch();
+      return undefined;
+    });
+  }
+
   // Decompresses `count` blocks into the memory: job(b) gives block b's { pieces, data (its
   // compressed bytes, a Uint8Array of its own: handed over), what }. Two blocks in flight per worker.
   inflate(count, job) {
@@ -223,37 +304,45 @@ export class Pool {
 
 // vCPU 0's worker, every vCPU paused between slices: saves the machine as snapshot `meta.id` with
 // the disks' overlays (disk.js Disk, persistent ones) frozen, its data compressed by `pool()`'s
-// workers (a promise of a Pool). Returns meta, with the sizes and times.
-export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool: getPool }) {
+// workers (a promise of a Pool). The data is copied aside (up to copyBudget() bytes; the rest is
+// compressed right away), then `saved()` says the vCPUs may go on while the copies are compressed
+// and written. Returns meta, with the sizes and times, once it's all written.
+export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool: getPool, saved: release = () => {} }) {
   const t0 = performance.now();
   await pack();
   const names = ['machine', ...disks.map((_, k) => `disk${k}`), 'meta.json'];
   const files = await SyncFiles.open(`${SNAPSHOTS}/${meta.id}`, names);
+  let pool = null;
+  let copies = false;
   try {
     const tPool = performance.now();
-    const pool = await getPool();
+    pool = await getPool();
     const t1 = performance.now();
-    // From here on synchronous: nothing else runs in this worker until it's all written (the pool's
-    // workers compress meanwhile, this one waits for them blocked).
+    // From here until release() synchronous: nothing else runs in this worker (the pool's workers
+    // copy and compress meanwhile, this one waits for them blocked).
     const nowMs = now();
-    const saved = vm.snapshotSave(imageId, nowMs);
-    if (saved.status !== 'ok') throw new Error(`the engine: ${saved.status}`);
-    const head = new DataView(saved.head.buffer, saved.head.byteOffset, HEADER);
+    const state = vm.snapshotSave(imageId, nowMs);
+    if (state.status !== 'ok') throw new Error(`the engine: ${state.status}`);
+    const head = new DataView(state.head.buffer, state.head.byteOffset, HEADER);
     const dataOffset = head.getFloat64(32, true);
+    const tEngine = performance.now();
     files.truncate('machine', 0);
-    files.write('machine', 0, saved.head);
-    const blocks = P.blocksOf(saved.extents);
+    files.write('machine', 0, state.head);
+    const blocks = P.blocksOf(state.extents);
     const table = new Array(blocks.length);
     let at = dataOffset;
-    pool.deflateBlocking(blocks, (b, bytes) => {
+    const put = (b, bytes) => {
       files.write('machine', at, bytes);
       table[b] = { at, size: bytes.length, length: P.piecesBytes(blocks[b]) };
       at += bytes.length;
-    });
-    const tableOffset = at;
-    files.write('machine', at, P.encodeTable(table));
-    at += table.length * P.TABLE_ENTRY;
-    const dataBytes = saved.extents.reduce((n, [, len]) => n + len, 0);
+    };
+    // The first blocks up to the budget copied aside, the rest compressed now.
+    const budget = Math.floor(copyBudget() / P.BLOCK_BYTES);
+    const aside = [...blocks.keys()].slice(0, budget);
+    copies = aside.length > 0;
+    pool.copyBlocking(blocks, aside);
+    const tCopy = performance.now();
+    pool.deflateBlocking(blocks.slice(aside.length), (b, bytes) => put(aside.length + b, bytes));
     const diskMeta = disks.map((d, k) => {
       const slots = d.overlay.freeze();
       files.truncate(`disk${k}`, 0);
@@ -262,20 +351,40 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
       return { id: d.id, instance: d.overlay.instance };
     });
     files.flush();
+    const t2 = performance.now();
+    release();
+    // The vCPUs go on: the copies compressed and written as they come.
+    await pool.pack(aside.length, put);
+    copies = false;
+    const tableOffset = at;
+    files.write('machine', at, P.encodeTable(table));
+    at += table.length * P.TABLE_ENTRY;
+    const dataBytes = state.extents.reduce((n, [, len]) => n + len, 0);
+    files.flush();
     const done = { ...meta, nowMs, disks: diskMeta, bytes: at, rawBytes: dataOffset + dataBytes, dataBytes,
-      pack: { format: P.FORMAT, blockBytes: P.BLOCK_BYTES, blocks: blocks.length, tableOffset }, saveMs: performance.now() - t1, openMs: tPool - t0,
-      poolMs: t1 - tPool, workers: pool.workers.length };
+      pack: { format: P.FORMAT, blockBytes: P.BLOCK_BYTES, blocks: blocks.length, tableOffset }, saveMs: t2 - t1, engineMs: tEngine - t1, copyMs: tCopy - tEngine,
+      copiedBytes: aside.reduce((n, b) => n + P.piecesBytes(blocks[b]), 0), packMs: performance.now() - t2, openMs: tPool - t0, poolMs: t1 - tPool,
+      workers: pool.workers.length };
     files.truncate('meta.json', 0);
     files.write('meta.json', 0, new TextEncoder().encode(JSON.stringify(done)));
     files.flush();
     return done;
   } catch (e) {
+    if (copies) for (const w of pool.workers) w.worker.postMessage({ type: 'drop' });
     files.close();
     await removeSnapshot(meta.id).catch(() => {});
     throw e;
   } finally {
     files.close();
   }
+}
+
+// How much of a snapshot's data may be copied aside while it's compressed (the rest is compressed
+// with the vCPUs paused): an eighth of the device's memory as the browser tells it (at most 8 GB),
+// so 1 GiB at most.
+export function copyBudget() {
+  const gb = Number(globalThis.navigator?.deviceMemory) || 4;
+  return Math.min(gb, 8) * (128 << 20);
 }
 
 // vCPU 0's worker, the machine set up (devices attached) but not booted: loads snapshot `meta`
