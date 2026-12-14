@@ -33,7 +33,16 @@ image layout in zig-out/oci/alpine) and puts it into the site's static OCI regis
 (build/static-registry.sh, below), and checks GitHub Pages' limits: every file under 100 MB and
 the site under 1 GB (it is about 84 MB, 840 files). The demo image is reproducible: the same
 APKINDEX (the branch's packages at the time) gives the same image, byte for byte, on any machine
-(times are clamped to the newest package's build time).
+(times are clamped to the newest package's build time). The image keeps the index it was built
+from, `image/APKINDEX.tar.gz`, and `image/SOURCES.txt` has its sha256 and version (e.g.
+`v3.24.4-272-g271f7eddc5f`). To build an older demo again exactly (the site's, or one pulled
+from ghcr.io, below), give build/demo-image.sh (or build/site.sh) its index, with the commit of
+wasm-vm it was built with:
+```sh
+ALPINE_INDEX=<image dir>/APKINDEX.tar.gz build/demo-image.sh <out dir> [work dir]
+```
+Its packages come from the work dir if they are there (`apk/`), else from the mirror, which keeps
+only the branch's latest versions: a package that has since been updated is gone from it.
 
 Tests:
 ```sh
@@ -704,6 +713,7 @@ On a platform (each builds the image from this repository's `build/Dockerfile.wi
   its minirootfs, its packages and their dependencies and its linux-virt kernel, unmodified but for
   a few configuration files. Each package is under its own licence (the Linux kernel, busybox and
   others under the GPL, the rest under MIT, BSD, Apache and other licences). The image's
-  `SOURCES.txt` lists every file it was made of with its sha256 and licence; their sources are in
+  `SOURCES.txt` lists every file it was made of with its sha256 and licence (and the package
+  index, `APKINDEX.tar.gz` next to it); their sources are in
   [aports](https://gitlab.alpinelinux.org/alpine/aports) (branch 3.24-stable) and at
   https://distfiles.alpinelinux.org. The demo is not made or endorsed by the Alpine Linux project.
