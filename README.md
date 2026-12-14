@@ -420,8 +420,10 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   - Pings: the guest's are answered by the page, and the server's by the browser (they don't reach
     the guest).
   - Close codes: the browser can only send 1000 and 3000-4999, so the guest's other codes (1001,
-    1002...) reach the server as 1000 (the reason goes along). A server connection that breaks
-    without a close (1006) breaks the guest's connection too.
+    1002...) reach the server as 1000 (the reason goes along). The browser drops what the server
+    sends once the page has closed the WebSocket, so the guest's close goes out 250 ms after its
+    last message has (an answer to it that arrives meanwhile still reaches the guest). A server
+    connection that breaks without a close (1006) breaks the guest's connection too.
   - The server's messages go to the guest only as fast as it takes them (at most 1 MiB on its way;
     the rest waits in the page, since a WebSocket of a page can't slow the server down); the
     guest's go out as they come.

@@ -30,6 +30,7 @@
 
 const WINDOW = 1 << 20; // bytes of a response on their way to the engine before fetch() waits
 const READ_MAX = 256 << 10;
+const CLOSE_GRACE_MS = 250; // a guest's WebSocket close waits this long for the server's last messages
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -338,10 +339,22 @@ export class FetchBackend {
       if (opcode === 1) ws.send(dec.decode(bytes));
       else if (opcode === 2) ws.send(bytes);
       else if (opcode === 8) {
-        if (bytes.length < 2) return ws.close();
         // The browser may only send 1000 and 3000-4999.
-        const code = (bytes[0] << 8) | bytes[1];
-        ws.close(code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, dec.decode(bytes.subarray(2)));
+        const code = bytes.length < 2 ? undefined : (bytes[0] << 8) | bytes[1];
+        const args = code === undefined ? [] : [code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, dec.decode(bytes.subarray(2))];
+        // Once close() is called the browser drops the messages that still arrive, e.g. the answer
+        // to a message the guest sent just before its close: the close waits until the guest's
+        // messages are out and then CLOSE_GRACE_MS more (the guest gets what arrives meanwhile).
+        const later = () => {
+          if (ws.readyState !== 1) return;
+          if (ws.bufferedAmount > 0) return setTimeout(later, 10);
+          setTimeout(() => {
+            try {
+              ws.close(...args);
+            } catch {}
+          }, CLOSE_GRACE_MS);
+        };
+        later();
       }
     } catch (e) {
       console.warn(`fetch network: WebSocket ${ws.url}: ${e.message}`);

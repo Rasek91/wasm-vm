@@ -451,11 +451,12 @@ class FakeWebSocket {
 
   constructor(url, protocols) {
     if (protocols.includes('bad token')) throw new DOMException('bad protocol', 'SyntaxError');
-    Object.assign(this, { url, protocols, sent: [], closed: null, protocol: '', binaryType: 'blob' });
+    Object.assign(this, { url, protocols, sent: [], closed: null, protocol: '', binaryType: 'blob', readyState: 0, bufferedAmount: 0 });
     FakeWebSocket.all.push(this);
     setTimeout(() => {
       if (url.includes('down.test')) return this.onclose?.({ code: 1006, reason: '' });
       this.protocol = protocols.find((p) => p === 'v2') ?? '';
+      this.readyState = 1;
       this.onopen?.();
     }, 1);
   }
@@ -531,8 +532,14 @@ test('WebSockets: the 101 once open, messages and close both ways, a failed open
   assert.equal(got[0][1].toString(), 'hi there');
   assert.ok(got[1][1].equals(Buffer.from(large)));
   e.streams.set(1, []);
-  // The guest closes with 1001: the browser may only send 1000.
+  // The guest closes with 1001: the browser may only send 1000. Its close waits a moment for the
+  // server's last messages, which still reach the guest.
   e.send(data(1, wsFrame(8, Buffer.from([0x03, 0xe9, 0x62, 0x79, 0x65]))));
+  assert.equal(ws.closed, null);
+  ws.serverSend('late answer');
+  assert.deepEqual(wsFrames(bytes(1)), [[1, Buffer.from('late answer')]]);
+  e.streams.set(1, []);
+  await until(() => ws.closed !== null, 'the close');
   assert.deepEqual(ws.closed, [1000, 'bye']);
   ws.serverClose(1000, 'bye');
   assert.deepEqual(wsFrames(bytes(1)), [[8, Buffer.from([0x03, 0xe8, 0x62, 0x79, 0x65])]]);
