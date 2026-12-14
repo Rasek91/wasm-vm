@@ -187,8 +187,23 @@ zig-out/bin/wasm-vm serve --image img/
 - The reference is `--oci`'s (`name[:tag]`, `name@sha256:...`, a registry first unless it's Docker
   Hub), with `http://` before it for a registry without TLS (a local one). The page resolves the
   tag (OCI and Docker v2 media types, indexes and manifest lists), picks linux/arm64, answers the
-  registry's `WWW-Authenticate: Bearer realm=...` with an anonymous token from it, and fetches the
-  config and the layers (gzip or zstd) in a worker, checking every digest as they arrive.
+  registry's `WWW-Authenticate: Bearer realm=...` with a token from it (anonymous, or for the
+  credentials below), and fetches the config and the layers (gzip or zstd) in a worker, checking
+  every digest as they arrive.
+- Private images: `#oci=<ref>&auth=<user>:<token>` gives the page credentials for the registry
+  (a token or password; URL-encode it if it has `&`, `#` or `%`), or `&auth=<user>` (or a bare
+  `&auth`) to be asked for them in a form when the registry wants some. Where they go: as
+  `Authorization: Basic` on the request to the token endpoint the registry's `Bearer` challenge
+  names (then the token it gives, as for anonymous pulls), or, if the registry's challenge is
+  `Basic`, on every request to the registry itself; only over https, or to a registry on this
+  machine (`localhost`, `127.0.0.1`, `[::1]`). The browser leaves the header out when the registry
+  redirects a blob to another origin (a CDN). What's kept: nothing. The fragment never reaches
+  a server, and the page takes `auth` out of the URL as it starts (the address bar, a reload,
+  `?resume=` and replay URLs don't have it); the credentials live in the pull's worker for the
+  pull only: not in OPFS (the pulled image is kept there as for any pull, so the next visit
+  boots it without asking), the check-mode input log, the console or an error message. The
+  browser's own history and session records do keep the URL as it was typed: `&auth=<user>`,
+  with the token typed into the form, keeps the token out of them.
 - It then builds the disk `wasm-vm image --oci` would build from the image (the same code, in
   `ocipull.wasm`: the layers stacked with whiteouts and opaque directories, the container's files,
   ext4, the chunks; for the same image the chunks are the same), and the image's `/init` gets what
@@ -204,7 +219,8 @@ zig-out/bin/wasm-vm serve --image img/
 - The status line shows the progress (resolving, each layer's bytes, unpacking, writing the disk);
   `window.vmOci` has the counters. Errors say what went wrong: a registry without CORS (the
   browser can't tell that from one it can't reach; the message says both, and that the host tool
-  or a CORS proxy is needed), credentials needed (anonymous pulls only), no linux/arm64 image (it
+  or a CORS proxy is needed), credentials needed or refused (`authentication required`, and how
+  to give them), no linux/arm64 image (it
   lists those there are), a digest mismatch (the blob isn't kept), or too large: the layers are
   unpacked in the worker's memory, so at most 1536 MiB of them, compressed and unpacked
   (`&max=<MiB>` changes that, up to 4095).
@@ -216,7 +232,9 @@ zig-out/bin/wasm-vm serve --image img/
   your own (or a reverse proxy in front of it) has to send `Access-Control-Allow-Origin`, answer
   the preflight requests (`Access-Control-Allow-Headers: Authorization, Accept`) and expose
   `WWW-Authenticate` (`Access-Control-Expose-Headers`), on the registry, its token endpoint and
-  wherever it redirects blobs to.
+  wherever it redirects blobs to. `Authorization` in the allowed headers covers the credentials
+  too: the token endpoint gets them in a request with a preflight, as the registry gets its token
+  (no `Access-Control-Allow-Credentials` needed: the page sends no cookies).
 - Or a static registry: files on any static host that allows CORS (GitHub Pages does, with
   `Access-Control-Allow-Origin: *`), laid out as the registry API's paths,
   `<base>/v2/<name>/manifests/<tag or digest>` and `<base>/v2/<name>/blobs/<digest>`.
@@ -614,10 +632,10 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
-- `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>`: an OCI image the page
-  pulls from a registry that allows CORS (above; or a static one under a path, e.g. the site's
-  `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and initramfs of
-  the image
+- `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]`: an
+  OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
+  e.g. the site's `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and
+  initramfs of the image; `&auth=`: credentials for a private one (above)
 - `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then; the default in check
   mode, `?overlay=1` keeps them)
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting

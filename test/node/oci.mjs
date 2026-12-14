@@ -158,7 +158,7 @@ function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:late
       if (r.status === 401 && tries === 0) {
         put(r.auth);
         ok(w.challenge(enc.encode(r.auth).length));
-        const t = reg.get(text(), null);
+        const t = reg.get(text().replace(/^token /, ''), null);
         const [len] = put(t.body);
         ok(w.token(t.status, len));
         authorization = text();
@@ -173,7 +173,7 @@ function pull(reg, { max = 0, options = {}, ref = 'http://reg.test/test/app:late
   };
   try {
     const [len, pinLen] = put(ref, '');
-    ok(w.start(len, pinLen, max));
+    ok(w.start(len, pinLen, max, 0));
     let [url] = text().split('\n');
     let configUrl = null;
     for (let depth = 0; !configUrl; depth++) {

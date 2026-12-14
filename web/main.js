@@ -76,14 +76,16 @@
 //                    browser asks for permission; pick:new picks another), see share.js. Modes,
 //                    owners, times and symbolic links are kept in the directory's .wasm-vm-meta.json
 //                    (sharemeta.js). Without it the guest has no shared directory.
-//   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>
+//   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>:<token>
 //                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
 //                    layers made into the disk `wasm-vm image --oci` would make, booted on the kernel
 //                    and initramfs of the page's image (or ?kernel= and ?initrd=), running its
 //                    Entrypoint and Cmd (or &cmd=, &entrypoint=, &shell=1 for /bin/sh). The blobs and
 //                    the disk are kept in OPFS: a reference resolved before boots without any request
 //                    (&pull=1 resolves the tag again). In check mode the input log has the digest, and
-//                    a replay boots that.
+//                    a replay boots that. &auth=: credentials for the registry (&auth=<user> or a
+//                    bare &auth: asked for when it wants some), taken out of the URL at once, kept in
+//                    memory for the pull only.
 //   #display=1|<width>x<height>|auto
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
 //                    or the size of the page's display area), and a virtio-input keyboard, tablet and
@@ -123,7 +125,7 @@ import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
 import { diskId, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { decodeLog, encodeLog } from './replay.js';
-import { ociOptions, pullOci } from './oci.js';
+import { askAuth, ociOptions, pullOci, takeAuth } from './oci.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -238,6 +240,9 @@ async function main() {
       'coi-serviceworker.js next to it over https or from localhost');
   }
   sessionStorage.removeItem('coiReloads');
+  // #oci=...&auth=: out of the URL before anything else reads it (after the reloads above, which
+  // need it still).
+  const ociAuth = takeAuth();
   if (check && resume) throw new Error('check mode has no snapshots: ?check=1 can\'t ?resume=');
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 53 && rtc % 1 === 0)) throw new Error(`?rtc must be now or whole seconds since 1970, not ${params.get('rtc')}`);
@@ -302,7 +307,11 @@ async function main() {
     if (!initrd) throw new Error('#oci= needs the initramfs of an image from wasm-vm image (its /init runs the container): ?image= or ?initrd=');
     status(`oci: ${oci.ref}`);
     const t0 = performance.now();
-    pulled = await pullOci(oci, { pin: replayOci?.digest ?? null, onProgress: (text) => status(`oci: ${text}`) });
+    pulled = await pullOci(oci, { pin: replayOci?.digest ?? null, onProgress: (text) => status(`oci: ${text}`), auth: ociAuth,
+      ask: (name, user) => {
+        status(`oci: ${name} wants credentials`);
+        return askAuth(name, user);
+      } });
     if (replayOci && replayOci.name !== pulled.name) throw new Error(`?replay= is of #oci=${replayOci.name}, not ${pulled.name}`);
     container = pulled.cpio;
     window.vmOci = { name: pulled.name, digest: pulled.digest, cached: pulled.cached, requests: pulled.requests,

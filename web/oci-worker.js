@@ -13,6 +13,12 @@
 // A reference that was resolved before boots from images/ without any request (#oci=...&pull=1
 // resolves it again); a digest reference needs none either way. A Web Lock keeps two tabs from
 // pulling at once.
+//
+// Credentials (#oci=...&auth=, oci.js): `auth` { user, secret } comes with the message and lives in
+// this worker's memory only, for the pull: as Basic on the token endpoint's request (a Bearer
+// challenge) or on every request to the registry (a Basic challenge). Never written to OPFS,
+// never in a message or the progress (ocipull.wasm only knows that there are some). fetch() drops
+// the Authorization header on a redirect to another origin (blobs from a CDN).
 import { opfsDirectory, opfsRemove } from './opfs.js';
 
 const ROOT = 'wasm-vm/oci';
@@ -108,9 +114,37 @@ async function builtImage(hex) {
   return { disk, run, meta: await readJson(dir, 'meta.json') };
 }
 
+// The Authorization header for a user and secret (Basic).
+function basic({ user, secret }) {
+  const bytes = enc.encode(`${user}:${secret}`);
+  let text = '';
+  for (const b of bytes) text += String.fromCharCode(b);
+  return `Basic ${btoa(text)}`;
+}
+
+// The page's answer when the worker asks for credentials (`ask`).
+let answered = null;
+
 class Puller {
-  constructor({ ref, max, refresh, pin }, progress) {
+  constructor({ ref, max, refresh, pin, auth, ask }, progress) {
     Object.assign(this, { ref, max, refresh, pin, progress });
+    // (A closure, not a property: nothing that dumps the object shows it.)
+    let credentials = auth ? basic(auth) : null;
+    this.credentials = () => credentials;
+    // Asks the page for them (once, if `ask`): true if there are some now.
+    let askable = !!ask && !auth;
+    this.ask = async () => {
+      if (!askable) return false;
+      askable = false;
+      const answer = await new Promise((resolve) => {
+        answered = resolve;
+        postMessage({ type: 'credentials', name: this.name });
+      });
+      if (!answer) return false;
+      credentials = basic(answer);
+      check(w.credentials());
+      return true;
+    };
     this.authorization = null;
     this.counters = { requests: 0, downloaded: 0, cachedBlobs: 0, downloadedBlobs: 0 };
     this.shown = 0;
@@ -166,10 +200,24 @@ class Puller {
           throw new Error(`${this.name}: authentication required (HTTP 401 for ${what}), and the registry doesn't let the page read ` +
             'its challenge (WWW-Authenticate isn\'t in Access-Control-Expose-Headers)');
         }
+        // Basic: the credentials go to the registry itself (asked for first, if the page may).
+        if (/^\s*basic\b/i.test(challenge) && !this.credentials()) await this.ask();
         put(challenge);
         check(w.challenge(enc.encode(challenge).length));
-        const tokenUrl = resultText();
-        const t = await this.send(tokenUrl, {});
+        const answer = resultText();
+        if (answer === 'basic') {
+          // (The module only answers so when there are credentials.)
+          this.authorization = this.credentials();
+          continue;
+        }
+        const tokenUrl = answer.slice('token '.length);
+        let t = await this.send(tokenUrl, { headers: this.credentials() ? { Authorization: this.credentials() } : {} });
+        // No anonymous token: with credentials, if the page may ask for them.
+        if ((t.status === 401 || t.status === 403) && !this.credentials() && (await this.ask())) {
+          put(challenge);
+          check(w.challenge(enc.encode(challenge).length));
+          t = await this.send(resultText().slice('token '.length), { headers: { Authorization: this.credentials() } });
+        }
         const body = new Uint8Array(await t.arrayBuffer());
         const [len] = put(body);
         check(w.token(t.status, len));
@@ -206,7 +254,7 @@ class Puller {
   async run() {
     await load();
     const [refLen, pinLen] = put(this.ref, this.pin ?? '');
-    check(w.start(refLen, pinLen, this.max ?? 0));
+    check(w.start(refLen, pinLen, this.max ?? 0, this.credentials() ? 1 : 0));
     const [firstUrl, name, accept] = resultText().split('\n');
     this.name = name;
     const refs = await opfsDirectory(`${ROOT}/refs`);
@@ -372,6 +420,11 @@ function containerCpio(run, options) {
 }
 
 onmessage = async ({ data }) => {
+  if (data.type === 'credentials') {
+    answered?.(data.auth);
+    answered = null;
+    return;
+  }
   const progress = (text) => postMessage({ type: 'progress', text });
   const t0 = performance.now();
   try {
