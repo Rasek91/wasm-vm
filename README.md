@@ -405,26 +405,45 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   `/sys/firmware/devicetree/base/chosen/wasm-vm,fetch-ca` (the PEM text and a NUL; any Linux guest
   can read it), and as `/wasm-vm/ca.pem` in a second cpio archive after the initramfs of a page
   that boots a kernel (`?kernel=`, images from `--rootfs` or `--oci`).
-  - Images from `wasm-vm image --rootfs` or `--oci`: their `/init` adds `/wasm-vm/ca.pem` to
-    `/etc/ssl/certs/ca-certificates.crt` on the root filesystem (between marker lines; nothing is
-    written if it's there already), which OpenSSL, curl, `wget` (through `ssl_client`) and `apk`
-    read, and puts it in `/usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt` too if the root
-    has that directory (Alpine's `ca-certificates`, Debian's), so `update-ca-certificates` keeps it
-    in the bundle it writes. Images built before this need rebuilding with `wasm-vm image` for the
-    new `/init`. A root mounted read-only isn't changed (the console says so).
+  - Images from `wasm-vm image --rootfs` or `--oci`: their `/init` adds `/wasm-vm/ca.pem` to the
+    CA bundle of the root filesystem (between marker lines; nothing is written if it's there
+    already), which OpenSSL, curl, `wget` (through `ssl_client`), `apk` and the rest read: Debian's,
+    Ubuntu's and Alpine's `/etc/ssl/certs/ca-certificates.crt`, and it puts the CA in
+    `/usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt` too if the root has that directory
+    (Alpine's `ca-certificates`, Debian's), so `update-ca-certificates` keeps it in the bundle it
+    writes. Fedora, RHEL and CentOS (`/etc/pki/ca-trust/source/anchors`), openSUSE
+    (`/etc/pki/trust/anchors`) and Arch (`/etc/ca-certificates/trust-source/anchors`) keep the
+    bundle elsewhere and link to it (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,
+    `/var/lib/ca-certificates/ca-bundle.pem`, `/etc/ca-certificates/extracted/tls-ca-bundle.pem`):
+    `/init` adds the CA to that file (never through a link) for the boot, and `update-ca-trust`
+    rewrites it without the CA (fetch-ca.sh, below, puts it among the anchors so it stays). Images
+    built before this need rebuilding with `wasm-vm image` for the new `/init`. A root mounted
+    read-only isn't changed (the console says so).
   - Full disk images with cloud-init (`wasm-vm image --disk --cidata <dir>`): the `vendor-data`
     the CLI adds runs [src/cli/fetch-ca.sh](src/cli/fetch-ca.sh) at every boot (cloud-init's
-    `bootcmd`, before the logins). It does what `/init` does, from the device tree: the CA goes to
-    `/usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt` and into the bundle (between marker
-    lines, with the links `update-ca-certificates` would make in `/etc/ssl/certs`), so curl,
-    wget, OpenSSL, apt (GnuTLS) and the rest trust it from the first boot on, and a later
-    `update-ca-certificates` keeps it. It doesn't run `update-ca-certificates` itself: on Debian
-    that takes 15-30 s of the emulated CPU, the script under a second (the hooks of
-    `/etc/ca-certificates/update.d`, e.g. Java's keystore, see the CA once you run it). A boot
-    with the same CA as the last one costs a `cmp`. Your own `vendor-data` in the directory
-    replaces it; so does a `bootcmd` in your `user-data` (add the script's lines to it then), and
-    `vendor_data: {enabled: false}` in `user-data` turns it off.
-  - Other full disk images (with the bundle in `/etc/ssl/certs`: Debian, Ubuntu, Alpine...): run
+    `bootcmd`, before the logins). It reads the CA from the device tree and finds the system's
+    trust store by its layout:
+    - Debian, Ubuntu, Alpine: it does what `/init` does: the CA goes to
+      `/usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt` and into the bundle (between marker
+      lines, with the links `update-ca-certificates` would make in `/etc/ssl/certs`), so curl,
+      wget, OpenSSL, apt (GnuTLS) and the rest trust it from the first boot on, and a later
+      `update-ca-certificates` keeps it. It doesn't run `update-ca-certificates` itself: on Debian
+      that takes 15-30 s of the emulated CPU, the script under a second (the hooks of
+      `/etc/ca-certificates/update.d`, e.g. Java's keystore, see the CA once you run it).
+    - Fedora, RHEL, CentOS Stream: the CA goes to
+      `/etc/pki/ca-trust/source/anchors/wasm-vm-fetch-ca.pem`, then `update-ca-trust` writes all
+      the formats (the PEM bundle, OpenSSL's, the hashed directory, Java's keystore); NSS and GnuTLS
+      read the anchors through p11-kit at once.
+    - openSUSE: `/etc/pki/trust/anchors/wasm-vm-fetch-ca.pem`, then `update-ca-certificates`.
+    - Arch: `/etc/ca-certificates/trust-source/anchors/wasm-vm-fetch-ca.pem`, then
+      `update-ca-trust` (or `trust extract-compat`).
+
+    A new CA replaces the old file, a boot off the fetch network deletes it (and runs the tool
+    again), and a boot with the same CA as the last one costs a `cmp`. Nothing is downloaded. Your
+    own `vendor-data` in the directory replaces it; so does a `bootcmd` in your `user-data` (add
+    the script's lines to it then), and `vendor_data: {enabled: false}` in `user-data` turns it
+    off.
+  - Other full disk images (without cloud-init): run
     fetch-ca.sh as root at every boot, before what needs https: e.g. copy it to
     `/usr/local/sbin/wasm-vm-fetch-ca` and add a systemd unit (`Type=oneshot`,
     `ExecStart=/usr/local/sbin/wasm-vm-fetch-ca`, `After=local-fs.target`,
@@ -432,11 +451,12 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     or an OpenRC `/etc/local.d/wasm-vm-fetch-ca.start`. Or once, by hand: `tr -d '\000' <
     /sys/firmware/devicetree/base/chosen/wasm-vm,fetch-ca >
     /usr/local/share/ca-certificates/wasm-vm-fetch-ca.crt && update-ca-certificates` (that CA
-    stays trusted until you delete the file and run `update-ca-certificates` again). The page
+    stays trusted until you delete the file and run `update-ca-certificates` again; on Fedora
+    `/etc/pki/ca-trust/source/anchors/` and `update-ca-trust`). The page
     also serves the CA at `http://ca.wasm-vm.internal/ca.pem` (and `/ca.der`).
   - Another browser profile has another CA: the next boot under `#net=fetch` replaces the old one
     (`/init` and fetch-ca.sh take the old CA out of the bundle, wherever it is, and out of
-    `/usr/local/share/ca-certificates`), so they don't pile up. A boot under `#wisp=` or without a
+    `/usr/local/share/ca-certificates` or the anchors), so they don't pile up. A boot under `#wisp=` or without a
     network takes the CA out again, the same way: a guest trusts it only while the page that has
     its private key is its network. (A snapshot resumes with what its boot had.)
   - Why this way: a CA put into images when they're built would need its private key in the page

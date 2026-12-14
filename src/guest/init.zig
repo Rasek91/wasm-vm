@@ -13,12 +13,14 @@
 //! an explicit init= boots that program instead.
 //!
 //! The page's fetch network (#net=fetch) appends /wasm-vm/ca.pem to the initramfs: its CA, which
-//! this init adds to the new root's CA bundle (/etc/ssl/certs/ca-certificates.crt, between marker
-//! lines; nothing is written if it's there already), so TLS clients trust the certificates the
-//! page makes, and to /usr/local/share/ca-certificates (if the root has it), so that
-//! update-ca-certificates keeps it. An older CA (of another browser profile) is replaced, and a
-//! boot without the CA (another network, or none) takes it out of both. A read-only root is left
-//! alone.
+//! this init adds to the new root's CA bundle (between marker lines; nothing is written if it's
+//! there already), so TLS clients trust the certificates the page makes. The bundle is the one of
+//! the root's layout (`trust_stores`, as in src/cli/fetch-ca.sh): Debian, Ubuntu and Alpine's
+//! /etc/ssl/certs/ca-certificates.crt, and the CA in /usr/local/share/ca-certificates (if the root
+//! has it) too, so that update-ca-certificates keeps it; Fedora's, openSUSE's and Arch's extracted
+//! bundles (until their update-ca-trust rewrites them; fetch-ca.sh, run at boot, adds the CA to
+//! their anchors). An older CA (of another browser profile) is replaced, and a boot without the
+//! CA (another network, or none) takes it out. A read-only root is left alone.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -113,21 +115,55 @@ fn run(envp: [*:null]const ?[*:0]const u8, args: []const [*:0]const u8) !void {
     return checkError(rc);
 }
 
-const ca_bundle = newroot ++ "/etc/ssl/certs/ca-certificates.crt";
 const ca_begin = "# wasm-vm fetch network CA (added at boot by the image's /init)\n";
 const ca_end = "# end of the wasm-vm fetch network CA\n";
-/// update-ca-certificates' directory for local CAs (Alpine's ca-certificates, Debian's): the CA
-/// there too, so that update-ca-certificates keeps it in the bundle it writes.
-const ca_local_dir = newroot ++ "/usr/local/share/ca-certificates";
-const ca_local = ca_local_dir ++ "/wasm-vm-fetch-ca.crt";
 var bundle_in: [4 << 20]u8 = undefined;
 var bundle_out: [4 << 20]u8 = undefined;
 
+/// A distribution's CA trust store, under /newroot.
+const TrustStore = struct {
+    /// The bundle TLS clients read: the file itself (other names link to it; /init never writes
+    /// through a link, which would replace the link with a file of its own).
+    bundle: [:0]const u8,
+    /// The directory of local CAs that the distribution's tool (update-ca-certificates,
+    /// update-ca-trust) puts into the bundles it writes.
+    anchors: [:0]const u8,
+    /// The CA's file there.
+    anchor: [:0]const u8,
+    /// Whether /init writes `anchor` (else fetch-ca.sh does, and runs the tool that rebuilds all
+    /// of the store's formats; /init only reads it to find the CA of the last boot).
+    writes_anchor: bool,
+
+    fn of(comptime bundle: []const u8, comptime anchors: []const u8, comptime name: []const u8, writes_anchor: bool) TrustStore {
+        return .{
+            .bundle = newroot ++ bundle,
+            .anchors = newroot ++ anchors,
+            .anchor = newroot ++ anchors ++ "/" ++ name,
+            .writes_anchor = writes_anchor,
+        };
+    }
+};
+
+/// The layouts fetch-ca.sh knows, in its order: the first whose anchor directory the root has,
+/// else the last (Debian, Ubuntu, Alpine).
+const trust_stores = [_]TrustStore{
+    // Fedora, RHEL, CentOS: /etc/ssl/certs/ca-certificates.crt and /etc/pki/tls/certs/ca-bundle.crt
+    // (where there is one) link to the bundle.
+    .of("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/ca-trust/source/anchors", "wasm-vm-fetch-ca.pem", false),
+    // openSUSE: /etc/ssl/ca-bundle.pem links to it.
+    .of("/var/lib/ca-certificates/ca-bundle.pem", "/etc/pki/trust/anchors", "wasm-vm-fetch-ca.pem", false),
+    // Arch: /etc/ssl/certs/ca-certificates.crt links to it.
+    .of("/etc/ca-certificates/extracted/tls-ca-bundle.pem", "/etc/ca-certificates/trust-source/anchors", "wasm-vm-fetch-ca.pem", false),
+    // Debian, Ubuntu, Alpine: the CA in /usr/local/share/ca-certificates too, so that
+    // update-ca-certificates keeps it in the bundle it writes.
+    .of("/etc/ssl/certs/ca-certificates.crt", "/usr/local/share/ca-certificates", "wasm-vm-fetch-ca.crt", true),
+};
+
 /// Makes the new root trust the fetch network's CA for this boot only: with /wasm-vm/ca.pem (the
-/// page appends it under #net=fetch) the CA goes into the CA bundle and into
-/// /usr/local/share/ca-certificates if the root has it, and an older CA (of another browser
-/// profile) out of both; without it (another network, or none) the CA is taken out of both.
-/// Failures are reported, not fatal.
+/// page appends it under #net=fetch) the CA goes into the CA bundle of the root's layout (and
+/// into /usr/local/share/ca-certificates on Debian and Alpine), and an older CA (of another
+/// browser profile) out; without it (another network, or none) the CA is taken out. Failures are
+/// reported, not fatal.
 fn syncCa(read_only: bool) void {
     var pem_buffer: [16 << 10]u8 = undefined;
     const pem: ?[]const u8 = readFile("/wasm-vm/ca.pem", &pem_buffer) catch null;
@@ -135,11 +171,24 @@ fn syncCa(read_only: bool) void {
         if (pem != null) print("init: the root is read-only: the fetch network's CA isn't added to its CA bundle\n", .{});
         return;
     }
+    inline for (trust_stores[0 .. trust_stores.len - 1]) |store| {
+        if (exists(store.anchors)) return syncStore(store, pem);
+    }
+    syncStore(trust_stores[trust_stores.len - 1], pem);
+}
+
+fn syncStore(comptime store: TrustStore, pem: ?[]const u8) void {
+    const shown = store.bundle[newroot.len..];
     var old_buffer: [16 << 10]u8 = undefined;
-    const old: ?[]const u8 = readFile(ca_local, &old_buffer) catch null;
-    const bundle: ?[]const u8 = readFile(ca_bundle, &bundle_in) catch |err| switch (err) {
-        error.NotFound => if (exists(newroot ++ "/etc/ssl/certs")) "" else blk: {
-            if (pem != null) print("init: no /etc/ssl/certs: the fetch network's CA isn't added\n", .{});
+    const old: ?[]const u8 = readFile(store.anchor, &old_buffer) catch null;
+    var link: [1]u8 = undefined;
+    if (linux.errno(linux.readlink(store.bundle, &link, link.len)) == .SUCCESS) {
+        if (pem != null) print("init: {s} is a link: the fetch network's CA isn't added\n", .{shown});
+        return;
+    }
+    const bundle: ?[]const u8 = readFile(store.bundle, &bundle_in) catch |err| switch (err) {
+        error.NotFound => if (store.writes_anchor and exists(newroot ++ "/etc/ssl/certs")) "" else blk: {
+            if (pem != null) print("init: no {s}: the fetch network's CA isn't added\n", .{shown});
             break :blk null;
         },
         else => blk: {
@@ -148,18 +197,19 @@ fn syncCa(read_only: bool) void {
         },
     };
     if (bundle) |b| if (syncBundle(b, pem, old, &bundle_out)) |merged| {
-        if (writeFile(ca_bundle, merged.bytes)) {
+        if (writeFile(store.bundle, merged.bytes)) {
             if (merged.added) {
-                print("init: added the fetch network's CA to /etc/ssl/certs/ca-certificates.crt\n", .{});
+                print("init: added the fetch network's CA to {s}\n", .{shown});
             } else if (pem == null) {
-                print("init: not on the fetch network: took its CA out of /etc/ssl/certs/ca-certificates.crt\n", .{});
+                print("init: not on the fetch network: took its CA out of {s}\n", .{shown});
             }
         } else print("init: writing the CA bundle failed\n", .{});
     };
+    if (!store.writes_anchor) return;
     if (pem) |p| {
         const same = if (old) |o| std.mem.eql(u8, o, p) else false;
-        if (!same and exists(ca_local_dir) and !writeFile(ca_local, p)) print("init: writing {s} failed\n", .{ca_local[newroot.len..]});
-    } else if (old != null) _ = linux.unlink(ca_local);
+        if (!same and exists(store.anchors) and !writeFile(store.anchor, p)) print("init: writing {s} failed\n", .{store.anchor[newroot.len..]});
+    } else if (old != null) _ = linux.unlink(store.anchor);
 }
 
 const Synced = struct { bytes: []u8, added: bool };
