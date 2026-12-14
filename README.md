@@ -48,8 +48,8 @@ through these scenarios (`-- --only <list>` runs some of them; each also runs al
 its own; about 2 minutes for all of them here):
 - `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`.
 - `apk`: `apk update`, every package of `/etc/apk/world` installed (`apk info -e`), `apk add less`
-  installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` and `apk fix`
-  find nothing to do.
+  installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` (also with
+  `--check-permissions`: owners and modes, `/bin/bbsuid`'s 4111) and `apk fix` find nothing to do.
 - `overlay`: a file written and synced, the page reloaded: the file is still there, the disk's
   overlay in OPFS.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
@@ -107,11 +107,11 @@ Its disk writes stay in the browser ("Reset disk" starts over). With a network,
 would install its packages (build/demo-image.sh writes the apk database from the packages
 themselves: `/lib/apk/db/installed`, `scripts.tar.gz`, `triggers`, `/etc/apk/world`), so
 `apk update && apk add <package>` installs just that package and what it needs, `apk info` lists
-what is installed, and `apk audit --system` and `apk fix` find nothing to do (`apk audit` lists the
-configuration files the demo changed: `/etc/inittab`, `/etc/shadow`, ...). apk needs `#wisp=`:
-under `#net=fetch` the page can't reach Alpine's mirrors (they send no CORS headers). With
-`#display=1` fbcon shows on the canvas and root is logged in on tty1 there too (OpenRC's hwdrivers
-loads the modules of the devices the page gives the guest).
+what is installed, and `apk audit --system` (with `--check-permissions` too) and `apk fix` find
+nothing to do (`apk audit` lists the configuration files the demo changed: `/etc/inittab`,
+`/etc/shadow`, ...). apk needs `#wisp=`: under `#net=fetch` the page can't reach Alpine's mirrors
+(they send no CORS headers). With `#display=1` fbcon shows on the canvas and root is logged in
+on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
 
 ### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz` or EFI zboot `vmlinuz`, e.g. Alpine's
@@ -135,7 +135,9 @@ zig-out/bin/wasm-vm image --rootfs rootfs/ --kernel vmlinuz-virt \
 zig-out/bin/wasm-vm serve --image img/
 ```
 (`--size`/`--free` set the filesystem's size, `--raw` also writes it as a plain file, e.g. for
-`e2fsck`; `wasm-vm image` alone lists the options.)
+`e2fsck`; `wasm-vm image` alone lists the options.) Files are owned by root on the disk and keep
+their modes, also those that you, their owner, may not read (busybox-suid's `/bin/bbsuid` is
+4111): `wasm-vm image` reads such a file through a moment of `u+r`, then gives it its mode back.
 
 Or boot an OCI (Docker) image. The CLI pulls it ahead of time (most registries don't let a page
 fetch from them, no CORS; for those that do, the page can pull by itself: `#oci=`, below):
