@@ -21,10 +21,10 @@
     #bar button { font: 11px sans-serif; padding: 1px 6px; }
     #status { flex: 1; min-width: 0; padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; overflow-wrap: anywhere; }
     #status.error { color: #fff; background: #a00; }
-    #snapshots { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
+    #snapshots, #storage { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
       color: #ddd; background: #333; border: 1px solid #555; }
-    #snapshots table { border-collapse: collapse; }
-    #snapshots td { padding: 2px 6px; white-space: nowrap; }
+    #snapshots table, #storage table { border-collapse: collapse; }
+    #snapshots td, #storage td { padding: 2px 6px; white-space: nowrap; }
     #auth { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px;
       padding: 12px; font: 13px sans-serif; color: #ddd; background: #333; border: 1px solid #555; }
     #picker { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 8px; }
@@ -45,8 +45,10 @@
     <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
     <input id="import-file" type="file" hidden>
     <button id="reset" title="Discard this image's disk writes and snapshots, and start over">Reset disk</button>
+    <button id="storage-button" title="What the page keeps in the browser's storage: pulled OCI images, disk writes, snapshots">Storage</button>
   </div>
   <div id="snapshots" hidden></div>
+  <div id="storage" hidden></div>
   <form id="auth" hidden>
     <div id="auth-what"></div>
     <input id="auth-user" autocomplete="username" placeholder="user name" spellcheck="false">

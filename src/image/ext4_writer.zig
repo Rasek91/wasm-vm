@@ -141,9 +141,7 @@ fn readData(io: Io, n: *const Node, at: u64, dst: []u8) Error!void {
         .bytes => |b| @memcpy(dst, b[@intCast(at)..][0..dst.len]),
         .path, .range => {
             const path, const base = source(n);
-            const f = try tree_mod.openFile(io, path);
-            defer f.close(io);
-            const got = try f.readPositionalAll(io, dst, base + at);
+            const got = try tree_mod.readAt(io, path, base + at, dst);
             // A file that shrank since it was read: zeros.
             @memset(dst[got..], 0);
         },
@@ -626,8 +624,9 @@ fn dataRuns(arena: std.mem.Allocator, io: Io, n: *const Node) Error![]const Run 
     if (nblocks == 0) return &.{};
     var runs: std.ArrayList(Run) = .empty;
     var buffer: [16 * block_size]u8 = undefined;
-    var file: ?Io.File = switch (n.data) {
-        .path, .range => try tree_mod.openFile(io, source(n)[0]),
+    // (Files of `tree_mod.reader`: read a piece at a time.)
+    const file: ?Io.File = switch (n.data) {
+        .path, .range => if (tree_mod.reader == null) try tree_mod.openFile(io, source(n)[0]) else null,
         .bytes => null,
     };
     defer if (file) |f| f.close(io);
@@ -639,7 +638,8 @@ fn dataRuns(arena: std.mem.Allocator, io: Io, n: *const Node) Error![]const Run 
         switch (n.data) {
             .bytes => |bytes| @memcpy(dst, bytes[@intCast(b * block_size)..][0..want]),
             .path, .range => {
-                const got = try file.?.readPositionalAll(io, dst, source(n)[1] + b * block_size);
+                const path, const base = source(n);
+                const got = if (file) |f| try f.readPositionalAll(io, dst, base + b * block_size) else try tree_mod.readAt(io, path, base + b * block_size, dst);
                 @memset(dst[got..], 0);
             },
         }

@@ -182,14 +182,17 @@ async function openOverlay(spec, persist) {
 }
 
 // A disk of the page's OCI pull (oci.js): its chunks in a file of OPFS, `pack`, chunk i in slot
-// `slots[i]` (each slot a chunk's size).
-async function packLoader({ pack, slots, chunk_size: chunkSize }) {
+// `slots[i]`, the slot at `offsets[slot]` up to the next one's (compressed: the disk's
+// `compression` says how, and Disk decompresses), or (older builds) a chunk's size each, slot k
+// at k * the chunk size.
+async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }) {
   const names = pack.split('/');
   const name = names.pop();
   const file = await (await (await opfsDirectory(names.join('/'), false)).getFileHandle(name)).getFile();
   return async (i) => {
-    const at = slots[i] * chunkSize;
-    return file.slice(at, at + chunkSize).arrayBuffer();
+    const s = slots[i];
+    const [at, end] = offsets ? [offsets[s], offsets[s + 1]] : [s * chunkSize, (s + 1) * chunkSize];
+    return file.slice(at, end).arrayBuffer();
   };
 }
 

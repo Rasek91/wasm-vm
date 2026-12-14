@@ -117,6 +117,11 @@
 //     snapshot and resume (hwclock -s or NTP fixes it; the RTC reads the real time);
 //   - the disks go back to the snapshot (the writes since are discarded);
 //   - check mode has no snapshots.
+//
+// Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
+// their disks, layers and writes; all the disk writes and snapshots; what no image uses) with the
+// browser's estimate, and removes pulled images, their layers only, or what no image uses
+// (window.vmStorage.list(), .remove(hex, { layersOnly }), .removeUnused(), .estimate()).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
@@ -125,7 +130,7 @@ import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
 import { diskId, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { decodeLog, encodeLog } from './replay.js';
-import { askAuth, ociOptions, pullOci, takeAuth } from './oci.js';
+import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -314,6 +319,8 @@ async function main() {
       } });
     if (replayOci && replayOci.name !== pulled.name) throw new Error(`?replay= is of #oci=${replayOci.name}, not ${pulled.name}`);
     container = pulled.cpio;
+    // (Not removed from the Storage list of another tab while this page runs it.)
+    holdImage(pulled.digest.slice(7));
     window.vmOci = { name: pulled.name, digest: pulled.digest, cached: pulled.cached, requests: pulled.requests,
       downloaded: pulled.downloaded, cachedBlobs: pulled.cachedBlobs, downloadedBlobs: pulled.downloadedBlobs, meta: pulled.meta,
       ms: Math.round(performance.now() - t0) };
@@ -805,6 +812,75 @@ async function main() {
   if (snapshot) options.timeOrigin = performance.timeOrigin + performance.now() - snapshot.nowMs;
   spawn(0);
 }
+
+// "Storage": what the page keeps in OPFS (the pulled OCI images, their blobs, the disks' writes and
+// the snapshots) with the browser's estimate, and removing pulled images (the next visit pulls
+// again). window.vmStorage for the tests.
+window.vmStorage = { list: ociStorage, remove: removeOciImage, removeUnused: removeOciUnused,
+  estimate: () => navigator.storage.estimate() };
+const storagePanel = document.getElementById('storage');
+async function showStorage() {
+  const s = await ociStorage().catch((e) => ({ error: e.message }));
+  storagePanel.replaceChildren();
+  if (s.error) {
+    storagePanel.textContent = `storage: ${s.error}`;
+    return;
+  }
+  const line = (text) => {
+    const div = document.createElement('div');
+    div.textContent = text;
+    storagePanel.append(div);
+    return div;
+  };
+  const button = (text, title, run) => {
+    const b = document.createElement('button');
+    b.textContent = text;
+    b.title = title;
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const bytes = await run();
+        status(`storage: ${text.toLowerCase()}: ${mb(bytes)} MB freed`);
+      } catch (e) {
+        status(`storage: ${e.message}`, true);
+      }
+      showStorage();
+    };
+    return b;
+  };
+  line(`${mb(s.usage)} MB used of the ${mb(s.quota)} MB the browser allows this page`);
+  const table = document.createElement('table');
+  if (s.images.length === 0) line('no pulled OCI images (#oci=)');
+  for (const i of s.images) {
+    const row = table.insertRow();
+    row.insertCell().textContent = `${i.names[0] ?? i.name}${i.names.length > 1 ? ` (+${i.names.length - 1})` : ''}`;
+    row.cells[0].title = [i.digest, ...i.names].join('\n');
+    row.insertCell().textContent = i.built ? new Date(i.built).toLocaleString() : '';
+    row.insertCell().textContent = `disk ${mb(i.disk)} MB`;
+    row.insertCell().textContent = i.blobs > 0 ? `layers ${mb(i.blobs)} MB${i.shared ? ` (${mb(i.shared)} shared)` : ''}` : 'layers removed';
+    row.insertCell().textContent = i.writes ? `writes ${mb(i.writes)} MB` : '';
+    const cell = row.insertCell();
+    if (i.inUse) cell.append('in use ');
+    if (i.blobs - i.shared > 0) {
+      cell.append(button('Remove layers', 'Remove the layers\' blobs (the disk is built, and boots without them; a new version of the image pulls them again)',
+        () => removeOciImage(i.hex, { layersOnly: true })), ' ');
+    }
+    if (!i.inUse) {
+      cell.append(button('Remove', 'Remove the image (its disk and the blobs no other image uses); its disk\'s writes and snapshots stay, the next visit pulls it again',
+        () => removeOciImage(i.hex)));
+    }
+  }
+  storagePanel.append(table);
+  if (s.unused.bytes > 0) {
+    line(`not used by any image: ${s.unused.files} files, ${mb(s.unused.bytes)} MB `).append(
+      button('Remove unused', 'Remove blobs no pulled image uses, and downloads and builds that didn\'t end', removeOciUnused));
+  }
+  line(`disk writes (all images): ${mb(s.overlays.bytes)} MB; snapshots: ${mb(s.snapshots.bytes)} MB (Snapshots, Reset disk)`);
+}
+document.getElementById('storage-button').onclick = () => {
+  storagePanel.hidden = !storagePanel.hidden;
+  if (!storagePanel.hidden) showStorage();
+};
 
 // "Reset disk": the page again with #reset (and without ?resume=).
 document.getElementById('reset').onclick = () => {

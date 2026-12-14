@@ -208,22 +208,42 @@ zig-out/bin/wasm-vm serve --image img/
   `ocipull.wasm`: the layers stacked with whiteouts and opaque directories, the container's files,
   ext4, the chunks; for the same image the chunks are the same), and the image's `/init` gets what
   to run (Entrypoint, Cmd, Env, WorkingDir, User) as a cpio archive appended to the initramfs.
+  The build streams through OPFS, a layer at a time: a compressed layer is decompressed into a
+  tar file there, and the tree keeps where each file's data is in those files rather than the
+  data; the ext4 chunks are then made one at a time from them. The worker's memory holds the tree
+  and the filesystem's metadata only (it grows with the number of files, not their size: 17 MB
+  for an image of 2.6 GB in 20 files); the size limit is the browser's storage.
   `&cmd=`, `&entrypoint=` (a JSON array, or a string for `/bin/sh -c`) and `&shell=1` replace them
   as `--cmd`, `--entrypoint` and `--shell` do. The hostname is `wasm-vm`; RAM and the command
   line are the base image's (`?ram=`, `?append=`).
 - Everything is kept in the origin's OPFS under `wasm-vm/oci/`: the blobs by digest, what each
-  reference resolved to, and the built disk (its chunks uncompressed, each once) by manifest
-  digest. A reference resolved before boots from there without any request (`&pull=1` resolves
-  the tag again; a `name@sha256:` reference never needs to). Disk writes go to an overlay as
-  for any image (`#reset` discards them).
+  reference resolved to, and the built disk by manifest digest (its chunks each once, compressed
+  with deflate-raw as in `wasm-vm image`'s chunks: the page decompresses a chunk when the guest
+  first reads it). The layers' tars are there while the disk is built only. A reference resolved
+  before boots from there without any request (`&pull=1` resolves the tag again; a
+  `name@sha256:` reference never needs to). Disk writes go to an overlay as for any image
+  (`#reset` discards them).
+- "Storage" (the page's button) lists what is kept: per pulled image its disk, its layers' blobs
+  (and how much of them other images share), its disk's writes, with the browser's estimate of
+  the page's usage and quota, the disk writes and snapshots of all images, and what no image uses
+  (downloads and builds that didn't end, layers of removed images). "Remove" takes an image's
+  disk, references and the blobs no other image uses out of OPFS (the next visit pulls it
+  again; its disk writes and snapshots stay, and fit the same disk built again); "Remove layers"
+  keeps the disk, which boots without them (a new version of the image downloads what it needs
+  again); "Remove unused" the rest. The layers stay after a build by default: a new tag of the
+  same image, or another image on the same base, downloads only the layers it doesn't share. An
+  image a page runs can't be removed (a Web Lock says so, in any tab), and nothing is removed
+  while a pull is under way.
 - The status line shows the progress (resolving, each layer's bytes, unpacking, writing the disk);
   `window.vmOci` has the counters. Errors say what went wrong: a registry without CORS (the
   browser can't tell that from one it can't reach; the message says both, and that the host tool
   or a CORS proxy is needed), credentials needed or refused (`authentication required`, and how
   to give them), no linux/arm64 image (it
-  lists those there are), a digest mismatch (the blob isn't kept), or too large: the layers are
-  unpacked in the worker's memory, so at most 1536 MiB of them, compressed and unpacked
-  (`&max=<MiB>` changes that, up to 4095).
+  lists those there are), a digest mismatch (the blob isn't kept), too large (more than 8192 MiB
+  of layers, compressed or unpacked: `&max=<MiB>` changes that, up to 65535; the limit keeps a
+  pull from filling the disk by mistake), or the browser's storage for the page full (the page
+  checks the room for the layers before it downloads them; the tars and the disk need about the
+  unpacked size again while it builds, the disk alone after: Storage frees space).
 - Check mode: the pull is an input like the others. The image is a function of its manifest's
   digest (every blob is checked against its digest, and the build is deterministic), so the input
   log records the digest, and `?replay=` boots that one (from OPFS, or pulled again by digest if

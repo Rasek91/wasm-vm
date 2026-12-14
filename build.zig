@@ -74,7 +74,8 @@ pub fn build(b: *std.Build) void {
     });
     ocipull.entry = .disabled;
     ocipull.rdynamic = true;
-    // Layers are unpacked in memory: as much of it as wasm32 has.
+    // The layers' trees and the filesystem's metadata are in its memory (the files' data stays in
+    // OPFS): as much of it as wasm32 has, for images with many files.
     ocipull.max_memory = 4 << 30;
     b.getInstallStep().dependOn(&b.addInstallArtifact(ocipull, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },

@@ -9,7 +9,8 @@
 // Docker Hub, http:// before it for a registry without TLS), cmd=<command>, entrypoint=<command>
 // (JSON arrays of strings, or text for /bin/sh -c), shell=1 (/bin/sh instead), pull=1 (resolve
 // the tag again, though it was before), max=<MiB> (the most layer data to build, compressed and
-// unpacked; default 1536), auth=<user>:<token> (credentials for the registry; auth=<user> or a bare
+// unpacked; default 8192, the browser's storage for the page has to hold that and about as much
+// again while the disk is built), auth=<user>:<token> (credentials for the registry; auth=<user> or a bare
 // auth: the page asks for them when the registry wants some).
 //
 // The credentials: `takeAuth` takes them out of the URL before anything else reads it (the address
@@ -17,13 +18,16 @@
 // replay's, don't have them then), and they go to the pull's worker only, in memory, for that
 // pull: never into OPFS, the check-mode input log, the console or a message.
 
+import { opfsDirectory, opfsRemove } from './opfs.js';
+import { DISKS, diskId } from './snapshot.js';
+
 // The OCI options from the URL fragment's parameters, or null without #oci=.
 export function ociOptions(params) {
   const ref = params.get('oci');
   if (ref === null) return null;
   if (!ref) throw new Error('#oci= needs an image reference, e.g. #oci=ghcr.io/owner/name:tag');
   const max = params.has('max') ? Number(params.get('max')) : 0;
-  if (!(Number.isInteger(max) && max >= 0 && max < 4096)) throw new Error(`#max= must be MiB, under 4096, not ${params.get('max')}`);
+  if (!(Number.isInteger(max) && max >= 0 && max < 65536)) throw new Error(`#max= must be MiB, under 65536, not ${params.get('max')}`);
   const shell = params.get('shell') === '1';
   if (shell && params.has('entrypoint')) throw new Error('#oci=...&shell=1 and &entrypoint= exclude each other');
   return {
@@ -104,5 +108,202 @@ export function pullOci({ ref, max, refresh, options }, { pin = null, onProgress
     };
     const known = auth?.secret !== null && auth?.secret !== undefined ? auth : null;
     worker.postMessage({ type: 'pull', ref, max, refresh, options, pin, auth: known, ask: !!auth && !known && !!ask });
+  });
+}
+
+// --- What the pulls keep in OPFS (oci-worker.js's layout), listed and removed (the page's Storage
+// list). A page that runs an image holds a shared Web Lock on it (holdImage): such an image isn't
+// removed. Removals take the pulls' lock, so none is under way meanwhile.
+
+const ROOT = 'wasm-vm/oci';
+const IMAGE_LOCK = 'wasm-vm-oci-image-';
+
+// Holds the image of manifest `hex` as in use while this page lives.
+export function holdImage(hex) {
+  navigator.locks?.request(`${IMAGE_LOCK}${hex}`, { mode: 'shared' }, () => new Promise(() => {}));
+}
+
+async function directory(path) {
+  try {
+    return await opfsDirectory(path, false);
+  } catch {
+    return null;
+  }
+}
+
+// { files, bytes } under a directory handle (null: none).
+async function usage(dir) {
+  const out = { files: 0, bytes: 0 };
+  if (!dir) return out;
+  for await (const h of dir.values()) {
+    if (h.kind === 'directory') {
+      const u = await usage(h);
+      out.files += u.files;
+      out.bytes += u.bytes;
+    } else {
+      out.files++;
+      out.bytes += (await h.getFile()).size;
+    }
+  }
+  return out;
+}
+
+async function json(dir, name) {
+  try {
+    return JSON.parse(await (await (await dir.getFileHandle(name)).getFile()).text());
+  } catch {
+    return null;
+  }
+}
+
+// The blobs an image uses (its meta.json's, or its manifest's, in blobs/).
+async function imageBlobs(meta, blobs, hex) {
+  if (meta?.blobs) return meta.blobs;
+  const m = blobs && (await json(blobs, hex));
+  return [`sha256:${hex}`, m?.config?.digest, ...(m?.layers ?? []).map((l) => l.digest)].filter((d) => d);
+}
+
+// The pulled images, the blobs, the rest: { usage, quota, images: [{ hex, digest, name, names
+// (references that resolved to it), built, layers, compressed, unpacked, finished, inUse, disk
+// (bytes of its pack and files), blobs (bytes of its layers' blobs that are kept), shared (of
+// those, bytes other images use too), writes (bytes of its disk's overlay) }], unused: { files,
+// bytes } (blobs no finished image uses, downloads and builds that didn't end), overlays and
+// snapshots: { files, bytes } (all of them, any image's) }.
+export async function ociStorage() {
+  const { usage: used = 0, quota = 0 } = await navigator.storage.estimate().catch(() => ({}));
+  const held = new Set(((await navigator.locks?.query())?.held ?? []).map((l) => l.name));
+  const blobs = await directory(`${ROOT}/blobs`);
+  const blobSize = new Map();
+  if (blobs) for await (const [name, h] of blobs.entries()) if (h.kind === 'file') blobSize.set(name, (await h.getFile()).size);
+  const names = new Map();
+  const refs = await directory(`${ROOT}/refs`);
+  if (refs) {
+    for await (const [name, h] of refs.entries()) {
+      const r = await json(refs, name);
+      if (h.kind === 'file' && r?.digest) names.set(r.digest, [...(names.get(r.digest) ?? []), r.name]);
+    }
+  }
+  const images = [];
+  const imagesDir = await directory(`${ROOT}/images`);
+  if (imagesDir) {
+    for await (const [hex, h] of imagesDir.entries()) {
+      if (h.kind !== 'directory') continue;
+      const meta = await json(h, 'meta.json');
+      const disk = await json(h, 'disk.json');
+      const digest = `sha256:${hex}`;
+      const used = (await imageBlobs(meta, blobs, hex)).map((d) => d.slice(7));
+      let writes = 0;
+      if (disk) writes = (await usage(await directory(`${DISKS}/${await diskId(disk)}`))).bytes;
+      images.push({ hex, digest, name: meta?.name ?? names.get(digest)?.[0] ?? digest, names: names.get(digest) ?? [], built: meta?.built ?? null,
+        layers: meta?.layers ?? null, compressed: meta?.compressed ?? null, unpacked: meta?.unpacked ?? null, finished: !!disk,
+        inUse: held.has(`${IMAGE_LOCK}${hex}`), disk: (await usage(h)).bytes, used, writes });
+    }
+  }
+  // Blobs: each image's, and the bytes it shares with other finished images.
+  const users = new Map();
+  for (const i of images.filter((x) => x.finished)) for (const b of i.used) users.set(b, (users.get(b) ?? 0) + 1);
+  for (const i of images) {
+    // (Its layers': the manifest and the config are a few KB.)
+    const layers = i.used.slice(2);
+    i.blobs = layers.reduce((n, b) => n + (blobSize.get(b) ?? 0), 0);
+    i.shared = layers.reduce((n, b) => n + ((users.get(b) ?? 0) > 1 ? (blobSize.get(b) ?? 0) : 0), 0);
+    delete i.used;
+  }
+  const unused = { files: 0, bytes: 0 };
+  for (const [name, size] of blobSize) {
+    if (users.has(name)) continue;
+    unused.files++;
+    unused.bytes += size;
+  }
+  for (const i of images.filter((x) => !x.finished)) {
+    unused.files++;
+    unused.bytes += i.disk;
+  }
+  const tars = await usage(await directory(`${ROOT}/tars`));
+  unused.files += tars.files;
+  unused.bytes += tars.bytes;
+  images.sort((a, b) => (b.built ?? 0) - (a.built ?? 0));
+  return { usage: used, quota, images: images.filter((x) => x.finished), unused,
+    overlays: await usage(await directory(DISKS)), snapshots: await usage(await directory('wasm-vm/snapshots')) };
+}
+
+// Runs `f` with the pulls' lock (none under way).
+async function locked(f) {
+  if (!navigator.locks) return f();
+  return navigator.locks.request('wasm-vm-oci', { ifAvailable: true }, (lock) => {
+    if (!lock) throw new Error('a page is pulling an image now: try again when it\'s done');
+    return f();
+  });
+}
+
+// Removes the image of manifest `hex`: its disk (the pack), the references that resolved to it and
+// the blobs no other image uses (`layersOnly`: only its layers' blobs; the disk stays and boots).
+// The disk's writes (its overlay) and snapshots stay: the next visit pulls and builds the same disk
+// again, and they go with it. Returns the bytes removed.
+export function removeOciImage(hex, { layersOnly = false } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(hex)) return Promise.reject(new Error(`no image ${hex}`));
+  return locked(async () => {
+    const held = new Set(((await navigator.locks?.query())?.held ?? []).map((l) => l.name));
+    if (!layersOnly && held.has(`${IMAGE_LOCK}${hex}`)) throw new Error('a page runs this image: close it (or open the page without #oci=) first');
+    const blobs = await directory(`${ROOT}/blobs`);
+    const imagesDir = await directory(`${ROOT}/images`);
+    const dir = imagesDir && (await imagesDir.getDirectoryHandle(hex).catch(() => null));
+    if (!dir) throw new Error(`no image ${hex}`);
+    const meta = await json(dir, 'meta.json');
+    const mine = await imageBlobs(meta, blobs, hex);
+    // What the other images use.
+    const others = new Set();
+    for await (const [name, h] of imagesDir.entries()) {
+      if (name === hex || h.kind !== 'directory') continue;
+      for (const d of await imageBlobs(await json(h, 'meta.json'), blobs, name)) others.add(d);
+    }
+    let bytes = 0;
+    const removeBlob = async (name) => {
+      try {
+        bytes += (await (await blobs.getFileHandle(name)).getFile()).size;
+      } catch {
+        return;
+      }
+      await opfsRemove(`${ROOT}/blobs/${name}`);
+    };
+    // Layers only: the manifest and the config stay (a few KB, and the image stays a whole one).
+    for (const d of layersOnly ? mine.slice(2) : mine) if (!others.has(d) && blobs) await removeBlob(d.slice(7));
+    if (!layersOnly) {
+      bytes += (await usage(dir)).bytes;
+      await opfsRemove(`${ROOT}/images/${hex}`);
+      const refs = await directory(`${ROOT}/refs`);
+      const gone = [];
+      if (refs) for await (const name of refs.keys()) if ((await json(refs, name))?.digest === `sha256:${hex}`) gone.push(name);
+      for (const name of gone) await opfsRemove(`${ROOT}/refs/${name}`);
+    }
+    return bytes;
+  });
+}
+
+// Removes what no finished image uses: blobs (layers of images since removed, downloads that
+// didn't end), images whose build didn't end, a build's tars. Returns the bytes removed.
+export function removeOciUnused() {
+  return locked(async () => {
+    const before = await ociStorage();
+    const blobs = await directory(`${ROOT}/blobs`);
+    const imagesDir = await directory(`${ROOT}/images`);
+    const keep = new Set();
+    if (imagesDir) {
+      for await (const [name, h] of imagesDir.entries()) {
+        if (h.kind !== 'directory') continue;
+        if (!(await json(h, 'disk.json'))) {
+          await opfsRemove(`${ROOT}/images/${name}`);
+          continue;
+        }
+        for (const d of await imageBlobs(await json(h, 'meta.json'), blobs, name)) keep.add(d.slice(7));
+      }
+    }
+    if (blobs) {
+      const names = [];
+      for await (const name of blobs.keys()) if (!keep.has(name)) names.push(name);
+      for (const name of names) await opfsRemove(`${ROOT}/blobs/${name}`);
+    }
+    await opfsRemove(`${ROOT}/tars`);
+    return before.unused.bytes;
   });
 }
