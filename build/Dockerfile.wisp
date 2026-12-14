@@ -16,6 +16,8 @@
 # container (net.ipv4.ping_group_range); where a runtime doesn't, the log warns at the start, and
 #   docker run --sysctl net.ipv4.ping_group_range="0 2147483647" ...
 # allows them (`nobody` has no CAP_NET_RAW for raw sockets).
+# ICMP errors and traceroute for the guests (the ICMP errors extension) need nothing more: they come from
+# the sockets' error queues (IP_RECVERR), no capability needed.
 # GET /healthz answers 200 without a token: point the platform's HTTP health check at it (there is
 # no HEALTHCHECK here, as the image has no program to run one with).
 #

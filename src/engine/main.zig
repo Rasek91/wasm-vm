@@ -1363,7 +1363,7 @@ export fn vm_net_output_done() void {
 /// 9 frames dropped, 10 TCP connections opened, 11 UDP flows opened, 12 bytes to the remotes,
 /// 13 bytes from them, 14 messages held, 15 ICMP echo flows, 16 ICMP flows opened, 17 the Wisp
 /// extensions of wasm-vm's in use (1 half-close, 2 ICMP to IPv4, 4 ICMP to IPv6, 8 downlink
-/// half-close).
+/// half-close, 16 ICMP errors).
 export fn vm_net_stat(index: u32) u64 {
     const h = instance.net orelse return 0;
     const s = &h.stack;
@@ -1387,7 +1387,7 @@ export fn vm_net_stat(index: u32) u64 {
         15 => s.counts().icmp,
         16 => st.icmp_opened,
         17 => @as(u64, @intFromBool(s.client.half_close)) | @as(u64, s.client.icmp) << 1 |
-            @as(u64, @intFromBool(s.client.downlink_half_close)) << 3,
+            @as(u64, @intFromBool(s.client.downlink_half_close)) << 3 | @as(u64, @intFromBool(s.client.icmp_errors)) << 4,
         else => 0,
     };
 }

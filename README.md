@@ -292,10 +292,22 @@ before, without them):
   `sysctl net.ipv4.ping_group_range`, for both families; most distributions and Docker allow every
   group) or raw sockets (`CAP_NET_RAW`); it logs what it found at the start (`icmp ipv4 ping, ipv6
   ping`) and offers the extension for those families. The egress policy applies as for TCP and
-  UDP. Without it, pings beyond the gateway and the DNS address get no answer. There are no ICMP
-  errors from beyond (a ping to an unreachable host just goes unanswered).
-- `--no-half-close` (both half-closes), `--no-downlink-half-close` (the remote's side only) and
-  `--no-icmp` turn them off. The protocol is described in src/wisp/frame.zig.
+  UDP. Without it, pings beyond the gateway and the DNS address get no answer.
+- ICMP errors: the ICMP errors the server's UDP and ping sockets get (destination unreachable, time
+  exceeded, packet too big, from the router on the way that sent them or from the destination)
+  reach the guest from that address, quoting the guest's own packet, and the TTL / hop limit of the
+  guest's UDP datagrams and pings goes with them. So `traceroute -I 1.1.1.1`, UDP `traceroute` and
+  `traceroute -6` show the hops (the gateway, 10.0.2.2 or 2001:db8::2, is the first: a TTL of 1
+  gets the time exceeded from it, and the rest go on with one less), a ping to a host the server
+  can't reach says "Destination Host Unreachable" (iputils' `ping`; busybox's prints nothing), one
+  the policy blocks "Packet filtered" (from the gateway), and UDP to a closed port gets "connection
+  refused". The server needs nothing more for it than for the rest (the sockets' error queues,
+  `IP_RECVERR`). TCP sees ICMP errors only as before (below). Without the extension there are no
+  ICMP errors from beyond, the TTLs of the guest's packets don't matter, and a ping to an
+  unreachable host just goes unanswered.
+- `--no-half-close` (both half-closes), `--no-downlink-half-close` (the remote's side only),
+  `--no-icmp` (echo and errors) and `--no-icmp-errors` turn them off. The protocol is described
+  in src/wisp/frame.zig.
 
 A TCP connection the server can't open because the host is unreachable, the connect timed out or
 the policy blocks it gets the guest an ICMP host unreachable (administratively prohibited for the
@@ -586,9 +598,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `?rtc=<seconds>|now`: the RTC's time at boot (default: now; 2026-01-01 in check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>&ipv6=0`: the guest's network through
-  a Wisp server (above, with `wasm-vm wisp`'s half-close and ping); without it (or `#net=fetch`)
-  the guest has no network card. IPv4 and,
-  if the server reaches it, IPv6; `ipv6=0` keeps the guest IPv4 only
+  a Wisp server (above, with `wasm-vm wisp`'s half-close, ping and traceroute); without it (or
+  `#net=fetch`) the guest has no network card. IPv4 and, if the server reaches it, IPv6; `ipv6=0`
+  keeps the guest IPv4 only
 - `#net=fetch&ports=<port,...>`: the guest's network through the page's `fetch()`, no server
   (above; WebSockets through the browser's WebSocket); `ports` are the TCP ports that take HTTP
   or TLS (default 80,443,8080,8443)
@@ -690,6 +702,9 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
   unanswered; `--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run` (or the
   platform's equivalent) allows them, as would running as root with `CAP_NET_RAW` (raw sockets),
   which the image doesn't.
+  ICMP errors and traceroute (the ICMP errors extension) need no more: they come from the error
+  queues of the UDP and ping sockets, which `nobody` has, so the log says `icmp errors on`
+  (traceroute -I and pings' errors need the ping sockets, UDP traceroute nothing).
 - It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
   which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
   The exception is your own machine: the site on Pages may open `ws://127.0.0.1:8080/` (e.g. the

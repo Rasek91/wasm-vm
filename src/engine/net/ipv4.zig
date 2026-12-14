@@ -15,6 +15,7 @@ pub const Packet = struct {
     src: Addr,
     dst: Addr,
     proto: u8,
+    ttl: u8,
     /// More fragments follow, or this one isn't the first.
     fragment: bool,
     /// The payload, cut to the header's total length.
@@ -38,6 +39,7 @@ pub fn parse(bytes: []const u8, trust_length: bool) ?Packet {
         .src = bytes[12..16].*,
         .dst = bytes[16..20].*,
         .proto = bytes[9],
+        .ttl = bytes[8],
         .fragment = frag & 0x3fff != 0,
         .payload = bytes[ihl..end],
     };

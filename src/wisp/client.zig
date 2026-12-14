@@ -6,7 +6,7 @@
 //! Handshake: the first packet tells the version. A v2 server (the page offered the `wisp-v2`
 //! subprotocol and the server took it) starts with INFO; the client answers with its own INFO
 //! (UDP and stream confirmation, and those of wasm-vm's extensions the server listed: the two
-//! half-closes and ICMP echo, see frame.zig) and then waits for the CONTINUE on stream 0, as a v1 server
+//! half-closes, ICMP echo and ICMP errors, see frame.zig) and then waits for the CONTINUE on stream 0, as a v1 server
 //! sends it first. That CONTINUE carries the window every TCP stream starts with.
 //!
 //! Streams: ids count up from 1, picked so that `id % max_streams` is a free slot, which makes
@@ -63,6 +63,8 @@ pub const Event = union(enum) {
     /// The destination is done sending on the TCP stream (the downlink half-close extension); the
     /// stream stays open for the client's data.
     shutdown: u32,
+    /// An ICMP error for the UDP or ICMP stream (the ICMP errors extension); it stays open.
+    icmp_error: struct { user: u32, err: frame.IcmpError },
 };
 
 pub const ReceiveError = error{
@@ -82,6 +84,8 @@ pub const Client = struct {
     half_close: bool = false,
     /// The downlink half-close extension is on (`Event.shutdown`).
     downlink_half_close: bool = false,
+    /// The ICMP errors extension is on (`Event.icmp_error`, `hopLimit`).
+    icmp_errors: bool = false,
     /// The families the server can ping (`frame.icmp_ipv4 | frame.icmp_ipv6`), 0 without the
     /// ICMP extension.
     icmp: u8 = 0,
@@ -191,6 +195,16 @@ pub const Client = struct {
         return true;
     }
 
+    /// Sets the TTL / hop limit of the UDP or ICMP stream's next datagrams (the ICMP errors
+    /// extension; 0: the server's default). False if the outbox has no room for it.
+    pub fn hopLimit(c: *Client, id: u32, ttl: u8) bool {
+        std.debug.assert(c.icmp_errors);
+        if (c.find(id) == null) return true;
+        if (!c.room(frame.header_len + 1)) return false;
+        c.put(.{ .stream_id = id, .payload = .{ .hop_limit = ttl } });
+        return true;
+    }
+
     /// Closes the stream (its slot is free at once; the server sends nothing back). Returns
     /// false, keeping the stream, if the outbox has no room for the CLOSE.
     pub fn close(c: *Client, id: u32, reason: frame.CloseReason) bool {
@@ -244,8 +258,14 @@ pub const Client = struct {
                 if (s.kind != .tcp) return .none;
                 return .{ .shutdown = s.user };
             },
+            .icmp_error => |e| {
+                if (!c.icmp_errors) return .none;
+                const s = c.find(p.stream_id) orelse return .none;
+                if (s.kind == .tcp) return .none;
+                return .{ .icmp_error = .{ .user = s.user, .err = e } };
+            },
             // Servers don't open streams; INFO belongs to the handshake.
-            .connect, .info => return .none,
+            .connect, .info, .hop_limit => return .none,
         }
     }
 
@@ -262,6 +282,7 @@ pub const Client = struct {
                     .stream_confirmation => c.confirm = true,
                     .half_close => c.half_close = true,
                     .downlink_half_close => c.downlink_half_close = true,
+                    .icmp_errors => c.icmp_errors = true,
                     .icmp => c.icmp = if (ext.payload.len > 0) ext.payload[0] & (frame.icmp_ipv4 | frame.icmp_ipv6) else 0,
                     else => {},
                 };
@@ -274,6 +295,7 @@ pub const Client = struct {
                 if (c.half_close) n = frame.putExtension(&extensions, n, .half_close, "") catch unreachable;
                 if (c.icmp != 0) n = frame.putExtension(&extensions, n, .icmp, "") catch unreachable;
                 if (c.downlink_half_close) n = frame.putExtension(&extensions, n, .downlink_half_close, "") catch unreachable;
+                if (c.icmp_errors) n = frame.putExtension(&extensions, n, .icmp_errors, "") catch unreachable;
                 c.put(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } });
                 return .none;
             },
@@ -423,7 +445,7 @@ test "v2 handshake with wasm-vm's extensions: half-close and ICMP" {
     try testing.expectEqual(null, plain.connect(.icmp, "1.1.1.1", 0, 3));
 }
 
-test "v2 handshake with the downlink half-close extension" {
+test "v2 handshake with the downlink half-close and ICMP errors extensions" {
     var out: [4096]u8 = undefined;
     var c: Client = .init(&out);
     var f: Fake = .{};
@@ -431,21 +453,23 @@ test "v2 handshake with the downlink half-close extension" {
     var n = try frame.putExtension(&exts, 0, .udp, "");
     n = try frame.putExtension(&exts, n, .stream_confirmation, "");
     n = try frame.putExtension(&exts, n, .downlink_half_close, "");
+    n = try frame.putExtension(&exts, n, .icmp_errors, "");
     const with = exts[0..n];
-    // The same packets reach a client whose server doesn't list it: they are ignored.
+    // The same packets reach a client whose server doesn't list them: they are ignored.
     for ([_]bool{ true, false }) |listed| {
         c.open();
         const info: []const u8 = if (listed) with else exts[0..10];
         _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = info } } }));
         try testing.expectEqual(listed, c.downlink_half_close);
+        try testing.expectEqual(listed, c.icmp_errors);
         var packets: [8]frame.Packet = undefined;
         const sent = try Fake.sent(&c, &packets);
         var it: frame.ExtensionIterator = .{ .bytes = sent[0].payload.info.extensions };
         var count: usize = 0;
         while (try it.next()) |ext| : (count += 1) {
-            if (!listed) try testing.expect(ext.id != .downlink_half_close);
+            if (!listed) try testing.expect(ext.id != .downlink_half_close and ext.id != .icmp_errors);
         }
-        try testing.expectEqual(@as(usize, if (listed) 3 else 2), count);
+        try testing.expectEqual(@as(usize, if (listed) 4 else 2), count);
         c.drained();
         _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }));
 
@@ -453,15 +477,26 @@ test "v2 handshake with the downlink half-close extension" {
         const udp_id = c.connect(.udp, "1.2.3.4", 33434, 5).?;
         _ = try c.receive(f.packet(.{ .stream_id = tcp_id, .payload = .{ .@"continue" = 8 } }));
         const shut = try c.receive(f.packet(.{ .stream_id = tcp_id, .payload = .shutdown }));
-        // Not on other streams.
+        const err = try c.receive(f.packet(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = "\x0a\x00\x00\x01", .original = "abc" } } }));
+        // Neither on the other kind of stream.
         try testing.expectEqual(Event.none, try c.receive(f.packet(.{ .stream_id = udp_id, .payload = .shutdown })));
+        try testing.expectEqual(Event.none, try c.receive(f.packet(.{ .stream_id = tcp_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 1, .from = "" } } })));
         if (!listed) {
             try testing.expectEqual(Event.none, shut);
+            try testing.expectEqual(Event.none, err);
             continue;
         }
         try testing.expectEqual(Event{ .shutdown = 4 }, shut);
-        // The stream stays open after it.
-        try testing.expect(c.find(tcp_id) != null);
+        try testing.expectEqual(5, err.icmp_error.user);
+        try testing.expectEqual(11, err.icmp_error.err.icmp_type);
+        try testing.expectEqualSlices(u8, "\x0a\x00\x00\x01", err.icmp_error.err.from);
+        try testing.expectEqualStrings("abc", err.icmp_error.err.original);
+        // The stream stays open after both; HOP_LIMIT goes out on it.
+        try testing.expect(c.find(tcp_id) != null and c.find(udp_id) != null);
+        c.drained();
+        try testing.expect(c.hopLimit(udp_id, 3));
+        const hop = try Fake.sent(&c, &packets);
+        try testing.expectEqualDeep(frame.Packet{ .stream_id = udp_id, .payload = .{ .hop_limit = 3 } }, hop[0]);
         c.drained();
     }
 }

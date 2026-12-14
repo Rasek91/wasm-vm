@@ -676,7 +676,7 @@ fn handshake(c: *Client, io: Io, port: u16, ids: []const wisp.ExtensionId) !void
     try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
 }
 
-test "wasm-vm's extensions: downlink half-close" {
+test "wasm-vm's extensions: downlink half-close and ICMP errors" {
     var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
     defer threaded.deinit();
     const io = threaded.io();
@@ -685,16 +685,18 @@ test "wasm-vm's extensions: downlink half-close" {
     defer f.stop();
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
 
-    // The server lists it.
+    // The server lists both.
     var c: Client = undefined;
     try testing.expectEqual(101, try c.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
     const info = (try c.receive()).?;
-    var listed = false;
+    var listed: [2]bool = .{ false, false };
     var it: wisp.ExtensionIterator = .{ .bytes = info.payload.info.extensions };
-    while (try it.next()) |ext| {
-        if (ext.id == .downlink_half_close) listed = true;
-    }
-    try testing.expect(listed);
+    while (try it.next()) |ext| switch (ext.id) {
+        .downlink_half_close => listed[0] = true,
+        .icmp_errors => listed[1] = true,
+        else => {},
+    };
+    try testing.expectEqual([2]bool{ true, true }, listed);
     c.close();
 
     // A destination that sends, ends its side and then waits for the client's data: DATA, then
@@ -737,4 +739,49 @@ test "wasm-vm's extensions: downlink half-close" {
         try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .data = "hello" } }, try nextNotContinue(&c));
         try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, try nextNotContinue(&c));
     }
+
+    // ICMP errors: a UDP datagram to a closed port gets a port unreachable from the host (with
+    // the start of the datagram), over IPv4 and IPv6, and the stream stays open. HOP_LIMIT is
+    // taken (no answer).
+    try handshake(&c, io, f.port(), &.{.icmp_errors});
+    defer c.close();
+    const cases = [_]struct { net.IpAddress, []const u8, []const u8, u8, u8 }{
+        .{ loopback, "127.0.0.1", &.{ 127, 0, 0, 1 }, 3, 3 },
+        .{ .{ .ip6 = .loopback(0) }, "::1", &(net.Ip6Address.loopback(0).bytes), 1, 4 },
+    };
+    for (cases, 1..) |case, id| {
+        // A port nobody listens on (bound and closed again).
+        const closed = try case[0].bind(io, .{ .mode = .dgram });
+        const port = closed.address.getPort();
+        closed.close(io);
+        const stream_id: u32 = @intCast(id);
+        try c.send(.{ .stream_id = stream_id, .payload = .{ .connect = .{ .stream_type = .udp, .port = port, .hostname = case[1] } } });
+        try c.send(.{ .stream_id = stream_id, .payload = .{ .hop_limit = 5 } });
+        for (0..2) |_| {
+            try c.send(.{ .stream_id = stream_id, .payload = .{ .data = "probe-datagram" } });
+            const p = try nextNotContinue(&c);
+            try testing.expectEqual(stream_id, p.stream_id);
+            const e = p.payload.icmp_error;
+            try testing.expectEqual(case[3], e.icmp_type);
+            try testing.expectEqual(case[4], e.code);
+            try testing.expectEqualSlices(u8, case[2], e.from);
+            try testing.expectEqualStrings("probe-da", e.original);
+        }
+    }
+
+    // A client without the extension gets no errors: the stream just stays.
+    var plain: Client = undefined;
+    try handshake(&plain, io, f.port(), &.{});
+    defer plain.close();
+    const closed = try loopback.bind(io, .{ .mode = .dgram });
+    const port = closed.address.getPort();
+    closed.close(io);
+    try plain.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .udp, .port = port, .hostname = "127.0.0.1" } } });
+    try plain.send(.{ .stream_id = 1, .payload = .{ .data = "probe" } });
+    try plain.send(.{ .stream_id = 1, .payload = .{ .hop_limit = 5 } });
+    try plain.send(.{ .stream_id = 1, .payload = .{ .data = "probe" } });
+    const echo_port = f.echo.listener.socket.address.getPort();
+    try plain.send(.{ .stream_id = 2, .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } } });
+    try plain.send(.{ .stream_id = 2, .payload = .{ .data = "next" } });
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 2, .payload = .{ .data = "next" } }, try nextNotContinue(&plain));
 }
