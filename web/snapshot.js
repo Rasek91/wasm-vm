@@ -9,15 +9,16 @@
 //                                     that aren't zeros and the display pool's units in use, as
 //                                     they are (format 1) or compressed in blocks (format 2, pack.js)
 //   snapshots/<id>/disk<k>            disk k's overlay index when it was taken (Overlay.freeze)
-//   snapshots/<id>/import<k>          an imported snapshot's chunks of disk k (pack.js
-//                                     encodeChunks), until its first resume moves them into the
-//                                     disk's overlay (and writes disk<k>)
+//   snapshots/<id>/import<k>          an imported snapshot's chunks of disk k (the export's
+//                                     chunks part as it came, pack.js chunks layout 1 or 2), until
+//                                     its first resume moves them into the disk's overlay (and
+//                                     writes disk<k>)
 //   snapshots/<id>/meta.json          what it is of: written last, so a snapshot without one is
 //                                     unfinished (left out of the list)
 // meta.json: { id, created (epoch ms), imageId (hex), image (what the page ran), search (its
 // ?query), engine (the SHA-256 of the engine's wasm), mem, smp, ram (MiB), devices: { net, share,
 // display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
-// true } until its chunks are in the overlay), nowMs (the page's clock then), bytes (the machine
+// true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay), nowMs (the page's clock then), bytes (the machine
 // file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
 // pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for it),
 // engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs, workers, imported:
@@ -471,11 +472,15 @@ async function mergeImport(files, disks, meta) {
   for (const [k, d] of disks.entries()) {
     if (!meta.disks[k].pending) continue;
     const o = d.overlay;
-    const raw = new Uint8Array(files.size(`import${k}`));
-    files.read(`import${k}`, 0, raw);
+    const name = `import${k}`;
+    const read = async (at, n) => {
+      const bytes = new Uint8Array(n);
+      return bytes.subarray(0, files.read(name, at, bytes));
+    };
     const slots = new Uint32Array(o.nChunks);
-    for (const { index, bytes } of P.decodeChunks(raw, o.chunkSize, o.nChunks, `the snapshot's disk ${k}`)) {
-      slots[index] = o.append(await P.inflate(bytes, o.chunkSize, `the snapshot's disk ${k} chunk ${index}`));
+    const what = `the snapshot's disk ${k}`;
+    for await (const { index, bytes } of P.readChunks(read, files.size(name), meta.disks[k].layout ?? 1, o.chunkSize, o.nChunks, what)) {
+      slots[index] = o.append(await P.inflate(bytes, o.chunkSize, `${what} chunk ${index}`));
     }
     o.seal();
     files.truncate(`disk${k}`, 0);
@@ -517,67 +522,233 @@ function stableReader(path) {
   };
 }
 
-// The page: snapshot `meta` as one export file (pack.js), a Blob: its machine file and the chunks
-// of the disks' overlays it points to, compressed.
-export async function exportSnapshot(meta) {
-  await pack();
-  const dir = `${SNAPSHOTS}/${meta.id}`;
-  const parts = [{ name: 'machine', data: [await fileOf(`${dir}/machine`)] }];
-  for (const [k, d] of meta.disks.entries()) {
-    if (d.pending) {
-      parts.push({ name: `chunks${k}`, data: [await fileOf(`${dir}/import${k}`)] });
-      continue;
-    }
-    const overlay = `${DISKS}/${d.id}`;
-    const header = await stableReader(`${overlay}/index`)(0, INDEX_HEADER);
-    if (hex(header.subarray(28, 44)) !== d.instance) throw new Error(`disk ${k}'s overlay was reset since the snapshot was taken`);
-    const chunkSize = new DataView(header.buffer).getUint32(12, true);
-    const slots = new Uint32Array(await (await fileOf(`${dir}/disk${k}`)).arrayBuffer());
-    const read = stableReader(`${overlay}/data`);
-    const chunks = [];
-    for (const [index, slot] of slots.entries()) {
-      if (slot === 0) continue;
-      chunks.push({ index, bytes: await P.deflate(await read((slot - 1) * chunkSize, chunkSize)) });
-    }
-    parts.push({ name: `chunks${k}`, data: P.encodeChunks(chunks, chunkSize) });
+const sliceOf = (file) => async (at, n) => new Uint8Array(await file.slice(at, at + n).arrayBuffer());
+
+// Workers (pack-worker.js) that compress byte arrays for an export, with results in the order
+// they were asked for: deflate(bytes) gives a promise of them compressed (`bytes` handed over).
+class Deflaters {
+  constructor(n = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, POOL_MAX) - 1)) {
+    this.next = 0;
+    this.jobs = new Map();
+    this.workers = Array.from({ length: n }, () => {
+      const worker = new Worker(new URL('./pack-worker.js', import.meta.url), { type: 'module' });
+      worker.onmessage = ({ data }) => {
+        if (data.type !== 'deflated') return;
+        const job = this.jobs.get(data.id);
+        this.jobs.delete(data.id);
+        if (data.error) job?.reject(new Error(`compressing for the export: ${data.error}`));
+        else job?.resolve(data.bytes);
+      };
+      worker.onerror = (e) => {
+        for (const job of this.jobs.values()) job.reject(new Error(`a snapshot worker: ${e.message}`));
+        this.jobs.clear();
+      };
+      return worker;
+    });
   }
-  const { disks, ...rest } = meta;
-  return P.encodeExport({ ...rest, disks: disks.map(({ id }) => ({ id })) }, parts);
+
+  deflate(bytes) {
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      this.jobs.set(id, { resolve, reject });
+      this.workers[id % this.workers.length].postMessage({ type: 'deflate-bytes', id, bytes }, [bytes.buffer]);
+    });
+  }
+
+  terminate() {
+    for (const w of this.workers) w.terminate();
+    for (const job of this.jobs.values()) job.reject(new Error('the export stopped'));
+    this.jobs.clear();
+  }
 }
 
-// The page: imports an export file (a Blob) as a snapshot of this page's image (`imageId`, hex)
-// with `disks` (vm.json's disk specs, with their ids) and returns its meta.json (the original id,
-// or a new one if that's taken here). `engineOf(mem)`: the SHA-256 (hex) of that engine build.
-// Throws with what's wrong: not an export, truncated, damaged, of another image or engine.
-export async function importSnapshot(blob, { imageId, disks, engineOf, name = '' }) {
-  await pack();
-  const { meta, parts } = await P.decodeExport(blob);
-  if (meta.imageId !== imageId) {
-    throw new Error(`the snapshot is of another image (${meta.image ?? '?'}${meta.search ? `, page ${meta.search}` : ''}): open that image's page to import it`);
-  }
-  if (meta.disks.length !== disks.length || meta.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
-  const engine = await engineOf(meta.mem);
-  if (meta.engine !== engine) throw new Error(`the snapshot was made by another engine build (engine${meta.mem} ${String(meta.engine).slice(0, 12)}, this page's ${engine.slice(0, 12)})`);
-  disks.forEach((d, k) => P.decodeChunks(parts.get(`chunks${k}`), d.chunk_size, d.size / d.chunk_size, `the snapshot's disk ${k}`));
-  const taken = new Set((await listSnapshots()).map((m) => m.id));
-  const id = taken.has(meta.id) ? newId() : meta.id;
-  const dir = await opfsDirectory(`${SNAPSHOTS}/${id}`);
-  const write = async (file, data) => {
-    const w = await (await dir.getFileHandle(file, { create: true })).createWritable();
-    await w.write(data);
-    await w.close();
-  };
-  const imported = { ...meta, id, disks: meta.disks.map(({ id: diskId }) => ({ id: diskId, pending: true })), imported: { name, at: Date.now() } };
+// Gives the results of `jobs` (promises, made one at a time by make(k) for k < count) to `use` in
+// order, at most `ahead` of them on their way at once.
+async function inOrder(count, make, use, ahead) {
+  const queue = [];
   try {
-    await write('machine', parts.get('machine'));
-    for (const k of disks.keys()) {
-      await write(`disk${k}`, new Uint8Array(0));
-      await write(`import${k}`, parts.get(`chunks${k}`));
+    for (let k = 0; k < count; k++) {
+      queue.push(make(k));
+      if (queue.length >= ahead) await use(await queue.shift());
     }
+    while (queue.length > 0) await use(await queue.shift());
+  } finally {
+    for (const p of queue) p.catch(() => {});
+  }
+}
+
+// The page: writes snapshot `meta` as one export file (pack.js, version 2) to `sink` (an async
+// function given each piece of the file in order) as it's made: its machine file (a format 1 one
+// compressed on the way) and the chunks of the disks' overlays it points to, compressed. Returns
+// the file's length.
+export async function exportSnapshot(meta, sink) {
+  await pack();
+  const dir = `${SNAPSHOTS}/${meta.id}`;
+  const machine = await fileOf(`${dir}/machine`);
+  const deflaters = new Deflaters();
+  const ahead = 2 * deflaters.workers.length;
+  const out = new P.ExportWriter(sink);
+  try {
+    const { disks, ...rest } = meta;
+    const exported = { ...rest, disks: disks.map(({ id }) => ({ id })) };
+    let dataOffset = 0;
+    if (!meta.pack) {
+      // Format 1: its data is compressed in blocks on the way (the importer finds the table at the end).
+      const header = new DataView(await machine.slice(0, HEADER).arrayBuffer());
+      if (header.byteLength !== HEADER) throw new Error('the snapshot is damaged (too short)');
+      dataOffset = header.getFloat64(32, true);
+      const dataBytes = machine.size - dataOffset;
+      if (!(dataOffset >= HEADER && dataBytes >= 0)) throw new Error('the snapshot is damaged (its data offset)');
+      Object.assign(exported, { rawBytes: machine.size, dataBytes, bytes: null,
+        pack: { format: P.FORMAT, blockBytes: P.BLOCK_BYTES, blocks: Math.ceil(dataBytes / P.BLOCK_BYTES), tableOffset: null } });
+    }
+    await out.begin(exported, ['machine', ...meta.disks.map((_, k) => `chunks${k}`)]);
+    await out.start('machine');
+    if (meta.pack) {
+      for (let at = 0; at < machine.size; at += P.RECORD_BYTES) await out.write(new Uint8Array(await machine.slice(at, at + P.RECORD_BYTES).arrayBuffer()));
+    } else {
+      await out.write(new Uint8Array(await machine.slice(0, dataOffset).arrayBuffer()));
+      const { blocks } = exported.pack;
+      const table = [];
+      let at = dataOffset;
+      await inOrder(blocks, async (b) => {
+        const from = dataOffset + b * P.BLOCK_BYTES;
+        const bytes = new Uint8Array(await machine.slice(from, Math.min(from + P.BLOCK_BYTES, machine.size)).arrayBuffer());
+        return { length: bytes.length, packed: await deflaters.deflate(bytes) };
+      }, async ({ length, packed }) => {
+        table.push({ at, size: packed.length, length });
+        at += packed.length;
+        await out.write(packed);
+      }, ahead);
+      await out.write(P.encodeTable(table));
+    }
+    for (const [k, d] of meta.disks.entries()) {
+      await out.start(`chunks${k}`);
+      if (d.pending) {
+        // An import not resumed yet: its chunks as they came.
+        const file = await fileOf(`${dir}/import${k}`);
+        const head = new DataView(await file.slice(0, 8).arrayBuffer());
+        const chunkSize = head.byteLength < 8 ? 0 : head.getUint32((d.layout ?? 1) === 1 ? 4 : 0, true);
+        await out.write(P.chunksHead(chunkSize));
+        for await (const { index, bytes } of P.readChunks(sliceOf(file), file.size, d.layout ?? 1, chunkSize, 2 ** 32 - 1, `the snapshot's disk ${k}`)) {
+          await out.write(P.chunkHead(index, bytes.length));
+          await out.write(bytes);
+        }
+        continue;
+      }
+      const overlay = `${DISKS}/${d.id}`;
+      const header = await stableReader(`${overlay}/index`)(0, INDEX_HEADER);
+      if (hex(header.subarray(28, 44)) !== d.instance) throw new Error(`disk ${k}'s overlay was reset since the snapshot was taken`);
+      const chunkSize = new DataView(header.buffer).getUint32(12, true);
+      const slots = new Uint32Array(await (await fileOf(`${dir}/disk${k}`)).arrayBuffer());
+      const read = stableReader(`${overlay}/data`);
+      const used = [...slots.keys()].filter((index) => slots[index] !== 0);
+      await out.write(P.chunksHead(chunkSize));
+      await inOrder(used.length, async (j) => {
+        const index = used[j];
+        return { index, packed: await deflaters.deflate(await read((slots[index] - 1) * chunkSize, chunkSize)) };
+      }, async ({ index, packed }) => {
+        await out.write(P.chunkHead(index, packed.length));
+        await out.write(packed);
+      }, ahead);
+    }
+    return await out.end();
+  } finally {
+    deflaters.terminate();
+  }
+}
+
+// The page: snapshot `meta`'s export file as a Blob (made of pieces the browser keeps for the page,
+// on disk if they're large).
+export async function exportBlob(meta) {
+  const pieces = [];
+  await exportSnapshot(meta, async (bytes) => pieces.push(new Blob([bytes])));
+  return new Blob(pieces, { type: 'application/octet-stream' });
+}
+
+// The page: imports an export file (a Blob, a Response or a ReadableStream of it), streamed part by
+// part into OPFS, as a snapshot of this page's image (`imageId`, hex) with `disks` (vm.json's disk
+// specs, with their ids) and returns its meta.json (the original id, or a new one if that's taken
+// here). `engineOf(mem)`: the SHA-256 (hex) of that engine build. Throws with what's wrong: not an
+// export, truncated, damaged, of another image or engine (and leaves nothing behind).
+export async function importSnapshot(source, { imageId, disks, engineOf, name = '' }) {
+  await pack();
+  const stream = source instanceof Blob ? source.stream() : source.body ?? source;
+  if (!stream) throw new Error('the snapshot file is empty');
+  let id = null;
+  let dir = null;
+  let layout = 2;
+  const open = new Set(); // writables not closed yet
+  let machineBytes = 0;
+  const writable = async (file, count = () => {}) => {
+    const w = await (await dir.getFileHandle(file, { create: true })).createWritable();
+    open.add(w);
+    return {
+      write: async (bytes) => {
+        count(bytes.length);
+        await w.write(bytes);
+      },
+      close: async () => {
+        open.delete(w);
+        await w.close();
+      },
+    };
+  };
+  try {
+    const { meta, version } = await P.readExport(stream, {
+      size: source instanceof Blob ? source.size : null,
+      manifest: async (m, v) => {
+        if (m.imageId !== imageId) {
+          throw new Error(`the snapshot is of another image (${m.image ?? '?'}${m.search ? `, page ${m.search}` : ''}): open that image's page to import it`);
+        }
+        if (m.disks.length !== disks.length || m.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
+        const engine = await engineOf(m.mem);
+        if (m.engine !== engine) throw new Error(`the snapshot was made by another engine build (engine${m.mem} ${String(m.engine).slice(0, 12)}, this page's ${engine.slice(0, 12)})`);
+        if (m.pack && (m.pack.format !== P.FORMAT || !(m.pack.blocks >= 0))) throw new Error(`the snapshot is compressed with ${m.pack.format}, which this page doesn't read`);
+        layout = v === 1 ? 1 : 2;
+        const taken = new Set((await listSnapshots()).map((x) => x.id));
+        id = taken.has(m.id) ? newId() : m.id;
+        dir = await opfsDirectory(`${SNAPSHOTS}/${id}`);
+      },
+      open: async (part) => {
+        if (part === 'machine') return writable('machine', (n) => (machineBytes += n));
+        const k = Number(/^chunks(\d+)$/.exec(part)?.[1] ?? -1);
+        if (!(k >= 0 && k < disks.length)) return null;
+        const d = disks[k];
+        const check = new P.ChunksCheck(layout, d.chunk_size, d.size / d.chunk_size, `the snapshot's disk ${k}`);
+        const w = await writable(`import${k}`);
+        return {
+          write: async (bytes) => {
+            check.push(bytes);
+            await w.write(bytes);
+          },
+          close: async () => {
+            check.end();
+            await w.close();
+          },
+        };
+      },
+    });
+    const write = async (file, data) => {
+      const w = await writable(file);
+      await w.write(data);
+      await w.close();
+    };
+    const imported = { ...meta, id, disks: meta.disks.map(({ id: diskId }) => ({ id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
+    if (meta.pack) {
+      // Where the block table is: at the end of the machine file (an export of a format 1 snapshot
+      // only knows that once it's compressed).
+      const tableOffset = machineBytes - meta.pack.blocks * P.TABLE_ENTRY;
+      if (meta.pack.tableOffset != null && meta.pack.tableOffset !== tableOffset) throw new Error('the snapshot file is damaged (its machine\'s block table isn\'t at its end)');
+      imported.pack = { ...meta.pack, tableOffset };
+    }
+    imported.bytes = machineBytes;
+    for (const k of disks.keys()) await write(`disk${k}`, new Uint8Array(0));
     await write('meta.json', new TextEncoder().encode(JSON.stringify(imported)));
+    return imported;
   } catch (e) {
-    await removeSnapshot(id).catch(() => {});
+    for (const w of open) await w.abort().catch(() => {});
+    if (dir) await removeSnapshot(id).catch(() => {});
     throw e;
   }
-  return imported;
 }

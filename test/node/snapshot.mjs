@@ -1,13 +1,48 @@
 // Snapshot compression and the export file (web/pack.js), and an import's chunks going into a disk
 // overlay (web/disk.js Overlay.append, seal): the blocks a data stream makes, its blocks compressed
-// and back, the block table, the chunks part, and the export file read back with every way it can
-// be wrong (magic, version, truncated, too long, damaged manifest, damaged part, missing part).
+// and back, the block table, the incremental SHA-256, the chunks parts (both layouts), and the export
+// file (version 2 streamed, and version 1) read back with every way it can be wrong (magic,
+// version, truncated, too long, damaged manifest, damaged part, missing part, records moved).
 // Part of `zig build test`:
 //   node test/node/snapshot.mjs
 import assert from 'node:assert/strict';
 import { MemoryStore, Overlay } from '../../web/disk.js';
-import { MAGIC, TABLE_ENTRY, blocksOf, decodeChunks, decodeExport, decodeTable, deflate, encodeChunks, encodeExport, encodeTable, inflate,
-  piecesBytes } from '../../web/pack.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { ChunksCheck, ExportWriter, MAGIC, RECORD_BYTES, Sha256, TABLE_ENTRY, blocksOf, chunkHead, chunksHead, decodeTable, deflate, encodeTable,
+  inflate, piecesBytes, readChunks, readExport } from '../../web/pack.js';
+
+const concat = (pieces) => {
+  const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of pieces) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+};
+const hexOf = (bytes) => Buffer.from(bytes).toString('hex');
+// Version 1's chunks part and export file, as #67 wrote them.
+function encodeChunksV1(chunks, chunkSize) {
+  const head = new Uint8Array(8 + 8 * chunks.length);
+  const view = new DataView(head.buffer);
+  view.setUint32(0, chunks.length, true);
+  view.setUint32(4, chunkSize, true);
+  chunks.forEach(({ index, bytes }, k) => {
+    view.setUint32(8 + 8 * k, index, true);
+    view.setUint32(12 + 8 * k, bytes.length, true);
+  });
+  return concat([head, ...chunks.map((c) => c.bytes)]);
+}
+function encodeExportV1(meta, parts) {
+  const manifest = Buffer.from(JSON.stringify({ kind: 'wasm-vm snapshot', version: 1, meta,
+    parts: parts.map(({ name, data }) => ({ name, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') })) }));
+  const prefix = Buffer.alloc(56);
+  prefix.write(MAGIC);
+  prefix.writeUInt32LE(1, 16);
+  prefix.writeUInt32LE(manifest.length, 20);
+  createHash('sha256').update(manifest).digest().copy(prefix, 24);
+  return concat([prefix, manifest, ...parts.map((p) => p.data)]);
+}
 
 // blocksOf: extents cut at block boundaries, pieces in order, the last block short.
 {
@@ -68,63 +103,191 @@ import { MAGIC, TABLE_ENTRY, blocksOf, decodeChunks, decodeExport, decodeTable, 
   await assert.rejects(inflate(new Uint8Array([1, 2, 3]), 10), /is damaged/);
 }
 
-// The chunks part: encoded and decoded, and checked against the disk.
+// Incremental SHA-256 against node's, for lengths around the block and padding edges, fed in
+// pieces of every size.
 {
-  const chunks = [{ index: 3, bytes: await deflate(new Uint8Array(512).fill(3)) }, { index: 7, bytes: await deflate(new Uint8Array(512).fill(7)) }];
-  const encoded = new Uint8Array(await new Blob(encodeChunks(chunks, 512)).arrayBuffer());
-  const back = decodeChunks(encoded, 512, 8);
-  assert.deepEqual(back.map((c) => c.index), [3, 7]);
-  assert.deepEqual(await inflate(back[1].bytes, 512), new Uint8Array(512).fill(7));
-  assert.throws(() => decodeChunks(encoded, 1024, 8), /chunks of 512 bytes, not 1024/);
-  assert.throws(() => decodeChunks(encoded, 512, 7), /chunk 7 is past the disk's end/);
-  assert.throws(() => decodeChunks(encoded.subarray(0, encoded.length - 1), 512, 8), /too short/);
-  assert.throws(() => decodeChunks(new Uint8Array([...encoded, 0]), 512, 8), /trailing bytes/);
-  assert.throws(() => decodeChunks(new Uint8Array(4), 512, 8), /too short/);
+  const data = Uint8Array.from({ length: 300 }, (_, i) => (i * 131 + 7) & 0xff);
+  for (const n of [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 300]) {
+    const want = createHash('sha256').update(data.subarray(0, n)).digest('hex');
+    assert.equal(hexOf(new Sha256().update(data.subarray(0, n)).digest()), want, `${n} bytes`);
+    for (const step of [1, 7, 64, 100]) {
+      const h = new Sha256();
+      for (let at = 0; at < n; at += step) h.update(data.subarray(at, Math.min(n, at + step)));
+      assert.equal(hexOf(h.digest()), want, `${n} bytes in pieces of ${step}`);
+    }
+  }
+  const big = randomBytes(3 << 20);
+  assert.equal(hexOf(new Sha256().update(big.subarray(0, 1000)).update(big.subarray(1000)).digest()), createHash('sha256').update(big).digest('hex'));
 }
 
-// The export file: written, read back, and every way it can be wrong.
+// The chunks parts (layout 1, version 1 exports; layout 2): read back and checked against the disk,
+// at once (readChunks) and as they stream by (ChunksCheck).
+{
+  const chunks = [{ index: 3, bytes: await deflate(new Uint8Array(512).fill(3)) }, { index: 7, bytes: await deflate(new Uint8Array(512).fill(7)) }];
+  const layouts = { 1: encodeChunksV1(chunks, 512), 2: concat([chunksHead(512), ...chunks.flatMap((c) => [chunkHead(c.index, c.bytes.length), c.bytes])]) };
+  const all = async (bytes, layout, chunkSize, nChunks) => {
+    const out = [];
+    const read = async (at, n) => bytes.slice(at, at + n);
+    for await (const c of readChunks(read, bytes.length, layout, chunkSize, nChunks)) out.push(c);
+    return out;
+  };
+  const streamed = (bytes, layout, chunkSize, nChunks, step = 3) => {
+    const c = new ChunksCheck(layout, chunkSize, nChunks);
+    for (let at = 0; at < bytes.length; at += step) c.push(bytes.subarray(at, at + step));
+    c.end();
+  };
+  for (const layout of [1, 2]) {
+    const encoded = layouts[layout];
+    const back = await all(encoded, layout, 512, 8);
+    assert.deepEqual(back.map((c) => c.index), [3, 7]);
+    assert.deepEqual(await inflate(back[1].bytes, 512), new Uint8Array(512).fill(7));
+    for (const step of [1, 3, 8, 1000]) streamed(encoded, layout, 512, 8, step);
+    for (const check of [(b, ...x) => all(b, layout, ...x), async (b, ...x) => streamed(b, layout, ...x)]) {
+      await assert.rejects(check(encoded, 1024, 8), /chunks of 512 bytes, not 1024/);
+      await assert.rejects(check(encoded, 512, 7), /chunk 7 is past the disk's end/);
+      await assert.rejects(check(encoded.subarray(0, encoded.length - 1), 512, 8), /too short/);
+      await assert.rejects(check(new Uint8Array(3), 512, 8), /too short/);
+    }
+    await assert.rejects(all(new Uint8Array([...encoded, 0]), layout, 512, 8), layout === 1 ? /trailing bytes/ : /too short/);
+    assert.throws(() => streamed(new Uint8Array([...encoded, 0]), layout, 512, 8), layout === 1 ? /trailing bytes/ : /too short/);
+  }
+  // No chunks at all.
+  streamed(encodeChunksV1([], 512), 1, 512, 8);
+  streamed(chunksHead(512), 2, 512, 8);
+}
+
+// The export file (version 2): written as a stream (in records, one part across several), read back
+// from a Blob and from a stream in odd pieces, and every way it can be wrong.
 {
   const meta = { id: '20261205-000000-abcdef', imageId: 'ab'.repeat(32), engine: 'cd'.repeat(32), mem: '32', disks: [{ id: 'd0' }] };
-  const machine = new Uint8Array(3000).map((_, i) => i & 0xff);
-  const chunks = new Blob(encodeChunks([{ index: 1, bytes: await deflate(new Uint8Array(512).fill(9)) }], 512));
-  const blob = await encodeExport(meta, [{ name: 'machine', data: [new Blob([machine])] }, { name: 'chunks0', data: [chunks] }]);
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const machine = randomBytes(RECORD_BYTES + 3000);
+  const chunks = concat([chunksHead(512), chunkHead(1, 5), new Uint8Array([1, 2, 3, 4, 5])]);
+  const write = async (m, parts) => {
+    const pieces = [];
+    const w = new ExportWriter(async (b) => pieces.push(b));
+    await w.begin(m, parts.map((p) => p.name));
+    for (const p of parts) {
+      await w.start(p.name);
+      for (let at = 0; at < p.data.length; at += 100_000) await w.write(p.data.subarray(at, at + 100_000));
+    }
+    const n = await w.end();
+    const bytes = concat(pieces);
+    assert.equal(n, bytes.length);
+    return bytes;
+  };
+  const bytes = await write(meta, [{ name: 'machine', data: machine }, { name: 'chunks0', data: chunks }]);
   assert.equal(new TextDecoder().decode(bytes.subarray(0, 16)), MAGIC);
-  const back = await decodeExport(blob);
-  assert.deepEqual(back.meta, meta);
-  assert.deepEqual(back.parts.get('machine'), machine);
-  assert.deepEqual(decodeChunks(back.parts.get('chunks0'), 512, 4).map((c) => c.index), [1]);
+  const read = async (b, { pieces = 1 << 16, size = b.length } = {}) => {
+    const got = new Map();
+    const seen = [];
+    let at = 0;
+    const stream = new ReadableStream({
+      pull(c) {
+        if (at >= b.length) return c.close();
+        c.enqueue(b.slice(at, at + pieces));
+        at += pieces;
+        return undefined;
+      },
+    });
+    const r = await readExport(stream, { size, manifest: async (m, v) => seen.push(['manifest', m.id, v]),
+      open: async (name) => {
+        const parts = [];
+        seen.push(['open', name]);
+        return { write: async (x) => parts.push(x), close: async () => got.set(name, concat(parts)) };
+      } });
+    return { ...r, got, seen };
+  };
+  for (const pieces of [1 << 16, 997, 40, 1 << 22]) {
+    const back = await read(bytes, { pieces });
+    assert.deepEqual(back.meta, meta);
+    assert.equal(back.version, 2);
+    assert.deepEqual(back.got.get('machine'), new Uint8Array(machine));
+    assert.deepEqual(back.got.get('chunks0'), chunks);
+    assert.deepEqual(back.seen, [['manifest', meta.id, 2], ['open', 'machine'], ['open', 'chunks0']]);
+  }
+  const blob = await readExport(new Blob([bytes]).stream(), { size: bytes.length });
+  assert.deepEqual(blob.meta, meta);
 
-  const reject = (b, re) => assert.rejects(decodeExport(new Blob([b])), re);
+  const reject = (b, re) => assert.rejects(read(b), re);
   await reject(new Uint8Array(0), /empty/);
   await reject(new TextEncoder().encode('PK\x03\x04 not a snapshot at all, a zip'), /not a wasm-vm snapshot export/);
   await reject(bytes.subarray(0, 10), /not a wasm-vm snapshot export/);
-  const v2 = bytes.slice();
-  new DataView(v2.buffer).setUint32(16, 2, true);
-  await reject(v2, /export version 2: this page reads version 1/);
+  const v99 = bytes.slice();
+  new DataView(v99.buffer).setUint32(16, 99, true);
+  await reject(v99, /export version 99: this page reads versions 1 and 2/);
   await reject(bytes.subarray(0, 40), /truncated \(40 bytes\)/);
   await reject(bytes.subarray(0, 100), /truncated/);
-  await reject(bytes.subarray(0, bytes.length - 100), /truncated \(\d+ of \d+ bytes\)/);
-  await reject(new Uint8Array([...bytes, 1, 2]), /2 bytes too many/);
   const manifestLen = new DataView(bytes.buffer).getUint32(20, true);
+  const first = 56 + manifestLen; // the first record
+  await reject(bytes.subarray(0, first), /truncated \(it ends before its first part/);
+  await reject(bytes.subarray(0, first + 1000), /truncated \(it ends in its machine/);
+  await reject(bytes.subarray(0, bytes.length - 100), /truncated \(it ends in its machine/);
+  await reject(bytes.subarray(0, bytes.length - 50), /truncated \(it ends in its chunks0/);
+  await reject(bytes.subarray(0, bytes.length - 1), /truncated/);
+  await reject(bytes.subarray(0, bytes.length - 40), /truncated \(it ends in its chunks0/);
+  await reject(new Uint8Array([...bytes, 1, 2]), /2 bytes too many/);
   const badManifest = bytes.slice();
   badManifest[56 + 10] ^= 1;
   await reject(badManifest, /its manifest doesn't match its hash/);
-  // A manifest that matches its hash but isn't JSON.
   const notJson = bytes.slice();
   notJson[56] = 0x7c;
   notJson.set(new Uint8Array(await crypto.subtle.digest('SHA-256', notJson.subarray(56, 56 + manifestLen))), 24);
   await reject(notJson, /manifest doesn't parse/);
+  const flipped = bytes.slice();
+  flipped[first + 40 + 1000] ^= 1;
+  await reject(flipped, /its machine doesn't match its hash/);
+  const lastChunk = bytes.slice();
+  lastChunk[lastChunk.length - 41] ^= 0x80;
+  await reject(lastChunk, /its chunks0 doesn't match its hash/);
+  const end = bytes.slice();
+  end[end.length - 1] ^= 1;
+  await reject(end, /its records don't match its end/);
+  // A record dropped (the machine's second), with the end's count fixed: the end's hash shows it.
+  const second = first + 40 + RECORD_BYTES;
+  const secondLen = new DataView(bytes.buffer).getUint32(second + 4, true);
+  const dropped = concat([bytes.subarray(0, second), bytes.subarray(second + 40 + secondLen)]);
+  new DataView(dropped.buffer).setUint32(dropped.length - 36, 2, true);
+  await reject(dropped, /its records don't match its end/);
+  const badPart = bytes.slice();
+  new DataView(badPart.buffer).setUint32(first, 5, true);
+  await reject(badPart, /a record before its first part doesn't fit/);
+  const noChunks = await write(meta, [{ name: 'machine', data: machine }]);
+  await reject(noChunks, /it has no chunks0/);
+  const notSnapshot = await write({ id: '../x', disks: [] }, [{ name: 'machine', data: machine }]);
+  await reject(notSnapshot, /isn't a snapshot's/);
+  // The manifest's checks stop it before any part.
+  await assert.rejects(readExport(new Blob([bytes]).stream(), { manifest: async () => { throw new Error('another image'); }, open: async () => assert.fail('opened') }), /another image/);
+}
+
+// A version 1 export file (from before #95: its parts hashed whole) read as a stream.
+{
+  const meta = { id: '20261205-000000-abcdef', imageId: 'ab'.repeat(32), engine: 'cd'.repeat(32), mem: '32', disks: [{ id: 'd0' }] };
+  const machine = randomBytes(RECORD_BYTES + 3000);
+  const chunks = encodeChunksV1([{ index: 1, bytes: await deflate(new Uint8Array(512).fill(9)) }], 512);
+  const bytes = encodeExportV1(meta, [{ name: 'machine', data: machine }, { name: 'chunks0', data: chunks }]);
+  const parts = new Map();
+  const back = await readExport(new Blob([bytes]).stream(), { size: bytes.length,
+    open: async (name) => {
+      const got = [];
+      return { write: async (x) => got.push(x), close: async () => parts.set(name, concat(got)) };
+    } });
+  assert.equal(back.version, 1);
+  assert.deepEqual(back.meta, meta);
+  assert.deepEqual(parts.get('machine'), new Uint8Array(machine));
+  assert.deepEqual(parts.get('chunks0'), chunks);
+  const reject = (b, re, size = b.length) => assert.rejects(readExport(new Blob([b]).stream(), { size }), re);
+  await reject(bytes.subarray(0, bytes.length - 100), /truncated \(\d+ of \d+ bytes\)/);
+  await reject(bytes.subarray(0, bytes.length - 100), /truncated \(\d+ of \d+ bytes\)/, null);
+  await reject(new Uint8Array([...bytes, 1, 2]), /2 bytes too many/);
+  await reject(new Uint8Array([...bytes, 1, 2]), /2 bytes too many/, null);
+  const manifestLen = new DataView(bytes.buffer).getUint32(20, true);
   const flipped = bytes.slice();
   flipped[56 + manifestLen + 1000] ^= 1;
   await reject(flipped, /its machine doesn't match its hash/);
   const lastByte = bytes.slice();
   lastByte[lastByte.length - 1] ^= 0x80;
   await reject(lastByte, /its chunks0 doesn't match its hash/);
-  const noChunks = await encodeExport(meta, [{ name: 'machine', data: [machine] }]);
-  await assert.rejects(decodeExport(noChunks), /it has no chunks0/);
-  const notSnapshot = await encodeExport({ id: '../x', disks: [] }, [{ name: 'machine', data: [machine] }]);
-  await assert.rejects(decodeExport(notSnapshot), /isn't a snapshot's/);
+  await reject(encodeExportV1(meta, [{ name: 'machine', data: machine }]), /it has no chunks0/);
 }
 
 // An import's chunks into a disk overlay that has writes and a snapshot of its own: new slots after

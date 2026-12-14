@@ -584,18 +584,25 @@ The snapshot's RAM pages and display buffers are compressed (deflate-raw, the br
 `CompressionStream`) in independent 1 MiB blocks, by a pool of workers (one per core, at most 8)
 that read and write the shared memory directly. So taking and resuming a snapshot uses every core.
 A booted Alpine shell snapshot is about 15 MB instead of 55 MB, and a Debian 13 one about 90 MB
-instead of 275 MB. Snapshots taken before compression (uncompressed) still resume.
+instead of 275 MB. Snapshots taken before compression (uncompressed) still resume. To keep the
+pause short, the workers first copy the data aside and the vCPUs go on while the copy is compressed
+and written (a Debian shell pauses for about 0.1 s instead of about 1 s). The copy takes memory
+for a while: up to an eighth of what the browser says the device has (at most 1 GiB); data beyond
+that is compressed before the vCPUs go on.
 
 To move a snapshot to another browser, profile or machine, click "Export" next to it in
-"Snapshots" (or call `window.vmSnapshot.download(id)`). This downloads one file,
-`wasm-vm-<id>.snapshot`. The file holds the compressed snapshot and the disk overlay chunks it
-needs (compressed too), plus a manifest naming the image and the engine build, with a SHA-256 for
-every part. To bring it in, open a page of the same image (the same `vm.json`, e.g. the same site)
+"Snapshots" (or call `window.vmSnapshot.download(id)`). This saves one file,
+`wasm-vm-<id>.snapshot`, written as it's made to where the save dialog says (in browsers with
+`showSaveFilePicker`, such as Chrome), else downloaded. The file holds the compressed snapshot and
+the disk overlay chunks it needs (compressed too), plus a manifest naming the image and the engine
+build, with a SHA-256 for every 4 MiB of it. A snapshot taken before compression is compressed on
+the way. To bring it in, open a page of the same image (the same `vm.json`, e.g. the same site)
 and click "Import", or drop the file onto the page, or pass `?import=<url>` (same origin, or a
-server that allows CORS). The page checks the file, stores it in OPFS and resumes it, with
+server that allows CORS). The page reads the file part by part, checking it as it stores it in OPFS (so neither export nor
+import holds the whole file in memory), and resumes it, with
 `?resume=<id>` in the URL from then on. The first resume copies the snapshot's disk chunks into the
-local disk overlay. The import is refused with a message if the file isn't an export, has another
-format version, is truncated or damaged (a hash doesn't match), or is of another image or engine
+local disk overlay. The import is refused with a message (and nothing kept) if the file isn't an export, has
+a format version this page doesn't read (it reads versions 1 and 2), is truncated or damaged (a hash doesn't match), or is of another image or engine
 build. The engine build matters because snapshots only resume on the build that took them. A page
 of `?kernel=` URLs (instead of an image) names its image by those URLs, so its exports only import
 on the same URLs.
