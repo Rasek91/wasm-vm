@@ -21,11 +21,12 @@
 // ?query), engine (the SHA-256 of the engine's wasm), mem, smp, ram (MiB), devices: { net, share,
 // display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
-// in memory: { id, pending: true, layout: 2 }), nowMs (the page's clock then), check (taken in
-// check mode), bytes (the machine file's size), rawBytes (what it would be uncompressed), dataBytes
-// (the data uncompressed), pack: { format, blockBytes, blocks, tableOffset } (format 2 only),
-// saveMs (the vCPUs paused for it), engineMs, copyMs, copiedBytes, packMs (compressed and written
-// after), openMs, poolMs, workers, imported: { name, at } (an import) }.
+// in memory: { id, pending: true, layout: 2 }), nowMs (the page's clock then), clockOrigin (the
+// host's time when the guest's clock was 0), check (taken in check mode), bytes (the machine
+// file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
+// pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for
+// it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
+// workers, imported: { name, at } (an import) }.
 //
 // Compressing and decompressing the data is spread over a pool of workers (Pool, pack-worker.js)
 // that read and write the shared memory themselves. Taking a snapshot, they first copy the data

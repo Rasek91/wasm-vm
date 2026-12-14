@@ -55,6 +55,8 @@
 //                    snapshot's); the disks go back to what they were then. With ?check=1 it resumes
 //                    a snapshot taken in check mode (only those), and the run goes on in lockstep;
 //                    with ?replay= too, the log of a run resumed from that snapshot.
+//   ?catchup=1       resuming: the guest's clock catches up with the time the snapshot sat (below);
+//                    not in check mode. Without it the clock goes on from the snapshot's time.
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
@@ -119,7 +121,11 @@
 //   - the shared directory's open files are opened again by path when the guest next uses them (one
 //     removed or renamed by the host meanwhile gives an error);
 //   - the guest's clock goes on from the snapshot's time: its wall clock lags by the time between
-//     snapshot and resume (hwclock -s or NTP fixes it; the RTC reads the real time);
+//     snapshot and resume (hwclock -s or NTP fixes it; the RTC reads the real time). With
+//     ?catchup=1 it catches up instead: its counter jumps by that time, at the first moment every
+//     vCPU waits for a timer that isn't due soon (a busy guest's once it idles), as if the guest
+//     had slept meanwhile. Its wall clock is the host's again, timers that came due fire, uptime
+//     counts the time too; systemd restarts the services whose watchdog the jump overran;
 //   - the disks go back to the snapshot (the writes since are discarded);
 //   - check mode's snapshots also have the disks' writes (in memory there); a resumed run's input
 //     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
@@ -151,6 +157,7 @@ const params = new URLSearchParams(location.search);
 let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
+const catchUp = params.get('catchup') === '1';
 const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
 let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 let nCpus = Number(params.get('smp') ?? 1);
@@ -187,6 +194,14 @@ function engineOf(m) {
 }
 
 const mb = (n) => (n / 1e6).toFixed(1);
+// A time span for the status line: "42 s", "3 min 12 s", "5 h 2 min", "3 d 4 h".
+function duration(ms) {
+  const s = Math.round(ms / 1000);
+  const [d, h, m] = [Math.floor(s / 86400), Math.floor(s / 3600) % 24, Math.floor(s / 60) % 60];
+  if (d > 0) return `${d} d ${h} h`;
+  if (h > 0) return `${h} h ${m} min`;
+  return m > 0 ? `${m} min ${s % 60} s` : `${s} s`;
+}
 
 function status(text, error = false) {
   statusLine.textContent = `${build} · ${text}`;
@@ -256,6 +271,8 @@ async function main() {
   const ociAuth = takeAuth();
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 43)) throw new Error(`?rtc must be now or seconds since 1970, not ${params.get('rtc')}`);
+  if (params.has('catchup') && !['0', '1'].includes(params.get('catchup'))) throw new Error(`?catchup must be 0 or 1, not ${params.get('catchup')}`);
+  if (catchUp && check) throw new Error('?catchup=1 doesn\'t apply in check mode: its clock follows the instructions');
   // The input log to replay, and the snapshot its run resumed (null: a run from boot).
   let replay = null;
   let replayResumed = null;
@@ -542,6 +559,7 @@ async function main() {
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
   const snapshots = { busy: false, paused: null, done: null };
+  let clockMs = 0; // resuming: how long ago the snapshot was taken (with ?catchup=1 the guest's clock catches up)
   const takeSnapshot = async () => {
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
     if (readies < nCpus) throw new Error('the machine is still starting');
@@ -565,8 +583,10 @@ async function main() {
         pausedMs = performance.now() - t0;
         for (const w of workers) w.postMessage({ type: 'resume' });
       };
+      // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
+      // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare, search: location.search,
-        engine: engineHash, mem, smp: nCpus, ram: ramMiB, ...(check ? { check: true } : {}),
+        engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}),
         devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
         const done = await new Promise((resolve, reject) => {
@@ -753,9 +773,14 @@ async function main() {
           `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
         break;
       case 'resumed':
-        window.vmResumed = { id: snapshot.id, ...data };
+        window.vmResumed = { id: snapshot.id, ...data, clockMs, catchUp, caughtUp: null };
         status(`resumed snapshot ${snapshot.id} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
-          `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''})`);
+          `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''}` +
+          `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, once it is idle` :
+            `; the guest's clock is ${duration(clockMs)} behind, the time it sat (?catchup=1 catches it up)`})`);
+        break;
+      case 'caught-up':
+        window.vmResumed.caughtUp = { ms: data.ms, afterMs: data.afterMs };
         break;
       case 'warning':
         warnings.push(data.message);
@@ -877,8 +902,18 @@ async function main() {
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(text) }));
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
   status(snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
-  // Resuming: the page's clock goes on from the snapshot's.
-  if (snapshot) options.timeOrigin = performance.timeOrigin + performance.now() - snapshot.nowMs;
+  // Resuming: the page's clock goes on from the snapshot's. With ?catchup=1 it then catches up with
+  // the time since it was taken (`clockMs`: none if the host's clock is behind the snapshot's) in
+  // one jump, at the guest's first quiet moment (worker.js catchUp). Check mode's clock follows the
+  // instructions.
+  if (snapshot) {
+    options.timeOrigin = performance.timeOrigin + performance.now() - snapshot.nowMs;
+    if (!check) clockMs = Math.max(options.timeOrigin - (snapshot.clockOrigin ?? options.timeOrigin), 0);
+    if (catchUp && clockMs > 0) {
+      options.clockJump = new SharedArrayBuffer(8 * (4 + nCpus));
+      new Float64Array(options.clockJump, 0, 3).set([0, clockMs, Infinity]);
+    }
+  }
   spawn(0);
 }
 
