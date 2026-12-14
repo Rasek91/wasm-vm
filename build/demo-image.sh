@@ -107,8 +107,6 @@ while IFS=$'\t' read -r apk _; do
   # its own: its database entry is made from them, then its files go on top of the root.
   rm -rf "$P" && mkdir -p "$P"
   tar -xpzf "$WORK/apk/$apk" -C "$P" --warning=no-unknown-keyword
-  # Files the owner can't read (bin/bbsuid is 4111) get u+r: they are read here and by the image builder.
-  find "$P" -type f ! -perm -u=r -exec chmod u+r {} +
   pkginfo() { sed -n "s/^$1 = //p" "$P/.PKGINFO"; }
   name=$(pkginfo pkgname)
   # The identity apk knows the package by (the APKINDEX's C:, the SHA-1 of its control part), in hex.
@@ -121,9 +119,11 @@ while IFS=$'\t' read -r apk _; do
   replaces=$(pkginfo replaces | tr '\n' ' ')
   priority=$(pkginfo replaces_priority)
   if [ -e "$P/.trigger" ] && [ -n "$triggers" ]; then echo "$csum ${triggers% }" >> "$WORK/db/triggers"; fi
-  # The SHA-1 of every file's data and every symlink's target: "<hex> <path>".
+  # The SHA-1 of every file's data (from the archive: some files their owner may not read, such
+  # as bin/bbsuid, 4111) and every symlink's target: "<hex> <path>". Hard links: their target's.
   rm -f "$P"/.PKGINFO "$P"/.SIGN.* "$P"/.pre-* "$P"/.post-* "$P"/.trigger
-  (cd "$P" && find . -type f -print0 | sort -z | xargs -0r sha1sum | sed 's|^\([0-9a-f]*\)  \./|\1 |') > "$WORK/db/sums"
+  tar -xzf "$WORK/apk/$apk" --warning=no-unknown-keyword \
+    --to-command='printf "%s %s\n" "$(sha1sum | cut -c1-40)" "$TAR_FILENAME"' > "$WORK/db/sums"
   (cd "$P" && find . -type l -printf '%P\0%l\0') | while IFS= read -r -d '' path && IFS= read -r -d '' target; do
     echo "$(printf '%s' "$target" | sha1sum | cut -d' ' -f1) $path"
   done >> "$WORK/db/sums"
@@ -171,7 +171,7 @@ while IFS=$'\t' read -r apk _; do
       if (line ~ /^\.[^\/]*$/) next
       kind = substr(perm, 1, 1)
       if (kind == "l") sub(/ -> .*/, "", line)
-      if (kind == "h") sub(/ link to .*/, "", line)
+      if (kind == "h") { target = line; sub(/^.* link to /, "", target); sub(/ link to .*/, "", line); sum[line] = sum[target] }
       acl = owner[1] ":" owner[2] ":" mode(perm)
       if (kind == "d") {
         sub(/\/$/, "", line)
@@ -193,7 +193,8 @@ while IFS=$'\t' read -r apk _; do
       }
       print ""
     }' >> "$WORK/db/installed"
-  tar -cf - -C "$P" . | tar -xpf - -C "$R"
+  tar -xpzf "$WORK/apk/$apk" -C "$R" --warning=no-unknown-keyword --anchored \
+    --exclude=.PKGINFO --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude=.trigger
 done < "$WORK/packages.txt"
 rm -rf "$P"
 install -m 644 "$WORK/db/installed" "$WORK/db/triggers" "$R/lib/apk/db/"

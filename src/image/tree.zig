@@ -149,10 +149,12 @@ pub const DirOptions = struct {
     gid: ?u32 = 0,
 };
 
-pub const ReadError = Error || Io.Dir.OpenError || Io.Dir.Iterator.Error || error{ StatFailed, ReadLinkFailed, NameTooLong };
+pub const ReadError = Error || Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.ReadFileAllocError ||
+    error{ StatFailed, ReadLinkFailed, NameTooLong, ChmodFailed };
 
 /// Reads the host directory `path` into `t.root` (the root takes the directory's mode and time).
-/// File contents stay on the host (`Data.path`) and are read when the image is written.
+/// File contents stay on the host (`Data.path`) and are read when the image is written, but for
+/// files their owner, the user running this, may not read (see `readOwnUnreadable`).
 pub fn fromDir(t: *Tree, io: Io, path: []const u8, options: DirOptions) ReadError!void {
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
@@ -200,6 +202,12 @@ fn readDir(
             .file => {
                 n.size = st.size;
                 n.data = .{ .path = full };
+                if (st.mode & 0o400 == 0 and st.uid == linux.geteuid()) {
+                    if (try readOwnUnreadable(t.arena, io, dir, name, st.mode)) |bytes| {
+                        n.size = bytes.len;
+                        n.data = .{ .bytes = bytes };
+                    }
+                }
             },
             .symlink => {
                 var buffer: [4096]u8 = undefined;
@@ -222,6 +230,35 @@ fn readDir(
     }
 }
 
+/// The contents of a file of ours that we may not read (no u+r: busybox-suid's bin/bbsuid is
+/// 4111), read through a moment of u+r, after which the file has its own mode again; the node
+/// keeps that mode too. Null: the file can be read as it is (root may read any file).
+fn readOwnUnreadable(arena: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, mode: u32) ReadError!?[]u8 {
+    if (dir.openFile(io, name, .{})) |f| {
+        f.close(io);
+        return null;
+    } else |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => {},
+        else => |e| return e,
+    }
+    try chmodAt(dir, name, (mode & 0o7777) | 0o400);
+    const bytes = dir.readFileAlloc(io, name, arena, .unlimited);
+    try chmodAt(dir, name, mode & 0o7777);
+    return try bytes;
+}
+
+fn chmodAt(dir: Io.Dir, name: []const u8, mode: u32) error{ ChmodFailed, NameTooLong }!void {
+    var buffer: [std.fs.max_name_bytes + 1]u8 = undefined;
+    if (linux.errno(linux.fchmodat(dir.handle, try zeroTerminated(&buffer, name), mode)) != .SUCCESS) return error.ChmodFailed;
+}
+
+fn zeroTerminated(buffer: *[std.fs.max_name_bytes + 1]u8, name: []const u8) error{NameTooLong}![:0]const u8 {
+    if (name.len >= buffer.len) return error.NameTooLong;
+    @memcpy(buffer[0..name.len], name);
+    buffer[name.len] = 0;
+    return buffer[0..name.len :0];
+}
+
 fn setAttributes(n: *Node, st: linux.Statx, options: DirOptions) void {
     n.mode = @intCast(st.mode & 0o7777);
     n.uid = options.uid orelse st.uid;
@@ -230,13 +267,10 @@ fn setAttributes(n: *Node, st: linux.Statx, options: DirOptions) void {
 }
 
 fn statAt(dir: Io.Dir, name: []const u8) error{ StatFailed, NameTooLong }!linux.Statx {
-    var path: [std.fs.max_name_bytes + 1]u8 = undefined;
-    if (name.len >= path.len) return error.NameTooLong;
-    @memcpy(path[0..name.len], name);
-    path[name.len] = 0;
+    var buffer: [std.fs.max_name_bytes + 1]u8 = undefined;
     var st: linux.Statx = undefined;
     const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .GID = true, .INO = true, .SIZE = true, .MTIME = true };
-    const rc = linux.statx(dir.handle, path[0..name.len :0], linux.AT.SYMLINK_NOFOLLOW, mask, &st);
+    const rc = linux.statx(dir.handle, try zeroTerminated(&buffer, name), linux.AT.SYMLINK_NOFOLLOW, mask, &st);
     if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
     return st;
 }
@@ -261,4 +295,36 @@ test Tree {
     try std.testing.expectEqual(null, t.lookup("etc/a"));
     try std.testing.expectError(error.NotADirectory, t.mkdirs("etc/hostname/x"));
     try std.testing.expectError(error.BadName, t.put(t.root, "..", etc));
+}
+
+test "fromDir: a file its owner may not read keeps its mode" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/bin/bbsuid", .data = "suid\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/bin/sh", .data = "sh\n" });
+    try chmodAt(tmp.dir, "root/bin/bbsuid", 0o4111);
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/root", .{tmp.sub_path});
+    defer std.testing.allocator.free(root);
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var t = try Tree.init(arena_state.allocator());
+    try fromDir(&t, io, root, .{});
+    const suid = t.lookup("bin/bbsuid").?;
+    try std.testing.expectEqual(0o4111, suid.mode);
+    try std.testing.expectEqual(5, suid.size);
+    // Read now, through a moment of u+r (or as it is, by root: then when the image is written).
+    switch (suid.data) {
+        .bytes => |b| try std.testing.expectEqualStrings("suid\n", b),
+        .path => try std.testing.expectEqual(0, linux.geteuid()),
+        .range => return error.TestUnexpectedResult,
+    }
+    // A readable file stays on the host.
+    try std.testing.expect(t.lookup("bin/sh").?.data == .path);
+    // The host file has its own mode again.
+    var bin = try tmp.dir.openDir(io, "root/bin", .{});
+    defer bin.close(io);
+    try std.testing.expectEqual(0o104111, (try statAt(bin, "bbsuid")).mode);
 }

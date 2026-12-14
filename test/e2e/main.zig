@@ -8,7 +8,8 @@
 //!   boot      the page with `#wisp=`: the shell prompt, `uname -a`, http:// and https://example.com
 //!             with `wget` in the guest
 //!   apk       the demo's apk database: `apk update`, every package of /etc/apk/world installed
-//!             (`apk info -e`), `apk add less` installs only less, `apk audit --system` and
+//!             (`apk info -e`), `apk add less` installs only less, `apk audit --system` (also
+//!             with `--check-permissions`: owners and modes, /bin/bbsuid's 4111) and
 //!             `apk fix` find nothing to do
 //!   overlay   a file written and synced, the page reloaded: the file is still there (the disk
 //!             overlay in OPFS)
@@ -677,15 +678,26 @@ fn apk(p: *Page, arena: std.mem.Allocator) !void {
         .show = true,
     });
     _ = try p.check(arena, .{ .command = "less --version | head -1", .expect = &.{"less "} });
-    // Every installed file is as its package has it (configuration files aside: the demo's own).
-    const audit = try p.check(arena, .{ .command = "apk audit --system; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
-    const audit_lines = std.mem.count(u8, audit, "\n");
-    if (audit_lines > 1) {
-        p.run.log("FAIL: apk audit --system found differences", .{});
-        return error.CheckFailed;
+    // Every installed file is as its package has it (configuration files aside: the demo's own),
+    // with its package's owner and mode too (busybox-suid's bbsuid, which its owner may not read,
+    // is 4111).
+    for ([_][]const u8{ "apk audit --system", "apk audit --system --check-permissions" }) |audit_command| {
+        const command = try std.fmt.allocPrint(arena, "{s}; echo apk-exit-$?", .{audit_command});
+        const audit = try p.check(arena, .{ .command = command, .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
+        if (std.mem.count(u8, audit, "\n") > 1) {
+            p.run.log("FAIL: {s} found differences", .{audit_command});
+            return error.CheckFailed;
+        }
     }
+    _ = try p.check(arena, .{ .command = "stat -c '%a %u:%g %n' /bin/bbsuid", .expect = &.{"4111 0:0 /bin/bbsuid"} });
     // Configuration files the demo changed (inittab, shadow, ...): listed, as apk sees them.
     _ = try p.check(arena, .{ .command = "apk audit; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
+    // The same with owners and modes: nothing more.
+    _ = try p.check(arena, .{
+        .command = "apk audit > /tmp/audit; apk audit --check-permissions > /tmp/audit-p; cmp /tmp/audit /tmp/audit-p && echo audit-permissions-ok",
+        .expect = &.{"audit-permissions-ok"},
+        .timeout_s = 240,
+    });
     _ = try p.check(arena, .{ .command = "apk fix; echo apk-exit-$?", .expect = &.{ "OK:", "apk-exit-0" }, .reject = &.{ "ERROR", "WARNING", "Reinstalling", "Purging" }, .timeout_s = 240, .show = true });
 }
 
