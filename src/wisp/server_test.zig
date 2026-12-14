@@ -631,3 +631,110 @@ test "wasm-vm's extensions: half-close and ICMP echo, and without them" {
     try plain.send(.{ .stream_id = 2, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = "127.0.0.1" } } });
     try testing.expectEqualDeep(wisp.Packet{ .stream_id = 2, .payload = .{ .close = .invalid_info } }, try nextNotContinue(&plain));
 }
+
+/// What `sendThenRead`'s destination read after its own end.
+const AfterEnd = struct {
+    got: [256]u8 = undefined,
+    len: usize = 0,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn isDone(a: *AfterEnd) bool {
+        return a.done.load(.acquire);
+    }
+};
+
+/// Accepts one connection, sends "hello" and shuts its sending side down, then reads to the end.
+fn sendThenRead(listener: *net.Server, io: Io, result: *AfterEnd) Io.Cancelable!void {
+    defer result.done.store(true, .release);
+    const stream = listener.accept(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    defer stream.close(io);
+    var writer = stream.writer(io, &.{});
+    writer.interface.writeAll("hello") catch return;
+    stream.shutdown(io, .send) catch return;
+    var buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &buffer);
+    while (reader.interface.peekGreedy(1)) |bytes| {
+        const k = @min(bytes.len, result.got.len - result.len);
+        @memcpy(result.got[result.len..][0..k], bytes[0..k]);
+        result.len += k;
+        reader.interface.tossBuffered();
+    } else |_| {}
+}
+
+/// A v2 client listing the extensions in `ids` (and UDP and stream confirmation).
+fn handshake(c: *Client, io: Io, port: u16, ids: []const wisp.ExtensionId) !void {
+    try testing.expectEqual(101, try c.connect(io, port, "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    _ = (try c.receive()).?;
+    var exts: [64]u8 = undefined;
+    var n = try wisp.putExtension(&exts, 0, .udp, "");
+    n = try wisp.putExtension(&exts, n, .stream_confirmation, "");
+    for (ids) |id| n = try wisp.putExtension(&exts, n, id, "");
+    try c.send(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } });
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+}
+
+test "wasm-vm's extensions: downlink half-close" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null });
+    defer f.stop();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    // The server lists it.
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    const info = (try c.receive()).?;
+    var listed = false;
+    var it: wisp.ExtensionIterator = .{ .bytes = info.payload.info.extensions };
+    while (try it.next()) |ext| {
+        if (ext.id == .downlink_half_close) listed = true;
+    }
+    try testing.expect(listed);
+    c.close();
+
+    // A destination that sends, ends its side and then waits for the client's data: DATA, then
+    // SHUTDOWN, and the stream stays open for the client's DATA. The client's SHUTDOWN ends it.
+    for ([_]bool{ true, false }) |uplink_shutdown| {
+        var dest = try loopback.listen(io, .{});
+        defer dest.deinit(io);
+        var after: AfterEnd = .{};
+        var dest_future = try io.concurrent(sendThenRead, .{ &dest, io, &after });
+        defer dest_future.cancel(io) catch {};
+        try handshake(&c, io, f.port(), &.{ .half_close, .downlink_half_close });
+        defer c.close();
+        try c.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = dest.socket.address.getPort(), .hostname = "127.0.0.1" } } });
+        try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .data = "hello" } }, try nextNotContinue(&c));
+        try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .shutdown }, try nextNotContinue(&c));
+        try c.send(.{ .stream_id = 1, .payload = .{ .data = "after " } });
+        try c.send(.{ .stream_id = 1, .payload = .{ .data = "the end" } });
+        if (uplink_shutdown) {
+            // Both sides are done: the server ends the stream.
+            try c.send(.{ .stream_id = 1, .payload = .shutdown });
+            try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, try nextNotContinue(&c));
+        } else {
+            // The client closes it: what it sent still goes out first.
+            try c.send(.{ .stream_id = 1, .payload = .{ .close = .voluntary } });
+        }
+        try eventually(io, &after, AfterEnd.isDone);
+        try testing.expectEqualStrings("after the end", after.got[0..after.len]);
+    }
+
+    // Without the downlink half-close the destination's end closes the stream, as before.
+    {
+        var dest = try loopback.listen(io, .{});
+        defer dest.deinit(io);
+        var after: AfterEnd = .{};
+        var dest_future = try io.concurrent(sendThenRead, .{ &dest, io, &after });
+        defer dest_future.cancel(io) catch {};
+        try handshake(&c, io, f.port(), &.{.half_close});
+        defer c.close();
+        try c.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = dest.socket.address.getPort(), .hostname = "127.0.0.1" } } });
+        try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .data = "hello" } }, try nextNotContinue(&c));
+        try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, try nextNotContinue(&c));
+    }
+}

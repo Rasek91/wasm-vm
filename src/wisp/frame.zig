@@ -6,14 +6,22 @@
 //! Every packet is a type byte, a little-endian u32 stream id and a payload. Stream 0 is the
 //! connection itself: the server's initial CONTINUE (and in v2 the INFO handshake before it).
 //!
-//! Two v2 extensions of wasm-vm's own (ids 0xe0 and 0xe1, used only when both sides list them in
+//! Three v2 extensions of wasm-vm's own (ids 0xe0-0xe2, used only when both sides list them in
 //! their INFO, so other servers and clients never see them):
-//! - TCP half-close (`ExtensionId.half_close`, no payload either way): the client may send
-//!   SHUTDOWN (type 0xe0, no payload) on a TCP stream after its last DATA, for the FIN of its
-//!   end: the server shuts down the writing side of the stream's socket (`shutdown(SHUT_WR)`)
+//! - TCP half-close of the uplink (`ExtensionId.half_close`, no payload either way): the client
+//!   may send SHUTDOWN (type 0xe0, no payload) on a TCP stream after its last DATA, for the FIN of
+//!   its end: the server shuts down the writing side of the stream's socket (`shutdown(SHUT_WR)`)
 //!   once everything buffered before it went out, and goes on relaying what the destination
 //!   sends until it closes (CLOSE 0x02, as without the extension). SHUTDOWN takes nothing from
 //!   the window; DATA after it is dropped; a server ignores it on other streams.
+//! - TCP half-close of the downlink (`ExtensionId.downlink_half_close`, no payload either way):
+//!   when the destination closes its sending side (its FIN: the end of the stream's data), the
+//!   server sends SHUTDOWN (0xe0, no payload) after the stream's last DATA instead of CLOSE, and
+//!   keeps the socket open for the client's DATA. The stream ends (CLOSE 0x02 from the server)
+//!   once the client is done too: it sent SHUTDOWN (with the uplink half-close) and everything
+//!   went out, or it closes the stream itself (CLOSE; the server sends what is buffered first). A
+//!   failure on the socket after it (the destination resets the connection) ends the stream as
+//!   usual (CLOSE 0x03).
 //! - ICMP echo (`ExtensionId.icmp`): the server's payload is one byte saying which families it
 //!   can ping (`icmp_ipv4`, `icmp_ipv6`), the client's is empty. A CONNECT of stream type 0xe1
 //!   (`StreamType.icmp`; the port is ignored, 0) opens an ICMP stream to the host, which the
@@ -35,7 +43,8 @@ pub const PacketType = enum(u8) {
     close = 0x04,
     /// v2 only: the handshake on stream 0.
     info = 0x05,
-    /// The half-close extension: the client is done sending on the TCP stream.
+    /// The half-close extensions: the client (or, downlink, the destination) is done sending on
+    /// the TCP stream.
     shutdown = 0xe0,
     _,
 };
@@ -87,6 +96,8 @@ pub const ExtensionId = enum(u8) {
     half_close = 0xe0,
     /// wasm-vm's: ICMP echo streams; the server's payload is a byte of `icmp_ipv4 | icmp_ipv6`.
     icmp = 0xe1,
+    /// wasm-vm's: SHUTDOWN from the server, the half-close of a TCP stream's downlink.
+    downlink_half_close = 0xe2,
     _,
 };
 

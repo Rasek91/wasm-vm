@@ -44,7 +44,10 @@
 //!
 //! The guest's FIN: with wasm-vm's half-close extension it goes to the server as a SHUTDOWN, and
 //! the connection stays open for the reply (tcp.zig); without it, it lingers until the remote has
-//! been quiet for a while.
+//! been quiet for a while. The remote's FIN: with the downlink half-close extension the server
+//! sends a SHUTDOWN, which becomes the FIN to the guest, and the stream stays open for what the
+//! guest still sends; without it, the server closes the stream, and the guest's later data gets
+//! an RST.
 //!
 //! Not handled: IP fragments from the guest (dropped; datagrams to the guest are fragmented),
 //! DHCPv6, ICMP beyond echo, and ICMP errors from beyond the gateway.
@@ -145,7 +148,7 @@ const Unreachable = enum { port, host, prohibited };
 pub const Feed = enum(u32) {
     accepted = 0,
     /// A DATA packet for a connection without room for it: offer it again later, and the
-    /// stream's DATA and CLOSE packets after it only after it.
+    /// stream's DATA, SHUTDOWN and CLOSE packets after it only after it.
     held = 1,
     /// The server broke the protocol: drop the connection.
     failed = 2,
@@ -292,6 +295,11 @@ pub const Stack = struct {
         const ev = s.client.receive(bytes) catch return .failed;
         switch (ev) {
             .none, .ready, .window => {},
+            .shutdown => |user| if (user & (udp_user | icmp_user | probe_user) == 0) {
+                // The remote's FIN, after its data; the stream stays open for the guest's.
+                const e = &s.tcp[user];
+                if (e.conn.state != .closed and e.conn.state != .free) e.conn.remoteClosed(true);
+            },
             .connected => |user| if (user == probe_user) {
                 s.probed(true);
             } else if (user & udp_user == 0) s.tcp[user].conn.connected(s.now),
@@ -428,7 +436,9 @@ pub const Stack = struct {
             if (c.state == .closed) s.closeStream(e, .voluntary);
             s.flushUp(e);
             s.shutdownUp(e);
-            if (c.finished()) {
+            // (After the remote's FIN, with the downlink half-close, the guest's last data may
+            // still wait for the stream's window.)
+            if (c.finished() and (c.state == .closed or c.up.len == 0)) {
                 s.closeStream(e, .voluntary);
                 if (e.stream == 0) c.state = .free;
             }

@@ -148,12 +148,23 @@ const T = struct {
 
     /// `connect` with wasm-vm's extensions: half-close, and ICMP for the families `icmp`.
     fn connectWith(t: *T, window: u32, half_close: bool, icmp: u8) !void {
+        return t.connectExt(window, .{ .half_close = half_close, .icmp = icmp });
+    }
+
+    const Extensions = struct {
+        half_close: bool = false,
+        icmp: u8 = 0,
+        downlink_half_close: bool = false,
+    };
+
+    fn connectExt(t: *T, window: u32, e: Extensions) !void {
         t.s.wispOpen();
-        var exts: [32]u8 = undefined;
+        var exts: [48]u8 = undefined;
         var n = try frame.putExtension(&exts, 0, .udp, "");
         n = try frame.putExtension(&exts, n, .stream_confirmation, "");
-        if (half_close) n = try frame.putExtension(&exts, n, .half_close, "");
-        if (icmp != 0) n = try frame.putExtension(&exts, n, .icmp, &.{icmp});
+        if (e.half_close) n = try frame.putExtension(&exts, n, .half_close, "");
+        if (e.icmp != 0) n = try frame.putExtension(&exts, n, .icmp, &.{e.icmp});
+        if (e.downlink_half_close) n = try frame.putExtension(&exts, n, .downlink_half_close, "");
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .@"continue" = window } }));
         try testing.expect(t.s.client.ready());
@@ -984,4 +995,59 @@ test "ICMP extension: ICMPv6 echo" {
     const m = got[0].upper6();
     try testing.expectEqual(ndp.type_echo_reply, m[0]);
     try testing.expectEqualSlices(u8, ping[4..], m[4..]);
+}
+
+test "downlink half-close extension: the remote's FIN as a SHUTDOWN, the guest's data after it" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connectExt(128, .{ .downlink_half_close = true });
+    try testing.expect(t.s.client.downlink_half_close);
+    t.guestSyn(40000, remote, 7, 1000);
+    var sent = try t.sent();
+    const id = sent[0].stream_id;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .@"continue" = 128 } });
+    const ours = t.receive()[0].tcpOf().seg.seq +% 1;
+    t.guestTcp(40000, remote, 7, 1001, ours, tcp.ack, "");
+    // The remote sends, then shuts its sending side down: the data, then a FIN.
+    _ = t.server(.{ .stream_id = id, .payload = .{ .data = "hello" } });
+    _ = t.server(.{ .stream_id = id, .payload = .shutdown });
+    var got = t.receive();
+    try testing.expectEqualStrings("hello", got[0].tcpOf().seg.data);
+    try testing.expect(got[got.len - 1].tcpOf().seg.flags & tcp.fin != 0);
+    t.guestTcp(40000, remote, 7, 1001, ours +% 6, tcp.ack, "");
+    _ = t.receive();
+    // The guest goes on sending for minutes (more than `fin_wait_ms` in all): its data goes out on
+    // the same stream.
+    for (0..3) |i| {
+        t.now += 100_000;
+        t.guestTcp(40000, remote, 7, 1001 + @as(u32, @intCast(i)) * 5, ours +% 6, tcp.ack | tcp.psh, "after");
+        sent = try t.sent();
+        try testing.expectEqual(1, sent.len);
+        try testing.expectEqual(id, sent[0].stream_id);
+        try testing.expectEqualStrings("after", sent[0].payload.data);
+        got = t.receive();
+        try testing.expectEqual(1, got.len);
+        try testing.expectEqual(tcp.ack, got[0].tcpOf().seg.flags);
+    }
+    try t.expectCounts(1, 0);
+    // Then its FIN: once it is acknowledged, the stream closes (the server sends what it has
+    // first, then closes the socket).
+    t.guestTcp(40000, remote, 7, 1016, ours +% 6, tcp.ack | tcp.fin, "");
+    got = t.receive();
+    try testing.expectEqual(1017, got[0].tcpOf().seg.ack);
+    sent = try t.sent();
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqual(frame.CloseReason.voluntary, sent[0].payload.close);
+    try t.expectCounts(0, 0);
+
+    // A SHUTDOWN while a DATA packet is held: it waits its turn with the host (web/net.js), so
+    // the FIN still comes after all the data. Without the extension a SHUTDOWN means nothing.
+    try t.connect(128);
+    t.guestSyn(40001, remote, 7, 1000);
+    sent = try t.sent();
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .@"continue" = 128 } });
+    _ = t.receive();
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .shutdown });
+    got = t.receive();
+    try testing.expectEqual(0, got.len);
 }

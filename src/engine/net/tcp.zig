@@ -23,7 +23,10 @@
 //! back (`wantsStreamClose`), and then the stream is closed and a FIN follows. With it, the FIN
 //! goes on as a SHUTDOWN once everything before it went out (`wantsShutdown`), and the stream
 //! stays open until the remote closes, or has been silent for `half_closed_idle_ms`
-//! (`halfClosedIdle`). Errors on either side become an RST.
+//! (`halfClosedIdle`). The other way round, the remote's FIN (Wisp's CLOSE, or with the downlink
+//! half-close extension a SHUTDOWN, after which the guest may go on sending) becomes a FIN after
+//! the remote's last byte, and the guest has `fin_wait_ms` without a byte either way to close its
+//! side. Errors on either side become an RST.
 
 const std = @import("std");
 const Ring = @import("ring.zig").Ring;
@@ -56,7 +59,8 @@ pub const linger_after_data_ms = 1000;
 /// the remote before the stream is closed after all (a remote that never closes would hold its
 /// slot forever; conntrack gives such connections 2 minutes).
 pub const half_closed_idle_ms = 600_000;
-/// How long the guest may take to close its side after the remote's FIN was acknowledged.
+/// How long the guest may stay without a byte either way before it closes its side, after the
+/// remote's FIN was acknowledged.
 pub const fin_wait_ms = 120_000;
 
 pub const Segment = struct {
@@ -215,8 +219,9 @@ pub const Conn = struct {
     timer_at: i64 = never,
     /// When the state began to wait for something (connect, the guest's FIN).
     since: i64 = 0,
-    /// The last data from the remote, and from the guest's FIN.
+    /// The last data from the remote and from the guest, and the guest's FIN.
     last_down: i64 = 0,
+    last_up: i64 = 0,
     fin_at: i64 = 0,
     /// Remote bytes before the guest's FIN.
     down_before_fin: bool = false,
@@ -410,6 +415,7 @@ pub const Conn = struct {
             const n = @min(data.len, c.up.free());
             c.up.write(data[0..n]);
             c.rcv_nxt +%= @intCast(n);
+            if (n > 0) c.last_up = now;
             if (n < data.len) return; // past the window: the rest (and a FIN) comes again
         }
         if (s.flags & fin == 0) return;
@@ -430,7 +436,7 @@ pub const Conn = struct {
             .connecting => if (now - c.since > connect_timeout_ms) c.abort(),
             .syn_received, .established => {},
         }
-        if (c.remote_fin and c.fin_acked and !c.guest_fin and now - c.last_down > fin_wait_ms) return c.abort();
+        if (c.remote_fin and c.fin_acked and !c.guest_fin and now - @max(c.last_down, c.last_up) > fin_wait_ms) return c.abort();
         if (now < c.timer_at) return;
         c.rto = @min(c.rto * 2, max_rto_ms);
         if (c.state == .established and c.snd_wnd == 0 and c.down.len > 0) {

@@ -271,16 +271,22 @@ the status line and the console say how it's going. No inbound connections. The 
 where the guest may go (`wasm-vm wisp` alone lists its options: by default no private or loopback
 addresses).
 
-Wisp itself has no half-close and no ICMP, so `wasm-vm wisp` and the engine add two Wisp v2
-extensions of their own, which they use only when both list them in the handshake (other Wisp
-servers work as before, without them):
-- TCP half-close: when the guest closes its sending side first (`shutdown(SHUT_WR)`: `printf x |
-  nc -N host port`, busybox `nc`, some HTTP/1.0 and RPC clients), the server shuts down the sending
-  side of its socket too, so the remote sees the end at once, and its answer comes back however
-  long it takes; the connection ends when the remote closes (or after 10 minutes without a byte
-  from it). Without the extension the engine can't pass the end on: the connection stays open
-  until the remote has been quiet for 30 s (1 s if it had sent something already), then closes; a
-  later answer is lost, and a remote that waits for the end sees it only then, as a full close.
+Wisp itself has no half-close and no ICMP, so `wasm-vm wisp` and the engine add Wisp v2 extensions
+of their own, which they use only when both list them in the handshake (other Wisp servers work as
+before, without them):
+- TCP half-close, the guest's side: when the guest closes its sending side first
+  (`shutdown(SHUT_WR)`: `printf x | nc -N host port`, busybox `nc`, some HTTP/1.0 and RPC clients),
+  the server shuts down the sending side of its socket too, so the remote sees the end at once, and
+  its answer comes back however long it takes; the connection ends when the remote closes (or after
+  10 minutes without a byte from it). Without the extension the engine can't pass the end on: the
+  connection stays open until the remote has been quiet for 30 s (1 s if it had sent something
+  already), then closes; a later answer is lost, and a remote that waits for the end sees it only
+  then, as a full close.
+- TCP half-close, the remote's side: when the remote closes its sending side first (it sends
+  everything, `shutdown(SHUT_WR)`s and then waits for the guest's last data, as `nc -N` on the far
+  side does), the guest gets the FIN after the remote's data, and what it sends after that still
+  reaches the remote; the connection ends once both sides are done. Without the extension the
+  remote's FIN ends the connection: the guest's data after it is lost (an RST).
 - ICMP echo: `ping` to hosts beyond the gateway (IPv4, and IPv6 when the guest has it) goes out
   through the server, which needs ping sockets (Linux allows them to the groups in
   `sysctl net.ipv4.ping_group_range`, for both families; most distributions and Docker allow every
@@ -288,8 +294,8 @@ servers work as before, without them):
   ping`) and offers the extension for those families. The egress policy applies as for TCP and
   UDP. Without it, pings beyond the gateway and the DNS address get no answer. There are no ICMP
   errors from beyond (a ping to an unreachable host just goes unanswered).
-- `--no-half-close` and `--no-icmp` turn them off. The protocol is described in
-  src/wisp/frame.zig.
+- `--no-half-close` (both half-closes), `--no-downlink-half-close` (the remote's side only) and
+  `--no-icmp` turn them off. The protocol is described in src/wisp/frame.zig.
 
 A TCP connection the server can't open because the host is unreachable, the connect timed out or
 the policy blocks it gets the guest an ICMP host unreachable (administratively prohibited for the
