@@ -1,6 +1,6 @@
 // The fetch network (web/fetchnet.js FetchBackend on zig-out/web/fetchnet.wasm) in node, with a
 // fake fetch(): the Wisp handshake, DNS, HTTP requests and responses, failures as 502s, redirects,
-// a 10 MB body with flow control, and TLS against node's own client (OpenSSL): TLS 1.3 with both
+// a 10 MB body with flow control, WebSocket upgrades with a fake WebSocket, and TLS against node's own client (OpenSSL): TLS 1.3 with both
 // cipher suites, x25519, secp256r1 and a HelloRetryRequest, the certificate checked against the CA;
 // TLS 1.2 with each of its suites, with and without the extended master secret, and the clients it
 // refuses (CBC or RSA key exchange only, TLS 1.1, renegotiation).
@@ -40,11 +40,11 @@ const close = (id) => packet(4, id, new Uint8Array([2]));
 
 // The engine's side: every packet the backend sends, per stream, and the credit it gets back.
 class Engine {
-  constructor(fetch, { ports = [80, 443, 8080, 8443], ack = true } = {}) {
+  constructor(fetch, { ports = [80, 443, 8080, 8443], ack = true, WebSocket } = {}) {
     this.packets = [];
     this.streams = new Map();
     this.listeners = new Map();
-    this.backend = new FetchBackend(module, { ports, fetch, send: (ps) => this.got(ps) });
+    this.backend = new FetchBackend(module, { ports, fetch, WebSocket, send: (ps) => this.got(ps) });
     this.ack = ack;
   }
 
@@ -442,6 +442,152 @@ test('flow control: without credit, a body stops at the window', async () => {
   e.send(close(1));
   await tick(50);
   assert.equal(e.backend.stats().fetching, 0);
+});
+
+// A fake browser WebSocket: opens (or fails) on the next tick, records what is sent, and the
+// test plays the server with `serverSend` and `serverClose`.
+class FakeWebSocket {
+  static all = [];
+
+  constructor(url, protocols) {
+    if (protocols.includes('bad token')) throw new DOMException('bad protocol', 'SyntaxError');
+    Object.assign(this, { url, protocols, sent: [], closed: null, protocol: '', binaryType: 'blob' });
+    FakeWebSocket.all.push(this);
+    setTimeout(() => {
+      if (url.includes('down.test')) return this.onclose?.({ code: 1006, reason: '' });
+      this.protocol = protocols.find((p) => p === 'v2') ?? '';
+      this.onopen?.();
+    }, 1);
+  }
+
+  send(data) {
+    this.sent.push(typeof data === 'string' ? data : Buffer.from(data));
+  }
+
+  close(code, reason) {
+    this.closed = [code, reason];
+  }
+
+  serverSend(data) {
+    this.onmessage?.({ data: typeof data === 'string' ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.length) });
+  }
+
+  serverClose(code, reason) {
+    this.onclose?.({ code, reason });
+  }
+}
+
+// A client's (masked) frame.
+function wsFrame(opcode, payload, fin = true) {
+  const p = typeof payload === 'string' ? enc.encode(payload) : payload;
+  const len = p.length < 126 ? [p.length] : p.length < 65536 ? [126, p.length >> 8, p.length & 255] : [127, 0, 0, 0, 0, 0, p.length >> 16, (p.length >> 8) & 255, p.length & 255];
+  const key = [1, 2, 3, 4];
+  return Buffer.from([(fin ? 0x80 : 0) | opcode, 0x80 | len[0], ...len.slice(1), ...key, ...p.map((b, i) => b ^ key[i & 3])]);
+}
+
+// The server's (unmasked) frames in `bytes`: [opcode, payload].
+function wsFrames(bytes) {
+  const out = [];
+  for (let at = 0; at < bytes.length;) {
+    let len = bytes[at + 1] & 0x7f;
+    let head = 2;
+    if (len === 126) [len, head] = [bytes.readUInt16BE(at + 2), 4];
+    else if (len === 127) [len, head] = [Number(bytes.readBigUInt64BE(at + 2)), 10];
+    out.push([bytes[at] & 0x0f, bytes.subarray(at + head, at + head + len)]);
+    at += head + len;
+  }
+  return out;
+}
+
+const upgrade = (path, protocols = '') => `GET ${path} HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+  `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${protocols ? `Sec-WebSocket-Protocol: ${protocols}\r\n` : ''}\r\n`;
+
+test('WebSockets: the 101 once open, messages and close both ways, a failed open, the guest going away', async () => {
+  const e = new Engine(fakeFetch([]), { WebSocket: FakeWebSocket });
+  e.backend.ca(null);
+  e.backend.open();
+  const bytes = (id) => Buffer.concat(e.streams.get(id) ?? []);
+  e.send(connect(1, true, '198.18.0.1', 8080), data(1, upgrade('/chat?x=1', 'v1, v2')));
+  await until(() => bytes(1).length > 0, '101');
+  const ws = FakeWebSocket.all.at(-1);
+  assert.equal(ws.url, 'ws://ws.test/chat?x=1');
+  assert.deepEqual(ws.protocols, ['v1', 'v2']);
+  assert.equal(ws.binaryType, 'arraybuffer');
+  assert.equal(bytes(1).toString(), 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+    'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: v2\r\n\r\n');
+  e.streams.set(1, []);
+  // Guest to server: text, binary in fragments, a large one; a ping answered here.
+  const large = new Uint8Array(200_000).map((_, i) => i * 13);
+  e.send(data(1, Buffer.concat([wsFrame(1, 'héllo'), wsFrame(2, 'ab', false), wsFrame(9, 'p'), wsFrame(0, 'c'), wsFrame(2, large)])));
+  assert.deepEqual(ws.sent.slice(0, 2), ['héllo', Buffer.from('abc')]);
+  assert.ok(Buffer.from(large).equals(ws.sent[2]));
+  assert.deepEqual(wsFrames(bytes(1)), [[0xa, Buffer.from('p')]]);
+  e.streams.set(1, []);
+  // Server to guest: text stays text, binary binary.
+  ws.serverSend('hi there');
+  ws.serverSend(large);
+  const got = wsFrames(bytes(1));
+  assert.deepEqual(got.map((f) => f[0]), [1, 2]);
+  assert.equal(got[0][1].toString(), 'hi there');
+  assert.ok(got[1][1].equals(Buffer.from(large)));
+  e.streams.set(1, []);
+  // The guest closes with 1001: the browser may only send 1000.
+  e.send(data(1, wsFrame(8, Buffer.from([0x03, 0xe9, 0x62, 0x79, 0x65]))));
+  assert.deepEqual(ws.closed, [1000, 'bye']);
+  ws.serverClose(1000, 'bye');
+  assert.deepEqual(wsFrames(bytes(1)), [[8, Buffer.from([0x03, 0xe8, 0x62, 0x79, 0x65])]]);
+  assert.equal(e.closed(1), 0x02);
+
+  // The server closes first; the guest answers.
+  e.send(connect(2, true, '198.18.0.1', 80), data(2, upgrade('/x')));
+  await until(() => bytes(2).length > 0, '101');
+  e.streams.set(2, []);
+  FakeWebSocket.all.at(-1).serverClose(4001, 'done');
+  assert.deepEqual(wsFrames(bytes(2)), [[8, Buffer.from([0x0f, 0xa1, ...enc.encode('done')])]]);
+  assert.equal(e.closed(2), undefined);
+  e.send(data(2, wsFrame(8, Buffer.from([0x0f, 0xa1]))));
+  assert.equal(e.closed(2), 0x02);
+
+  // No connection, or a subprotocol the browser refuses: a 502 that says why.
+  e.send(connect(3, true, '198.18.0.1', 80), data(3, upgrade('/x').replace('ws.test', 'down.test')));
+  await until(() => e.closed(3) !== undefined, '502');
+  assert.match(bytes(3).toString(), /^HTTP\/1\.1 502 Bad Gateway\r\n[^]*new WebSocket\(ws:\/\/down\.test\/x\) didn't open \(1006\)/);
+  e.send(connect(4, true, '198.18.0.1', 80), data(4, upgrade('/x', 'bad token')));
+  await until(() => e.closed(4) !== undefined, '502');
+  assert.match(bytes(4).toString(), /502 Bad Gateway[^]*failed: SyntaxError: bad protocol/);
+
+  // The guest goes away: the WebSocket is closed.
+  e.send(connect(5, true, '198.18.0.1', 80), data(5, upgrade('/x')));
+  await until(() => bytes(5).length > 0, '101');
+  e.send(close(5));
+  assert.deepEqual(FakeWebSocket.all.at(-1).closed, [undefined, undefined]);
+  assert.equal(e.backend.stats().fetching, 0);
+  assert.equal(e.backend.stats().websockets, 5);
+});
+
+test('WebSockets: the messages for the guest wait for the engine\'s credit', async () => {
+  const e = new Engine(fakeFetch([]), { WebSocket: FakeWebSocket, ack: false });
+  e.backend.ca(null);
+  e.backend.open();
+  e.send(connect(1, true, '198.18.0.1', 80), data(1, upgrade('/x')));
+  await until(() => (e.streams.get(1) ?? []).length > 0, '101');
+  const ws = FakeWebSocket.all.at(-1);
+  const sent = () => (e.streams.get(1) ?? []).reduce((n, p) => n + p.length, 0);
+  for (let i = 0; i < 40; i++) ws.serverSend(new Uint8Array(100_000).fill(i));
+  ws.serverClose(1000, '');
+  const first = sent();
+  assert.ok(first > 1 << 20 && first < 1.2 * (1 << 20), `${first} bytes went out`);
+  e.backend.credit([[1, first]]);
+  await tick(10);
+  assert.ok(sent() > first, 'credit lets more go');
+  e.backend.credit([[1, 1 << 30]]);
+  e.backend.credit([[1, 1 << 30]]);
+  e.backend.credit([[1, 1 << 30]]);
+  e.backend.credit([[1, 1 << 30]]);
+  await tick(10);
+  const frames = wsFrames(Buffer.concat(e.streams.get(1)).subarray(Buffer.concat(e.streams.get(1)).indexOf('\r\n\r\n') + 4));
+  assert.equal(frames.length, 41);
+  assert.deepEqual(frames.at(-1), [8, Buffer.from([0x03, 0xe8])]);
 });
 
 test('options, and the CA as a cpio archive after an initramfs', () => {

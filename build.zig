@@ -28,7 +28,9 @@ pub fn build(b: *std.Build) void {
     }
 
     // The fetch network's end in the page (#net=fetch): zig-out/web/fetchnet.wasm, a Wisp server
-    // that answers DNS, ends TLS and turns HTTP requests into fetch() (src/fetchnet/).
+    // that answers DNS, ends TLS and turns HTTP requests into fetch() and WebSocket upgrades into
+    // the browser's WebSocket (src/fetchnet/; RFC 6455 framing from src/websocket/frame.zig).
+    const ws_frame = b.createModule(.{ .root_source_file = b.path("src/websocket/frame.zig") });
     const fetchnet = b.addExecutable(.{
         .name = "fetchnet",
         .root_module = b.createModule(.{
@@ -40,7 +42,10 @@ pub fn build(b: *std.Build) void {
             }),
             .optimize = if (optimize == .Debug) .Debug else .ReleaseFast,
             .strip = optimize != .Debug,
-            .imports = &.{.{ .name = "wisp_client", .module = wisp_client }},
+            .imports = &.{
+                .{ .name = "wisp_client", .module = wisp_client },
+                .{ .name = "ws_frame", .module = ws_frame },
+            },
         }),
     });
     fetchnet.entry = .disabled;
@@ -133,6 +138,7 @@ pub fn build(b: *std.Build) void {
     ocipull_tests.addImport("image", image);
     const fetchnet_tests = addTest(b, test_step, "src/fetchnet/root.zig", optimize, build_options);
     fetchnet_tests.addImport("wisp_client", wisp_client);
+    fetchnet_tests.addImport("ws_frame", ws_frame);
     const wisp_tests = addTest(b, test_step, "src/wisp/root.zig", optimize, build_options);
     wisp_tests.addImport("websocket", websocket);
     const cli_tests = addTest(b, test_step, "src/cli/main.zig", optimize, build_options);

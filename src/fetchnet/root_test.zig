@@ -289,3 +289,222 @@ test "the engine's DATA is flow-controlled with CONTINUE" {
     try t.data(13, &rest);
     try testing.expectEqual(@as(i64, 1050000), t.field(0, "bodyLength").integer);
 }
+
+const wsf = @import("ws_frame");
+
+/// A frame as a client sends it: masked.
+fn clientFrame(buf: []u8, fin: bool, opcode: wsf.Opcode, payload: []const u8) []u8 {
+    const key = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    var head: [wsf.max_header_len]u8 = undefined;
+    const h = (wsf.Header{ .fin = fin, .opcode = opcode, .mask = key, .len = payload.len }).encode(&head);
+    @memcpy(buf[0..h.len], h);
+    @memcpy(buf[h.len..][0..payload.len], payload);
+    root.unmask(key, buf[h.len..][0..payload.len]);
+    return buf[0 .. h.len + payload.len];
+}
+
+/// The guest's messages for the browser's WebSockets: [request, opcode, payload].
+fn wsRecords(net: *Net, out: *std.ArrayList(struct { u32, u8, []const u8 })) !void {
+    var at: usize = 0;
+    const b = net.ws_out.items;
+    while (at < b.len) {
+        const len = std.mem.readInt(u32, b[at + 5 ..][0..4], .little);
+        try out.append(testing.allocator, .{ std.mem.readInt(u32, b[at..][0..4], .little), b[at + 4], b[at + 9 ..][0..len] });
+        at += 9 + len;
+    }
+}
+
+const upgrade_request = "GET /chat?room=1 HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\n" ++
+    "Sec-WebSocket-Protocol: v3\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\nOrigin: http://x\r\n\r\n";
+
+test "a WebSocket upgrade goes to the browser's WebSocket; the 101 once it opened" {
+    const t = try T.init();
+    defer t.deinit();
+    var buf: [200000]u8 = undefined;
+    try t.connect(20, .tcp, "198.18.0.5", 80);
+    try t.data(20, upgrade_request);
+    try testing.expectEqual(@as(usize, 1), t.events.items.len);
+    try testing.expectEqualStrings("ws", t.field(0, "t").string);
+    try testing.expectEqualStrings("http://ws.test/chat?room=1", t.field(0, "url").string);
+    const protocols = t.field(0, "protocols").array.items;
+    try testing.expectEqual(@as(usize, 3), protocols.len);
+    try testing.expectEqualStrings("superchat", protocols[1].string);
+    try testing.expectEqualStrings("v3", protocols[2].string);
+    try testing.expectEqualStrings("", t.text(&buf));
+    const id: u32 = @intCast(t.field(0, "id").integer);
+    try testing.expectEqual(@as(u64, 1), t.net.stats.websockets);
+
+    // A frame before the 101 waits for it.
+    var f: [200]u8 = undefined;
+    try t.data(20, clientFrame(&f, true, .text, "early"));
+    try testing.expectEqual(@as(usize, 0), t.net.ws_out.items.len);
+    try testing.expect(try t.net.wsOpen(id, "superchat"));
+    try t.take();
+    try testing.expectEqualStrings("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: superchat\r\n\r\n", t.text(&buf));
+    var records: std.ArrayList(struct { u32, u8, []const u8 }) = .empty;
+    defer records.deinit(testing.allocator);
+    try wsRecords(&t.net, &records);
+    try testing.expectEqual(@as(usize, 1), records.items.len);
+    try testing.expectEqualStrings("early", records.items[0][2]);
+    records.clearRetainingCapacity();
+    t.net.ws_out.clearRetainingCapacity();
+
+    // Text, a fragmented binary message with a ping between the fragments, the 126 and 127
+    // length forms, split over DATA packets anywhere.
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(testing.allocator);
+    try wire.appendSlice(testing.allocator, clientFrame(&f, true, .text, "Hello"));
+    try wire.appendSlice(testing.allocator, clientFrame(&f, false, .binary, "ab"));
+    try wire.appendSlice(testing.allocator, clientFrame(&f, true, .ping, "p1"));
+    try wire.appendSlice(testing.allocator, clientFrame(&f, false, .continuation, "cd"));
+    try wire.appendSlice(testing.allocator, clientFrame(&f, true, .continuation, "e"));
+    var mid: [300]u8 = @splat('m');
+    try wire.appendSlice(testing.allocator, clientFrame(&buf, true, .binary, &mid));
+    var large: [100000]u8 = undefined;
+    for (&large, 0..) |*b, i| b.* = @truncate(i * 7);
+    try wire.appendSlice(testing.allocator, clientFrame(&buf, true, .binary, &large));
+    var at: usize = 0;
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (at < wire.items.len) {
+        const n = @min(wire.items.len - at, 777);
+        try t.net.input(try (frame.Packet{ .stream_id = 20, .payload = .{ .data = wire.items[at..][0..n] } }).encode(&buf));
+        at += n;
+        try wsRecords(&t.net, &records);
+        for (records.items) |r| {
+            try testing.expectEqual(id, r[0]);
+            try got.append(testing.allocator, r[1]);
+            try got.appendSlice(testing.allocator, r[2][0..@min(r[2].len, 8)]);
+            try got.append(testing.allocator, '|');
+            if (r[2].len == large.len) try testing.expectEqualSlices(u8, &large, r[2]);
+            if (r[2].len == mid.len) try testing.expectEqualSlices(u8, &mid, r[2]);
+        }
+        records.clearRetainingCapacity();
+        t.net.ws_out.clearRetainingCapacity();
+        try t.take();
+        // The pong, at once.
+        if (t.text(&buf).len > 0) try testing.expectEqualSlices(u8, &.{ 0x8a, 2, 'p', '1' }, t.text(&buf));
+    }
+    try testing.expectEqualStrings("\x01Hello|\x02abcde|\x02mmmmmmmm|\x02\x00\x07\x0e\x15\x1c\x23\x2a\x31|", got.items);
+    try testing.expectEqual(@as(u64, 5), t.net.stats.ws_up); // with "early"
+
+    // The browser's messages: unmasked frames, text stays text.
+    _ = try t.net.wsMessage(id, .text, "hi");
+    try t.take();
+    try testing.expectEqualSlices(u8, &.{ 0x81, 2, 'h', 'i' }, t.text(&buf));
+    _ = try t.net.wsMessage(id, .binary, &mid);
+    try t.take();
+    try testing.expectEqualSlices(u8, &.{ 0x82, 126, 1, 44 }, t.text(&buf)[0..4]);
+    const inflight = (try t.net.wsMessage(id, .binary, &large)).?;
+    try t.take();
+    const big = t.text(&buf);
+    try testing.expectEqualSlices(u8, &.{ 0x82, 127, 0, 0, 0, 0, 0, 1, 0x86, 0xa0 }, big[0..10]);
+    try testing.expectEqualSlices(u8, &large, big[10..]);
+    try testing.expect(inflight >= large.len);
+
+    // The guest closes: its close frame goes to the browser, whose close ends the connection.
+    var cb: [wsf.max_control_len]u8 = undefined;
+    try t.data(20, clientFrame(&f, true, .close, wsf.encodeClose(.going_away, "bye", &cb)));
+    try wsRecords(&t.net, &records);
+    try testing.expectEqual(@as(u8, 8), records.items[0][1]);
+    try testing.expectEqualSlices(u8, &.{ 0x03, 0xe9, 'b', 'y', 'e' }, records.items[0][2]);
+    try testing.expectEqual(@as(?frame.CloseReason, null), t.closed(20));
+    try t.net.wsClosed(id, 1000, "bye");
+    try t.take();
+    try testing.expectEqualSlices(u8, &.{ 0x88, 5, 0x03, 0xe8, 'b', 'y', 'e' }, t.text(&buf));
+    try testing.expectEqual(frame.CloseReason.voluntary, t.closed(20).?);
+    try testing.expectEqual(@as(u32, 0), t.net.stats.active);
+}
+
+test "WebSockets: the server closes first; a failed open is a 502; protocol errors; a broken connection" {
+    const t = try T.init();
+    defer t.deinit();
+    var buf: [4096]u8 = undefined;
+    var f: [200]u8 = undefined;
+    var cb: [wsf.max_control_len]u8 = undefined;
+
+    // The server closes: a close frame for the guest, and the connection ends after its answer.
+    try t.connect(21, .tcp, "198.18.0.5", 8080);
+    try t.data(21, upgrade_request);
+    try testing.expect(try t.net.wsOpen(1, ""));
+    try t.take();
+    try testing.expect(std.mem.indexOf(u8, t.text(&buf), "Sec-WebSocket-Protocol") == null);
+    try testing.expect(std.mem.indexOf(u8, t.text(&buf), "Extensions") == null);
+    try t.net.wsClosed(1, 4001, "server says bye");
+    try t.take();
+    try testing.expectEqualStrings("\x88\x11\x0f\xa1server says bye", t.text(&buf));
+    try testing.expectEqual(@as(?frame.CloseReason, null), t.closed(21));
+    // A message after the close frame is dropped; the guest's close frame ends it.
+    try t.data(21, clientFrame(&f, true, .text, "late"));
+    try t.data(21, clientFrame(&f, true, .close, wsf.encodeClose(.normal, "", &cb)));
+    try testing.expectEqual(@as(usize, 0), t.net.ws_out.items.len);
+    try testing.expectEqual(frame.CloseReason.voluntary, t.closed(21).?);
+    try testing.expectEqual(@as(usize, 0), t.events.items.len); // the browser's end is gone already
+
+    // The WebSocket didn't open: a 502, and the connection ends.
+    try t.connect(22, .tcp, "198.18.0.5", 80);
+    try t.data(22, upgrade_request);
+    try t.net.responseFail(2, "new WebSocket(ws://ws.test/chat) failed");
+    try t.take();
+    const r = t.text(&buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 502 Bad Gateway\r\n"));
+    try testing.expect(std.mem.endsWith(u8, r, "wasm-vm fetch network: new WebSocket(ws://ws.test/chat) failed\n"));
+    try testing.expectEqual(frame.CloseReason.voluntary, t.closed(22).?);
+
+    // An unmasked frame: a close frame with 1002, the browser's WebSocket closed, the end.
+    try t.connect(23, .tcp, "198.18.0.5", 80);
+    try t.data(23, upgrade_request);
+    try testing.expect(try t.net.wsOpen(3, ""));
+    try t.take();
+    try t.data(23, "\x81\x02hi");
+    try testing.expectEqualStrings("\x88\x13\x03\xeaan unmasked frame", t.text(&buf));
+    try testing.expectEqualStrings("cancel", t.field(0, "t").string);
+    try testing.expectEqual(frame.CloseReason.voluntary, t.closed(23).?);
+
+    // Text that isn't UTF-8: 1007.
+    try t.connect(24, .tcp, "198.18.0.5", 80);
+    try t.data(24, upgrade_request);
+    try testing.expect(try t.net.wsOpen(4, ""));
+    try t.take();
+    try t.data(24, clientFrame(&f, true, .text, "\xff\xfe"));
+    try testing.expectEqualSlices(u8, &.{ 0x03, 0xef }, t.text(&buf)[2..4]);
+
+    // The server's connection broke (1006): so does the guest's, without a close frame.
+    try t.connect(25, .tcp, "198.18.0.5", 80);
+    try t.data(25, upgrade_request);
+    try testing.expect(try t.net.wsOpen(5, ""));
+    try t.take();
+    try t.net.wsClosed(5, 1006, "");
+    try t.take();
+    try testing.expectEqualStrings("", t.text(&buf));
+    try testing.expectEqual(frame.CloseReason.network_error, t.closed(25).?);
+
+    // The guest goes away: its WebSocket is closed (the cancel event).
+    try t.connect(26, .tcp, "198.18.0.5", 80);
+    try t.data(26, upgrade_request);
+    try testing.expect(try t.net.wsOpen(6, ""));
+    try t.send(.{ .stream_id = 26, .payload = .{ .close = .voluntary } });
+    try testing.expectEqualStrings("cancel", t.field(0, "t").string);
+    try testing.expectEqual(@as(i64, 6), t.field(0, "id").integer);
+    try testing.expectEqual(@as(?u64, null), try t.net.wsMessage(6, .text, "x"));
+
+    // A bad upgrade request (an old version): 400.
+    try t.connect(27, .tcp, "198.18.0.5", 80);
+    try t.data(27, "GET / HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, t.text(&buf), "HTTP/1.1 400 Bad Request\r\n"));
+    try testing.expectEqual(@as(usize, 0), t.events.items.len);
+    try testing.expectEqual(@as(u32, 0), t.net.stats.active);
+}
+
+test "unmask: in pieces of any length, against the byte-wise one" {
+    var a: [100]u8 = undefined;
+    for (&a, 0..) |*b, i| b.* = @truncate(i);
+    var b = a;
+    const key = [4]u8{ 1, 0x80, 0x33, 0xfe };
+    root.unmask(key, &a);
+    wsf.applyMask(key, &b, 0);
+    try testing.expectEqualSlices(u8, &b, &a);
+}

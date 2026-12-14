@@ -15,6 +15,14 @@
 // response. A page served over https:// can't fetch http:// URLs (mixed content): they're fetched
 // as https://, except for localhost.
 //
+// WebSockets: fetch() can't upgrade a connection, so a guest's WebSocket request (Upgrade:
+// websocket) becomes the browser's new WebSocket(ws(s)://..., the guest's subprotocols); fetchnet
+// answers the 101 once it opened (a 502 if it didn't), and the messages go both ways: the guest's
+// frames as messages (text stays text), the browser's messages as frames, close frames and their
+// codes both ways, pings answered in fetchnet. The browser's rules again: no headers of the guest's
+// (the browser sends its own Origin, Cookie...), the browser's extensions only (the guest gets
+// none), and a close code other than 1000 or 3000-4999 from the guest reaches the server as 1000.
+//
 // This file: the options (#net=fetch&ports=...), FetchBackend (fetchnet.wasm and fetch(), for the
 // worker and for node tests), FetchNet (the main thread's end, WispSocket's twin) and caCpio (the
 // CA's certificate as a newc cpio archive that the page appends to the image's initramfs, so the
@@ -39,11 +47,12 @@ export function fetchOptions(params) {
 // fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine
 // (ArrayBuffers); `fetch` is the fetch() to use.
 export class FetchBackend {
-  constructor(module, { ports, upgrade = false, fetch = globalThis.fetch.bind(globalThis), send }) {
-    Object.assign(this, { send, fetch, upgrade });
+  constructor(module, { ports, upgrade = false, fetch = globalThis.fetch.bind(globalThis), WebSocket = globalThis.WebSocket, send }) {
+    Object.assign(this, { send, fetch, upgrade, WebSocket });
     this.instance = new WebAssembly.Instance(module, {});
     this.w = this.instance.exports;
-    this.active = new Map(); // request id -> AbortController
+    this.active = new Map(); // request id -> AbortController (a WebSocket's: closes it)
+    this.sockets = new Map(); // request id -> { ws, open, queue: messages for the guest }
     this.waiters = [];
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const args = new Uint8Array(32 + 2 * ports.length);
@@ -86,8 +95,9 @@ export class FetchBackend {
 
   // The engine is "connected": the handshake goes out.
   open() {
-    for (const c of this.active.values()) c.abort();
+    for (const c of [...this.active.values()]) c.abort();
     this.active.clear();
+    this.sockets.clear();
     this.call('open');
     this.drain();
   }
@@ -112,6 +122,7 @@ export class FetchBackend {
     const w = this.waiters;
     this.waiters = [];
     for (const resolve of w) resolve();
+    for (const [id, s] of this.sockets) if (s.queue.length > 0) this.toGuest(id, s);
   }
 
   stats() {
@@ -135,14 +146,29 @@ export class FetchBackend {
     const events = (this.w.events_len() >>> 0) > 0
       ? dec.decode(new Uint8Array(this.w.memory.buffer, this.w.events_ptr() >>> 0, this.w.events_len() >>> 0)).split('\n').filter(Boolean)
       : [];
+    // The guest's WebSocket messages: u32 request, u8 opcode, u32 length, payload.
+    const messages = [];
+    const wsLen = this.w.ws_len() >>> 0;
+    if (wsLen > 0) {
+      const base = this.w.ws_ptr() >>> 0;
+      const view = new DataView(this.w.memory.buffer, base, wsLen);
+      for (let at = 0; at + 9 <= wsLen;) {
+        const n = view.getUint32(at + 5, true);
+        messages.push([view.getUint32(at, true), view.getUint8(at + 4), new Uint8Array(this.w.memory.buffer, base + at + 9, n).slice()]);
+        at += 9 + n;
+      }
+    }
     this.w.drained();
     if (packets.length > 0) this.send(packets);
+    for (const [id, opcode, bytes] of messages) this.toServer(id, opcode, bytes);
     for (const line of events) {
       const e = JSON.parse(line);
       if (e.t === 'fetch') {
         // The body is in fetchnet's memory only until the response starts: take it now.
         const body = e.bodyLength > 0 && this.w.request_body(e.id) === 0 ? this.result() : null;
         this.perform(e, body);
+      } else if (e.t === 'ws') {
+        this.socket(e);
       } else if (e.t === 'cancel') {
         this.active.get(e.id)?.abort();
         this.active.delete(e.id);
@@ -231,6 +257,94 @@ export class FetchBackend {
       if (controller.signal.aborted) return this.finish(id);
       const why = `fetch(${target}): the response broke off: ${e.name}: ${e.message}`;
       this.fail(id, why);
+    }
+  }
+
+  // A guest's WebSocket request: the browser's WebSocket, and the 101 once it opened.
+  socket({ id, url, protocols }) {
+    const target = this.target(url).replace(/^http/, 'ws');
+    const failed = (why) => `new WebSocket(${target}${protocols.length ? `, ${JSON.stringify(protocols)}` : ''}) ${why}`;
+    let ws;
+    try {
+      ws = new this.WebSocket(target, protocols);
+    } catch (e) {
+      return this.fail(id, failed(`failed: ${e.name}: ${e.message}`));
+    }
+    ws.binaryType = 'arraybuffer';
+    const s = { ws, open: false, queue: [] };
+    this.sockets.set(id, s);
+    const drop = () => {
+      this.sockets.delete(id);
+      this.active.delete(id);
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    };
+    // The guest went away, or broke the protocol.
+    this.active.set(id, { abort: () => {
+      drop();
+      try {
+        ws.close();
+      } catch {}
+    } });
+    ws.onopen = () => {
+      s.open = true;
+      const protocol = enc.encode(ws.protocol);
+      this.put(protocol);
+      const r = this.w.ws_open(id, protocol.length);
+      this.drain();
+      if (r !== 0) this.active.get(id)?.abort();
+    };
+    ws.onmessage = ({ data }) => {
+      s.queue.push(typeof data === 'string' ? { binary: 0, bytes: enc.encode(data) } : { binary: 1, bytes: new Uint8Array(data) });
+      if (s.queue.length === 1) this.toGuest(id, s);
+    };
+    ws.onclose = ({ code, reason }) => {
+      if (!s.open) {
+        drop();
+        return this.fail(id, failed(`didn't open (${code}): the browser couldn't connect, or the server refused the ` +
+          'upgrade or the subprotocols (the browser console says which)'));
+      }
+      s.queue.push({ close: code, bytes: enc.encode(reason) });
+      if (s.queue.length === 1) this.toGuest(id, s);
+    };
+  }
+
+  // The browser's messages for the guest, as far as the window allows; the close after them.
+  toGuest(id, s) {
+    while (s.queue.length > 0) {
+      const m = s.queue[0];
+      if (m.close !== undefined) {
+        this.sockets.delete(id);
+        this.active.delete(id);
+        this.put(m.bytes);
+        this.w.ws_closed(id, m.close, m.bytes.length);
+        return this.drain();
+      }
+      const inflight = this.w.inflight(id);
+      if (inflight > WINDOW) return; // credit wakes it
+      s.queue.shift();
+      if (inflight >= 0) {
+        this.put(m.bytes);
+        this.w.ws_message(id, m.binary, m.bytes.length);
+        this.drain();
+      }
+    }
+  }
+
+  // A message of the guest's for the server (1 text, 2 binary, 8 close).
+  toServer(id, opcode, bytes) {
+    const ws = this.sockets.get(id)?.ws;
+    if (!ws) return;
+    try {
+      if (opcode === 1) ws.send(dec.decode(bytes));
+      else if (opcode === 2) ws.send(bytes);
+      else if (opcode === 8) {
+        if (bytes.length < 2) return ws.close();
+        // The browser may only send 1000 and 3000-4999.
+        const code = (bytes[0] << 8) | bytes[1];
+        ws.close(code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, dec.decode(bytes.subarray(2)));
+      }
+    } catch (e) {
+      console.warn(`fetch network: WebSocket ${ws.url}: ${e.message}`);
     }
   }
 

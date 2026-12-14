@@ -8,19 +8,26 @@
 //!   the page's CA, x509.zig), else plain HTTP; each HTTP/1.1 request on it (http.zig) becomes
 //!   a fetch() of the page (an event for JS), and the response goes back as HTTP/1.1. Requests
 //!   to http(s)://ca.wasm-vm.internal/ are answered here with the CA's certificate.
+//! - A WebSocket upgrade request (GET with `Upgrade: websocket`) becomes the browser's
+//!   `new WebSocket()` instead (fetch() can't upgrade): the 101 is made here once it opened, and
+//!   the guest's frames become its messages and the other way round (`wsPump`, `wsMessage`).
 //! - Any other TCP port is refused (the guest gets an RST) and any other UDP port too (an ICMP
 //!   port unreachable from the engine).
 //!
 //! No I/O: the host feeds the engine's Wisp packets to `input`, the fetch() results to
-//! `responseHead`/`responseBody`/`responseEnd`/`responseFail`, and the engine's acknowledgements
-//! of DATA bytes to `credit`; it sends `out` (records: little-endian u32 length, packet) to the
-//! engine and handles `events` (JSON lines: requests to fetch, fetches to cancel). The wasm
+//! `responseHead`/`responseBody`/`responseEnd`/`responseFail`, the WebSockets' to
+//! `wsOpen`/`wsMessage`/`wsClosed` (a WebSocket that didn't open: `responseFail`), and the
+//! engine's acknowledgements of DATA bytes to `credit`; it sends `out` (records: little-endian
+//! u32 length, packet) to the engine, the guest's WebSocket messages in `ws_out` (records:
+//! little-endian u32 request, u8 opcode, little-endian u32 length, payload) to the WebSockets, and
+//! handles `events` (JSON lines: requests to fetch, WebSockets to open, both to cancel). The wasm
 //! exports at the bottom are that interface for JS.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const wisp = @import("wisp_client");
 const frame = wisp.frame;
+const wsf = @import("ws_frame");
 pub const dns = @import("dns.zig");
 pub const http = @import("http.zig");
 pub const tls = @import("tls.zig");
@@ -32,6 +39,8 @@ const window_packets = 128;
 /// The largest DATA payload to the engine (its per-connection buffer is 256 KiB).
 const max_data = 32 << 10;
 pub const default_ports = [_]u16{ 80, 443, 8080, 8443 };
+/// The largest WebSocket message from the guest (they go to the browser whole).
+pub const max_ws_message = 64 << 20;
 
 const Kind = enum { http, dns_tcp, dns_udp };
 
@@ -44,11 +53,23 @@ const Phase = enum {
     waiting,
     /// Sending the response's body.
     streaming,
+    /// A WebSocket (after the 101): frames both ways, to the end of the connection.
+    websocket,
     /// Done with the connection: nothing more is read.
     closing,
 };
 
 const ResponseBody = enum { none, chunked, until_close };
+
+/// A WebSocket upgrade request, and then the WebSocket.
+const Ws = struct {
+    /// The guest's Sec-WebSocket-Key.
+    key: [24]u8,
+    assembler: wsf.Assembler = .{ .max_message = max_ws_message },
+    /// Close frames: one went to the guest; one came from it.
+    close_sent: bool = false,
+    close_received: bool = false,
+};
 
 const Stream = struct {
     id: u32,
@@ -78,6 +99,8 @@ const Stream = struct {
     event: std.ArrayList(u8) = .empty,
     /// A local answer (the CA's certificate): the URL's path.
     local: ?[]u8 = null,
+    /// A WebSocket upgrade: the request goes to `new WebSocket()`, not fetch().
+    ws: ?Ws = null,
     response: ResponseBody = .none,
     /// DATA payload bytes sent to the engine, and acknowledged by it.
     sent: u64 = 0,
@@ -86,6 +109,7 @@ const Stream = struct {
     close_after: bool = false,
     /// A request answered here with this status (bad target, a method fetch() refuses).
     reject: u16 = 0,
+    reject_why: []const u8 = "",
     /// Close the stream once the current call is done (`Net.settle`), with this reason.
     close_now: ?frame.CloseReason = null,
 
@@ -109,9 +133,14 @@ const Stream = struct {
 };
 
 pub const Stats = struct {
-    /// Requests that went to fetch(), and those that failed (a 502 to the guest).
+    /// Requests that went to fetch(), and those that failed (a 502 to the guest; WebSockets that
+    /// didn't open too).
     requests: u64 = 0,
     failed: u64 = 0,
+    /// WebSocket upgrades that went to the browser's WebSocket, and messages both ways.
+    websockets: u64 = 0,
+    ws_up: u64 = 0,
+    ws_down: u64 = 0,
     /// Answered here: the CA certificate, and bad requests.
     local: u64 = 0,
     dns: u64 = 0,
@@ -138,9 +167,10 @@ pub const Net = struct {
     /// Request id -> stream id.
     requests: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     next_request: u32 = 1,
-    /// Records for the engine, and events for JS.
+    /// Records for the engine, events for JS, and the guest's WebSocket messages.
     out: std.ArrayList(u8) = .empty,
     events: std.ArrayList(u8) = .empty,
+    ws_out: std.ArrayList(u8) = .empty,
     stats: Stats = .{},
     last_error: std.ArrayList(u8) = .empty,
 
@@ -157,6 +187,7 @@ pub const Net = struct {
         n.gpa.free(n.ca_pem);
         n.out.deinit(n.gpa);
         n.events.deinit(n.gpa);
+        n.ws_out.deinit(n.gpa);
         n.last_error.deinit(n.gpa);
     }
 
@@ -378,6 +409,10 @@ pub const Net = struct {
                     // The guest is done (close_notify): answer what it asked, then close.
                     if (t.peer_closed or t.state == .closed) {
                         s.close_after = true;
+                        if (s.phase == .websocket) {
+                            try n.pump(s);
+                            return n.closeStream(s, .voluntary);
+                        }
                         if (s.request == 0 and s.phase == .head) return n.closeStream(s, .voluntary);
                     }
                 } else {
@@ -464,6 +499,7 @@ pub const Net = struct {
                 try n.dispatch(s);
                 if (s.phase != .head or s.close_now != null) return;
             },
+            .websocket => return n.wsPump(s),
             .waiting, .streaming, .closing => return,
         };
     }
@@ -480,7 +516,9 @@ pub const Net = struct {
         s.event.clearRetainingCapacity();
         if (s.local) |l| n.gpa.free(l);
         s.local = null;
+        s.ws = null;
         s.reject = 0;
+        s.reject_why = "";
         s.phase = .body;
         if (h.expect_continue) try n.send(s, "HTTP/1.1 100 Continue\r\n\r\n");
 
@@ -508,16 +546,43 @@ pub const Net = struct {
             s.local = try n.gpa.dupe(u8, if (path_at < after_scheme.len) after_scheme[path_at..] else "/");
             return;
         }
-        var headers: std.ArrayList([2][]const u8) = .empty;
-        defer headers.deinit(n.gpa);
-        for (h.all()) |x| {
-            if (!http.dropRequestHeader(x.name)) try headers.append(n.gpa, .{ x.name, x.value });
+        const upgrade = http.webSocketUpgrade(h);
+        if (upgrade == .bad) {
+            s.reject = 400;
+            s.reject_why = "wasm-vm fetch network: a WebSocket upgrade needs GET, no body, Sec-WebSocket-Version: 13 and a Sec-WebSocket-Key\n";
+            return;
         }
         const request = n.next_request;
         n.next_request +%= 1;
         if (n.next_request == 0) n.next_request = 1;
         s.request = request;
         try n.requests.put(n.gpa, request, s.id);
+        if (upgrade == .websocket) {
+            // To `new WebSocket(url, protocols)`: the protocols the guest offers, nothing else.
+            s.ws = .{ .key = h.header("sec-websocket-key").?[0..24].* };
+            var protocols: std.ArrayList([]const u8) = .empty;
+            defer protocols.deinit(n.gpa);
+            for (h.all()) |x| {
+                if (!std.ascii.eqlIgnoreCase(x.name, "sec-websocket-protocol")) continue;
+                var it = std.mem.splitScalar(u8, x.value, ',');
+                while (it.next()) |p| {
+                    const name = std.mem.trim(u8, p, " \t");
+                    if (name.len > 0) try protocols.append(n.gpa, name);
+                }
+            }
+            try s.event.print(n.gpa, "{{\"t\":\"ws\",\"id\":{d},\"stream\":{d},\"url\":{f},\"protocols\":{f}", .{
+                request,
+                s.id,
+                std.json.fmt(url, .{}),
+                std.json.fmt(protocols.items, .{}),
+            });
+            return;
+        }
+        var headers: std.ArrayList([2][]const u8) = .empty;
+        defer headers.deinit(n.gpa);
+        for (h.all()) |x| {
+            if (!http.dropRequestHeader(x.name)) try headers.append(n.gpa, .{ x.name, x.value });
+        }
         // The event without its closing brace: bodyLength goes at the end once known.
         try s.event.print(n.gpa, "{{\"t\":\"fetch\",\"id\":{d},\"stream\":{d},\"method\":{f},\"url\":{f},\"headers\":{f}", .{
             request,
@@ -544,12 +609,21 @@ pub const Net = struct {
             0 => {},
             400 => {
                 n.stats.local += 1;
-                return n.answer(s, 400, "text/plain", "wasm-vm fetch network: bad request target or Host\n", true);
+                const why = if (s.reject_why.len > 0) s.reject_why else "wasm-vm fetch network: bad request target or Host\n";
+                return n.answer(s, 400, "text/plain", why, true);
             },
             else => {
                 n.stats.local += 1;
                 return n.answer(s, 405, "text/plain", "wasm-vm fetch network: fetch() can't send this method\n", false);
             },
+        }
+        if (s.ws != null) {
+            try n.events.appendSlice(n.gpa, s.event.items);
+            try n.events.appendSlice(n.gpa, "}\n");
+            s.event.clearRetainingCapacity();
+            s.phase = .waiting;
+            n.stats.websockets += 1;
+            return;
         }
         try s.event.print(n.gpa, ",\"bodyLength\":{d}}}\n", .{s.body.items.len});
         try n.events.appendSlice(n.gpa, s.event.items);
@@ -663,7 +737,10 @@ pub const Net = struct {
             var body: std.ArrayList(u8) = .empty;
             defer body.deinit(n.gpa);
             try body.print(n.gpa, "wasm-vm fetch network: {s}\n", .{message});
-            try n.answer(s, 502, "text/plain; charset=utf-8", body.items, false);
+            // A WebSocket that didn't open: the guest's client won't send another request.
+            const ws = s.ws != null;
+            s.ws = null;
+            try n.answer(s, 502, "text/plain; charset=utf-8", body.items, ws);
             try n.pump(s);
             return n.settle(s);
         }
@@ -671,6 +748,158 @@ pub const Net = struct {
         _ = n.requests.remove(request);
         n.closeStream(s, .network_error);
         try n.settle(s);
+    }
+
+    /// The WebSocket of a request opened with `protocol` (empty: none): the 101 goes out and
+    /// the guest's frames flow. False if the request is gone.
+    pub fn wsOpen(n: *Net, request: u32, protocol: []const u8) !bool {
+        const s = n.requestStream(request) orelse return false;
+        if (s.phase != .waiting) return false;
+        const ws = &(s.ws orelse return false);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(n.gpa);
+        try out.print(n.gpa, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n", .{&wsf.acceptKey(&ws.key)});
+        if (protocol.len > 0 and http.isTokenText(protocol)) try out.print(n.gpa, "Sec-WebSocket-Protocol: {s}\r\n", .{protocol});
+        try out.appendSlice(n.gpa, "\r\n");
+        try n.send(s, out.items);
+        s.phase = .websocket;
+        s.body.clearRetainingCapacity();
+        // Frames the guest sent before the 101.
+        try n.wsPump(s);
+        try n.settle(s);
+        return true;
+    }
+
+    /// A message from the browser's WebSocket for the guest (opcode text or binary). Returns the
+    /// bytes on the stream the engine hasn't taken yet, or null if the WebSocket is gone.
+    pub fn wsMessage(n: *Net, request: u32, opcode: wsf.Opcode, bytes: []const u8) !?u64 {
+        const s = n.requestStream(request) orelse return null;
+        if (s.phase != .websocket) return null;
+        if (!s.ws.?.close_sent) {
+            n.stats.ws_down += 1;
+            try n.wsSend(s, opcode, bytes);
+        }
+        try n.settle(s);
+        return s.sent - s.acked;
+    }
+
+    /// The browser's WebSocket closed with `code` and `reason` (1006: without a close frame).
+    pub fn wsClosed(n: *Net, request: u32, code: u16, reason: []const u8) !void {
+        const s = n.requestStream(request) orelse return;
+        if (s.phase != .websocket) return;
+        const ws = &s.ws.?;
+        // The browser's end is gone: nothing to cancel.
+        _ = n.requests.remove(request);
+        s.request = 0;
+        if (code == @intFromEnum(wsf.CloseCode.abnormal) and !ws.close_received) {
+            // The server's connection broke: so does the guest's.
+            n.closeStream(s, .network_error);
+            return n.settle(s);
+        }
+        if (!ws.close_sent) {
+            var buf: [wsf.max_control_len]u8 = undefined;
+            const c: wsf.CloseCode = @enumFromInt(code);
+            const reason_ok = std.unicode.utf8ValidateSlice(reason);
+            const payload = if (c.isValid()) wsf.encodeClose(c, if (reason_ok) reason else "", &buf) else "";
+            try n.wsSend(s, .close, payload);
+            ws.close_sent = true;
+        }
+        // The guest closed first: that was the browser's answer, and the connection ends. Else
+        // the guest answers the close frame first.
+        if (ws.close_received) try n.wsEnd(s);
+        try n.settle(s);
+    }
+
+    /// A frame for the guest (unmasked: we're the server).
+    fn wsSend(n: *Net, s: *Stream, opcode: wsf.Opcode, payload: []const u8) !void {
+        var head: [wsf.max_header_len]u8 = undefined;
+        try n.send(s, (wsf.Header{ .opcode = opcode, .len = payload.len }).encode(&head));
+        try n.send(s, payload);
+    }
+
+    /// A message from the guest for the browser's WebSocket.
+    fn wsQueue(n: *Net, s: *const Stream, opcode: wsf.Opcode, payload: []const u8) !void {
+        try n.ws_out.ensureUnusedCapacity(n.gpa, 9 + payload.len);
+        var head: [9]u8 = undefined;
+        std.mem.writeInt(u32, head[0..4], s.request, .little);
+        head[4] = @intFromEnum(opcode);
+        std.mem.writeInt(u32, head[5..9], @intCast(payload.len), .little);
+        n.ws_out.appendSliceAssumeCapacity(&head);
+        n.ws_out.appendSliceAssumeCapacity(payload);
+    }
+
+    /// The end of a WebSocket's connection (after the close frames, or a protocol error).
+    fn wsEnd(n: *Net, s: *Stream) !void {
+        if (s.request != 0) n.cancel(s.request);
+        s.request = 0;
+        s.in.clearRetainingCapacity();
+        if (s.tls) |*t| try t.close(n.gpa, &s.out);
+        n.closeStream(s, .voluntary);
+    }
+
+    /// The guest broke the protocol: a close frame with `code`, and the connection ends (the
+    /// browser's WebSocket is closed with the cancel event).
+    fn wsFail(n: *Net, s: *Stream, code: wsf.CloseCode, why: []const u8) !void {
+        n.setError("WebSocket from the guest to {s}: {s}", .{ s.host, why });
+        if (!s.ws.?.close_sent) {
+            var buf: [wsf.max_control_len]u8 = undefined;
+            try n.wsSend(s, .close, wsf.encodeClose(code, why, &buf));
+            s.ws.?.close_sent = true;
+        }
+        try n.wsEnd(s);
+    }
+
+    /// The guest's frames, as far as they're complete: messages go to `ws_out`, pings are
+    /// answered here, and a close frame goes to the browser's WebSocket.
+    fn wsPump(n: *Net, s: *Stream) !void {
+        var at: usize = 0;
+        defer if (s.phase == .websocket) {
+            const rest = s.in.items.len - at;
+            std.mem.copyForwards(u8, s.in.items[0..rest], s.in.items[at..]);
+            s.in.shrinkRetainingCapacity(rest);
+        };
+        while (s.phase == .websocket and s.close_now == null) {
+            const ws = &s.ws.?;
+            const bytes = s.in.items[at..];
+            const h, const head_len = (wsf.decodeHeader(bytes) catch |err| return n.wsFail(s, .protocol_error, @errorName(err))) orelse return;
+            const key = h.mask orelse return n.wsFail(s, .protocol_error, "an unmasked frame");
+            if (h.len > max_ws_message) return n.wsFail(s, .message_too_big, "the message is too big");
+            if (bytes.len - head_len < h.len) return;
+            const payload = bytes[head_len..][0..@intCast(h.len)];
+            at += head_len + payload.len;
+            unmask(key, payload);
+            if (ws.close_received) continue;
+            switch (h.opcode) {
+                .ping => if (!ws.close_sent) try n.wsSend(s, .pong, payload),
+                .pong => {},
+                .close => {
+                    _ = wsf.decodeClose(payload) catch return n.wsFail(s, .protocol_error, "a bad close frame");
+                    ws.close_received = true;
+                    // Our close frame was first (the browser's WebSocket closed): done.
+                    if (ws.close_sent) return n.wsEnd(s);
+                    try n.wsQueue(s, .close, payload);
+                },
+                else => {
+                    const f = ws.assembler.frame(h) catch |err| switch (err) {
+                        error.MessageTooBig => return n.wsFail(s, .message_too_big, "the message is too big"),
+                        else => return n.wsFail(s, .protocol_error, @errorName(err)),
+                    };
+                    // After our close frame, data is dropped.
+                    if (ws.close_sent) continue;
+                    const d = f.data;
+                    const whole = d.last and d.offset == 0;
+                    if (!whole) try s.body.appendSlice(n.gpa, payload);
+                    if (!d.last) continue;
+                    const message = if (whole) payload else s.body.items;
+                    if (d.opcode == .text and !std.unicode.utf8ValidateSlice(message)) {
+                        return n.wsFail(s, .invalid_payload, "a text message that isn't UTF-8");
+                    }
+                    n.stats.ws_up += 1;
+                    try n.wsQueue(s, d.opcode, message);
+                    s.body.clearRetainingCapacity();
+                },
+            }
+        }
     }
 
     /// The engine took `bytes` more of the stream's DATA.
@@ -691,6 +920,17 @@ pub const Net = struct {
         try out.print(n.gpa, "{f}", .{std.json.fmt(st, .{})});
     }
 };
+
+/// Unmasks (or masks) a WebSocket payload: XOR with the 4-byte key, 16 bytes at a time.
+pub fn unmask(key: [4]u8, data: []u8) void {
+    const V = @Vector(16, u8);
+    var wide: [16]u8 = undefined;
+    for (&wide, 0..) |*b, i| b.* = key[i & 3];
+    const k: V = wide;
+    var i: usize = 0;
+    while (i + 16 <= data.len) : (i += 16) data[i..][0..16].* = @as(V, data[i..][0..16].*) ^ k;
+    for (data[i..], i..) |*b, j| b.* ^= key[j & 3];
+}
 
 // The wasm interface (web/fetchnet.js). One `Net`; byte arguments go through `scratch`, results
 // come back through `result`, and `out`/`events` collect until `drained`.
@@ -785,6 +1025,30 @@ fn requestBody(request: u32) callconv(.c) i32 {
     return ok(result.appendSlice(gpa_wasm, s.body.items));
 }
 
+fn wsOpen(request: u32, len: u32) callconv(.c) i32 {
+    const r = net.wsOpen(request, scratch.items[0..len]) catch return @intFromEnum(Status.failed);
+    return if (r) 0 else @intFromEnum(Status.gone);
+}
+
+/// A message for the guest (`binary` or text, in scratch): returns the bytes in flight on the
+/// stream (capped), or `gone`.
+fn wsMessage(request: u32, binary: u32, len: u32) callconv(.c) i32 {
+    const r = net.wsMessage(request, if (binary != 0) .binary else .text, scratch.items[0..len]) catch return @intFromEnum(Status.failed);
+    return if (r) |v| @intCast(@min(v, std.math.maxInt(i32))) else @intFromEnum(Status.gone);
+}
+
+fn wsClosed(request: u32, code: u32, len: u32) callconv(.c) i32 {
+    return ok(net.wsClosed(request, @truncate(code), scratch.items[0..len]));
+}
+
+fn wsOutPtr() callconv(.c) [*]u8 {
+    return net.ws_out.items.ptr;
+}
+
+fn wsOutLen() callconv(.c) u32 {
+    return @intCast(net.ws_out.items.len);
+}
+
 fn credit(stream: u32, bytes: u32) callconv(.c) void {
     net.credit(stream, bytes);
 }
@@ -827,8 +1091,10 @@ fn eventsLen() callconv(.c) u32 {
 fn drained() callconv(.c) void {
     net.out.clearRetainingCapacity();
     net.events.clearRetainingCapacity();
+    net.ws_out.clearRetainingCapacity();
     // Don't hold on to a large burst's memory.
     if (net.out.capacity > 4 << 20) net.out.clearAndFree(gpa_wasm);
+    if (net.ws_out.capacity > 4 << 20) net.ws_out.clearAndFree(gpa_wasm);
 }
 
 comptime {
@@ -846,6 +1112,11 @@ comptime {
         @export(&responseEnd, .{ .name = "response_end" });
         @export(&responseFail, .{ .name = "response_fail" });
         @export(&requestBody, .{ .name = "request_body" });
+        @export(&wsOpen, .{ .name = "ws_open" });
+        @export(&wsMessage, .{ .name = "ws_message" });
+        @export(&wsClosed, .{ .name = "ws_closed" });
+        @export(&wsOutPtr, .{ .name = "ws_ptr" });
+        @export(&wsOutLen, .{ .name = "ws_len" });
         @export(&credit, .{ .name = "credit" });
         @export(&inflight, .{ .name = "inflight" });
         @export(&statsJson, .{ .name = "stats" });
