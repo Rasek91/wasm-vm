@@ -6,14 +6,21 @@
 //!    is refused (404/426/400), then the Origin allowlist (403) and the token (401) are checked
 //!    before upgrading. Nothing is allocated for a connection before that but its buffers.
 //! 2. Wisp v2 when the client sent `Sec-WebSocket-Protocol` (INFO handshake: UDP and stream
-//!    confirmation extensions, and wasm-vm's half-close and ICMP echo ones, see frame.zig), else
-//!    v1; then the CONTINUE on stream 0 with the per-stream window.
+//!    confirmation extensions, and wasm-vm's half-close, ICMP echo and ICMP errors ones, see
+//!    frame.zig), else v1; then the CONTINUE on stream 0 with the per-stream window.
 //! 3. Packets are decoded as they arrive. CONNECT opens a stream: the egress policy, DNS, a
 //!    non-blocking connect (with a timeout), then DATA both ways until either side closes. With
 //!    the half-close extension, a SHUTDOWN from the client shuts down the writing side of the
 //!    socket once the buffered DATA went out; the destination's EOF ends the stream, unless the
 //!    downlink half-close extension is on too: then the client gets a SHUTDOWN and the stream
 //!    goes on until the client is done as well.
+//!
+//! ICMP errors (the extension): the UDP and ICMP sockets of a connection that has it set
+//! `IP_RECVERR` / `IPV6_RECVERR`, so the kernel queues the ICMP errors they get (from any router
+//! on the way, with its address) instead of dropping them; the server reads the queue whenever a
+//! receive or send reports an error, and passes each on. A send that fails because the server
+//! itself has no route (or a local firewall refuses it) becomes such an error without an address.
+//! HOP_LIMIT sets the socket's `IP_TTL` / `IPV6_UNICAST_HOPS`. None of this needs privileges.
 //!
 //! ICMP echo streams use ping sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`/`IPPROTO_ICMPV6`), which
 //! Linux allows the groups in `net.ipv4.ping_group_range` (both families), or raw sockets
@@ -63,6 +70,8 @@ pub const Config = struct {
     half_close: bool = true,
     /// wasm-vm's downlink half-close extension (SHUTDOWN from the server).
     downlink_half_close: bool = true,
+    /// wasm-vm's ICMP errors extension (ICMP_ERROR, HOP_LIMIT).
+    icmp_errors: bool = true,
     /// wasm-vm's ICMP echo extension: the sockets to ping with (`detectIcmp`), none: not offered.
     icmp: IcmpSockets = .{},
     /// The per-stream CONTINUE window, in packets.
@@ -659,6 +668,7 @@ const Session = struct {
     half_close: bool = false,
     icmp: u8 = 0,
     downlink_half_close: bool = false,
+    icmp_errors: bool = false,
     started: i64,
     /// The handshake must be over by then, or (closing) the queue sent.
     deadline: i64,
@@ -767,6 +777,7 @@ const Session = struct {
         const families = s.config().icmp.families();
         if (families != 0) n = wisp.putExtension(&extensions, n, .icmp, &.{families}) catch unreachable;
         if (s.config().downlink_half_close) n = wisp.putExtension(&extensions, n, .downlink_half_close, "") catch unreachable;
+        if (s.config().icmp_errors) n = wisp.putExtension(&extensions, n, .icmp_errors, "") catch unreachable;
         s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
     }
 
@@ -795,6 +806,7 @@ const Session = struct {
                     .half_close => s.half_close = s.config().half_close,
                     .icmp => s.icmp = s.config().icmp.families(),
                     .downlink_half_close => s.downlink_half_close = s.config().downlink_half_close,
+                    .icmp_errors => s.icmp_errors = s.config().icmp_errors,
                     else => {},
                 };
                 s.udp = s.udp and client_udp;
@@ -856,8 +868,9 @@ const Session = struct {
             .data => |d| return s.data(packet.stream_id, d),
             .close => |reason| s.clientClose(packet.stream_id, reason),
             .shutdown => s.clientShutdown(packet.stream_id),
-            // Servers only send CONTINUE; INFO belongs to the handshake.
-            .@"continue", .info => {},
+            .hop_limit => |ttl| s.hopLimit(packet.stream_id, ttl),
+            // Servers only send CONTINUE and ICMP_ERROR; INFO belongs to the handshake.
+            .@"continue", .info, .icmp_error => {},
         }
         return true;
     }
@@ -995,6 +1008,15 @@ const Session = struct {
         if (st.kind != .tcp or st.state != .open or st.shutdown) return;
         st.shutdown = true;
         if (st.phase == .connected) s.loop.enqueue(&st.src);
+    }
+
+    /// The TTL / hop limit of a UDP or ICMP stream's next datagrams (the ICMP errors extension).
+    fn hopLimit(s: *Session, id: u32, ttl: u8) void {
+        if (!s.icmp_errors) return;
+        const st = s.streams.get(id) orelse return;
+        if (st.kind == .tcp or st.state != .open) return;
+        st.ttl = ttl;
+        if (st.fd != null) st.applyTtl();
     }
 
     /// Queues a packet on the connection (not for stream DATA/CLOSE: see `Stream.send`).
@@ -1228,6 +1250,8 @@ const Stream = struct {
     /// ICMP: the stream pings through a raw socket, with this echo identifier.
     raw: bool = false,
     ident: u16 = 0,
+    /// UDP and ICMP: the TTL / hop limit of the datagrams (HOP_LIMIT), 0 for the default.
+    ttl: u8 = 0,
 
     fn host(st: *const Stream) []const u8 {
         return st.host_buffer[0..st.host_len];
@@ -1402,6 +1426,7 @@ const Stream = struct {
         const s = st.session;
         const fd = st.fd.?;
         if (!st.src.writable) return 0;
+        var retried = false;
         while (true) {
             switch (st.kind) {
                 .tcp => {
@@ -1430,8 +1455,12 @@ const Stream = struct {
                             st.src.writable = false;
                             return 0;
                         },
-                        // No route, ICMP errors: pings get lost too.
-                        else => |e| log.debug("conn {d} stream {d}: send: {t}", .{ s.id, st.id, e }),
+                        // No route, ICMP errors: pings get lost too (or, with the ICMP errors
+                        // extension, the client hears of it).
+                        else => |e| {
+                            if (st.sendFailed(e, bytes, &retried)) continue;
+                            if (st.src.dead) return null;
+                        },
                     }
                     st.last_active = now(s.loop.io);
                     return bytes.len;
@@ -1447,8 +1476,12 @@ const Stream = struct {
                             st.src.writable = false;
                             return 0;
                         },
-                        // ICMP errors, oversized datagrams: UDP is lossy anyway.
-                        else => |e| log.debug("conn {d} stream {d}: send: {t}", .{ s.id, st.id, e }),
+                        // ICMP errors, oversized datagrams: UDP is lossy anyway (with the ICMP
+                        // errors extension the client hears of them).
+                        else => |e| {
+                            if (st.sendFailed(e, bytes, &retried)) continue;
+                            if (st.src.dead) return null;
+                        },
                     }
                     st.last_active = now(s.loop.io);
                     return bytes.len;
@@ -1472,6 +1505,134 @@ const Stream = struct {
         m[3] = 0;
         if (v4) std.mem.writeInt(u16, m[2..4], internetChecksum(m), .big);
         return m;
+    }
+
+    /// A datagram (`bytes`, from the client) couldn't be sent: `errno`. Without the ICMP errors
+    /// extension it is lost, as UDP datagrams and pings are. With it, the socket's error queue is
+    /// passed on first: the failure may have been an earlier datagram's ICMP error, which the
+    /// send reported (true: send it again, once). Otherwise a missing route or a local refusal
+    /// is reported as an ICMP error from no one in particular.
+    fn sendFailed(st: *Stream, errno: linux.E, bytes: []const u8, retried: *bool) bool {
+        const s = st.session;
+        log.debug("conn {d} stream {d}: send: {t}", .{ s.id, st.id, errno });
+        if (!s.icmp_errors) return false;
+        if (st.readErrors() > 0 and !retried.*) {
+            retried.* = true;
+            return true;
+        }
+        if (st.src.dead) return false;
+        const v4 = st.resolved.? == .ip4;
+        const kind: struct { u8, u8 } = switch (errno) {
+            .NETUNREACH => if (v4) .{ 3, 0 } else .{ 1, 0 },
+            .HOSTUNREACH => if (v4) .{ 3, 1 } else .{ 1, 3 },
+            .ACCES, .PERM => if (v4) .{ 3, 13 } else .{ 1, 1 },
+            else => return false,
+        };
+        st.sendIcmpError(.{ .icmp_type = kind[0], .code = kind[1], .from = "", .original = bytes[0..@min(bytes.len, wisp.IcmpError.max_original)] });
+        return false;
+    }
+
+    /// Passes the ICMP errors queued for the stream's socket on to the client (the ICMP errors
+    /// extension) and returns how many there were.
+    fn readErrors(st: *Stream) usize {
+        const fd = st.fd orelse return 0;
+        var count: usize = 0;
+        // Bounded: errors keep coming while it reads.
+        for (0..64) |_| {
+            var data: [wisp.IcmpError.max_original]u8 = undefined;
+            var control: [256]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+            var iov = [_]std.posix.iovec{.{ .base = &data, .len = data.len }};
+            var msg: linux.msghdr = .{
+                .name = null,
+                .namelen = 0,
+                .iov = &iov,
+                .iovlen = 1,
+                .control = &control,
+                .controllen = control.len,
+                .flags = 0,
+            };
+            const rc = linux.recvmsg(fd, &msg, linux.MSG.ERRQUEUE | linux.MSG.DONTWAIT);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return count,
+            }
+            count += 1;
+            const original = data[0..@min(rc, data.len)];
+            // The control messages: one IP_RECVERR / IPV6_RECVERR with the error and the address
+            // of the host that sent it.
+            const cmsg_header = std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), @sizeOf(usize));
+            var at: usize = 0;
+            while (at + cmsg_header <= msg.controllen) {
+                const h = std.mem.bytesToValue(linux.cmsghdr, control[at..][0..@sizeOf(linux.cmsghdr)]);
+                if (h.len < cmsg_header or at + h.len > msg.controllen) break;
+                const recverr = (h.level == linux.SOL.IP and h.type == linux.IP.RECVERR) or
+                    (h.level == linux.SOL.IPV6 and h.type == linux.IPV6.RECVERR);
+                if (recverr) st.queuedError(control[at + cmsg_header .. at + h.len], original);
+                if (st.src.dead) return count;
+                at += std.mem.alignForward(usize, h.len, @sizeOf(usize));
+            }
+        }
+        return count;
+    }
+
+    /// One error from the queue: a `struct sock_extended_err`, then the offender's address.
+    fn queuedError(st: *Stream, ee: []const u8, original: []const u8) void {
+        if (ee.len < 16) return;
+        const origin = ee[4];
+        // Only ICMP and ICMPv6 errors (not the local ones, such as a datagram too big to send).
+        if (origin != 2 and origin != 3) return;
+        // A raw socket gets the errors for every raw socket's pings to the host: only its own.
+        if (st.kind == .icmp and st.raw and (original.len < 6 or std.mem.readInt(u16, original[4..6], .big) != st.ident)) return;
+        var from: []const u8 = "";
+        const offender = ee[16..];
+        if (offender.len >= 8 and std.mem.readInt(u16, offender[0..2], .native) == linux.AF.INET) {
+            from = offender[4..8];
+        } else if (offender.len >= 24 and std.mem.readInt(u16, offender[0..2], .native) == linux.AF.INET6) {
+            from = offender[8..24];
+        }
+        st.sendIcmpError(.{
+            .icmp_type = ee[5],
+            .code = ee[6],
+            .info = std.mem.readInt(u32, ee[8..12], .native),
+            .from = from,
+            .original = original,
+        });
+    }
+
+    fn sendIcmpError(st: *Stream, e: wisp.IcmpError) void {
+        var buffer: [64]u8 = undefined;
+        const bytes = (wisp.Packet{ .stream_id = st.id, .payload = .{ .icmp_error = e } }).encode(&buffer) catch unreachable;
+        st.send(.icmp_error, bytes[wisp.header_len..]) catch |err| switch (err) {
+            error.StreamClosed => return,
+            error.SessionGone => return st.end(.network_error),
+        };
+        st.last_active = now(st.session.loop.io);
+    }
+
+    /// Sets the socket's TTL / hop limit (`ttl`; 0: the default again).
+    fn applyTtl(st: *Stream) void {
+        const fd = st.fd orelse return;
+        const value: c_int = if (st.ttl == 0) -1 else st.ttl;
+        const level: i32, const name: u32 = switch (st.resolved.?) {
+            .ip4 => .{ linux.SOL.IP, linux.IP.TTL },
+            .ip6 => .{ linux.SOL.IPV6, linux.IPV6.UNICAST_HOPS },
+        };
+        _ = linux.setsockopt(fd, level, name, std.mem.asBytes(&value), @sizeOf(c_int));
+    }
+
+    /// A new UDP or ICMP socket: with the ICMP errors extension, it queues the ICMP errors it gets
+    /// (with the address of the host that sent them), and has the stream's TTL.
+    fn setupDatagram(st: *Stream) void {
+        if (!st.session.icmp_errors) return;
+        const fd = st.fd.?;
+        const one: c_int = 1;
+        const level: i32, const name: u32 = switch (st.resolved.?) {
+            .ip4 => .{ linux.SOL.IP, linux.IP.RECVERR },
+            .ip6 => .{ linux.SOL.IPV6, linux.IPV6.RECVERR },
+        };
+        _ = linux.setsockopt(fd, level, name, std.mem.asBytes(&one), @sizeOf(c_int));
+        if (st.ttl != 0) st.applyTtl();
     }
 
     /// A packet of `len` bytes went to the destination: count it and open a new window if due.
@@ -1538,8 +1699,13 @@ const Stream = struct {
                             st.src.readable = false;
                             return;
                         },
-                        // An ICMP error queued for the socket: nothing for the client.
-                        else => continue,
+                        // An ICMP error queued for the socket: nothing for the client, unless it
+                        // has the ICMP errors extension.
+                        else => {
+                            if (st.session.icmp_errors) _ = st.readErrors();
+                            if (st.src.dead) return;
+                            continue;
+                        },
                     }
                     break :icmp st.echoReply(into[0..rc]) orelse continue;
                 },
@@ -1554,7 +1720,13 @@ const Stream = struct {
                             st.src.readable = false;
                             return;
                         },
-                        else => return st.end(.network_error),
+                        else => {
+                            // An ICMP error (only reported with the ICMP errors extension).
+                            if (!st.session.icmp_errors) return st.end(.network_error);
+                            _ = st.readErrors();
+                            if (st.src.dead) return;
+                            continue;
+                        },
                     }
                     // Only the destination may answer (no full-cone NAT).
                     if (!sameEndpoint(Io.Threaded.addressFromPosix(&from), st.resolved.?)) continue;
@@ -1727,6 +1899,7 @@ const Stream = struct {
                         continue;
                     };
                     st.fd = fd;
+                    st.setupDatagram();
                     st.src.writable = true;
                     return st.connected();
                 },
@@ -1765,6 +1938,7 @@ const Stream = struct {
             return false;
         };
         st.fd = fd;
+        st.setupDatagram();
         st.raw = kind == .raw;
         if (st.raw) {
             st.ident = l.next_ident;

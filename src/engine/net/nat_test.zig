@@ -88,6 +88,8 @@ const T = struct {
     got: [64]Got = undefined,
     n_got: usize = 0,
     packets: [64]frame.Packet = undefined,
+    /// The TTL / hop limit of the guest's IP packets (not of its ICMPv6 ones).
+    ttl: u8 = 64,
     /// Copies of the packets the client sent.
     arena: std.heap.ArenaAllocator,
 
@@ -155,6 +157,7 @@ const T = struct {
         half_close: bool = false,
         icmp: u8 = 0,
         downlink_half_close: bool = false,
+        icmp_errors: bool = false,
     };
 
     fn connectExt(t: *T, window: u32, e: Extensions) !void {
@@ -165,6 +168,7 @@ const T = struct {
         if (e.half_close) n = try frame.putExtension(&exts, n, .half_close, "");
         if (e.icmp != 0) n = try frame.putExtension(&exts, n, .icmp, &.{e.icmp});
         if (e.downlink_half_close) n = try frame.putExtension(&exts, n, .downlink_half_close, "");
+        if (e.icmp_errors) n = try frame.putExtension(&exts, n, .icmp_errors, "");
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .@"continue" = window } }));
         try testing.expect(t.s.client.ready());
@@ -191,6 +195,13 @@ const T = struct {
         const at = eth.header_len + ipv4.header_len;
         eth.write(&t.buf, .{ 0x52, 0x55, 0x0a, 0, 2, 2 }, guest_mac, eth.type_ipv4);
         ipv4.write(t.buf[eth.header_len..], guest, dst, proto, 1, 0x4000, payload_len);
+        const h = t.buf[eth.header_len..][0..ipv4.header_len];
+        if (t.ttl != h[8]) {
+            h[8] = t.ttl;
+            h[10] = 0;
+            h[11] = 0;
+            std.mem.writeInt(u16, h[10..12], ~ipv4.fold(ipv4.sum(0, h)), .big);
+        }
         return t.buf[0 .. at + payload_len];
     }
 
@@ -244,7 +255,7 @@ const T = struct {
         @memcpy(t.buf[at + udp.header_len ..][0..payload.len], payload);
         const n = udp.header_len + payload.len;
         udp.writeWithPseudo(t.buf[at..], ipv6.pseudo(guest6, dst, ipv6.proto_udp, n), src_port, dst_port, payload.len);
-        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_udp, 64, n), false);
+        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_udp, t.ttl, n), false);
     }
 
     fn guestTcp6(t: *T, src_port: u16, dst: ipv6.Addr, dst_port: u16, seq: u32, ack_: u32, flags: u8, data: []const u8) void {
@@ -1050,4 +1061,177 @@ test "downlink half-close extension: the remote's FIN as a SHUTDOWN, the guest's
     _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .shutdown });
     got = t.receive();
     try testing.expectEqual(0, got.len);
+}
+
+/// The ICMP message of a frame the guest got, with its checksum checked, and the source.
+fn icmpOf(g: *const Got) struct { src: Addr, m: []const u8 } {
+    const p = g.ipOf();
+    std.debug.assert(p.proto == ipv4.proto_icmp);
+    std.debug.assert(ipv4.fold(ipv4.sum(0, p.payload)) == 0xffff);
+    return .{ .src = p.src, .m = p.payload };
+}
+
+test "ICMP errors extension: errors from beyond for UDP and pings, the guest's TTLs" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connectExt(128, .{ .icmp = frame.icmp_ipv4, .icmp_errors = true });
+    try testing.expect(t.s.client.icmp_errors);
+    const router: Addr = .{ 192, 0, 2, 1 };
+
+    // TTL 1: the gateway is the first hop, the guest gets a time exceeded from it at once.
+    t.ttl = 1;
+    t.guestUdp(40000, remote, 33434, "probe");
+    t.guestPing(remote, 0x1234, 1);
+    try testing.expectEqual(0, (try t.sent()).len);
+    var got = t.receive();
+    try testing.expectEqual(2, got.len);
+    for (got, [_]u8{ ipv4.proto_udp, ipv4.proto_icmp }) |*g, proto| {
+        const e = icmpOf(g);
+        try testing.expectEqual(gateway, e.src);
+        try testing.expectEqualSlices(u8, &.{ 11, 0 }, e.m[0..2]);
+        const quoted = ipv4.parse(e.m[8..], false).?;
+        try testing.expectEqual(guest, quoted.src);
+        try testing.expectEqual(remote, quoted.dst);
+        try testing.expectEqual(proto, quoted.proto);
+    }
+    try testing.expectEqual(40000, std.mem.readInt(u16, icmpOf(&got[0]).m[28..30], .big));
+    try testing.expectEqual(33434, std.mem.readInt(u16, icmpOf(&got[0]).m[30..32], .big));
+    try testing.expectEqualSlices(u8, &.{ 8, 0 }, icmpOf(&got[1]).m[28..30]);
+    try testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 0, 1 }, icmpOf(&got[1]).m[32..36]);
+
+    // TTL 3: out with 2 (HOP_LIMIT before the datagram, only when it changes); 64: the server's
+    // default again.
+    t.ttl = 3;
+    t.guestUdp(40000, remote, 33435, "probe");
+    t.guestUdp(40000, remote, 33435, "probe");
+    t.guestPing(remote, 0x1234, 2);
+    var sent = try t.sent();
+    try testing.expectEqual(7, sent.len);
+    const udp_id = sent[0].stream_id;
+    try testing.expectEqual(frame.Payload{ .hop_limit = 2 }, sent[1].payload);
+    try testing.expectEqualStrings("probe", sent[2].payload.data);
+    try testing.expectEqualStrings("probe", sent[3].payload.data);
+    const ping_id = sent[4].stream_id;
+    try testing.expectEqual(frame.StreamType.icmp, sent[4].payload.connect.stream_type);
+    try testing.expectEqual(frame.Payload{ .hop_limit = 2 }, sent[5].payload);
+    t.ttl = 64;
+    t.guestUdp(40000, remote, 33435, "probe");
+    sent = try t.sent();
+    try testing.expectEqual(2, sent.len);
+    try testing.expectEqual(frame.Payload{ .hop_limit = 0 }, sent[0].payload);
+
+    // The errors: from the router that sent them, quoting the guest's packet (the echo request
+    // with the sequence number the server says).
+    _ = t.server(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router, .original = "probe" } } });
+    _ = t.server(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 3, .from = &remote } } });
+    _ = t.server(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 0, .from = "" } } });
+    _ = t.server(.{ .stream_id = ping_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router, .original = &.{ 8, 0, 0xaa, 0xbb, 0x77, 0x77, 0, 2 } } } });
+    _ = t.server(.{ .stream_id = ping_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 4, .info = 1400, .from = &router } } });
+    // Not ICMP errors, or an address of the other family: dropped.
+    _ = t.server(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 0, .code = 0, .from = &router } } });
+    _ = t.server(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 1, .from = &ip6("2001:db8::1") } } });
+    got = t.receive();
+    try testing.expectEqual(5, got.len);
+    const expected = [_]struct { Addr, [2]u8 }{ .{ router, .{ 11, 0 } }, .{ remote, .{ 3, 3 } }, .{ gateway, .{ 3, 0 } }, .{ router, .{ 11, 0 } }, .{ router, .{ 3, 4 } } };
+    for (got, expected, 0..) |*g, want, i| {
+        const e = icmpOf(g);
+        try testing.expectEqual(want[0], e.src);
+        try testing.expectEqualSlices(u8, &want[1], e.m[0..2]);
+        if (i < 3) {
+            try testing.expectEqual(40000, std.mem.readInt(u16, e.m[28..30], .big));
+            try testing.expectEqual(33435, std.mem.readInt(u16, e.m[30..32], .big));
+        } else {
+            try testing.expectEqualSlices(u8, &.{ 8, 0 }, e.m[28..30]);
+            try testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 0, 2 }, e.m[32..36]);
+        }
+    }
+    // "Fragmentation needed" carries the next-hop MTU.
+    try testing.expectEqual(1400, std.mem.readInt(u16, icmpOf(&got[4]).m[6..8], .big));
+    // The flows stay.
+    try t.expectCounts(0, 1);
+    try testing.expectEqual(1, t.s.counts().icmp);
+
+    // A ping the server can't send (the policy, no route): an unreachable from the gateway,
+    // quoting the last request.
+    _ = t.server(.{ .stream_id = ping_id, .payload = .{ .close = .blocked } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(gateway, icmpOf(&got[0]).src);
+    try testing.expectEqualSlices(u8, &.{ 3, 13 }, icmpOf(&got[0]).m[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 0x12, 0x34, 0, 2 }, icmpOf(&got[0]).m[32..36]);
+    try testing.expectEqual(0, t.s.counts().icmp);
+
+    // Without the extension: TTLs don't matter, errors and failed pings go unreported.
+    try t.connectExt(128, .{ .icmp = frame.icmp_ipv4 });
+    t.ttl = 1;
+    t.guestUdp(40000, remote, 33434, "probe");
+    t.guestPing(remote, 0x1234, 3);
+    sent = try t.sent();
+    try testing.expectEqual(4, sent.len);
+    for (sent) |p| try testing.expect(p.payload != .hop_limit);
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router } } });
+    _ = t.server(.{ .stream_id = sent[2].stream_id, .payload = .{ .close = .blocked } });
+    try testing.expectEqual(0, t.receive().len);
+}
+
+test "ICMP errors extension: IPv6" {
+    const t = try T.createWith(.{});
+    defer t.destroy();
+    try t.connectExt(128, .{ .icmp = frame.icmp_ipv6, .icmp_errors = true });
+    t.s.reach6 = .no;
+    const router6 = ip6("2001:db8:ffff::1");
+    t.ttl = 1;
+    t.guestUdp6(40000, remote6, 33434, "probe");
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(gateway6, got[0].ip6Of().src);
+    var m = got[0].upper6();
+    try testing.expectEqualSlices(u8, &.{ 3, 0 }, m[0..2]);
+    try testing.expectEqual(ipv6.proto_udp, m[8 + 6]);
+    // The quote goes on into the datagram (busybox's traceroute6 matches by its start).
+    try testing.expectEqualStrings("probe", m[56..]);
+    t.ttl = 2;
+    t.guestUdp6(40000, remote6, 33434, "probe");
+    const sent = try t.sent();
+    try testing.expectEqual(3, sent.len);
+    try testing.expectEqual(frame.Payload{ .hop_limit = 1 }, sent[1].payload);
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 1, .code = 4, .from = &router6, .original = "probe" } } });
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 2, .code = 0, .info = 1280, .from = &router6 } } });
+    // An IPv4 address for an IPv6 flow: dropped.
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 1, .code = 4, .from = &remote } } });
+    got = t.receive();
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(router6, got[0].ip6Of().src);
+    try testing.expectEqual(guest6, got[0].ip6Of().dst);
+    m = got[0].upper6();
+    try testing.expectEqualSlices(u8, &.{ 1, 4 }, m[0..2]);
+    const quoted = ipv6.parse(m[8..], false).?;
+    try testing.expectEqual(guest6, quoted.src);
+    try testing.expectEqual(remote6, quoted.dst);
+    try testing.expectEqual(40000, std.mem.readInt(u16, m[48..50], .big));
+    try testing.expectEqualStrings("probe", m[56..]);
+    try testing.expectEqual(1280, std.mem.readInt(u32, got[1].upper6()[4..8], .big));
+}
+
+test "UDP: with every flow taken, the one quiet for longest makes room" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connect(128);
+    var first: u32 = 0;
+    for (0..nat.max_udp) |i| {
+        t.now += 1;
+        t.guestUdp(@intCast(10000 + i), remote, 9, "x");
+        const sent = try t.sent();
+        if (i == 0) first = sent[0].stream_id;
+    }
+    try t.expectCounts(0, nat.max_udp);
+    t.guestUdp(10000, remote, 9, "again");
+    t.guestUdp(20000, remote, 9, "new");
+    const sent = try t.sent();
+    try testing.expectEqual(4, sent.len);
+    try testing.expectEqual(first, sent[0].stream_id);
+    // The second flow was the quietest then.
+    try testing.expectEqual(frame.CloseReason.voluntary, sent[1].payload.close);
+    try testing.expectEqualStrings("new", sent[3].payload.data);
+    try t.expectCounts(0, nat.max_udp);
 }

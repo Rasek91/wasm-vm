@@ -37,10 +37,13 @@ pub const usage =
     \\  --no-downlink-half-close
     \\                      don't offer the downlink one only (the remote's FIN ends the
     \\                      connection, the guest can't send after it)
-    \\  --no-icmp           don't offer wasm-vm's ICMP echo extension (ping beyond the
-    \\                      gateway). It needs ping sockets (sysctl net.ipv4.ping_group_range
-    \\                      including the server's group) or raw ones (CAP_NET_RAW); the log
-    \\                      says what it found
+    \\  --no-icmp           don't offer wasm-vm's ICMP extensions: echo (ping beyond the
+    \\                      gateway) and errors. Echo needs ping sockets (sysctl
+    \\                      net.ipv4.ping_group_range including the server's group) or raw
+    \\                      ones (CAP_NET_RAW); the log says what it found
+    \\  --no-icmp-errors    don't offer the ICMP errors one only (ICMP errors from routers and
+    \\                      destinations for UDP and pings, the TTL of the guest's datagrams:
+    \\                      traceroute)
     \\Clients send the token as `?token=<t>` in the URL, as a `wisp-token.<t>` entry of
     \\Sec-WebSocket-Protocol (browsers: new WebSocket(url, ["wisp-v2", "wisp-token." + t])),
     \\or as `Authorization: Bearer <t>`.
@@ -65,6 +68,7 @@ pub const Options = struct {
     half_close: bool = true,
     downlink_half_close: bool = true,
     icmp: bool = true,
+    icmp_errors: bool = true,
 };
 
 pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ InvalidArgs, OutOfMemory }!Options {
@@ -92,6 +96,9 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
             continue;
         } else if (std.mem.eql(u8, flag, "--no-icmp")) {
             options.icmp = false;
+            continue;
+        } else if (std.mem.eql(u8, flag, "--no-icmp-errors")) {
+            options.icmp_errors = false;
             continue;
         }
         i += 1;
@@ -218,8 +225,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         .half_close = options.half_close,
         .downlink_half_close = options.half_close and options.downlink_half_close,
         .icmp = icmp,
+        .icmp_errors = options.icmp and options.icmp_errors,
     });
-    log.info("listening on ws://{f}{s} ({s}, {d} allow / {d} deny rules{s}, {d} streams per connection, rate {s}, udp {s}, half-close {s}, downlink half-close {s}, icmp ipv4 {t}, ipv6 {t})", .{
+    log.info("listening on ws://{f}{s} ({s}, {d} allow / {d} deny rules{s}, {d} streams per connection, rate {s}, udp {s}, half-close {s}, downlink half-close {s}, icmp ipv4 {t}, ipv6 {t}, icmp errors {s})", .{
         address,
         options.path,
         if (token != null) "token required" else "NO TOKEN",
@@ -233,6 +241,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         if (options.half_close and options.downlink_half_close) "on" else "off",
         icmp.ipv4,
         icmp.ipv6,
+        if (options.icmp and options.icmp_errors) "on" else "off",
     });
     try server.serve(&listener);
 }
@@ -252,13 +261,13 @@ test parseArgs {
     try std.testing.expectEqual(8081, defaults.port);
     try std.testing.expectEqual(128, defaults.max_streams);
     try std.testing.expect(defaults.udp);
-    try std.testing.expect(defaults.half_close and defaults.icmp and defaults.downlink_half_close);
+    try std.testing.expect(defaults.half_close and defaults.icmp and defaults.downlink_half_close and defaults.icmp_errors);
 
     const o = try parseArgs(arena, &.{
-        "--insecure-no-token", "--addr",      "0.0.0.0",         "--port",    "7860",                     "--path",  "/wisp/",
-        "--allow",             "10.0.0.0/8",  "--allow",         "port:25",   "--deny",                   "1.1.1.1", "--allow-only",
-        "--origin",            "https://a.b", "--rate",          "2M",        "--max-streams",            "16",      "--max-conns",
-        "4",                   "--no-udp",    "--no-half-close", "--no-icmp", "--no-downlink-half-close",
+        "--insecure-no-token", "--addr",      "0.0.0.0",         "--port",    "7860",                     "--path",           "/wisp/",
+        "--allow",             "10.0.0.0/8",  "--allow",         "port:25",   "--deny",                   "1.1.1.1",          "--allow-only",
+        "--origin",            "https://a.b", "--rate",          "2M",        "--max-streams",            "16",               "--max-conns",
+        "4",                   "--no-udp",    "--no-half-close", "--no-icmp", "--no-downlink-half-close", "--no-icmp-errors",
     });
     try std.testing.expect(o.insecure_no_token);
     try std.testing.expectEqual(7860, o.port);
@@ -271,7 +280,7 @@ test parseArgs {
     try std.testing.expectEqual(16, o.max_streams);
     try std.testing.expectEqual(4, o.max_connections);
     try std.testing.expect(!o.udp);
-    try std.testing.expect(!o.half_close and !o.icmp and !o.downlink_half_close);
+    try std.testing.expect(!o.half_close and !o.icmp and !o.downlink_half_close and !o.icmp_errors);
 
     const invalid = [_][]const []const u8{
         &.{}, // no token and no --insecure-no-token

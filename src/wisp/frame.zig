@@ -6,7 +6,7 @@
 //! Every packet is a type byte, a little-endian u32 stream id and a payload. Stream 0 is the
 //! connection itself: the server's initial CONTINUE (and in v2 the INFO handshake before it).
 //!
-//! Three v2 extensions of wasm-vm's own (ids 0xe0-0xe2, used only when both sides list them in
+//! Four v2 extensions of wasm-vm's own (ids 0xe0-0xe3, used only when both sides list them in
 //! their INFO, so other servers and clients never see them):
 //! - TCP half-close of the uplink (`ExtensionId.half_close`, no payload either way): the client
 //!   may send SHUTDOWN (type 0xe0, no payload) on a TCP stream after its last DATA, for the FIN of
@@ -29,7 +29,19 @@
 //!   echo request (ICMP type 8 to an IPv4 host, ICMPv6 type 128 to an IPv6 one, code 0; its
 //!   identifier and checksum don't matter, the server's socket sets its own), from the server an
 //!   echo reply (type 0 or 129) to one of them, whose identifier and checksum the client sets
-//!   for its own requester. No flow control (like UDP), no CONTINUE, no ICMP errors.
+//!   for its own requester. No flow control (like UDP), no CONTINUE.
+//! - ICMP errors (`ExtensionId.icmp_errors`, no payload either way), for UDP and ICMP streams:
+//!   - The server reads the ICMP errors its sockets get (the error queue: destination
+//!     unreachable, time exceeded, packet too big, ...) and passes each on as ICMP_ERROR (type
+//!     0xe1, `IcmpError`): the ICMP type and code (ICMPv6 ones on an IPv6 stream), a u32 of
+//!     extra information (the next-hop MTU of "fragmentation needed" or "packet too big", else
+//!     0), the address of the host that sent it (4 or 16 bytes after a length byte; 0 bytes: the
+//!     server itself found no way there, as a router without a route would), then the start of
+//!     the client's message it is about, as far as it is known (ICMP streams: the echo request's
+//!     first 8 bytes, with its sequence number; UDP: the start of the datagram's payload). The
+//!     stream stays open.
+//!   - The client may send HOP_LIMIT (type 0xe2, one byte) on such a stream: the TTL (IPv4) or
+//!     hop limit (IPv6) of its next datagrams; 0 is the server's default again. For traceroute.
 
 const std = @import("std");
 
@@ -46,6 +58,10 @@ pub const PacketType = enum(u8) {
     /// The half-close extensions: the client (or, downlink, the destination) is done sending on
     /// the TCP stream.
     shutdown = 0xe0,
+    /// The ICMP errors extension, server to client: an ICMP error for a UDP or ICMP stream.
+    icmp_error = 0xe1,
+    /// The ICMP errors extension, client to server: the TTL / hop limit of the stream's datagrams.
+    hop_limit = 0xe2,
     _,
 };
 
@@ -98,6 +114,8 @@ pub const ExtensionId = enum(u8) {
     icmp = 0xe1,
     /// wasm-vm's: SHUTDOWN from the server, the half-close of a TCP stream's downlink.
     downlink_half_close = 0xe2,
+    /// wasm-vm's: ICMP_ERROR and HOP_LIMIT on UDP and ICMP streams.
+    icmp_errors = 0xe3,
     _,
 };
 
@@ -119,6 +137,24 @@ pub const Info = struct {
     extensions: []const u8,
 };
 
+/// An ICMP error for a UDP or ICMP stream (the ICMP errors extension).
+pub const IcmpError = struct {
+    /// ICMP (IPv4 stream) or ICMPv6 (IPv6 stream) type and code.
+    icmp_type: u8,
+    code: u8,
+    /// The next-hop MTU of "fragmentation needed" / "packet too big", the pointer of "parameter
+    /// problem", else 0.
+    info: u32 = 0,
+    /// The host that sent the error: 4 or 16 bytes, or none (the server found no way there).
+    from: []const u8,
+    /// The start of the client's message the error is about (at most `max_original` bytes).
+    original: []const u8 = "",
+
+    /// The fixed fields: type, code, info, the address length.
+    pub const fixed_len = 7;
+    pub const max_original = 8;
+};
+
 pub const Payload = union(enum) {
     connect: Connect,
     data: []const u8,
@@ -127,6 +163,9 @@ pub const Payload = union(enum) {
     close: CloseReason,
     info: Info,
     shutdown,
+    icmp_error: IcmpError,
+    /// The TTL / hop limit of the stream's next datagrams, 0 for the server's default.
+    hop_limit: u8,
 };
 
 /// A decoded packet. Its slices point into the bytes it was decoded from.
@@ -142,6 +181,8 @@ pub const Packet = struct {
             .close => .close,
             .info => .info,
             .shutdown => .shutdown,
+            .icmp_error => .icmp_error,
+            .hop_limit => .hop_limit,
         };
     }
 
@@ -154,6 +195,8 @@ pub const Packet = struct {
             .close => 1,
             .info => |i| 2 + i.extensions.len,
             .shutdown => 0,
+            .icmp_error => |e| IcmpError.fixed_len + e.from.len + e.original.len,
+            .hop_limit => 1,
         };
     }
 
@@ -178,6 +221,15 @@ pub const Packet = struct {
                 @memcpy(body[2..], i.extensions);
             },
             .shutdown => {},
+            .icmp_error => |e| {
+                body[0] = e.icmp_type;
+                body[1] = e.code;
+                std.mem.writeInt(u32, body[2..6], e.info, .little);
+                body[6] = @intCast(e.from.len);
+                @memcpy(body[7..][0..e.from.len], e.from);
+                @memcpy(body[7 + e.from.len ..], e.original);
+            },
+            .hop_limit => |h| body[0] = h,
         }
         return buffer[0..n];
     }
@@ -223,6 +275,20 @@ pub fn decode(bytes: []const u8) DecodeError!Packet {
             .extensions = body[2..],
         } },
         .shutdown => .shutdown,
+        .icmp_error => icmp_error: {
+            if (body.len < IcmpError.fixed_len) return error.Truncated;
+            const from_len = body[6];
+            if ((from_len != 0 and from_len != 4 and from_len != 16) or body.len < IcmpError.fixed_len + from_len) return error.Truncated;
+            const rest = body[IcmpError.fixed_len + from_len ..];
+            break :icmp_error .{ .icmp_error = .{
+                .icmp_type = body[0],
+                .code = body[1],
+                .info = std.mem.readInt(u32, body[2..6], .little),
+                .from = body[IcmpError.fixed_len..][0..from_len],
+                .original = rest[0..@min(rest.len, IcmpError.max_original)],
+            } };
+        },
+        .hop_limit => if (body.len < 1) return error.Truncated else .{ .hop_limit = body[0] },
         _ => return error.UnknownType,
     };
     return .{ .stream_id = stream_id, .payload = payload };
@@ -360,6 +426,15 @@ test "packets round-trip" {
         },
         .{ .{ .stream_id = 7, .payload = .shutdown }, "\xe0\x07\x00\x00\x00" },
         .{
+            .{ .stream_id = 8, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = "\x0a\x00\x00\x01", .original = "\x08\x00\x00\x00\x12\x34\x00\x05" } } },
+            "\xe1\x08\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x04\x0a\x00\x00\x01\x08\x00\x00\x00\x12\x34\x00\x05",
+        },
+        .{
+            .{ .stream_id = 9, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 4, .info = 1400, .from = "" } } },
+            "\xe1\x09\x00\x00\x00\x03\x04\x78\x05\x00\x00\x00",
+        },
+        .{ .{ .stream_id = 8, .payload = .{ .hop_limit = 3 } }, "\xe2\x08\x00\x00\x00\x03" },
+        .{
             .{ .stream_id = 8, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = "1.1.1.1" } } },
             "\x01\x08\x00\x00\x00\xe1\x00\x001.1.1.1",
         },
@@ -385,6 +460,10 @@ test "malformed packets" {
         .{ "\x05\x00\x00\x00\x00\x02", error.Truncated },
         .{ "\x00\x01\x00\x00\x00", error.UnknownType },
         .{ "\x06\x01\x00\x00\x00", error.UnknownType },
+        .{ "\xe1\x01\x00\x00\x00\x03\x01\x00\x00\x00\x00", error.Truncated },
+        .{ "\xe1\x01\x00\x00\x00\x03\x01\x00\x00\x00\x00\x05\x01\x02\x03\x04\x05", error.Truncated },
+        .{ "\xe1\x01\x00\x00\x00\x03\x01\x00\x00\x00\x00\x04\x01\x02\x03", error.Truncated },
+        .{ "\xe2\x01\x00\x00\x00", error.Truncated },
     };
     for (cases) |case| try testing.expectError(case[1], decode(case[0]));
     // Trailing bytes after fixed-size payloads are ignored; an unknown stream type decodes (the
