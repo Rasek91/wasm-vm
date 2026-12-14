@@ -20,7 +20,8 @@
 // saved ('snapshot-saved'), while the copies are still being compressed ('snapshot-done' when the
 // snapshot is written). A page resuming a snapshot gives vCPU 0's
 // worker `resume` (its meta.json): it sets the machine up as usual, then loads the snapshot instead
-// of booting (decompressed by the pool).
+// of booting (decompressed by the pool). With ?catchup=1 the guest's clock then catches up with the
+// time the snapshot sat, at the first quiet moment (`catchUp`).
 //
 // Check mode (one vCPU) replays: the guest's clock follows its instructions, the RTC starts at a
 // fixed time, and the host's replies reach the guest at fixed instruction counts. After every
@@ -48,6 +49,9 @@ const BUDGET = 100_000;
 const SLICE_MS = 20; // return to the event loop this often
 const MAX_IDLE_MS = 100; // WFI without an armed timer, or powered off: look again this often
 const DISK_SLICE_MS = 2; // while disk chunks are on their way: return to the event loop this often
+// Resuming: the guest's clock catches up when every vCPU waits for an interrupt with no timer due
+// for this long.
+const QUIET_MS = 50;
 
 // Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
 let input = new Uint8Array(0);
@@ -70,6 +74,18 @@ const getPool = () => (pool ??= snapshots().then((s) => s.Pool.start(machine.mem
   throw e;
 }));
 let thisCpu = -1;
+// Resuming a snapshot with ?catchup=1 (main.js gives the workers `clockJump`, shared by them all):
+// the guest's clock goes on from the snapshot's, then catches up with the time the snapshot sat in
+// one jump of its counter, as if the guest had slept that long. The jump waits for a quiet moment:
+// every vCPU in WFI with no timer due for QUIET_MS (a busy guest catches up once it idles). A
+// kernel that is just waiting for its next timer takes any jump as a long sleep, while one in the
+// middle of something takes the time that passed in a moment for a stall: an RCU grace period under
+// way, a CPU running a task (soft lockup), systemd's watchdogs for its services. Float64s: 0 the
+// milliseconds added to the clock (0 until the jump), 1 the time the snapshot sat, 2 the host's
+// time at the resume, then per vCPU the host's time until which it is quiet (0 while it runs);
+// after them an Int32, set by the worker that makes the jump. Null once the jump is made.
+let catchUp = null;
+const hostNow = () => performance.timeOrigin + performance.now();
 // vCPU 0's worker in check mode: the inputs from outside, delivered at the start of a slice.
 let inputs = null;
 
@@ -228,20 +244,26 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null, container = null }) {
+  replay = null, fetchCa = null, container = null, clockJump = null }) {
   thisCpu = cpu;
+  if (clockJump) {
+    catchUp = { f: new Float64Array(clockJump, 0, 3 + nCpus), made: new Int32Array(clockJump, 8 * (3 + nCpus), 1), nCpus };
+  }
   // Before anything else: inputs that come in meanwhile wait for the first slice.
   if (check && cpu === 0) inputs = new InputLog(deliver, replay);
   const vm = await createVm({ module, memory, mem, cpu, nCpus, enginePages, ramPages, jit, threshold, check });
-  // The guest's counter runs on the page's clock, the same for every vCPU.
-  const now = () => performance.timeOrigin + performance.now() - timeOrigin;
+  // The guest's counter runs on the page's clock, the same for every vCPU (plus the catch-up).
+  const shift = catchUp?.f;
+  const now = shift ? () => performance.timeOrigin + performance.now() - timeOrigin + shift[0] :
+    () => performance.timeOrigin + performance.now() - timeOrigin;
 
   // Time in vm_run (for MIPS), asleep in WFI, and (check mode) waiting for the host's replies.
   const clock = { ms: 0, idleMs: 0, idles: 0, hostMs: 0, hostWaits: 0, started: 0, insns0: 0 };
   if (cpu === 0) {
     const rngSeed = seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed);
-    // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`).
-    vm.setRtc(rtc ?? timeOrigin / 1000);
+    // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`;
+    // resuming, minus the catch-up, which the counter gets later).
+    vm.setRtc(rtc ?? (timeOrigin - (catchUp?.f[1] ?? 0)) / 1000);
     for (const d of image?.disks ?? []) {
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay), load: d.pack ? await packLoader(d) : null });
       disk.id = d.id;
@@ -256,6 +278,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     machine = { vm, memory, imageId, now, check };
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
+      if (catchUp) catchUp.f[2] = hostNow();
       postMessage({ type: 'resumed', ...r });
     } else if (kernel) {
       const t0 = performance.now();
@@ -301,6 +324,7 @@ function run(vm, clock, now, port, check) {
     return;
   }
   const start = performance.now();
+  if (catchUp) catchUp.f[3 + vm.cpu] = 0;
   const disk = disks.length > 0 ? diskHost : null;
   disk?.poll();
   net?.poll();
@@ -331,6 +355,7 @@ function run(vm, clock, now, port, check) {
   }
   const end = performance.now();
   clock.ms += end - start;
+  if (catchUp) catchUpWhenQuiet(vm, stop === 'idle' ? vm.idleMs() : null);
 
   const progress = () => ({ cpu: vm.cpu, insns: vm.insns() - clock.insns0, ms: clock.ms, idleMs: clock.idleMs, idles: clock.idles,
     hostMs: clock.hostMs, hostWaits: clock.hostWaits, wallMs: end - clock.started, disk: disk?.stats(), net: net?.stats(),
@@ -373,6 +398,25 @@ function run(vm, clock, now, port, check) {
     postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), ...progress(), stats: vm.stats(), report: vm.report(),
       exception: vm.exception() });
   }
+}
+
+// After a slice of a resumed machine whose clock hasn't caught up yet (`catchUp`): notes whether the
+// vCPU waits for an interrupt (`idleMs` until its next timer, -1 none) or runs (null), and makes
+// the jump if every vCPU is quiet now. Then wakes them all, to see it.
+function catchUpWhenQuiet(vm, idleMs) {
+  const { f, made, nCpus } = catchUp;
+  if (Atomics.load(made, 0) !== 0) {
+    catchUp = null;
+    return;
+  }
+  const t = hostNow();
+  f[3 + vm.cpu] = idleMs === null ? 0 : idleMs < 0 ? Infinity : t + idleMs;
+  for (let c = 0; c < nCpus; c++) if (!(f[3 + c] >= t + QUIET_MS)) return;
+  catchUp = null;
+  if (Atomics.compareExchange(made, 0, 0, 1) !== 0) return;
+  f[0] = f[1];
+  for (let c = 0; c < nCpus; c++) vm.kick(c);
+  postMessage({ type: 'caught-up', ms: f[1], afterMs: t - f[2] });
 }
 
 // Check mode: a promise that resolves once the host has answered every request the guest made to

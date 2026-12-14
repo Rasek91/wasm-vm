@@ -137,6 +137,14 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       }
     },
 
+    // Wakes vCPU `c`'s worker if it sleeps after an 'idle' stop, as an interrupt for it would: its
+    // next slice runs the vCPU at the time then (WFI may end without a reason).
+    kick(c) {
+      const word = new Int32Array(memory.buffer, vm.vm_wake(c) >>> 0, 1);
+      Atomics.store(word, 0, 1);
+      Atomics.notify(word, 0);
+    },
+
     // Attaches another disk of `sectors` 512-byte sectors (virtio-blk in the next virtio-mmio
     // slot, before boot) and returns its index; disk.js's DiskHost serves its requests.
     attachDisk(sectors, readOnly = false) {

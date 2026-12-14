@@ -646,7 +646,25 @@ and `?ram` default to the snapshot's, and the engine says what doesn't match. Af
 - The shared directory's open files are reopened by path the next time the guest uses them. A file
   the host removed or renamed in the meantime gives an error.
 - The guest's clock continues from the snapshot's time, so its wall clock lags behind by however
-  long the snapshot sat (`hwclock -s` or NTP fixes this; the RTC reads the real time).
+  long the snapshot sat. The RTC reads the real time, so `hwclock -s` in the guest fixes this
+  (Debian has it in util-linux-extra; without it, `date -s @$(cat /sys/class/rtc/rtc0/since_epoch)`
+  does the same), and so does NTP (chrony, systemd-timesyncd, busybox `ntpd`) if the guest has
+  network.
+- `?catchup=1` makes the guest's clock catch up by itself instead: its counter jumps forward by
+  the time the snapshot sat, as if the guest had slept meanwhile. So `date` is right again,
+  timers that came due meanwhile fire, and `uptime` counts the time too. This needs nothing in the
+  guest (no agent, no NTP). The jump waits for a quiet moment, when every vCPU waits for an
+  interrupt with no timer due soon: a guest caught in the middle of something takes the time that
+  passed in a moment for a stall (the kernel's RCU and soft lockup warnings).
+  `window.vmResumed.caughtUp` says when it happened. Limits:
+  - A guest that is never quiet (a busy one; an idle Debian sometimes isn't either) never catches
+    up, and its clock stays behind as without `?catchup=1`.
+  - systemd counts the jump against the watchdog of its services: after a jump of more than about
+    3 minutes it kills and restarts journald, logind, udevd, resolved, timesyncd and networkd
+    (Debian's log shows "Watchdog timeout"). They come back by themselves, but on such guests
+    `hwclock -s` or NTP is the gentler fix. Alpine (OpenRC) takes jumps of any size quietly.
+  - If the host's clock is behind the snapshot's (another machine), there is nothing to catch up.
+- In check mode (`?check=1`) the clock follows the instructions, as always there (no `?catchup=1`).
 
 Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
 snapshot taken in check mode (and only those; a normal page resumes only normal ones). The
@@ -755,6 +773,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting; with
   `?check=1` the latest one taken in check mode, and with `?replay=` too a log of a run resumed
   from it
+- `?catchup=1`: resuming, the guest's clock catches up with the time the snapshot sat (above; not in
+  check mode)
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
