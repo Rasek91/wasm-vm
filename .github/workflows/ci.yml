@@ -27,3 +27,25 @@ jobs:
       - name: node --check web/*.js
         run: for f in web/*.js; do node --input-type=module --check < "$f"; done
       - run: zig build test-node
+
+  # #94: the engines depend only on the source and the Zig version (build/wasm-reproducible.zig).
+  # The same commit built again in another directory, on one CPU (the compiler numbers some names
+  # in the order its threads get to them) and with caches of its own (setup-zig shares one cache
+  # between builds through ZIG_LOCAL_CACHE_DIR and ZIG_GLOBAL_CACHE_DIR), gives the same files.
+  reproducible:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.16.0
+      - run: zig build
+      - name: the same engines from another directory, built on one CPU
+        run: |
+          mkdir "$RUNNER_TEMP/again"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/again"
+          (cd "$RUNNER_TEMP/again" && env -u ZIG_LOCAL_CACHE_DIR -u ZIG_GLOBAL_CACHE_DIR taskset -c 0 \
+            zig build --cache-dir "$RUNNER_TEMP/again-cache/local" --global-cache-dir "$RUNNER_TEMP/again-cache/global")
+          sha256sum zig-out/web/engine*.wasm "$RUNNER_TEMP"/again/zig-out/web/engine*.wasm | tee -a "$GITHUB_STEP_SUMMARY"
+          cmp zig-out/web/engine32.wasm "$RUNNER_TEMP/again/zig-out/web/engine32.wasm"
+          cmp zig-out/web/engine64.wasm "$RUNNER_TEMP/again/zig-out/web/engine64.wasm"
