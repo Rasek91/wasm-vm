@@ -73,9 +73,13 @@ export function piecesBytes(pieces) {
   return pieces.reduce((n, [, len]) => n + len, 0);
 }
 
+// `bytes` (not a view of shared memory) through a compression stream, written to it as they are
+// (no copy of them on the way: a snapshot's worth of blocks is a lot of garbage otherwise).
 async function through(bytes, stream) {
-  const out = new Response(new Blob([bytes]).stream().pipeThrough(stream));
-  return new Uint8Array(await out.arrayBuffer());
+  const writer = stream.writable.getWriter();
+  writer.write(bytes).catch(() => {});
+  writer.close().catch(() => {});
+  return new Uint8Array(await new Response(stream.readable).arrayBuffer());
 }
 
 // `bytes` (not a view of shared memory) compressed.
