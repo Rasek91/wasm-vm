@@ -16,21 +16,30 @@
 // as https://, except for localhost.
 //
 // WebSockets: fetch() can't upgrade a connection, so a guest's WebSocket request (Upgrade:
-// websocket) becomes the browser's new WebSocket(ws(s)://..., the guest's subprotocols); fetchnet
-// answers the 101 once it opened (a 502 if it didn't), and the messages go both ways: the guest's
-// frames as messages (text stays text), the browser's messages as frames, close frames and their
-// codes both ways, pings answered in fetchnet. The browser's rules again: no headers of the guest's
-// (the browser sends its own Origin, Cookie...), the browser's extensions only (the guest gets
-// none), and a close code other than 1000 or 3000-4999 from the guest reaches the server as 1000.
+// websocket) becomes the browser's new WebSocketStream(ws(s)://..., the guest's subprotocols), or
+// new WebSocket() where there is none (Firefox, Safari); fetchnet answers the 101 once it opened (a
+// 502 if it didn't), and the messages go both ways: the guest's frames as messages (text stays
+// text), the browser's messages as frames, close frames and their codes both ways, pings answered
+// in fetchnet. Flow control: a WebSocketStream is read only as fast as the guest takes its messages
+// (WINDOW), so the server is slowed down; a WebSocket can't be, and its messages wait here. Both
+// ways, the guest's messages the browser hasn't sent yet (more than WINDOW) pause its stream in
+// fetchnet (ws_pause), so the guest's upload waits. The browser's rules again: no headers of the
+// guest's (the browser sends its own Origin, Cookie...), the browser's extensions only (the guest
+// gets none), and a close code other than 1000 or 3000-4999 from the guest reaches the server as
+// 1000.
 //
 // This file: the options (#net=fetch&ports=...), FetchBackend (fetchnet.wasm and fetch(), for the
 // worker and for node tests), FetchNet (the main thread's end, WispSocket's twin) and caCpio (the
 // CA's certificate as a newc cpio archive that the page appends to the image's initramfs, so the
 // image's /init can add it to the guest's CA bundle).
 
-const WINDOW = 1 << 20; // bytes of a response on their way to the engine before fetch() waits
+// Bytes of a response (or a WebSocket's messages) on their way to the engine before reading waits;
+// and of the guest's WebSocket messages the browser hasn't sent before the guest's upload waits.
+const WINDOW = 1 << 20;
 const READ_MAX = 256 << 10;
-const CLOSE_GRACE_MS = 250; // a guest's WebSocket close waits this long for the server's last messages
+// A guest's WebSocket close waits this long for the server's last messages: once it has sent its
+// close, the browser drops what still arrives (WebSocket and WebSocketStream alike).
+const CLOSE_GRACE_MS = 250;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -48,12 +57,15 @@ export function fetchOptions(params) {
 // fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine
 // (ArrayBuffers); `fetch` is the fetch() to use.
 export class FetchBackend {
-  constructor(module, { ports, upgrade = false, fetch = globalThis.fetch.bind(globalThis), WebSocket = globalThis.WebSocket, send }) {
-    Object.assign(this, { send, fetch, upgrade, WebSocket });
+  constructor(module, { ports, upgrade = false, fetch = globalThis.fetch.bind(globalThis), WebSocket = globalThis.WebSocket,
+    WebSocketStream = globalThis.WebSocketStream, send }) {
+    Object.assign(this, { send, fetch, upgrade, WebSocket, WebSocketStream });
     this.instance = new WebAssembly.Instance(module, {});
     this.w = this.instance.exports;
     this.active = new Map(); // request id -> AbortController (a WebSocket's: closes it)
-    this.sockets = new Map(); // request id -> { ws, open, queue: messages for the guest }
+    // request id -> a WebSocket { ws, open, queue: messages for the guest, paused } or a
+    // WebSocketStream { wss, open, writer, unsent: bytes it hasn't sent, sending: the last write, paused }
+    this.sockets = new Map();
     this.waiters = [];
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const args = new Uint8Array(32 + 2 * ports.length);
@@ -101,6 +113,7 @@ export class FetchBackend {
     this.sockets.clear();
     this.call('open');
     this.drain();
+    this.wake();
   }
 
   // Wisp packets from the engine.
@@ -123,7 +136,7 @@ export class FetchBackend {
     const w = this.waiters;
     this.waiters = [];
     for (const resolve of w) resolve();
-    for (const [id, s] of this.sockets) if (s.queue.length > 0) this.toGuest(id, s);
+    for (const [id, s] of this.sockets) if (s.queue?.length > 0) this.toGuest(id, s);
   }
 
   stats() {
@@ -261,10 +274,15 @@ export class FetchBackend {
     }
   }
 
-  // A guest's WebSocket request: the browser's WebSocket, and the 101 once it opened.
+  // A guest's WebSocket request: the browser's WebSocketStream (or WebSocket), and the 101 once it
+  // opened.
   socket({ id, url, protocols }) {
     const target = this.target(url).replace(/^http/, 'ws');
-    const failed = (why) => `new WebSocket(${target}${protocols.length ? `, ${JSON.stringify(protocols)}` : ''}) ${why}`;
+    const api = this.WebSocketStream ? 'WebSocketStream' : 'WebSocket';
+    const failed = (why) => `new ${api}(${target}${protocols.length ? `, ${JSON.stringify(protocols)}` : ''}) ${why}`;
+    const refused = (code) => failed(`didn't open (${code}): the browser couldn't connect, or the server refused the ` +
+      'upgrade or the subprotocols (the browser console says which)');
+    if (this.WebSocketStream) return this.stream(id, target, protocols, failed, refused);
     let ws;
     try {
       ws = new this.WebSocket(target, protocols);
@@ -272,7 +290,7 @@ export class FetchBackend {
       return this.fail(id, failed(`failed: ${e.name}: ${e.message}`));
     }
     ws.binaryType = 'arraybuffer';
-    const s = { ws, open: false, queue: [] };
+    const s = { ws, open: false, queue: [], paused: false };
     this.sockets.set(id, s);
     const drop = () => {
       this.sockets.delete(id);
@@ -288,11 +306,7 @@ export class FetchBackend {
     } });
     ws.onopen = () => {
       s.open = true;
-      const protocol = enc.encode(ws.protocol);
-      this.put(protocol);
-      const r = this.w.ws_open(id, protocol.length);
-      this.drain();
-      if (r !== 0) this.active.get(id)?.abort();
+      this.opened(id, ws.protocol);
     };
     ws.onmessage = ({ data }) => {
       s.queue.push(typeof data === 'string' ? { binary: 0, bytes: enc.encode(data) } : { binary: 1, bytes: new Uint8Array(data) });
@@ -301,15 +315,95 @@ export class FetchBackend {
     ws.onclose = ({ code, reason }) => {
       if (!s.open) {
         drop();
-        return this.fail(id, failed(`didn't open (${code}): the browser couldn't connect, or the server refused the ` +
-          'upgrade or the subprotocols (the browser console says which)'));
+        return this.fail(id, refused(code));
       }
       s.queue.push({ close: code, bytes: enc.encode(reason) });
       if (s.queue.length === 1) this.toGuest(id, s);
     };
   }
 
-  // The browser's messages for the guest, as far as the window allows; the close after them.
+  // The same with a WebSocketStream.
+  stream(id, target, protocols, failed, refused) {
+    let wss;
+    try {
+      wss = new this.WebSocketStream(target, { protocols });
+    } catch (e) {
+      return this.fail(id, failed(`failed: ${e.name}: ${e.message}`));
+    }
+    const s = { wss, open: false, writer: null, unsent: 0, sending: Promise.resolve(), paused: false };
+    const live = () => this.sockets.get(id) === s;
+    const close = () => {
+      try {
+        wss.close();
+      } catch {}
+    };
+    this.sockets.set(id, s);
+    // The guest went away, or broke the protocol.
+    this.active.set(id, { abort: () => {
+      this.sockets.delete(id);
+      this.active.delete(id);
+      close();
+    } });
+    wss.closed.catch(() => {});
+    wss.opened.then(({ readable, writable, protocol }) => {
+      if (!live()) return close();
+      s.open = true;
+      s.writer = writable.getWriter();
+      if (this.opened(id, protocol)) this.pump(id, s, readable.getReader());
+    }, async () => {
+      const code = await wss.closed.then(({ closeCode }) => closeCode, (e) => e?.closeCode ?? 1006);
+      if (!live()) return;
+      this.sockets.delete(id);
+      this.active.delete(id);
+      this.fail(id, refused(code));
+    });
+  }
+
+  // The browser's WebSocket opened with `protocol`: the 101 for the guest. False if the guest is
+  // gone (the WebSocket is closed then).
+  opened(id, protocol) {
+    const bytes = enc.encode(protocol);
+    this.put(bytes);
+    const r = this.w.ws_open(id, bytes.length);
+    this.drain();
+    if (r !== 0) this.active.get(id)?.abort();
+    return r === 0;
+  }
+
+  // A WebSocketStream's messages for the guest, read only while the window allows (the server
+  // waits meanwhile); the close after them.
+  async pump(id, s, reader) {
+    const live = () => this.sockets.get(id) === s;
+    try {
+      for (;;) {
+        let inflight = this.w.inflight(id);
+        while (inflight > WINDOW) {
+          await new Promise((resolve) => this.waiters.push(resolve)); // credit wakes it
+          if (!live()) return;
+          inflight = this.w.inflight(id);
+        }
+        if (inflight < 0) return; // the guest is gone: its cancel closes the WebSocketStream
+        const { value, done } = await reader.read();
+        if (!live()) return;
+        if (done) break;
+        const text = typeof value === 'string';
+        const bytes = text ? enc.encode(value) : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
+        this.put(bytes);
+        this.w.ws_message(id, text ? 0 : 1, bytes.length);
+        this.drain();
+      }
+    } catch {} // the connection broke: `closed` says how
+    const [code, reason] = await s.wss.closed.then((c) => [c?.closeCode ?? 1005, c?.reason ?? ''], (e) => [e?.closeCode ?? 1006, e?.reason ?? '']);
+    if (!live()) return;
+    this.sockets.delete(id);
+    this.active.delete(id);
+    const bytes = enc.encode(reason);
+    this.put(bytes);
+    this.w.ws_closed(id, code, bytes.length);
+    this.drain();
+  }
+
+  // A WebSocket's messages for the guest, as far as the window allows; the close after them.
   toGuest(id, s) {
     while (s.queue.length > 0) {
       const m = s.queue[0];
@@ -333,32 +427,76 @@ export class FetchBackend {
 
   // A message of the guest's for the server (1 text, 2 binary, 8 close).
   toServer(id, opcode, bytes) {
-    const ws = this.sockets.get(id)?.ws;
-    if (!ws) return;
+    const s = this.sockets.get(id);
+    if (!s?.open) return;
+    let close = null;
+    if (opcode === 8) {
+      // The browser may only send 1000 and 3000-4999.
+      const code = bytes.length < 2 ? undefined : (bytes[0] << 8) | bytes[1];
+      close = code === undefined ? [] : [code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, dec.decode(bytes.subarray(2))];
+    }
+    if (s.wss) return this.toStream(id, s, opcode, bytes, close);
+    const { ws } = s;
     try {
       if (opcode === 1) ws.send(dec.decode(bytes));
       else if (opcode === 2) ws.send(bytes);
-      else if (opcode === 8) {
-        // The browser may only send 1000 and 3000-4999.
-        const code = bytes.length < 2 ? undefined : (bytes[0] << 8) | bytes[1];
-        const args = code === undefined ? [] : [code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000, dec.decode(bytes.subarray(2))];
-        // Once close() is called the browser drops the messages that still arrive, e.g. the answer
-        // to a message the guest sent just before its close: the close waits until the guest's
-        // messages are out and then CLOSE_GRACE_MS more (the guest gets what arrives meanwhile).
+      else if (close) {
+        // The close waits until the guest's messages are out and then CLOSE_GRACE_MS more (the
+        // guest gets what arrives meanwhile).
         const later = () => {
           if (ws.readyState !== 1) return;
           if (ws.bufferedAmount > 0) return setTimeout(later, 10);
           setTimeout(() => {
             try {
-              ws.close(...args);
+              ws.close(...close);
             } catch {}
           }, CLOSE_GRACE_MS);
         };
         later();
       }
+      // Too much to send: the guest's upload waits until the browser has sent it.
+      if (ws.bufferedAmount > WINDOW && !s.paused) {
+        this.pause(id, s, true);
+        const check = () => {
+          if (this.sockets.get(id) !== s) return;
+          if (ws.bufferedAmount > WINDOW) return setTimeout(check, 10);
+          this.pause(id, s, false);
+        };
+        setTimeout(check, 10);
+      }
     } catch (e) {
       console.warn(`fetch network: WebSocket ${ws.url}: ${e.message}`);
     }
+  }
+
+  // The same for a WebSocketStream: its writes resolve once the browser has sent them.
+  toStream(id, s, opcode, bytes, close) {
+    if (close) {
+      // Once the guest's messages are out, and CLOSE_GRACE_MS more.
+      return s.sending.then(() => setTimeout(() => {
+        try {
+          s.wss.close(close.length ? { closeCode: close[0], reason: close[1] } : undefined);
+        } catch (e) {
+          console.warn(`fetch network: WebSocketStream: ${e.message}`);
+        }
+      }, CLOSE_GRACE_MS));
+    }
+    const n = bytes.length;
+    s.unsent += n;
+    s.sending = s.writer.write(opcode === 1 ? dec.decode(bytes) : bytes).catch(() => {}).then(() => {
+      s.unsent -= n;
+      if (s.paused && s.unsent <= WINDOW) this.pause(id, s, false);
+    });
+    if (s.unsent > WINDOW && !s.paused) this.pause(id, s, true);
+  }
+
+  // The guest's upload on a WebSocket waits (`paused`: fetchnet gives the engine no new window),
+  // or goes on.
+  pause(id, s, paused) {
+    s.paused = paused;
+    if (this.sockets.get(id) !== s) return;
+    this.w.ws_pause(id, paused ? 1 : 0);
+    if (!paused) this.drain();
   }
 
   head(id, head) {

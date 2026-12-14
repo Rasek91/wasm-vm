@@ -9,14 +9,16 @@
 //!   a fetch() of the page (an event for JS), and the response goes back as HTTP/1.1. Requests
 //!   to http(s)://ca.wasm-vm.internal/ are answered here with the CA's certificate.
 //! - A WebSocket upgrade request (GET with `Upgrade: websocket`) becomes the browser's
-//!   `new WebSocket()` instead (fetch() can't upgrade): the 101 is made here once it opened, and
-//!   the guest's frames become its messages and the other way round (`wsPump`, `wsMessage`).
+//!   WebSocket instead (fetch() can't upgrade): the 101 is made here once it opened, and the
+//!   guest's frames become its messages and the other way round (`wsPump`, `wsMessage`). While
+//!   the browser hasn't sent the guest's messages yet, JS pauses the stream (`wsPause`): the
+//!   engine gets no new window, so the guest's upload waits.
 //! - Any other TCP port is refused (the guest gets an RST) and any other UDP port too (an ICMP
 //!   port unreachable from the engine).
 //!
 //! No I/O: the host feeds the engine's Wisp packets to `input`, the fetch() results to
 //! `responseHead`/`responseBody`/`responseEnd`/`responseFail`, the WebSockets' to
-//! `wsOpen`/`wsMessage`/`wsClosed` (a WebSocket that didn't open: `responseFail`), and the
+//! `wsOpen`/`wsMessage`/`wsClosed`/`wsPause` (a WebSocket that didn't open: `responseFail`), and the
 //! engine's acknowledgements of DATA bytes to `credit`; it sends `out` (records: little-endian
 //! u32 length, packet) to the engine, the guest's WebSocket messages in `ws_out` (records:
 //! little-endian u32 request, u8 opcode, little-endian u32 length, payload) to the WebSockets, and
@@ -99,7 +101,7 @@ const Stream = struct {
     event: std.ArrayList(u8) = .empty,
     /// A local answer (the CA's certificate): the URL's path.
     local: ?[]u8 = null,
-    /// A WebSocket upgrade: the request goes to `new WebSocket()`, not fetch().
+    /// A WebSocket upgrade: the request goes to the browser's WebSocket(Stream), not fetch().
     ws: ?Ws = null,
     response: ResponseBody = .none,
     /// DATA payload bytes sent to the engine, and acknowledged by it.
@@ -112,6 +114,10 @@ const Stream = struct {
     reject_why: []const u8 = "",
     /// Close the stream once the current call is done (`Net.settle`), with this reason.
     close_now: ?frame.CloseReason = null,
+    /// The browser's WebSocket has too much of the guest's data to send: the DATA packets taken
+    /// meanwhile (`held`) don't count as drained, so the engine gets no new window.
+    paused: bool = false,
+    held: u32 = 0,
 
     fn deinit(s: *Stream, gpa: std.mem.Allocator) void {
         if (s.tls) |*t| t.deinit(gpa);
@@ -285,7 +291,11 @@ pub const Net = struct {
                 }
                 n.data(s, d) catch n.closeStream(s, .network_error);
                 if (s.close_now == null and s.kind != .dns_udp) {
-                    if (s.window.drain()) |grant| try n.packet(.{ .stream_id = s.id, .payload = .{ .@"continue" = grant } });
+                    if (s.paused) {
+                        s.held += 1;
+                    } else if (s.window.drain()) |grant| {
+                        try n.packet(.{ .stream_id = s.id, .payload = .{ .@"continue" = grant } });
+                    }
                 }
                 try n.settle(s);
             },
@@ -788,9 +798,10 @@ pub const Net = struct {
         const s = n.requestStream(request) orelse return;
         if (s.phase != .websocket) return;
         const ws = &s.ws.?;
-        // The browser's end is gone: nothing to cancel.
+        // The browser's end is gone: nothing to cancel, and nothing waits to be sent.
         _ = n.requests.remove(request);
         s.request = 0;
+        try n.wsResume(s);
         if (code == @intFromEnum(wsf.CloseCode.abnormal) and !ws.close_received) {
             // The server's connection broke: so does the guest's.
             n.closeStream(s, .network_error);
@@ -808,6 +819,29 @@ pub const Net = struct {
         // the guest answers the close frame first.
         if (ws.close_received) try n.wsEnd(s);
         try n.settle(s);
+    }
+
+    /// The browser's WebSocket of a request has more than enough of the guest's messages to send
+    /// (`paused`), or not any more: then the DATA packets held meanwhile count as drained, and the
+    /// engine gets its window.
+    pub fn wsPause(n: *Net, request: u32, paused: bool) !void {
+        const s = n.requestStream(request) orelse return;
+        if (s.phase != .websocket) return;
+        if (paused) {
+            s.paused = true;
+        } else {
+            try n.wsResume(s);
+        }
+    }
+
+    fn wsResume(n: *Net, s: *Stream) !void {
+        s.paused = false;
+        var due = false;
+        while (s.held > 0) : (s.held -= 1) {
+            if (s.window.drain() != null) due = true;
+        }
+        // A window from now (what was due while draining would be smaller).
+        if (due and s.close_now == null) try n.packet(.{ .stream_id = s.id, .payload = .{ .@"continue" = s.window.grant() } });
     }
 
     /// A frame for the guest (unmasked: we're the server).
@@ -1041,6 +1075,10 @@ fn wsClosed(request: u32, code: u32, len: u32) callconv(.c) i32 {
     return ok(net.wsClosed(request, @truncate(code), scratch.items[0..len]));
 }
 
+fn wsPause(request: u32, paused: u32) callconv(.c) i32 {
+    return ok(net.wsPause(request, paused != 0));
+}
+
 fn wsOutPtr() callconv(.c) [*]u8 {
     return net.ws_out.items.ptr;
 }
@@ -1115,6 +1153,7 @@ comptime {
         @export(&wsOpen, .{ .name = "ws_open" });
         @export(&wsMessage, .{ .name = "ws_message" });
         @export(&wsClosed, .{ .name = "ws_closed" });
+        @export(&wsPause, .{ .name = "ws_pause" });
         @export(&wsOutPtr, .{ .name = "ws_ptr" });
         @export(&wsOutLen, .{ .name = "ws_len" });
         @export(&credit, .{ .name = "credit" });

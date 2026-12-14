@@ -418,6 +418,56 @@ test "a WebSocket upgrade goes to the browser's WebSocket; the 101 once it opene
     try testing.expectEqual(@as(u32, 0), t.net.stats.active);
 }
 
+test "WebSockets: while paused, the guest's DATA gets no new window; resumed, it does" {
+    const t = try T.init();
+    defer t.deinit();
+    var buf: [1000]u8 = undefined;
+    try t.connect(30, .tcp, "198.18.0.5", 80);
+    try t.data(30, upgrade_request);
+    const id: u32 = @intCast(t.field(0, "id").integer);
+    try testing.expect(try t.net.wsOpen(id, ""));
+    try t.take();
+    t.net.ws_out.clearRetainingCapacity();
+    var f: [9000]u8 = undefined;
+    var payload: [8000]u8 = @splat('u');
+    // 126 more packets (with the upgrade's: 127) get no CONTINUE either way.
+    for (0..126) |_| try t.data(30, clientFrame(&f, true, .binary, &payload));
+    try testing.expectEqual(@as(usize, 0), t.packets.items.len);
+    try t.net.wsPause(id, true);
+    for (0..10) |_| {
+        try t.data(30, clientFrame(&f, true, .binary, &payload));
+        try testing.expectEqual(@as(usize, 0), t.packets.items.len);
+    }
+    // The messages still go to the browser; the window waits for the resume.
+    var records: std.ArrayList(struct { u32, u8, []const u8 }) = .empty;
+    defer records.deinit(testing.allocator);
+    try wsRecords(&t.net, &records);
+    try testing.expectEqual(@as(usize, 136), records.items.len);
+    t.net.ws_out.clearRetainingCapacity();
+    try t.net.wsPause(id, false);
+    try t.take();
+    try testing.expectEqual(@as(usize, 1), t.packets.items.len);
+    try testing.expectEqual(@as(u32, 128), t.packets.items[0].payload.@"continue");
+    // Resuming again sends nothing; an unknown request is ignored.
+    try t.net.wsPause(id, false);
+    try t.net.wsPause(id + 100, true);
+    try t.take();
+    try testing.expectEqual(@as(usize, 0), t.packets.items.len);
+    // Unpaused, the window renews as before: 128 more packets, one CONTINUE.
+    for (0..127) |_| try t.data(30, clientFrame(&f, true, .binary, &payload));
+    try testing.expectEqual(@as(usize, 0), t.packets.items.len);
+    try t.data(30, clientFrame(&f, true, .binary, &payload));
+    try testing.expectEqual(@as(u32, 128), t.packets.items[0].payload.@"continue");
+    // Paused when the browser's WebSocket closes: the window opens, so the guest can answer.
+    try t.net.wsPause(id, true);
+    for (0..128) |_| try t.data(30, clientFrame(&f, true, .binary, &payload));
+    try testing.expectEqual(@as(usize, 0), t.packets.items.len);
+    try t.net.wsClosed(id, 1000, "");
+    try t.take();
+    try testing.expectEqual(@as(u32, 128), t.packets.items[0].payload.@"continue");
+    try testing.expectEqualSlices(u8, &.{ 0x88, 2, 0x03, 0xe8 }, t.text(&buf));
+}
+
 test "WebSockets: the server closes first; a failed open is a 502; protocol errors; a broken connection" {
     const t = try T.init();
     defer t.deinit();

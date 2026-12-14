@@ -1,6 +1,7 @@
 // The fetch network (web/fetchnet.js FetchBackend on zig-out/web/fetchnet.wasm) in node, with a
 // fake fetch(): the Wisp handshake, DNS, HTTP requests and responses, failures as 502s, redirects,
-// a 10 MB body with flow control, WebSocket upgrades with a fake WebSocket, and TLS against node's own client (OpenSSL): TLS 1.3 with both
+// a 10 MB body with flow control, WebSocket upgrades with a fake WebSocket and a fake WebSocketStream (and their flow control),
+// and TLS against node's own client (OpenSSL): TLS 1.3 with both
 // cipher suites, x25519, secp256r1 and a HelloRetryRequest, the certificate checked against the CA;
 // TLS 1.2 with each of its suites, with and without the extended master secret, and the clients it
 // refuses (CBC or RSA key exchange only, TLS 1.1, renegotiation).
@@ -40,11 +41,11 @@ const close = (id) => packet(4, id, new Uint8Array([2]));
 
 // The engine's side: every packet the backend sends, per stream, and the credit it gets back.
 class Engine {
-  constructor(fetch, { ports = [80, 443, 8080, 8443], ack = true, WebSocket } = {}) {
+  constructor(fetch, { ports = [80, 443, 8080, 8443], ack = true, WebSocket, WebSocketStream = null } = {}) {
     this.packets = [];
     this.streams = new Map();
     this.listeners = new Map();
-    this.backend = new FetchBackend(module, { ports, fetch, WebSocket, send: (ps) => this.got(ps) });
+    this.backend = new FetchBackend(module, { ports, fetch, WebSocket, WebSocketStream, send: (ps) => this.got(ps) });
     this.ack = ack;
   }
 
@@ -463,6 +464,7 @@ class FakeWebSocket {
 
   send(data) {
     this.sent.push(typeof data === 'string' ? data : Buffer.from(data));
+    if (this.slow) this.bufferedAmount += data.length;
   }
 
   close(code, reason) {
@@ -595,6 +597,230 @@ test('WebSockets: the messages for the guest wait for the engine\'s credit', asy
   const frames = wsFrames(Buffer.concat(e.streams.get(1)).subarray(Buffer.concat(e.streams.get(1)).indexOf('\r\n\r\n') + 4));
   assert.equal(frames.length, 41);
   assert.deepEqual(frames.at(-1), [8, Buffer.from([0x03, 0xe8])]);
+});
+
+// The CONTINUE packets the engine got for a stream (their buffer_remaining).
+const continues = (e, id) => e.packets.filter((p) => p.id === id && p.type === 3).map((p) => new DataView(p.payload.buffer, p.payload.byteOffset).getUint32(0, true));
+
+test('WebSockets: the guest\'s upload waits while the browser\'s WebSocket has too much to send', async () => {
+  const e = new Engine(fakeFetch([]), { WebSocket: FakeWebSocket });
+  e.backend.ca(null);
+  e.backend.open();
+  e.send(connect(1, true, '198.18.0.1', 80), data(1, upgrade('/x')));
+  await until(() => (e.streams.get(1) ?? []).length > 0, '101');
+  const ws = FakeWebSocket.all.at(-1);
+  ws.slow = true;
+  const before = continues(e, 1).length;
+  // 130 packets of 10 KB messages: the 128th (with the upgrade's) would renew the window, but
+  // over 1 MiB is waiting in the browser by then.
+  e.send(...Array.from({ length: 130 }, () => data(1, wsFrame(2, new Uint8Array(10_000)))));
+  assert.equal(ws.sent.length, 130);
+  await tick(30);
+  assert.equal(continues(e, 1).length, before);
+  ws.bufferedAmount = 0;
+  await until(() => continues(e, 1).length > before, 'the window after the browser sent it');
+  assert.deepEqual(continues(e, 1).slice(before), [128]);
+});
+
+// A fake WebSocketStream: opens (or fails) on the next tick; its readable is read only on demand
+// (`pulled` counts the server's messages read, `outbox` holds the rest); its writes finish at once,
+// or with `hold` only on `release()`. The test plays the server with `serverSend`, `serverClose`
+// and `serverBreak`.
+class FakeWebSocketStream {
+  static all = [];
+
+  constructor(url, { protocols = [] } = {}) {
+    if (protocols.includes('bad token')) throw new DOMException('bad protocol', 'SyntaxError');
+    Object.assign(this, { url, protocols, sent: [], closedWith: null, outbox: [], pulled: 0, hold: false, held: [] });
+    FakeWebSocketStream.all.push(this);
+    let open, refuse, closed, broke;
+    this.opened = new Promise((resolve, reject) => ([open, refuse] = [resolve, reject]));
+    this.closed = new Promise((resolve, reject) => ([closed, broke] = [resolve, reject]));
+    const readable = new ReadableStream({
+      pull: async (c) => {
+        while (this.outbox.length === 0) await new Promise((r) => (this.more = r));
+        const m = this.outbox.shift();
+        if (m.close === undefined) {
+          this.pulled++;
+          return c.enqueue(m.data);
+        }
+        if (m.close === 1006) {
+          const err = Object.assign(new Error('WebSocket was not cleanly closed.'), { name: 'WebSocketError', closeCode: 1006, reason: '' });
+          c.error(err);
+          return broke(err);
+        }
+        c.close();
+        closed({ closeCode: m.close, reason: m.reason });
+      },
+    }, { highWaterMark: 0 });
+    const writable = new WritableStream({
+      write: (chunk) => {
+        this.sent.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
+        if (this.hold) return new Promise((r) => this.held.push(r));
+      },
+    });
+    setTimeout(() => {
+      if (url.includes('down.test')) {
+        refuse(Object.assign(new Error('WebSocket closed before handshake complete.'), { name: 'WebSocketError', closeCode: null }));
+        return broke(Object.assign(new Error('closed'), { name: 'WebSocketError', closeCode: 1006 }));
+      }
+      open({ readable, writable, protocol: protocols.find((p) => p === 'v2') ?? '', extensions: '' });
+    }, 1);
+  }
+
+  close(info) {
+    this.closedWith = [info?.closeCode, info?.reason];
+  }
+
+  release() {
+    this.hold = false;
+    for (const r of this.held.splice(0)) r();
+  }
+
+  push(m) {
+    this.outbox.push(m);
+    this.more?.();
+  }
+
+  serverSend(data) {
+    this.push({ data: typeof data === 'string' ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.length) });
+  }
+
+  serverClose(code, reason) {
+    this.push({ close: code, reason });
+  }
+
+  serverBreak() {
+    this.push({ close: 1006 });
+  }
+}
+
+test('WebSocketStream: the 101 once open, messages and close both ways, a failed open, a broken one, the guest going away', async () => {
+  const e = new Engine(fakeFetch([]), { WebSocketStream: FakeWebSocketStream });
+  e.backend.ca(null);
+  e.backend.open();
+  const bytes = (id) => Buffer.concat(e.streams.get(id) ?? []);
+  e.send(connect(1, true, '198.18.0.1', 8080), data(1, upgrade('/chat?x=1', 'v1, v2')));
+  await until(() => bytes(1).length > 0, '101');
+  const ws = FakeWebSocketStream.all.at(-1);
+  assert.equal(ws.url, 'ws://ws.test/chat?x=1');
+  assert.deepEqual(ws.protocols, ['v1', 'v2']);
+  assert.equal(bytes(1).toString(), 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+    'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: v2\r\n\r\n');
+  e.streams.set(1, []);
+  // Guest to server: text, binary in fragments, a large one; a ping answered here.
+  const large = new Uint8Array(200_000).map((_, i) => i * 13);
+  e.send(data(1, Buffer.concat([wsFrame(1, 'héllo'), wsFrame(2, 'ab', false), wsFrame(9, 'p'), wsFrame(0, 'c'), wsFrame(2, large)])));
+  await until(() => ws.sent.length === 3, 'the messages');
+  assert.deepEqual(ws.sent.slice(0, 2), ['héllo', Buffer.from('abc')]);
+  assert.ok(Buffer.from(large).equals(ws.sent[2]));
+  assert.deepEqual(wsFrames(bytes(1)), [[0xa, Buffer.from('p')]]);
+  e.streams.set(1, []);
+  // Server to guest: text stays text, binary binary.
+  ws.serverSend('hi there');
+  ws.serverSend(large);
+  await until(() => wsFrames(bytes(1)).length === 2, 'the frames');
+  const got = wsFrames(bytes(1));
+  assert.deepEqual(got.map((f) => f[0]), [1, 2]);
+  assert.equal(got[0][1].toString(), 'hi there');
+  assert.ok(got[1][1].equals(Buffer.from(large)));
+  e.streams.set(1, []);
+  // The guest closes with 1001: the browser may only send 1000. Its close waits a moment for the
+  // server's last messages, which still reach the guest.
+  e.send(data(1, wsFrame(8, Buffer.from([0x03, 0xe9, 0x62, 0x79, 0x65]))));
+  await tick(20);
+  assert.equal(ws.closedWith, null);
+  ws.serverSend('late answer');
+  await until(() => bytes(1).length > 0, 'the late answer');
+  assert.deepEqual(wsFrames(bytes(1)), [[1, Buffer.from('late answer')]]);
+  e.streams.set(1, []);
+  await until(() => ws.closedWith !== null, 'the close');
+  assert.deepEqual(ws.closedWith, [1000, 'bye']);
+  ws.serverClose(1000, 'bye');
+  await until(() => e.closed(1) !== undefined, 'the end');
+  assert.deepEqual(wsFrames(bytes(1)), [[8, Buffer.from([0x03, 0xe8, 0x62, 0x79, 0x65])]]);
+  assert.equal(e.closed(1), 0x02);
+
+  // The server closes first; the guest answers.
+  e.send(connect(2, true, '198.18.0.1', 80), data(2, upgrade('/x')));
+  await until(() => bytes(2).length > 0, '101');
+  e.streams.set(2, []);
+  FakeWebSocketStream.all.at(-1).serverClose(4001, 'done');
+  await until(() => bytes(2).length > 0, 'the close');
+  assert.deepEqual(wsFrames(bytes(2)), [[8, Buffer.from([0x0f, 0xa1, ...enc.encode('done')])]]);
+  assert.equal(e.closed(2), undefined);
+  e.send(data(2, wsFrame(8, Buffer.from([0x0f, 0xa1]))));
+  assert.equal(e.closed(2), 0x02);
+
+  // No connection, or a subprotocol the browser refuses: a 502 that says why.
+  e.send(connect(3, true, '198.18.0.1', 80), data(3, upgrade('/x').replace('ws.test', 'down.test')));
+  await until(() => e.closed(3) !== undefined, '502');
+  assert.match(bytes(3).toString(), /^HTTP\/1\.1 502 Bad Gateway\r\n[^]*new WebSocketStream\(ws:\/\/down\.test\/x\) didn't open \(1006\)/);
+  e.send(connect(4, true, '198.18.0.1', 80), data(4, upgrade('/x', 'bad token')));
+  await until(() => e.closed(4) !== undefined, '502');
+  assert.match(bytes(4).toString(), /502 Bad Gateway[^]*new WebSocketStream\([^]*failed: SyntaxError: bad protocol/);
+
+  // The guest goes away: the WebSocketStream is closed.
+  e.send(connect(5, true, '198.18.0.1', 80), data(5, upgrade('/x')));
+  await until(() => bytes(5).length > 0, '101');
+  e.send(close(5));
+  assert.deepEqual(FakeWebSocketStream.all.at(-1).closedWith, [undefined, undefined]);
+
+  // The server's connection breaks (1006): so does the guest's.
+  e.send(connect(6, true, '198.18.0.1', 80), data(6, upgrade('/x')));
+  await until(() => bytes(6).length > 0, '101');
+  FakeWebSocketStream.all.at(-1).serverBreak();
+  await until(() => e.closed(6) !== undefined, 'the broken connection');
+  assert.notEqual(e.closed(6), 0x02);
+  assert.equal(e.backend.stats().fetching, 0);
+  assert.equal(e.backend.stats().websockets, 6);
+});
+
+test('WebSocketStream: read only as fast as the engine takes the messages; the guest\'s upload waits for the writes', async () => {
+  const e = new Engine(fakeFetch([]), { WebSocketStream: FakeWebSocketStream, ack: false });
+  e.backend.ca(null);
+  e.backend.open();
+  e.send(connect(1, true, '198.18.0.1', 80), data(1, upgrade('/x')));
+  await until(() => (e.streams.get(1) ?? []).length > 0, '101');
+  const ws = FakeWebSocketStream.all.at(-1);
+  const sent = () => (e.streams.get(1) ?? []).reduce((n, p) => n + p.length, 0);
+  for (let i = 0; i < 40; i++) ws.serverSend(new Uint8Array(100_000).fill(i));
+  ws.serverClose(1000, '');
+  await tick(20);
+  // Read until the window was full: the rest is still the server's.
+  const first = sent();
+  assert.ok(first > 1 << 20 && first < 1.2 * (1 << 20), `${first} bytes went out`);
+  assert.equal(ws.pulled, 11);
+  assert.equal(ws.outbox.length, 30);
+  e.backend.credit([[1, first]]);
+  await tick(20);
+  assert.ok(sent() > first, 'credit lets more go');
+  assert.ok(ws.pulled > 11 && ws.pulled < 25, `${ws.pulled} read`);
+  for (let i = 0; i < 6; i++) {
+    e.backend.credit([[1, 1 << 30]]);
+    await tick(10);
+  }
+  const all = Buffer.concat(e.streams.get(1));
+  const frames = wsFrames(all.subarray(all.indexOf('\r\n\r\n') + 4));
+  assert.equal(frames.length, 41);
+  assert.ok(frames.slice(0, 40).every((f, i) => f[0] === 2 && f[1].length === 100_000 && f[1][0] === i));
+  assert.deepEqual(frames.at(-1), [8, Buffer.from([0x03, 0xe8])]);
+
+  // The guest's upload: with the browser's writes not done, the window waits past 1 MiB.
+  e.send(connect(2, true, '198.18.0.1', 80), data(2, upgrade('/x')));
+  await until(() => (e.streams.get(2) ?? []).length > 0, '101');
+  const up = FakeWebSocketStream.all.at(-1);
+  up.hold = true;
+  const before = continues(e, 2).length;
+  e.send(...Array.from({ length: 130 }, (_, i) => data(2, wsFrame(2, new Uint8Array(10_000).fill(i)))));
+  await tick(30);
+  assert.equal(up.sent.length, 1); // the first write, not done yet
+  assert.equal(continues(e, 2).length, before);
+  up.release();
+  await until(() => up.sent.length === 130, 'the writes');
+  await until(() => continues(e, 2).length > before, 'the window after the writes');
+  assert.deepEqual(continues(e, 2).slice(before), [128]);
+  assert.ok(up.sent.every((b, i) => b.length === 10_000 && b[0] === i));
 });
 
 test('options, and the CA as a cpio archive after an initramfs', () => {
