@@ -586,21 +586,27 @@ else it offers "Share <folder> again" (one click to allow it) next to "Pick anot
 combined with `#wisp=` (`#wisp=...&token=...&share=opfs`). The guest's kernel needs `9p` and
 `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself).
 
-Modes, owners, times, symbolic links, FIFOs and device nodes are kept in a small file at the top
-of the shared directory, `.wasm-vm-meta.json` (OPFS and the File System Access API have no such
-fields); the guest doesn't see it. So `chmod +x`, `chown`, `touch -d`, `ln -s`, `mkfifo`, `tar x`,
-`cp -a` and git work as on a disk, and survive a remount and a reload. A symbolic link is a small
-file holding its target (on the host, too); a FIFO or device node is an empty file. A file without
-an entry is root's, mode 0644 (directories 0755), with the host's time, so a folder without the
-file works as before. A time the guest sets counts until the file is written (by the guest or
-outside); the guest's 9p client sends times to the second. Directories get their time from the
-file (when the guest last changed them). The file is rewritten whole, atomically (the browser puts
-the new one in place when it is complete), a second after a change, on fsync and when the page is
-hidden or closed; reads and writes of file data don't touch it. No hard links (EPERM, as on vfat)
-or extended attributes, and a file removed while the guest has it open is gone at once. OPFS files
-are read and written synchronously by vCPU 0's worker; a picked folder goes through the slower
-asynchronous File System Access calls, and a file's writes reach the disk when the guest closes it
-or calls fsync.
+Modes, owners, times, symbolic links, FIFOs, device nodes, hard links and extended attributes are
+kept in a small file at the top of the shared directory, `.wasm-vm-meta.json` (OPFS and the File
+System Access API have no such fields); the guest doesn't see it. So `chmod +x`, `chown`,
+`touch -d`, `ln -s`, `ln`, `mkfifo`, `setfattr`, `tar x`, `cp -a` and git work as on a disk, and
+survive a remount and a reload. A symbolic link is a small file holding its target (on the host,
+too); a FIFO or device node is an empty file. A hard link's names share the data, the mode, owner,
+times and attributes, `stat -c %h` counts them and they have one inode number: the data is in the
+file of one name, the other names are empty files on the host, and when the name holding the data
+goes, the data moves to another name. Extended attributes (`user.*`, and whatever else the guest's
+9p client passes on) are kept as given, up to 64 KiB per file; an empty value removes one. A file
+without an entry is root's, mode 0644 (directories 0755), with the host's time, so a folder
+without the file works as before (and an older page reads a newer file, without the links and
+attributes). A time the guest sets counts until the file is written (by the guest or outside); the
+guest's 9p client sends times to the second. Directories get their time from the file (when the
+guest last changed them). The file is rewritten whole, atomically (the browser puts the new one in
+place when it is complete), a second after a change, on fsync and when the page is hidden or
+closed; reads and writes of file data don't touch it. A file removed while the guest has it open
+is gone at once. OPFS files are read and written synchronously by vCPU 0's worker; a picked folder
+goes through the slower asynchronous File System Access calls, and a file's writes reach the disk
+when the guest closes it or calls fsync. Extended attributes outside `user.*` depend on the guest's
+9p client: Alpine's linux-virt passes `trusted.*` but not `security.*` (so no file capabilities).
 
 Give the guest a screen: with `#display=` in the page's URL it gets a virtio-gpu (2D, one
 scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tablet and mouse fed

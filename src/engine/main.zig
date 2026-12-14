@@ -660,6 +660,9 @@ pub const ShareCall = extern struct {
     mtime: f64,
     atime_ns: u32,
     mtime_ns: u32,
+    /// The extended attribute operations' fid.
+    fid: u32,
+    _pad: u32 = 0,
     attrs: [p9.max_walk]Attr,
 
     pub const Attr = extern struct {
@@ -678,7 +681,11 @@ pub const ShareCall = extern struct {
         atime_ns: u32 = 0,
         mtime_ns: u32 = 0,
         ctime_ns: u32 = 0,
-        _pad: u32 = 0,
+        /// Names (hard links); 0: the default.
+        nlink: u32 = 0,
+        /// A hard-linked file's shared qid path, in two halves; 0: the path's own.
+        ino_lo: u32 = 0,
+        ino_hi: u32 = 0,
     };
 };
 
@@ -694,8 +701,10 @@ comptime {
     std.debug.assert(@offsetOf(ShareCall, "rdev") == 88);
     std.debug.assert(@offsetOf(ShareCall, "atime") == 96);
     std.debug.assert(@offsetOf(ShareCall, "atime_ns") == 112);
-    std.debug.assert(@offsetOf(ShareCall, "attrs") == 120);
-    std.debug.assert(@sizeOf(ShareCall.Attr) == 72);
+    std.debug.assert(@offsetOf(ShareCall, "fid") == 120);
+    std.debug.assert(@offsetOf(ShareCall, "attrs") == 128);
+    std.debug.assert(@sizeOf(ShareCall.Attr) == 80);
+    std.debug.assert(@offsetOf(ShareCall.Attr, "nlink") == 68);
     std.debug.assert(@offsetOf(ShareCall.Attr, "size") == 16);
     std.debug.assert(@offsetOf(ShareCall.Attr, "atime") == 32);
     std.debug.assert(@offsetOf(ShareCall.Attr, "atime_ns") == 56);
@@ -1143,7 +1152,7 @@ export fn vm_p9_attach(tag_len: u32) u32 {
 export fn vm_p9_next() u32 {
     const h = instance.share orelse return 0;
     const op = instance.shareNext() orelse return 0;
-    const data: []const u8 = if (op.kind == .write) op.in else op.out;
+    const data: []const u8 = if (op.kind == .write or op.kind == .xattrwrite) op.in else op.out;
     h.call = .{
         .kind = @intFromEnum(op.kind),
         .flags = op.flags,
@@ -1168,6 +1177,7 @@ export fn vm_p9_next() u32 {
         .mtime = @floatFromInt(op.mtime.sec),
         .atime_ns = op.atime.nsec,
         .mtime_ns = op.mtime.nsec,
+        .fid = op.fid,
         .attrs = @splat(.{}),
     };
     return address(&h.call);
@@ -1199,6 +1209,8 @@ export fn vm_p9_done() void {
             .atime = .{ .sec = toU64(ca.atime), .nsec = ca.atime_ns },
             .mtime = .{ .sec = toU64(ca.mtime), .nsec = ca.mtime_ns },
             .ctime = .{ .sec = toU64(ca.ctime), .nsec = ca.ctime_ns },
+            .nlink = ca.nlink,
+            .ino = @as(u64, ca.ino_hi) << 32 | ca.ino_lo,
         };
     }
     instance.shareDone();

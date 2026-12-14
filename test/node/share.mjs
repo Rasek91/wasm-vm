@@ -6,7 +6,7 @@
 //   node test/node/share.mjs
 import assert from 'node:assert/strict';
 import { ShareHost } from '../../web/share.js';
-import { META_NAME, Meta, SET, hidden } from '../../web/sharemeta.js';
+import { META_NAME, Meta, SET, hidden, pathHash } from '../../web/sharemeta.js';
 
 // The API's errors are DOMExceptions with these names.
 const fail = (name) => Object.assign(new Error(name), { name });
@@ -125,8 +125,9 @@ const STRINGS = 4096;
 const DATA = 65536;
 const encoder = new TextEncoder();
 const OPS = ['forget', 'stat', 'walk', 'read', 'write', 'readdir', 'create', 'mkdir', 'remove', 'rename', 'truncate',
-  'fsync', 'close', 'statfs', 'setattr', 'symlink', 'readlink', 'mknod'];
-const ERRNO = { 0: 0, 1: 'EPERM', 2: 'ENOENT', 13: 'EACCES', 17: 'EEXIST', 22: 'EINVAL' };
+  'fsync', 'close', 'statfs', 'setattr', 'symlink', 'readlink', 'mknod', 'link', 'xattrwalk', 'xattrcreate',
+  'xattrread', 'xattrwrite', 'xattrclunk'];
+const ERRNO = { 0: 0, 1: 'EPERM', 2: 'ENOENT', 9: 'EBADF', 13: 'EACCES', 17: 'EEXIST', 22: 'EINVAL', 28: 'ENOSPC', 61: 'ENODATA' };
 
 function host(root, options) {
   const memory = { buffer: new ArrayBuffer(1 << 20) };
@@ -135,7 +136,7 @@ function host(root, options) {
 }
 
 // Runs `op` with `fields` (path, path2, offset, count, flags, now, mode, uid, gid, valid, rdev, atime,
-// mtime: [s, ns], data: bytes) and returns { err, n, attrs, data }.
+// mtime: [s, ns], fid, data: bytes) and returns { err, n, attrs, data }.
 async function op({ h, memory }, kind, fields = {}) {
   const view = new DataView(memory.buffer);
   new Uint8Array(memory.buffer, 0, DATA + 8192).fill(0);
@@ -165,14 +166,16 @@ async function op({ h, memory }, kind, fields = {}) {
   view.setFloat64(104, fields.mtime?.[0] ?? 0, true);
   view.setUint32(112, fields.atime?.[1] ?? 0, true);
   view.setUint32(116, fields.mtime?.[1] ?? 0, true);
+  view.setUint32(120, fields.fid ?? 0, true);
   await h.exec(CALL);
   const attrs = [];
   for (let i = 0; i < 16; i++) {
-    const a = 120 + 72 * i;
+    const a = 128 + 80 * i;
     const time = (k) => [view.getFloat64(a + 32 + 8 * k, true), view.getUint32(a + 56 + 4 * k, true)];
+    const ino = view.getUint32(a + 76, true).toString(16).padStart(8, '0') + view.getUint32(a + 72, true).toString(16).padStart(8, '0');
     attrs.push({ kind: view.getUint32(a, true), mode: view.getUint32(a + 4, true), uid: view.getUint32(a + 8, true),
       gid: view.getUint32(a + 12, true), size: view.getFloat64(a + 16, true), rdev: view.getFloat64(a + 24, true),
-      atime: time(0), mtime: time(1), ctime: time(2) });
+      atime: time(0), mtime: time(1), ctime: time(2), nlink: view.getUint32(a + 68, true), ino: ino === '0'.repeat(16) ? null : ino });
   }
   const n = view.getUint32(44, true);
   return { err: ERRNO[view.getUint32(40, true)] ?? view.getUint32(40, true), n, attrs, data: new Uint8Array(memory.buffer, DATA, 8192) };
@@ -363,6 +366,114 @@ const tests = {
     // Another run, with the host's clock elsewhere: the same.
     clock += 3_600_000;
     assert.deepEqual(await run(), a);
+  },
+
+  async 'hard links: one file under several names; the data moves to the next name when its own goes'() {
+    const root = new FakeDir('root');
+    root.children.set('a', Object.assign(new FakeFile('a', encoder.encode('data')), { parent: root }));
+    let s = await host(root);
+    await op(s, 'forget');
+    await op(s, 'mkdir', { path: 'd' });
+    assert.equal((await op(s, 'link', { path: 'a', path2: 'd/b' })).err, 0);
+    assert.equal(text(fileAt(root, 'd/b')), '');
+    const ino = pathHash('a');
+    for (const p of ['a', 'd/b']) {
+      const a = (await op(s, 'stat', { path: p })).attrs[0];
+      assert.deepEqual([a.kind, a.size, a.nlink, a.ino], [1, 4, 2, ino]);
+    }
+    assert.equal((await op(s, 'walk', { path: '', path2: 'd/b' })).attrs[1].ino, ino);
+    assert.deepEqual(await list(s, 'd'), ['b:1']);
+    // A write through one name, read through the other; a chmod of either is the file's.
+    await op(s, 'write', { path: 'd/b', offset: 4, data: encoder.encode('more') });
+    await op(s, 'close', { path: 'd/b' });
+    const r = await op(s, 'read', { path: 'a', count: 100 });
+    assert.equal(new TextDecoder().decode(r.data.slice(0, r.n)), 'datamore');
+    await op(s, 'setattr', { path: 'd/b', valid: SET.mode, mode: 0o700 });
+    assert.equal((await op(s, 'stat', { path: 'a' })).attrs[0].mode.toString(8), '100700');
+    // Onto a name that is there; of a directory.
+    assert.equal((await op(s, 'link', { path: 'a', path2: 'd/b' })).err, 'EEXIST');
+    assert.equal((await op(s, 'link', { path: 'd', path2: 'e' })).err, 'EPERM');
+    // A third name, a rename of the directory with the second: the names follow.
+    await op(s, 'link', { path: 'd/b', path2: 'c' });
+    await op(s, 'rename', { path: 'd', path2: 'e' });
+    assert.deepEqual(s.h.meta.get('a').ln, ['e/b', 'c']);
+    assert.equal((await op(s, 'stat', { path: 'e/b' })).attrs[0].nlink, 3);
+    // The name holding the data goes: the data moves to the next name.
+    await s.h.flush();
+    s = await host(root);
+    await op(s, 'forget');
+    assert.equal((await op(s, 'remove', { path: 'a' })).err, 0);
+    assert.equal(root.children.has('a'), false);
+    assert.equal(text(fileAt(root, 'e/b')), 'datamore');
+    const c = (await op(s, 'stat', { path: 'c' })).attrs[0];
+    assert.deepEqual([c.size, c.nlink, c.ino, c.mode.toString(8)], [8, 2, ino, '100700']);
+    assert.equal(s.h.meta.get('c').h, 'e/b');
+    // A rename of one name onto the other does nothing; a removal of the last other name.
+    assert.equal((await op(s, 'rename', { path: 'c', path2: 'e/b' })).err, 0);
+    assert.equal(s.h.meta.get('c').h, 'e/b');
+    await op(s, 'remove', { path: 'c' });
+    const b = (await op(s, 'stat', { path: 'e/b' })).attrs[0];
+    // (Its inode number stays.)
+    assert.deepEqual([b.size, b.nlink, b.ino, b.mode.toString(8)], [8, 0, ino, '100700']);
+    // A rename onto the name holding a linked file's data: the data moves to its other name.
+    await op(s, 'link', { path: 'e/b', path2: 'f' });
+    await op(s, 'create', { path: 'g' });
+    await op(s, 'write', { path: 'g', data: encoder.encode('g') });
+    await op(s, 'close', { path: 'g' });
+    await op(s, 'rename', { path: 'g', path2: 'e/b' });
+    assert.equal(text(fileAt(root, 'e/b')), 'g');
+    assert.equal(text(fileAt(root, 'f')), 'datamore');
+    assert.deepEqual([(await op(s, 'stat', { path: 'f' })).attrs[0].nlink, s.h.meta.get('f')?.h], [0, undefined]);
+    // The data's name removed outside: the next listing drops it, the other name is a file.
+    await op(s, 'link', { path: 'f', path2: 'h' });
+    await root.removeEntry('f');
+    await list(s, '');
+    assert.equal(s.h.meta.get('h'), undefined);
+  },
+
+  async 'extended attributes: set, read, listed, through a hard link, after a reopen'() {
+    const root = new FakeDir('root');
+    let s = await host(root);
+    await op(s, 'forget');
+    await op(s, 'create', { path: 'f' });
+    const set = async (path, name, bytes, flags = 0, fid = 7) => {
+      const c = await op(s, 'xattrcreate', { path, path2: name, offset: bytes.length, flags, fid });
+      if (c.err) return c.err;
+      if (bytes.length > 0) assert.equal((await op(s, 'xattrwrite', { fid, data: bytes })).n, bytes.length);
+      return (await op(s, 'xattrclunk', { path, fid })).err;
+    };
+    const get = async (path, name, fid = 8) => {
+      const w = await op(s, 'xattrwalk', { path, path2: name, fid });
+      if (w.err) return w.err;
+      const r = await op(s, 'xattrread', { fid, count: 4096 });
+      assert.equal(r.n, w.n);
+      return r.data.slice(0, r.n);
+    };
+    assert.equal(await set('f', 'user.x', encoder.encode('1')), 0);
+    assert.equal(await set('f', 'user.bin', new Uint8Array([0, 255, 10])), 0);
+    assert.deepEqual(await get('f', 'user.x'), encoder.encode('1'));
+    assert.deepEqual(await get('f', 'user.bin'), new Uint8Array([0, 255, 10]));
+    assert.deepEqual(await get('f', ''), encoder.encode('user.x\0user.bin\0'));
+    assert.equal(await get('f', 'user.none'), 'ENODATA');
+    // XATTR_CREATE of one that is there, XATTR_REPLACE of one that isn't; too large; written in part.
+    assert.equal(await set('f', 'user.x', encoder.encode('2'), 1), 'EEXIST');
+    assert.equal(await set('f', 'user.y', encoder.encode('2'), 2), 'ENODATA');
+    assert.equal((await op(s, 'xattrcreate', { path: 'f', path2: 'user.big', offset: 70_000, fid: 9 })).err, 'ENOSPC');
+    await op(s, 'xattrcreate', { path: 'f', path2: 'user.y', offset: 4, fid: 9 });
+    await op(s, 'xattrwrite', { fid: 9, data: encoder.encode('ab') });
+    assert.equal((await op(s, 'xattrclunk', { path: 'f', fid: 9 })).err, 'EINVAL');
+    assert.equal((await op(s, 'xattrread', { fid: 9, count: 10 })).err, 'EBADF');
+    // Through another name; kept in the metadata file.
+    await op(s, 'link', { path: 'f', path2: 'g' });
+    assert.deepEqual(await get('g', 'user.x'), encoder.encode('1'));
+    await s.h.flush();
+    s = await host(root);
+    await op(s, 'forget');
+    assert.deepEqual(await get('f', 'user.bin'), new Uint8Array([0, 255, 10]));
+    // An empty value removes it.
+    assert.equal(await set('g', 'user.x', new Uint8Array(0), 2), 0);
+    assert.equal(await get('f', 'user.x'), 'ENODATA');
+    assert.deepEqual(await get('f', ''), encoder.encode('user.bin\0'));
   },
 
   async 'Meta: a damaged file is ignored, entries are checked, a failed save keeps the old file'() {
