@@ -6,8 +6,10 @@
 // RST), other UDP ports too (ICMP port unreachable).
 //
 // The browser's rules hold: only what a page may fetch works. Cross-origin servers must allow it
-// (CORS: Access-Control-Allow-Origin), the browser sets some headers itself (Cookie, User-Agent,
-// Accept-Encoding, Origin...), and its cookies aren't sent (credentials: 'omit'). A fetch() that
+// (CORS: Access-Control-Allow-Origin; or the page fetches their URLs through a CORS proxy,
+// #proxy=, e.g. `wasm-vm cors-proxy` for package mirrors), the browser sets some headers itself
+// (Cookie, User-Agent, Accept-Encoding, Origin...), and its cookies aren't sent (credentials:
+// 'omit'). A fetch() that
 // fails gets the guest a 502 that says why. Responses: the headers a cross-origin page may read,
 // the body decoded (gzip, br), chunked. Redirects: a GET or HEAD that the server redirects is
 // answered with a 302 to where the redirects ended (fetch() hides a redirect's Location, so the
@@ -51,15 +53,43 @@ export function fetchOptions(params) {
     throw new Error(`#ports= must list TCP ports (1-65535, not 53), not ${params.get('ports')}`);
   }
   if (params.has('ipv6')) throw new Error('#ipv6= is for #wisp=: the fetch network is IPv4 only');
-  return { mode: 'fetch', ports, resolver: '10.0.2.3', resolverPort: 53, ipv6: false };
+  return { mode: 'fetch', ports, resolver: '10.0.2.3', resolverPort: 53, ipv6: false, proxy: proxyOptions(params) };
 }
+
+// #proxy=<url prefix>&proxyhosts=<host,*.domain,...>: fetch() these hosts' URLs (all without
+// proxyhosts) through a CORS proxy, as <prefix><url> (<prefix><encoded url> if the prefix ends in
+// "="), e.g. `wasm-vm cors-proxy`'s http://127.0.0.1:8082/. Null without #proxy=.
+function proxyOptions(params) {
+  const prefix = params.get('proxy');
+  const list = params.get('proxyhosts');
+  if (prefix === null) {
+    if (list !== null) throw new Error('#proxyhosts= lists the hosts for #proxy=, which is missing');
+    return null;
+  }
+  let url;
+  try {
+    url = new URL(prefix);
+  } catch {
+    throw new Error(`#proxy= must be a URL prefix (e.g. http://127.0.0.1:8082/), not ${prefix}`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`#proxy= must be an http:// or https:// URL, not ${prefix}`);
+  const hosts = list === null ? null : list.split(',').map((h) => h.trim().toLowerCase().replace(/\.$/, '')).filter(Boolean);
+  if (hosts?.length === 0) throw new Error('#proxyhosts= lists no hosts');
+  if (hosts?.some((h) => !/^(\*\.)?[a-z0-9.-]+$/.test(h))) throw new Error(`#proxyhosts= lists host names (or *.domain), not ${list}`);
+  return { prefix, hosts, host: url.host };
+}
+
+const isLocal = (host) => host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '[::1]';
 
 // fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine
 // (ArrayBuffers); `fetch` is the fetch() to use.
 export class FetchBackend {
-  constructor(module, { ports, upgrade = false, fetch = globalThis.fetch.bind(globalThis), WebSocket = globalThis.WebSocket,
+  constructor(module, { ports, upgrade = false, proxy = null, fetch = globalThis.fetch.bind(globalThis), WebSocket = globalThis.WebSocket,
     WebSocketStream = globalThis.WebSocketStream, send }) {
-    Object.assign(this, { send, fetch, upgrade, WebSocket, WebSocketStream });
+    if (proxy && upgrade && proxy.prefix.startsWith('http:') && !isLocal(new URL(proxy.prefix).hostname)) {
+      throw new Error(`#proxy=${proxy.prefix}: a page on https:// can't fetch from an http:// proxy (mixed content), except on localhost`);
+    }
+    Object.assign(this, { send, fetch, upgrade, proxy, WebSocket, WebSocketStream });
     this.instance = new WebAssembly.Instance(module, {});
     this.w = this.instance.exports;
     this.active = new Map(); // request id -> AbortController (a WebSocket's: closes it)
@@ -191,12 +221,39 @@ export class FetchBackend {
     }
   }
 
-  // The URL fetch() gets: http:// from a page on https:// would be blocked as mixed content.
+  // The URL fetch() gets: through the CORS proxy (#proxy=) for its hosts, with the guest's URL as
+  // it is (the proxy fetches http:// URLs as such); else the URL, but http:// from a page on
+  // https:// would be blocked as mixed content: https:// then.
   target(url) {
+    return this.viaProxy(url) ?? this.direct(url);
+  }
+
+  // `url` without the proxy: http:// as https:// on an https:// page, but for localhost.
+  direct(url) {
     if (!this.upgrade || !url.startsWith('http:')) return url;
-    const host = new URL(url).hostname;
-    if (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '[::1]') return url;
+    if (isLocal(new URL(url).hostname)) return url;
     return `https:${url.slice(5)}`;
+  }
+
+  viaProxy(url) {
+    if (!this.proxy) return null;
+    const { prefix, hosts } = this.proxy;
+    const host = new URL(url).hostname.toLowerCase();
+    if (hosts && !hosts.some((h) => (h.startsWith('*.') ? host.endsWith(h.slice(1)) : host === h))) return null;
+    return prefix.endsWith('=') ? prefix + encodeURIComponent(url) : prefix + url;
+  }
+
+  // Where a redirect through the proxy ended, as the guest's URL (a proxy that lets the browser
+  // follow redirects: their URLs are the proxy's).
+  unproxied(url) {
+    const prefix = this.proxy?.prefix;
+    if (!prefix || !url.startsWith(prefix)) return url;
+    const rest = url.slice(prefix.length);
+    try {
+      return prefix.endsWith('=') ? decodeURIComponent(rest) : rest;
+    } catch {
+      return url;
+    }
   }
 
   async perform({ id, method, url, headers }, body) {
@@ -220,7 +277,9 @@ export class FetchBackend {
     } catch (e) {
       if (controller.signal.aborted) return;
       let why = `fetch(${target}) failed: ${e.name}: ${e.message}. The browser refused the request or couldn't complete it: ` +
-        'the site may not allow cross-origin requests (CORS), the name may not exist, or the connection failed ' +
+        (target !== url && this.proxy && target.startsWith(this.proxy.prefix)
+          ? `the CORS proxy (#proxy=${this.proxy.host}) may not be running or may not allow this page, or the connection failed `
+          : 'the site may not allow cross-origin requests (CORS), the name may not exist, or the connection failed ') +
         '(the browser console says which).';
       // A redirect to somewhere fetch() may not go? fetch() hides where (redirect: manual).
       if (safe) {
@@ -237,8 +296,9 @@ export class FetchBackend {
       if (safe && response.redirected) {
         // Back to the guest as a redirect to where the chain ended.
         response.body?.cancel().catch(() => {});
-        const text = enc.encode(`redirected to ${response.url}\n`);
-        if (!this.head(id, { status: 302, statusText: 'Found', headers: [['Location', response.url], ['Content-Type', 'text/plain']] })) return;
+        const location = this.unproxied(response.url);
+        const text = enc.encode(`redirected to ${location}\n`);
+        if (!this.head(id, { status: 302, statusText: 'Found', headers: [['Location', location], ['Content-Type', 'text/plain']] })) return;
         if (method === 'GET') this.body(id, text);
         return this.finish(id, () => this.call('response_end', id));
       }
@@ -277,7 +337,8 @@ export class FetchBackend {
   // A guest's WebSocket request: the browser's WebSocketStream (or WebSocket), and the 101 once it
   // opened.
   socket({ id, url, protocols }) {
-    const target = this.target(url).replace(/^http/, 'ws');
+    // Not through the CORS proxy: CORS doesn't apply to WebSockets.
+    const target = this.direct(url).replace(/^http/, 'ws');
     const api = this.WebSocketStream ? 'WebSocketStream' : 'WebSocket';
     const failed = (why) => `new ${api}(${target}${protocols.length ? `, ${JSON.stringify(protocols)}` : ''}) ${why}`;
     const refused = (code) => failed(`didn't open (${code}): the browser couldn't connect, or the server refused the ` +
@@ -535,7 +596,7 @@ export class FetchBackend {
 // WispSocket: `deliver(message, transfer)` posts to vCPU 0's worker, `onStatus(state)` gets the
 // counters. `FetchNet.start` resolves once the CA is there (its PEM in `pem`), before the boot.
 export class FetchNet {
-  static start({ ports }, { deliver, onStatus }) {
+  static start({ ports, proxy }, { deliver, onStatus }) {
     const net = new FetchNet(deliver, onStatus);
     net.worker = new Worker(new URL('./fetch-worker.js', import.meta.url), { type: 'module' });
     return new Promise((resolve, reject) => {
@@ -553,7 +614,7 @@ export class FetchNet {
             break;
         }
       };
-      net.worker.postMessage({ type: 'init', ports, upgrade: location.protocol === 'https:' });
+      net.worker.postMessage({ type: 'init', ports, proxy, upgrade: location.protocol === 'https:' });
     });
   }
 

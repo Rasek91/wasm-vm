@@ -711,7 +711,7 @@ async function main() {
     const s = net.socket;
     if (s.protocol === 'fetch') {
       const f = s.fetch ?? {};
-      return ` · net: fetch, ${f.requests ?? 0} requests${f.failed ? `, ${f.failed} failed (502)` : ''}` +
+      return ` · net: fetch${network.proxy ? ` (CORS proxy ${network.proxy.host})` : ''}, ${f.requests ?? 0} requests${f.failed ? `, ${f.failed} failed (502)` : ''}` +
         `${f.websockets ? `, ${f.websockets} WebSocket${f.websockets === 1 ? '' : 's'}` : ''}` +
         `${f.refused ? `, ${f.refused} refused` : ''}, ${((f.down ?? 0) / 1e6).toFixed(1)} MB in, ${((f.up ?? 0) / 1e6).toFixed(1)} MB out` +
         `${f.failed && f.last_error ? ` · last failure: ${f.last_error.slice(0, 120)}` : ''}`;

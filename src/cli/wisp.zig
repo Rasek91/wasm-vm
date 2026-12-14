@@ -158,7 +158,7 @@ pub fn parseRate(text: []const u8) error{InvalidRate}!u64 {
 
 /// Characters a token may use: safe unescaped in a URL query, an HTTP header and a
 /// Sec-WebSocket-Protocol token.
-fn validToken(token: []const u8) bool {
+pub fn validToken(token: []const u8) bool {
     if (token.len < 16 or token.len > 256) return false;
     for (token) |c| switch (c) {
         'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '~', '-' => {},
