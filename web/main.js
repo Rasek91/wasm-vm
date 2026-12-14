@@ -107,10 +107,11 @@
 // device) and the disks' overlay indexes to OPFS: the vCPUs go on once the RAM is copied aside,
 // while it's compressed and written (vmSnapshot.take() resolves then, `pausedMs` saying how long
 // they were paused); "Snapshots" lists them, to resume, export or
-// delete (vmSnapshot.list(), .exportBlob(id), .download(id), .remove(id)). An export is one file
-// (pack.js) with the disks' chunks the snapshot needs; "Import" (or dropping the file on the page,
-// or ?import=<url>; vmSnapshot.import(blob)) brings it into another browser's page of the same image
-// and resumes it. After a resume the guest goes on where it was, with these differences:
+// delete (vmSnapshot.list(), .exportBlob(id), .download(id, handle), .remove(id)). An export is one
+// file (pack.js) with the disks' chunks the snapshot needs, written as it's made: to the file the
+// save picker gives (showSaveFilePicker, where the browser has it), else as a download of a Blob;
+// "Import" (or dropping the file on the page, or ?import=<url>; vmSnapshot.import(blob)) reads it
+// part by part into another browser's page of the same image and resumes it. After a resume the guest goes on where it was, with these differences:
 //   - the network starts over: the TCP connections the guest had get resets (RSTs), UDP flows are
 //     gone; its address and DHCP lease stay valid (the network hands out fixed ones);
 //   - the shared directory's open files are opened again by path when the guest next uses them (one
@@ -130,7 +131,7 @@ import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
-import { diskId, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
+import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { decodeLog, encodeLog } from './replay.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 
@@ -356,11 +357,12 @@ async function main() {
     history.replaceState(null, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`);
   }
   // Importing a snapshot: the export file dropped on the page, picked with "Import", or ?import=.
-  const importFile = async (blob, name) => {
+  // `source`: a Blob (File), a Response or a ReadableStream.
+  const importFile = async (source, name) => {
     status(`importing snapshot ${name}`);
     const t0 = performance.now();
-    const m = await importSnapshot(blob, { imageId: imageHex, disks: image?.disks ?? [], engineOf, name });
-    console.info(`imported snapshot ${m.id} (${mb(blob.size)} MB) in ${Math.round(performance.now() - t0)} ms`);
+    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], engineOf, name });
+    console.info(`imported snapshot ${m.id} (${mb(m.bytes)} MB machine) in ${Math.round(performance.now() - t0)} ms`);
     return m;
   };
   // This page resuming snapshot `id`, with the snapshot's ?mem, ?smp and ?ram.
@@ -389,7 +391,7 @@ async function main() {
     status(`fetching snapshot ${url}`);
     const response = await fetch(url);
     if (!response.ok) throw new Error(`?import=${url}: ${response.status} ${response.statusText}`);
-    const m = await importFile(await response.blob(), url);
+    const m = await importFile(response, url);
     window.vmImported = m;
     resume = m.id;
     // The page's own URL (`params` has the image's defaults by now).
@@ -570,23 +572,49 @@ async function main() {
     search.set('resume', id);
     return `${location.pathname}?${search}${location.hash}`;
   };
-  const exportBlob = async (id) => {
+  const metaOf = async (id) => {
     const m = (await listSnapshots(imageHex)).find((s) => s.id === id);
     if (!m) throw new Error(`no snapshot ${id} of this image`);
-    return exportSnapshot(m);
+    return m;
   };
-  // Saves the export file of snapshot `id` (a download).
-  const download = async (id) => {
+  const exportBlob = async (id) => snapshotBlob(await metaOf(id));
+  const exportName = (id) => `wasm-vm-${id}.snapshot`;
+  // Saves the export file of snapshot `id`: written to `handle` (a FileSystemFileHandle, from the
+  // save picker) as it's made, else a download.
+  const download = async (id, handle = null) => {
     const t0 = performance.now();
+    if (handle) {
+      const m = await metaOf(id);
+      const w = await handle.createWritable();
+      try {
+        const bytes = await exportSnapshot(m, (piece) => w.write(piece));
+        await w.close();
+        return { bytes, ms: performance.now() - t0, name: handle.name, streamed: true };
+      } catch (e) {
+        await w.abort().catch(() => {});
+        throw e;
+      }
+    }
     const blob = await exportBlob(id);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `wasm-vm-${id}.snapshot`;
+    a.download = exportName(id);
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
-    return { bytes: blob.size, ms: performance.now() - t0, name: a.download };
+    return { bytes: blob.size, ms: performance.now() - t0, name: a.download, streamed: false };
+  };
+  // The file to export snapshot `id` to: the save picker's (null: there's none here, export as a
+  // download; undefined: the user cancelled).
+  const pickExport = async (id) => {
+    if (typeof window.showSaveFilePicker !== 'function') return null;
+    try {
+      return await window.showSaveFilePicker({ suggestedName: exportName(id), types: [{ description: 'wasm-vm snapshot', accept: { 'application/octet-stream': ['.snapshot'] } }] });
+    } catch (e) {
+      if (e?.name === 'AbortError') return undefined;
+      return null;
+    }
   };
   window.vmSnapshot = {
     take: takeSnapshot,
@@ -613,11 +641,16 @@ async function main() {
       go.onclick = () => location.assign(resumeUrl(m.id));
       const out = document.createElement('button');
       out.textContent = 'Export';
-      out.title = 'Download it as one file, to import into another browser';
+      out.title = 'Save it as one file, to import into another browser';
       out.onclick = async () => {
+        const handle = await pickExport(m.id);
+        if (handle === undefined) {
+          status(`exporting snapshot ${m.id}: cancelled`);
+          return;
+        }
         status(`exporting snapshot ${m.id}`);
         try {
-          const d = await download(m.id);
+          const d = await download(m.id, handle);
           status(`exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB in ${Math.round(d.ms)} ms`);
         } catch (e) {
           status(`exporting snapshot ${m.id}: ${e.message}`, true);
