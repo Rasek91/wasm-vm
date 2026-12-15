@@ -128,19 +128,46 @@ const Context = struct {
     }
 };
 
+/// The most a request's head (request line and headers) may have: a page URL carries `?replay=`
+/// input logs as data: URLs, often tens of KB.
+pub const max_head = 256 << 10;
+
 fn serveConnection(context: *const Context, stream: Io.net.Stream) void {
     const io = context.io;
     defer stream.close(io);
-    var recv_buffer: [8 << 10]u8 = undefined;
+    const recv_buffer = std.heap.page_allocator.alloc(u8, max_head) catch return;
+    defer std.heap.page_allocator.free(recv_buffer);
     var send_buffer: [64 << 10]u8 = undefined;
-    var reader = stream.reader(io, &recv_buffer);
+    var reader = stream.reader(io, recv_buffer);
     var writer = stream.writer(io, &send_buffer);
     var server: http.Server = .init(&reader.interface, &writer.interface);
     while (server.reader.state == .ready) {
-        var request = server.receiveHead() catch return;
+        var request = server.receiveHead() catch |err| {
+            if (err == error.HttpHeadersOversize) respondOversize(&writer.interface, reader.interface.buffered()) catch {};
+            return;
+        };
         // Mostly clients that went away mid-response.
         handle(context, &request) catch |err| return log.debug("connection: {t}", .{err});
     }
+}
+
+/// Answers a request whose head is longer than `max_head` (`head`: what came of it) and closes:
+/// 414 if its request line alone is, else 431, saying so.
+pub fn respondOversize(out: *Io.Writer, head: []const u8) !void {
+    const line_end = std.mem.findScalar(u8, head, '\n');
+    const status: http.Status = if (line_end == null) .uri_too_long else .request_header_fields_too_large;
+    const what = if (line_end == null) "request line" else "request head";
+    const target = head[0..@min(head.len, line_end orelse head.len, 80)];
+    log.info("{s}... {d}: the {s} is over {d} KiB", .{ target, @intFromEnum(status), what, max_head >> 10 });
+    var text_buffer: [160]u8 = undefined;
+    const hint = if (line_end == null) " (serve a long ?replay= log as a file, and give its URL)" else "";
+    const text = try std.fmt.bufPrint(&text_buffer, "{d} {s}: the {s} is longer than {d} KiB{s}\n", .{
+        @intFromEnum(status), status.phrase().?, what, max_head >> 10, hint,
+    });
+    try out.print("HTTP/1.1 {d} {s}\r\n", .{ @intFromEnum(status), status.phrase().? });
+    for (common_headers) |h| try out.print("{s}: {s}\r\n", .{ h.name, h.value });
+    try out.print("content-type: text/plain; charset=utf-8\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ text.len, text });
+    try out.flush();
 }
 
 /// Headers on every response.
@@ -184,7 +211,7 @@ fn handle(context: *const Context, request: *http.Server.Request) !void {
         headers[n_headers] = .{ .name = "content-range", .value = value };
         n_headers += 1;
     }
-    log.info("{t} {s} {d} {d} bytes", .{ request.head.method, request.head.target, @intFromEnum(status), len });
+    log.info("{t} {s} {d} {d} bytes", .{ request.head.method, shortTarget(request.head.target), @intFromEnum(status), len });
 
     var body_buffer: [16 << 10]u8 = undefined;
     var body = try request.respondStreaming(&body_buffer, .{
@@ -220,7 +247,12 @@ fn respondText(request: *http.Server.Request, status: http.Status, extra: ?http.
 }
 
 fn logRequest(request: *const http.Server.Request, status: http.Status) void {
-    log.info("{t} {s} {d}", .{ request.head.method, request.head.target, @intFromEnum(status) });
+    log.info("{t} {s} {d}", .{ request.head.method, shortTarget(request.head.target), @intFromEnum(status) });
+}
+
+/// A request target for the log: a long one's start.
+fn shortTarget(target: []const u8) []const u8 {
+    return target[0..@min(target.len, 200)];
 }
 
 /// The value of the first header called `name` (case-insensitive).
@@ -391,4 +423,28 @@ test contentType {
     try std.testing.expectEqualStrings("application/json", contentType("vm.json"));
     try std.testing.expectEqualStrings("application/octet-stream", contentType("bare.elf"));
     try std.testing.expectEqualStrings("application/octet-stream", contentType("README"));
+}
+
+test "a long request line is served, a longer one answered with 414, a long head with 431" {
+    const allocator = std.testing.allocator;
+    // A page with a ?replay=data: log of 60 KB.
+    const long = try std.fmt.allocPrint(allocator, "GET /web/index.html?replay=data:{s} HTTP/1.1\r\nhost: x\r\n\r\n", .{"A" ** 60_000});
+    defer allocator.free(long);
+    comptime std.debug.assert(max_head >= 64 << 10);
+    var in: Io.Reader = .fixed(long);
+    var send: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&send);
+    var server: http.Server = .init(&in, &out);
+    const request = try server.receiveHead();
+    try std.testing.expectEqual(60_000 + "/web/index.html?replay=data:".len, request.head.target.len);
+
+    var answer: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&answer);
+    try respondOversize(&w, "GET /?replay=data:AAAAAAAA");
+    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "HTTP/1.1 414 URI Too Long\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "414 URI Too Long: the request line is longer than 256 KiB (serve a long ?replay= log as a file, and give its URL)\n"));
+    w = .fixed(&answer);
+    try respondOversize(&w, "GET / HTTP/1.1\r\ncookie: xxxxxxxx");
+    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "the request head is longer than 256 KiB\n"));
 }
