@@ -8,7 +8,8 @@
 //                                     sections, then from the header's data offset on the RAM pages
 //                                     that aren't zeros and the display pool's units in use, as
 //                                     they are (format 1) or compressed in blocks (format 2, pack.js)
-//   snapshots/<id>/disk<k>            disk k's overlay index when it was taken (Overlay.freeze)
+//   snapshots/<id>/disk<k>            disk k's overlay index when it was taken (Overlay.freeze;
+//                                     rewritten when the overlay's compaction moves its slots)
 //   snapshots/<id>/import<k>          an imported snapshot's chunks of disk k (the export's
 //                                     chunks part as it came, pack.js chunks layout 1 or 2), until
 //                                     its first resume moves them into the disk's overlay (and
@@ -97,9 +98,78 @@ export async function listSnapshots(imageId = null) {
   return out.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 }
 
-export function removeSnapshot(id) {
+// Removes snapshot `id`, and says so to the pages' workers that have a disk overlay open (worker.js:
+// they compact it, `compactOverlay`).
+export async function removeSnapshot(id) {
   if (!/^[\w-]+$/.test(id)) throw new Error(`no snapshot ${id}`);
-  return opfsRemove(`${SNAPSHOTS}/${id}`);
+  await opfsRemove(`${SNAPSHOTS}/${id}`);
+  if (typeof BroadcastChannel === 'function') {
+    const channel = new BroadcastChannel(CHANNEL);
+    channel.postMessage({ type: 'removed', id });
+    channel.close();
+  }
+}
+
+// The disk overlays' compaction (disk.js Overlay.compact) moves and frees slots that an export may
+// be reading: it takes this lock (Web Locks, every tab of the origin) or waits for the next time,
+// and an export holds it shared.
+const OVERLAY_LOCK = 'wasm-vm disk overlays';
+export const CHANNEL = 'wasm-vm snapshots';
+
+function shared(f) {
+  const locks = globalThis.navigator?.locks;
+  return locks ? locks.request(OVERLAY_LOCK, { mode: 'shared' }, f) : f();
+}
+
+// vCPU 0's worker: compacts disk `diskId`'s overlay `o` (in OPFS) unless an export is reading one
+// (then false): with the indexes of every snapshot (any image's) that points into it.
+export async function compactOverlay(diskId, o) {
+  const locks = globalThis.navigator?.locks;
+  const run = () => o.compact(() => overlayRefs(diskId, o));
+  if (!locks) return run();
+  return locks.request(OVERLAY_LOCK, { ifAvailable: true }, (lock) => {
+    if (lock) return run();
+    o.compaction.busy++;
+    return false;
+  });
+}
+
+// The snapshots that point into overlay `o` of disk `diskId`: [{ id, slots (their disk<k>),
+// save(slots) (rewrites it, durably; nothing if the snapshot is gone meanwhile) }].
+async function overlayRefs(diskId, o) {
+  const out = [];
+  for (const m of await listSnapshots()) {
+    for (const [k, d] of (m.disks ?? []).entries()) {
+      if (d.id !== diskId || d.pending || d.instance !== o.instance) continue;
+      const dir = `${SNAPSHOTS}/${m.id}`;
+      const name = `disk${k}`;
+      let bytes;
+      try {
+        bytes = await (await fileOf(`${dir}/${name}`)).arrayBuffer();
+      } catch (e) {
+        if (e?.name === 'NotFoundError') continue; // deleted meanwhile
+        throw e;
+      }
+      if (bytes.byteLength !== 4 * o.nChunks) throw new Error(`snapshot ${m.id}'s disk ${k} index is damaged`);
+      const save = async (slots) => {
+        let files;
+        try {
+          files = await SyncFiles.open(dir, [name], { create: false });
+        } catch (e) {
+          if (e?.code === 'ENOENT' || e?.name === 'NotFoundError') return;
+          throw e;
+        }
+        try {
+          files.write(name, 0, new Uint8Array(slots.buffer, slots.byteOffset, slots.byteLength));
+          files.flush();
+        } finally {
+          files.close();
+        }
+      };
+      out.push({ id: m.id, slots: new Uint32Array(bytes), save });
+    }
+  }
+  return out;
 }
 
 // #reset: removes the overlays of the disks `diskIds` and the snapshots of image `imageId` (hex).
@@ -321,6 +391,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
   const files = await SyncFiles.open(`${SNAPSHOTS}/${meta.id}`, names);
   let pool = null;
   let copies = false;
+  let frozen = [];
   try {
     const tPool = performance.now();
     pool = await getPool();
@@ -350,7 +421,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
     pool.copyBlocking(blocks, aside);
     const tCopy = performance.now();
     pool.deflateBlocking(blocks.slice(aside.length), (b, bytes) => put(aside.length + b, bytes));
-    const frozen = disks.map((d, k) => {
+    frozen = disks.map((d, k) => {
       const slots = d.overlay.freeze();
       files.truncate(`disk${k}`, 0);
       if (!inMemory[k]) files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
@@ -394,6 +465,8 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
     throw e;
   } finally {
     files.close();
+    // Written (or removed): the overlays' compaction finds it in OPFS (or not).
+    frozen.forEach((slots, k) => disks[k].overlay.done(slots));
   }
 }
 
@@ -635,7 +708,11 @@ async function inOrder(count, make, use, ahead) {
 // function given each piece of the file in order) as it's made: its machine file (a format 1 one
 // compressed on the way) and the chunks of the disks' overlays it points to, compressed. Returns
 // the file's length.
-export async function exportSnapshot(meta, sink) {
+export function exportSnapshot(meta, sink) {
+  return shared(() => exportNow(meta, sink));
+}
+
+async function exportNow(meta, sink) {
   await pack();
   const dir = `${SNAPSHOTS}/${meta.id}`;
   const machine = await fileOf(`${dir}/machine`);

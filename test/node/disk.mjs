@@ -1,8 +1,10 @@
 // The disk overlay (web/disk.js Overlay, Disk) against a store in memory: reads, writes, flushes,
 // copy on write after a snapshot's freeze, going back to a frozen index, and reopening the store.
 // And DiskHost's check mode (`ordered`): completions in the order the requests were taken, each
-// at the boundary it was taken at, the same whatever the fetches' timing.
-// Part of `zig build test`:
+// at the boundary it was taken at, the same whatever the fetches' timing. The compaction: free
+// slots reused, slots moved with the snapshots' indexes, the guest writing and a snapshot taken
+// meanwhile, a crash at every write it makes, 10 snapshot/resume/delete cycles of 50 MB.
+// Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay } from '../../web/disk.js';
@@ -114,6 +116,144 @@ const SCRIPT = [
   [[0, 6 * CHUNK, 2048, 0x4000], [0, 5 * CHUNK, 512, 0x5000], [0, 7 * CHUNK + 512, 512, 0x6000]],
   [[1, 4 * CHUNK, CHUNK, 0x8000, new Uint8Array(CHUNK).fill(3)], [0, 4 * CHUNK + 512, 512, 0x7000]],
 ];
+
+
+// ---- compaction (Overlay.compact): whole chunks of a known content each, written as Disk.copyIn
+// does (in place if writable, else into a new slot), and snapshots whose indexes are files of a
+// store, as snapshot.js keeps them in OPFS (snapshots/<id>/disk<k>).
+const pattern = (size, i, v) => {
+  const b = new Uint8Array(size).fill((i * 7 + v * 13 + 1) & 0xff);
+  const view = new DataView(b.buffer);
+  view.setUint32(0, i, true);
+  view.setUint32(4, v, true);
+  return b;
+};
+
+class Model {
+  constructor(o, files) {
+    this.o = o;
+    this.files = files; // the snapshots' indexes: file `snap-<id>`
+    this.live = new Map(); // chunk -> version
+    this.snaps = new Map(); // id -> Map(chunk -> version)
+  }
+
+  write(i, v) {
+    const bytes = pattern(this.o.chunkSize, i, v);
+    if (this.o.writable(i)) this.o.write(i, 0, bytes);
+    else this.o.put(i, bytes);
+    this.live.set(i, v);
+  }
+
+  take(id) {
+    const slots = this.o.freeze();
+    this.files.write(`snap-${id}`, 0, new Uint8Array(slots.buffer));
+    this.snaps.set(id, new Map(this.live));
+    this.o.done(slots);
+  }
+
+  slotsOf(id, files = this.files) {
+    const slots = new Uint32Array(this.o.nChunks);
+    files.read(`snap-${id}`, 0, new Uint8Array(slots.buffer));
+    return slots;
+  }
+
+  resume(id) {
+    this.o.adopt(this.slotsOf(id));
+    this.live = new Map(this.snaps.get(id));
+  }
+
+  remove(id) {
+    this.snaps.delete(id);
+  }
+
+  refs(files = this.files) {
+    return async () => [...this.snaps.keys()].map((id) => ({
+      id, slots: this.slotsOf(id, files), save: async (slots) => files.write(`snap-${id}`, 0, new Uint8Array(slots.buffer)),
+    }));
+  }
+
+  // Every index (the live one of `o`, each snapshot's in `files`) reads what it should from `o`'s data.
+  check(o = this.o, files = this.files) {
+    const got = new Uint8Array(o.chunkSize);
+    const verify = (slots, want, what) => {
+      for (let i = 0; i < o.nChunks; i++) {
+        assert.equal(slots[i] !== 0, want.has(i), `${what}: chunk ${i} ${want.has(i) ? 'missing' : 'there'}`);
+        if (!want.has(i)) continue;
+        const n = o.store.read('data', (slots[i] - 1) * o.chunkSize, got);
+        assert.equal(n, o.chunkSize, `${what}: chunk ${i} past the data file`);
+        assert.deepEqual(got, pattern(o.chunkSize, i, want.get(i)), `${what}: chunk ${i}`);
+      }
+    };
+    verify(o.slots, this.live, 'live');
+    for (const [id, want] of this.snaps) verify(this.slotsOf(id, files), want, `snapshot ${id}`);
+  }
+
+  // The slots the live index and the snapshots point to.
+  used(o = this.o, files = this.files) {
+    const all = new Set([...o.slots].filter((s) => s !== 0));
+    for (const id of this.snaps.keys()) for (const s of this.slotsOf(id, files)) if (s !== 0) all.add(s);
+    return all.size;
+  }
+}
+
+// A store that crashes (throws, the store left as it was) at its `budget`-th write or truncation.
+class CrashStore {
+  constructor(inner) {
+    Object.assign(this, { inner, budget: Infinity, ops: 0, persistent: true });
+  }
+
+  op() {
+    if (this.ops >= this.budget) throw new Error('crash');
+    this.ops++;
+  }
+
+  size(name) {
+    return this.inner.size(name);
+  }
+
+  read(name, at, dst) {
+    return this.inner.read(name, at, dst);
+  }
+
+  write(name, at, src) {
+    this.op();
+    return this.inner.write(name, at, src);
+  }
+
+  truncate(name, size) {
+    this.op();
+    this.inner.truncate(name, size);
+  }
+
+  flush() {
+    this.inner.flush();
+  }
+
+  close() {}
+}
+
+// An overlay with the live chunks and the snapshots' scattered over the data file, free slots between
+// them: of the snapshots A (resumed, then deleted), B (deleted) and F, F remains; the live index has
+// chunks of F's and its own past them.
+function fragmented(store, chunk = 512, n = 64) {
+  const o = new Overlay(store, chunk, n);
+  const m = new Model(o, store);
+  for (let i = 0; i < 16; i++) m.write(i, 1);
+  m.take('A');
+  for (let i = 0; i < 8; i++) m.write(i, 2);
+  for (let i = 16; i < 24; i++) m.write(i, 2);
+  m.take('B');
+  for (let i = 4; i < 12; i++) m.write(i, 3);
+  for (let i = 40; i < 48; i++) m.write(i, 3);
+  m.resume('A');
+  for (let i = 30; i < 40; i++) m.write(i, 4);
+  m.write(2, 4);
+  m.remove('A');
+  m.take('F');
+  m.remove('B');
+  for (let i = 50; i < 56; i++) m.write(i, 6);
+  return m;
+}
 
 const tests = {
   async 'reads come from the image until written'() {
@@ -281,10 +421,179 @@ const tests = {
     assert.equal(d.readNow(6 * CHUNK, 1, out), true);
     assert.equal(out[0], 7);
   },
+
+  async 'free slots: a resume frees the writes since the snapshot, a deleted snapshot\'s slots are unpinned and reused'() {
+    const store = new MemoryStore();
+    const o = new Overlay(store, 512, 16);
+    const m = new Model(o, store);
+    for (let i = 0; i < 4; i++) m.write(i, 1);
+    m.take('A');
+    for (let i = 0; i < 4; i++) m.write(i, 2); // copies
+    assert.equal(o.nSlots, 8);
+    m.resume('A');
+    assert.equal(o.usage().free, 0, 'the copies stay until the index on disk no longer points to them');
+    await o.refresh(m.refs());
+    assert.equal(o.usage().free, 4, 'the copies are free');
+    m.write(9, 3);
+    m.write(0, 3); // A's: copied, into a free slot
+    assert.equal(o.nSlots, 8, 'into free slots, no new ones');
+    assert.equal(o.counters.reused, 2);
+    m.check();
+    // A deleted: its slots are the live index's alone, written in place after the refresh.
+    m.remove('A');
+    assert.equal(o.writable(1), false);
+    await o.refresh(m.refs());
+    assert.equal(o.writable(1), true);
+    assert.equal(o.frozen, 0);
+    m.write(1, 4);
+    assert.equal(o.nSlots, 8);
+    m.check();
+    // Reopened: the header's frozen (0 now) says nothing is pinned.
+    const again = new Overlay(store, 512, 16);
+    assert.equal(again.writable(1), true);
+    // A snapshot finished while the snapshots were read: they're read again, its slots stay pinned.
+    let calls = 0;
+    const racing = async () => {
+      const list = await m.refs()();
+      if (++calls === 1) m.take('R');
+      return list;
+    };
+    await o.refresh(racing);
+    assert.equal(calls, 2);
+    assert.equal(o.writable(1), false);
+    m.write(1, 5);
+    m.check();
+  },
+
+  async 'compaction: the slots in use move to the front, the snapshots\' indexes with them, the data file is cut'() {
+    const store = new MemoryStore();
+    const m = fragmented(store);
+    const o = m.o;
+    const before = store.size('data');
+    m.check();
+    const c = await o.compact(m.refs());
+    assert.equal(c.error, null);
+    m.check();
+    assert.equal(o.nSlots, m.used(), 'no free slot left');
+    assert.equal(store.size('data'), m.used() * 512);
+    assert.ok(store.size('data') < before);
+    assert.ok(c.moved > 0 && c.cut > 0);
+    assert.equal(o.usage().free, 0);
+    // Reopened (the header's frozen covers F's slots), compacted again: nothing to do.
+    const again = new Overlay(store, 512, 64);
+    m.check(again);
+    const c2 = await again.compact(m.refs());
+    assert.equal(c2.moved, 0);
+    m.o = again;
+    m.check();
+    // The guest goes on: F's chunks still copy, the live index's own are written in place.
+    assert.equal(again.writable(30), false);
+    assert.equal(again.writable(50), true);
+    m.write(30, 5);
+    m.write(50, 5);
+    m.check();
+  },
+
+  async 'compaction: the guest writing and a snapshot taken between its steps'() {
+    const store = new MemoryStore();
+    const m = fragmented(store, 512, 256);
+    const o = m.o;
+    // More to move than one step does.
+    // C's slots (deleted) below the live ones that replaced them.
+    for (let i = 100; i < 250; i++) m.write(i, 6);
+    m.take('C');
+    for (let i = 100; i < 250; i++) m.write(i, 7);
+    m.remove('C');
+    let pauses = 0;
+    const pause = async () => {
+      pauses++;
+      m.write(100 + pauses, 8 + pauses); // in place, or a copy
+      m.write(50 + pauses, 8); // a new chunk
+      if (pauses === 2) m.take(`D${pauses}`);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const real = performance.now;
+    let t = 0;
+    performance.now = () => (t += 1); // every step as short as can be: many steps
+    try {
+      await o.compact(m.refs(), pause);
+    } finally {
+      performance.now = real;
+    }
+    assert.ok(pauses > 5);
+    m.check();
+    await o.compact(m.refs());
+    m.check();
+    assert.equal(o.nSlots, m.used());
+  },
+
+  async 'compaction: the page crashing at any write leaves the live disk and the snapshots whole'() {
+    // How many writes a whole compaction makes.
+    const counted = new CrashStore(new MemoryStore());
+    const m0 = fragmented(counted);
+    const start = counted.ops;
+    await m0.o.compact(m0.refs());
+    const total = counted.ops - start;
+    assert.ok(total > 40);
+    for (let budget = 0; budget <= total; budget++) {
+      const inner = new MemoryStore();
+      const store = new CrashStore(inner);
+      const m = fragmented(store);
+      store.budget = store.ops + budget;
+      let crashed = false;
+      try {
+        await m.o.compact(m.refs());
+      } catch (e) {
+        assert.equal(e.message, 'crash');
+        crashed = true;
+      }
+      assert.equal(crashed, budget < total, `budget ${budget}`);
+      // The page again: the overlay as the store has it.
+      const o = new Overlay(inner, 512, 64);
+      m.o = o;
+      m.files = inner;
+      m.check();
+      await o.compact(m.refs());
+      m.check();
+      assert.equal(inner.size('data'), m.used() * 512, `budget ${budget}`);
+    }
+  },
+
+  async '10 snapshot, write 50 MB, resume, delete cycles: the data file is the live data plus the remaining snapshot\'s'() {
+    const CS = 128 << 10;
+    const NC = 2048; // 256 MiB
+    const per = (50e6 / CS) | 0;
+    const run = async (compact) => {
+      const store = new MemoryStore();
+      const o = new Overlay(store, CS, NC);
+      const m = new Model(o, store);
+      let v = 0;
+      const writes = (from) => {
+        v++;
+        for (let k = 0; k < per; k++) m.write((from + k) % NC, v);
+      };
+      writes(0);
+      for (let cycle = 1; cycle <= 10; cycle++) {
+        m.take(`S${cycle}`);
+        writes(cycle * 150); // 50 MB after the snapshot
+        m.resume(`S${cycle}`); // gone again
+        if (cycle > 1) m.remove(`S${cycle - 1}`);
+        writes(cycle * 150 + 200); // 50 MB the resumed guest keeps
+        if (compact) await o.compact(m.refs());
+      }
+      m.check();
+      return { size: store.size('data'), used: m.used() * CS };
+    };
+    const grown = await run(false);
+    const compacted = await run(true);
+    assert.equal(compacted.size, compacted.used);
+    assert.ok(grown.size > 3 * compacted.size, 'without it, the data file only grows');
+    console.log(`     data file after 10 cycles: ${(compacted.size / 1e6).toFixed(1)} MB (in use ${(compacted.used / 1e6).toFixed(1)} MB), without compaction ${(grown.size / 1e6).toFixed(1)} MB`);
+  },
 };
 
 let failed = 0;
-for (const [name, test] of Object.entries(tests)) {
+for (const [name, test] of Object.entries(tests).filter(([n]) => !process.env.ONLY || n.includes(process.env.ONLY))) {
   try {
     await test();
     console.log(`ok   ${name}`);
@@ -293,5 +602,6 @@ for (const [name, test] of Object.entries(tests)) {
     console.log(`FAIL ${name}\n${e.stack}`);
   }
 }
-console.log(`${Object.keys(tests).length - failed} of ${Object.keys(tests).length} passed`);
+const ran = Object.keys(tests).filter((n) => !process.env.ONLY || n.includes(process.env.ONLY)).length;
+console.log(`${ran - failed} of ${ran} passed`);
 process.exit(failed > 0 ? 1 : 0);

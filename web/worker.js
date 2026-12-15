@@ -13,7 +13,9 @@
 // fetched, and the container's cpio (what to run) is appended to the initrd.
 //
 // Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (snapshot.js DISKS) unless the
-// page says not to or OPFS is busy (another tab has the disk), then in memory. Snapshots: the page
+// page says not to or OPFS is busy (another tab has the disk), then in memory. The overlays are
+// compacted (Overlay.compact) a moment after the start and whenever a snapshot is deleted (in any
+// tab: snapshot.js removeSnapshot says so on a BroadcastChannel), in steps between slices. Snapshots: the page
 // pauses every worker between slices ('pause', each answers 'paused'), has vCPU 0's save the machine
 // ('snapshot': snapshot.js saveSnapshot, its data copied aside and compressed by a pool of workers
 // this one starts, snapshot.js Pool), and lets them go on ('resume') once vCPU 0's says the state is
@@ -143,6 +145,48 @@ async function fetchBytes(url) {
 
 // vCPU 0's worker owns the disks, if there are any: a DiskHost each.
 let disks = [];
+
+// The disks' overlays compacted (snapshot.js compactOverlay) `ms` from now; again later if an
+// export was reading them (or it failed).
+const COMPACT_START_MS = 2000;
+const COMPACT_DELETED_MS = 300;
+const COMPACT_RETRY_MS = 10_000;
+let compactTimer = null;
+let compacting = false;
+let compactAgain = false;
+function compactSoon(ms) {
+  clearTimeout(compactTimer);
+  compactTimer = setTimeout(compactDisks, ms);
+}
+async function compactDisks() {
+  if (compacting) {
+    compactAgain = true;
+    return;
+  }
+  compacting = true;
+  let retry = false;
+  try {
+    const s = await snapshots();
+    for (const d of disks) {
+      const o = d.disk.overlay;
+      try {
+        if (!o.store.persistent) await o.compact(async () => []);
+        else if ((await s.compactOverlay(d.disk.id, o)) === false) retry = true;
+      } catch (e) {
+        console.warn(`compacting the disk overlay: ${e.message}`);
+        retry = true;
+      }
+    }
+  } finally {
+    compacting = false;
+  }
+  if (compactAgain) {
+    compactAgain = false;
+    compactSoon(0);
+  } else if (retry) {
+    compactSoon(COMPACT_RETRY_MS);
+  }
+}
 
 const diskHost = {
   poll: () => disks.forEach((d) => d.poll()),
@@ -298,6 +342,12 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed, fetchCa });
     } else {
       vm.load(await fetchBytes(bare));
+    }
+  }
+  if (cpu === 0 && disks.length > 0) {
+    compactSoon(COMPACT_START_MS);
+    if (typeof BroadcastChannel === 'function') {
+      new BroadcastChannel((await snapshots()).CHANNEL).onmessage = ({ data }) => data?.type === 'removed' && compactSoon(COMPACT_DELETED_MS);
     }
   }
   postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices } });
