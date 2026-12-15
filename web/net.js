@@ -16,10 +16,11 @@
 // Main thread (WispSocket): the WebSocket, reconnecting with a growing delay after it closes; its
 // messages go to vCPU 0's worker as they come, and what the engine sends comes back from it.
 // vCPU 0's worker (NetHost): feeds the messages to the engine and polls it after every slice:
-// frames between the card and the stack, timers, and the outbox to send. The Wisp server has no
-// flow control towards the client, so a DATA packet that a connection has no room for yet (the
-// guest is slower than the remote) is held here with the stream's packets after it, and offered
-// again after the next polls.
+// frames between the card and the stack, timers, and the outbox to send. Wisp has no flow
+// control towards the client, so a DATA packet that a connection has no room for yet (the guest
+// is slower than the remote) is held here with the stream's packets after it, and offered again
+// once the connection has room for it. With `wasm-vm wisp` that stays small: its downlink flow
+// control extension keeps each stream within 1 MiB of what the guest took (engine/net/nat.zig).
 
 import { fetchOptions } from './fetchnet.js';
 
@@ -158,7 +159,7 @@ export class NetHost {
   constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false }, post) {
     Object.assign(this, { vm, post });
     this.held = new Map(); // stream id -> [message, ...]
-    this.heldCount = 0;
+    this.retries = 0;
     this.credit = credit ? new Map() : null; // stream id -> bytes taken since the last report
     vm.attachNet(resolver, resolverPort, ipv6);
   }
@@ -205,7 +206,12 @@ export class NetHost {
     let pending = this.vm.netPoll(performance.now());
     if (this.held.size > 0) {
       for (const [id, queue] of this.held) {
-        while (queue.length > 0 && this.vm.netInput(queue[0]) !== 'held') this.took(id, queue.shift());
+        // Offered again only once its connection has room for it.
+        while (queue.length > 0 && (queue[0][0] !== DATA || this.vm.netRoom(id) >= queue[0].length - 5)) {
+          this.retries++;
+          if (this.vm.netInput(queue[0]) === 'held') break;
+          this.took(id, queue.shift());
+        }
         if (queue.length === 0) this.held.delete(id);
       }
       pending = this.vm.netPoll(performance.now());
@@ -223,6 +229,6 @@ export class NetHost {
   stats() {
     let held = 0;
     for (const q of this.held.values()) held += q.length;
-    return { ...this.vm.netStats(), heldNow: held };
+    return { ...this.vm.netStats(), heldNow: held, retries: this.retries };
   }
 }

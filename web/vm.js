@@ -200,6 +200,9 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       return NET_FEED[vm.vm_net_input(bytes.length)] ?? 'failed';
     },
 
+    // How many bytes of DATA the stream `id` takes now (the most there is for all but TCP).
+    netRoom: (id) => vm.vm_net_room(id) >>> 0,
+
     // Moves frames between the card and the stack, runs its timers; returns the outbox's bytes.
     netPoll: (nowMs) => vm.vm_net_poll(nowMs) >>> 0,
 

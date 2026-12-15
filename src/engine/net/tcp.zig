@@ -466,6 +466,16 @@ pub const Conn = struct {
     /// The next segment for the guest, with its payload written into `payload`; null if there is
     /// nothing to send.
     pub fn output(c: *Conn, now: i64, payload: []u8) ?Out {
+        return c.outputUpTo(now, payload, c.mss);
+    }
+
+    /// `output` for a guest that takes segmentation-offload segments: the payload may be larger
+    /// than the MSS (as much as `payload` holds); the guest's stack takes it as segments of `mss`.
+    pub fn outputLarge(c: *Conn, now: i64, payload: []u8) ?Out {
+        return c.outputUpTo(now, payload, std.math.maxInt(u32));
+    }
+
+    fn outputUpTo(c: *Conn, now: i64, payload: []u8, max_seg: u32) ?Out {
         if (c.rst_due) {
             c.rst_due = false;
             return .{ .seq = c.snd_nxt, .ack = c.rcv_nxt, .flags = rst | ack, .wnd = 0 };
@@ -499,7 +509,7 @@ pub const Conn = struct {
         const data_end = c.snd_una +% @as(u32, @intCast(c.down.len));
         const wnd_end = c.snd_una +% c.snd_wnd;
         if (lt(c.snd_nxt, data_end) and lt(c.snd_nxt, wnd_end)) {
-            const n: u32 = @min(data_end -% c.snd_nxt, wnd_end -% c.snd_nxt, c.mss, @as(u32, @intCast(payload.len)));
+            const n: u32 = @min(data_end -% c.snd_nxt, wnd_end -% c.snd_nxt, max_seg, @as(u32, @intCast(payload.len)));
             c.down.copy(c.snd_nxt -% c.snd_una, payload[0..n]);
             var flags = ack;
             const seq = c.snd_nxt;

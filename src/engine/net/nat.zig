@@ -40,7 +40,10 @@
 //! control frames (ARP, DHCP, ICMP, UDP, RSTs) wait in a queue, TCP segments are made on demand
 //! from the connections in turn. A Wisp DATA packet that doesn't fit into its connection's
 //! buffer is `held`: the host keeps it, and the stream's packets after it, and offers it again
-//! later (the server has no flow control towards the client).
+//! later (Wisp has no flow control towards the client). With wasm-vm's downlink flow control
+//! extension (wisp/frame.zig) the server sends each TCP stream at most `credit_window` bytes
+//! ahead of what the guest took, so the host holds a little at most, and CREDIT tells it what
+//! the guest took (`grantDown`).
 //!
 //! A UDP flow the server refuses (CLOSE with connection refused, host unreachable, blocked) gets
 //! the guest an ICMP destination unreachable for it, so its socket sees the error at once. So does
@@ -130,11 +133,45 @@ pub const max_udp = 64;
 /// acknowledged them.
 pub const up_size = 64 << 10;
 pub const down_size = 256 << 10;
+/// Downlink flow control: what a TCP stream may send ahead of what the guest took (the host
+/// holds what doesn't fit the connection's buffer yet: data at hand when the guest speeds up,
+/// rather than a round trip to the server), and CREDIT once the guest took this much.
+pub const credit_window = 1 << 20;
+pub const credit_step = 16 << 10;
 pub const outbox_size = 1 << 20;
 /// Control frames waiting for the guest's receive buffers.
 pub const frames_size = 256 << 10;
 /// A full-sized frame (an MTU of 1500).
 pub const max_frame = eth.header_len + 1500;
+/// The largest TCP payload of a segmentation-offload frame for the guest (`Offload`): its IP
+/// packet stays within 64 KiB for both families.
+pub const max_large_payload = 0xffff - ipv6.header_len - tcp.header_len;
+/// The largest frame `nextFrameWith` makes.
+pub const max_large_frame = eth.header_len + ipv6.header_len + tcp.header_len + max_large_payload;
+
+/// What the guest's network card lets the stack do with the frames it makes for it.
+pub const Offload = struct {
+    /// TCP segments larger than the MSS (segmentation offload), over IPv4 and over IPv6.
+    large4: bool = false,
+    large6: bool = false,
+    /// TCP checksums over the pseudo-header only: the guest takes them as checked.
+    partial_csum: bool = false,
+};
+
+/// A frame for the guest and how it was made.
+pub const Frame = struct {
+    bytes: []u8,
+    /// A TCP segment larger than the MSS: the guest's stack takes it as segments of `mss`.
+    large: bool = false,
+    mss: u16 = 0,
+    /// Its Ethernet, IP and TCP headers.
+    headers: u16 = 0,
+    /// The TCP checksum covers the pseudo-header only; the TCP header is at `l4_at`.
+    partial: bool = false,
+    l4_at: u16 = 0,
+    /// An IPv6 one (else IPv4).
+    ipv6: bool = false,
+};
 /// The largest UDP payload.
 pub const max_datagram = 65507;
 pub const udp_idle_ms = 60_000;
@@ -189,6 +226,9 @@ const TcpEntry = struct {
     stream: u32 = 0,
     /// The guest's FIN went out as a SHUTDOWN (the half-close extension).
     shut: bool = false,
+    /// The bytes of `conn.down` the guest had taken when the last CREDIT went out (downlink flow
+    /// control).
+    credited: u64 = 0,
 };
 
 const UdpFlow = struct {
@@ -298,6 +338,7 @@ pub const Stack = struct {
     pub fn init(s: *Stack, cfg: Config) void {
         s.cfg = cfg;
         s.client = .init(&s.out_buf);
+        s.client.credit_window = credit_window;
         for (&s.tcp, 0..) |*e, i| e.* = .{ .conn = .init(&s.up_bufs[i], &s.down_bufs[i]) };
         s.udp = @splat(.{});
         s.icmp = @splat(.{});
@@ -475,6 +516,7 @@ pub const Stack = struct {
             if (c.state == .closed) s.closeStream(e, .voluntary);
             s.flushUp(e);
             s.shutdownUp(e);
+            s.grantDown(e);
             // (After the remote's FIN, with the downlink half-close, the guest's last data may
             // still wait for the stream's window.)
             if (c.finished() and (c.state == .closed or c.up.len == 0)) {
@@ -525,6 +567,16 @@ pub const Stack = struct {
         }
     }
 
+    /// Tells the server what the guest took from the connection's buffer since the last CREDIT
+    /// (downlink flow control), once it is `credit_step` or more.
+    fn grantDown(s: *Stack, e: *TcpEntry) void {
+        if (!s.client.credit or e.stream == 0) return;
+        const taken = e.conn.down_total - e.conn.down.len;
+        const n = taken - e.credited;
+        if (n < credit_step) return;
+        if (s.client.grant(e.stream, @intCast(n))) e.credited = taken;
+    }
+
     /// Passes the guest's FIN on (the half-close extension), once what came before it went out.
     fn shutdownUp(s: *Stack, e: *TcpEntry) void {
         if (!s.client.half_close or e.shut or e.stream == 0 or !e.conn.wantsShutdown()) return;
@@ -538,21 +590,42 @@ pub const Stack = struct {
 
     /// The next frame for the guest, written into `out` (`max_frame` bytes at least).
     pub fn nextFrame(s: *Stack, out: []u8) ?[]u8 {
+        const f = s.nextFrameWith(out, .{}) orelse return null;
+        return f.bytes;
+    }
+
+    /// The next frame for the guest, written into `out` (`max_frame` bytes at least, and with
+    /// `offload` TCP segments as large as `out` holds, up to `max_large_frame`).
+    pub fn nextFrameWith(s: *Stack, out: []u8, offload: Offload) ?Frame {
         if (s.frames.len > 0) {
             var len: [2]u8 = undefined;
             s.frames.copy(0, &len);
             const n = std.mem.readInt(u16, &len, .little);
             s.frames.copy(2, out[0..n]);
             s.frames.discard(2 + n);
-            return s.sent(out[0..n]);
+            return .{ .bytes = s.sent(out[0..n]) };
         }
         for (0..max_tcp) |i| {
             const index = (s.next_tcp + i) % max_tcp;
             const e = &s.tcp[index];
             if (e.conn.state == .free) continue;
-            const o = e.conn.output(s.now, out[tcpPayloadAt(e.addr)..max_frame]) orelse continue;
+            const at = tcpPayloadAt(e.addr);
+            const large = if (asIpv4(e.addr) != null) offload.large4 else offload.large6;
+            const o = (if (large)
+                e.conn.outputLarge(s.now, out[at..@min(out.len, at + max_large_payload)])
+            else
+                e.conn.output(s.now, out[at..max_frame])) orelse continue;
             s.next_tcp = index + 1;
-            return s.sent(s.tcpFrame(out, e.addr, e.port, e.guest, e.guest_port, o));
+            const bytes = s.sent(s.tcpFrame(out, e.addr, e.port, e.guest, e.guest_port, o, offload.partial_csum));
+            return .{
+                .bytes = bytes,
+                .large = o.len > e.conn.mss,
+                .mss = e.conn.mss,
+                .headers = @intCast(ipPayloadAt(e.addr) + o.headerLen()),
+                .partial = offload.partial_csum,
+                .l4_at = @intCast(ipPayloadAt(e.addr)),
+                .ipv6 = asIpv4(e.addr) == null,
+            };
         }
         return null;
     }
@@ -574,8 +647,9 @@ pub const Stack = struct {
     }
 
     /// Wraps the segment `o` (payload in place at `tcpPayloadAt(addr)`) into a frame from
-    /// `addr`:`port` to `guest`:`guest_port`.
-    fn tcpFrame(s: *Stack, out: []u8, addr: Ip, port: u16, guest: Ip, guest_port: u16, o: tcp.Out) []u8 {
+    /// `addr`:`port` to `guest`:`guest_port`. `partial`: its checksum covers the pseudo-header
+    /// only (as a sender that leaves the rest to its card writes it).
+    fn tcpFrame(s: *Stack, out: []u8, addr: Ip, port: u16, guest: Ip, guest_port: u16, o: tcp.Out, partial: bool) []u8 {
         const at = ipPayloadAt(addr);
         const len = o.headerLen() + o.len;
         tcp.write(out[at..], port, guest_port, o);
@@ -583,7 +657,8 @@ pub const Stack = struct {
             ipv4.pseudo(a4, asIpv4(guest).?, ipv4.proto_tcp, len)
         else
             ipv6.pseudo(addr, guest, ipv6.proto_tcp, len);
-        std.mem.writeInt(u16, out[at + 16 ..][0..2], ~ipv4.fold(ipv4.sum(sum, out[at..][0..len])), .big);
+        const check = if (partial) ipv4.fold(sum) else ~ipv4.fold(ipv4.sum(sum, out[at..][0..len]));
+        std.mem.writeInt(u16, out[at + 16 ..][0..2], check, .big);
         s.ipFrame(out, addr, guest, ipv4.proto_tcp, len);
         return out[0 .. at + len];
     }
@@ -1073,6 +1148,7 @@ pub const Stack = struct {
         e.guest_port = t.src_port;
         e.stream = stream;
         e.shut = false;
+        e.credited = 0;
         s.isn = s.isn *% 1_103_515_245 +% 12_345 +% @as(u32, @truncate(@as(u64, @bitCast(s.now))));
         e.conn.open(s.now, seg, s.isn, @intCast(max_frame - tcpPayloadAt(p.dst)));
         if (s.client.find(stream).?.connected) e.conn.connected(s.now);
@@ -1089,10 +1165,20 @@ pub const Stack = struct {
             .{ .seq = seg.ack, .ack = 0, .flags = tcp.rst, .wnd = 0 }
         else
             .{ .seq = 0, .ack = seg.seq +% len, .flags = tcp.rst | tcp.ack, .wnd = 0 };
-        s.queue(s.tcpFrame(&s.scratch, p.dst, t.dst_port, p.src, t.src_port, o));
+        s.queue(s.tcpFrame(&s.scratch, p.dst, t.dst_port, p.src, t.src_port, o, false));
     }
 
     /// Live connections and flows.
+    /// How many bytes of DATA the Wisp stream `id` takes now: the room in its connection's
+    /// buffer; the most there is for other streams (they take everything).
+    pub fn roomFor(s: *Stack, id: u32) usize {
+        const st = s.client.find(id) orelse return std.math.maxInt(usize);
+        if (st.user & (udp_user | icmp_user | probe_user) != 0) return std.math.maxInt(usize);
+        const c = &s.tcp[st.user].conn;
+        if (c.state == .closed or c.remote_fin) return std.math.maxInt(usize);
+        return c.down.free();
+    }
+
     pub fn counts(s: *const Stack) struct { tcp: u32, udp: u32, icmp: u32 } {
         var n: u32 = 0;
         for (&s.tcp) |*e| {

@@ -126,6 +126,16 @@ pub const Transport = struct {
         }
     }
 
+    /// Hands back the chains `put` on `q` since its last `publish` at once (`Queue.put`), and
+    /// interrupts the driver unless it asked not to be.
+    pub fn publish(t: *Transport, q: *Queue) void {
+        q.publish(&t.mem);
+        if (q.wantsInterrupt(&t.mem)) {
+            t.regs.interrupt_status |= int_used;
+            t.update();
+        }
+    }
+
     /// The configuration space changed: interrupts the driver (once it is ready) so it reads it again.
     pub fn configChanged(t: *Transport) void {
         if (!t.driverOk()) return;

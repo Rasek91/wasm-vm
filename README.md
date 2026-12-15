@@ -349,11 +349,12 @@ guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go 
 page's server). The page reconnects when the WebSocket closes (the guest's connections are reset);
 the status line and the console say how it's going. No inbound connections. The server decides
 where the guest may go (`wasm-vm wisp` alone lists its options: by default no private or loopback
-addresses).
+addresses). The card hands the guest TCP data in segments of up to 64 KiB (as from a card with
+receive offloads: one frame and one interrupt instead of ~45).
 
-Wisp itself has no half-close and no ICMP, so `wasm-vm wisp` and the engine add Wisp v2 extensions
-of their own, which they use only when both list them in the handshake (other Wisp servers work as
-before, without them):
+Wisp itself has no half-close, no ICMP and no flow control towards the client, so `wasm-vm wisp`
+and the engine add Wisp v2 extensions of their own, which they use only when both list them in the
+handshake (other Wisp servers work as before, without them):
 - TCP half-close, the guest's side: when the guest closes its sending side first
   (`shutdown(SHUT_WR)`: `printf x | nc -N host port`, busybox `nc`, some HTTP/1.0 and RPC clients),
   the server shuts down the sending side of its socket too, so the remote sees the end at once, and
@@ -385,9 +386,14 @@ before, without them):
   `IP_RECVERR`). TCP sees ICMP errors only as before (below). Without the extension there are no
   ICMP errors from beyond, the TTLs of the guest's packets don't matter, and a ping to an
   unreachable host just goes unanswered.
+- Downlink flow control: the server sends each TCP connection's data at most 1 MiB ahead of what
+  the guest took (the engine tells it what the guest took, CREDIT), and leaves the rest with the
+  remote (TCP's own flow control), instead of the page buffering whatever the guest can't take
+  yet (a download faster than the guest can take it: the whole rest of the file). Without it
+  the page holds that data and offers it again once there is room.
 - `--no-half-close` (both half-closes), `--no-downlink-half-close` (the remote's side only),
-  `--no-icmp` (echo and errors) and `--no-icmp-errors` turn them off. The protocol is described
-  in src/wisp/frame.zig.
+  `--no-icmp` (echo and errors), `--no-icmp-errors` and `--no-downlink-credit` turn them off. The
+  protocol is described in src/wisp/frame.zig.
 
 A TCP connection the server can't open because the host is unreachable, the connect timed out or
 the policy blocks it gets the guest an ICMP host unreachable (administratively prohibited for the
