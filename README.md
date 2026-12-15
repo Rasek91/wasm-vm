@@ -609,9 +609,23 @@ guest last changed them). The file is rewritten whole, atomically (the browser p
 place when it is complete), a second after a change, on fsync and when the page is hidden or
 closed; reads and writes of file data don't touch it. A file removed while the guest has it open
 is gone at once. OPFS files are read and written synchronously by vCPU 0's worker; a picked folder
-goes through the slower asynchronous File System Access calls, and a file's writes reach the disk
-when the guest closes it or calls fsync. Extended attributes outside `user.*` depend on the guest's
-9p client: Alpine's linux-virt passes `trusted.*` but not `security.*` (so no file capabilities).
+goes through the slower asynchronous File System Access calls (a small read fetches 256 KiB at
+once, adjacent small writes are joined up to 1 MiB), and a file's writes reach the disk when the
+guest closes it or calls fsync. Extended attributes outside `user.*` depend on the guest's 9p
+client: Alpine's linux-virt passes `trusted.*` but not `security.*` (so no file capabilities).
+
+For speed, mount with a larger message size and the guest's page cache:
+```sh
+mount -t 9p -o trans=virtio,msize=512000,cache=loose share /mnt
+```
+Without `cache=loose` every read and write a program makes goes to the host as it is (4 KiB each
+for `cat` and `cp`: a 12.6 MB file is 3080 requests); with it the guest reads ahead and writes back
+in `msize`-sized pieces (31 requests) and keeps what it read in memory. The cost: the guest doesn't
+see changes made outside (on the host, from another tab) to files it has cached until a remount or
+`echo 3 > /proc/sys/vm/drop_caches`, and its writes reach the host when its kernel writes them
+back (at once on `sync` or fsync, else within about 30 s), so sync before using them outside.
+With it `cat` of a 12.6 MB file from OPFS or a picked folder runs at about 90 MB/s with smp=1
+(40-50 with smp=4), `cp` into the share at about 40 (20).
 
 Give the guest a screen: with `#display=` in the page's URL it gets a virtio-gpu (2D, one
 scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tablet and mouse fed

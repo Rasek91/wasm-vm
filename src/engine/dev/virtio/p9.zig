@@ -348,7 +348,9 @@ pub const Writer = struct {
             .symlink => qt_symlink,
             else => 0,
         });
-        try w.int(u32, 0); // version
+        // Linux's v9fs caches nothing of a file whose version is 0, whatever the mount's cache=
+        // says: a file's is 1 (the server doesn't follow changes; cache=loose doesn't either).
+        try w.int(u32, @intFromBool(q.kind == .file));
         try w.int(u64, q.path);
     }
 };

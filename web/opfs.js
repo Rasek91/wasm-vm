@@ -12,9 +12,12 @@
 // `close`. Their reads, writes, truncations and sizes are synchronous: those calls return values
 // rather than promises while the handle is open. A handle locks its file: other contexts can read
 // it (getFile) but not write, move or remove it until it's closed.
-// Otherwise (a picked folder: no sync access handles): reads through File slices, writes through a
-// writable stream per file that stays open until another kind of operation on the file, `close`
-// or `flush` commits it (the browser writes a swap file and puts it in place then).
+// Otherwise (a picked folder: no sync access handles): reads through File slices (the File kept
+// while the file is open and unchanged: a File that changed since says NotReadableError; small
+// reads take READ_AHEAD bytes, the next reads come from those), writes through a writable stream
+// per file (adjacent small writes joined up to WRITE_BEHIND bytes) that stays open until another
+// kind of operation on the file, `close` or `flush` commits it (the browser writes a swap file and
+// puts it in place then).
 //
 // Chrome has no move() for directories: renaming one copies it and removes the original.
 
@@ -200,6 +203,8 @@ export class SyncFiles {
 }
 
 const MAX_HANDLES = 4096; // cached handles by path, beyond which the cache starts over
+const READ_AHEAD = 256 << 10; // a picked folder's file is read at least this much at a time
+const WRITE_BEHIND = 1 << 20; // and written: adjacent writes are held back up to this much
 
 function parentOf(path) {
   const slash = path.lastIndexOf('/');
@@ -220,7 +225,8 @@ export class Tree {
     Object.assign(this, { root, maxOpen });
     this.sync = sync && syncAccess();
     this.handles = new Map([['', root]]); // path -> FileSystemHandle
-    this.open = new Map(); // path -> { access } or { writable, size }, with mtime; least recently used first
+    this.open = new Map(); // path -> { access } or { writable, size, held }, with mtime; least recently used first
+    this.snapshots = new Map(); // path -> the File a picked folder's file is read through
     // Directories have no time of their own in the API.
     this.started = Date.now();
   }
@@ -275,8 +281,14 @@ export class Tree {
     return this.again(path, async () => {
       if (this.sync) return (await this.access(path)).access.read(dst, { at: offset });
       await this.commit(path);
-      const file = await (await this.file(path)).getFile();
-      const bytes = new Uint8Array(await file.slice(offset, offset + dst.length).arrayBuffer());
+      let bytes;
+      try {
+        bytes = await this.slice(path, offset, dst.length);
+      } catch (e) {
+        // Changed outside since the File was taken: a new one.
+        if (e?.name !== 'NotReadableError' || !this.snapshots.delete(path)) throw e;
+        bytes = await this.slice(path, offset, dst.length);
+      }
       dst.set(bytes);
       return bytes.length;
     });
@@ -289,12 +301,40 @@ export class Tree {
     return this.again(path, async () => {
       if (this.sync) return this.syncWrite(await this.access(path), offset, src);
       const w = await this.writable(path);
-      // Streams don't take views of shared memory.
-      await w.writable.write({ type: 'write', position: offset, data: src.slice() });
+      this.snapshots.delete(path);
+      // Streams don't take views of shared memory. A write right after the ones held back joins
+      // them; a write is about as costly small or large.
+      const b = w.held;
+      if (b && offset === b.at + b.length && b.length + src.length <= WRITE_BEHIND) {
+        b.parts.push(src.slice());
+        b.length += src.length;
+      } else {
+        await this.release(w);
+        if (src.length < WRITE_BEHIND) w.held = { at: offset, parts: [src.slice()], length: src.length };
+        else await w.writable.write({ type: 'write', position: offset, data: src.slice() });
+      }
       w.size = Math.max(w.size, offset + src.length);
       w.mtime = Date.now();
       return src.length;
     });
+  }
+
+  // `length` bytes of the file from `offset`, through its kept File. Small reads take READ_AHEAD
+  // bytes at once and the next ones come from those (a File read costs about the same small or
+  // large: a 4 KiB read at a time would be a few MB/s).
+  async slice(path, offset, length) {
+    let s = this.snapshots.get(path);
+    if (!s) {
+      s = { file: await (await this.file(path)).getFile(), at: 0, bytes: null };
+      this.snapshots.set(path, s);
+      if (this.snapshots.size > this.maxOpen) this.snapshots.delete(this.snapshots.keys().next().value);
+    }
+    const end = Math.min(offset + length, s.file.size);
+    if (s.bytes && offset >= s.at && end <= s.at + s.bytes.length) return s.bytes.subarray(offset - s.at, end - s.at);
+    if (length >= READ_AHEAD) return new Uint8Array(await s.file.slice(offset, offset + length).arrayBuffer());
+    s.bytes = new Uint8Array(await s.file.slice(offset, offset + READ_AHEAD).arrayBuffer());
+    s.at = offset;
+    return s.bytes.subarray(0, Math.min(length, s.bytes.length));
   }
 
   syncWrite(o, offset, src) {
@@ -309,6 +349,8 @@ export class Tree {
     return this.again(path, async () => {
       if (this.sync) return this.syncTruncate(await this.access(path), size);
       const w = await this.writable(path);
+      this.snapshots.delete(path);
+      await this.release(w);
       await w.writable.truncate(size);
       w.size = size;
       w.mtime = Date.now();
@@ -394,11 +436,13 @@ export class Tree {
 
   // The guest is done with the file for now: its handle is closed.
   close(path) {
+    this.snapshots.delete(path);
     return this.closeUnder(path, true);
   }
 
   // Closes every handle and forgets the cached ones.
   async forget() {
+    this.snapshots.clear();
     await this.closeUnder('');
     this.handles = new Map([['', this.root]]);
   }
@@ -431,6 +475,7 @@ export class Tree {
   }
 
   forgetUnder(path) {
+    for (const p of this.snapshots.keys()) if (under(p, path)) this.snapshots.delete(p);
     for (const p of this.handles.keys()) if (p !== '' && under(p, path)) this.handles.delete(p);
   }
 
@@ -504,6 +549,22 @@ export class Tree {
     return entry;
   }
 
+  // Writes what a writable stream's entry holds back.
+  async release(w) {
+    const b = w.held;
+    if (!b) return;
+    w.held = null;
+    const data = b.parts.length === 1 ? b.parts[0] : new Uint8Array(b.length);
+    if (b.parts.length > 1) {
+      let at = 0;
+      for (const part of b.parts) {
+        data.set(part, at);
+        at += part.length;
+      }
+    }
+    await w.writable.write({ type: 'write', position: b.at, data });
+  }
+
   async opened(path, entry) {
     this.open.set(path, entry);
     while (this.open.size > this.maxOpen) await this.closeUnder(this.open.keys().next().value, true);
@@ -520,7 +581,13 @@ export class Tree {
       if (only ? p !== path : !under(p, path)) continue;
       this.open.delete(p);
       if (o.access) o.access.close();
-      else await o.writable.close();
+      else {
+        try {
+          await this.release(o);
+        } finally {
+          await o.writable.close();
+        }
+      }
     }
   }
 
