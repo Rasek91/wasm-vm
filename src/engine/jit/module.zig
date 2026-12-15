@@ -152,6 +152,11 @@ pub const Jit = struct {
             return;
         }
         cache.commitRegion(id, region.pages[0..region.n_pages], region.vpages[0..region.n_pages]);
+        if (m.exact) {
+            var insns: u64 = 0;
+            for (region.entries[0..region.n]) |e| insns += e.block.insns;
+            m.region_insns = @max(m.region_insns, insns);
+        }
         jit.stats.regions += 1;
         jit.stats.blocks += region.n;
         jit.stats.bytes += bytes.len;

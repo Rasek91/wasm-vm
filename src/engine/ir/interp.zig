@@ -163,6 +163,8 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
         .undefined => |pc| exception.takeSync(state, .unknown, 0, pc +% delta),
         .system => |sys| {
             state.pc = sys.pc +% delta;
+            // (The instruction runs as it would on its own: vm/machine.zig `Bus.defer_devices`.)
+            m.bus.defer_devices = false;
             return lower_sys.execute(m, cpu, sys.insn);
         },
     }

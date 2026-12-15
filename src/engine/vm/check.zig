@@ -13,7 +13,10 @@
 //! follow the instruction count (dev/timer.zig `syncVirtual`), so both sides see the same time
 //! and take the same interrupts at the same instructions, and a check run replays exactly: the
 //! same kernel, initrd, command line, seed and terminal input give the same run, divergence
-//! included.
+//! included. The vCPU's machine is `exact` too (vm/machine.zig `dispatch`): its run slices end, and
+//! its timer interrupts come, at exact instruction counts, not wherever a JIT region or a block
+//! happened to end, so the run is the same whatever the block cache and the JIT do (another
+//! `?threshold=`, `?jit=0`, another build).
 //!
 //! A divergence report ends with what led up to it on both sides (vm/trace.zig): the last
 //! dispatch steps and interrupts, and the last interpreted memory accesses with the PA each
@@ -64,6 +67,7 @@ pub const Check = struct {
         c.machine.virtual_time = true;
         c.machine.trace = &c.trace;
         real.virtual_time = true;
+        real.exact = true;
         real.trace = &c.real_trace;
         c.state = .{};
         c.machine.attach(&c.state);
