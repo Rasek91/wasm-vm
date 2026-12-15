@@ -785,3 +785,78 @@ test "wasm-vm's extensions: downlink half-close and ICMP errors" {
     try plain.send(.{ .stream_id = 2, .payload = .{ .data = "next" } });
     try testing.expectEqualDeep(wisp.Packet{ .stream_id = 2, .payload = .{ .data = "next" } }, try nextNotContinue(&plain));
 }
+
+/// Accepts one connection and sends `len` bytes (i * 7 for byte i), then closes it.
+fn sendMany(listener: *net.Server, io: Io, len: usize) Io.Cancelable!void {
+    const stream = listener.accept(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    defer stream.close(io);
+    var writer = stream.writer(io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var sent: usize = 0;
+    while (sent < len) {
+        const n = @min(buffer.len, len - sent);
+        for (buffer[0..n], sent..) |*b, i| b.* = @truncate(i * 7);
+        writer.interface.writeAll(buffer[0..n]) catch return;
+        sent += n;
+    }
+}
+
+test "wasm-vm's extensions: downlink flow control (CREDIT)" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null });
+    defer f.stop();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const window = wisp.min_downlink_window;
+    const total = 3 * window;
+
+    var dest = try loopback.listen(io, .{});
+    defer dest.deinit(io);
+    var dest_future = try io.concurrent(sendMany, .{ &dest, io, total });
+    defer dest_future.cancel(io) catch {};
+
+    // The server lists it; the client takes it with a window of 64 KiB.
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    defer c.close();
+    const info = (try c.receive()).?;
+    var listed = false;
+    var it: wisp.ExtensionIterator = .{ .bytes = info.payload.info.extensions };
+    while (try it.next()) |ext| listed = listed or ext.id == .downlink_credit;
+    try testing.expect(listed);
+    var exts: [64]u8 = undefined;
+    var n = try wisp.putExtension(&exts, 0, .stream_confirmation, "");
+    var w: [4]u8 = undefined;
+    std.mem.writeInt(u32, &w, window, .little);
+    n = try wisp.putExtension(&exts, n, .downlink_credit, &w);
+    try c.send(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } });
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+    try c.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = dest.socket.address.getPort(), .hostname = "127.0.0.1" } } });
+    const echo_port = f.echo.listener.socket.address.getPort();
+    try c.send(.{ .stream_id = 2, .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } } });
+
+    // The window, then nothing more from the stream until a CREDIT: an echo on another stream
+    // comes back first. A CREDIT of 1000 lets exactly 1000 more through; one for the rest, all
+    // of it and the CLOSE.
+    var got: usize = 0;
+    for ([_]usize{ window, window + 1000, total }, 0..) |until, round| {
+        if (round == 1) try c.send(.{ .stream_id = 1, .payload = .{ .credit = 1000 } });
+        if (round == 2) try c.send(.{ .stream_id = 1, .payload = .{ .credit = total } });
+        while (got < until) {
+            const p = try nextNotContinue(&c);
+            try testing.expectEqual(1, p.stream_id);
+            for (p.payload.data, got..) |b, i| try testing.expectEqual(@as(u8, @truncate(i * 7)), b);
+            got += p.payload.data.len;
+        }
+        try testing.expectEqual(until, got);
+        if (round == 2) break;
+        try c.send(.{ .stream_id = 2, .payload = .{ .data = "ping" } });
+        try testing.expectEqualDeep(wisp.Packet{ .stream_id = 2, .payload = .{ .data = "ping" } }, try nextNotContinue(&c));
+    }
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, try nextNotContinue(&c));
+}

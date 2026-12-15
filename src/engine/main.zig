@@ -405,11 +405,23 @@ pub const Vm = struct {
         }
         h.stack.poll(now);
         for (0..virtio_net.queue_max) |_| {
-            if (!locked(m, virtio_net.Net.rxReady, .{&m.net})) break;
-            const frame = h.stack.nextFrame(&h.rx) orelse break;
-            _ = locked(m, virtio_net.Net.deliver, .{ &m.net, frame });
+            // A frame as large as the receive buffers posted now hold (segmentation offload),
+            // and at least a full-sized one.
+            const room = locked(m, virtio_net.Net.rxRoom, .{ &m.net, nat.max_frame, h.rx.len });
+            if (room < nat.max_frame) break;
+            const o = locked(m, virtio_net.Net.offloads, .{&m.net});
+            const f = h.stack.nextFrameWith(h.rx[0..room], .{ .large4 = o.tso4, .large6 = o.tso6, .partial_csum = o.partial_csum }) orelse break;
+            const meta: virtio_net.RxMeta = .{
+                .gso_type = if (!f.large) virtio_net.gso_none else if (f.ipv6) virtio_net.gso_tcpv6 else virtio_net.gso_tcpv4,
+                .gso_size = if (f.large) f.mss else 0,
+                .hdr_len = f.headers,
+                .partial = f.partial,
+                .csum_start = f.l4_at,
+                .csum_offset = if (f.partial) 16 else 0,
+            };
+            _ = locked(m, virtio_net.Net.deliver, .{ &m.net, f.bytes, meta });
             const c = vm.check orelse continue;
-            _ = locked(&c.machine, virtio_net.Net.deliver, .{ &c.machine.net, frame });
+            _ = locked(&c.machine, virtio_net.Net.deliver, .{ &c.machine.net, f.bytes, meta });
             vm.cpus[0].slot.state.timer.idled = 0;
             c.state.timer.idled = 0;
         }
@@ -600,7 +612,7 @@ pub const NetHost = struct {
     stack: nat.Stack,
     tx: [virtio_net.max_tx_frame]u8,
     tx_mirror: [virtio_net.max_tx_frame]u8,
-    rx: [nat.max_frame]u8,
+    rx: [nat.max_large_frame]u8,
     /// Where JS puts a Wisp message for `vm_net_input` (the server's messages are 1 MiB at most).
     input: [(1 << 20) + 64]u8,
 };
@@ -1359,6 +1371,13 @@ export fn vm_net_input(len: u32) u32 {
     return @intFromEnum(h.stack.wispInput(h.input[0..@min(len, h.input.len)]));
 }
 
+/// How many bytes of DATA the stream `id` takes now (a held packet is worth offering again only
+/// once its connection has room for it); the most there is for anything but a TCP stream.
+export fn vm_net_room(id: u32) u32 {
+    const h = instance.net orelse return 0;
+    return @intCast(@min(h.stack.roomFor(id), std.math.maxInt(u32)));
+}
+
 /// Moves frames between the network card and the stack and runs its timers at host time
 /// `now_ms` (milliseconds on a monotonic clock), on vCPU 0's worker. Returns the bytes waiting
 /// in the outbox (`vm_net_output`).
@@ -1385,7 +1404,7 @@ export fn vm_net_output_done() void {
 /// 9 frames dropped, 10 TCP connections opened, 11 UDP flows opened, 12 bytes to the remotes,
 /// 13 bytes from them, 14 messages held, 15 ICMP echo flows, 16 ICMP flows opened, 17 the Wisp
 /// extensions of wasm-vm's in use (1 half-close, 2 ICMP to IPv4, 4 ICMP to IPv6, 8 downlink
-/// half-close, 16 ICMP errors).
+/// half-close, 16 ICMP errors, 32 downlink flow control).
 export fn vm_net_stat(index: u32) u64 {
     const h = instance.net orelse return 0;
     const s = &h.stack;
@@ -1409,7 +1428,8 @@ export fn vm_net_stat(index: u32) u64 {
         15 => s.counts().icmp,
         16 => st.icmp_opened,
         17 => @as(u64, @intFromBool(s.client.half_close)) | @as(u64, s.client.icmp) << 1 |
-            @as(u64, @intFromBool(s.client.downlink_half_close)) << 3 | @as(u64, @intFromBool(s.client.icmp_errors)) << 4,
+            @as(u64, @intFromBool(s.client.downlink_half_close)) << 3 | @as(u64, @intFromBool(s.client.icmp_errors)) << 4 |
+            @as(u64, @intFromBool(s.client.credit)) << 5,
         else => 0,
     };
 }

@@ -153,14 +153,45 @@ pub const Queue = struct {
 
     /// Returns the chain at `head` to the driver, with `len` bytes written into its buffers.
     pub fn push(q: *Queue, m: *const Memory, head: u16, len: u32) void {
+        q.put(m, head, len);
+        q.publish(m);
+    }
+
+    /// Writes the used ring's entry for `head` without the driver seeing it yet: `publish` shows
+    /// every entry put so far at once (a frame in several buffers, which the driver must find
+    /// all there).
+    pub fn put(q: *Queue, m: *const Memory, head: u16, len: u32) void {
         if (q.num == 0) return;
         const entry = q.device + 4 + 8 * @as(u64, q.used_idx % q.num);
         _ = m.write(u32, entry, head);
         _ = m.write(u32, entry + 4, len);
         q.used_idx +%= 1;
+    }
+
+    /// Makes the used entries put so far visible to the driver.
+    pub fn publish(q: *Queue, m: *const Memory) void {
+        if (q.num == 0) return;
         const idx = m.index(q.device + 2) orelse return;
         @atomicStore(u16, idx, q.used_idx, .release);
         m.wrote(q.device + 2 - m.base, 2);
+    }
+
+    /// How many chains the driver made available that `pop` hasn't taken yet.
+    pub fn availableCount(q: *const Queue, m: *const Memory) u16 {
+        if (!q.ready or q.num == 0) return 0;
+        const idx = m.index(q.driver + 2) orelse return 0;
+        const avail = @atomicLoad(u16, idx, .acquire) -% q.last_avail;
+        return if (avail > q.num) 0 else avail;
+    }
+
+    /// The head of the available chain `ahead` entries after the next one `pop` would take,
+    /// without taking it; null if the driver hasn't made that many available.
+    pub fn peek(q: *const Queue, m: *const Memory, ahead: u16) ?u16 {
+        if (!q.ready or q.num == 0) return null;
+        const idx = m.index(q.driver + 2) orelse return null;
+        const avail = @atomicLoad(u16, idx, .acquire) -% q.last_avail;
+        if (ahead >= avail or avail > q.num) return null;
+        return m.read(u16, q.driver + 4 + 2 * @as(u64, (q.last_avail +% ahead) % q.num));
     }
 
     /// Whether the driver wants an interrupt for used buffers.

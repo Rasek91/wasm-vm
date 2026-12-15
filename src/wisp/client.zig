@@ -6,7 +6,8 @@
 //! Handshake: the first packet tells the version. A v2 server (the page offered the `wisp-v2`
 //! subprotocol and the server took it) starts with INFO; the client answers with its own INFO
 //! (UDP and stream confirmation, and those of wasm-vm's extensions the server listed: the two
-//! half-closes, ICMP echo and ICMP errors, see frame.zig) and then waits for the CONTINUE on stream 0, as a v1 server
+//! half-closes, ICMP echo, ICMP errors, and downlink flow control if the owner set
+//! `credit_window`, see frame.zig) and then waits for the CONTINUE on stream 0, as a v1 server
 //! sends it first. That CONTINUE carries the window every TCP stream starts with.
 //!
 //! Streams: ids count up from 1, picked so that `id % max_streams` is a free slot, which makes
@@ -89,6 +90,11 @@ pub const Client = struct {
     /// The families the server can ping (`frame.icmp_ipv4 | frame.icmp_ipv6`), 0 without the
     /// ICMP extension.
     icmp: u8 = 0,
+    /// The downlink window the owner asks for (the downlink flow control extension; 0: none),
+    /// kept across connections, and whether the server took it: the owner then sends `credit`
+    /// for the bytes it takes from each TCP stream.
+    credit_window: u32 = 0,
+    credit: bool = false,
     /// The window every TCP stream starts with (the CONTINUE on stream 0).
     buffer_size: u32 = 0,
     next_id: u32 = 1,
@@ -111,7 +117,8 @@ pub const Client = struct {
     pub fn reset(c: *Client) void {
         const out = c.out;
         const next = c.next_id;
-        c.* = .{ .out = out, .next_id = next };
+        const window = c.credit_window;
+        c.* = .{ .out = out, .next_id = next, .credit_window = window };
     }
 
     pub fn ready(c: *const Client) bool {
@@ -205,6 +212,16 @@ pub const Client = struct {
         return true;
     }
 
+    /// Tells the server the TCP stream may send `n` more bytes (the downlink flow control
+    /// extension). False if the outbox has no room for it.
+    pub fn grant(c: *Client, id: u32, n: u32) bool {
+        std.debug.assert(c.credit);
+        if (c.find(id) == null) return true;
+        if (!c.room(frame.header_len + 4)) return false;
+        c.put(.{ .stream_id = id, .payload = .{ .credit = n } });
+        return true;
+    }
+
     /// Closes the stream (its slot is free at once; the server sends nothing back). Returns
     /// false, keeping the stream, if the outbox has no room for the CLOSE.
     pub fn close(c: *Client, id: u32, reason: frame.CloseReason) bool {
@@ -265,7 +282,7 @@ pub const Client = struct {
                 return .{ .icmp_error = .{ .user = s.user, .err = e } };
             },
             // Servers don't open streams; INFO belongs to the handshake.
-            .connect, .info, .hop_limit => return .none,
+            .connect, .info, .hop_limit, .credit => return .none,
         }
     }
 
@@ -284,6 +301,7 @@ pub const Client = struct {
                     .downlink_half_close => c.downlink_half_close = true,
                     .icmp_errors => c.icmp_errors = true,
                     .icmp => c.icmp = if (ext.payload.len > 0) ext.payload[0] & (frame.icmp_ipv4 | frame.icmp_ipv6) else 0,
+                    .downlink_credit => c.credit = c.credit_window >= frame.min_downlink_window,
                     else => {},
                 };
                 c.udp = server_udp;
@@ -296,6 +314,11 @@ pub const Client = struct {
                 if (c.icmp != 0) n = frame.putExtension(&extensions, n, .icmp, "") catch unreachable;
                 if (c.downlink_half_close) n = frame.putExtension(&extensions, n, .downlink_half_close, "") catch unreachable;
                 if (c.icmp_errors) n = frame.putExtension(&extensions, n, .icmp_errors, "") catch unreachable;
+                if (c.credit) {
+                    var window: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &window, c.credit_window, .little);
+                    n = frame.putExtension(&extensions, n, .downlink_credit, &window) catch unreachable;
+                }
                 c.put(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } });
                 return .none;
             },
@@ -499,6 +522,48 @@ test "v2 handshake with the downlink half-close and ICMP errors extensions" {
         try testing.expectEqualDeep(frame.Packet{ .stream_id = udp_id, .payload = .{ .hop_limit = 3 } }, hop[0]);
         c.drained();
     }
+}
+
+test "v2 handshake with the downlink flow control extension: the window, CREDIT" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    var exts: [64]u8 = undefined;
+    var n = try frame.putExtension(&exts, 0, .udp, "");
+    n = try frame.putExtension(&exts, n, .stream_confirmation, "");
+    const without = n;
+    n = try frame.putExtension(&exts, n, .downlink_credit, "");
+    // Only when both the owner wants it and the server lists it.
+    for ([_]u32{ 0, 256 << 10 }) |window| {
+        for ([_]bool{ true, false }) |listed| {
+            c.credit_window = window;
+            c.open();
+            const info = if (listed) exts[0..n] else exts[0..without];
+            _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = info } } }));
+            const on = listed and window > 0;
+            try testing.expectEqual(on, c.credit);
+            var packets: [8]frame.Packet = undefined;
+            const sent = try Fake.sent(&c, &packets);
+            var it: frame.ExtensionIterator = .{ .bytes = sent[0].payload.info.extensions };
+            var found: ?[]const u8 = null;
+            while (try it.next()) |ext| {
+                if (ext.id == .downlink_credit) found = ext.payload;
+            }
+            if (on) try testing.expectEqualSlices(u8, "\x00\x00\x04\x00", found.?) else try testing.expectEqual(null, found);
+            c.drained();
+            _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }));
+            if (!on) continue;
+            const id = c.connect(.tcp, "1.2.3.4", 80, 4).?;
+            c.drained();
+            try testing.expect(c.grant(id, 65536));
+            const credit = try Fake.sent(&c, &packets);
+            try testing.expectEqualDeep(frame.Packet{ .stream_id = id, .payload = .{ .credit = 65536 } }, credit[0]);
+            c.drained();
+        }
+    }
+    // The window is kept across connections.
+    c.reset();
+    try testing.expectEqual(256 << 10, c.credit_window);
 }
 
 test "v1 fallback: the server starts with CONTINUE" {

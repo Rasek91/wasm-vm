@@ -6,8 +6,9 @@
 //!    is refused (404/426/400), then the Origin allowlist (403) and the token (401) are checked
 //!    before upgrading. Nothing is allocated for a connection before that but its buffers.
 //! 2. Wisp v2 when the client sent `Sec-WebSocket-Protocol` (INFO handshake: UDP and stream
-//!    confirmation extensions, and wasm-vm's half-close, ICMP echo and ICMP errors ones, see
-//!    frame.zig), else v1; then the CONTINUE on stream 0 with the per-stream window.
+//!    confirmation extensions, and wasm-vm's half-close, ICMP echo, ICMP errors and downlink
+//!    flow control ones, see frame.zig), else v1; then the CONTINUE on stream 0 with the
+//!    per-stream window.
 //! 3. Packets are decoded as they arrive. CONNECT opens a stream: the egress policy, DNS, a
 //!    non-blocking connect (with a timeout), then DATA both ways until either side closes. With
 //!    the half-close extension, a SHUTDOWN from the client shuts down the writing side of the
@@ -38,7 +39,9 @@
 //! `wisp.ServerWindow`), all streams of a connection together at most `Config.session_buffer`
 //! bytes (the connection stops reading the WebSocket until the destinations catch up), and a
 //! slow client stops the reads from its destinations (TCP backpressure) once `out_high` bytes
-//! wait for it, instead of buffering more.
+//! wait for it, instead of buffering more. With the downlink flow control extension a TCP
+//! stream's reads also stop once the client has as many of its bytes as it said it can take, until
+//! its CREDIT says it took some.
 
 const std = @import("std");
 const Io = std.Io;
@@ -72,6 +75,8 @@ pub const Config = struct {
     downlink_half_close: bool = true,
     /// wasm-vm's ICMP errors extension (ICMP_ERROR, HOP_LIMIT).
     icmp_errors: bool = true,
+    /// wasm-vm's downlink flow control extension (CREDIT).
+    downlink_credit: bool = true,
     /// wasm-vm's ICMP echo extension: the sockets to ping with (`detectIcmp`), none: not offered.
     icmp: IcmpSockets = .{},
     /// The per-stream CONTINUE window, in packets.
@@ -669,6 +674,8 @@ const Session = struct {
     icmp: u8 = 0,
     downlink_half_close: bool = false,
     icmp_errors: bool = false,
+    /// The downlink window of every TCP stream (the downlink flow control extension), 0: none.
+    credit_window: u32 = 0,
     started: i64,
     /// The handshake must be over by then, or (closing) the queue sent.
     deadline: i64,
@@ -778,6 +785,7 @@ const Session = struct {
         if (families != 0) n = wisp.putExtension(&extensions, n, .icmp, &.{families}) catch unreachable;
         if (s.config().downlink_half_close) n = wisp.putExtension(&extensions, n, .downlink_half_close, "") catch unreachable;
         if (s.config().icmp_errors) n = wisp.putExtension(&extensions, n, .icmp_errors, "") catch unreachable;
+        if (s.config().downlink_credit) n = wisp.putExtension(&extensions, n, .downlink_credit, "") catch unreachable;
         s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
     }
 
@@ -807,6 +815,10 @@ const Session = struct {
                     .icmp => s.icmp = s.config().icmp.families(),
                     .downlink_half_close => s.downlink_half_close = s.config().downlink_half_close,
                     .icmp_errors => s.icmp_errors = s.config().icmp_errors,
+                    .downlink_credit => if (s.config().downlink_credit and ext.payload.len >= 4) {
+                        const window = std.mem.readInt(u32, ext.payload[0..4], .little);
+                        if (window >= wisp.min_downlink_window) s.credit_window = window;
+                    },
                     else => {},
                 };
                 s.udp = s.udp and client_udp;
@@ -869,6 +881,7 @@ const Session = struct {
             .close => |reason| s.clientClose(packet.stream_id, reason),
             .shutdown => s.clientShutdown(packet.stream_id),
             .hop_limit => |ttl| s.hopLimit(packet.stream_id, ttl),
+            .credit => |n| s.credit(packet.stream_id, n),
             // Servers only send CONTINUE and ICMP_ERROR; INFO belongs to the handshake.
             .@"continue", .info, .icmp_error => {},
         }
@@ -903,6 +916,8 @@ const Session = struct {
             .host_buffer = undefined,
             .host_len = @intCast(host.len),
             .window = .init(s.config().window),
+            .credited = kind == .tcp and s.credit_window > 0,
+            .allowance = if (kind == .tcp) s.credit_window else 0,
             .started = t,
             .deadline = t + nanoseconds(s.config().connect_timeout),
             .last_active = t,
@@ -916,6 +931,17 @@ const Session = struct {
         s.all.append(&st.node);
         s.opened += 1;
         st.start();
+    }
+
+    /// The client took `n` more bytes of the TCP stream (downlink flow control): it may send them.
+    fn credit(s: *Session, id: u32, n: u32) void {
+        const st = s.streams.get(id) orelse return;
+        if (!st.credited) return;
+        st.allowance +|= n;
+        if (st.credit_blocked and st.allowance > 0) {
+            st.credit_blocked = false;
+            s.loop.enqueue(&st.src);
+        }
     }
 
     /// Answers a CONNECT that never became a stream.
@@ -1252,6 +1278,11 @@ const Stream = struct {
     ident: u16 = 0,
     /// UDP and ICMP: the TTL / hop limit of the datagrams (HOP_LIMIT), 0 for the default.
     ttl: u8 = 0,
+    /// TCP with the downlink flow control extension: the DATA bytes the client can still take
+    /// (`allowance`); at 0 the destination isn't read (`credit_blocked`) until a CREDIT comes.
+    credited: bool = false,
+    allowance: u64 = 0,
+    credit_blocked: bool = false,
 
     fn host(st: *const Stream) []const u8 {
         return st.host_buffer[0..st.host_len];
@@ -1668,11 +1699,15 @@ const Stream = struct {
                 s.out_blocked = true;
                 return;
             }
+            if (st.credited and st.allowance == 0) {
+                st.credit_blocked = true;
+                return;
+            }
             chunks += 1;
             // The WebSocket is gone (a close frame went out): the stream can't go on.
             if (s.ws.close_sent) return st.end(.network_error);
             // Straight into the queue to the client, after the frame and packet headers.
-            const max: usize = if (st.kind == .tcp) down_chunk else max_datagram + 1;
+            const max: usize = if (st.kind != .tcp) max_datagram + 1 else if (st.credited) @intCast(@min(down_chunk, st.allowance)) else down_chunk;
             const room = s.ws.beginFrame(wisp.header_len + max) catch return st.end(.network_error);
             const into = room[wisp.header_len..][0..max];
             const n = switch (st.kind) {
@@ -1688,6 +1723,7 @@ const Stream = struct {
                         else => return st.remoteDone(.network_error),
                     }
                     if (rc == 0) return st.remoteDone(.voluntary);
+                    if (st.credited) st.allowance -= rc;
                     break :tcp rc;
                 },
                 .icmp => icmp: {

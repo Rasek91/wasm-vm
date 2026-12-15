@@ -6,7 +6,7 @@
 //! Every packet is a type byte, a little-endian u32 stream id and a payload. Stream 0 is the
 //! connection itself: the server's initial CONTINUE (and in v2 the INFO handshake before it).
 //!
-//! Four v2 extensions of wasm-vm's own (ids 0xe0-0xe3, used only when both sides list them in
+//! Five v2 extensions of wasm-vm's own (ids 0xe0-0xe4, used only when both sides list them in
 //! their INFO, so other servers and clients never see them):
 //! - TCP half-close of the uplink (`ExtensionId.half_close`, no payload either way): the client
 //!   may send SHUTDOWN (type 0xe0, no payload) on a TCP stream after its last DATA, for the FIN of
@@ -42,6 +42,17 @@
 //!     stream stays open.
 //!   - The client may send HOP_LIMIT (type 0xe2, one byte) on such a stream: the TTL (IPv4) or
 //!     hop limit (IPv6) of its next datagrams; 0 is the server's default again. For traceroute.
+//! - Downlink flow control (`ExtensionId.downlink_credit`): Wisp's CONTINUE limits only what the
+//!   client sends; this limits what the server sends on TCP streams, so a client that is slower
+//!   than the destination doesn't have to buffer (or keep offering) what it can't take yet. The
+//!   server's payload is empty; the client's is a little-endian u32, the window: how many bytes
+//!   of DATA every TCP stream may send it before the client says it took them (at least
+//!   `min_downlink_window`; a server ignores the extension with less). The client then sends
+//!   CREDIT (type 0xe3, a little-endian u32) on the stream for the bytes it took since its last
+//!   CREDIT, which the server adds to the stream's allowance. The server never sends more DATA
+//!   bytes than the allowance (it stops reading the destination meanwhile, so TCP's own flow
+//!   control holds the destination back); SHUTDOWN and CLOSE aren't counted. UDP and ICMP
+//!   streams have no such flow control (CREDIT on them is ignored).
 
 const std = @import("std");
 
@@ -62,6 +73,8 @@ pub const PacketType = enum(u8) {
     icmp_error = 0xe1,
     /// The ICMP errors extension, client to server: the TTL / hop limit of the stream's datagrams.
     hop_limit = 0xe2,
+    /// The downlink flow control extension, client to server: more bytes the stream may send.
+    credit = 0xe3,
     _,
 };
 
@@ -116,8 +129,14 @@ pub const ExtensionId = enum(u8) {
     downlink_half_close = 0xe2,
     /// wasm-vm's: ICMP_ERROR and HOP_LIMIT on UDP and ICMP streams.
     icmp_errors = 0xe3,
+    /// wasm-vm's: CREDIT, flow control of the TCP streams' downlink; the client's payload is the
+    /// window (a little-endian u32).
+    downlink_credit = 0xe4,
     _,
 };
+
+/// The smallest window the downlink flow control extension takes (two of the server's reads).
+pub const min_downlink_window = 64 << 10;
 
 /// The families of the ICMP extension's payload.
 pub const icmp_ipv4: u8 = 0x01;
@@ -166,6 +185,8 @@ pub const Payload = union(enum) {
     icmp_error: IcmpError,
     /// The TTL / hop limit of the stream's next datagrams, 0 for the server's default.
     hop_limit: u8,
+    /// More bytes the TCP stream may send the client (downlink flow control).
+    credit: u32,
 };
 
 /// A decoded packet. Its slices point into the bytes it was decoded from.
@@ -183,6 +204,7 @@ pub const Packet = struct {
             .shutdown => .shutdown,
             .icmp_error => .icmp_error,
             .hop_limit => .hop_limit,
+            .credit => .credit,
         };
     }
 
@@ -197,6 +219,7 @@ pub const Packet = struct {
             .shutdown => 0,
             .icmp_error => |e| IcmpError.fixed_len + e.from.len + e.original.len,
             .hop_limit => 1,
+            .credit => 4,
         };
     }
 
@@ -230,6 +253,7 @@ pub const Packet = struct {
                 @memcpy(body[7 + e.from.len ..], e.original);
             },
             .hop_limit => |h| body[0] = h,
+            .credit => |c| std.mem.writeInt(u32, body[0..4], c, .little),
         }
         return buffer[0..n];
     }
@@ -289,6 +313,7 @@ pub fn decode(bytes: []const u8) DecodeError!Packet {
             } };
         },
         .hop_limit => if (body.len < 1) return error.Truncated else .{ .hop_limit = body[0] },
+        .credit => if (body.len < 4) return error.Truncated else .{ .credit = std.mem.readInt(u32, body[0..4], .little) },
         _ => return error.UnknownType,
     };
     return .{ .stream_id = stream_id, .payload = payload };
@@ -434,6 +459,7 @@ test "packets round-trip" {
             "\xe1\x09\x00\x00\x00\x03\x04\x78\x05\x00\x00\x00",
         },
         .{ .{ .stream_id = 8, .payload = .{ .hop_limit = 3 } }, "\xe2\x08\x00\x00\x00\x03" },
+        .{ .{ .stream_id = 9, .payload = .{ .credit = 0x10000 } }, "\xe3\x09\x00\x00\x00\x00\x00\x01\x00" },
         .{
             .{ .stream_id = 8, .payload = .{ .connect = .{ .stream_type = .icmp, .port = 0, .hostname = "1.1.1.1" } } },
             "\x01\x08\x00\x00\x00\xe1\x00\x001.1.1.1",

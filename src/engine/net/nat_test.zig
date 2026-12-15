@@ -158,6 +158,7 @@ const T = struct {
         icmp: u8 = 0,
         downlink_half_close: bool = false,
         icmp_errors: bool = false,
+        downlink_credit: bool = false,
     };
 
     fn connectExt(t: *T, window: u32, e: Extensions) !void {
@@ -169,6 +170,7 @@ const T = struct {
         if (e.icmp != 0) n = try frame.putExtension(&exts, n, .icmp, &.{e.icmp});
         if (e.downlink_half_close) n = try frame.putExtension(&exts, n, .downlink_half_close, "");
         if (e.icmp_errors) n = try frame.putExtension(&exts, n, .icmp_errors, "");
+        if (e.downlink_credit) n = try frame.putExtension(&exts, n, .downlink_credit, "");
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .@"continue" = window } }));
         try testing.expect(t.s.client.ready());
@@ -1234,4 +1236,92 @@ test "UDP: with every flow taken, the one quiet for longest makes room" {
     try testing.expectEqual(frame.CloseReason.voluntary, sent[1].payload.close);
     try testing.expectEqualStrings("new", sent[3].payload.data);
     try t.expectCounts(0, nat.max_udp);
+}
+
+test "TCP: segments larger than the MSS for a card that takes them, checksums left to the guest" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connect(16);
+    t.guestSyn(40000, remote, 80, 1000);
+    const id = (try t.sent())[0].stream_id;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .@"continue" = 16 } });
+    const ours = t.receive()[0].tcpOf().seg.seq +% 1;
+    t.guestTcp(40000, remote, 80, 1001, ours, tcp.ack, "");
+    // The guest's window: 0xffff << 7.
+    var reply: [200_000]u8 = undefined;
+    for (&reply, 0..) |*b, i| b.* = @truncate(i * 7);
+    var fed: usize = 0;
+    while (fed < reply.len) {
+        const n = @min(32 << 10, reply.len - fed);
+        try testing.expectEqual(.accepted, t.server(.{ .stream_id = id, .payload = .{ .data = reply[fed..][0..n] } }));
+        fed += n;
+    }
+    t.s.poll(t.now);
+    var out: [nat.max_large_frame]u8 = undefined;
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(testing.allocator);
+    var large: usize = 0;
+    while (t.s.nextFrameWith(&out, .{ .large4 = true, .partial_csum = true })) |f| {
+        const p = ipv4.parse(eth.parse(f.bytes).?.payload, false).?;
+        try testing.expect(f.partial);
+        try testing.expectEqual(eth.header_len + ipv4.header_len, f.l4_at);
+        try testing.expectEqual(eth.header_len + ipv4.header_len + tcp.header_len, f.headers);
+        try testing.expect(!f.ipv6);
+        // The checksum: the pseudo-header's sum, not complemented.
+        try testing.expectEqual(ipv4.fold(ipv4.pseudo(p.src, p.dst, ipv4.proto_tcp, p.payload.len)), std.mem.readInt(u16, p.payload[16..18], .big));
+        const s = tcp.parse(p.payload).?;
+        try testing.expect(s.seg.data.len <= nat.max_large_payload);
+        try testing.expectEqual(s.seg.data.len > 1460, f.large);
+        if (f.large) {
+            large += 1;
+            try testing.expectEqual(1460, f.mss);
+        }
+        try testing.expectEqual(ours +% @as(u32, @intCast(received.items.len)), s.seg.seq);
+        try received.appendSlice(testing.allocator, s.seg.data);
+    }
+    try testing.expectEqualSlices(u8, &reply, received.items);
+    // 200 000 bytes in four frames: three of 65 475 bytes and the rest (3 575, more than the MSS).
+    try testing.expectEqual(4, large);
+    // Without the offload: segments of the MSS with full checksums, as before.
+    t.guestTcp(40000, remote, 80, 1001, ours +% @as(u32, reply.len), tcp.ack, "");
+    _ = t.server(.{ .stream_id = id, .payload = .{ .data = reply[0..5000] } });
+    const got = t.receive();
+    try testing.expectEqual(4, got.len);
+    try testing.expectEqual(1460, got[0].tcpOf().seg.data.len);
+}
+
+test "downlink flow control extension: the window, CREDIT for what the guest takes" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connectExt(16, .{ .downlink_credit = true });
+    try testing.expect(t.s.client.credit);
+    try testing.expectEqual(nat.credit_window, t.s.client.credit_window);
+    t.guestSyn(40000, remote, 80, 1000);
+    const id = (try t.sent())[0].stream_id;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .@"continue" = 16 } });
+    const ours = t.receive()[0].tcpOf().seg.seq +% 1;
+    t.guestTcp(40000, remote, 80, 1001, ours, tcp.ack, "");
+    // The server sends a buffer's worth: it all fits (more of the window would be held).
+    var reply: [nat.down_size]u8 = undefined;
+    for (&reply, 0..) |*b, i| b.* = @truncate(i * 3);
+    var fed: usize = 0;
+    while (fed < reply.len) : (fed += 32 << 10) {
+        try testing.expectEqual(.accepted, t.server(.{ .stream_id = id, .payload = .{ .data = reply[fed..][0 .. 32 << 10] } }));
+    }
+    try testing.expectEqual(0, (try t.sent()).len);
+    // CREDIT once the guest took a step's worth, for all it took.
+    var acked: u32 = 0;
+    var credited: u64 = 0;
+    while (acked < reply.len) {
+        const got = t.receive();
+        for (got) |*g| acked += @intCast(g.tcpOf().seg.data.len);
+        t.guestTcp(40000, remote, 80, 1001, ours +% acked, tcp.ack, "");
+        for (try t.sent()) |p| {
+            try testing.expectEqual(id, p.stream_id);
+            try testing.expect(p.payload.credit >= nat.credit_step);
+            credited += p.payload.credit;
+            try testing.expectEqual(@as(u64, acked), credited);
+        }
+    }
+    try testing.expectEqual(nat.down_size, credited);
 }

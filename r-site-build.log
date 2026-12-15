@@ -1,0 +1,9 @@
+ext4: 365 MiB, 1758 files, 380 directories, 2524 inodes and 102 MiB used (0.0 s)
+disk: 2927 chunks of 128 KiB, 2146 all zero, 781 stored (49.8 MiB compressed, 2.6 s)
+kernel: 10.0 MiB, initrd: 0.6 MiB
+wrote /data/git/wasm-vm-net-faster/zig-out/site/image/vm.json
+63M	/data/git/wasm-vm-net-faster/zig-out/site/image
+alpine (3.24 latest): sha256:586e49628913e30c0d18aa2489b98554c39f166a537fc231da518883a47a9086 (linux/arm64/v8 sha256:6bf3c3846c195de1d934d9238031601fa8f3f319eed029fc8a27937f422df272), 4045577 bytes
+alpine:3.24: sha256:586e49628913e30c0d18aa2489b98554c39f166a537fc231da518883a47a9086
+alpine:latest: sha256:586e49628913e30c0d18aa2489b98554c39f166a537fc231da518883a47a9086
+site: /data/git/wasm-vm-net-faster/zig-out/site, 841 files, 74343979 bytes; largest: image/kernel (10449408 bytes)
