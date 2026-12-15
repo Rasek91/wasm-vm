@@ -3,7 +3,7 @@
 // those counts with the live inputs dropped. Part of `zig build test`:
 //   node test/node/replay.mjs
 import assert from 'node:assert/strict';
-import { InputLog, decodeLog, encodeLog } from '../../web/replay.js';
+import { InputLog, OutputCompare, decodeLog, describeDiff, encodeLog } from '../../web/replay.js';
 
 const tests = {
   'recording: inputs wait for the next slice and are logged with its count'() {
@@ -35,8 +35,41 @@ const tests = {
     assert.deepEqual([...back[2].bytes], [0, 255, 10]);
     assert.equal(back[0].protocol, 'wisp-v2');
     assert.equal(back[3].width, 640);
-    assert.throws(() => decodeLog({ version: 2, entries: [] }), /version/);
-    assert.throws(() => decodeLog({ version: 1, entries: [{ type: 'input', insns: 9 }, { type: 'input', insns: 3 }] }), /damaged/);
+    assert.throws(() => decodeLog({ version: 2, entries: [{ type: 'input', insns: 9 }, { type: 'input', insns: 3 }] }), /damaged/);
+  },
+
+  'logs of other versions are refused, version 1 with why'() {
+    assert.deepEqual(decodeLog({ version: 2, entries: [] }), []);
+    assert.throws(() => decodeLog({ version: 1, entries: [{ type: 'input', insns: 9 }] }), /version 1: recorded before .*#89.*record the run again/);
+    assert.throws(() => decodeLog({ version: 3, entries: [] }), /version 3: this page reads version 2/);
+    assert.throws(() => decodeLog({ hello: 1 }), /not an input log/);
+    assert.throws(() => decodeLog({ version: 2, entries: [], output: 5 }), /output is damaged/);
+  },
+
+  'a replay\'s output is compared with the recording\'s, characters and instruction counts'() {
+    const log = JSON.parse(JSON.stringify(encodeLog([], { output: 'boot\nlogin: ', outputAt: [[5, 100], [12, 300]] })));
+    decodeLog(log);
+    const same = new OutputCompare(log);
+    assert.equal(same.add('boo', 0, 100), null);
+    assert.equal(same.add('boot\n', 3, 100), null);
+    assert.equal(same.complete, false);
+    assert.equal(same.add('boot\nlogin: and more', 5, 300), null);
+    assert.equal(same.complete, true);
+    // Another character.
+    const other = new OutputCompare(log);
+    const d = other.add('boot\nlogout', 0, 100);
+    assert.equal(d.at, 5);
+    assert.equal(d.recorded.slice(0, 7), 'login: ');
+    assert.equal(d.replayed, 'logout');
+    assert.equal(other.add('anything', 0, 1), d); // stays
+    // The same characters at another instruction count.
+    const late = new OutputCompare(log);
+    assert.equal(late.add('boot\n', 0, 100), null);
+    const l = late.add('boot\nlogin: ', 5, 301);
+    assert.deepEqual([l.at, l.recordedInsns, l.replayedInsns], [5, 300, 301]);
+    assert.match(describeDiff(l), /character 5 \(recorded at instruction 300, replayed at 301\)/);
+    // A log without output compares nothing.
+    assert.equal(new OutputCompare({ version: 2, entries: [] }).add('x', 0, 1), null);
   },
 
   'replaying: the logged inputs at their counts, the live ones dropped'() {

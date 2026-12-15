@@ -801,9 +801,8 @@ with the snapshot (compressed) and loaded into memory again on every resume. The
 on in lockstep, the reference checking every slice as before. A resumed run's input log
 (`window.vmInputLog()`) names the snapshot (`resumed`), and `?check=1&resume=<id>&replay=<url>`
 replays it exactly, so a divergence found in a run resumed from a snapshot reproduces from that
-snapshot. The log of the run that took the snapshot replays from boot only: a resumed run's JIT
-starts afresh, so its slices (where inputs reach the guest) end at other instructions. The
-network starts over after a resume, as always.
+snapshot. The log of the run that took the snapshot replays from boot only. The network starts
+over after a resume, as always.
 
 The snapshot's RAM pages and display buffers are compressed (deflate-raw, the browser's
 `CompressionStream`) in independent 1 MiB blocks, by a pool of workers (one per core, at most 8)
@@ -868,10 +867,23 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   disks' and the shared directory's replies reach the guest at fixed instruction counts (the vCPU
   waits for slow fetches), with the shared directory's times from the guest's clock (not the
   host's). Typing, the network's traffic and display input are logged with the instruction count
-  they reached the guest at (`window.vmInputLog()`)
+  they reached the guest at (`window.vmInputLog()`, or the "Save log" button: a file with the
+  output so far too). The instruction counts don't depend on the block cache or the JIT: the same
+  run with `?jit=0`, another `?threshold=`, the other engine build or another version of the engine
+  whose changes are in the JIT, the IR or the block cache prints the same output at the same
+  counts. (The run slices, timer interrupts and device accesses end JIT regions and interpreted
+  blocks at exact instructions in check mode; the guest's clock is the same function of the
+  instruction count however the run was cut into slices.)
 - `?replay=<url>`: check mode with a recorded input log instead of the live inputs (no Wisp
   connection or fetches), so the recorded run, network included, replays exactly (with
-  `#net=fetch` the log also has the CA the recording gave the guest)
+  `#net=fetch` the log also has the CA the recording gave the guest). Or load a saved log with
+  "Replay log" (or drop it on the page): the page starts again in check mode replaying it
+  (`?replay=opfs:<name>`, the latest four loaded are kept in OPFS). The replay compares its output
+  with the recorded output as it goes, and stops at the first difference (a character, or the
+  same character printed at another instruction count), showing where it is and both sides' text
+  there (`window.vmReplay`). Logs saved before check mode's counts became independent of the JIT
+  (version 1, before #89) are refused with a message: their counts don't come again, so record
+  the run again
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `?rtc=<seconds>|now`: the RTC's time at boot, to the millisecond (default: now; 2026-01-01 in
   check mode)
