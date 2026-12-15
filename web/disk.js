@@ -18,19 +18,38 @@ const CACHE_BYTES = 1 << 30; // fetched chunks kept in memory (the oldest go fir
 // The overlay: the disk's written chunks in a store of two files, 'index' and 'data'. The data file
 // holds chunk-sized slots (slot k at k * chunkSize); the index is a 64-byte header and then, for
 // every chunk of the disk, its slot + 1 (0: not written, a Uint32 each, little-endian).
-//   header: 'wvm-ovl1', version (u32), chunk size, chunks, slots used, frozen (the slots below it
-//   belong to snapshots: never written again), then 16 random bytes naming this overlay (a reset
-//   makes a new one, which the snapshots of the old one don't fit).
-// A write to a chunk whose slot isn't frozen goes there; any other write copies the chunk into a
-// new slot first (copy on write). The index is written through as it changes; `flush` makes it all
-// durable (the guest's FLUSH, and the page going away). Slots a resume or a deleted snapshot left
-// behind aren't reused: the data file only grows (until the overlay is reset).
+//   header: 'wvm-ovl1', version (u32), chunk size, chunks, slots (the data file's), frozen (every
+//   slot a snapshot points to is below it), then 16 random bytes naming this overlay (a reset makes
+//   a new one, which the snapshots of the old one don't fit).
+// A slot is pinned while a snapshot points to it (its disk<k>, snapshot.js), or one being taken
+// will: it's never written again. A write to a chunk whose slot isn't pinned goes there; any other
+// write copies the chunk into a new slot first (copy on write). A new slot is the lowest free one
+// (one that neither the live index nor a snapshot points to), else one more at the end. The index
+// is written through as it changes; `flush` makes it all durable (the guest's FLUSH, and the page
+// going away).
 //
-// A store: { read(file, at, dst) -> bytes read, write(file, at, src), size(file), flush(),
-// close(), persistent }. MemoryStore below; opfs.js SyncFiles for OPFS (worker.js opens it).
+// Opened, the slots below `frozen` count as pinned (older pages took every slot below it to be a
+// snapshot's, and write none of them) until `compact` hears which snapshots point where: it unpins
+// the rest, moves the slots at the end of the data file into the free ones below, rewrites the
+// indexes that point to the moved ones, and cuts the data file after the last slot in use. It is
+// written so that the page closing or crashing at any point leaves every index pointing to slots
+// that hold its chunks:
+//   - a slot is written only while no index on disk points to it (a free one, or the copy's
+//     destination), and an index points to it only once its data is there (flushed first);
+//   - the store is flushed before a slot that an index on disk pointed to is given out again
+//     (`refresh`), so the indexes on disk point to it no more;
+//   - a moved slot's source stays until every index that pointed to it is rewritten and flushed:
+//     an index part rewritten, part not, points to the same bytes either way;
+//   - the data file is cut only after that, and only after the last slot any index points to.
+//
+// A store: { read(file, at, dst) -> bytes read, write(file, at, src), size(file), truncate(file,
+// size), flush(), close(), persistent }. MemoryStore below; opfs.js SyncFiles for OPFS (worker.js
+// opens it).
 const INDEX_MAGIC = 'wvm-ovl1';
 const INDEX_VERSION = 1;
 const INDEX_HEADER = 64;
+const MOVE_MS = 4; // compact: copies in steps of about this long, each flushed (the guest waits
+const MOVE_CHUNKS = 16; // meanwhile), and of at most this many chunks
 
 export class Overlay {
   constructor(store, chunkSize, nChunks) {
@@ -39,7 +58,15 @@ export class Overlay {
     this.nSlots = 0;
     this.frozen = 0;
     this.instance = '';
-    this.counters = { slotWrites: 0, copies: 0, flushes: 0 };
+    this.counters = { slotWrites: 0, copies: 0, flushes: 0, reused: 0 };
+    // Per slot: pinned (1), and the chunk the live index has in it (-1: none). Free: neither.
+    this.pinned = new Uint8Array(0);
+    this.owner = new Int32Array(0);
+    this.next = 0; // no free slot below this one
+    this.holds = new Set(); // the indexes of the snapshots being taken (freeze, until done)
+    this.generation = 0; // counts the changes `refresh` must not miss (pins added, holds let go)
+    this.compaction = { runs: 0, active: false, moved: 0, cut: 0, ms: 0, maxStepMs: 0, maxFlushMs: 0, steps: 0, busy: 0, error: null };
+    this.compacting = null;
     const header = new Uint8Array(INDEX_HEADER);
     const view = new DataView(header.buffer);
     const fits = store.size('index') === INDEX_HEADER + 4 * nChunks && store.read('index', 0, header) === INDEX_HEADER &&
@@ -47,11 +74,14 @@ export class Overlay {
       view.getUint32(12, true) === chunkSize && view.getUint32(16, true) === nChunks;
     if (fits) {
       this.nSlots = view.getUint32(20, true);
-      this.frozen = view.getUint32(24, true);
+      this.frozen = Math.min(view.getUint32(24, true), this.nSlots);
       this.instance = hex(header.subarray(28, 44));
       store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
       // The slots are written before the index points to them: a slot past nSlots can't be in it.
       if (this.slots.some((s) => s > this.nSlots)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
+      this.grow(this.nSlots);
+      this.pinned.fill(1, 0, this.frozen);
+      this.slots.forEach((s, i) => s !== 0 && (this.owner[s - 1] = i));
       this.reopened = true;
     } else {
       this.instance = hex(crypto.getRandomValues(new Uint8Array(16)));
@@ -60,7 +90,19 @@ export class Overlay {
     }
   }
 
-  // Index entry `i` (or all of it) and the header, to the store.
+  // Room for `n` slots in the per-slot arrays.
+  grow(n) {
+    if (n <= this.pinned.length) return;
+    const cap = Math.max(n, 2 * this.pinned.length, 1024);
+    const pinned = new Uint8Array(cap);
+    pinned.set(this.pinned);
+    const owner = new Int32Array(cap).fill(-1);
+    owner.set(this.owner);
+    Object.assign(this, { pinned, owner });
+  }
+
+  // The header and index entry `i` (or all of them), to the store. The header first: one that
+  // counts more slots than the entries use is fine, the other way round it's damaged.
   writeIndex(i = -1) {
     const header = new Uint8Array(INDEX_HEADER);
     const view = new DataView(header.buffer);
@@ -71,12 +113,12 @@ export class Overlay {
     view.setUint32(20, this.nSlots, true);
     view.setUint32(24, this.frozen, true);
     header.set(this.instance.match(/../g).map((b) => parseInt(b, 16)), 28);
+    this.store.write('index', 0, header);
     if (i < 0) {
       this.store.write('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
     } else {
       this.store.write('index', INDEX_HEADER + 4 * i, new Uint8Array(this.slots.buffer, 4 * i, 4));
     }
-    this.store.write('index', 0, header);
   }
 
   has(i) {
@@ -85,7 +127,8 @@ export class Overlay {
 
   // Whether chunk `i` is here and its slot can be written in place.
   writable(i) {
-    return this.slots[i] !== 0 && this.slots[i] - 1 >= this.frozen;
+    const s = this.slots[i];
+    return s !== 0 && this.pinned[s - 1] === 0;
   }
 
   // Copies [at, at + dst.length) of chunk `i` (which is here) into `dst`.
@@ -100,14 +143,42 @@ export class Overlay {
     this.store.write('data', (this.slots[i] - 1) * this.chunkSize + at, src);
   }
 
+  isFree(s) {
+    return this.pinned[s] === 0 && this.owner[s] < 0;
+  }
+
+  // A slot to write: the lowest free one, else a new one at the end.
+  take() {
+    for (let s = this.next; s < this.nSlots; s++) {
+      if (!this.isFree(s)) continue;
+      this.next = s + 1;
+      this.counters.reused++;
+      return s;
+    }
+    this.grow(this.nSlots + 1);
+    this.next = this.nSlots + 1;
+    return this.nSlots++;
+  }
+
+  // Slot `s` may have become free.
+  freed(s) {
+    if (this.isFree(s) && s < this.next) this.next = s;
+  }
+
   // Gives chunk `i` a new slot holding `bytes` (a whole chunk; null: the caller writes all of it
   // next), so it's writable.
   put(i, bytes) {
-    const slot = this.nSlots++;
+    const slot = this.take();
     if (bytes) this.store.write('data', slot * this.chunkSize, bytes);
-    if (this.slots[i] !== 0) this.counters.copies++;
+    const old = this.slots[i];
+    if (old !== 0) {
+      this.counters.copies++;
+      this.owner[old - 1] = -1;
+      this.freed(old - 1); // (pinned, so not free: that's why the chunk wasn't writable)
+    }
     this.counters.slotWrites++;
     this.slots[i] = slot + 1;
+    this.owner[slot] = i;
     this.writeIndex(i);
   }
 
@@ -116,41 +187,265 @@ export class Overlay {
     this.store.flush();
   }
 
-  // For a snapshot: the index as it is now (a copy), whose slots are never written again.
-  freeze() {
-    this.frozen = this.nSlots;
-    this.writeIndex();
-    return this.slots.slice();
+  // Pins the slots index `slots` points to.
+  pin(slots) {
+    for (const s of slots) {
+      if (s === 0) continue;
+      this.pinned[s - 1] = 1;
+      if (s > this.frozen) this.frozen = s;
+    }
+    this.generation++;
   }
 
-  // Importing a snapshot: a new slot holding `bytes` (a whole chunk) for no chunk yet; returns it
-  // (+ 1, as in the index). `seal` once they're all in.
+  // For a snapshot: the index as it is now (a copy), whose slots are pinned. `done(slots)` once the
+  // snapshot is written (or failed): from then on `compact` finds it in OPFS (or not).
+  freeze() {
+    const slots = this.slots.slice();
+    this.pin(slots);
+    this.holds.add(slots);
+    this.writeIndex();
+    return slots;
+  }
+
+  done(slots) {
+    if (this.holds.delete(slots)) this.generation++;
+  }
+
+  // Importing a snapshot: a new slot holding `bytes` (a whole chunk) for no chunk yet, pinned;
+  // returns it (+ 1, as in the index). `seal` once they're all in.
   append(bytes) {
-    const slot = this.nSlots++;
+    const slot = this.take();
     this.store.write('data', slot * this.chunkSize, bytes);
     this.counters.slotWrites++;
+    this.pin([slot + 1]);
     return slot + 1;
   }
 
-  // The appended slots frozen (a snapshot's), and durable.
+  // The appended slots durable (in the index's header too).
   seal() {
-    this.frozen = this.nSlots;
     this.writeIndex();
     this.flush();
   }
 
-  // Resuming a snapshot: back to the index `freeze` gave it.
+  // Resuming a snapshot: back to the index `freeze` gave it (its slots pinned). The slots the live
+  // index had stay pinned too, until `refresh` (which flushes first) frees them: given out now, the
+  // index on disk could still point to them.
   adopt(slots) {
     if (slots.length !== this.nChunks || slots.some((s) => s > this.nSlots)) throw new Error('the snapshot\'s disk index doesn\'t fit the disk overlay');
+    const old = this.slots.slice();
+    for (const s of old) if (s !== 0) this.owner[s - 1] = -1;
     this.slots.set(slots);
-    this.frozen = this.nSlots;
+    this.slots.forEach((s, i) => s !== 0 && (this.owner[s - 1] = i));
+    this.pin(old);
+    this.pin(slots);
     this.writeIndex();
+  }
+
+  // Pins exactly the slots that `refs` (indexes: Uint32Arrays) and the snapshots being taken point
+  // to; the others not in the live index are free, once the store is flushed (so no index on disk
+  // points to them any more).
+  unpin(refs) {
+    const t = performance.now();
+    const pinned = new Uint8Array(this.pinned.length);
+    let frozen = 0;
+    for (const slots of [...refs, ...this.holds]) {
+      if (slots.length !== this.nChunks || slots.some((s) => s > this.nSlots)) throw new Error('a snapshot\'s disk index doesn\'t fit the disk overlay');
+      for (const s of slots) {
+        if (s === 0) continue;
+        pinned[s - 1] = 1;
+        if (s > frozen) frozen = s;
+      }
+    }
+    this.flush();
+    this.pinned = pinned;
+    this.frozen = frozen;
+    this.writeIndex();
+    this.next = 0;
+    this.compaction.maxStepMs = Math.max(this.compaction.maxStepMs, performance.now() - t);
+  }
+
+  // `refs()` (async): every snapshot's index that points into this overlay, [{ slots, save(slots)
+  // (async: rewrites it, durable) }], from OPFS. Pins exactly those (`unpin`), unless a snapshot was
+  // taken or finished while they were read (then again; null if that keeps happening).
+  async refresh(refs) {
+    for (let tries = 0; tries < 5; tries++) {
+      const generation = this.generation;
+      const list = await refs();
+      if (generation !== this.generation) continue;
+      this.unpin(list.map((r) => r.slots));
+      return list;
+    }
+    return null;
+  }
+
+  // Compacts the overlay (above): unpins what no snapshot points to any more, then moves the slots
+  // past the ones in use into the free ones below them and cuts the data file. In steps between
+  // which the guest goes on (`pause()`: a promise that lets it). One at a time; returns the
+  // compaction's counters.
+  compact(refs, pause = () => new Promise((resolve) => setTimeout(resolve, 0))) {
+    this.compacting ??= this.compactNow(refs, pause).finally(() => (this.compacting = null));
+    return this.compacting;
+  }
+
+  async compactNow(refs, pause) {
+    const c = this.compaction;
+    const t0 = performance.now();
+    c.runs++;
+    c.active = true;
+    c.error = null;
+    const step = (f) => {
+      const t = performance.now();
+      const r = f();
+      const ms = performance.now() - t;
+      c.steps++;
+      if (ms > c.maxStepMs) c.maxStepMs = ms;
+      return r;
+    };
+    try {
+      const list = await this.refresh(refs);
+      if (!list) return c;
+      // What to move: the slots in use past the first `used`, into the free ones below.
+      const plan = step(() => this.plan());
+      const live = plan.filter(([s]) => this.pinned[s] === 0);
+      const pinned = plan.filter(([s]) => this.pinned[s] !== 0);
+      // The destinations pinned meanwhile, so nothing else takes them.
+      for (const [, h] of plan) this.pinned[h] = 1;
+      // Live chunks only: copied, the data flushed, then the live index pointed at the copies; the
+      // sources stay pinned until the index is flushed.
+      for (let k = 0; k < live.length;) {
+        k = step(() => {
+          const batch = [];
+          const t = performance.now();
+          for (; k < live.length && batch.length < MOVE_CHUNKS && performance.now() - t < MOVE_MS; k++) {
+            const [s, h] = live[k];
+            if (this.pinned[s] !== 0 || this.owner[s] < 0) continue; // a snapshot took it meanwhile: stays
+            this.copySlot(s, h);
+            batch.push([s, h]);
+          }
+          if (batch.length > 0) this.timedFlush();
+          for (const [s, h] of batch) {
+            const i = this.owner[s];
+            this.slots[i] = h + 1;
+            this.owner[h] = i;
+            this.owner[s] = -1;
+            this.pinned[h] = 0;
+            this.pinned[s] = 1;
+            this.writeIndex(i);
+            c.moved++;
+          }
+          return k;
+        });
+        if (k < live.length) await pause();
+      }
+      // A snapshot's: copied (pinned: they don't change) and flushed, then every index that points
+      // to them rewritten (the snapshots' durably), the live one last.
+      if (pinned.length > 0) {
+        for (let k = 0; k < pinned.length;) {
+          k = step(() => {
+            const t = performance.now();
+            for (let n = 0; k < pinned.length && n < MOVE_CHUNKS && performance.now() - t < MOVE_MS; k++, n++) this.copySlot(...pinned[k]);
+            this.timedFlush();
+            return k;
+          });
+          await pause();
+        }
+        const to = new Map(pinned);
+        const moved = (slots) => {
+          const out = slots.slice();
+          let any = false;
+          out.forEach((s, i) => {
+            const h = s !== 0 ? to.get(s - 1) : undefined;
+            if (h === undefined) return;
+            out[i] = h + 1;
+            any = true;
+          });
+          return any ? out : null;
+        };
+        for (const r of list) {
+          const slots = moved(r.slots);
+          if (slots) await r.save(slots);
+        }
+        step(() => {
+          for (const [s, h] of pinned) {
+            const i = this.owner[s];
+            if (i >= 0) {
+              this.slots[i] = h + 1;
+              this.owner[h] = i;
+              this.owner[s] = -1;
+              this.writeIndex(i);
+            }
+            c.moved++;
+          }
+        });
+      }
+      // Now what's pinned again from OPFS (the sources no more), and the data file cut after the
+      // last slot in use.
+      const again = await this.refresh(refs);
+      if (!again) return c;
+      step(() => this.cut());
+      return c;
+    } catch (e) {
+      c.error = e.message;
+      throw e;
+    } finally {
+      c.ms += performance.now() - t0;
+      c.active = false;
+    }
+  }
+
+  timedFlush() {
+    const t = performance.now();
+    this.store.flush();
+    this.compaction.maxFlushMs = Math.max(this.compaction.maxFlushMs, performance.now() - t);
+  }
+
+  copySlot(s, h) {
+    const bytes = (this.moveBuffer ??= new Uint8Array(this.chunkSize));
+    const n = this.store.read('data', s * this.chunkSize, bytes);
+    if (n < bytes.length) bytes.fill(0, n);
+    this.store.write('data', h * this.chunkSize, bytes);
+  }
+
+  // The moves that would leave the slots in use at the start of the data file: [[from, to]].
+  plan() {
+    let used = 0;
+    for (let s = 0; s < this.nSlots; s++) if (!this.isFree(s)) used++;
+    const from = [];
+    for (let s = used; s < this.nSlots; s++) if (!this.isFree(s)) from.push(s);
+    const to = [];
+    for (let s = 0; s < used && to.length < from.length; s++) if (this.isFree(s)) to.push(s);
+    return from.map((s, k) => [s, to[k]]);
+  }
+
+  // The data file cut after the last slot in use.
+  cut() {
+    let end = this.nSlots;
+    while (end > 0 && this.isFree(end - 1)) end--;
+    if (end === this.nSlots) return;
+    this.compaction.cut += this.nSlots - end;
+    this.store.truncate('data', end * this.chunkSize);
+    this.nSlots = end;
+    if (this.next > end) this.next = end;
+    this.writeIndex();
+    this.flush();
   }
 
   stats() {
     let chunks = 0;
     for (const s of this.slots) if (s !== 0) chunks++;
-    return { chunks, slots: this.nSlots, frozen: this.frozen, persistent: this.store.persistent, ...this.counters };
+    return { chunks, slots: this.nSlots, frozen: this.frozen, persistent: this.store.persistent, ...this.counters, compaction: { ...this.compaction } };
+  }
+
+  // The slots: { live (the live index's), pinned (snapshots'), used (either), free }.
+  usage() {
+    const u = { live: 0, pinned: 0, used: 0, free: 0 };
+    for (let s = 0; s < this.nSlots; s++) {
+      if (this.owner[s] >= 0) u.live++;
+      if (this.pinned[s] !== 0) u.pinned++;
+      if (this.isFree(s)) u.free++;
+      else u.used++;
+    }
+    return u;
   }
 }
 
@@ -206,6 +501,14 @@ export class MemoryStore {
     }
     f.size = Math.max(f.size, at + src.length);
     return src.length;
+  }
+
+  truncate(name, size) {
+    const f = this.file(name);
+    for (const p of f.pages.keys()) if (p * PAGE >= size) f.pages.delete(p);
+    const last = f.pages.get(Math.floor(size / PAGE));
+    if (last) last.fill(0, size % PAGE);
+    f.size = size;
   }
 
   flush() {

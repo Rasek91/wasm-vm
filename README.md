@@ -687,8 +687,14 @@ when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` 
 "Reset disk" button) discards the image's overlays and snapshots before it starts. `?overlay=0`
 keeps the writes in memory only. If another tab already has the disk, this one keeps its writes
 in memory and says so in the status line. Overlays and snapshots live under `wasm-vm/` in the
-origin's OPFS. An overlay's file only grows: chunks that a resume or a deleted snapshot left behind
-aren't reused until the overlay is reset.
+origin's OPFS. Chunks that a resume or a deleted snapshot left behind are reused for the next
+writes, and the overlay is compacted two seconds after the start and whenever a snapshot is deleted
+(in any tab): the chunks in use move into the free room below them and the file is cut after the
+last one, so it holds the live disk's chunks and the remaining snapshots' and no more. It works in
+steps of about 10 ms (2 MiB copied and flushed) between which the guest runs, and waits while an
+export reads the overlay. A page closed or crashing during it leaves the disk and every snapshot as they were
+(chunks are copied and flushed before an index points to them, and a moved chunk's old copy stays
+until every index is rewritten).
 
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
 aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's
