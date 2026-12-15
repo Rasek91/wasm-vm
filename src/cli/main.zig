@@ -13,7 +13,7 @@ const usage =
     \\       wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir> [...]
     \\       wasm-vm image --oci <ref> --kernel <file> --modules <dir> --out <dir> [...]
     \\       wasm-vm wisp --token-file <file> | --token-env <name> [--addr <ip>] [--port <port>] [...]
-    \\       wasm-vm cors-proxy [--addr <ip>] [--port <port>] [--token-file <file>] [--allow <host>] [...]
+    \\       wasm-vm cors-proxy [--registry] [--addr <ip>] [--port <port>] [--token-file <file>] [--allow <host>] [...]
     \\
 ;
 

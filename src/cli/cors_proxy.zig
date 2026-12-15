@@ -23,6 +23,16 @@
 //!
 //! The proxy sees what the guest fetches in plain text: under #net=fetch TLS ends in the page
 //! anyway, and the proxy makes its own https connection to the server.
+//!
+//! `--registry` makes it a proxy for the page's OCI pull too (`#oci=<ref>&proxy=...`: the page
+//! fetches the registry's, and its token endpoint's, URLs as `/<url>`, as for #net=fetch): it
+//! passes the page's `Authorization` header on (the anonymous token or the one the credentials
+//! got, on the registry's requests; the credentials of `&auth=`, on the token endpoint's) to the
+//! URL asked for only, never along a redirect to another host (a blob's CDN), and passes the
+//! registry's `WWW-Authenticate` challenge and `Docker-Content-Digest` back, readable by the page.
+//! Blob redirects are followed here (each checked by the policy), so the page never needs the
+//! CDN's CORS either. The challenge's realm is left as it is: the page sends the token request
+//! through the proxy itself (and checks the real token URL before it gives it credentials).
 
 const std = @import("std");
 const Io = std.Io;
@@ -49,10 +59,14 @@ pub const usage =
     \\  --origin <origin>   allowed page Origin (e.g. https://user.github.io); repeatable;
     \\                      default: any
     \\  --max-conns <n>     connections at once (default: 64)
+    \\  --registry          also for the page's OCI pull (#oci=<ref>&proxy=...): pass the page's
+    \\                      Authorization header on (to the URL asked for, never along a redirect
+    \\                      to another host) and the registry's WWW-Authenticate back
     \\The page uses it with #net=fetch&proxy=http://127.0.0.1:8082/ (with a token:
     \\proxy=http://127.0.0.1:8082/<token>/), all hosts or the ones &proxyhosts= lists, e.g.
     \\  wasm-vm cors-proxy --allow deb.debian.org --allow security.debian.org --allow-only
-    \\The proxy sees the guest's requests and responses in plain text (TLS ends in the page).
+    \\The proxy sees the guest's requests and responses in plain text (TLS ends in the page); with
+    \\--registry, the images pulled through it and their tokens (and the credentials of &auth=).
     \\
 ;
 
@@ -66,6 +80,7 @@ pub const Options = struct {
     allow_only: bool = false,
     origins: []const []const u8 = &.{},
     max_connections: u32 = 64,
+    registry: bool = false,
 };
 
 pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ InvalidArgs, OutOfMemory }!Options {
@@ -78,6 +93,10 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--allow-only")) {
             options.allow_only = true;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--registry")) {
+            options.registry = true;
             continue;
         }
         i += 1;
@@ -158,19 +177,22 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         .token = token,
         .origins = options.origins,
         .max_connections = options.max_connections,
+        .registry = options.registry,
     });
     defer proxy.deinit();
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
-    log.info("listening on http://{f}/ ({s}, {d} allow / {d} deny rules{s}, {d} origins): use #net=fetch&proxy=http://{f}/{s}", .{
+    log.info("listening on http://{f}/ ({s}, {d} allow / {d} deny rules{s}, {d} origins{s}): use #net=fetch&proxy=http://{f}/{s}{s}", .{
         address,
         if (token != null) "token required" else "no token",
         options.allow.len,
         options.deny.len,
         if (options.allow_only) ", allow-only" else "",
         options.origins.len,
+        if (options.registry) ", registry" else "",
         address,
         if (token != null) "<token>/" else "",
+        if (options.registry) " or #oci=<ref>&proxy=..." else "",
     });
     try proxy.serve(&listener);
 }
@@ -183,6 +205,9 @@ pub const Config = struct {
     /// are allowed either way.
     origins: []const []const u8 = &.{},
     max_connections: u32 = 64,
+    /// For the page's OCI pull too: Authorization passed on (not along redirects to another
+    /// host), WWW-Authenticate and Docker-Content-Digest back.
+    registry: bool = false,
 };
 
 /// Request headers passed on to the server (the browser's User-Agent too, as the one header
@@ -199,10 +224,15 @@ const passed_back = [_][]const u8{
     "cache-control",    "expires",             "date",          "age",  "content-encoding",
     "content-language", "content-disposition",
 };
+/// And with --registry.
+const passed_back_registry = [_][]const u8{ "www-authenticate", "docker-content-digest", "docker-distribution-api-version" };
 const exposed = "Content-Length, Content-Type, Content-Range, Accept-Ranges, ETag, Last-Modified, " ++
-    "Cache-Control, Expires, Date, Age, Content-Encoding, Content-Language, Content-Disposition";
+    "Cache-Control, Expires, Date, Age, Content-Encoding, Content-Language, Content-Disposition, X-Cors-Proxy-Error";
+const exposed_registry = exposed ++ ", WWW-Authenticate, Docker-Content-Digest, Docker-Distribution-Api-Version";
 
 const max_redirects = 5;
+/// Tries more for a request on a kept connection the server closed meanwhile.
+const max_retries = 3;
 const max_url = 8 << 10;
 
 pub const Proxy = struct {
@@ -277,6 +307,7 @@ pub const Proxy = struct {
         var preflight_headers: ?[]const u8 = null;
         var private_network = false;
         var user_agent: []const u8 = "wasm-vm-cors-proxy";
+        var authorization: ?[]const u8 = null;
         var passed: [forwarded.len]http.Header = undefined;
         var nf: usize = 0;
         var it = request.iterateHeaders();
@@ -289,6 +320,8 @@ pub const Proxy = struct {
                 private_network = std.ascii.eqlIgnoreCase(h.value, "true");
             } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
                 user_agent = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                if (p.config.registry) authorization = h.value;
             } else for (forwarded) |name| {
                 if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
                 if (nf < passed.len) {
@@ -298,7 +331,7 @@ pub const Proxy = struct {
                 break;
             }
         }
-        var cors: Cors = .{};
+        var cors: Cors = .{ .registry = p.config.registry };
         if (p.config.origins.len > 0) {
             if (origin) |o| {
                 for (p.config.origins) |allowed| {
@@ -321,16 +354,21 @@ pub const Proxy = struct {
             .GET, .HEAD => {},
             else => return fail(request, &cors, .method_not_allowed, "wasm-vm cors-proxy: only GET and HEAD\n", .{}),
         }
-        return p.forward(request, &cors, url, passed[0..nf], user_agent);
+        return p.forward(request, &cors, url, passed[0..nf], user_agent, authorization);
     }
 
-    /// Fetches `url` (following redirects) and streams the response back.
-    fn forward(p: *Proxy, request: *http.Server.Request, cors: *Cors, first_url: []u8, headers: []const http.Header, user_agent: []const u8) !void {
+    /// Fetches `url` (following redirects) and streams the response back. `authorization` (with
+    /// --registry) goes to `first_url`'s host only: a redirect to another (scheme, host, port)
+    /// drops it for the rest of the chain, as a browser does.
+    fn forward(p: *Proxy, request: *http.Server.Request, cors: *Cors, first_url: []u8, headers: []const http.Header, user_agent: []const u8, first_authorization: ?[]const u8) !void {
         const io = p.io;
         const method = request.head.method;
         var urls: [2][max_url]u8 = undefined;
         var url: []const u8 = first_url;
         var redirects: u32 = 0;
+        var authorization = first_authorization;
+        var first_host: [net.HostName.max_len]u8 = undefined;
+        var first: ?Origin = null;
         while (true) {
             const uri = std.Uri.parse(url) catch return fail(request, cors, .bad_request, "wasm-vm cors-proxy: not a URL: {s}\n", .{url});
             var host_buffer: [net.HostName.max_len]u8 = undefined;
@@ -345,9 +383,12 @@ pub const Proxy = struct {
                 },
                 error.Unresolvable => return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s} doesn't resolve\n", .{dest.host}),
             };
+            if (first) |o| {
+                if (!o.same(&dest)) authorization = null;
+            } else first = .of(&dest, &first_host);
             p.refreshClock();
             var upstream: Fetch = undefined;
-            p.open(&upstream, method, uri, &dest, addresses[0..n], headers, user_agent) catch |err| {
+            p.open(&upstream, method, uri, &dest, addresses[0..n], headers, user_agent, authorization) catch |err| {
                 log.info("{t} {s}:{d}: {t}", .{ method, dest.host, dest.port, err });
                 return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: {t}\n", .{ url, err });
             };
@@ -385,7 +426,21 @@ pub const Proxy = struct {
 
     /// Connects to the first of `addresses` that answers, sends the request and receives the
     /// response's head into `fetch` (in place: the response points to the request).
-    fn open(p: *Proxy, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8) !void {
+    fn open(p: *Proxy, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8, authorization: ?[]const u8) !void {
+        // A connection kept from an earlier request may have been closed by the server meanwhile
+        // (idle keep-alive connections are, after a few seconds on some): the request fails before
+        // any answer then, and is sent again (GET and HEAD only, so that's safe); the failed
+        // connection is closed, so the next try takes another or a new one.
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            return p.openOnce(fetch, method, uri, dest, addresses, headers, user_agent, authorization) catch |err| switch (err) {
+                error.HttpConnectionClosing, error.WriteFailed, error.ReadFailed => if (tries < max_retries) continue else err,
+                else => err,
+            };
+        }
+    }
+
+    fn openOnce(p: *Proxy, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8, authorization: ?[]const u8) !void {
         var last: anyerror = error.ConnectionRefused;
         const connection = for (addresses) |address| {
             var text: [64]u8 = undefined;
@@ -409,14 +464,18 @@ pub const Proxy = struct {
             .headers = .{
                 .user_agent = .{ .override = user_agent },
                 .accept_encoding = .{ .override = "identity" },
-                .authorization = .omit,
+                .authorization = if (authorization) |a| .{ .override = a } else .omit,
             },
             .extra_headers = headers,
         }) catch |err| {
             p.client.connection_pool.release(connection, p.io);
             return err;
         };
-        errdefer fetch.request.deinit();
+        errdefer {
+            // (Not back into the pool: it failed.)
+            if (fetch.request.connection) |c| c.closing = true;
+            fetch.request.deinit();
+        }
         try fetch.request.sendBodiless();
         fetch.response = try fetch.request.receiveHead(&.{});
     }
@@ -427,15 +486,16 @@ pub const Proxy = struct {
         // The headers to pass back, copied: the head's memory goes once the body is read.
         var copy: [8 << 10]u8 = undefined;
         var used: usize = 0;
-        var headers: [passed_back.len + Cors.max]http.Header = undefined;
+        var headers: [passed_back.len + passed_back_registry.len + Cors.max]http.Header = undefined;
         var n: usize = 0;
         for (cors.headers()) |h| {
             headers[n] = h;
             n += 1;
         }
+        const names: []const []const u8 = if (cors.registry) &(passed_back ++ passed_back_registry) else &passed_back;
         var it = head.iterateHeaders();
         while (it.next()) |h| {
-            for (passed_back) |name| {
+            for (names) |name| {
                 if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
                 if (n == headers.len or h.value.len > copy.len - used) break;
                 @memcpy(copy[used..][0..h.value.len], h.value);
@@ -478,31 +538,51 @@ pub const Proxy = struct {
     }
 };
 
+/// The scheme, host and port of a URL (to tell where a redirect goes).
+const Origin = struct {
+    host: []const u8,
+    port: u16,
+    protocol: http.Client.Protocol,
+
+    fn of(dest: *const Destination, buffer: *[net.HostName.max_len]u8) Origin {
+        @memcpy(buffer[0..dest.host.len], dest.host);
+        return .{ .host = buffer[0..dest.host.len], .port = dest.port, .protocol = dest.protocol };
+    }
+
+    fn same(o: Origin, dest: *const Destination) bool {
+        return o.port == dest.port and o.protocol == dest.protocol and std.ascii.eqlIgnoreCase(o.host, dest.host);
+    }
+};
+
 /// The CORS headers of a response.
 const Cors = struct {
     /// The page's Origin, when `--origin` lists it; else any (`*`).
     origin: ?[]const u8 = null,
+    /// --registry: the registry's headers exposed too.
+    registry: bool = false,
     list: [max]http.Header = undefined,
 
     const max = 3;
 
     fn headers(c: *Cors) []const http.Header {
         c.list[0] = .{ .name = "access-control-allow-origin", .value = c.origin orelse "*" };
-        c.list[1] = .{ .name = "access-control-expose-headers", .value = exposed };
+        c.list[1] = .{ .name = "access-control-expose-headers", .value = if (c.registry) exposed_registry else exposed };
         if (c.origin == null) return c.list[0..2];
         c.list[2] = .{ .name = "vary", .value = "Origin" };
         return c.list[0..3];
     }
 };
 
+/// An answer of the proxy itself (not the server's): `X-Cors-Proxy-Error: 1` tells the page so.
 fn fail(request: *http.Server.Request, cors: *Cors, status: http.Status, comptime fmt: []const u8, args: anytype) !void {
     var buffer: [1024]u8 = undefined;
     const text = std.fmt.bufPrint(&buffer, fmt, args) catch fmt;
-    var headers: [Cors.max + 1]http.Header = undefined;
+    var headers: [Cors.max + 2]http.Header = undefined;
     const c = cors.headers();
     @memcpy(headers[0..c.len], c);
     headers[c.len] = .{ .name = "content-type", .value = "text/plain; charset=utf-8" };
-    try request.respond(text, .{ .status = status, .extra_headers = headers[0 .. c.len + 1] });
+    headers[c.len + 1] = .{ .name = "x-cors-proxy-error", .value = "1" };
+    try request.respond(text, .{ .status = status, .extra_headers = headers[0 .. c.len + 2] });
 }
 
 /// The answer to a CORS preflight: GET and HEAD, with whatever headers the page asks for (only
@@ -821,8 +901,11 @@ test ipText {
     try testing.expect((try net.IpAddress.parse(v6, 0)).eql(&(try net.IpAddress.parse("2001:db8::1", 0))));
 }
 
-/// The upstream of the end-to-end test: /file (Range: bytes=a-b gives a 206), /redirect (a 302
-/// to /file), /notmodified (304), /headers (the request headers it got, as the body).
+/// The upstream of the end-to-end tests: /file (Range: bytes=a-b gives a 206), /redirect (a 302
+/// to /file), /notmodified (304), /headers (the request headers it got, as the body); a registry:
+/// /v2/x/manifests/latest (a 401 with a Bearer challenge without `Authorization: Bearer t`),
+/// /v2/x/blobs/away (a 307 to another host's /headers: localhost for 127.0.0.1, its CDN) and
+/// /v2/x/blobs/same (a 307 to its own /headers).
 const Upstream = struct {
     listener: net.Server,
 
@@ -836,11 +919,11 @@ const Upstream = struct {
                 error.Canceled => return error.Canceled,
                 else => continue,
             };
-            group.concurrent(io, serveOne, .{ io, stream }) catch stream.close(io);
+            group.concurrent(io, serveOne, .{ io, stream, u.listener.socket.address.getPort() }) catch stream.close(io);
         }
     }
 
-    fn serveOne(io: Io, stream: net.Stream) Io.Cancelable!void {
+    fn serveOne(io: Io, stream: net.Stream, port: u16) Io.Cancelable!void {
         defer stream.close(io);
         var rb: [8192]u8 = undefined;
         var wb: [8192]u8 = undefined;
@@ -871,8 +954,30 @@ const Upstream = struct {
                 request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = "/file" }} })
             else if (std.mem.eql(u8, target, "/away"))
                 request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = "http://169.254.169.254/latest/meta-data/" }} })
+            else if (std.mem.eql(u8, target, "/v2/x/manifests/latest")) blk: {
+                var bearer = false;
+                var it = request.iterateHeaders();
+                while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                    bearer = std.mem.eql(u8, h.value, "Bearer t");
+                };
+                if (bearer) break :blk request.respond("{}", .{ .extra_headers = &.{.{ .name = "docker-content-digest", .value = "sha256:00" }} });
+                var challenge: [128]u8 = undefined;
+                break :blk request.respond("", .{ .status = .unauthorized, .extra_headers = &.{.{
+                    .name = "www-authenticate",
+                    .value = std.fmt.bufPrint(&challenge, "Bearer realm=\"http://127.0.0.1:{d}/token\",service=\"s\"", .{port}) catch unreachable,
+                }} });
+            } else if (std.mem.eql(u8, target, "/v2/x/blobs/away")) blk: {
+                var location: [64]u8 = undefined;
+                break :blk request.respond("", .{ .status = .temporary_redirect, .extra_headers = &.{.{
+                    .name = "location",
+                    .value = std.fmt.bufPrint(&location, "http://localhost:{d}/headers", .{port}) catch unreachable,
+                }} });
+            } else if (std.mem.eql(u8, target, "/v2/x/blobs/same"))
+                request.respond("", .{ .status = .temporary_redirect, .extra_headers = &.{.{ .name = "location", .value = "/headers" }} })
             else if (std.mem.eql(u8, target, "/notmodified"))
                 request.respond("", .{ .status = .not_modified, .transfer_encoding = .none })
+            else if (std.mem.eql(u8, target, "/dropped"))
+                request.respond("dropped", .{})
             else if (std.mem.eql(u8, target, "/headers")) blk: {
                 var out: [2048]u8 = undefined;
                 var ow: Io.Writer = .fixed(&out);
@@ -881,7 +986,9 @@ const Upstream = struct {
                 break :blk request.respond(ow.buffered(), .{});
             } else request.respond("", .{ .status = .not_found });
             ok catch return;
-            if (std.mem.eql(u8, target, "/notmodified")) return;
+            // /notmodified and /dropped: the connection closed after the answer (/dropped without
+            // saying so, as a server does to a kept connection that stays idle).
+            if (std.mem.eql(u8, target, "/notmodified") or std.mem.eql(u8, target, "/dropped")) return;
         }
     }
 };
@@ -1001,6 +1108,15 @@ test "end to end: CORS headers, ranges, HEAD, redirects, preflight, tokens and r
     try testing.expectEqual(200, got.status);
     try testing.expectEqualStrings(Upstream.file, got.bodyText());
 
+    // A kept connection the server closed: the next request on it is sent again on a new one.
+    for (0..3) |_| {
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/dropped", .{base}), "");
+        try testing.expectEqualStrings("dropped", got.bodyText());
+        io.sleep(.fromMilliseconds(20), .awake) catch {};
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/file", .{base}), "");
+        try testing.expectEqual(200, got.status);
+    }
+
     // 304 passes through without a body.
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/notmodified", .{base}), "If-None-Match: \"v1\"\r\n");
     try testing.expectEqual(304, got.status);
@@ -1027,6 +1143,7 @@ test "end to end: CORS headers, ranges, HEAD, redirects, preflight, tokens and r
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/file", .{up_port}), "");
     try testing.expectEqual(401, got.status);
     try testing.expectEqualStrings("*", got.header("access-control-allow-origin").?);
+    try testing.expectEqualStrings("1", got.header("x-cors-proxy-error").?);
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/wrong-token-0123456789/http://127.0.0.1:{d}/file", .{up_port}), "");
     try testing.expectEqual(401, got.status);
     got = try ask(io, port, "POST", try std.fmt.bufPrint(&t, "{s}/file", .{base}), "Content-Length: 0\r\n");
@@ -1042,8 +1159,64 @@ test "end to end: CORS headers, ranges, HEAD, redirects, preflight, tokens and r
     try testing.expectEqual(403, got.status);
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/nothing", .{base}), "");
     try testing.expectEqual(404, got.status);
+    try testing.expectEqual(null, got.header("x-cors-proxy-error"));
     got = try ask(io, port, "GET", "/healthz", "");
     try testing.expectEqual(200, got.status);
+
+    // Without --registry, a registry's challenge isn't passed back, nor Authorization on.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "{s}/v2/x/manifests/latest", .{base}), "Authorization: Bearer t\r\n");
+    try testing.expectEqual(401, got.status);
+    try testing.expectEqual(null, got.header("www-authenticate"));
+    try testing.expect(std.mem.indexOf(u8, got.header("access-control-expose-headers").?, "WWW-Authenticate") == null);
+}
+
+test "--registry: Authorization to the URL asked for only, the challenge passed back" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+
+    var port_rule: [16]u8 = undefined;
+    var proxy: Proxy = try .init(testing.allocator, io, .{
+        .policy = .{ .allow = &.{ try .parse("127.0.0.1"), try .parse("::1"), try .parse(try std.fmt.bufPrint(&port_rule, "port:{d}", .{up_port})) } },
+        .registry = true,
+    });
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+    var t: [512]u8 = undefined;
+
+    // The challenge (and that the page may read it), then the manifest with the token.
+    var got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/v2/x/manifests/latest", .{up_port}), "Origin: http://page.test\r\n");
+    try testing.expectEqual(401, got.status);
+    try testing.expect(std.mem.startsWith(u8, got.header("www-authenticate").?, "Bearer realm=\"http://127.0.0.1:"));
+    try testing.expect(std.mem.indexOf(u8, got.header("access-control-expose-headers").?, "WWW-Authenticate") != null);
+    try testing.expectEqual(null, got.header("x-cors-proxy-error"));
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/v2/x/manifests/latest", .{up_port}), "Authorization: Bearer t\r\n");
+    try testing.expectEqual(200, got.status);
+    try testing.expectEqualStrings("sha256:00", got.header("docker-content-digest").?);
+
+    // The URL asked for gets it (the token endpoint: the credentials).
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/headers", .{up_port}), "Authorization: Basic dTpw\r\nCookie: c=1\r\n");
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "authorization: Basic dTpw") != null);
+    try testing.expect(std.ascii.indexOfIgnoreCase(got.bodyText(), "cookie") == null);
+    // A redirect to another host (a blob's CDN) drops it; one to the same host keeps it.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/v2/x/blobs/away", .{up_port}), "Authorization: Bearer t\r\n");
+    try testing.expectEqual(200, got.status);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "host: localhost:") != null);
+    try testing.expect(std.ascii.indexOfIgnoreCase(got.bodyText(), "authorization") == null);
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/v2/x/blobs/same", .{up_port}), "Authorization: Bearer t\r\n");
+    try testing.expectEqual(200, got.status);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "authorization: Bearer t") != null);
 }
 
 test "--origin: other pages are refused" {
