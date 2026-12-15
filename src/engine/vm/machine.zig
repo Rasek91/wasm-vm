@@ -193,6 +193,11 @@ pub const Bus = struct {
     log: ?*PageLog = null,
     /// Held for every device access (and by everything else that changes device state).
     lock: smp.Lock = .{},
+    /// Check mode's vCPU, while it interprets a block (`Machine.exact`): an access that isn't
+    /// RAM is not made; it sets `deferred` and fails like a bus error instead, and the block
+    /// stops before that instruction, which then runs on its own (ir/interp.zig).
+    defer_devices: bool = false,
+    deferred: bool = false,
 
     /// Reads `size` bytes (little-endian) for vCPU `cpu`, or null if nothing is mapped there.
     pub fn read(bus: *Bus, addr: u64, size: ir.Size, cpu: u32) ?u64 {
@@ -202,6 +207,10 @@ pub const Bus = struct {
             .b32 => std.mem.readInt(u32, p[0..4], .little),
             .b64 => std.mem.readInt(u64, p[0..8], .little),
         };
+        if (bus.defer_devices) {
+            bus.deferred = true;
+            return null;
+        }
         const dev = bus.device(addr, size) orelse return null;
         bus.lock.acquire();
         defer bus.lock.release();
@@ -219,6 +228,10 @@ pub const Bus = struct {
             }
             bus.noteWrite(addr, size.bytes());
             return true;
+        }
+        if (bus.defer_devices) {
+            bus.deferred = true;
+            return false;
         }
         const dev = bus.device(addr, size) orelse return false;
         bus.lock.acquire();
@@ -404,6 +417,13 @@ pub const Machine = struct {
     /// Check mode: the counters ignore the host's clock and follow the instruction counts
     /// (dev/timer.zig `syncVirtual`), on both machines.
     virtual_time: bool,
+    /// Check mode's vCPU: everything from outside the instruction stream reaches the guest at
+    /// an instruction count that doesn't depend on the block cache, the JIT or its regions, so
+    /// a run is the same with any of them (`run` and `dispatch` say how).
+    exact: bool,
+    /// With `exact`: the most instructions in any JIT region compiled so far (jit/module.zig),
+    /// so the most JIT code runs between two looks at `State.limit` (`regionLimit`).
+    region_insns: u64,
     /// The highest counter value any vCPU has read (`readCounter`), under its lock (wasm32
     /// has no 64-bit atomics in Zig).
     counter_floor: u64,
@@ -452,6 +472,8 @@ pub const Machine = struct {
         m.psci = false;
         m.pair_lock = .{};
         m.virtual_time = false;
+        m.exact = false;
+        m.region_insns = 0;
         m.counter_floor = 0;
         m.counter_lock = .{};
         m.trace = null;
@@ -910,7 +932,8 @@ pub const Machine = struct {
     }
 
     /// Runs `cpu` for about `budget` guest instructions (whole blocks, so it may overshoot by
-    /// less than one block, or one JIT region).
+    /// less than one block, or one JIT region). With `exact`, for exactly `budget` instructions
+    /// unless it stops before.
     pub fn run(m: *Machine, cpu: Vcpu, budget: u64) Stop {
         const end = cpu.state.insns +| budget;
         while (cpu.state.insns < end) {
@@ -927,16 +950,33 @@ pub const Machine = struct {
         const s = cpu.state;
         if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |stop| return stop;
         m.poll(cpu);
-        m.setLimit(cpu, @min(end, s.timer.deadline));
         const pc = s.pc;
         const insns = s.insns;
-        const stop = m.dispatch(cpu, end);
+        // (Two instances, so the usual one has no test of `exact` in it.)
+        const stop = if (m.exact) m.dispatch(cpu, end, true) else m.dispatch(cpu, end, false);
         if (stop == null and s.pc == pc and s.insns == insns) return .{ .exception_loop = pc };
         return stop;
     }
 
-    fn dispatch(m: *Machine, cpu: Vcpu, end: u64) ?Stop {
+    /// Where JIT regions leave for the instruction count `limit`. With `exact` so far before it
+    /// that they can't run past it: a region runs each of its blocks at most once between two
+    /// back edges (jit/emit.zig), and a link to the next region looks at the limit too, so JIT
+    /// code runs at most `region_insns` instructions past a look. The interpreter runs the rest.
+    fn regionLimit(m: *const Machine, comptime exact: bool, limit: u64) u64 {
+        return if (exact) limit -| m.region_insns else limit;
+    }
+
+    /// With `exact`, a step ends exactly at `end` and at the next timer deadline: those are
+    /// where things from outside reach the guest (the host's replies and inputs between
+    /// slices, timer interrupts), so they must not depend on how far a JIT region or a block
+    /// happened to run past them. JIT regions run only while they can't reach the limit
+    /// (`regionLimit`), whole interpreted blocks only while they end at it or before, and single
+    /// instructions do the rest. An interpreted block also stops before an access that isn't
+    /// RAM, which runs on its own as with JIT code (a slow exit), so an interrupt that access
+    /// raises is taken right after it either way.
+    fn dispatch(m: *Machine, cpu: Vcpu, end: u64, comptime exact: bool) ?Stop {
         const s = cpu.state;
+        m.setLimit(cpu, m.regionLimit(exact, @min(end, s.timer.deadline)));
         var pc = s.pc;
         if (s.il != 0) {
             exception.takeSync(s, .illegal_state, 0, pc);
@@ -957,9 +997,11 @@ pub const Machine = struct {
         var chained = false;
         while (true) {
             const e = found.entry;
-            if (cpu.jit) |jit| {
+            const limit = @min(end, s.timer.deadline);
+            if (exact and s.insns + e.block.insns > limit) return m.single(cpu);
+            if (cpu.jit) |jit| if (!exact or s.insns < m.regionLimit(exact, limit)) {
                 // (`step` set the limit for the first block.)
-                if (chained and e.region != 0) m.setLimit(cpu, @min(end, s.timer.deadline));
+                if (chained and e.region != 0) m.setLimit(cpu, m.regionLimit(exact, limit));
                 if (m.regionCall(cpu, pc, found)) |first| {
                     var call = first;
                     while (true) {
@@ -984,7 +1026,7 @@ pub const Machine = struct {
                         call = m.regionCall(cpu, s.pc, next) orelse return null;
                     }
                 }
-            }
+            };
             // The interpreted block, and then on to the next block without a new `step` while
             // `step` would find nothing to do before it: the block ended with a branch (no
             // exception, no instruction for the engine, so the context and the ASID are the
@@ -993,10 +1035,10 @@ pub const Machine = struct {
             // interrupt is deliverable.
             const after = s.insns + e.block.insns;
             const generation = cpu.cache.generation;
-            if (m.interpret(cpu, e, pc)) |stop| return stop;
+            if (m.interpret(cpu, e, pc, exact)) |stop| return stop;
             if (s.insns != after or generation != cpu.cache.generation) return null;
             if (e.block.exit == .system or e.block.exit == .undefined) return null;
-            if (s.insns >= @min(end, s.timer.deadline) or m.eventsPending(cpu)) return null;
+            if (s.insns >= limit or m.eventsPending(cpu)) return null;
             if (exception.pendingInterrupt(s) != null) return null;
             found = m.successor(cpu, e) orelse return null;
             pc = s.pc;
@@ -1023,12 +1065,21 @@ pub const Machine = struct {
     }
 
     /// Interprets block `e` at `pc` (and counts it for the JIT).
-    fn interpret(m: *Machine, cpu: Vcpu, e: *BlockCache.Entry, pc: u64) ?Stop {
+    fn interpret(m: *Machine, cpu: Vcpu, e: *BlockCache.Entry, pc: u64, comptime exact: bool) ?Stop {
         const s = cpu.state;
 
         s.insns += e.block.insns;
         const generation = cpu.cache.generation;
+        if (exact) m.bus.defer_devices = true;
         const stop = interp.exec(&e.block, m, cpu);
+        if (exact) m.bus.defer_devices = false;
+        if (exact and m.bus.deferred) {
+            // (`exact`) It stopped before an access that isn't RAM: that instruction alone, as
+            // after JIT code's slow exit.
+            m.bus.deferred = false;
+            if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
+            return m.single(cpu);
+        }
         const self_loop = e.block.isSelfLoop();
         // The block may have written code (its own blocks of it go now) or been kicked.
         if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
@@ -1161,7 +1212,8 @@ pub const Machine = struct {
         const s = cpu.state;
         const index = cpuIndexOf(s);
         const result = m.loadPa(cpu, va, size, unpriv, index);
-        if (m.trace) |t| if (result.pa) |pa| t.access(.{
+        // (Not one that wasn't made: `Bus.defer_devices`.)
+        if (m.trace) |t| if (result.pa) |pa| if (!m.bus.deferred) t.access(.{
             .kind = .load,
             .size = size.bytes(),
             .el = if (unpriv) 0 else s.el,
@@ -1207,7 +1259,8 @@ pub const Machine = struct {
     pub fn store(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, value: u64, unpriv: bool) Access {
         const s = cpu.state;
         const result = m.storePa(cpu, va, size, value, unpriv, cpuIndexOf(s));
-        if (m.trace) |t| if (result.pa) |pa| t.access(.{
+        // (Not one that wasn't made: `Bus.defer_devices`.)
+        if (m.trace) |t| if (result.pa) |pa| if (!m.bus.deferred) t.access(.{
             .kind = .store,
             .size = size.bytes(),
             .el = if (unpriv) 0 else s.el,
@@ -1673,6 +1726,39 @@ test "run stops at the budget, at bus errors and at exception loops" {
     // Falling off the end of RAM.
     t.state.pc = ram_base + 4096;
     try std.testing.expectEqual(Stop{ .bus_error = .{ .pc = ram_base + 4096, .addr = ram_base + 4096 } }, t.run(10));
+}
+
+test "exact: runs stop exactly at the budget, and blocks before device accesses" {
+    const t = try TestMachine.create(std.testing.allocator, 4096);
+    defer t.destroy(std.testing.allocator);
+    t.machine.exact = true;
+    // 0: add x0, x0, #1; str w1, [x2]; add x3, x3, #1; b 0
+    for ([_]u32{ 0x91000400, 0xb9000041, 0x91000463, 0x17fffffd }, 0..) |insn, i| {
+        std.mem.writeInt(u32, t.ram[4 * i ..][0..4], insn, .little);
+    }
+    t.state.regs[1] = 'x';
+    t.state.regs[2] = pl011_base;
+    // The block stops before the store to the PL011, which runs on its own: the budget of 2 ends
+    // right after it, not at the end of the block.
+    try std.testing.expectEqual(Stop.budget, t.run(2));
+    try std.testing.expectEqual(2, t.state.insns);
+    try std.testing.expectEqual(ram_base + 8, t.state.pc);
+    try std.testing.expectEqual(0, t.state.regs[3]);
+    try std.testing.expectEqualStrings("x", t.out.buffered());
+    // A budget that ends inside a block: exactly there.
+    try std.testing.expectEqual(Stop.budget, t.run(7));
+    try std.testing.expectEqual(9, t.state.insns);
+    try std.testing.expectEqual(ram_base + 4, t.state.pc);
+    try std.testing.expectEqual(3, t.state.regs[0]);
+    try std.testing.expectEqualStrings("xx", t.out.buffered());
+
+    // Without it, whole blocks.
+    t.machine.exact = false;
+    t.cache.reset();
+    t.state = .{ .pc = ram_base };
+    t.state.regs[2] = pl011_base;
+    try std.testing.expectEqual(Stop.budget, t.run(2));
+    try std.testing.expectEqual(4, t.state.insns);
 }
 
 test "interpreted blocks go on to their successors in the jump cache slots they had" {

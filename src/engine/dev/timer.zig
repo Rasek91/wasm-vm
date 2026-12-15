@@ -8,7 +8,9 @@
 //! vCPU runs, the counter is a pure function of its state, which keeps check mode's reference
 //! interpreter in step; it never goes backwards; and the instruction count at which a timer
 //! fires is known in advance (`deadline`), so the run loop and JIT regions stop right there.
-//! Check mode doesn't follow the host's clock at all (`syncVirtual`), so its runs replay.
+//! Check mode doesn't follow the host's clock at all (`syncVirtual`), so its runs replay: there
+//! the counter is a function of the instruction count alone (and of the WFIs that skipped ahead),
+//! not of where the run slices ended.
 //!
 //! The registers live in `State.timer`: every vCPU has its own timers. MRS and MSR of them go
 //! through the engine (`Exit.system`, cpu/sysreg.zig), which calls `read`, `write` and then
@@ -110,16 +112,15 @@ pub fn advance(s: *State, to: u64) void {
 
 /// Check mode's clock (vm/check.zig), instead of `sync`: the counter follows the instruction
 /// count alone, at the rate it has (the initial one after a reset), and after a WFI it skips
-/// ahead to the next timer, as if the vCPU had slept until then. So the counter, and with it
-/// every timer interrupt, is a function of the instructions run, whatever the host's clock
-/// does, and a check run replays exactly.
+/// ahead to the next timer, as if the vCPU had slept until then. The base stays where it was
+/// (only a WFI moves it, by whole ticks), so the counter is the same function of the
+/// instruction count however the run was cut into slices: no rounding at the slices' ends,
+/// which depend on the JIT. So the counter, and with it every timer interrupt, is a function of
+/// the instructions run, whatever the host's clock does, and a check run replays exactly.
 pub fn syncVirtual(s: *State) void {
     const t = &s.timer;
-    var now = count(s);
-    if (t.idled != 0) now +%= ticksToNext(s) orelse 0;
-    t.base = now;
-    t.base_insns = s.insns;
-    t.host = now;
+    if (t.idled != 0) t.base +%= ticksToNext(s) orelse 0;
+    t.host = count(s);
     t.host_insns = s.insns;
     t.synced = 1;
     t.idled = 0;
@@ -155,12 +156,17 @@ pub fn ticksToNext(s: *const State) ?u64 {
     return next;
 }
 
-/// The instruction count at which the next timer fires (see `Timer.deadline`).
+/// The instruction count at which the next timer fires (see `Timer.deadline`): the first one at
+/// which the counter has reached its CVAL. A function of the timers and the counter's base, not
+/// of the instruction count it is computed at.
 pub fn deadline(s: *const State) u64 {
     const d = ticksToNext(s) orelse return std.math.maxInt(u64);
-    // Rounded up, so the counter has reached CVAL there.
-    const insns = std.math.divCeil(u128, @as(u128, d) << 32, s.timer.rate) catch unreachable;
-    return std.math.add(u64, s.insns, std.math.cast(u64, insns) orelse return std.math.maxInt(u64)) catch
+    const t = &s.timer;
+    // `count` is base + floor((insns - base_insns) * rate / 2^32): rounded up, so the counter
+    // has reached base + (count - base) + d there.
+    const target = @as(u128, count(s) - t.base) + d;
+    const insns = std.math.divCeil(u128, target << 32, t.rate) catch unreachable;
+    return std.math.add(u64, t.base_insns, std.math.cast(u64, insns) orelse return std.math.maxInt(u64)) catch
         std.math.maxInt(u64);
 }
 

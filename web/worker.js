@@ -33,6 +33,8 @@
 // the engine refuses to run before that, `host`). Inputs from outside (terminal input, the Wisp
 // server's messages, the display's input events) reach the guest only at the start of a slice
 // and are logged with its instruction count, or come from a recorded log instead (replay.js).
+// A slice runs exactly BUDGET instructions (unless the vCPU stops before), so its start doesn't
+// depend on the JIT (engine/vm/machine.zig `exact`).
 // The PL011 output carries the instruction count of the slice it came from. A snapshot waits until
 // the host owes the guest nothing, and keeps the disks' writes (in memory here): a run resumed
 // from it goes on in lockstep.
