@@ -29,15 +29,21 @@
 //                    included, with the same seed, image and shared files. Inputs from outside
 //                    (typing, the Wisp server's messages, the display's input events) reach the
 //                    guest at the start of a slice and are logged with its instruction count:
-//                    window.vmInputLog() is the log (JSON-able), for ?replay=. window.vmInsnsAt(i)
-//                    gives the instruction count at which output character i was printed.
+//                    window.vmInputLog() is the log (JSON-able), for ?replay=; the "Save log" button
+//                    saves it as a file. window.vmInsnsAt(i) gives the instruction count at which
+//                    output character i was printed. The instruction counts don't depend on the
+//                    block cache or the JIT (engine/vm/machine.zig `exact`): the same run with
+//                    ?jit=0, another ?threshold= or another build of the engine is the same.
 //   ?replay=<url>    check mode: the inputs from outside come from this input log (a recorded run's
 //                    window.vmInputLog(), see replay.js) at its instruction counts, and the live
 //                    ones are dropped (no Wisp connection is made), so the run replays the recorded
 //                    one exactly, network traffic included. The page needs the same image, seed,
 //                    ?rtc, shared files and devices (#wisp or #net, #share, #display) as the
 //                    recorded run. With #net=fetch the log also has the CA the recording put into
-//                    the initramfs, and the replay uses it (no fetch network is started).
+//                    the initramfs, and the replay uses it (no fetch network is started). The log
+//                    has the recorded output too: the replay compares its own with it as it goes,
+//                    and stops at the first difference, saying where it is (window.vmReplay).
+//                    ?replay=opfs:<name> is a log the "Replay log" button stored (replay.js).
 //   ?seed=<n>        the RNG seed the kernel gets (default: random; 0 in check mode, so it replays)
 //   ?rtc=<s>|now     the real-time clock's time at boot in seconds since 1970, to the millisecond
 //                    (default: now; in check mode 1767225600, 2026-01-01, so it replays)
@@ -145,7 +151,7 @@ import { FetchNet } from './fetchnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions } from './display.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
-import { decodeLog, encodeLog } from './replay.js';
+import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -207,7 +213,12 @@ function duration(ms) {
   return m > 0 ? `${m} min ${s % 60} s` : `${s} s`;
 }
 
-function status(text, error = false) {
+// The status line; a message with `holdMs` stays that long unless an error comes (the running
+// progress doesn't replace it).
+let heldUntil = 0;
+function status(text, error = false, holdMs = 0) {
+  if (!error && !holdMs && performance.now() < heldUntil) return;
+  heldUntil = holdMs ? performance.now() + holdMs : 0;
   statusLine.textContent = `${build} · ${text}`;
   statusLine.classList.toggle('error', error);
 }
@@ -279,16 +290,27 @@ async function main() {
   if (catchUp && check) throw new Error('?catchup=1 doesn\'t apply in check mode: its clock follows the instructions');
   // The input log to replay, and the snapshot its run resumed (null: a run from boot).
   let replay = null;
+  let replayOutput = null; // the recorded output, compared with this run's (replay.js)
   let replayResumed = null;
   let replayCa = null;
   let replayOci = null;
   if (params.has('replay')) {
     if (!check) throw new Error('?replay= needs check mode (?check=1)');
     const url = params.get('replay');
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`?replay=${url}: ${response.status} ${response.statusText}`);
-    const log = await response.json();
-    replay = decodeLog(log);
+    let log;
+    if (url.startsWith('opfs:')) {
+      log = await loadStoredLog(url.slice(5));
+    } else {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`?replay=${url}: ${response.status} ${response.statusText}`);
+      log = await response.json();
+    }
+    try {
+      replay = decodeLog(log);
+    } catch (e) {
+      throw new Error(`?replay=${url}: ${e.message}`);
+    }
+    replayOutput = new OutputCompare(log);
     replayResumed = log.resumed ?? null;
     replayCa = log.fetchCa ?? null;
     replayOci = log.oci ?? null;
@@ -403,7 +425,9 @@ async function main() {
   addEventListener('drop', (e) => {
     e.preventDefault();
     const file = e.dataTransfer?.files?.[0];
-    if (file) importAndResume(file, file.name);
+    // (An input log goes where "Replay log" takes it.)
+    if (file && /\.json$/i.test(file.name)) replayFile(file);
+    else if (file) importAndResume(file, file.name);
   });
   const picker = document.getElementById('import-file');
   document.getElementById('import').onclick = () => picker.click();
@@ -447,9 +471,7 @@ async function main() {
   if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
   if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
   if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
-  // A log replays the way its run started: from boot, or from the snapshot it resumed. (Not the
-  // log of the run that took the snapshot: a resumed run's JIT starts afresh, so its slices, where
-  // the inputs reach the guest, end at other instructions.)
+  // A log replays the way its run started: from boot, or from the snapshot it resumed.
   if (replay && replayResumed !== (snapshot?.id ?? null)) {
     throw new Error(replayResumed ? `the input log is of a run resumed from snapshot ${replayResumed}: it replays with ?resume=${replayResumed}` :
       'the input log is of a run from boot: it replays without ?resume=');
@@ -532,11 +554,21 @@ async function main() {
     uartPending.set(at, { bytes, insns });
     for (let next; (next = uartPending.get(uartAt)); uartAt += next.bytes.length) {
       uartPending.delete(uartAt);
+      const from = output.length;
       output += decoder.decode(next.bytes, { stream: true });
       term.write(next.bytes);
       if (check) {
         marks.ends.push(output.length);
         marks.insns.push(next.insns);
+      }
+      if (replayOutput && !finishing && replayOutput.add(output, from, next.insns)) {
+        // Not the recorded run any more: stop here, where it shows.
+        const message = `replay: ${describeDiff(replayOutput.diff)}`;
+        status(message, true);
+        live();
+        finishing = true;
+        finish({ error: message, replayDiff: replayOutput.diff });
+        return;
       }
     }
   };
@@ -553,12 +585,16 @@ async function main() {
   const inputLog = [];
   let inputs = null;
   window.vmInputLog = () => encodeLog(inputLog, { ...(fetchCa ? { fetchCa } : {}), ...(pulled ? { oci: { name: pulled.name, digest: pulled.digest } } : {}),
-    ...(snapshot ? { resumed: snapshot.id } : {}) });
+    ...(snapshot ? { resumed: snapshot.id } : {}), output, outputAt: marks.ends.map((end, i) => [end, marks.insns[i]]) });
+  // How the replay compares with the recording (replay.js OutputCompare).
+  const replayState = () => replayOutput && { recorded: replayOutput.recorded?.length ?? null, compared: replayOutput.checked,
+    complete: replayOutput.complete, diff: replayOutput.diff };
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
       mips: totalMips(cpus), cpus, disk, net, share: shared, display: display && { ...display.stats(), engine: displayEngine },
-      warnings, inputs: check ? { logged: inputLog.length, ...inputs } : null };
+      warnings, inputs: check ? { logged: inputLog.length, ...inputs } : null, replay: replayState() };
+    window.vmReplay = replayState();
   };
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
@@ -711,6 +747,24 @@ async function main() {
     }
     panel.append(table);
   };
+  // "Save log": the input log (with the output so far) as a file, for "Replay log".
+  if (check) {
+    const save = document.getElementById('save-log');
+    save.hidden = false;
+    save.onclick = () => {
+      const log = window.vmInputLog();
+      const blob = new Blob([JSON.stringify(log)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `wasm-vm-input-log-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+      status(`saved the input log: ${a.download}, ${log.entries.length} inputs, ${output.length.toLocaleString()} characters of output, ` +
+        `${mb(blob.size)} MB`, false, 10_000);
+    };
+  }
   document.getElementById('snaps').onclick = () => {
     panel.hidden = !panel.hidden;
     if (!panel.hidden) showSnapshots();
@@ -729,6 +783,11 @@ async function main() {
   const flush = () => workers[0]?.postMessage({ type: 'flush' });
   addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
+  const replayStatus = () => {
+    if (!replayOutput || replayOutput.recorded === null) return '';
+    return replayOutput.complete ? `, the recorded output (${replayOutput.recorded.length.toLocaleString()} characters) all the same` :
+      `, the output the same so far (${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)`;
+  };
   const netStatus = () => {
     if (!net) return '';
     if (replay) return ' · net: from the input log';
@@ -861,7 +920,7 @@ async function main() {
           netStatus() +
           (shared ? ` · share ${share.name}: ${(shared.readBytes / 1e6).toFixed(1)} MB read, ${(shared.writtenBytes / 1e6).toFixed(1)} MB written` : '') +
           (display ? ` · display ${display.enabled ? `${display.size.width}x${display.size.height}, ${display.counters.fps} fps` : 'off'}` : '') +
-          (inputs?.replaying ? ` · replaying, ${inputs.left} inputs left` : ''));
+          (inputs?.replaying ? ` · replaying, ${inputs.left} inputs left${replayStatus()}` : ''));
         break;
       }
       case 'stopped': {
@@ -886,10 +945,15 @@ async function main() {
           report: data.report, exception: data.exception });
         break;
       }
-      case 'error':
-        status(`vCPU ${data.cpu}: ${data.message}`, true);
-        finish({ error: data.message });
+      case 'error': {
+        // A replay that went wrong: how far its output was the same.
+        const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
+          ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
+        status(`vCPU ${data.cpu}: ${data.message}${same}`, true);
+        live();
+        finish({ error: `${data.message}${same}` });
         break;
+      }
     }
   };
   const spawn = (cpu) => {
@@ -989,6 +1053,26 @@ document.getElementById('storage-button').onclick = () => {
   storagePanel.hidden = !storagePanel.hidden;
   if (!storagePanel.hidden) showStorage();
 };
+
+// "Replay log": a saved input log, stored in OPFS (replay.js storeLog), replayed by this page again
+// in check mode (?replay=opfs:<name>), from the snapshot its run resumed if it did.
+const logPicker = document.getElementById('log-file');
+document.getElementById('load-log').onclick = () => logPicker.click();
+logPicker.onchange = () => logPicker.files[0] && replayFile(logPicker.files[0]);
+async function replayFile(file) {
+  try {
+    const { name, log } = await storeLog(await file.text());
+    const search = new URLSearchParams(location.search);
+    search.set('check', '1');
+    search.set('replay', `opfs:${name}`);
+    search.delete('import');
+    if (log.resumed) search.set('resume', log.resumed);
+    else search.delete('resume');
+    location.assign(`${location.pathname}?${search}${location.hash}`);
+  } catch (e) {
+    status(`replay log ${file.name}: ${e instanceof SyntaxError ? 'not JSON' : e.message}`, true, 30_000);
+  }
+}
 
 // "Reset disk": the page again with #reset (and without ?resume=).
 document.getElementById('reset').onclick = () => {
