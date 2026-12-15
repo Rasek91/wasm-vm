@@ -30,6 +30,13 @@
 // challenge) or on every request to the registry (a Basic challenge). Never written to OPFS,
 // never in a message or the progress (ocipull.wasm only knows that there are some). fetch() drops
 // the Authorization header on a redirect to another origin (blobs from a CDN).
+//
+// Through a CORS proxy (#oci=...&proxy=, `wasm-vm cors-proxy --registry`): every registry and
+// token-endpoint URL (of proxyhosts' hosts, if listed) is fetched as <prefix><url>; the module
+// only ever sees the real URLs (so its checks of where credentials may go are of the real token
+// endpoint), the proxy follows the blobs' redirects (and drops Authorization on one to another
+// host, as the browser does). Credentials never go to a proxy over plain http but on this machine.
+import { isLocal, proxied } from './fetchnet.js';
 import { opfsDirectory, opfsRemove } from './opfs.js';
 
 const ROOT = 'wasm-vm/oci';
@@ -201,8 +208,8 @@ function basic({ user, secret }) {
 let answered = null;
 
 class Puller {
-  constructor({ ref, max, refresh, pin, auth, ask }, progress) {
-    Object.assign(this, { ref, max, refresh, pin, progress });
+  constructor({ ref, max, refresh, pin, auth, ask, proxy = null }, progress) {
+    Object.assign(this, { ref, max, refresh, pin, proxy, progress });
     // (A closure, not a property: nothing that dumps the object shows it.)
     let credentials = auth ? basic(auth) : null;
     this.credentials = () => credentials;
@@ -272,6 +279,10 @@ class Puller {
       if (response.status === 401 && tries === 0) {
         const challenge = response.headers.get('www-authenticate');
         if (!challenge) {
+          if (proxied(this.proxy, url)) {
+            throw new Error(`${this.name}: authentication required (HTTP 401 for ${what}), and the CORS proxy (#proxy=${this.proxy.host}) ` +
+              'doesn\'t pass the registry\'s challenge on: run wasm-vm cors-proxy with --registry');
+          }
           throw new Error(`${this.name}: authentication required (HTTP 401 for ${what}), and the registry doesn't let the page read ` +
             'its challenge (WWW-Authenticate isn\'t in Access-Control-Expose-Headers)');
         }
@@ -309,6 +320,8 @@ class Puller {
 
   async send(url, { headers }) {
     this.counters.requests++;
+    const via = this.proxy ? proxied(this.proxy, url) : null;
+    if (via) return this.sendProxied(url, via, headers);
     try {
       return await fetch(url, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
     } catch (e) {
@@ -317,6 +330,28 @@ class Puller {
         'Access-Control-Allow-Origin for this page), or it can\'t be reached. The page can only pull from registries that send CORS ' +
         'headers: build the image with wasm-vm image --oci on the host and boot it with ?image=, or pull through a CORS proxy');
     }
+  }
+
+  // `url` fetched as `via`, through the CORS proxy: its own refusals (X-Cors-Proxy-Error: a
+  // wrong token, a destination its policy refuses, an upstream it can't reach) said as such.
+  async sendProxied(url, via, headers) {
+    const proxyUrl = new URL(this.proxy.prefix);
+    if (headers.Authorization && this.credentials() && proxyUrl.protocol === 'http:' && !isLocal(proxyUrl.hostname)) {
+      throw new Error(`${this.name}: the credentials of &auth= don't go to a CORS proxy over plain http (#proxy=${this.proxy.host}), ` +
+        'except one on this machine: use an https:// proxy');
+    }
+    let response;
+    try {
+      response = await fetch(via, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
+    } catch (e) {
+      throw new Error(`${this.name}: the browser can't fetch ${url} through the CORS proxy (#proxy=${this.proxy.host}): ${e.message}. ` +
+        'The proxy may not be running, or not allow this page (wasm-vm cors-proxy --origin), or not be reachable');
+    }
+    if (response.headers.get('x-cors-proxy-error')) {
+      const text = (await response.text().catch(() => '')).trim();
+      throw new Error(`${this.name}: the CORS proxy (#proxy=${this.proxy.host}) refused ${url}: HTTP ${response.status}${text ? `: ${text}` : ''}`);
+    }
+    return response;
   }
 
   async bytes(url, what, accept, first = false) {

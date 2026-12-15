@@ -88,6 +88,9 @@
 //                    a replay boots that. &auth=: credentials for the registry (&auth=<user> or a
 //                    bare &auth: asked for when it wants some), taken out of the URL at once, kept in
 //                    memory for the pull only.
+//                    &proxy=<url prefix> (and &proxyhosts=, as for #net=fetch): the registry's
+//                    URLs through a CORS proxy (`wasm-vm cors-proxy --registry`) for registries that
+//                    send no CORS headers (Docker Hub, ghcr.io, ...); the reference names the real one.
 //   #display=1|<width>x<height>|auto
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
 //                    or the size of the page's display area), and a virtio-input keyboard, tablet and
@@ -317,7 +320,7 @@ async function main() {
     if (bare || !kernel) throw new Error('#oci= needs a kernel and an initramfs: the page\'s image (?image=, or the server\'s), or ?kernel= and ?initrd=');
     if (image?.boot === 'disk') throw new Error('#oci= boots on the kernel and initramfs of an image from wasm-vm image (--rootfs or --oci), not of a full disk image');
     if (!initrd) throw new Error('#oci= needs the initramfs of an image from wasm-vm image (its /init runs the container): ?image= or ?initrd=');
-    status(`oci: ${oci.ref}`);
+    status(`oci: ${oci.ref}${oci.proxy ? ` (through the CORS proxy ${oci.proxy.host})` : ''}`);
     const t0 = performance.now();
     pulled = await pullOci(oci, { pin: replayOci?.digest ?? null, onProgress: (text) => status(`oci: ${text}`), auth: ociAuth,
       ask: (name, user) => {
@@ -328,7 +331,7 @@ async function main() {
     container = pulled.cpio;
     // (Not removed from the Storage list of another tab while this page runs it.)
     holdImage(pulled.digest.slice(7));
-    window.vmOci = { name: pulled.name, digest: pulled.digest, cached: pulled.cached, requests: pulled.requests,
+    window.vmOci = { name: pulled.name, digest: pulled.digest, cached: pulled.cached, requests: pulled.requests, proxy: oci.proxy?.host ?? null,
       downloaded: pulled.downloaded, cachedBlobs: pulled.cachedBlobs, downloadedBlobs: pulled.downloadedBlobs, meta: pulled.meta,
       ms: Math.round(performance.now() - t0) };
     console.info(`oci: ${pulled.name} ${pulled.digest} ${pulled.cached ? 'from OPFS' : 'pulled and built'} in ${window.vmOci.ms} ms`);

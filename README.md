@@ -4,7 +4,8 @@ and compiled to WebAssembly. It boots arm64 Linux in a Chrome tab with several v
 each, on one shared memory), a JIT to wasm, virtio disks, a network through a Wisp server (or HTTP
 and HTTPS through the page's own fetch(), no server needed), a shared folder and a display, and
 keeps disk writes and snapshots in the browser (OPFS). The `wasm-vm` command line tool serves the
-page, builds disk images, and is the Wisp server and a CORS proxy for the fetch network.
+page, builds disk images, and is the Wisp server and a CORS proxy for the fetch network and the
+page's OCI pull.
 
 ## Build
 Needs [Zig](https://ziglang.org) 0.16.0; the tests also need node 22 or later, and `zig build e2e`
@@ -157,7 +158,8 @@ their modes, also those that you, their owner, may not read (busybox-suid's `/bi
 4111): `wasm-vm image` reads such a file through a moment of `u+r`, then gives it its mode back.
 
 Or boot an OCI (Docker) image. The CLI pulls it ahead of time (most registries don't let a page
-fetch from them, no CORS; for those that do, the page can pull by itself: `#oci=`, below):
+fetch from them, no CORS; for those that do, or through a CORS proxy, the page can pull by itself:
+`#oci=`, below):
 ```sh
 zig-out/bin/wasm-vm image --oci alpine:latest --kernel vmlinuz-virt \
     --modules modloop/modules/6.18.60-0-virt --out img/
@@ -182,7 +184,8 @@ zig-out/bin/wasm-vm serve --image img/
   or a string for `/bin/sh -c`), and words after `--` on the kernel command line
   (`?append=console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw -- ls -l /`) replace the Cmd at boot.
 
-Or let the page pull an OCI image itself, with no host tool, from a registry that allows CORS:
+Or let the page pull an OCI image itself, with no host tool, from a registry that allows CORS (or
+from any, Docker Hub and ghcr.io too, through `wasm-vm cors-proxy --registry`, below):
 `#oci=<ref>` in the URL boots it on the kernel and initramfs of the page's image (the site's demo,
 `?image=`, or `?kernel=` and `?initrd=` of an image from `wasm-vm image`):
 ```sh
@@ -249,7 +252,10 @@ zig-out/bin/wasm-vm serve --image img/
   of layers, compressed or unpacked: `&max=<MiB>` changes that, up to 65535; the limit keeps a
   pull from filling the disk by mistake), or the browser's storage for the page full (the page
   checks the room for the layers before it downloads them; the tars and the disk need about the
-  unpacked size again while it builds, the disk alone after: Storage frees space).
+  unpacked size again while it builds, the disk alone after: Storage frees space). Through a CORS
+  proxy: the proxy's own refusals with its reason (`the CORS proxy (#proxy=...) refused <url>: HTTP
+  403: ... is not allowed`, a wrong token, a page `--origin` doesn't list), a proxy that can't be
+  reached, or one without `--registry` (it doesn't pass the registry's challenge on).
 - Check mode: the pull is an input like the others. The image is a function of its manifest's
   digest (every blob is checked against its digest, and the build is deterministic), so the input
   log records the digest, and `?replay=` boots that one (from OPFS, or pulled again by digest if
@@ -261,6 +267,36 @@ zig-out/bin/wasm-vm serve --image img/
   wherever it redirects blobs to. `Authorization` in the allowed headers covers the credentials
   too: the token endpoint gets them in a request with a preflight, as the registry gets its token
   (no `Access-Control-Allow-Credentials` needed: the page sends no cookies).
+- Or through a CORS proxy, for the registries that send no CORS headers: `&proxy=<url prefix>`
+  fetches the registry's and its token endpoint's URLs as `<prefix><url>`, as `#net=fetch`'s
+  `proxy` does (`&proxyhosts=` limits it to some hosts, e.g.
+  `registry-1.docker.io,auth.docker.io`). The reference keeps naming the real registry, so the
+  image kept in OPFS, its digest and the check-mode input log are the same as without the proxy.
+  `wasm-vm cors-proxy --registry` is one to run yourself:
+  ```sh
+  zig-out/bin/wasm-vm cors-proxy --registry       # http://127.0.0.1:8082/
+  # http://localhost:8080/?image=/image/#oci=alpine&proxy=http://127.0.0.1:8082/
+  # https://rasek91.github.io/wasm-vm/#oci=ghcr.io/owner/name:tag&proxy=http://127.0.0.1:8082/
+  ```
+  `--registry` adds to the proxy (below, under the fetch network) what a registry needs: it passes
+  the page's `Authorization` header on (the registry's Bearer token; the credentials of `&auth=`,
+  which the page sends to the token endpoint only), to the URL asked for only: a redirect to
+  another host (a blob's CDN: Docker Hub's and ghcr.io's blobs come from one) drops it, as the
+  browser does. It passes `WWW-Authenticate` and `Docker-Content-Digest` back, readable by the
+  page, and follows the blobs' redirects itself (each one checked by its policy, as any
+  destination), so the CDN's CORS doesn't matter either. The challenge's realm stays as it is: the
+  page sends the token request through the proxy itself, after checking that credentials may go
+  to the real token URL. Its safety defaults are the same: 127.0.0.1 only (any other address
+  needs a token or an allow-list, e.g. `--allow registry-1.docker.io --allow auth.docker.io
+  --allow '*.docker.com' --allow-only` for Docker Hub: the blob CDNs' hosts too, since the
+  redirects to them are checked), no private, loopback or link-local destinations (a local
+  registry needs `--allow 127.0.0.1 --allow port:5000`), only `GET`, `HEAD` and the preflight.
+  What it sees: the images pulled through it (names, manifests, layers) and the tokens the
+  registry gives the page (anonymous ones for public images), and for a private image the
+  credentials of `&auth=` on the token request: use a proxy you run or trust for those. The page
+  sends credentials to a proxy over https, or over http only to one on this machine
+  (`localhost`, `127.0.0.1`, `[::1]`). It logs the method, host, port, status and size of each
+  request, never a URL's path or query, a header or a token.
 - Or a static registry: files on any static host that allows CORS (GitHub Pages does, with
   `Access-Control-Allow-Origin: *`), laid out as the registry API's paths,
   `<base>/v2/<name>/manifests/<tag or digest>` and `<base>/v2/<name>/blobs/<digest>`.
@@ -508,7 +544,8 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   preflight, follows redirects itself (up to 5), and streams the response back with
   `Access-Control-Allow-Origin` and the headers `apt` and `apk` read exposed (Content-Length,
   Content-Range, ETag, Last-Modified, ...). It passes on Range, If-Range, If-Modified-Since,
-  If-None-Match, Cache-Control and a few more, never cookies or credentials. Safe by default, so
+  If-None-Match, Cache-Control and a few more, never cookies or credentials (`Authorization` only
+  with `--registry`, for `#oci=`, above). Safe by default, so
   it's no open proxy:
   - It listens on 127.0.0.1 (`--addr`, `--port`). Any other address needs a token
     (`--token-file`, `--token-env`; the page then uses `proxy=http://<host>:8082/<token>/`) or an
@@ -746,10 +783,11 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   shared directory
 - `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
   it the guest has neither
-- `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]`: an
+- `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
   e.g. the site's `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and
-  initramfs of the image; `&auth=`: credentials for a private one (above)
+  initramfs of the image; `&auth=`: credentials for a private one; `&proxy=`: through a CORS proxy
+  (`wasm-vm cors-proxy --registry`) for the registries that send no CORS headers (above)
 - `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then, but in check mode,
   where it's the default and snapshots keep the writes; `?overlay=1` keeps them in OPFS)
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting; with

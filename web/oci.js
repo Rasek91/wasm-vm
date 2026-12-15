@@ -11,13 +11,18 @@
 // the tag again, though it was before), max=<MiB> (the most layer data to build, compressed and
 // unpacked; default 8192, the browser's storage for the page has to hold that and about as much
 // again while the disk is built), auth=<user>:<token> (credentials for the registry; auth=<user> or a bare
-// auth: the page asks for them when the registry wants some).
+// auth: the page asks for them when the registry wants some), proxy=<url prefix> and
+// proxyhosts=<hosts> (as the fetch network's, fetchnet.js: the registry's and its token
+// endpoint's URLs fetched as <prefix><url>, through a CORS proxy such as `wasm-vm cors-proxy
+// --registry`, which follows the blobs' redirects itself; the reference still names the real
+// registry, so what is kept in OPFS and the check-mode log are the same with or without it).
 //
 // The credentials: `takeAuth` takes them out of the URL before anything else reads it (the address
 // bar, the history entry, a reload and the URLs the page makes from its own, ?resume= or a
 // replay's, don't have them then), and they go to the pull's worker only, in memory, for that
 // pull: never into OPFS, the check-mode input log, the console or a message.
 
+import { isLocal, proxyOptions } from './fetchnet.js';
 import { opfsDirectory, opfsRemove } from './opfs.js';
 import { DISKS, diskId } from './snapshot.js';
 
@@ -30,11 +35,16 @@ export function ociOptions(params) {
   if (!(Number.isInteger(max) && max >= 0 && max < 65536)) throw new Error(`#max= must be MiB, under 65536, not ${params.get('max')}`);
   const shell = params.get('shell') === '1';
   if (shell && params.has('entrypoint')) throw new Error('#oci=...&shell=1 and &entrypoint= exclude each other');
+  const proxy = proxyOptions(params);
+  if (proxy && location.protocol === 'https:' && proxy.prefix.startsWith('http:') && !isLocal(new URL(proxy.prefix).hostname)) {
+    throw new Error(`#proxy=${proxy.prefix}: a page on https:// can't fetch from an http:// proxy (mixed content), except on localhost`);
+  }
   return {
     ref,
     max,
     refresh: params.get('pull') === '1',
     options: { cmd: params.get('cmd'), entrypoint: params.get('entrypoint'), shell },
+    proxy,
   };
 }
 
@@ -88,7 +98,7 @@ export function askAuth(name, user = '') {
 // `pin`: the digest to pull instead of the tag's (a replay's). `auth`: takeAuth's credentials;
 // `ask(name, user)`: asks for them (a promise of { user, secret } or null) if the registry wants
 // some and `auth` has no secret.
-export function pullOci({ ref, max, refresh, options }, { pin = null, onProgress = () => {}, auth = null, ask = null } = {}) {
+export function pullOci({ ref, max, refresh, options, proxy = null }, { pin = null, onProgress = () => {}, auth = null, ask = null } = {}) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./oci-worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
@@ -107,7 +117,7 @@ export function pullOci({ ref, max, refresh, options }, { pin = null, onProgress
       reject(new Error(`the OCI pull's worker: ${e.message}`));
     };
     const known = auth?.secret !== null && auth?.secret !== undefined ? auth : null;
-    worker.postMessage({ type: 'pull', ref, max, refresh, options, pin, auth: known, ask: !!auth && !known && !!ask });
+    worker.postMessage({ type: 'pull', ref, max, refresh, options, proxy, pin, auth: known, ask: !!auth && !known && !!ask });
   });
 }
 
