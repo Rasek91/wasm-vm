@@ -58,8 +58,9 @@ export function fetchOptions(params) {
 
 // #proxy=<url prefix>&proxyhosts=<host,*.domain,...>: fetch() these hosts' URLs (all without
 // proxyhosts) through a CORS proxy, as <prefix><url> (<prefix><encoded url> if the prefix ends in
-// "="), e.g. `wasm-vm cors-proxy`'s http://127.0.0.1:8082/. Null without #proxy=.
-function proxyOptions(params) {
+// "="), e.g. `wasm-vm cors-proxy`'s http://127.0.0.1:8082/. Null without #proxy=. (The fetch
+// network's, and #oci='s, oci.js.)
+export function proxyOptions(params) {
   const prefix = params.get('proxy');
   const list = params.get('proxyhosts');
   if (prefix === null) {
@@ -79,7 +80,16 @@ function proxyOptions(params) {
   return { prefix, hosts, host: url.host };
 }
 
-const isLocal = (host) => host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '[::1]';
+// `url` through the proxy (proxyOptions'), or null if its host doesn't go through it.
+export function proxied(proxy, url) {
+  if (!proxy) return null;
+  const { prefix, hosts } = proxy;
+  const host = new URL(url).hostname.toLowerCase();
+  if (hosts && !hosts.some((h) => (h.startsWith('*.') ? host.endsWith(h.slice(1)) : host === h))) return null;
+  return prefix.endsWith('=') ? prefix + encodeURIComponent(url) : prefix + url;
+}
+
+export const isLocal = (host) => host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '[::1]';
 
 // fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine
 // (ArrayBuffers); `fetch` is the fetch() to use.
@@ -236,11 +246,7 @@ export class FetchBackend {
   }
 
   viaProxy(url) {
-    if (!this.proxy) return null;
-    const { prefix, hosts } = this.proxy;
-    const host = new URL(url).hostname.toLowerCase();
-    if (hosts && !hosts.some((h) => (h.startsWith('*.') ? host.endsWith(h.slice(1)) : host === h))) return null;
-    return prefix.endsWith('=') ? prefix + encodeURIComponent(url) : prefix + url;
+    return proxied(this.proxy, url);
   }
 
   // Where a redirect through the proxy ended, as the guest's URL (a proxy that lets the browser
