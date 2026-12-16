@@ -1584,6 +1584,7 @@ test {
     _ = @import("boot/mbr.zig");
     _ = @import("boot/bootcfg.zig");
     _ = @import("boot/loader.zig");
+    _ = @import("boot/btrfs.zig");
     _ = @import("cpu/exclusive.zig");
     _ = @import("dev/gic.zig");
     _ = @import("dev/psci.zig");

@@ -1,9 +1,13 @@
 //! The direct loader: boots a full disk image without firmware. It reads the partition table
 //! (GPT, else MBR, else the whole disk is one filesystem), finds the filesystems it can read
-//! (ext2/3/4, FAT), looks for a boot configuration on them (extlinux.conf, then Boot Loader
+//! (ext2/3/4, FAT, btrfs), looks for a boot configuration on them (extlinux.conf, then Boot Loader
 //! Specification entries, then grub.cfg; boot/bootcfg.zig), and picks an entry: its kernel,
 //! initrds and command line. The engine then reads the kernel and the initrds into RAM and
-//! boots the kernel as boot/image.zig does (raw, gzip or EFI zboot).
+//! boots the kernel as boot/image.zig does (raw, gzip, zstd or EFI zboot).
+//!
+//! On btrfs, paths are looked up in the default subvolume, then from the top level, then (for
+//! the entry's kernel and initrds) in the subvolume of the entry's `rootflags=subvol=` or
+//! `subvolid=` (boot/btrfs.zig).
 //!
 //! Everything here is read through `disk.Disk`, whose bytes may not have arrived yet: see
 //! boot/disk.zig for how a load is repeated until they have. To ask for many chunks at once,
@@ -18,6 +22,7 @@ const gpt = @import("gpt.zig");
 const mbr = @import("mbr.zig");
 const ext4 = @import("ext4.zig");
 const fat = @import("fat.zig");
+const btrfs = @import("btrfs.zig");
 const bootcfg = @import("bootcfg.zig");
 
 pub const Error = disk.Error || error{
@@ -36,17 +41,18 @@ pub const Error = disk.Error || error{
 pub const Volume = struct {
     /// The partition's number (0: the whole disk).
     number: u32,
-    fs: union(enum) { ext4: ext4.Fs, fat: fat.Fs },
-    /// The filesystem's UUID as GRUB and Linux write it (ext4: 8-4-4-4-12; FAT: XXXX-XXXX).
+    fs: union(enum) { ext4: ext4.Fs, fat: fat.Fs, btrfs: btrfs.Fs },
+    /// The filesystem's UUID as GRUB and Linux write it (ext4, btrfs: 8-4-4-4-12; FAT: XXXX-XXXX).
     uuid: []const u8,
     label: []const u8,
 
-    pub const File = union(enum) { ext4: ext4.Inode, fat: fat.Node };
+    pub const File = union(enum) { ext4: ext4.Inode, fat: fat.Node, btrfs: btrfs.Inode };
 
     pub fn kind(v: *const Volume) []const u8 {
         return switch (v.fs) {
             .ext4 => "ext4",
             .fat => |f| @tagName(f.type),
+            .btrfs => "btrfs",
         };
     }
 
@@ -61,6 +67,10 @@ pub const Volume = struct {
                 const n = try f.lookup(path) orelse return null;
                 return if (n.dir) null else .{ .fat = n };
             },
+            .btrfs => |*f| {
+                const i = try f.lookup(path) orelse return null;
+                return if (i.kind() == .file) .{ .btrfs = i } else null;
+            },
         }
     }
 
@@ -68,6 +78,7 @@ pub const Volume = struct {
         return switch (file) {
             .ext4 => |i| i.size,
             .fat => |n| n.size,
+            .btrfs => |i| i.size,
         };
     }
 
@@ -76,6 +87,7 @@ pub const Volume = struct {
         switch (v.fs) {
             .ext4 => |*f| try f.read(&file.ext4, offset, dst, len, data),
             .fat => |*f| try f.read(file.fat, offset, dst, len, data),
+            .btrfs => |*f| try f.read(&file.btrfs, offset, dst, len, data),
         }
     }
 
@@ -102,13 +114,19 @@ pub const Volume = struct {
                 if (!dir.dir) return null;
                 for (try f.list(dir, null)) |e| if (!e.node.dir) try names.append(gpa, e.name);
             },
+            .btrfs => |*f| {
+                const dir = try f.lookup(path) orelse return null;
+                if (dir.kind() != .dir) return null;
+                for (try f.list(&dir)) |e| try names.append(gpa, e.name);
+            },
         }
         return names.items;
     }
 };
 
-/// The filesystems on the disk.
-pub fn volumes(gpa: std.mem.Allocator, d: *Disk) Error![]Volume {
+/// The filesystems on the disk. `skipped` gets those it found but can't read ("partition 2
+/// (unsupported)").
+pub fn volumes(gpa: std.mem.Allocator, d: *Disk, skipped: *std.Io.Writer) Error![]Volume {
     const parts: []const disk.Partition = if (try gpt.read(gpa, d)) |p| p else if (try mbr.read(gpa, d)) |p| p else &.{.{ .number = 0, .start = 0, .size = d.size }};
     var out: std.ArrayList(Volume) = .empty;
     var missing = false;
@@ -119,7 +137,13 @@ pub fn volumes(gpa: std.mem.Allocator, d: *Disk) Error![]Volume {
                 continue;
             },
             // Something the probes don't understand is not a filesystem to boot from.
-            error.Corrupt, error.Unsupported, error.OutOfRange => continue,
+            error.Corrupt, error.Unsupported, error.OutOfRange => {
+                skipped.print("{s}{f} ({s})", .{ if (skipped.end > 0) ", " else "", Name{ .number = p.number }, switch (err) {
+                    error.Unsupported => "unsupported",
+                    else => "corrupt",
+                } }) catch {};
+                continue;
+            },
             else => return err,
         } orelse continue;
         try out.append(gpa, v);
@@ -132,16 +156,21 @@ fn probe(gpa: std.mem.Allocator, part: Part, number: u32) Error!?Volume {
     if (try ext4.Fs.probe(gpa, part)) |f| {
         var text: [36]u8 = undefined;
         const uuid = formatUuid(f.uuid, &text);
-        return .{ .number = number, .fs = .{ .ext4 = f }, .uuid = try gpa.dupe(u8, uuid), .label = f.labelText() };
+        return .{ .number = number, .fs = .{ .ext4 = f }, .uuid = try gpa.dupe(u8, uuid), .label = try gpa.dupe(u8, f.labelText()) };
     }
     if (try fat.Fs.probe(gpa, part)) |f| {
         var text: [9]u8 = undefined;
         return .{ .number = number, .fs = .{ .fat = f }, .uuid = try gpa.dupe(u8, f.uuidText(&text)), .label = try gpa.dupe(u8, f.labelText()) };
     }
+    if (try btrfs.Fs.probe(gpa, part)) |f| {
+        var text: [36]u8 = undefined;
+        const uuid = formatUuid(f.fsid, &text);
+        return .{ .number = number, .fs = .{ .btrfs = f }, .uuid = try gpa.dupe(u8, uuid), .label = f.labelText() };
+    }
     return null;
 }
 
-/// An ext4 UUID (big-endian bytes) in its text form.
+/// An ext4 or btrfs UUID (big-endian bytes) in its text form.
 fn formatUuid(u: [16]u8, out: *[36]u8) []const u8 {
     var at: usize = 0;
     for (u, 0..) |b, k| {
@@ -279,14 +308,18 @@ fn locate(gpa: std.mem.Allocator, vols: []Volume, found: Found, device: ?bootcfg
 /// Finds what to boot: the entry `selector` picks (bootcfg.select) of the first boot
 /// configuration. On a failure other than `error.Missing`, `why` says what went wrong.
 pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io.Writer) Error!Plan {
-    const vols = try volumes(gpa, d);
+    var skipped_buffer: [256]u8 = undefined;
+    var skipped: std.Io.Writer = .fixed(&skipped_buffer);
+    const vols = try volumes(gpa, d, &skipped);
     if (vols.len == 0) {
-        why.writeAll("no partition with an ext2/3/4 or FAT filesystem") catch {};
+        why.writeAll("no partition with an ext2/3/4, btrfs or FAT filesystem") catch {};
+        if (skipped.end > 0) why.print("; can't read {s}", .{skipped.buffered()}) catch {};
         return error.NoFilesystem;
     }
     const found = try findConfig(gpa, vols) orelse {
         why.writeAll("no extlinux.conf, loader entries or grub.cfg with an entry on ") catch {};
         for (vols, 0..) |v, i| why.print("{s}{f} ({s})", .{ if (i > 0) ", " else "", volumeName(v), v.kind() }) catch {};
+        if (skipped.end > 0) why.print("; can't read {s}", .{skipped.buffered()}) catch {};
         return error.NoBootConfig;
     };
     const index = bootcfg.select(found.config, selector) orelse {
@@ -295,6 +328,11 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
         return error.NoEntry;
     };
     const e = found.config.entries[index];
+    // The entry's root subvolume, for its files on btrfs.
+    if (rootSubvol(e.cmdline)) |sub| for (vols) |*v| switch (v.fs) {
+        .btrfs => |*f| try f.setSubvol(sub.path, sub.id),
+        else => {},
+    };
     const kernel = try locate(gpa, vols, found, e.device, e.kernel) orelse {
         why.print("entry \"{s}\" of {s}: no kernel {s}", .{ e.title, found.path, e.kernel }) catch {};
         return error.FileNotFound;
@@ -314,6 +352,30 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
         .config = found.path,
         .volume = found.volume,
     };
+}
+
+const Subvol = struct { path: ?[]const u8 = null, id: ?u64 = null };
+
+/// The subvolume `rootflags=` names (`subvol=<path>` or `subvolid=<n>`), if it does.
+fn rootSubvol(cmdline: []const u8) ?Subvol {
+    var out: ?Subvol = null;
+    var args = std.mem.tokenizeAny(u8, cmdline, " \t\n");
+    while (args.next()) |arg| {
+        const flags = if (std.mem.startsWith(u8, arg, "rootflags=")) arg["rootflags=".len..] else continue;
+        var opts = std.mem.tokenizeScalar(u8, flags, ',');
+        while (opts.next()) |o| {
+            if (std.mem.startsWith(u8, o, "subvol=")) out = .{ .path = o["subvol=".len..] };
+            if (std.mem.startsWith(u8, o, "subvolid=")) out = .{ .id = std.fmt.parseInt(u64, o["subvolid=".len..], 10) catch continue };
+        }
+    }
+    return out;
+}
+
+test rootSubvol {
+    try std.testing.expectEqualStrings("root", rootSubvol("ro rootflags=subvol=root quiet").?.path.?);
+    try std.testing.expectEqual(256, rootSubvol("rootflags=compress=zstd,subvolid=256").?.id.?);
+    try std.testing.expectEqualStrings("@/.snapshots/1/snapshot", rootSubvol("rootflags=subvol=@/.snapshots/1/snapshot,ro").?.path.?);
+    try std.testing.expectEqual(null, rootSubvol("root=/dev/vda2 ro"));
 }
 
 /// "partition 1" or "the disk".

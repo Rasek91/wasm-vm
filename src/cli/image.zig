@@ -61,7 +61,7 @@ pub const usage =
     \\  --disk      a whole disk (GPT or MBR), raw or qcow2 (v2/v3, compressed clusters,
     \\              backing files), converted to chunks; all-zero clusters aren't stored
     \\  --append    with --disk: added to the boot entry's command line (default:
-    \\              console=ttyAMA0)
+    \\              console=ttyAMA0 systemd.default_device_timeout_sec=600)
     \\  --cidata    a second disk: a FAT filesystem labelled CIDATA with the files of this
     \\              directory (user-data, meta-data, ...: a cloud-init NoCloud seed), and
     \\              vendor-data that trusts the fetch network's CA if it has none
@@ -214,7 +214,9 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     if (o.disk != null) {
         // The kernel, initrd and command line come from the disk.
         if (o.kernel.len > 0 or o.modules != null or o.initrd != null or o.size_mib != null) return error.InvalidArgs;
-        if (!o.append_set) o.append = "console=ttyAMA0";
+        // Under emulation udev is slow: systemd's default 45 s for a device (the disk's
+        // partitions by UUID, the serial console) can run out, and Fedora ends in emergency mode.
+        if (!o.append_set) o.append = "console=ttyAMA0 systemd.default_device_timeout_sec=600";
     } else if (o.kernel.len == 0 or o.cidata != null) return error.InvalidArgs;
     if (o.modules != null and o.initrd != null) return error.InvalidArgs;
     // An OCI image's initramfs carries what it runs; options for one only.
