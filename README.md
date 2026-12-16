@@ -683,8 +683,25 @@ sends relative moves instead (Esc unlocks), for programs that want a mouse. The 
 `virtio-gpu`, `virtio_input` and `evdev` (modules in Alpine's linux-virt). The kernel command line
 gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
 ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
-started by seatd-launch. There is no 3D (no virgl) and no EDID. The guest's frames reach the canvas
-once per animation frame: only the rectangle that changed is copied out of the shared memory.
+started by seatd-launch. There is no 3D (no virgl).
+- The display has an EDID (`/sys/class/drm/card0-Virtual-1/edid`, e.g. `di-edid-decode` of
+  libdisplay-info-tools): monitor "wasm-vm", the display's mode as its preferred one at 60 Hz, and
+  a few standard modes.
+- The guest's frames reach the canvas once per animation frame, only the rectangle that changed. By
+  default a worker of the display's own does it (the canvas is handed to it as an OffscreenCanvas):
+  it uploads the rectangle straight from the shared memory into a WebGL 2 texture, so the page's
+  main thread does no copying. `&render=offscreen` draws with a 2D context in that worker,
+  `&render=main` on the page's main thread; without WebGL 2 (headless Chrome without a GPU) the
+  page falls back to `offscreen`, without OffscreenCanvas to `main`. `window.vmDisplay.capture()`
+  reads the canvas back (a Promise of an ImageData, for tests). A full-screen 2560x1600 update
+  reaches the canvas at the browser's refresh rate (60 frames/s) as long as the guest draws that
+  fast.
+- The guest's hardware cursor (a KMS client's cursor plane) is drawn above the canvas, where the
+  guest puts it.
+- A resize while the guest shows something (`#display=auto` and the window, or
+  `vmDisplay.resize`) unplugs the display and plugs it in again with the new mode once the guest
+  has turned it off (or after 10 s): Weston changes its output's mode only for a monitor that is
+  plugged in, so its desktop then fills the new canvas. The canvas is black for that moment.
 
 Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk.
 An overlay is keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt image starts
@@ -831,8 +848,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
-- `#display=1|<width>x<height>|auto`: a display and a keyboard, tablet and mouse (above); without
-  it the guest has neither
+- `#display=1|<width>x<height>|auto&render=webgl|offscreen|main`: a display and a keyboard, tablet
+  and mouse (above; `render`: who draws the canvas); without it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
   e.g. the site's `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and

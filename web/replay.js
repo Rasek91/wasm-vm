@@ -7,7 +7,8 @@
 //
 // A log: { version: 1, entries: [{ insns, type, ... }] } in the order delivered, with the worker
 // messages' own fields ('input': bytes; 'net-open': protocol; 'net-message': bytes; 'net-close';
-// 'display-input': device, events; 'display-resize': width, height); bytes as base64 strings.
+// 'display-input': device, events; 'display-resize': width, height; 'display-reconnect'); bytes as
+// base64 strings.
 // With the fetch network, also `fetchCa`: the CA certificate the page put into the initramfs (it
 // is part of what the guest reads, so a replay needs the same one). A run resumed from a check mode
 // snapshot logs from there, and `resumed` is the snapshot's id: the log replays onto it (only).

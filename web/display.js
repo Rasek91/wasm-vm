@@ -4,17 +4,24 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto
+//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main]
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
 //   display area, and again whenever the window is resized (the guest's driver picks it up).
+// - render: who puts the frames on the canvas (Screen). webgl (the default): a worker of its own
+//   (display-worker.js, the canvas handed to it as an OffscreenCanvas) uploads the damaged
+//   rectangle straight from the shared memory into a WebGL 2 texture (texSubImage2D) and draws it;
+//   offscreen: that worker with a 2D context (an ImageData and putImageData); main: the page's main
+//   thread with a 2D context. Without OffscreenCanvas or WebGL 2 it falls back to the next one.
 // Without #display= the guest has no display and no input devices, and nothing changes.
 //
-// Main thread (Display): every animation frame it looks at what the engine shares in the memory
-// (gpu.zig Display): when the serial changed, it takes the damaged rectangle under the display's
-// spinlock and copies those rows (already RGBA) from the resource's pixels to an ImageData, and puts
-// that on the canvas. The guest's cursor is a second canvas on top. Keys (KeyboardEvent.code mapped
-// to evdev codes), pointer moves, buttons and the wheel go to vCPU 0's worker as batches of evdev
-// events; the "lock mouse" button locks the pointer to the canvas, and moves are relative then.
+// Every animation frame the Screen looks at what the engine shares in the memory (gpu.zig
+// Display): when the serial changed, it takes the damaged rectangle under the display's spinlock
+// and puts those rows (already RGBA) of the resource's pixels on the canvas. It only reads the
+// memory: nothing goes back to the guest. Main thread (Display): the guest's cursor is a second
+// canvas on top. Keys (KeyboardEvent.code mapped to evdev codes), pointer moves, buttons and the
+// wheel go to vCPU 0's worker as batches of evdev events; the "lock mouse" button locks the pointer
+// to the canvas, and moves are relative then. A resize goes there too, and a reconnect a while
+// later in case the guest didn't let go of the display a resize unplugged (gpu.zig).
 // vCPU 0's worker (DisplayHost): attaches the devices and hands the batches to the engine.
 
 const DEFAULT_WIDTH = 1024;
@@ -25,6 +32,9 @@ const MAX_HEIGHT = 1600;
 const CURSOR = 64;
 const ABS_MAX = 32767;
 const RESIZE_MS = 300;
+// How long after a resize the display is plugged in again if the guest hasn't let go of it.
+const RECONNECT_MS = 10_000;
+const RENDERS = ['webgl', 'offscreen', 'main'];
 
 // Event types and codes (include/uapi/linux/input-event-codes.h).
 const EV_SYN = 0;
@@ -88,15 +98,192 @@ export function displayOptions(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const display = params.get('display');
   if (display === null) return null;
-  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false };
-  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true };
+  const render = params.get('render') ?? 'webgl';
+  if (!RENDERS.includes(render)) throw new Error(`render= must be ${RENDERS.join(', ')}, not ${render}`);
+  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, render };
+  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, render };
   const m = /^(\d+)x(\d+)$/.exec(display);
   const width = Number(m?.[1]);
   const height = Number(m?.[2]);
   if (!m || !validMode(width, height)) {
     throw new Error(`#display= must be 1, auto or <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}), not ${display}`);
   }
-  return { width, height, auto: false };
+  return { width, height, auto: false, render };
+}
+
+// The renderer `wanted` if this browser has it, else the next one that it has.
+function pickRender(wanted, canvas) {
+  const offscreen = typeof OffscreenCanvas !== 'undefined' && typeof canvas.transferControlToOffscreen === 'function' &&
+    typeof Worker !== 'undefined';
+  let webgl = false;
+  if (offscreen && wanted === 'webgl') {
+    try {
+      webgl = !!new OffscreenCanvas(1, 1).getContext('webgl2');
+    } catch {}
+  }
+  if (wanted === 'webgl' && webgl) return 'webgl';
+  if (wanted !== 'main' && offscreen) return 'offscreen';
+  return 'main';
+}
+
+const VERTEX = `#version 300 es
+void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }`;
+// The texture's rows are the display's from the top; the canvas's from the bottom.
+const FRAGMENT = `#version 300 es
+precision mediump float;
+uniform mediump sampler2D image;
+uniform int height;
+out vec4 colour;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  colour = vec4(texelFetch(image, ivec2(p.x, height - 1 - p.y), 0).rgb, 1.0);
+}`;
+
+// Puts the display at `address` of `memory` on `canvas` (an HTMLCanvasElement on the main thread,
+// an OffscreenCanvas in display-worker.js) with `render` ('webgl', else 2D), once per call of
+// frame(). Counts the frames it drew and the pixels it took in `counts` ([frames, pixels]; shared
+// with the main thread when in a worker).
+export class Screen {
+  constructor({ memory, address, canvas, render, counts }) {
+    this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
+    this.i32 = new Int32Array(memory.buffer, address, CURSOR_IMAGE / 4);
+    this.bytes = new Uint8Array(memory.buffer);
+    this.canvas = canvas;
+    this.counts = counts;
+    this.serial = -1;
+    this.enabled = false;
+    this.width = 0;
+    this.height = 0;
+    this.gl = render === 'webgl' ? this.initGl() : null;
+    this.render = this.gl ? 'webgl' : '2d';
+    if (!this.gl) {
+      this.ctx = canvas.getContext('2d', { alpha: false });
+      this.image = null;
+    }
+  }
+
+  initGl() {
+    const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false,
+      premultipliedAlpha: false, preserveDrawingBuffer: false });
+    if (!gl) return null;
+    const shader = (type, text) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, text);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(`display: ${gl.getShaderInfoLog(s)}`);
+      return s;
+    };
+    const program = gl.createProgram();
+    gl.attachShader(program, shader(gl.VERTEX_SHADER, VERTEX));
+    gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(`display: ${gl.getProgramInfoLog(program)}`);
+    gl.useProgram(program);
+    gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
+    this.heightAt = gl.getUniformLocation(program, 'height');
+    gl.bindVertexArray(gl.createVertexArray());
+    gl.clearColor(0, 0, 0, 1);
+    this.texture = null;
+    return gl;
+  }
+
+  // Takes the damage and puts it on the canvas; true if the scanout's size changed.
+  frame() {
+    const serial = Atomics.load(this.i32, SERIAL);
+    if (serial === this.serial) return false;
+    this.serial = serial;
+    // What changed, under the display's lock (the engine holds it for a few stores only).
+    const u = this.u32;
+    while (Atomics.compareExchange(this.i32, LOCK, 0, 1) !== 0);
+    const enabled = u[ENABLED] !== 0;
+    const pixels = u[POOL] + u[PIXELS];
+    const width = u[WIDTH];
+    const height = u[HEIGHT];
+    const stride = u[STRIDE];
+    let [x0, y0, x1, y1] = [u[DIRTY], u[DIRTY + 1], u[DIRTY + 2], u[DIRTY + 3]];
+    u[DIRTY + 2] = 0;
+    Atomics.store(this.i32, LOCK, 0);
+
+    let resized = false;
+    if (!enabled) {
+      if (this.enabled) this.clear();
+      this.enabled = false;
+      return false;
+    }
+    if (!this.enabled || width !== this.width || height !== this.height) {
+      // A new scanout: all of it.
+      resized = width !== this.width || height !== this.height;
+      this.setSize(width, height);
+      [x0, y0, x1, y1] = [0, 0, width, height];
+    }
+    this.enabled = true;
+    x1 = Math.min(x1, width);
+    y1 = Math.min(y1, height);
+    if (x1 > x0 && y1 > y0) {
+      this.put(pixels, stride, x0, y0, x1, y1);
+      this.counts[0]++;
+      this.counts[1] += (x1 - x0) * (y1 - y0);
+    }
+    return resized;
+  }
+
+  setSize(width, height) {
+    this.width = width;
+    this.height = height;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    const gl = this.gl;
+    if (!gl) {
+      this.image = new ImageData(width, height);
+      return;
+    }
+    if (this.texture) gl.deleteTexture(this.texture);
+    this.texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+    gl.viewport(0, 0, width, height);
+    gl.uniform1i(this.heightAt, height);
+  }
+
+  // The rows [y0, y1) of [x0, x1) from the resource's `pixels` (rows `stride` bytes apart) to the canvas.
+  put(pixels, stride, x0, y0, x1, y1) {
+    const gl = this.gl;
+    if (gl) {
+      // Straight from the shared memory into the texture, then all of the canvas from it.
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride / 4);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, x1 - x0, y1 - y0, gl.RGBA, gl.UNSIGNED_BYTE, this.bytes,
+        pixels + y0 * stride + x0 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return;
+    }
+    const data = this.image.data;
+    const width = this.width;
+    for (let y = y0; y < y1; y++) {
+      const from = pixels + y * stride + x0 * 4;
+      data.set(this.bytes.subarray(from, from + (x1 - x0) * 4), (y * width + x0) * 4);
+    }
+    this.ctx.putImageData(this.image, 0, 0, x0, y0, x1 - x0, y1 - y0);
+  }
+
+  clear() {
+    if (this.gl) this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+    else this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+  }
+
+  // What the canvas shows: { width, height, data (RGBA rows from the top) }, or null when off.
+  capture() {
+    if (!this.enabled) return null;
+    const { width, height, gl } = this;
+    if (!gl) return { width, height, data: this.ctx.getImageData(0, 0, width, height).data };
+    // The drawing buffer is gone once a frame is shown: draw it again and read it back.
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const up = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, up);
+    const data = new Uint8ClampedArray(up.length);
+    const row = width * 4;
+    for (let y = 0; y < height; y++) data.set(up.subarray((height - 1 - y) * row, (height - y) * row), y * row);
+    return { width, height, data };
+  }
 }
 
 function validMode(width, height) {
@@ -119,19 +306,40 @@ export class Display {
     this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.i32 = new Int32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.cursorBytes = new Uint8Array(memory.buffer, address + CURSOR_IMAGE, CURSOR * CURSOR * 4);
-    this.bytes = new Uint8Array(memory.buffer);
-    this.ctx = canvas.getContext('2d', { alpha: false });
     this.cursorCtx = cursorCanvas.getContext('2d');
     this.cursorImage = new ImageData(CURSOR, CURSOR);
-    this.image = null;
     this.serial = -1;
     this.cursorSerial = -1;
     this.enabled = false;
+    this.size = { width: 0, height: 0 };
     this.scale = 1;
     this.cursor = { visible: false, x: 0, y: 0, hotX: 0, hotY: 0 };
-    // Counters: frames put on the canvas, pixels copied, and frames in the last second.
-    this.counters = { frames: 0, pixels: 0, inputBatches: 0, keys: 0, fps: 0 };
+    // Counters: frames put on the canvas and pixels taken (by the Screen: [frames, pixels], in shared
+    // memory when it's in a worker), input, and frames in the last second.
+    this.counters = { inputBatches: 0, keys: 0, fps: 0 };
     this.second = { at: performance.now(), frames: 0 };
+    this.render = pickRender(options.render ?? 'webgl', canvas);
+    if (this.render === 'main') {
+      this.counts = new Float64Array(2);
+      this.screen = new Screen({ memory, address, canvas, render: '2d', counts: this.counts });
+    } else {
+      this.counts = new Float64Array(new SharedArrayBuffer(16));
+      this.captures = new Map();
+      this.worker = new Worker(new URL('display-worker.js', import.meta.url), { type: 'module' });
+      this.worker.onmessage = ({ data }) => {
+        if (data.type === 'started') {
+          this.render = data.render;
+        } else if (data.type === 'captured') {
+          const done = this.captures.get(data.id);
+          this.captures.delete(data.id);
+          done?.(data.image && new ImageData(new Uint8ClampedArray(data.image.data.buffer), data.image.width, data.image.height));
+        }
+      };
+      this.worker.onerror = (e) => console.warn(`display: the worker failed (${e.message})`);
+      const offscreen = canvas.transferControlToOffscreen();
+      this.worker.postMessage({ memory, address, canvas: offscreen, render: this.render === 'webgl' ? 'webgl' : '2d',
+        counts: this.counts }, [offscreen]);
+    }
     this.pressed = new Set();
     this.buttons = new Set();
     this.pending = null; // the pointer's position not yet sent ([x, y] on the tablet's scale)
@@ -153,65 +361,56 @@ export class Display {
     return modeFor(area.clientWidth, area.clientHeight);
   }
 
-  // Asks the guest for a new mode; false if it's out of range.
+  // Asks the guest for a new mode; false if it's out of range. If the guest doesn't let go of the
+  // display the resize unplugs (gpu.zig), it's plugged in again after RECONNECT_MS.
   resize(width, height) {
     if (!validMode(width, height)) return false;
     this.post({ type: 'display-resize', width, height });
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => this.post({ type: 'display-reconnect' }), RECONNECT_MS);
     return true;
+  }
+
+  // What the canvas shows, as an ImageData (null while the scanout is off): a Promise.
+  capture() {
+    if (this.screen) {
+      const c = this.screen.capture();
+      return Promise.resolve(c && new ImageData(c.data, c.width, c.height));
+    }
+    const id = (this.captureId = (this.captureId ?? 0) + 1);
+    return new Promise((resolve) => {
+      this.captures.set(id, resolve);
+      this.worker.postMessage({ type: 'capture', id });
+    });
   }
 
   frame() {
     this.sendPointer();
     const now = performance.now();
     if (now - this.second.at >= 1000) {
-      this.counters.fps = Math.round((1000 * (this.counters.frames - this.second.frames)) / (now - this.second.at));
-      this.second = { at: now, frames: this.counters.frames };
+      this.counters.fps = Math.round((1000 * (this.counts[0] - this.second.frames)) / (now - this.second.at));
+      this.second = { at: now, frames: this.counts[0] };
     }
+    this.screen?.frame();
     const serial = Atomics.load(this.i32, SERIAL);
     if (serial === this.serial) return;
     this.serial = serial;
-    // What changed, under the display's lock (the engine holds it for a few stores only).
+    // The scanout's size and the cursor, under the display's lock (the Screen takes the damage).
     const u = this.u32;
     while (Atomics.compareExchange(this.i32, LOCK, 0, 1) !== 0);
     const enabled = u[ENABLED] !== 0;
-    const pixels = u[POOL] + u[PIXELS];
     const width = u[WIDTH];
     const height = u[HEIGHT];
-    const stride = u[STRIDE];
-    let [x0, y0, x1, y1] = [u[DIRTY], u[DIRTY + 1], u[DIRTY + 2], u[DIRTY + 3]];
-    u[DIRTY + 2] = 0;
     const cursor = { visible: u[CURSOR_VISIBLE] !== 0, x: this.i32[CURSOR_X], y: this.i32[CURSOR_Y], hotX: u[HOT_X],
       hotY: u[HOT_Y] };
     const cursorSerial = u[CURSOR_SERIAL];
     if (cursorSerial !== this.cursorSerial) this.cursorImage.data.set(this.cursorBytes);
     Atomics.store(this.i32, LOCK, 0);
 
-    if (!enabled) {
-      if (this.enabled) this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
-      this.enabled = false;
-    } else {
-      if (!this.enabled || !this.image || width !== this.image.width || height !== this.image.height) {
-        // A new scanout: all of it.
-        this.canvas.width = width;
-        this.canvas.height = height;
-        this.image = new ImageData(width, height);
-        [x0, y0, x1, y1] = [0, 0, width, height];
-        this.fit();
-      }
-      this.enabled = true;
-      x1 = Math.min(x1, width);
-      y1 = Math.min(y1, height);
-      if (x1 > x0 && y1 > y0) {
-        // The rows of the damage, from the resource's pixels (shared memory) to the ImageData.
-        const data = this.image.data;
-        for (let y = y0; y < y1; y++) {
-          const from = pixels + y * stride + x0 * 4;
-          data.set(this.bytes.subarray(from, from + (x1 - x0) * 4), (y * width + x0) * 4);
-        }
-        this.ctx.putImageData(this.image, 0, 0, x0, y0, x1 - x0, y1 - y0);
-        this.counters.frames++;
-        this.counters.pixels += (x1 - x0) * (y1 - y0);
-      }
+    this.enabled = enabled;
+    if (enabled && (width !== this.size.width || height !== this.size.height)) {
+      this.size = { width, height };
+      this.fit();
     }
     if (cursorSerial !== this.cursorSerial) {
       this.cursorSerial = cursorSerial;
@@ -223,8 +422,7 @@ export class Display {
 
   // Scales the canvas to the display area (never up), keeping its aspect.
   fit() {
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const { width: w, height: h } = this.size;
     if (!w || !h) return;
     this.scale = Math.min(this.area.clientWidth / w, this.area.clientHeight / h, 1);
     this.canvas.style.width = `${w * this.scale}px`;
@@ -249,8 +447,10 @@ export class Display {
     const s = this.scale;
     this.cursorCanvas.style.width = `${CURSOR * s}px`;
     this.cursorCanvas.style.height = `${CURSOR * s}px`;
-    this.cursorCanvas.style.left = `${this.canvas.offsetLeft + (c.x - c.hotX) * s}px`;
-    this.cursorCanvas.style.top = `${this.canvas.offsetTop + (c.y - c.hotY) * s}px`;
+    // The position is the image's top-left (Linux's driver sends its cursor plane's position; the
+    // hotspot is only where the pointer is in the image).
+    this.cursorCanvas.style.left = `${this.canvas.offsetLeft + c.x * s}px`;
+    this.cursorCanvas.style.top = `${this.canvas.offsetTop + c.y * s}px`;
   }
 
   send(device, events) {
@@ -354,8 +554,9 @@ export class Display {
 
   stats() {
     const u = this.u32;
-    return { ...this.counters, enabled: this.enabled, width: this.canvas.width, height: this.canvas.height,
-      mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES], cursor: this.cursor, locked: this.locked };
+    return { ...this.counters, frames: this.counts[0], pixels: this.counts[1], render: this.render, enabled: this.enabled,
+      width: this.size.width, height: this.size.height, mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES],
+      cursor: this.cursor, locked: this.locked };
   }
 }
 
@@ -366,7 +567,7 @@ export class DisplayHost {
     this.vm = vm;
     this.address = vm.attachGpu(width, height);
     this.devices = { keyboard: vm.attachInput('keyboard'), tablet: vm.attachInput('tablet'), mouse: vm.attachInput('mouse') };
-    this.counters = { batches: 0, dropped: 0, resizes: 0 };
+    this.counters = { batches: 0, dropped: 0, resizes: 0, reconnects: 0 };
   }
 
   handle(data) {
@@ -375,6 +576,8 @@ export class DisplayHost {
       if (!this.vm.inputSend(data.device, data.events)) this.counters.dropped++;
     } else if (data.type === 'display-resize') {
       if (this.vm.gpuResize(data.width, data.height)) this.counters.resizes++;
+    } else if (data.type === 'display-reconnect') {
+      if (this.vm.gpuReconnect()) this.counters.reconnects++;
     }
   }
 

@@ -20,7 +20,7 @@ const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'fram
 const WISP_STATES = ['none', 'handshake', 'ready'];
 const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
 const SHARE_STATS = ['requests', 'hostOps', 'errors', 'readBytes', 'writtenBytes', 'fids']; // main.zig vm_p9_stat
-const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes', 'cursorUpdates', 'resources', 'poolUnits']; // main.zig vm_gpu_stat
+const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes', 'cursorUpdates', 'resources', 'poolUnits', 'replug']; // main.zig vm_gpu_stat
 const INPUT_STATS = ['events', 'delivered', 'dropped', 'waiting', 'status']; // main.zig vm_input_stat
 const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kind
 
@@ -251,6 +251,8 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
 
     // Changes the display mode (the guest's driver picks it up); false if it's out of range.
     gpuResize: (width, height) => vm.vm_gpu_resize(width, height) === 0,
+    // Plugs the display in again if a resize unplugged it and the guest hasn't let go of it yet.
+    gpuReconnect: () => vm.vm_gpu_reconnect() === 1,
     gpuStats: () => Object.fromEntries(GPU_STATS.map((name, i) => [name, Number(vm.vm_gpu_stat(i))])),
 
     // Gives the machine an input device ('keyboard', 'tablet' or 'mouse': virtio-input in the next

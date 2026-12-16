@@ -513,6 +513,15 @@ pub const Vm = struct {
         return true;
     }
 
+    /// The page plugs the display in again after a resize unplugged it (gpu.zig `reconnect`; on
+    /// both machines in check mode). False if it wasn't unplugged or there is no display.
+    pub fn gpuReconnect(vm: *Vm) bool {
+        if (!vm.machine.has_gpu) return false;
+        const done = locked(&vm.machine, gpu.Gpu.reconnect, .{&vm.machine.gpu});
+        if (vm.check) |c| _ = locked(&c.machine, gpu.Gpu.reconnect, .{&c.machine.gpu});
+        return done;
+    }
+
     /// Gives the machine an input device of `kind` (before `boot`; on both machines in check mode).
     /// Returns its index, or null if there are as many as there may be.
     pub fn attachInput(vm: *Vm, kind: input.Kind) ?u32 {
@@ -1280,8 +1289,16 @@ export fn vm_gpu_resize(width: u32, height: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
+/// Plugs the display in again if a resize unplugged it (the guest didn't let go of it). Returns 1
+/// if it did, else 0.
+export fn vm_gpu_reconnect() u32 {
+    if (instance.gpu == null) return 0;
+    return @intFromBool(instance.gpuReconnect());
+}
+
 /// The display's counters by index (mirrored in web/vm.js): 0 commands, 1 errors answered,
-/// 2 transfers, 3 bytes transferred, 4 flushes, 5 cursor updates, 6 resources, 7 pool units in use.
+/// 2 transfers, 3 bytes transferred, 4 flushes, 5 cursor updates, 6 resources, 7 pool units in use,
+/// 8 where a resize's replug is (0 none, 1 unplugged, 2 the guest read that).
 export fn vm_gpu_stat(index: u32) u64 {
     if (instance.gpu == null) return 0;
     const g = &instance.machine.gpu;
@@ -1295,6 +1312,7 @@ export fn vm_gpu_stat(index: u32) u64 {
         5 => st.cursor_updates,
         6 => g.count(),
         7 => g.unitsUsed(),
+        8 => @intFromEnum(g.replug),
         else => 0,
     };
 }

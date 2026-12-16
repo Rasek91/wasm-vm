@@ -93,11 +93,12 @@
 //                    &proxy=<url prefix> (and &proxyhosts=, as for #net=fetch): the registry's
 //                    URLs through a CORS proxy (`wasm-vm cors-proxy --registry`) for registries that
 //                    send no CORS headers (Docker Hub, ghcr.io, ...); the reference names the real one.
-//   #display=1|<width>x<height>|auto
+//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main]
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
-//                    or the size of the page's display area), and a virtio-input keyboard, tablet and
-//                    mouse fed from the canvas's keyboard and pointer events (the "Lock mouse" button
-//                    locks the pointer: relative moves), see display.js. The kernel command line gets
+//                    or the size of the page's display area; drawn by a worker of its own with WebGL
+//                    2, or with a 2D context there, or on the main thread), and a virtio-input
+//                    keyboard, tablet and mouse fed from the canvas's keyboard and pointer events (the
+//                    "Lock mouse" button locks the pointer: relative moves), see display.js. The kernel command line gets
 //                    console=tty0 first (unless it names a tty console already): kernel messages go to
 //                    the display too, while ttyAMA0 stays the console (/dev/console). Without it the
 //                    guest has no display and no input devices.
@@ -859,7 +860,7 @@ async function main() {
           (disk ? ` · disk ${(disk.fetchedBytes / 1e6).toFixed(1)} MB fetched${disk.error ? `, error: ${disk.error}` : ''}` : '') +
           netStatus() +
           (shared ? ` · share ${share.name}: ${(shared.readBytes / 1e6).toFixed(1)} MB read, ${(shared.writtenBytes / 1e6).toFixed(1)} MB written` : '') +
-          (display ? ` · display ${display.enabled ? `${display.canvas.width}x${display.canvas.height}, ${display.counters.fps} fps` : 'off'}` : '') +
+          (display ? ` · display ${display.enabled ? `${display.size.width}x${display.size.height}, ${display.counters.fps} fps` : 'off'}` : '') +
           (inputs?.replaying ? ` · replaying, ${inputs.left} inputs left` : ''));
         break;
       }

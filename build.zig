@@ -196,8 +196,9 @@ pub fn build(b: *std.Build) void {
     // The disk overlay and check mode's ordered disk host (web/disk.js) against a store in memory,
     // the network's held packets (web/net.js), check mode's input log (web/replay.js), the shared
     // directory's host and metadata (web/share.js, web/sharemeta.js) against a directory in
-    // memory, and snapshot compression and export files (web/pack.js), in node.
-    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs" }) |script| {
+    // memory, snapshot compression and export files (web/pack.js), and the display's options and
+    // frames (web/display.js), in node.
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs", "test/node/display.mjs" }) |script| {
         const node_tests = b.addSystemCommand(&.{ "node", script });
         node_tests.has_side_effects = true;
         test_step.dependOn(&node_tests.step);
