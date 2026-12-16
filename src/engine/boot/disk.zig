@@ -1,5 +1,5 @@
-//! What the direct loader's readers (GPT, MBR, ext4, FAT) read from: a disk whose contents live
-//! with the host (web/disk.js), in chunks that arrive over the network.
+//! What the direct loader's readers (GPT, MBR, ext4, FAT, btrfs) read from: a disk whose
+//! contents live with the host (web/disk.js), in chunks that arrive over the network.
 //!
 //! A read either finds all its bytes there or not. Metadata reads (`read`) need them now: a miss
 //! fails with `error.Missing`, and the host fetches the missing chunks and runs the loader again

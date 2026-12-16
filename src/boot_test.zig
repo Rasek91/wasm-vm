@@ -1,12 +1,14 @@
 //! Tests of the direct loader's readers (src/engine/boot/) against disk images made by the
-//! image tools (src/image/): our ext4 and FAT writers, and mkfs.ext4 and mkfs.vfat when the
-//! host has them. A module of its own, so that it can see both directories.
+//! image tools (src/image/): our ext4 and FAT writers, mkfs.ext4 and mkfs.vfat when the host has
+//! them, and mkfs.btrfs's filesystems in src/engine/boot/testdata/. A module of its own, so that
+//! it can see both directories.
 
 const std = @import("std");
 const Io = std.Io;
 const disk = @import("engine/boot/disk.zig");
 const ext4 = @import("engine/boot/ext4.zig");
 const fat = @import("engine/boot/fat.zig");
+const btrfs = @import("engine/boot/btrfs.zig");
 const gpt = @import("engine/boot/gpt.zig");
 const loader = @import("engine/boot/loader.zig");
 const ext4_writer = @import("image/ext4_writer.zig");
@@ -379,4 +381,257 @@ test "loader: BLS entries on a FAT ESP, extlinux.conf on an MBR disk, a bare fil
     why = .fixed(&why_buffer);
     try testing.expectError(error.NoBootConfig, loader.plan(arena, &nd, "", &why));
     try testing.expectEqualStrings("no extlinux.conf, loader entries or grub.cfg with an entry on the disk (ext4)", why.buffered());
+}
+
+// btrfs: filesystems mkfs.btrfs made (src/engine/boot/testdata/btrfs.sh, which says what is on
+// them), zstd-compressed.
+
+/// A fixture, decompressed.
+fn btrfsFixture(arena: std.mem.Allocator, comptime name: []const u8) ![]u8 {
+    var in: Io.Reader = .fixed(@embedFile("engine/boot/testdata/btrfs-" ++ name ++ ".img.zst"));
+    // Straight into a buffer that holds it all (the fixtures are 101 MiB at most).
+    const buffer = try arena.alloc(u8, 128 << 20);
+    var d: std.compress.zstd.Decompress = .init(&in, &.{}, .{ .window_len = 128 << 20 });
+    var out: Io.Writer = .fixed(buffer);
+    const n = try d.reader.streamRemaining(&out);
+    return buffer[0..n];
+}
+
+/// What btrfs.sh's `gen` writes: pseudo-random bytes, or numbered lines.
+fn fixtureBytes(arena: std.mem.Allocator, kind: enum { random, text }, size: usize, seed: u64) ![]u8 {
+    const out = try arena.alloc(u8, size);
+    switch (kind) {
+        .random => {
+            var x = seed;
+            for (out) |*b| {
+                x = x *% 6364136223846793005 +% 1442695040888963407;
+                b.* = @intCast(x >> 56);
+            }
+        },
+        .text => {
+            var text: Io.Writer.Allocating = .init(arena);
+            var i: usize = 0;
+            while (text.written().len < size) : (i += 1) try text.writer.print("line {d} of {d}\n", .{ i, seed });
+            @memcpy(out, text.written()[0..size]);
+        },
+    }
+    return out;
+}
+
+fn expectBtrfsFile(fs: *btrfs.Fs, path: []const u8, want: []const u8) !void {
+    const i = try fs.lookup(path) orelse {
+        std.debug.print("not found: {s}\n", .{path});
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(btrfs.Kind.file, i.kind());
+    try testing.expectEqual(want.len, i.size);
+    const got = try fs.gpa.alloc(u8, want.len + 100);
+    // File data reads, metadata reads, and from odd offsets across extents.
+    try fs.read(&i, 0, got, got.len, true);
+    try testing.expectEqualSlices(u8, want, got[0..want.len]);
+    try testing.expect(std.mem.allEqual(u8, got[want.len..], 0));
+    try fs.read(&i, 0, got, want.len, false);
+    try testing.expectEqualSlices(u8, want, got[0..want.len]);
+    for ([_]usize{ 1, 4095, 131000, 262100 }) |at| if (at < want.len) {
+        const n = @min(want.len - at, 300);
+        try fs.read(&i, at, got[0..n], n, false);
+        try testing.expectEqualSlices(u8, want[at..][0..n], got[0..n]);
+    };
+}
+
+test "btrfs reader: Fedora's layout (subvolumes under the top level, zstd)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try btrfsFixture(arena, "zstd");
+    const slice: []const u8 = bytes;
+    var d = disk.memory(&slice);
+    var fs = (try btrfs.Fs.probe(arena, .whole(&d))).?;
+    try testing.expectEqualStrings("fedora", fs.labelText());
+    try testing.expectEqual(btrfs.fs_tree_objectid, fs.default.id);
+
+    const kernel = try fixtureBytes(arena, .random, 40000, 1);
+    try expectBtrfsFile(&fs, "/boot/vmlinuz-6.1.0", kernel); // stored as it is
+    try expectBtrfsFile(&fs, "/boot/vmlinuz", kernel); // a symlink
+    try expectBtrfsFile(&fs, "/boot/initramfs-6.1.0.img", try fixtureBytes(arena, .text, 300000, 2)); // zstd extents
+    try expectBtrfsFile(&fs, "/boot/grub2/grub.cfg", try fixtureBytes(arena, .text, 1500, 3)); // inline, zstd
+    try expectBtrfsFile(&fs, "/root/etc/os-release", try fixtureBytes(arena, .text, 300, 4));
+    try expectBtrfsFile(&fs, "/home/user/notes", try fixtureBytes(arena, .text, 10, 5));
+    const sparse = try arena.alloc(u8, 700000);
+    @memset(sparse, 0);
+    @memset(sparse[300000..][0..5000], 'x');
+    try expectBtrfsFile(&fs, "/root/sparse", sparse);
+    try testing.expectEqual(null, try fs.lookup("/boot/nope"));
+    try testing.expectEqual(null, try fs.lookup("/boot/vmlinuz-6.1.0/x"));
+    const entries = (try fs.lookup("/boot/loader/entries")).?;
+    try testing.expectEqual(1, (try fs.list(&entries)).len);
+
+    // rootflags=subvol=root: its files are found from its top too.
+    try testing.expectEqual(null, try fs.lookup("/etc/fstab"));
+    try fs.setSubvol("root", null);
+    try expectBtrfsFile(&fs, "/etc/fstab", "UUID=d751d330-1a8f-4e36-a511-d727edf3dbca / btrfs subvol=root 0 0\n");
+    const id = fs.extra.?.id;
+    fs.extra = null;
+    try fs.setSubvol(null, id);
+    try testing.expect(try fs.lookup("/etc/fstab") != null);
+
+    // On a GPT disk with an ESP, as the page loads it: BLS in the boot subvolume.
+    const esp = try fat_writer.build(arena, &.{
+        .{ .name = "EFI/fedora/grub.cfg", .data = "search --no-floppy --fs-uuid --set=dev d751d330-1a8f-4e36-a511-d727edf3dbca\nset prefix=($dev)/boot/grub2\nconfigfile $prefix/grub.cfg\n" },
+    }, .{ .size = 4 << 20, .type = .fat16 });
+    const gpt_bytes = try gptDisk(arena, esp, bytes);
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    // In the engine's memory: 4 MiB for everything the loader keeps.
+    const heap = try arena.alloc(u8, 4 << 20);
+    var fba: std.heap.FixedBufferAllocator = .init(heap);
+    const p, const rounds = try disk.withFetches(fba.allocator(), gpt_bytes, 128 << 10, planOf, .{ fba.allocator(), "", &why });
+    try testing.expectEqualStrings("Fedora Linux (6.1.0) 45 (Cloud Edition)", p.title);
+    try testing.expectEqualStrings("root=UUID=d751d330-1a8f-4e36-a511-d727edf3dbca rootflags=subvol=root console=ttyAMA0", p.cmdline);
+    try testing.expectEqualStrings("/boot/loader/entries", p.config);
+    try testing.expectEqualStrings("btrfs", p.volume.kind());
+    try testing.expectEqualStrings("d751d330-1a8f-4e36-a511-d727edf3dbca", p.volume.uuid);
+    try testing.expectEqual(1, p.volume.number);
+    try testing.expectEqual(kernel.len, p.kernel.size());
+    try testing.expect(rounds > 3 and rounds < 30);
+    const gpt_slice: []const u8 = gpt_bytes;
+    var gd = disk.memory(&gpt_slice);
+    fba.reset();
+    const q = try loader.plan(fba.allocator(), &gd, "", &why);
+    const k = try arena.alloc(u8, kernel.len);
+    try q.kernel.read(k);
+    try testing.expectEqualSlices(u8, kernel, k);
+    const initrd = try arena.alloc(u8, @intCast(q.initrds[0].size()));
+    try q.initrds[0].read(initrd);
+    try testing.expectEqualSlices(u8, try fixtureBytes(arena, .text, 300000, 2), initrd);
+}
+
+test "btrfs reader: a default subvolume, lzo, mixed block groups" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try btrfsFixture(arena, "lzo");
+    const slice: []const u8 = bytes;
+    var d = disk.memory(&slice);
+    var fs = (try btrfs.Fs.probe(arena, .whole(&d))).?;
+    try testing.expect(fs.default.id >= 256);
+    const kernel = try fixtureBytes(arena, .random, 40000, 6);
+    try expectBtrfsFile(&fs, "/boot/Image", kernel);
+    try expectBtrfsFile(&fs, "/vmlinuz", kernel); // an absolute symlink
+    try expectBtrfsFile(&fs, "/boot/initrd.img", try fixtureBytes(arena, .text, 200000, 7)); // lzo extents
+    try expectBtrfsFile(&fs, "/etc/small", try fixtureBytes(arena, .text, 1800, 9)); // inline, lzo
+    try expectBtrfsFile(&fs, "/etc/many/entry-with-a-longer-name-599", "file 599\n");
+    const many = (try fs.lookup("/etc/many")).?;
+    try testing.expectEqual(600, (try fs.list(&many)).len);
+
+    // The default subvolume's extlinux.conf, not the top level's.
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    const p, _ = try disk.withFetches(arena, bytes, 128 << 10, planOf, .{ arena, "", &why });
+    try testing.expectEqualStrings("right", p.title);
+    try testing.expectEqualStrings("root=LABEL=lzo rw", p.cmdline);
+    try testing.expectEqualStrings("lzo", p.volume.label);
+}
+
+test "btrfs reader: 4 KiB nodes (a deeper tree), zlib" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try btrfsFixture(arena, "zlib");
+    const slice: []const u8 = bytes;
+    var d = disk.memory(&slice);
+    var fs = (try btrfs.Fs.probe(arena, .whole(&d))).?;
+    try expectBtrfsFile(&fs, "/boot/vmlinuz", try fixtureBytes(arena, .text, 300000, 8)); // zlib extents
+    try expectBtrfsFile(&fs, "/boot/small", try fixtureBytes(arena, .text, 1800, 10)); // inline, zlib
+    try expectBtrfsFile(&fs, "/many/f0", "file 0\n");
+    try expectBtrfsFile(&fs, "/many/f1999", "file 1999\n");
+    const many = (try fs.lookup("/many")).?;
+    try testing.expectEqual(2000, (try fs.list(&many)).len);
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    const p, _ = try disk.withFetches(arena, bytes, 128 << 10, planOf, .{ arena, "", &why });
+    try testing.expectEqualStrings("zlib", p.title);
+}
+
+/// Loads `bytes` as the page would (the plan, then its files) and returns whether it worked;
+/// any error is fine, a crash or a hang is not.
+fn loadsCleanly(heap: []u8, bytes: []const u8) bool {
+    var fba: std.heap.FixedBufferAllocator = .init(heap);
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    const slice: []const u8 = bytes;
+    var d = disk.memory(&slice);
+    _ = planOf(&d, fba.allocator(), "", &why) catch return false;
+    return true;
+}
+
+test "btrfs reader: corrupt and truncated filesystems fail cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const heap = try arena.alloc(u8, 4 << 20);
+    var prng: std.Random.DefaultPrng = .init(117);
+    const r = prng.random();
+    inline for (.{ "zstd", "lzo", "zlib" }) |name| {
+        const bytes = try btrfsFixture(arena, name);
+        try testing.expect(loadsCleanly(heap, bytes));
+        var d = disk.memory(&@as([]const u8, bytes));
+        const fs = (try btrfs.Fs.probe(arena, .whole(&d))).?;
+        // The tree blocks (and the superblock): where the filesystem's id is, block-aligned.
+        var nodes: std.ArrayList(usize) = .empty;
+        var at: usize = 0;
+        while (at + fs.nodesize <= bytes.len) : (at += fs.sectorsize) {
+            if (std.mem.eql(u8, bytes[at + 0x20 ..][0..16], &fs.fsid)) try nodes.append(arena, at);
+        }
+        try testing.expect(nodes.items.len > 5);
+        // Everything else that isn't zero (file data, compressed extents), by sector.
+        var data: std.ArrayList(usize) = .empty;
+        at = 0;
+        while (at + fs.sectorsize <= bytes.len) : (at += fs.sectorsize) {
+            if (!std.mem.allEqual(u8, bytes[at..][0..fs.sectorsize], 0)) try data.append(arena, at);
+        }
+        const saved = try arena.alloc(u8, fs.nodesize);
+        var loaded: u32 = 0;
+        for (0..1500) |round| {
+            // A tree block with some of its bytes or fields changed, and its checksum made
+            // right again (else that is all the reader would see).
+            const node = if (round % 4 == 3) data.items[r.uintLessThan(usize, data.items.len)] else nodes.items[r.uintLessThan(usize, nodes.items.len)];
+            const size: usize = if (node == 0x10000) 4096 else fs.nodesize;
+            const block = bytes[node..][0..size];
+            @memcpy(saved[0..size], block);
+            for (0..r.intRangeAtMost(usize, 1, 4)) |_| {
+                const where = if (r.boolean()) r.uintLessThan(usize, @min(size, 0x200)) else r.uintLessThan(usize, size);
+                switch (r.uintLessThan(u8, 4)) {
+                    0 => block[where] ^= @as(u8, 1) << r.int(u3),
+                    1 => block[where] = r.int(u8),
+                    2 => if (where + 8 <= size) std.mem.writeInt(u64, block[where..][0..8], r.int(u64), .little),
+                    else => if (where + 4 <= size) std.mem.writeInt(u32, block[where..][0..4], r.uintLessThan(u32, 0x30000), .little),
+                }
+            }
+            if (round % 4 != 3) std.mem.writeInt(u32, block[0..4], std.hash.crc.Crc32Iscsi.hash(block[32..]), .little);
+            if (loadsCleanly(heap, bytes)) loaded += 1;
+            @memcpy(block, saved[0..size]);
+        }
+        // Many changes don't matter (unused bytes, other files).
+        try testing.expect(loaded > 0);
+        // Cut short anywhere.
+        for (0..200) |_| _ = loadsCleanly(heap, bytes[0..r.uintLessThan(usize, bytes.len)]);
+        try testing.expect(loadsCleanly(heap, bytes));
+    }
+}
+
+test "loader: a btrfs it can't read says so" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try btrfsFixture(arena, "zlib");
+    // Two devices.
+    std.mem.writeInt(u64, bytes[0x10000 + 0x88 ..][0..8], 2, .little);
+    std.mem.writeInt(u32, bytes[0x10000..][0..4], std.hash.crc.Crc32Iscsi.hash(bytes[0x10000 + 32 ..][0 .. 4096 - 32]), .little);
+    const slice: []const u8 = bytes;
+    var d = disk.memory(&slice);
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    try testing.expectError(error.NoFilesystem, loader.plan(arena, &d, "", &why));
+    try testing.expectEqualStrings("no partition with an ext2/3/4, btrfs or FAT filesystem; can't read the disk (unsupported)", why.buffered());
 }

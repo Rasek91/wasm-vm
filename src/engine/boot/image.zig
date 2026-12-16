@@ -3,10 +3,11 @@
 //! starts at the kernel's first instruction at EL1h, with the MMU off, all of DAIF masked and
 //! X0 holding the DTB's address.
 //!
-//! Kernel files: the raw `Image` (its 64-byte header has "ARM\x64" at 0x38), a gzip-compressed
-//! Image (`Image.gz`), or an EFI zboot image (`vmlinuz.efi`, a PE file whose header says where
-//! its compressed Image payload is and how it is compressed; only gzip so far), which is what
-//! Alpine's `vmlinuz-virt` is. The EFI stub is not run: the payload is unpacked directly.
+//! Kernel files: the raw `Image` (its 64-byte header has "ARM\x64" at 0x38), a gzip- or
+//! zstd-compressed Image (`Image.gz`, `Image.zst`), or an EFI zboot image (`vmlinuz.efi`, a PE
+//! file whose header says where its compressed Image payload is and how it is compressed: gzip,
+//! as Alpine's `vmlinuz-virt`, or zstd, as Fedora's `vmlinuz`). The EFI stub is not run: the
+//! payload is unpacked directly.
 //!
 //! RAM layout from its start: the DTB, the kernel at 2 MiB (+ text_offset), its image_size
 //! (which includes the BSS), then the initrd at the next 2 MiB boundary. The host first copies
@@ -28,7 +29,7 @@ pub const stage_align = 64 << 10;
 pub const Error = error{
     /// Neither an Image, a gzip file nor an EFI zboot image.
     NotAKernel,
-    /// A zboot image with a compression other than gzip.
+    /// A zboot image with a compression other than gzip and zstd.
     UnsupportedCompression,
     /// The compressed data is corrupt.
     BadCompression,
@@ -54,10 +55,14 @@ pub fn header(image: []const u8) Error!Header {
     };
 }
 
-pub const Format = enum { image, gzip, zboot };
+pub const Format = enum { image, gzip, zstd, zboot };
+
+/// A zstd frame's magic, little-endian.
+const zstd_magic = 0xfd2f_b528;
 
 pub fn format(file: []const u8) Error!Format {
     if (file.len >= 2 and file[0] == 0x1f and file[1] == 0x8b) return .gzip;
+    if (file.len >= 4 and std.mem.readInt(u32, file[0..4], .little) == zstd_magic) return .zstd;
     if (file.len >= header_size and std.mem.eql(u8, file[0..2], "MZ") and std.mem.eql(u8, file[4..8], "zimg")) return .zboot;
     _ = try header(file);
     return .image;
@@ -73,6 +78,7 @@ pub fn unpack(file: []const u8, dest: []u8) Error!usize {
             return file.len;
         },
         .gzip => return gunzip(file, dest),
+        .zstd => return unzstd(file, dest),
         .zboot => {
             // The zboot header: payload offset and size at 8 and 12, the compression's name at
             // 24 (drivers/firmware/efi/libstub/zboot-header.S).
@@ -80,8 +86,10 @@ pub fn unpack(file: []const u8, dest: []u8) Error!usize {
             const size = std.mem.readInt(u32, file[12..16], .little);
             if (offset > file.len or file.len - offset < size) return error.NotAKernel;
             const compression = std.mem.sliceTo(file[24..32], 0);
-            if (!std.mem.eql(u8, compression, "gzip")) return error.UnsupportedCompression;
-            return gunzip(file[offset..][0..size], dest);
+            const payload = file[offset..][0..size];
+            if (std.mem.eql(u8, compression, "gzip")) return gunzip(payload, dest);
+            if (std.mem.eql(u8, compression, "zstd") or std.mem.eql(u8, compression, "zstd22")) return unzstd(payload, dest);
+            return error.UnsupportedCompression;
         },
     }
 }
@@ -95,6 +103,20 @@ fn gunzip(data: []const u8, dest: []u8) Error!usize {
     // No buffer: it writes straight to `out`, whose contents are the history window.
     decompress = .init(&in, .gzip, &.{});
     return decompress.reader.streamRemaining(&out) catch |err| switch (err) {
+        error.WriteFailed => error.TooLarge,
+        error.ReadFailed => error.BadCompression,
+    };
+}
+
+var zstd: std.compress.zstd.Decompress = undefined;
+
+fn unzstd(data: []const u8, dest: []u8) Error!usize {
+    var in: std.Io.Reader = .fixed(data);
+    var out: std.Io.Writer = .fixed(dest);
+    // Straight to `out`, which holds the whole Image: any window size goes (zboot's are up to
+    // 128 MiB, `zstd -22 --ultra`).
+    zstd = .init(&in, &.{}, .{ .window_len = std.math.maxInt(u32) });
+    return zstd.reader.streamRemaining(&out) catch |err| switch (err) {
         error.WriteFailed => error.TooLarge,
         error.ReadFailed => error.BadCompression,
     };
@@ -160,6 +182,17 @@ fn gzip(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// A zstd frame holding `data` (under 128 KiB) as one raw block: std has no zstd compressor.
+fn zstdRaw(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
+    const out = try gpa.alloc(u8, 4 + 1 + 4 + 3 + data.len);
+    std.mem.writeInt(u32, out[0..4], zstd_magic, .little);
+    out[4] = 0xa0; // a single segment, a 4-byte content size
+    std.mem.writeInt(u32, out[5..9], @intCast(data.len), .little);
+    std.mem.writeInt(u24, out[9..12], @intCast(data.len << 3 | 1), .little); // the last block, raw
+    @memcpy(out[12..], data);
+    return out;
+}
+
 test header {
     var buf: [256]u8 = undefined;
     const h = try header(testImage(&buf, 0x1000));
@@ -198,8 +231,26 @@ test "raw, gzip and zboot kernels unpack to the same Image" {
     try std.testing.expectError(error.TooLarge, unpack(image, dest[0..1000]));
     gz[gz.len / 2] ^= 0xff;
     try std.testing.expectError(error.BadCompression, unpack(gz, &dest));
-    @memcpy(zboot[24..28], "zstd");
+    @memcpy(zboot[24..28], "lz4\x00");
     try std.testing.expectError(error.UnsupportedCompression, unpack(zboot, &dest));
+
+    // zstd, and zstd in a zboot wrapper (Fedora's vmlinuz).
+    const zst = try zstdRaw(gpa, image);
+    defer gpa.free(zst);
+    try std.testing.expectEqual(Format.zstd, try format(zst));
+    const zzboot = try gpa.alloc(u8, 128 + zst.len);
+    defer gpa.free(zzboot);
+    @memcpy(zzboot[0..128], zboot[0..128]);
+    std.mem.writeInt(u32, zzboot[12..16], @intCast(zst.len), .little);
+    @memcpy(zzboot[24..28], "zstd");
+    @memcpy(zzboot[128..], zst);
+    for ([_][]const u8{ zst, zzboot }) |file| {
+        const n = try unpack(file, &dest);
+        try std.testing.expectEqualSlices(u8, image, dest[0..n]);
+    }
+    try std.testing.expectError(error.TooLarge, unpack(zst, dest[0..1000]));
+    zst[4] = 0xff; // reserved bits
+    try std.testing.expectError(error.BadCompression, unpack(zst, &dest));
 }
 
 test load {

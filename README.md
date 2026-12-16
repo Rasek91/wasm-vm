@@ -133,7 +133,7 @@ mirrors by itself (they send no CORS headers), so `wasm-vm cors-proxy` relays th
 on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
 
 ### Linux, images, devices
-Boot an arm64 Linux kernel (an `Image`, `Image.gz` or EFI zboot `vmlinuz`, e.g. Alpine's
+Boot an arm64 Linux kernel (an `Image`, `Image.gz`, `Image.zst` or EFI zboot `vmlinuz`, e.g. Alpine's
 `netboot/vmlinuz-virt`; the stage 5b tests used Linux 6.18 from Alpine v3.24):
 ```sh
 zig build && zig-out/bin/wasm-vm serve --kernel vmlinuz-virt [--initrd initramfs]
@@ -320,9 +320,12 @@ zig-out/bin/wasm-vm serve --image img/
 Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2) with its own
 kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
 clusters and backing files; all-zero clusters aren't stored), and the page's direct loader reads
-the partitions (ext4 or FAT, read-only) through the chunks, finds the boot entry in
+the partitions (ext4, FAT or btrfs, read-only) through the chunks, finds the boot entry in
 `extlinux.conf`, systemd-boot loader entries or `grub.cfg`, and boots its kernel (`Image`,
-`Image.gz` or EFI zboot), initrd and command line, plus `console=ttyAMA0`:
+`Image.gz`, `Image.zst` or EFI zboot with gzip or zstd), initrd and command line, plus
+`console=ttyAMA0 systemd.default_device_timeout_sec=600` (under emulation udev can take longer
+than systemd's default 45 s to bring up a device, and a system that waits for one, as Fedora does
+for its partitions, would end in emergency mode):
 ```sh
 zig-out/bin/wasm-vm image --disk debian-13-genericcloud-arm64.qcow2 --cidata seed/ --out img/
 zig-out/bin/wasm-vm serve --image img/
@@ -332,6 +335,18 @@ a cloud-init NoCloud seed (`meta-data`, and `user-data` with e.g. a password for
 that are configured by cloud-init, plus a `vendor-data` of wasm-vm's if the directory has none (it
 makes the guest trust the fetch network's CA, below). `?extra=` replaces the arguments added to the entry's command
 line, `?append=` the whole command line, and `?entry=<n|title>` picks another boot entry.
+
+On btrfs (Fedora's cloud images, openSUSE) the loader reads one device's filesystem: the chunk
+tree, the subvolumes, and files stored inline, as extents or compressed (zlib, lzo, zstd). Paths
+are looked up in the default subvolume (what Linux mounts), then from the top level (where GRUB
+starts), and the entry's kernel and initrd also in the subvolume of its `rootflags=subvol=` (or
+`subvolid=`). Profiles that stripe data across devices (RAID0/10/5/6 with several stripes) and
+filesystems on several devices are refused; checksums of the trees are checked, those of file
+data aren't. So Fedora's cloud image boots as it is, with SELinux enforcing (its files keep their
+labels):
+```sh
+zig-out/bin/wasm-vm image --disk Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2 --cidata seed/ --out img/
+```
 
 Give the guest a network: `wasm-vm wisp` is a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
 server (TCP and UDP over one WebSocket), and the page connects to it when its URL has
