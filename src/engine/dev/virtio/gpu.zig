@@ -1,5 +1,5 @@
-//! virtio-gpu (virtio 1.x, 5.7) on the virtio-mmio transport, 2D only (no virgl, no blobs, no
-//! EDID): one scanout and the cursor, what Linux's virtio_gpu DRM driver needs for fbcon and a
+//! virtio-gpu (virtio 1.x, 5.7) on the virtio-mmio transport, 2D only (no virgl, no blobs): one
+//! scanout, the cursor and an EDID, what Linux's virtio_gpu DRM driver needs for fbcon and a
 //! Wayland compositor.
 //!
 //! The guest draws into resources: images whose memory (the backing) is a list of guest RAM
@@ -14,6 +14,13 @@
 //! only read guest RAM and write the pool and the replies, so check mode's reference device does
 //! the same with the same results, without a pool (`host` null): it keeps the same resource table
 //! and pool allocation, so its replies match, but copies no pixels.
+//!
+//! The display mode is the host's (`resize`): GET_DISPLAY_INFO reports it and GET_EDID gives an
+//! EDID with it as the preferred timing (`edid`). A compositor that doesn't change its mode when
+//! the monitor's preferred one changes (Weston keeps its output as it is) follows a monitor that
+//! is unplugged and plugged in again, so a resize while the guest shows a scanout does that: the
+//! scanout reads as disconnected until the guest turns it off (SET_SCANOUT 0: its compositor
+//! let go of the output), or the host says so (`reconnect`), then as connected with the new mode.
 //!
 //! Everything but the pool's contents is in `Gpu` (plain data): resources, the pool's allocation,
 //! the scanout, the cursor and the display mode. The pool can be rebuilt from the backings.
@@ -60,6 +67,7 @@ pub const Cmd = struct {
     pub const transfer_to_host_2d = 0x0105;
     pub const resource_attach_backing = 0x0106;
     pub const resource_detach_backing = 0x0107;
+    pub const get_edid = 0x010a;
     pub const update_cursor = 0x0300;
     pub const move_cursor = 0x0301;
 };
@@ -67,6 +75,7 @@ pub const Cmd = struct {
 pub const Resp = struct {
     pub const ok_nodata = 0x1100;
     pub const ok_display_info = 0x1101;
+    pub const ok_edid = 0x1104;
     pub const err_unspec = 0x1200;
     pub const err_out_of_memory = 0x1201;
     pub const err_invalid_scanout_id = 0x1202;
@@ -74,6 +83,8 @@ pub const Resp = struct {
     pub const err_invalid_parameter = 0x1205;
 };
 
+/// VIRTIO_GPU_F_EDID: the device answers GET_EDID.
+pub const f_edid: u64 = 1 << 1;
 /// VIRTIO_GPU_FLAG_FENCE: the reply carries the command's fence.
 pub const flag_fence = 1;
 /// VIRTIO_GPU_EVENT_DISPLAY: the display configuration changed (events_read).
@@ -81,6 +92,10 @@ pub const event_display = 1;
 pub const hdr_len = 24;
 /// The GET_DISPLAY_INFO reply: the header and 16 scanouts (rectangle, enabled, flags).
 pub const display_info_len = hdr_len + 16 * 24;
+/// The GET_EDID reply: the header, the EDID's size and padding, and room for 1024 bytes of it.
+pub const edid_reply_len = hdr_len + 8 + 1024;
+/// The EDID's size: the base block, no extensions.
+pub const edid_len = 128;
 
 /// The 2D formats (enum virtio_gpu_formats), named by their bytes in memory: all 32 bits a pixel.
 pub const Format = enum(u32) {
@@ -151,6 +166,10 @@ pub const Scanout = struct {
     rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
 };
 
+/// Where a resize while the guest shows a scanout is (see the top): `unplugged` reads as
+/// disconnected, `reported` once the driver has read that.
+pub const Replug = enum(u8) { none, unplugged, reported };
+
 pub const Cursor = struct {
     /// 0: hidden.
     resource: u32 = 0,
@@ -181,8 +200,9 @@ pub const Display = extern struct {
     dirty_x1: u32 = 0,
     dirty_y1: u32 = 0,
     cursor_visible: u32 = 0,
-    /// The cursor's position on the scanout and its hotspot; `cursor` (the image, RGBA) changed
-    /// when `cursor_serial` did.
+    /// The cursor's position on the scanout (its image's top-left: Linux's driver sends its
+    /// cursor plane's position) and its hotspot; `cursor` (the image, RGBA) changed when
+    /// `cursor_serial` did.
     cursor_x: i32 = 0,
     cursor_y: i32 = 0,
     hot_x: u32 = 0,
@@ -247,6 +267,10 @@ pub const Gpu = struct {
     units: u32 = 0,
     scanout: Scanout = .{},
     cursor: Cursor = .{},
+    replug: Replug = .none,
+    /// A display event came while the driver still had the last one to clear (Linux clears what
+    /// it read when it's done, which would lose it): raised again after the clear.
+    rearm: bool = false,
     stats: Stats = .{},
 
     /// Sets the device up in place (the transport points back at it), without a pool.
@@ -259,7 +283,7 @@ pub const Gpu = struct {
         g.transport.backend = .{
             .ctx = g,
             .device_id = device_id,
-            .features = mmio.f_version_1 | mmio.f_indirect_desc,
+            .features = mmio.f_version_1 | mmio.f_indirect_desc | f_edid,
             .n_queues = 2,
             .queue_max = queue_max,
             .config = config,
@@ -314,7 +338,7 @@ pub const Gpu = struct {
     /// the units in use, `poolRuns`), and the display the page reads.
     pub fn save(g: *const Gpu, w: *snapshot.Writer) snapshot.Error!void {
         try g.transport.save(w);
-        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "stats" }) |f| {
+        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "replug", "rearm", "stats" }) |f| {
             try w.value(@field(g, f));
         }
         if (g.host) |h| try w.value(h.display.*);
@@ -325,7 +349,7 @@ pub const Gpu = struct {
     pub fn load(g: *Gpu, r: *snapshot.Reader) snapshot.Error!void {
         try g.transport.load(r);
         const units = g.units;
-        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "stats" }) |f| {
+        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "replug", "rearm", "stats" }) |f| {
             @field(g, f) = try r.value(@TypeOf(@field(g, f)));
         }
         if (g.units != units) return error.Corrupt;
@@ -365,10 +389,12 @@ pub const Gpu = struct {
     }
 
     /// The host changes the display mode: the driver is told (a configuration change) and reads
-    /// it again. False if it's out of range.
+    /// it again. While the guest shows a scanout, the monitor is unplugged first (see the top).
+    /// False if it's out of range.
     pub fn resize(g: *Gpu, width: u32, height: u32) bool {
         if (!validMode(width, height)) return false;
         g.mode = .{ width, height };
+        if (g.scanout.resource != 0 or g.replug != .none) g.replug = .unplugged;
         g.events |= event_display;
         if (g.host) |h| {
             h.display.acquire();
@@ -377,6 +403,20 @@ pub const Gpu = struct {
             h.display.mode_height = height;
             h.display.changed();
         }
+        g.transport.configChanged();
+        return true;
+    }
+
+    /// Plugs the monitor in again after a resize unplugged it: the driver is told, and reads the
+    /// new mode. False if it wasn't unplugged.
+    pub fn reconnect(g: *Gpu) bool {
+        if (g.replug == .none) return false;
+        g.replug = .none;
+        if (g.events & event_display != 0) {
+            g.rearm = true;
+            return true;
+        }
+        g.events |= event_display;
         g.transport.configChanged();
         return true;
     }
@@ -498,10 +538,11 @@ pub const Gpu = struct {
         var hdr: [hdr_len]u8 = undefined;
         if (!req.read(0, &hdr)) return 0;
         g.stats.commands += 1;
-        var out: [display_info_len]u8 = @splat(0);
+        var out: [edid_reply_len]u8 = @splat(0);
         const kind = le(hdr[0..4]);
         const resp: u32 = switch (kind) {
             Cmd.get_display_info => g.displayInfo(out[hdr_len..]),
+            Cmd.get_edid => g.getEdid(req, out[hdr_len..]),
             Cmd.resource_create_2d => g.create2d(req),
             Cmd.resource_unref => g.unref(req),
             Cmd.set_scanout => g.setScanoutCmd(req),
@@ -518,15 +559,30 @@ pub const Gpu = struct {
             std.mem.writeInt(u32, out[4..8], flag_fence, .little);
             @memcpy(out[8..21], hdr[8..21]);
         }
-        return req.reply(out[0..if (resp == Resp.ok_display_info) display_info_len else hdr_len]);
+        const len: usize = switch (resp) {
+            Resp.ok_display_info => display_info_len,
+            Resp.ok_edid => edid_reply_len,
+            else => hdr_len,
+        };
+        return req.reply(out[0..len]);
     }
 
-    fn displayInfo(g: *const Gpu, out: []u8) u32 {
-        // Scanout 0: the mode at (0, 0), enabled.
+    fn displayInfo(g: *Gpu, out: []u8) u32 {
+        // Scanout 0: the mode at (0, 0), enabled unless a resize unplugged it.
         std.mem.writeInt(u32, out[8..12], g.mode[0], .little);
         std.mem.writeInt(u32, out[12..16], g.mode[1], .little);
-        std.mem.writeInt(u32, out[16..20], 1, .little);
+        std.mem.writeInt(u32, out[16..20], @intFromBool(g.replug == .none), .little);
+        if (g.replug == .unplugged) g.replug = .reported;
         return Resp.ok_display_info;
+    }
+
+    fn getEdid(g: *const Gpu, req: Request, out: []u8) u32 {
+        // struct virtio_gpu_cmd_get_edid: scanout, padding; the reply: size, padding, the EDID.
+        const scanout = req.int(hdr_len) orelse return Resp.err_unspec;
+        if (scanout != 0) return Resp.err_invalid_scanout_id;
+        std.mem.writeInt(u32, out[0..4], edid_len, .little);
+        out[8..][0..edid_len].* = edid(g.mode[0], g.mode[1]);
+        return Resp.ok_edid;
     }
 
     fn create2d(g: *Gpu, req: Request) u32 {
@@ -620,6 +676,8 @@ pub const Gpu = struct {
         if (scanout != 0) return Resp.err_invalid_scanout_id;
         if (id == 0) {
             g.setScanout(.{});
+            // The guest let go of the unplugged monitor: plug it in again.
+            if (g.replug == .reported) _ = g.reconnect();
             return Resp.ok_nodata;
         }
         const r = g.find(id) orelse return Resp.err_invalid_resource_id;
@@ -742,12 +800,20 @@ pub const Gpu = struct {
                 d.acquire();
                 defer d.release();
                 if (r) |res| {
-                    // The top-left 64 x 64 pixels of the resource (as last transferred).
+                    // The top-left 64 x 64 pixels of the resource. Linux's cursors are ARGB in
+                    // resources it makes XRGB (all its dumb buffers): from the backing (the guest
+                    // transferred it just before), with the alpha the X format's pixels have.
                     @memset(&d.cursor, 0);
                     const w: usize = @min(res.width, cursor_size);
+                    const stride: usize = @intCast(res.stride());
+                    const table = g.entries(res);
+                    var backing: Backing = .{ .entries = table orelse &.{}, .ram = g.transport.mem.ram };
                     for (0..@min(res.height, cursor_size)) |row| {
-                        const src = g.pool(res.pixels, res.stride() * res.height).?[row * @as(usize, @intCast(res.stride())) ..][0 .. w * 4];
-                        @memcpy(d.cursor[row * cursor_size * 4 ..][0 .. w * 4], src);
+                        const out = d.cursor[row * cursor_size * 4 ..][0 .. w * 4];
+                        if (table != null) {
+                            backing.copy(row * stride, out);
+                            convert(withAlpha(res.format), @alignCast(std.mem.bytesAsSlice(u32, out)));
+                        } else @memcpy(out, g.pool(res.pixels, res.stride() * res.height).?[row * stride ..][0 .. w * 4]);
                     }
                     d.cursor_serial +%= 1;
                 }
@@ -787,6 +853,11 @@ pub const Gpu = struct {
         const g: *Gpu = @ptrCast(@alignCast(ctx));
         // events_clear.
         if (offset >= 4 and offset < 8) g.events &= ~(@as(u32, value) << @intCast(8 * (offset - 4)));
+        if (g.rearm and g.events & event_display == 0) {
+            g.rearm = false;
+            g.events |= event_display;
+            g.transport.configChanged();
+        }
     }
 
     fn resetBackend(ctx: *anyopaque) void {
@@ -795,6 +866,8 @@ pub const Gpu = struct {
         g.used = @splat(0);
         g.events = 0;
         g.cursor = .{};
+        g.replug = .none;
+        g.rearm = false;
         g.setScanout(.{});
         const h = g.host orelse return;
         h.display.acquire();
@@ -803,6 +876,79 @@ pub const Gpu = struct {
         h.display.changed();
     }
 };
+
+/// An EDID 1.4 base block for a monitor whose preferred (and native) mode is `width` x `height` at
+/// 60 Hz: digital, sRGB, 96 dpi, the established 640x480, 800x600 and 1024x768 and a few standard
+/// modes, range limits (so the guest may infer more modes, as it would without an EDID), the name
+/// "wasm-vm". The timing's blanking is CVT reduced blanking's horizontal one with a vertical one of
+/// at least 460 us.
+pub fn edid(width: u32, height: u32) [edid_len]u8 {
+    var e: [edid_len]u8 = @splat(0);
+    e[0..8].* = .{ 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+    // Manufacturer "WVM" (5-bit letters), product 1, serial 0, made in 2026 (week unknown).
+    const id: u16 = ('W' - '@') << 10 | ('V' - '@') << 5 | ('M' - '@');
+    std.mem.writeInt(u16, e[8..10], id, .big);
+    std.mem.writeInt(u16, e[10..12], 1, .little);
+    e[17] = 2026 - 1990;
+    e[18] = 1;
+    e[19] = 4;
+    // Digital, 8 bits a colour, DisplayPort; the size in cm; gamma 2.2; sRGB, the preferred
+    // timing is native, continuous frequency (the range limits below).
+    e[20] = 0xa5;
+    const mm = [2]u32{ width * 254 / 960, height * 254 / 960 };
+    e[21] = @intCast((mm[0] + 5) / 10);
+    e[22] = @intCast((mm[1] + 5) / 10);
+    e[23] = 120;
+    e[24] = 0x07;
+    // sRGB's chromaticity (red, green, blue, white x and y, in 1024ths).
+    const c = [8]u32{ 655, 338, 307, 614, 154, 61, 320, 337 };
+    e[25] = @intCast((c[0] & 3) << 6 | (c[1] & 3) << 4 | (c[2] & 3) << 2 | (c[3] & 3));
+    e[26] = @intCast((c[4] & 3) << 6 | (c[5] & 3) << 4 | (c[6] & 3) << 2 | (c[7] & 3));
+    for (c, 0..) |v, i| e[27 + i] = @intCast(v >> 2);
+    // Established timings: 640x480, 800x600 and 1024x768 at 60 Hz.
+    e[35] = 0x21;
+    e[36] = 0x08;
+    // Standard timings ((width / 8 - 31), aspect << 6 | (refresh - 60)): 1280x800, 1280x1024,
+    // 1440x900, 1600x900, 1600x1200, 1680x1050, 1920x1080, 1920x1200, all at 60 Hz.
+    const std_modes = [8][2]u8{ .{ 129, 0x00 }, .{ 129, 0x80 }, .{ 149, 0x00 }, .{ 169, 0xc0 }, .{ 169, 0x40 }, .{ 179, 0x00 }, .{ 209, 0xc0 }, .{ 209, 0x00 } };
+    for (std_modes, 0..) |m, i| e[38 + 2 * i ..][0..2].* = m;
+    // The preferred timing.
+    const t = e[54..72];
+    const hfront = 48;
+    const hsync = 32;
+    const hblank = 160;
+    const vfront = 3;
+    const vsync = 6;
+    // vblank / (60 * (height + vblank)) s >= 460 us.
+    const vblank = @max(vfront + vsync + 6, (height * 27_600 + 972_399) / 972_400);
+    const clock = (@as(u64, width + hblank) * (height + vblank) * 60 + 5_000) / 10_000;
+    std.mem.writeInt(u16, t[0..2], @intCast(clock), .little);
+    t[2] = @truncate(width);
+    t[3] = @truncate(hblank);
+    t[4] = @intCast((width >> 8) << 4 | (hblank >> 8));
+    t[5] = @truncate(height);
+    t[6] = @truncate(vblank);
+    t[7] = @intCast((height >> 8) << 4 | (vblank >> 8));
+    t[8] = hfront;
+    t[9] = hsync;
+    t[10] = vfront << 4 | vsync;
+    t[11] = 0;
+    t[12] = @truncate(mm[0]);
+    t[13] = @truncate(mm[1]);
+    t[14] = @intCast((mm[0] >> 8) << 4 | (mm[1] >> 8));
+    // Digital separate sync, +hsync, -vsync (as CVT reduced blanking).
+    t[17] = 0x1a;
+    // Range limits: 50-75 Hz, 30-150 kHz, 300 MHz at most, no timing formula.
+    e[72..90].* = .{ 0, 0, 0, 0xfd, 0, 50, 75, 30, 150, 30, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20 };
+    // The name.
+    e[90..108].* = .{ 0, 0, 0, 0xfc, 0, 'w', 'a', 's', 'm', '-', 'v', 'm', 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20 };
+    // A dummy descriptor.
+    e[111] = 0x10;
+    var sum: u8 = 0;
+    for (e[0..127]) |b| sum +%= b;
+    e[127] = 0 -% sum;
+    return e;
+}
 
 /// Reads a backing front to back (rows come in order, so the walk goes on from where it was).
 const Backing = struct {
@@ -845,6 +991,17 @@ pub fn convert(format: Format, px: []u32) void {
             while (i < px.len) : (i += 1) px[i] = pixel(f, u32, px[i]);
         },
     }
+}
+
+/// The format with alpha where `f` has an unused byte.
+fn withAlpha(f: Format) Format {
+    return switch (f) {
+        .b8g8r8x8 => .b8g8r8a8,
+        .x8r8g8b8 => .a8r8g8b8,
+        .x8b8g8r8 => .a8b8g8r8,
+        .r8g8b8x8 => .r8g8b8a8,
+        else => f,
+    };
 }
 
 /// A pixel (as a little-endian word: the first byte lowest) of format `f` as RGBA.
@@ -1271,6 +1428,143 @@ test "Gpu: cursor, resize, reset, and a reference device without a pool" {
     try std.testing.expectEqual(1, mirror.count());
     try std.testing.expectEqual(g.unitsUsed(), mirror.unitsUsed());
     try std.testing.expect(mirror.transport.backend.ctx == @as(*anyopaque, &mirror));
+}
+
+test "edid: the mode as the preferred timing, at 60 Hz, a valid block" {
+    for ([_][2]u32{ .{ 1024, 768 }, .{ 2560, 1600 }, .{ 64, 64 }, .{ 1366, 768 } }) |m| {
+        const e = edid(m[0], m[1]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 }, e[0..8]);
+        var sum: u8 = 0;
+        for (e) |b| sum +%= b;
+        try std.testing.expectEqual(0, sum);
+        try std.testing.expectEqual(.{ 1, 4 }, .{ e[18], e[19] });
+        const t = e[54..72];
+        const w = @as(u32, t[2]) | @as(u32, t[4] >> 4) << 8;
+        const hblank = @as(u32, t[3]) | @as(u32, t[4] & 15) << 8;
+        const h = @as(u32, t[5]) | @as(u32, t[7] >> 4) << 8;
+        const vblank = @as(u32, t[6]) | @as(u32, t[7] & 15) << 8;
+        try std.testing.expectEqual(m, .{ w, h });
+        const clock: f64 = @floatFromInt(@as(u32, std.mem.readInt(u16, t[0..2], .little)) * 10_000);
+        const refresh = clock / @as(f64, @floatFromInt((w + hblank) * (h + vblank)));
+        try std.testing.expect(@abs(refresh - 60) < 0.1);
+        // At least 460 us of vertical blanking.
+        try std.testing.expect(@as(f64, @floatFromInt(vblank)) / (60 * @as(f64, @floatFromInt(h + vblank))) >= 460e-6);
+        try std.testing.expectEqualSlices(u8, "wasm-vm\n", e[95..103]);
+    }
+}
+
+test "Gpu: GET_EDID, and a resize unplugs the monitor until the guest lets go of it" {
+    const gpa = std.testing.allocator;
+    var gic: Gic = .{};
+    var irq: u32 = 0;
+    gic.attach(0, &irq);
+    const words = try gpa.alloc(u32, 16 * unit / 4);
+    defer gpa.free(words);
+    const ram = try gpa.create(queue.TestRam);
+    defer gpa.destroy(ram);
+    var g: Gpu = undefined;
+    var display: Display = undefined;
+    var d = setup(ram, &gic, &g, &display, std.mem.sliceAsBytes(words), 16);
+    try std.testing.expect(g.transport.backend.features & f_edid != 0);
+    const dev = g.device(0x0a00_0000);
+    const S = struct {
+        fn edidOf(drv: *TestDriver, scanout: u32) []const u8 {
+            var b: [hdr_len + 8]u8 = @splat(0);
+            std.mem.writeInt(u32, b[0..4], Cmd.get_edid, .little);
+            std.mem.writeInt(u32, b[hdr_len..][0..4], scanout, .little);
+            return drv.send(control_queue, &b, &.{});
+        }
+        /// Scanout 0 of GET_DISPLAY_INFO: width, height, enabled.
+        fn info(drv: *TestDriver) [3]u32 {
+            var hdr: [hdr_len]u8 = @splat(0);
+            std.mem.writeInt(u32, hdr[0..4], Cmd.get_display_info, .little);
+            const r = drv.send(control_queue, &hdr, &.{});
+            return .{ le(r[hdr_len + 8 ..][0..4]), le(r[hdr_len + 12 ..][0..4]), le(r[hdr_len + 16 ..][0..4]) };
+        }
+    };
+    var r = S.edidOf(&d, 0);
+    try std.testing.expectEqual(Resp.ok_edid, le(r[0..4]));
+    try std.testing.expectEqual(edid_len, le(r[hdr_len..][0..4]));
+    try std.testing.expectEqualSlices(u8, &edid(default_width, default_height), r[hdr_len + 8 ..][0..edid_len]);
+    try std.testing.expectEqual(Resp.err_invalid_scanout_id, le(S.edidOf(&d, 1)[0..4]));
+
+    // No scanout yet: a resize only changes the mode.
+    try std.testing.expect(g.resize(800, 600));
+    try std.testing.expectEqual(.{ 800, 600, 1 }, S.info(&d));
+    r = S.edidOf(&d, 0);
+    try std.testing.expectEqualSlices(u8, &edid(800, 600), r[hdr_len + 8 ..][0..edid_len]);
+    try std.testing.expect(!g.reconnect());
+
+    // A scanout: the monitor is unplugged until the driver has read that and turns the scanout off.
+    _ = d.cmd(Cmd.resource_create_2d, &.{ 1, @intFromEnum(Format.b8g8r8x8), 64, 64 });
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 64, 64, 0, 1 });
+    dev.write(dev.ctx, 0, 0x104, .b32, event_display);
+    try std.testing.expect(g.resize(1280, 800));
+    try std.testing.expectEqual(Replug.unplugged, g.replug);
+    // Turned off before the driver read it: still unplugged.
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(Replug.unplugged, g.replug);
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 64, 64, 0, 1 });
+    try std.testing.expectEqual(.{ 1280, 800, 0 }, S.info(&d));
+    try std.testing.expectEqual(Replug.reported, g.replug);
+    // As Linux does it: the scanout goes off while the driver handles the event, which it clears
+    // after; the new event comes after that clear.
+    dev.write(dev.ctx, 0, 0x064, .b32, mmio.int_config);
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(Replug.none, g.replug);
+    try std.testing.expectEqual(0, dev.read(dev.ctx, 0, 0x060, .b32) & mmio.int_config);
+    dev.write(dev.ctx, 0, 0x104, .b32, event_display);
+    try std.testing.expectEqual(event_display, dev.read(dev.ctx, 0, 0x100, .b32));
+    try std.testing.expectEqual(mmio.int_config, dev.read(dev.ctx, 0, 0x060, .b32) & mmio.int_config);
+    try std.testing.expectEqual(.{ 1280, 800, 1 }, S.info(&d));
+    // Or after the clear: at once.
+    dev.write(dev.ctx, 0, 0x104, .b32, event_display);
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 64, 64, 0, 1 });
+    try std.testing.expect(g.resize(1280, 720));
+    try std.testing.expectEqual(.{ 1280, 720, 0 }, S.info(&d));
+    dev.write(dev.ctx, 0, 0x104, .b32, event_display);
+    dev.write(dev.ctx, 0, 0x064, .b32, mmio.int_config);
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(event_display, dev.read(dev.ctx, 0, 0x100, .b32));
+    try std.testing.expectEqual(mmio.int_config, dev.read(dev.ctx, 0, 0x060, .b32) & mmio.int_config);
+    try std.testing.expectEqual(.{ 1280, 720, 1 }, S.info(&d));
+
+    // Or the host plugs it in again; a reset forgets the replug.
+    _ = d.cmd(Cmd.set_scanout, &.{ 0, 0, 64, 64, 0, 1 });
+    try std.testing.expect(g.resize(1024, 768));
+    try std.testing.expect(g.reconnect());
+    try std.testing.expectEqual(.{ 1024, 768, 1 }, S.info(&d));
+    try std.testing.expect(g.resize(800, 600));
+    dev.write(dev.ctx, 0, 0x070, .b32, 0);
+    try std.testing.expectEqual(Replug.none, g.replug);
+    try std.testing.expect(!g.rearm);
+}
+
+test "Gpu: a cursor in an XRGB resource keeps its alpha" {
+    const gpa = std.testing.allocator;
+    var gic: Gic = .{};
+    var irq: u32 = 0;
+    gic.attach(0, &irq);
+    const words = try gpa.alloc(u32, 16 * unit / 4);
+    defer gpa.free(words);
+    const ram = try gpa.create(queue.TestRam);
+    defer gpa.destroy(ram);
+    var g: Gpu = undefined;
+    var display: Display = undefined;
+    var d = setup(ram, &gic, &g, &display, std.mem.sliceAsBytes(words), 16);
+    const B = TestDriver.backing_at;
+    // 2 x 2, B G R A bytes: an opaque red pixel, the others transparent.
+    @memset(ram.bytes[B - TestDriver.base ..][0..16], 0);
+    @memcpy(ram.bytes[B - TestDriver.base ..][0..4], &[_]u8{ 0, 0, 0xff, 0xff });
+    _ = d.cmd(Cmd.resource_create_2d, &.{ 3, @intFromEnum(Format.b8g8r8x8), 2, 2 });
+    _ = d.attach(3, &.{.{ B, 16 }});
+    _ = d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 2, 2, 0, 0, 3 });
+    d.cursor(Cmd.update_cursor, 5, 6, 3, 1, 1);
+    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0, 0, 0xff, 0, 0, 0, 0 }, display.cursor[0..8]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, display.cursor[cursor_size * 4 ..][0..4]);
+    // The canvas's copy (the pool's) is opaque.
+    const pixels = std.mem.sliceAsBytes(words)[@as(usize, g.find(3).?.pixels) * unit ..];
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0xff }, pixels[4..8]);
 }
 
 test "convert: every format to RGBA" {

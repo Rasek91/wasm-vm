@@ -785,13 +785,14 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.check(arena, .{ .command = "umount /mnt/share && echo unmounted", .expect = &.{"unmounted"} });
 }
 
-/// The canvas: its size, the pixels that aren't (nearly) black, and a hash; "" without a display.
+/// The canvas (as the page reads it back, web/display.js `capture`): its size, the pixels that
+/// aren't (nearly) black, and a hash; "" without a display or while it's off.
 const canvas_js =
-    \\(() => { const c = document.getElementById('screen'); if (!c || !c.width || !window.vmDisplay) return '';
-    \\  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let lit = 0, hash = 0;
+    \\(async () => { if (!window.vmDisplay) return ''; const img = await window.vmDisplay.capture(); if (!img) return '';
+    \\  const d = img.data; let lit = 0, hash = 0;
     \\  for (let i = 0; i < d.length; i += 4) { if (d[i] + d[i + 1] + d[i + 2] > 60) lit++;
     \\    hash = (Math.imul(hash, 31) + (d[i] << 16 | d[i + 1] << 8 | d[i + 2])) | 0; }
-    \\  return JSON.stringify({ width: c.width, height: c.height, lit, hash }); })()
+    \\  return JSON.stringify({ width: img.width, height: img.height, lit, hash }); })()
 ;
 const Canvas = struct { width: u32, height: u32, lit: u32, hash: i32 };
 
