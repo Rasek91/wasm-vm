@@ -1,0 +1,99 @@
+name: ghcr-cleanup
+
+# Old versions of the packages the workflows push to ghcr.io/<owner>/wasm-vm/{wisp,demo,alpine}
+# (wisp.yml, pages.yml): build/ghcr-cleanup.sh lists every version, whether it is kept or deleted
+# and why (README.md, Deploy, has the rules). Every run is a dry run (the `plan` job, read-only)
+# unless deleting is turned on; the `delete` job, the only one that may write packages, runs
+# - when run by hand (Actions > ghcr-cleanup > Run workflow) with "delete" checked, or
+# - on the schedule and when a pull request of this repository is closed, once the repository
+#   variable GHCR_CLEANUP_DELETE is `true` (gh variable set GHCR_CLEANUP_DELETE --body true).
+# A closed pull request: only its own `pr-<n>` versions. The schedule and a run by hand: all the
+# rules let go. Pull requests get the dry run too (and the rules' tests), which deletes nothing.
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: Delete what the list marks DELETE (unchecked, only list it)
+        type: boolean
+        default: false
+      keep:
+        description: Builds of main to keep by their sha-<commit> tag
+        type: number
+        default: 10
+      pr:
+        description: Only this closed pull request's pr-<n> versions (empty, all)
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: ghcr-cleanup-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKAGES: wisp demo alpine
+  KEEP: ${{ inputs.keep || 10 }}
+  PR: ${{ github.event.action == 'closed' && github.event.pull_request.number || inputs.pr }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    steps:
+      # The full history: a sha-<commit> tag counts as a build of main only if the commit is on main.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.action == 'closed' && github.event.repository.default_branch || '' }}
+      - run: build/ghcr-cleanup-test.sh
+      - name: what would be deleted (a dry run)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          args=(--keep "$KEEP" --json plan.json)
+          [ -z "$PR" ] || args+=(--pr "$PR")
+          build/ghcr-cleanup.sh "${args[@]}" $PACKAGES | tee plan.txt
+          { echo '```'; grep '^==' plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ghcr-cleanup-plan
+          path: |
+            plan.txt
+            plan.json
+          retention-days: 30
+
+  delete:
+    needs: plan
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.delete) ||
+      (vars.GHCR_CLEANUP_DELETE == 'true' && (github.event_name == 'schedule' ||
+        (github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository)))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: read
+    steps:
+      # main's script, whatever branch the run came from.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+      - name: delete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          args=(--keep "$KEEP" --delete)
+          [ -z "$PR" ] || args+=(--pr "$PR")
+          build/ghcr-cleanup.sh "${args[@]}" $PACKAGES

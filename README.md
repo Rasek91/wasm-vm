@@ -106,7 +106,8 @@ on pull requests too; it pushes the demo images to ghcr.io, deploys the site fro
 `zig build e2e` against the deployed site (every scenario in engine32, `boot` and `snapshot` in
 engine64 with 2 vCPUs, and `#oci=` from its registry). `.github/workflows/wisp.yml` builds
 the Wisp server's container for amd64 and arm64, pushes it to ghcr.io and runs each on a runner
-of its architecture. (Deploy, below.)
+of its architecture. `.github/workflows/ghcr-cleanup.yml` lists the old versions on ghcr.io and
+deletes them once that is turned on. (Deploy, below.)
 
 ## Usage
 ### The demo
@@ -902,6 +903,30 @@ The workflows push every image to the GitHub Container Registry, under
   one ends up private (a private repository, or one pushed by hand), its owner makes it public on
   the package's page: Package settings > Danger Zone > Change visibility > Public (there is no API
   for it).
+- Old versions: `.github/workflows/ghcr-cleanup.yml` runs build/ghcr-cleanup.sh, which lists every
+  version of the three packages, whether it is kept or deleted, and why. The rules:
+  - only `pr-<n>` and `sha-<commit>` tags can go: a version with any other tag (`main`, `latest`,
+    `3.24`, `1.2.3`, `1.2`) stays, and a version goes only if all its tags can go (ghcr.io can't
+    remove one tag of a version);
+  - `pr-<n>` stays while pull request #n is open; `sha-<commit>` stays for the last 10 builds of main
+    (`--keep`), and goes for older ones and for a pull request's test merge commit (wisp.yml tags
+    those too);
+  - what a kept version refers to stays with it: a multi-arch index (the wisp image, and the demo OCI
+    image's index of its linux/arm64 image) is one version and each platform's manifest another,
+    untagged one. Deleting such an untagged manifest breaks the kept tag (`docker pull` of that
+    platform fails), so before anything untagged goes, every kept index is read from the registry
+    and its platforms are kept, and so are signatures and attestations (manifests with a `subject`)
+    of what is kept. If a kept version's manifest can't be read, nothing is deleted;
+  - anything else untagged goes once it is 6 hours old (`--min-age`; a younger one may be a platform
+    of a push that hasn't put up its index yet). Before deleting a version the script reads it again
+    and leaves it if its tags changed.
+
+  `build/ghcr-cleanup.sh wisp demo alpine` (gh logged in with `read:packages`) prints the list and
+  deletes nothing; build/ghcr-cleanup-test.sh tests the rules on made-up packages. The workflow
+  lists on every pull request, weekly and by hand; for a closed pull request only its `pr-<n>`
+  versions and their platforms. It deletes only when run by hand (Actions > ghcr-cleanup > Run
+  workflow, "delete" checked) or, for the schedule and closed pull requests, once the repository
+  variable `GHCR_CLEANUP_DELETE` is `true` (`gh variable set GHCR_CLEANUP_DELETE --body true`).
 
 ### The network: `wasm-vm wisp` in a container
 `build/Dockerfile.wisp` builds the static binary with Zig and puts it alone on an empty image
