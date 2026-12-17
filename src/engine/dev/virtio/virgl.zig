@@ -153,15 +153,25 @@ pub const Virgl = struct {
     stalled: bool = false,
     stats: Stats = .{},
 
+    /// Field by field: `.{}` of the whole would put a copy of these megabytes in the engine's data.
     pub fn init(v: *Virgl, ring: *Ring) void {
-        v.* = .{ .ring = ring };
-        ring.* = .{};
+        v.ring = ring;
+        @memset(&v.contexts, 0);
+        @memset(&v.resources, .{});
+        v.bytes = 0;
+        v.held_first = 0;
+        v.held_n = 0;
+        v.stalled = false;
+        v.stats = .{};
+        const header: *[@offsetOf(Ring, "data")]u8 = @ptrCast(ring);
+        @memset(header, 0);
+        ring.capacity = ring_bytes;
     }
 
     /// The device was reset: nothing is held, and the renderer drops everything.
     pub fn reset(v: *Virgl) void {
-        v.contexts = @splat(0);
-        v.resources = @splat(.{});
+        @memset(&v.contexts, 0);
+        @memset(&v.resources, .{});
         v.bytes = 0;
         v.held_first = 0;
         v.held_n = 0;
