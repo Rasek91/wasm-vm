@@ -39,6 +39,7 @@ const ABS_MAX = 32767;
 const RESIZE_MS = 300;
 // How long after a resize the display is plugged in again if the guest hasn't let go of it.
 const RECONNECT_MS = 10_000;
+const CAPTURE_WAIT_MS = 250; // gpu=virgl: how long a capture waits for the guest's next frame
 const RENDERS = ['webgl', 'offscreen', 'main'];
 const GPUS = ['2d', 'virgl'];
 
@@ -248,6 +249,10 @@ export class Screen {
     gl.uniform2i(this.originAt, x, y);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (!count) return;
+    if (this.waiting?.length) {
+      const image = this.readBack(width, height);
+      for (const done of this.waiting.splice(0)) done(image && { ...image, data: image.data.slice() });
+    }
     this.counts[0]++;
     this.counts[1] += width * height;
   }
@@ -379,6 +384,29 @@ export class Screen {
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
+    return this.readBack(width, height);
+  }
+
+  // capture() for the display's worker: with gpu=virgl the next frame the guest shows (the source
+  // drawn again could be half way through the guest's next frame), or after CAPTURE_WAIT_MS what
+  // capture() gives.
+  captureNext(done) {
+    if (!this.gl || !this.virgl || !this.source) {
+      done(this.capture());
+      return;
+    }
+    (this.waiting ??= []).push(done);
+    setTimeout(() => {
+      const i = this.waiting.indexOf(done);
+      if (i < 0) return;
+      this.waiting.splice(i, 1);
+      done(this.capture());
+    }, CAPTURE_WAIT_MS);
+  }
+
+  // The drawing buffer, top row first.
+  readBack(width, height) {
+    const gl = this.gl;
     const up = new Uint8Array(width * height * 4);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, up);
     const data = new Uint8ClampedArray(up.length);
@@ -433,6 +461,10 @@ export class Display {
           this.render = data.render;
         } else if (data.type === 'virgl') {
           this.virglStats = data.stats;
+        } else if (data.type === 'virgl-dump') {
+          const done = this.captures.get(data.id);
+          this.captures.delete(data.id);
+          done?.(data.dump);
         } else if (data.type === 'captured') {
           const done = this.captures.get(data.id);
           this.captures.delete(data.id);
@@ -485,6 +517,16 @@ export class Display {
     return new Promise((resolve) => {
       this.captures.set(id, resolve);
       this.worker.postMessage({ type: 'capture', id });
+    });
+  }
+
+  // gpu=virgl: the renderer's last programs (their TGSI and GLSL) and failures, for debugging: a Promise.
+  virglDump() {
+    if (this.screen) return Promise.resolve(null);
+    const id = (this.captureId = (this.captureId ?? 0) + 1);
+    return new Promise((resolve) => {
+      this.captures.set(id, resolve);
+      this.worker.postMessage({ type: 'virgl-dump', id });
     });
   }
 

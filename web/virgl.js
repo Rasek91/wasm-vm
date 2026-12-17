@@ -690,6 +690,16 @@ export class Renderer {
       glsl: what.glsl && { vs: cut(what.glsl.vs), fs: cut(what.glsl.fs) } });
   }
 
+  // The last programs linked and the last failures (Display.virglDump).
+  dump() {
+    const d = this.lastDraw;
+    const draw = d && { info: d.info, inputs: [...d.inputs], elements: (d.sub.elements?.elements ?? []).map((e) => e && { ...e, fmt: e.fmt && { ...e.fmt } }),
+      vbufs: d.sub.vbufs.map((vb) => vb && { stride: vb.stride, offset: vb.offset, handle: vb.res.handle, bytes: vb.res.data?.length,
+        floats: vb.res.data && [...new Float32Array(vb.res.data.buffer, vb.res.data.byteOffset, Math.min(64, vb.res.data.length >> 2))] }),
+      consts: d.sub.consts?.map((c) => c && [...c].slice(0, 64)) };
+    return { recent: this.recent ?? [], failures: this.failures ?? [], draw };
+  }
+
   statsNow() {
     return { ...this.stats, lastErrors: [...this.stats.lastErrors], lost: this.lost, contexts: this.contexts.size,
       resources: this.resources.size, hostBytes: this.hostBytes, programCache: this.programs.size,
@@ -1242,6 +1252,9 @@ export class Renderer {
     try {
       const glsl = linkTgsi(vs.parsed, fs.parsed, { swizzles: { vs: swizzles[0], fs: swizzles[1] }, alphaFunc, cbufs });
       p = this.link(glsl);
+      this.recent ??= [];
+      if (this.recent.length >= 8) this.recent.shift();
+      this.recent.push({ tgsi: [vs.source, fs.source], glsl });
     } catch (e) {
       this.stats.shaderErrors++;
       this.error(`program: ${e.message}`);
@@ -1304,6 +1317,7 @@ export class Renderer {
     gl.useProgram(p.program);
     gl.bindVertexArray(this.vao);
 
+    this.lastDraw = { sub, info, inputs: p.inputs };
     // Vertex attributes: element i feeds IN[i].
     const elements = sub.elements?.elements ?? [];
     const used = new Set();
@@ -1428,7 +1442,9 @@ export class Renderer {
     } else {
       gl.disable(gl.CULL_FACE);
     }
-    gl.frontFace((s0 >>> 15) & 1 ? gl.CCW : gl.CW);
+    // Gallium's front_ccw counts with y down (window row 0 the top): with GL's rows (row r = memory row r)
+    // that turns around, as in virglrenderer for its textures (not y_0_top).
+    gl.frontFace((s0 >>> 15) & 1 ? gl.CW : gl.CCW);
     if ((s0 >>> 14) & 1) {
       const [x0, y0, x1, y1] = sub.scissor;
       gl.enable(gl.SCISSOR_TEST);
