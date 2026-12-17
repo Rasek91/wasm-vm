@@ -4,7 +4,9 @@
 // the shared memory and draws it (WebGL 2: texSubImage2D of the damaged rectangle straight from
 // the memory; else a 2D context). It only reads the memory.
 //
-// With gpu=virgl the 3D renderer (virgl.js) runs here too, with the Screen's WebGL context.
+// With gpu=virgl the 3D renderer (virgl.js) runs here too, with the Screen's WebGL context: on
+// every animation frame it puts the guest's next flipped frame on the canvas (vsync()), and a
+// guest that flips faster than that waits for it, so it flips at the canvas's rate.
 //
 // Messages: { memory, address, canvas, render, counts, virgl } starts it (answered with { type:
 // 'started', render }: 'webgl', or 'offscreen' if WebGL 2 failed; virgl: null, or { ring, wake,
@@ -53,6 +55,7 @@ onmessage = ({ data }) => {
   }
   const frame = () => {
     screen.frame();
+    renderer?.vsync();
     nextFrame(frame);
   };
   nextFrame(frame);

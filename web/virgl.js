@@ -8,6 +8,15 @@
 // flush, which puts it on the canvas). After each entry the renderer says how far it got
 // (Ring.done) and wakes vCPU 0's worker, which hands the replies the device held back to the guest.
 //
+// A flush is the guest's page flip, and the canvas takes one per animation frame of the display
+// (vsync(), from display-worker.js), like a monitor with a FIFO of one frame: a flush is queued
+// for the next animation frame, and the renderer goes on (the guest may render its next frame);
+// a flush that comes while one is still queued stops the renderer: it's done, and the entries
+// after it are taken, only once the queued frame is on the canvas. The guest's fences after it wait
+// for that, and a DRM client (kmscube) or a compositor waits for its rendering's fence before its
+// next flip, so they run at the browser's refresh rate instead of drawing frames nobody sees. A
+// page without animation frames (hidden) goes on after FLIP_WAIT_MS.
+//
 // Every context of every guest process renders with the one WebGL context: their objects
 // (shaders, states, surfaces, ...) are theirs, the resources are shared (that's how a Wayland
 // client's buffers reach the compositor). The GL state is set in full before each draw.
@@ -45,6 +54,7 @@ const MAX_FRAMEBUFFERS = 128;
 const MAX_STAGING = 64 * 2 ** 20;
 const MAX_DRAW_COUNT = 1 << 26;
 const SLICE_MS = 40; // then the worker's other work (frames, captures) gets a turn
+const FLIP_WAIT_MS = 100; // a flush waits this long at most for an animation frame (a hidden page has none)
 const ATTRIBS = 16;
 const SAMPLERS = 16; // per stage: fragment units 0-15, vertex 16-31
 
@@ -578,6 +588,9 @@ export class Renderer {
     this.programs = new Map();
     this.framebuffers = new Map();
     this.scanout = null;
+    this.queued = null; // the flush the next animation frame shows: flushed()
+    this.flip = null; // the flush that waits for the queued one to be shown: { scanout, seq }
+    this.flipTimer = 0;
     this.staging = new ArrayBuffer(1 << 20);
     this.stats = { entries: 0, submits: 0, draws: 0, clears: 0, blits: 0, uploads: 0, readbacks: 0, presents: 0,
       programs: 0, shaderErrors: 0, errors: 0, lastErrors: [], skipped: 0 };
@@ -626,8 +639,10 @@ export class Renderer {
     this.loop();
   }
 
-  // Takes the ring's entries until it's empty (or a slice is up), then waits for more.
+  // Takes the ring's entries until it's empty, a slice is up or a flush waits for the next
+  // animation frame (vsync() goes on then), and else waits for more.
   loop() {
+    if (this.flip) return;
     const t0 = performance.now();
     let any = false;
     let write;
@@ -647,7 +662,15 @@ export class Renderer {
       }
       const op = this.words[at + 1];
       const seq = this.words[at + 2];
-      if (op !== OP.pad) {
+      if (op === OP.flush && this.queued) {
+        // Done once the queued frame is on the canvas.
+        this.stats.entries++;
+        this.flip = { scanout: this.flushed(this.words[at + 3]), seq };
+      } else if (op === OP.flush) {
+        this.stats.entries++;
+        this.queued = this.flushed(this.words[at + 3]);
+        Atomics.store(this.u32, R_DONE, seq);
+      } else if (op !== OP.pad) {
         this.stats.entries++;
         try {
           this.entry(op, this.words.subarray(at + 3, at + len));
@@ -659,18 +682,20 @@ export class Renderer {
       read = (read + len * 4) >>> 0;
       Atomics.store(this.u32, R_READ, read);
       any = true;
-      if (performance.now() - t0 > SLICE_MS) break;
+      if (this.flip || performance.now() - t0 > SLICE_MS) break;
     }
     if (any) {
       if (this.screen && this.gl) this.screen.touched = true;
-      // vCPU 0's worker hands the replies to the guest after its next slice: wake it if it sleeps.
-      Atomics.store(this.wake, 0, 1);
-      Atomics.notify(this.wake, 0);
+      this.wakeVcpu();
     }
     const now = performance.now();
     if (now - this.statsAt > 1000) {
       this.statsAt = now;
       this.post?.({ type: 'virgl', stats: this.statsNow() });
+    }
+    if (this.flip) {
+      this.flipTimer = setTimeout(() => this.vsync(), FLIP_WAIT_MS);
+      return;
     }
     if (any && Atomics.load(this.i32, R_WRITE) !== write) {
       setTimeout(() => this.loop(), 0);
@@ -679,6 +704,35 @@ export class Renderer {
     const w = Atomics.waitAsync(this.i32, R_WRITE, write);
     if (w.async) w.value.then(() => this.loop());
     else setTimeout(() => this.loop(), 0);
+  }
+
+  // vCPU 0's worker hands the replies to the guest after its next slice: wakes it if it sleeps.
+  wakeVcpu() {
+    Atomics.store(this.wake, 0, 1);
+    Atomics.notify(this.wake, 0);
+  }
+
+  // The display's animation frame: the queued flush puts its resource on the canvas, and the flush
+  // that waited for it is queued and done (the guest's replies after it go back), and the ring is
+  // taken again.
+  vsync() {
+    const queued = this.queued;
+    this.queued = null;
+    if (queued && !this.lost) {
+      try {
+        this.present(queued);
+      } catch (e) {
+        this.error(`flush: ${e.message}`, e);
+      }
+    }
+    const flip = this.flip;
+    if (!flip) return;
+    this.flip = null;
+    clearTimeout(this.flipTimer);
+    this.queued = flip.scanout;
+    Atomics.store(this.u32, R_DONE, flip.seq);
+    this.wakeVcpu();
+    this.loop();
   }
 
   // The last shaders that failed (for the page's counters: what to look at).
@@ -790,9 +844,6 @@ export class Renderer {
       }
       case OP.scanout:
         this.scanout = p[0] ? { id: p[0], x: p[1], y: p[2], w: p[3], h: p[4] } : null;
-        return;
-      case OP.flush:
-        this.present(p[0]);
         return;
       default:
         fail(`unknown ring operation ${op}`);
@@ -1591,10 +1642,17 @@ export class Renderer {
     this.blit(ctx, words);
   }
 
-  // The scanout's resource on the canvas.
-  present(id) {
+  // What a flush of resource `id` shows: the scanout as it is now (the guest may show another
+  // resource before the frame is on the canvas), or nothing (id 0).
+  flushed(id) {
     const s = this.scanout;
-    if (!s || s.id !== id || !this.screen?.gl) return;
+    return s && s.id === id ? { ...s } : { id: 0, x: 0, y: 0, w: 0, h: 0 };
+  }
+
+  // A scanout (flushed()) on the canvas.
+  present(s) {
+    if (!s.id || !this.screen?.gl) return;
+    const id = s.id;
     const res = this.resources.get(id);
     if (!res || !res.tex || res.glTarget !== this.gl.TEXTURE_2D) return;
     const [w, h] = res.levelSize(0);

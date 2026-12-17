@@ -774,6 +774,15 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
   and resources, contexts, shaders and programs are capped, so a guest can only break its own
   rendering. `window.vmDisplay.stats().virgl` counts what the renderer did; `vmDisplay.virglDump()`
   gives the last programs (TGSI and GLSL) and failures.
+- With `gpu=virgl` the guest's page flips go at the canvas's refresh rate, like a 60 Hz monitor's
+  with one frame queued: the renderer puts a flipped frame on the canvas on the display worker's
+  next animation frame, and when the guest flips again before that, its 3D work after the second
+  flip completes only once the first is on the canvas. Linux waits for a frame's rendering before
+  it flips to it, so a program that flips and waits (kmscube, glmark2 with `--swap-mode fifo`,
+  Weston's GL renderer) draws one frame per refresh instead of hundreds the canvas never shows. A
+  hidden page (no animation frames) gets a frame every 100 ms. 2D flips aren't paced: Linux's
+  driver doesn't wait for anything after a 2D flip (Weston's pixman renderer paces itself at the
+  mode's 60 Hz), and check mode doesn't change.
 
 Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk.
 An overlay is keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt image starts

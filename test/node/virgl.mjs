@@ -80,18 +80,21 @@ function setup({ gl = mockGl() } = {}) {
   const screen = gl ? { gl, touched: false, presents: [], present(...a) { this.presents.push(a); } } : null;
   const posted = [];
   const r = new Renderer({ memory, ring: RING, wake: WAKE, ram: RAM, ramBytes: RAM_BYTES, screen, post: (m) => posted.push(m) });
-  // Runs the renderer over what's in the ring (without its wait for more).
-  const run = () => {
+  // Runs the renderer over what's in the ring (without its wait for more), or (vsync) an
+  // animation frame of the display and what follows it.
+  const quietly = (f) => {
     const saved = Atomics.waitAsync;
     Atomics.waitAsync = () => ({ async: true, value: new Promise(() => {}) });
     try {
-      r.loop();
+      f();
     } finally {
       Atomics.waitAsync = saved;
     }
   };
+  const run = () => quietly(() => r.loop());
+  const vsync = () => quietly(() => r.vsync());
   const ram = new Uint8Array(memory.buffer, RAM, RAM_BYTES);
-  return { memory, u32, push, run, r, gl, screen, ram, posted, wake: new Int32Array(memory.buffer, WAKE, 1) };
+  return { memory, u32, push, run, vsync, r, gl, screen, ram, posted, wake: new Int32Array(memory.buffer, WAKE, 1) };
 }
 
 // A command stream's words.
@@ -257,7 +260,10 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     const last = t.push(OP.flush, [7, 0, 0, 4, 2]);
     t.run();
     assert.equal(t.r.stats.errors, 0, JSON.stringify(t.r.stats.lastErrors));
+    // The flush is done (queued), and on the canvas at the next animation frame.
     assert.equal(t.u32[2], last);
+    assert.equal(t.screen.presents.length, 0);
+    t.vsync();
     assert.equal(t.u32[1], t.u32[0]);
     assert.equal(Atomics.load(t.wake, 0), 1);
     assert.ok(done < last);
@@ -275,6 +281,81 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     assert.deepEqual(t.screen.presents[0].slice(1), [0, 0, 4, 2]);
     assert.equal(t.r.stats.draws, 1);
     assert.equal(t.r.stats.programs, 1);
+  },
+
+  'flush: one frame queued for the next animation frame, a second flush waits for it, one frame a refresh'() {
+    const t = setup();
+    withResources(t);
+    // A second scanout resource, 4x2 too.
+    t.push(OP.resourceCreate, [9, 2, 2, 0x2, 4, 2, 1, 1, 0, 0, 0]);
+    t.push(OP.scanout, [7, 0, 0, 4, 2]);
+    const first = t.push(OP.flush, [7, 0, 0, 4, 2]);
+    // The guest goes on: it shows the other resource next (the queued frame stays resource 7's).
+    const after = t.push(OP.toHost, [1, 7, 0, 16, 0, 0, 0, 0, 4, 2, 1, 0, 0]);
+    t.push(OP.scanout, [9, 0, 0, 4, 1]);
+    const second = t.push(OP.flush, [9, 0, 0, 4, 1]);
+    const later = t.push(OP.ctxCreate, [3]);
+    t.run();
+    // Done up to the second flush (read is past it), nothing shown yet.
+    assert.ok(first < after && after < second);
+    assert.equal(t.u32[2], second - 1);
+    assert.ok(t.u32[1] < t.u32[0]);
+    assert.ok(t.gl.calls.some((c) => c[0] === 'texSubImage2D'));
+    assert.equal(t.screen.presents.length, 0);
+    assert.equal(Atomics.load(t.wake, 0), 1);
+    // More wake-ups of the ring change nothing until the frame.
+    t.run();
+    assert.equal(t.u32[2], second - 1);
+    assert.ok(!t.r.contexts.has(3));
+    // The frame: the first flush's scanout on the canvas, the second queued and done, the rest taken.
+    Atomics.store(t.wake, 0, 0);
+    t.vsync();
+    assert.equal(t.screen.presents.length, 1);
+    assert.equal(t.screen.presents[0][0], t.r.resources.get(7).tex);
+    assert.deepEqual(t.screen.presents[0].slice(1), [0, 0, 4, 2]);
+    assert.equal(Atomics.load(t.wake, 0), 1);
+    assert.equal(t.u32[2], later);
+    assert.ok(t.r.contexts.has(3));
+    // The next frame shows the second, then nothing is left to show.
+    t.vsync();
+    assert.equal(t.screen.presents.length, 2);
+    assert.equal(t.screen.presents[1][0], t.r.resources.get(9).tex);
+    assert.deepEqual(t.screen.presents[1].slice(1), [0, 0, 4, 1]);
+    t.vsync();
+    assert.equal(t.screen.presents.length, 2);
+  },
+
+  async 'flush: without animation frames (a hidden page) it goes on after a while'() {
+    const t = setup();
+    withResources(t);
+    t.push(OP.scanout, [7, 0, 0, 4, 2]);
+    t.push(OP.flush, [7, 0, 0, 4, 2]);
+    const flush = t.push(OP.flush, [7, 0, 0, 4, 2]);
+    t.run();
+    assert.equal(t.u32[2], flush - 1);
+    const saved = Atomics.waitAsync;
+    Atomics.waitAsync = () => ({ async: true, value: new Promise(() => {}) });
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      Atomics.waitAsync = saved;
+    }
+    assert.equal(t.u32[2], flush);
+    assert.equal(t.screen.presents.length, 1);
+    t.vsync();
+    assert.equal(t.screen.presents.length, 2);
+  },
+
+  'no WebGL: a second flush is still done on the next frame'() {
+    const t = setup({ gl: null });
+    withResources(t);
+    t.push(OP.scanout, [7, 0, 0, 4, 2]);
+    t.push(OP.flush, [7, 0, 0, 4, 2]);
+    const flush = t.push(OP.flush, [7, 0, 0, 4, 2]);
+    t.run();
+    assert.equal(t.u32[2], flush - 1);
+    t.vsync();
+    assert.equal(t.u32[2], flush);
   },
 
   'ring: transfers outside the box, the backing or RAM, and resources of other contexts, are refused'() {
