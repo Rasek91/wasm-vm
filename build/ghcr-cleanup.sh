@@ -101,7 +101,8 @@ for pkg in "$@"; do
   # The sha-<commit> tags of commits of main. The commit `main` names has to be one of them, or
   # this clone doesn't know main's newest commits.
   for t in $(jq -r '.[].tags[] | select(test("^sha-[0-9a-f]{7,40}$"))' "$W/versions" | sort -u); do
-    c=$(git rev-parse -q --verify "${t#sha-}^{commit}" 2>/dev/null) && git merge-base --is-ancestor "$c" "$MAIN" && echo "$t"
+    # (An if: a tag of a pull request's build last would fail the loop, and with it the script.)
+    if c=$(git rev-parse -q --verify "${t#sha-}^{commit}" 2>/dev/null) && git merge-base --is-ancestor "$c" "$MAIN"; then echo "$t"; fi
   done | jq -R . | jq -s . > "$W/main"
   jq -e --slurpfile main "$W/main" '[.[] | select(.tags | index("main")) | .tags[] | select(startswith("sha-"))]
     | length == 0 or any(IN($main[0][]))' "$W/versions" >/dev/null ||
