@@ -56,15 +56,10 @@ status=0
 for pkg in "$@"; do
   name=wasm-vm/$pkg
   path=${OWNER,,}/$name
-  # The versions: id, digest (name), created, tags.
-  if [ -n "$VERSIONS" ]; then
-    cp "$VERSIONS/$pkg.json" "$W/api"
-  else
-    gh api "$API/${name//\//%2F}/versions?per_page=100" --paginate | jq -s add > "$W/api"
-  fi
   # The registry's tags, each with the digest it names: the source of truth for the tags (a
-  # version's tags in the API are added to them). A tag on a digest that isn't a version means the
-  # list is incomplete.
+  # version's tags in the API are added to them). Read before the versions, so that a push in
+  # between can only leave a tag on a version that has lost it (kept for it, this time); a tag on a
+  # digest that isn't a version then means the list is incomplete.
   if [ -n "${GHCR_TOKEN:-}" ]; then auth=(-u "token:$GHCR_TOKEN"); else auth=(); fi
   token=$(curl -fsS "${auth[@]}" "https://ghcr.io/token?scope=repository:$path:pull" | jq -r .token)
   reg() { curl -fsS --retry 3 -H "Authorization: Bearer $token" "$@"; }
@@ -76,6 +71,12 @@ for pkg in "$@"; do
     [ -n "$d" ] || { echo "$name:$tag: no digest" >&2; exit 1; }
     echo "$tag $d" >> "$W/tagmap"
   done < "$W/tags"
+  # The versions: id, digest (name), created, tags.
+  if [ -n "$VERSIONS" ]; then
+    cp "$VERSIONS/$pkg.json" "$W/api"
+  else
+    gh api "$API/${name//\//%2F}/versions?per_page=100" --paginate | jq -s add > "$W/api"
+  fi
   jq -R -s --slurpfile api "$W/api" '
     (split("\n") | map(select(length > 0) | split(" ") | {tag: .[0], digest: .[1]})) as $reg
     | ($api[0] | map(.name)) as $known
