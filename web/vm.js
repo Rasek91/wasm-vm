@@ -10,7 +10,7 @@ export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'dive
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
   'unsupported_compression', 'bad_compression', 'no_kernel', 'check_smp', 'bad_cpus', 'disk_pending', 'disk_boot_failed',
   'no_disk', 'no_slot', 'bad_device', 'snapshot_diverged', 'snapshot_busy', 'snapshot_too_large', 'snapshot_corrupt',
-  'snapshot_mismatch']; // main.zig Status
+  'snapshot_mismatch', 'snapshot_unsupported']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
@@ -20,7 +20,8 @@ const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'fram
 const WISP_STATES = ['none', 'handshake', 'ready'];
 const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
 const SHARE_STATS = ['requests', 'hostOps', 'errors', 'readBytes', 'writtenBytes', 'fids']; // main.zig vm_p9_stat
-const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes', 'cursorUpdates', 'resources', 'poolUnits', 'replug']; // main.zig vm_gpu_stat
+const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes', 'cursorUpdates', 'resources', 'poolUnits', 'replug',
+  'submits', 'submitBytes', 'transfers3d', 'held', 'stalls']; // main.zig vm_gpu_stat
 const INPUT_STATS = ['events', 'delivered', 'dropped', 'waiting', 'status']; // main.zig vm_input_stat
 const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kind
 

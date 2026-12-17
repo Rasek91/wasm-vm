@@ -34,6 +34,7 @@ const Pl011 = @import("dev/pl011.zig").Pl011;
 const blk = @import("dev/virtio/blk.zig");
 const virtio_net = @import("dev/virtio/net.zig");
 const gpu = @import("dev/virtio/gpu.zig");
+const virgl = @import("dev/virtio/virgl.zig");
 const input = @import("dev/virtio/input.zig");
 const p9 = @import("dev/virtio/p9.zig");
 const nat = @import("net/nat.zig");
@@ -102,6 +103,9 @@ pub const Status = enum(u32) {
     /// `vm_snapshot_load`: a snapshot of another machine, image or engine build (`vm_snapshot_text`
     /// says what differs).
     snapshot_mismatch,
+    /// `vm_snapshot_save`: the machine has a 3D display, whose renderer's state (in the page's
+    /// WebGL context) a snapshot can't keep.
+    snapshot_unsupported,
 
     fn of(err: elf.Error) Status {
         return switch (err) {
@@ -161,6 +165,8 @@ pub const Vm = struct {
     share: ?*ShareHost,
     /// The display's pool and what the page reads of it, if it has one (`attachGpu`).
     gpu: ?*GpuHost,
+    /// The display's 3D side, if it has one (`vm_gpu_virgl`).
+    virgl: ?*VirglHost,
     /// Check mode: each disk's requests the host took, completed in that order (vm/inorder.zig).
     /// Twice the queue: requests of the driver from before a reset of the device can still be out.
     disk_order: [machine.max_disks]InOrder(2 * blk.queue_max),
@@ -186,6 +192,7 @@ pub const Vm = struct {
         vm.net = null;
         vm.share = null;
         vm.gpu = null;
+        vm.virgl = null;
         vm.disk_order = @splat(.{});
         vm.reset(machine.ram_base, 0);
     }
@@ -1276,6 +1283,46 @@ export fn vm_gpu_attach(width: u32, height: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
+/// What `vm_gpu_virgl` takes from the engine heap (web/vm.js `layout` reserves this much more when
+/// the display is 3D).
+pub const virgl_heap_bytes = 9 << 20;
+
+/// The display's 3D side and its ring to the page's renderer (virgl.zig).
+pub const VirglHost = struct {
+    ring: virgl.Ring,
+    state: virgl.Virgl,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(VirglHost) + 64 <= virgl_heap_bytes);
+}
+
+/// Makes the display 3D-capable (virgl; after `vm_gpu_attach`, before `vm_boot`; not in check
+/// mode, whose reference device couldn't follow the renderer). Returns a `Status`; the page's
+/// renderer reads the ring at `vm_gpu_ring`.
+export fn vm_gpu_virgl() u32 {
+    if (instance.gpu == null or instance.check != null or instance.virgl != null) return @intFromEnum(Status.bad_device);
+    const bytes = alloc(@sizeOf(VirglHost), 64) orelse return @intFromEnum(Status.bad_ram);
+    const h: *VirglHost = @ptrCast(@alignCast(bytes.ptr));
+    h.state.init(&h.ring);
+    instance.virgl = h;
+    locked(&instance.machine, gpu.Gpu.attachVirgl, .{ &instance.machine.gpu, &h.state });
+    return @intFromEnum(Status.ok);
+}
+
+/// The 3D side's ring (virgl.zig `Ring`, its address), or 0 without one.
+export fn vm_gpu_ring() u32 {
+    const h = instance.virgl orelse return 0;
+    return address(&h.ring);
+}
+
+/// Hands back the 3D commands the renderer is done with, and goes on with the queue if it waited
+/// for room in the ring (gpu.zig `poll`). vCPU 0's worker calls it after every slice.
+export fn vm_gpu_poll() void {
+    if (instance.virgl == null) return;
+    locked(&instance.machine, gpu.Gpu.poll, .{&instance.machine.gpu});
+}
+
 /// The display as the page reads it (gpu.zig `Display`, its address), or 0 without one.
 export fn vm_gpu_display() u32 {
     const h = instance.gpu orelse return 0;
@@ -1298,7 +1345,9 @@ export fn vm_gpu_reconnect() u32 {
 
 /// The display's counters by index (mirrored in web/vm.js): 0 commands, 1 errors answered,
 /// 2 transfers, 3 bytes transferred, 4 flushes, 5 cursor updates, 6 resources, 7 pool units in use,
-/// 8 where a resize's replug is (0 none, 1 unplugged, 2 the guest read that).
+/// 8 where a resize's replug is (0 none, 1 unplugged, 2 the guest read that); with the 3D side
+/// (virgl.zig): 9 command streams, 10 their bytes, 11 3D transfers, 12 replies held for the
+/// renderer, 13 times the queue waited for room in the ring.
 export fn vm_gpu_stat(index: u32) u64 {
     if (instance.gpu == null) return 0;
     const g = &instance.machine.gpu;
@@ -1313,6 +1362,11 @@ export fn vm_gpu_stat(index: u32) u64 {
         6 => g.count(),
         7 => g.unitsUsed(),
         8 => @intFromEnum(g.replug),
+        9 => if (g.virgl) |v| v.stats.submits else 0,
+        10 => if (g.virgl) |v| v.stats.submit_bytes else 0,
+        11 => if (g.virgl) |v| v.stats.transfers else 0,
+        12 => if (g.virgl) |v| v.stats.held else 0,
+        13 => if (g.virgl) |v| v.stats.stalls else 0,
         else => 0,
     };
 }
@@ -1477,6 +1531,10 @@ export fn vm_snapshot_save(now_ms: f64) u32 {
     snapshot_extents = &.{};
     var why: std.Io.Writer = .fixed(&snapshot_text);
     defer snapshot_text_len = why.end;
+    if (instance.virgl != null) {
+        why.writeAll("the 3D display's renderer (gpu=virgl) has state a snapshot can't keep") catch {};
+        return @intFromEnum(Status.snapshot_unsupported);
+    }
     const saved = instance.snapshot(boot_buffer[0..32].*, now_ms, &snapshot_buffer, &why) catch |err| return @intFromEnum(switch (err) {
         error.Diverged => Status.snapshot_diverged,
         error.Busy => Status.snapshot_busy,
@@ -1611,6 +1669,7 @@ test {
     _ = blk;
     _ = virtio_net;
     _ = gpu;
+    _ = @import("dev/virtio/virgl.zig");
     _ = input;
     _ = @import("dev/virtio/p9.zig");
     _ = @import("dev/virtio/p9_test.zig");
