@@ -917,9 +917,9 @@ The workflows push every image to the GitHub Container Registry, under
     platform fails), so before anything untagged goes, every kept index is read from the registry
     and its platforms are kept, and so are signatures and attestations (manifests with a `subject`)
     of what is kept. If a kept version's manifest can't be read, nothing is deleted;
-  - anything else untagged goes once it is 6 hours old (`--min-age`; a younger one may be a platform
-    of a push that hasn't put up its index yet). Before deleting a version the script reads it again
-    and leaves it if its tags changed.
+  - anything else untagged goes: with the index that refers to it, or, if nothing does, once it is
+    6 hours old (`--min-age`; a younger one may be a platform of a push that hasn't put up its index
+    yet). Before deleting a version the script reads it again and leaves it if its tags changed.
 
   `build/ghcr-cleanup.sh wisp demo alpine` (gh logged in with `read:packages`) prints the list and
   deletes nothing; build/ghcr-cleanup-test.sh tests the rules on made-up packages. The workflow

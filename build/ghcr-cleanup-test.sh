@@ -103,6 +103,14 @@ check "untagged: newer than min_age kept (a push in progress), older deleted" "$
 old delete
 main keep"
 
+check "untagged platforms of an index that goes go with it, however new" "$(input '
+  {versions: [v(1; "idx"; 1; ["sha-dd000000"]), v(2; "amd"; 1; []), v(3; "arm"; 1; []), v(4; "orphan"; 1; [])],
+   manifests: {"idx": index(["amd", "arm"]), "amd": image(1), "arm": image(2), "orphan": image(3)}}')" \
+"idx delete
+amd delete
+arm delete
+orphan keep"
+
 check "a signature or attestation (subject) of a kept version is kept, of a deleted one deleted" "$(input '
   {versions: [v(1; "img"; 100; ["main"]), v(2; "sig"; 100; []), v(3; "gone"; 100; ["pr-1"]), v(4; "gone-sig"; 100; []),
               v(5; "sig-of-child"; 100; []), v(6; "idx"; 100; ["latest"]), v(7; "child"; 100; [])],
