@@ -197,8 +197,8 @@ pub fn build(b: *std.Build) void {
     // the network's held packets (web/net.js), check mode's input log (web/replay.js), the shared
     // directory's host and metadata (web/share.js, web/sharemeta.js) against a directory in
     // memory, snapshot compression and export files (web/pack.js), and the display's options and
-    // frames (web/display.js), in node.
-    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs", "test/node/display.mjs" }) |script| {
+    // frames (web/display.js), and the 3D renderer and its shaders (web/virgl.js, web/tgsi.js), in node.
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs", "test/node/display.mjs", "test/node/virgl.mjs" }) |script| {
         const node_tests = b.addSystemCommand(&.{ "node", script });
         node_tests.has_side_effects = true;
         test_step.dependOn(&node_tests.step);

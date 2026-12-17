@@ -75,11 +75,13 @@ function canvasGl() {
 const tests = {
   'options: modes, auto and the renderer'() {
     assert.equal(displayOptions('#foo=1'), null);
-    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, render: 'webgl' });
-    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, render: 'main' });
-    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, render: 'offscreen' });
+    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, render: 'webgl', gpu: '2d' });
+    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, render: 'main', gpu: '2d' });
+    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, render: 'offscreen', gpu: '2d' });
+    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, render: 'webgl', gpu: 'virgl' });
     assert.throws(() => displayOptions('#display=2561x1600'), /2560x1600/);
     assert.throws(() => displayOptions('#display=1&render=gpu'), /render=/);
+    assert.throws(() => displayOptions('#display=1&gpu=venus'), /gpu=/);
   },
 
   '2D: a new scanout all of it, then the damaged rectangle, counted; off clears'() {

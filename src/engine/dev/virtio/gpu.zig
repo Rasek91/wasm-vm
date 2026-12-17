@@ -545,6 +545,8 @@ pub const Gpu = struct {
         while (true) {
             if (index == control_queue) if (g.virgl) |v| {
                 v.stalled = !v.hasRoom() and q.available(&t.mem);
+                // A driver that offers a chain again while it's held could have more out than the queue has room for.
+                v.stalled = v.stalled or (v.heldFull() and q.available(&t.mem));
                 if (v.stalled) {
                     v.stats.stalls += 1;
                     return;
@@ -583,7 +585,7 @@ pub const Gpu = struct {
             any = true;
         }
         if (any) t.publish(q);
-        if (v.stalled and v.hasRoom()) g.process(control_queue);
+        if (v.stalled and v.hasRoom() and !v.heldFull()) g.process(control_queue);
     }
 
     const Reply = struct { len: u32, fenced: bool };
@@ -612,8 +614,8 @@ pub const Gpu = struct {
                 virgl.Cmd.get_capset => getCapset(req, out[hdr_len..], &reply_len),
                 virgl.Cmd.ctx_create => ctxCreate(v, req, ctx),
                 virgl.Cmd.ctx_destroy => ctxDestroy(v, ctx),
-                virgl.Cmd.ctx_attach_resource => ctxResource(v, req, ctx, .ctx_attach),
-                virgl.Cmd.ctx_detach_resource => ctxResource(v, req, ctx, .ctx_detach),
+                virgl.Cmd.ctx_attach_resource => ctxResource(g, v, req, ctx, .ctx_attach),
+                virgl.Cmd.ctx_detach_resource => ctxResource(g, v, req, ctx, .ctx_detach),
                 virgl.Cmd.resource_create_3d => g.create3d(v, req),
                 virgl.Cmd.transfer_to_host_3d => transfer3d(v, req, ctx, .transfer_to_host),
                 virgl.Cmd.transfer_from_host_3d => transfer3d(v, req, ctx, .transfer_from_host),
@@ -1078,10 +1080,12 @@ fn ctxDestroy(v: *virgl.Virgl, ctx: u32) u32 {
 }
 
 /// struct virtio_gpu_ctx_resource: the resource the context may use (or no longer).
-fn ctxResource(v: *virgl.Virgl, req: Request, ctx: u32, op: virgl.Op) u32 {
+/// Linux attaches every buffer a process opens, 2D ones (dumb buffers) too: those the renderer
+/// doesn't know.
+fn ctxResource(g: *Gpu, v: *virgl.Virgl, req: Request, ctx: u32, op: virgl.Op) u32 {
     const id = req.int(hdr_len) orelse return Resp.err_unspec;
     if (!v.hasContext(ctx)) return virgl.Resp.err_invalid_context_id;
-    if (v.find(id) == null) return Resp.err_invalid_resource_id;
+    if (v.find(id) == null) return if (g.find(id) != null) Resp.ok_nodata else Resp.err_invalid_resource_id;
     const p = v.reserve(2) orelse unreachable;
     p[0..2].* = .{ ctx, id };
     v.commit(op, 2);
