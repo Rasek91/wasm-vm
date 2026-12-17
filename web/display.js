@@ -159,8 +159,8 @@ void main() {
 // an OffscreenCanvas in display-worker.js) with `render` ('webgl', else 2D), once per call of
 // frame(). Counts the frames it drew and the pixels it took in `counts` ([frames, pixels]; shared
 // with the main thread when in a worker). With gpu=virgl the renderer (virgl.js) shares its WebGL
-// context: while the scanout shows a 3D resource, the renderer calls present() on each flush, and
-// the Screen sets its own GL state again before it draws (`touched`).
+// context: while the scanout shows a 3D resource, the renderer calls present() on the animation
+// frame after each flush, and the Screen sets its own GL state again before it draws (`touched`).
 export class Screen {
   constructor({ memory, address, canvas, render, counts }) {
     this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
