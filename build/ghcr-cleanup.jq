@@ -17,8 +17,9 @@
 # - What a kept version refers to is kept too: the platform manifests of a multi-arch index (they
 #   are untagged versions of their own; deleting one breaks the kept tag), and what refers to a
 #   kept version through `subject` (signatures, attestations), until nothing changes.
-# - Any other untagged version goes once it is older than min_age (newer ones may be the platform
-#   manifests of a push that hasn't put up its index yet).
+# - Any other untagged version goes: with the index that refers to it, or, if nothing does, once
+#   it is older than min_age (a newer one may be a platform manifest of a push that hasn't put up
+#   its index yet).
 # - With pr set (a pull request was closed), only that pull request's `pr-<n>` versions and what
 #   they alone refer to go; everything else is left to the scheduled cleanup.
 def kind: if test("^pr-[0-9]+$") then "pr" elif test("^sha-[0-9a-f]{7,40}$") then "sha" else "protected" end;
@@ -71,8 +72,8 @@ def ts: sub("\\.[0-9]+"; "") | fromdateiso8601;
   [$in.versions[] as $v
     | ($v | {id, digest, created, tags, size: size($v.digest)}) as $o
     | if $kept[$v.digest] then $o + {action: "keep", reason: $kept[$v.digest]}
-      elif ($v.tags | length) == 0 and $in.now - ($v.created | ts) < $in.min_age then
-        $o + {action: "keep", reason: "untagged, newer than \($in.min_age / 3600) hours (a push may be in progress)"}
+      elif ($v.tags | length) == 0 and ($parents[$v.digest] | not) and $in.now - ($v.created | ts) < $in.min_age then
+        $o + {action: "keep", reason: "untagged, nothing refers to it yet and newer than \($in.min_age / 3600) hours (a push may be in progress)"}
       elif $m[$v.digest] == null then $o + {action: "keep", reason: "its manifest can't be read"}
       elif $scope != null and ($scope[$v.digest] | not) then
         $o + {action: "keep", reason: "not part of pull request #\($in.pr) (left to the scheduled cleanup)"}
