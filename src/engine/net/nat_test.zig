@@ -159,11 +159,12 @@ const T = struct {
         downlink_half_close: bool = false,
         icmp_errors: bool = false,
         downlink_credit: bool = false,
+        tcp_icmp_errors: bool = false,
     };
 
     fn connectExt(t: *T, window: u32, e: Extensions) !void {
         t.s.wispOpen();
-        var exts: [48]u8 = undefined;
+        var exts: [64]u8 = undefined;
         var n = try frame.putExtension(&exts, 0, .udp, "");
         n = try frame.putExtension(&exts, n, .stream_confirmation, "");
         if (e.half_close) n = try frame.putExtension(&exts, n, .half_close, "");
@@ -171,6 +172,7 @@ const T = struct {
         if (e.downlink_half_close) n = try frame.putExtension(&exts, n, .downlink_half_close, "");
         if (e.icmp_errors) n = try frame.putExtension(&exts, n, .icmp_errors, "");
         if (e.downlink_credit) n = try frame.putExtension(&exts, n, .downlink_credit, "");
+        if (e.tcp_icmp_errors) n = try frame.putExtension(&exts, n, .tcp_icmp_errors, "");
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
         try testing.expectEqual(.accepted, t.server(.{ .stream_id = 0, .payload = .{ .@"continue" = window } }));
         try testing.expect(t.s.client.ready());
@@ -270,7 +272,7 @@ const T = struct {
     fn guestSyn6(t: *T, src_port: u16, dst: ipv6.Addr, dst_port: u16, seq: u32) void {
         const at = eth.header_len + ipv6.header_len;
         tcp.write(t.buf[at..], src_port, dst_port, .{ .seq = seq, .ack = 0, .flags = tcp.syn, .wnd = 0xffff, .syn_options = .{ .mss = 1440, .wscale = 7 } });
-        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_tcp, 64, tcp.syn_header_len), false);
+        t.s.guestFrame(t.guestIp6(guest6, dst, ipv6.proto_tcp, t.ttl, tcp.syn_header_len), false);
     }
 
     /// Takes every frame the stack has for the guest.
@@ -1213,6 +1215,216 @@ test "ICMP errors extension: IPv6" {
     try testing.expectEqual(40000, std.mem.readInt(u16, m[48..50], .big));
     try testing.expectEqualStrings("probe", m[56..]);
     try testing.expectEqual(1280, std.mem.readInt(u32, got[1].upper6()[4..8], .big));
+}
+
+/// The TCP header an ICMP error to the guest quotes (IPv4): its ports and sequence number, and the
+/// quoted IP header's identification.
+fn quotedTcp(g: *const Got) struct { src: Addr, type_code: [2]u8, id: u16, src_port: u16, dst_port: u16, seq: u32 } {
+    const e = icmpOf(g);
+    const quoted = ipv4.parse(e.m[8..], false).?;
+    std.debug.assert(quoted.proto == ipv4.proto_tcp and std.mem.eql(u8, &quoted.src, &guest));
+    const h = e.m[28..];
+    return .{
+        .src = e.src,
+        .type_code = e.m[0..2].*,
+        .id = quoted.id,
+        .src_port = std.mem.readInt(u16, h[0..2], .big),
+        .dst_port = std.mem.readInt(u16, h[2..4], .big),
+        .seq = std.mem.readInt(u32, h[4..8], .big),
+    };
+}
+
+test "TCP ICMP errors extension: traceroute's probes, errors for connects" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connectExt(128, .{ .tcp_icmp_errors = true });
+    try testing.expect(t.s.client.tcp_icmp_errors and !t.s.client.icmp_errors);
+    const router: Addr = .{ 192, 0, 2, 1 };
+
+    // TTL 1: a time exceeded from the gateway, quoting the SYN; nothing for the server.
+    t.ttl = 1;
+    t.guestSyn(50000, remote, 80, 1000);
+    try testing.expectEqual(0, (try t.sent()).len);
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    var q = quotedTcp(&got[0]);
+    try testing.expectEqual(gateway, q.src);
+    try testing.expectEqual([2]u8{ 11, 0 }, q.type_code);
+    try testing.expectEqual(.{ 1, 50000, 80, 1000 }, .{ q.id, q.src_port, q.dst_port, q.seq });
+    try t.expectCounts(0, 0);
+
+    // TTL 3: out with 2; a router's time exceeded reaches the guest from it, and the CLOSE after
+    // it nothing more (no RST: that would be the destination's answer).
+    t.ttl = 3;
+    t.guestSyn(50001, remote, 80, 2000);
+    var sent = try t.sent();
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqual(2, sent[0].payload.connect_hop_limit.hop_limit);
+    try testing.expectEqualStrings("93.184.215.14", sent[0].payload.connect_hop_limit.connect.hostname);
+    try testing.expectEqual(80, sent[0].payload.connect_hop_limit.connect.port);
+    var id = sent[0].stream_id;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router } } });
+    _ = t.server(.{ .stream_id = id, .payload = .{ .close = .unreachable_host } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    q = quotedTcp(&got[0]);
+    try testing.expectEqual(router, q.src);
+    try testing.expectEqual([2]u8{ 11, 0 }, q.type_code);
+    try testing.expectEqual(.{ 50001, 2000 }, .{ q.src_port, q.seq });
+    try t.expectCounts(0, 0);
+    // (The engine closed the stream at the error; the server's CLOSE crossed it.)
+    try testing.expectEqual(frame.Packet{ .stream_id = id, .payload = .{ .close = .voluntary } }, (try t.sent())[0]);
+
+    // The destination answers: its SYN-ACK; the guest's RST (traceroute has no socket) ends it.
+    t.ttl = 9;
+    t.guestSyn(50002, remote, 80, 3000);
+    sent = try t.sent();
+    try testing.expectEqual(8, sent[0].payload.connect_hop_limit.hop_limit);
+    id = sent[0].stream_id;
+    _ = t.server(.{ .stream_id = id, .payload = .{ .@"continue" = 128 } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    const synack = got[0].tcpOf();
+    try testing.expectEqual(tcp.syn | tcp.ack, synack.seg.flags);
+    try testing.expectEqual(3001, synack.seg.ack);
+    t.guestTcp(50002, remote, 80, 3001, 0, tcp.rst, "");
+    sent = try t.sent();
+    try testing.expectEqual(frame.Payload{ .close = .voluntary }, sent[0].payload);
+    try t.expectCounts(0, 0);
+
+    // A refused port is the destination's answer too (an RST); the policy or no way there an
+    // unreachable from the gateway; no answer in time (or too many probes) nothing at all.
+    for ([_]struct { frame.CloseReason, ?u8 }{ .{ .connection_refused, null }, .{ .blocked, 13 }, .{ .unreachable_host, 1 }, .{ .connect_timeout, null }, .{ .throttled, null } }, 0..) |case, i| {
+        t.guestSyn(50003 + @as(u16, @intCast(i)), remote, 80, 4000);
+        sent = try t.sent();
+        _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = case[0] } });
+        got = t.receive();
+        if (case[0] == .connection_refused) {
+            try testing.expectEqual(1, got.len);
+            try testing.expectEqual(tcp.rst | tcp.ack, got[0].tcpOf().seg.flags);
+            try testing.expectEqual(4001, got[0].tcpOf().seg.ack);
+        } else if (case[1]) |code| {
+            try testing.expectEqual(1, got.len);
+            q = quotedTcp(&got[0]);
+            try testing.expectEqual(gateway, q.src);
+            try testing.expectEqual([2]u8{ 3, code }, q.type_code);
+        } else try testing.expectEqual(0, got.len);
+        // (The slot is free at the next poll.)
+        t.s.poll(t.now);
+        try t.expectCounts(0, 0);
+    }
+
+    // tcptraceroute: every probe from the same ports, with the same sequence number. A new TTL
+    // is a new probe (the last one's stream closed); the same SYN again changes nothing.
+    t.ttl = 3;
+    t.guestSyn(50010, remote, 443, 5000);
+    sent = try t.sent();
+    const first = sent[0].stream_id;
+    t.guestSyn(50010, remote, 443, 5000);
+    try testing.expectEqual(0, (try t.sent()).len);
+    t.ttl = 4;
+    t.guestSyn(50010, remote, 443, 5000);
+    sent = try t.sent();
+    try testing.expectEqual(2, sent.len);
+    try testing.expectEqual(frame.Packet{ .stream_id = first, .payload = .{ .close = .voluntary } }, sent[0]);
+    try testing.expectEqual(3, sent[1].payload.connect_hop_limit.hop_limit);
+    try t.expectCounts(1, 0);
+    // The first one's late error is for a stream that is gone.
+    _ = t.server(.{ .stream_id = first, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router } } });
+    try testing.expectEqual(0, t.receive().len);
+    _ = t.server(.{ .stream_id = sent[1].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router } } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(.{ 50010, 443, 5000 }, .{ quotedTcp(&got[0]).src_port, quotedTcp(&got[0]).dst_port, quotedTcp(&got[0]).seq });
+    try t.expectCounts(0, 0);
+    _ = t.server(.{ .stream_id = sent[1].stream_id, .payload = .{ .close = .unreachable_host } });
+    try testing.expectEqual(1, (try t.sent()).len);
+
+    // A probe the server never answers is given up, without a word to the guest.
+    t.guestSyn(50011, remote, 443, 6000);
+    _ = try t.sent();
+    t.now += nat.probe_timeout_ms + 1;
+    try testing.expectEqual(0, t.receive().len);
+    try testing.expectEqual(frame.Payload{ .close = .voluntary }, (try t.sent())[0].payload);
+    try t.expectCounts(0, 0);
+
+    // The guest's own connections (TTL 64): a plain CONNECT; an error from a router that ends the
+    // connect reaches the guest from it, and nothing after it.
+    t.ttl = 64;
+    t.guestSyn(50012, remote, 443, 7000);
+    sent = try t.sent();
+    try testing.expectEqual(frame.StreamType.tcp, sent[0].payload.connect.stream_type);
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 13, .from = &router } } });
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .close = .unreachable_host } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(router, quotedTcp(&got[0]).src);
+    try testing.expectEqual([2]u8{ 3, 13 }, quotedTcp(&got[0]).type_code);
+    try testing.expectEqual(7000, quotedTcp(&got[0]).seq);
+    try t.expectCounts(0, 0);
+    _ = try t.sent();
+    // Once connected, an error is no longer for the connect: dropped.
+    t.guestSyn(50013, remote, 443, 8000);
+    sent = try t.sent();
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .@"continue" = 128 } });
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 1, .from = &router } } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(tcp.syn | tcp.ack, got[0].tcpOf().seg.flags);
+    // DNS over TCP to the gateway's address is no probe, whatever the TTL.
+    t.ttl = 2;
+    t.guestSyn(50014, dns, 53, 9000);
+    sent = try t.sent();
+    try testing.expectEqual(frame.StreamType.tcp, sent[0].payload.connect.stream_type);
+
+    // Without the extension: TTLs don't matter, errors for TCP streams are ignored. (The new
+    // WebSocket reset the last two connections.)
+    try t.connectExt(128, .{ .icmp_errors = true });
+    try testing.expectEqual(2, t.receive().len);
+    t.ttl = 1;
+    t.guestSyn(50020, remote, 80, 1000);
+    sent = try t.sent();
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqual(frame.StreamType.tcp, sent[0].payload.connect.stream_type);
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = &router } } });
+    try testing.expectEqual(0, t.receive().len);
+}
+
+test "TCP ICMP errors extension: IPv6" {
+    const t = try T.createWith(.{});
+    defer t.destroy();
+    try t.connectExt(128, .{ .tcp_icmp_errors = true });
+    t.s.reach6 = .no;
+    const router6 = ip6("2001:db8:ffff::1");
+    t.ttl = 1;
+    t.guestSyn6(50000, remote6, 80, 1000);
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(gateway6, got[0].ip6Of().src);
+    var m = got[0].upper6();
+    try testing.expectEqualSlices(u8, &.{ 3, 0 }, m[0..2]);
+    try testing.expectEqual(ipv6.proto_tcp, m[8 + 6]);
+    try testing.expectEqual(50000, std.mem.readInt(u16, m[48..50], .big));
+    try testing.expectEqual(1000, std.mem.readInt(u32, m[52..56], .big));
+    t.ttl = 5;
+    t.guestSyn6(50001, remote6, 80, 2000);
+    const sent = try t.sent();
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqual(4, sent[0].payload.connect_hop_limit.hop_limit);
+    try testing.expectEqualStrings("2606:2800:21f:cb07:6820:80da:af6b:8b2c", sent[0].payload.connect_hop_limit.connect.hostname);
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 0, .from = &router6 } } });
+    // An IPv4 address for an IPv6 stream: dropped (the connection stays until its CLOSE).
+    _ = t.server(.{ .stream_id = sent[0].stream_id, .payload = .{ .icmp_error = .{ .icmp_type = 3, .code = 0, .from = &remote } } });
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(router6, got[0].ip6Of().src);
+    m = got[0].upper6();
+    try testing.expectEqualSlices(u8, &.{ 3, 0 }, m[0..2]);
+    try testing.expectEqual(50001, std.mem.readInt(u16, m[48..50], .big));
+    try testing.expectEqual(2000, std.mem.readInt(u32, m[52..56], .big));
+    try t.expectCounts(0, 0);
+    // The CLOSE of a stream the server closed too: it ignores it.
+    try testing.expectEqual(frame.Payload{ .close = .voluntary }, (try t.sent())[0].payload);
 }
 
 test "UDP: with every flow taken, the one quiet for longest makes room" {

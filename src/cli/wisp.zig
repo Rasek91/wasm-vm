@@ -38,12 +38,19 @@ pub const usage =
     \\                      don't offer the downlink one only (the remote's FIN ends the
     \\                      connection, the guest can't send after it)
     \\  --no-icmp           don't offer wasm-vm's ICMP extensions: echo (ping beyond the
-    \\                      gateway) and errors. Echo needs ping sockets (sysctl
+    \\                      gateway) and errors (also TCP's). Echo needs ping sockets (sysctl
     \\                      net.ipv4.ping_group_range including the server's group) or raw
     \\                      ones (CAP_NET_RAW); the log says what it found
     \\  --no-icmp-errors    don't offer the ICMP errors one only (ICMP errors from routers and
     \\                      destinations for UDP and pings, the TTL of the guest's datagrams:
     \\                      traceroute)
+    \\  --no-tcp-icmp-errors
+    \\                      don't offer wasm-vm's TCP ICMP errors extension (the TTL of the
+    \\                      guest's TCP connects and the ICMP errors routers send for them:
+    \\                      traceroute -T, tcptraceroute)
+    \\  --probe-rate <n>    TTL-limited TCP connects (traceroute -T's probes) per second and
+    \\                      connection, in bursts of up to 4 s' worth; 0: unlimited
+    \\                      (default: 16)
     \\  --no-downlink-credit
     \\                      don't offer wasm-vm's downlink flow control extension (the client
     \\                      then gets the destinations' data as fast as they send it, and
@@ -73,6 +80,8 @@ pub const Options = struct {
     downlink_half_close: bool = true,
     icmp: bool = true,
     icmp_errors: bool = true,
+    tcp_icmp_errors: bool = true,
+    probe_rate: u32 = 16,
     downlink_credit: bool = true,
 };
 
@@ -105,6 +114,9 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
         } else if (std.mem.eql(u8, flag, "--no-icmp-errors")) {
             options.icmp_errors = false;
             continue;
+        } else if (std.mem.eql(u8, flag, "--no-tcp-icmp-errors")) {
+            options.tcp_icmp_errors = false;
+            continue;
         } else if (std.mem.eql(u8, flag, "--no-downlink-credit")) {
             options.downlink_credit = false;
             continue;
@@ -136,6 +148,8 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
         } else if (std.mem.eql(u8, flag, "--max-conns")) {
             options.max_connections = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
             if (options.max_connections == 0) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--probe-rate")) {
+            options.probe_rate = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, flag, "--rate")) {
             options.rate = parseRate(value) catch return error.InvalidArgs;
         } else return error.InvalidArgs;
@@ -235,8 +249,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         .icmp = icmp,
         .icmp_errors = options.icmp and options.icmp_errors,
         .downlink_credit = options.downlink_credit,
+        .tcp_icmp_errors = options.icmp and options.tcp_icmp_errors,
+        .probe_rate = options.probe_rate,
     });
-    log.info("listening on ws://{f}{s} ({s}, {d} allow / {d} deny rules{s}, {d} streams per connection, rate {s}, udp {s}, half-close {s}, downlink half-close {s}, icmp ipv4 {t}, ipv6 {t}, icmp errors {s}, downlink credit {s})", .{
+    var rate_text: [10]u8 = undefined;
+    log.info("listening on ws://{f}{s} ({s}, {d} allow / {d} deny rules{s}, {d} streams per connection, rate {s}, udp {s}, half-close {s}, downlink half-close {s}, icmp ipv4 {t}, ipv6 {t}, icmp errors {s}, tcp icmp errors {s} ({s} probes/s), downlink credit {s})", .{
         address,
         options.path,
         if (token != null) "token required" else "NO TOKEN",
@@ -251,6 +268,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         icmp.ipv4,
         icmp.ipv6,
         if (options.icmp and options.icmp_errors) "on" else "off",
+        if (options.icmp and options.tcp_icmp_errors) "on" else "off",
+        if (options.probe_rate == 0) "unlimited" else std.fmt.bufPrint(&rate_text, "{d}", .{options.probe_rate}) catch unreachable,
         if (options.downlink_credit) "on" else "off",
     });
     try server.serve(&listener);
@@ -272,12 +291,15 @@ test parseArgs {
     try std.testing.expectEqual(128, defaults.max_streams);
     try std.testing.expect(defaults.udp);
     try std.testing.expect(defaults.half_close and defaults.icmp and defaults.downlink_half_close and defaults.icmp_errors and defaults.downlink_credit);
+    try std.testing.expect(defaults.tcp_icmp_errors);
+    try std.testing.expectEqual(16, defaults.probe_rate);
 
     const o = try parseArgs(arena, &.{
-        "--insecure-no-token", "--addr",      "0.0.0.0",         "--port",    "7860",                     "--path",           "/wisp/",
-        "--allow",             "10.0.0.0/8",  "--allow",         "port:25",   "--deny",                   "1.1.1.1",          "--allow-only",
-        "--origin",            "https://a.b", "--rate",          "2M",        "--max-streams",            "16",               "--max-conns",
-        "4",                   "--no-udp",    "--no-half-close", "--no-icmp", "--no-downlink-half-close", "--no-icmp-errors", "--no-downlink-credit",
+        "--insecure-no-token",  "--addr",       "0.0.0.0",         "--port",    "7860",                     "--path",           "/wisp/",
+        "--allow",              "10.0.0.0/8",   "--allow",         "port:25",   "--deny",                   "1.1.1.1",          "--allow-only",
+        "--origin",             "https://a.b",  "--rate",          "2M",        "--max-streams",            "16",               "--max-conns",
+        "4",                    "--no-udp",     "--no-half-close", "--no-icmp", "--no-downlink-half-close", "--no-icmp-errors", "--no-downlink-credit",
+        "--no-tcp-icmp-errors", "--probe-rate", "3",
     });
     try std.testing.expect(o.insecure_no_token);
     try std.testing.expectEqual(7860, o.port);
@@ -291,6 +313,8 @@ test parseArgs {
     try std.testing.expectEqual(4, o.max_connections);
     try std.testing.expect(!o.udp);
     try std.testing.expect(!o.half_close and !o.icmp and !o.downlink_half_close and !o.icmp_errors and !o.downlink_credit);
+    try std.testing.expect(!o.tcp_icmp_errors);
+    try std.testing.expectEqual(3, o.probe_rate);
 
     const invalid = [_][]const []const u8{
         &.{}, // no token and no --insecure-no-token
@@ -302,6 +326,7 @@ test parseArgs {
         &.{ "--token-file", "t", "--rate", "x" },
         &.{ "--token-file", "t", "--path", "wisp" },
         &.{ "--token-file", "t", "--max-streams", "0" },
+        &.{ "--token-file", "t", "--probe-rate", "-1" },
         &.{ "--token-file", "t", "--port" },
         &.{ "--token-file", "t", "--bogus", "1" },
     };

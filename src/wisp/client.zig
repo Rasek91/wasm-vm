@@ -6,7 +6,7 @@
 //! Handshake: the first packet tells the version. A v2 server (the page offered the `wisp-v2`
 //! subprotocol and the server took it) starts with INFO; the client answers with its own INFO
 //! (UDP and stream confirmation, and those of wasm-vm's extensions the server listed: the two
-//! half-closes, ICMP echo, ICMP errors, and downlink flow control if the owner set
+//! half-closes, ICMP echo, ICMP errors (also TCP's), and downlink flow control if the owner set
 //! `credit_window`, see frame.zig) and then waits for the CONTINUE on stream 0, as a v1 server
 //! sends it first. That CONTINUE carries the window every TCP stream starts with.
 //!
@@ -64,7 +64,8 @@ pub const Event = union(enum) {
     /// The destination is done sending on the TCP stream (the downlink half-close extension); the
     /// stream stays open for the client's data.
     shutdown: u32,
-    /// An ICMP error for the UDP or ICMP stream (the ICMP errors extension); it stays open.
+    /// An ICMP error for the UDP or ICMP stream (the ICMP errors extension); it stays open. Or one
+    /// that ended a TCP stream's connect (the TCP ICMP errors extension); its CLOSE follows.
     icmp_error: struct { user: u32, err: frame.IcmpError },
 };
 
@@ -87,6 +88,8 @@ pub const Client = struct {
     downlink_half_close: bool = false,
     /// The ICMP errors extension is on (`Event.icmp_error`, `hopLimit`).
     icmp_errors: bool = false,
+    /// The TCP ICMP errors extension is on (`connectHopLimit`, `Event.icmp_error` for TCP streams).
+    tcp_icmp_errors: bool = false,
     /// The families the server can ping (`frame.icmp_ipv4 | frame.icmp_ipv6`), 0 without the
     /// ICMP extension.
     icmp: u8 = 0,
@@ -149,10 +152,21 @@ pub const Client = struct {
     /// Opens a stream to `host`:`port` (an IP literal or a name) and returns its id; null if the
     /// client isn't ready, the table or the outbox is full, or the server has no UDP (no ICMP).
     pub fn connect(c: *Client, kind: frame.StreamType, host: []const u8, port: u16, user: u32) ?u32 {
+        return c.openStream(kind, host, port, user, 0);
+    }
+
+    /// Opens a TCP stream whose packets go out with the TTL / hop limit `hop_limit` (1-255; the
+    /// TCP ICMP errors extension), as `connect`.
+    pub fn connectHopLimit(c: *Client, host: []const u8, port: u16, hop_limit: u8, user: u32) ?u32 {
+        std.debug.assert(c.tcp_icmp_errors and hop_limit != 0);
+        return c.openStream(.tcp, host, port, user, hop_limit);
+    }
+
+    fn openStream(c: *Client, kind: frame.StreamType, host: []const u8, port: u16, user: u32, hop_limit: u8) ?u32 {
         if (c.state != .ready or c.live == max_streams) return null;
         if (kind == .udp and !c.udp) return null;
         if (kind == .icmp and c.icmp == 0) return null;
-        const packet_len = frame.header_len + 3 + host.len;
+        const packet_len = frame.header_len + 3 + host.len + @intFromBool(hop_limit != 0);
         if (!c.room(packet_len)) return null;
         var id = c.next_id;
         while (id == 0 or c.streams[id % max_streams].id != 0) id +%= 1;
@@ -165,7 +179,8 @@ pub const Client = struct {
             .user = user,
         };
         c.live += 1;
-        c.put(.{ .stream_id = id, .payload = .{ .connect = .{ .stream_type = kind, .port = port, .hostname = host } } });
+        const target: frame.Connect = .{ .stream_type = kind, .port = port, .hostname = host };
+        c.put(.{ .stream_id = id, .payload = if (hop_limit == 0) .{ .connect = target } else .{ .connect_hop_limit = .{ .hop_limit = hop_limit, .connect = target } } });
         return id;
     }
 
@@ -276,13 +291,12 @@ pub const Client = struct {
                 return .{ .shutdown = s.user };
             },
             .icmp_error => |e| {
-                if (!c.icmp_errors) return .none;
                 const s = c.find(p.stream_id) orelse return .none;
-                if (s.kind == .tcp) return .none;
+                if (!(if (s.kind == .tcp) c.tcp_icmp_errors else c.icmp_errors)) return .none;
                 return .{ .icmp_error = .{ .user = s.user, .err = e } };
             },
             // Servers don't open streams; INFO belongs to the handshake.
-            .connect, .info, .hop_limit, .credit => return .none,
+            .connect, .info, .hop_limit, .credit, .connect_hop_limit => return .none,
         }
     }
 
@@ -300,6 +314,7 @@ pub const Client = struct {
                     .half_close => c.half_close = true,
                     .downlink_half_close => c.downlink_half_close = true,
                     .icmp_errors => c.icmp_errors = true,
+                    .tcp_icmp_errors => c.tcp_icmp_errors = true,
                     .icmp => c.icmp = if (ext.payload.len > 0) ext.payload[0] & (frame.icmp_ipv4 | frame.icmp_ipv6) else 0,
                     .downlink_credit => c.credit = c.credit_window >= frame.min_downlink_window,
                     else => {},
@@ -307,7 +322,7 @@ pub const Client = struct {
                 c.udp = server_udp;
                 // wasm-vm's own extensions only for a server that has them: other servers get
                 // the INFO they always did.
-                var extensions: [48]u8 = undefined;
+                var extensions: [64]u8 = undefined;
                 var n = frame.putExtension(&extensions, 0, .udp, "") catch unreachable;
                 n = frame.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
                 if (c.half_close) n = frame.putExtension(&extensions, n, .half_close, "") catch unreachable;
@@ -319,6 +334,7 @@ pub const Client = struct {
                     std.mem.writeInt(u32, &window, c.credit_window, .little);
                     n = frame.putExtension(&extensions, n, .downlink_credit, &window) catch unreachable;
                 }
+                if (c.tcp_icmp_errors) n = frame.putExtension(&extensions, n, .tcp_icmp_errors, "") catch unreachable;
                 c.put(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } });
                 return .none;
             },
@@ -521,6 +537,51 @@ test "v2 handshake with the downlink half-close and ICMP errors extensions" {
         const hop = try Fake.sent(&c, &packets);
         try testing.expectEqualDeep(frame.Packet{ .stream_id = udp_id, .payload = .{ .hop_limit = 3 } }, hop[0]);
         c.drained();
+    }
+}
+
+test "v2 handshake with the TCP ICMP errors extension: CONNECT_HOP_LIMIT, errors on TCP streams" {
+    var out: [4096]u8 = undefined;
+    var c: Client = .init(&out);
+    var f: Fake = .{};
+    var exts: [64]u8 = undefined;
+    var n = try frame.putExtension(&exts, 0, .udp, "");
+    n = try frame.putExtension(&exts, n, .stream_confirmation, "");
+    const without = n;
+    n = try frame.putExtension(&exts, n, .tcp_icmp_errors, "");
+    for ([_]bool{ true, false }) |listed| {
+        c.open();
+        _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..if (listed) n else without] } } }));
+        try testing.expectEqual(listed, c.tcp_icmp_errors);
+        // Without the ICMP errors extension for UDP and ICMP streams.
+        try testing.expect(!c.icmp_errors);
+        var packets: [8]frame.Packet = undefined;
+        var it: frame.ExtensionIterator = .{ .bytes = (try Fake.sent(&c, &packets))[0].payload.info.extensions };
+        var echoed = false;
+        while (try it.next()) |ext| echoed = echoed or ext.id == .tcp_icmp_errors;
+        try testing.expectEqual(listed, echoed);
+        c.drained();
+        _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }));
+        const tcp_id = (if (listed) c.connectHopLimit("1.2.3.4", 80, 3, 7) else c.connect(.tcp, "1.2.3.4", 80, 7)).?;
+        const sent = try Fake.sent(&c, &packets);
+        if (listed) {
+            try testing.expectEqualDeep(frame.Packet{ .stream_id = tcp_id, .payload = .{ .connect_hop_limit = .{
+                .hop_limit = 3,
+                .connect = .{ .stream_type = .tcp, .port = 80, .hostname = "1.2.3.4" },
+            } } }, sent[0]);
+        }
+        c.drained();
+        const udp_id = c.connect(.udp, "1.2.3.4", 33434, 8).?;
+        const err = try c.receive(f.packet(.{ .stream_id = tcp_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = "\x0a\x00\x00\x01" } } }));
+        // Not on UDP streams: that is the other extension.
+        try testing.expectEqual(Event.none, try c.receive(f.packet(.{ .stream_id = udp_id, .payload = .{ .icmp_error = .{ .icmp_type = 11, .code = 0, .from = "" } } })));
+        if (!listed) {
+            try testing.expectEqual(Event.none, err);
+            continue;
+        }
+        try testing.expectEqual(7, err.icmp_error.user);
+        try testing.expectEqualSlices(u8, "\x0a\x00\x00\x01", err.icmp_error.err.from);
+        try testing.expectEqual(Event{ .closed = .{ .user = 7, .reason = .unreachable_host } }, try c.receive(f.packet(.{ .stream_id = tcp_id, .payload = .{ .close = .unreachable_host } })));
     }
 }
 

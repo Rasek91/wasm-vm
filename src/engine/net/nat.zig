@@ -26,6 +26,16 @@
 //!   gateway counts as a hop, so one of 1 gets the guest a time exceeded from the gateway itself,
 //!   any other below 64 goes on one less (traceroute). An echo request the server can't send (no
 //!   route, the policy) gets a destination unreachable from the gateway.
+//! - TCP traceroute (wasm-vm's TCP ICMP errors extension): a SYN with a TTL below 64 (a probe
+//!   of `traceroute -T` or `tcptraceroute`; the guest's own connections have 64) beyond the gateway
+//!   gets a time exceeded from the gateway with a TTL of 1, and otherwise goes to the server
+//!   with one less (CONNECT_HOP_LIMIT), so a router on the way answers it. Its ICMP error reaches
+//!   the guest from that router, quoting the SYN; the destination's SYN-ACK or RST comes back
+//!   as for any connection. A probe nobody answers ends without a word to the guest (no RST:
+//!   that would look like the destination's answer). Another SYN on the same ports with another
+//!   TTL or sequence number is another probe (tcptraceroute sends them all from one port). Any
+//!   TCP connect that fails for an ICMP error a router sent (unreachable, ...) gets the guest that
+//!   error, from that router, instead of one from the destination.
 //! - TCP to anywhere else is terminated here (tcp.zig) and each connection becomes one Wisp TCP
 //!   stream to its destination; UDP flows (guest address and port, destination) one Wisp UDP
 //!   stream each. IPv6 destinations go to the server as IPv6 literals: it connects over IPv6 if
@@ -60,8 +70,9 @@
 //! an RST.
 //!
 //! Not handled: IP fragments from the guest (dropped; datagrams to the guest are fragmented),
-//! DHCPv6, ICMP beyond echo and errors, TTLs of TCP segments, and ICMP errors from beyond the
-//! gateway for TCP.
+//! DHCPv6, ICMP beyond echo and errors, the TTLs of TCP segments after the SYN, and ICMP errors
+//! from beyond the gateway for established TCP connections (the server's TCP deals with them:
+//! the guest's connection ends at the gateway).
 
 const std = @import("std");
 const wisp = @import("wisp_client");
@@ -179,6 +190,10 @@ pub const dns_idle_ms = 10_000;
 /// ICMP echo flows (the ICMP extension).
 pub const max_icmp = 16;
 pub const icmp_idle_ms = 30_000;
+/// A TCP probe the server never answers is given up after this long (it ends sooner).
+pub const probe_timeout_ms = 20_000;
+/// The guest's TTL / hop limit below which its SYNs are traceroute's probes.
+const default_ttl = 64;
 
 /// Wisp stream users: the connection's index, with this bit for UDP flows, this one for ICMP
 /// flows; the IPv6 probe.
@@ -229,6 +244,11 @@ const TcpEntry = struct {
     /// The bytes of `conn.down` the guest had taken when the last CREDIT went out (downlink flow
     /// control).
     credited: u64 = 0,
+    /// The guest's SYN had a TTL below 64 (a traceroute probe; the TCP ICMP errors extension):
+    /// the stream's packets go out with one less. Its TTL and IPv4 identification.
+    probe: bool = false,
+    syn_ttl: u8 = 0,
+    ip_id: u16 = 0,
 };
 
 const UdpFlow = struct {
@@ -268,6 +288,8 @@ const Quote = struct {
     proto: u8,
     head: [max_quote]u8,
     head_len: u8 = 8,
+    /// The IPv4 identification of the guest's packet (tcptraceroute matches the errors by it).
+    ip_id: u16 = 0,
 
     const max_quote = 16;
 
@@ -278,6 +300,13 @@ const Quote = struct {
         std.mem.writeInt(u16, q.head[0..2], guest_port, .big);
         std.mem.writeInt(u16, q.head[2..4], port, .big);
         std.mem.writeInt(u32, q.head[4..8], word, .big);
+        return q;
+    }
+
+    /// The SYN the TCP connection began with.
+    fn syn(e: *const TcpEntry) Quote {
+        var q: Quote = .ports(e.guest, e.guest_port, e.addr, e.port, ipv4.proto_tcp, e.conn.rcv_nxt -% 1);
+        q.ip_id = e.ip_id;
         return q;
     }
 
@@ -302,6 +331,8 @@ const Packet = struct {
     dst: Ip,
     /// TTL or hop limit.
     ttl: u8,
+    /// The IPv4 identification.
+    id: u16 = 0,
     payload: []const u8,
 };
 
@@ -368,6 +399,8 @@ pub const Stack = struct {
         s.probe_stream = 0;
         for (&s.tcp) |*e| {
             e.stream = 0;
+            // A probe just goes unanswered.
+            if (e.probe and e.conn.state == .connecting) e.conn.state = .free;
             e.conn.abort();
         }
         s.udp = @splat(.{});
@@ -442,6 +475,10 @@ pub const Stack = struct {
                 } else {
                     const e = &s.tcp[c.user];
                     e.stream = 0;
+                    if (e.probe and e.conn.state == .connecting) {
+                        s.probeClosed(e, c.reason);
+                        return .accepted;
+                    }
                     // A connect that failed for the host: an ICMP error for the guest's SYN.
                     const why: ?Unreachable = if (e.conn.state != .connecting) null else switch (c.reason) {
                         .unreachable_host, .connect_timeout => .host,
@@ -449,7 +486,7 @@ pub const Stack = struct {
                         else => null,
                     };
                     if (why) |w| {
-                        s.icmpUnreachable(e.addr, .ports(e.guest, e.guest_port, e.addr, e.port, ipv4.proto_tcp, e.conn.rcv_nxt -% 1), w);
+                        s.icmpUnreachable(e.addr, .syn(e), w);
                         e.conn.state = .free;
                     } else e.conn.remoteClosed(c.reason == .voluntary);
                 }
@@ -469,7 +506,7 @@ pub const Stack = struct {
             eth.type_ipv4 => {
                 const p = ipv4.parse(f.payload, gso) orelse return s.drop();
                 if (p.fragment or !std.mem.eql(u8, &f.src, &s.cfg.guest_mac)) return s.drop();
-                const q: Packet = .{ .src = mapped(p.src), .dst = mapped(p.dst), .ttl = p.ttl, .payload = p.payload };
+                const q: Packet = .{ .src = mapped(p.src), .dst = mapped(p.dst), .ttl = p.ttl, .id = p.id, .payload = p.payload };
                 switch (p.proto) {
                     ipv4.proto_icmp => s.handleIcmp(p),
                     ipv4.proto_udp => s.handleUdp(q),
@@ -505,6 +542,10 @@ pub const Stack = struct {
         for (&s.tcp) |*e| {
             const c = &e.conn;
             if (c.state == .free) continue;
+            if (e.probe and c.state == .connecting and now - c.since > probe_timeout_ms) {
+                s.forget(e);
+                continue;
+            }
             c.tick(now);
             const give_up = if (s.client.half_close) e.shut and c.halfClosedIdle(now) else c.wantsStreamClose(now);
             if (give_up) {
@@ -586,6 +627,30 @@ pub const Stack = struct {
     fn closeStream(s: *Stack, e: *TcpEntry, reason: CloseReason) void {
         if (e.stream == 0) return;
         if (s.client.close(e.stream, reason)) e.stream = 0;
+    }
+
+    /// Ends the connection without a word to the guest (a probe without an answer, or with an
+    /// ICMP error instead): free at once, or once its stream's CLOSE has room in the outbox.
+    fn forget(s: *Stack, e: *TcpEntry) void {
+        e.conn.state = .closed;
+        e.conn.rst_due = false;
+        s.closeStream(e, .voluntary);
+        if (e.stream == 0) e.conn.state = .free;
+    }
+
+    /// The server closed a probe's stream before it connected, with no ICMP error from the way
+    /// (which would have ended it already): a refused port is the destination's answer (an
+    /// RST), no way there (the server's own) or the policy an error from the gateway, as from a
+    /// router without a route, and anything else (no answer in time, too many probes) nothing.
+    fn probeClosed(s: *Stack, e: *TcpEntry, reason: CloseReason) void {
+        const why: Unreachable = switch (reason) {
+            .connection_refused => return e.conn.remoteClosed(false),
+            .unreachable_host => .host,
+            .blocked => .prohibited,
+            else => return s.forget(e),
+        };
+        s.icmpUnreachable(s.gatewayOf(e.addr), .syn(e), why);
+        s.forget(e);
     }
 
     /// The next frame for the guest, written into `out` (`max_frame` bytes at least).
@@ -837,7 +902,7 @@ pub const Stack = struct {
         if (asIpv4(q.addr)) |a4| {
             if (icmp_type == 3 and code == 4) std.mem.writeInt(u16, m[6..8], @truncate(info), .big);
             if (icmp_type == 12) m[4] = @truncate(info);
-            ipv4.write(m[8..], asIpv4(q.guest).?, a4, q.proto, 0, 0x4000, q.head_len);
+            ipv4.write(m[8..], asIpv4(q.guest).?, a4, q.proto, q.ip_id, 0x4000, q.head_len);
             head = m[8 + ipv4.header_len ..];
         } else {
             if (icmp_type == 2 or icmp_type == 4) std.mem.writeInt(u32, m[4..8], info, .big);
@@ -861,7 +926,7 @@ pub const Stack = struct {
     /// beyond the gateway: a time exceeded from the gateway (the ICMP errors extension). `upper`:
     /// the packet's `proto` header and what follows (8 bytes at least).
     fn timeExceeded(s: *Stack, p: Packet, proto: u8, upper: []const u8) void {
-        var q: Quote = .{ .guest = p.src, .addr = p.dst, .proto = proto, .head = @splat(0) };
+        var q: Quote = .{ .guest = p.src, .addr = p.dst, .proto = proto, .head = @splat(0), .ip_id = p.id };
         q.head_len = @intCast(@min(upper.len, Quote.max_quote));
         @memcpy(q.head[0..q.head_len], upper[0..q.head_len]);
         s.icmpError(s.gatewayOf(p.dst), q, if (asIpv4(p.dst) != null) 11 else 3, 0, 0);
@@ -880,10 +945,12 @@ pub const Stack = struct {
         return true;
     }
 
-    /// An ICMP error from beyond the gateway for a UDP or ICMP flow (the ICMP errors extension):
-    /// to the guest from the host that sent it (the gateway if the server didn't say), quoting
-    /// the guest's packet.
+    /// An ICMP error from beyond the gateway for a UDP or ICMP flow (the ICMP errors extension),
+    /// or one that ended a TCP connect (the TCP ICMP errors extension, its CLOSE follows): to the
+    /// guest from the host that sent it (the gateway if the server didn't say), quoting the
+    /// guest's packet.
     fn errorDown(s: *Stack, user: u32, e: wisp.frame.IcmpError) void {
+        var connect: ?*TcpEntry = null;
         const q: Quote = if (user & udp_user != 0) udp: {
             const flow = &s.udp[user & ~@as(u32, udp_user)];
             if (flow.stream == 0) return s.drop();
@@ -901,6 +968,11 @@ pub const Stack = struct {
             // The request it is about, if the server knows it.
             const seq = if (e.original.len >= 8) std.mem.readInt(u16, e.original[6..8], .big) else flow.seq;
             break :icmp .echo(flow, seq);
+        } else if (user & probe_user == 0) tcp: {
+            const entry = &s.tcp[user];
+            if (entry.conn.state != .connecting) return s.drop();
+            connect = entry;
+            break :tcp .syn(entry);
         } else return s.drop();
         const v4 = asIpv4(q.addr) != null;
         const ok_type = if (v4)
@@ -914,6 +986,8 @@ pub const Stack = struct {
             16 => if (!v4 and !ipv6.isIpv4Like(e.from[0..16].*)) e.from[0..16].* else return s.drop(),
             else => return s.drop(),
         };
+        // The connect is over: the error says so, without an RST after it.
+        if (connect) |entry| s.forget(entry);
         s.icmpError(from, q, e.icmp_type, e.code, e.info);
     }
 
@@ -1099,8 +1173,19 @@ pub const Stack = struct {
     fn handleTcp(s: *Stack, p: Packet) void {
         const t = tcp.parse(p.payload) orelse return s.drop();
         const seg = t.seg;
+        const opening = seg.flags & tcp.syn != 0 and seg.flags & (tcp.ack | tcp.rst) == 0;
+        // A traceroute probe with a TTL of 1: the gateway is the first hop.
+        if (opening and p.ttl <= 1 and s.client.tcp_icmp_errors and !s.isLocal(p.dst)) return s.timeExceeded(p, ipv4.proto_tcp, p.payload);
         const e = s.findTcp(p.src, t.src_port, p.dst, t.dst_port) orelse return s.newTcp(p, t);
         const c = &e.conn;
+        if (opening and (c.state == .connecting or c.state == .syn_received) and (e.probe or s.isProbe(p, t.dst_port)) and
+            (seg.seq != c.rcv_nxt -% 1 or p.ttl != e.syn_ttl or p.id != e.ip_id))
+        {
+            // Another probe from the same ports: the last one's answer no longer matters.
+            s.forget(e);
+            if (c.state != .free) return s.drop();
+            return s.newTcp(p, t);
+        }
         if (seg.flags & tcp.syn != 0 and seg.flags & tcp.ack == 0 and c.state != .connecting and c.state != .syn_received) {
             // The guest reuses the port pair: the old connection is over.
             s.closeStream(e, .voluntary);
@@ -1122,6 +1207,12 @@ pub const Stack = struct {
         return null;
     }
 
+    /// Whether a SYN from the guest (`p`, to `port`) is a traceroute probe: a TTL below the
+    /// default, beyond the gateway, with the TCP ICMP errors extension.
+    fn isProbe(s: *const Stack, p: Packet, port: u16) bool {
+        return s.client.tcp_icmp_errors and p.ttl < default_ttl and !(s.isDns(p.dst) and port == 53) and !s.isLocal(p.dst);
+    }
+
     /// A segment for no connection: a SYN opens one; anything else but an RST gets an RST.
     fn newTcp(s: *Stack, p: Packet, t: tcp.Parsed) void {
         const seg = t.seg;
@@ -1135,12 +1226,18 @@ pub const Stack = struct {
         } else if (s.isLocal(p.dst)) {
             return s.reset(p, t);
         }
-        if (!s.client.ready()) return s.reset(p, t);
+        // A probe that can't go out is unanswered: an RST would be the destination's answer.
+        const ttl_limited = s.isProbe(p, t.dst_port);
+        if (!s.client.ready()) return if (ttl_limited) s.drop() else s.reset(p, t);
         const index = for (s.tcp, 0..) |e, i| {
             if (e.conn.state == .free) break i;
-        } else return s.reset(p, t);
+        } else return if (ttl_limited) s.drop() else s.reset(p, t);
         var host: [max_host]u8 = undefined;
-        const stream = s.client.connect(.tcp, hostName(&host, remote), remote_port, @intCast(index)) orelse return s.reset(p, t);
+        const stream = (if (ttl_limited)
+            s.client.connectHopLimit(hostName(&host, remote), remote_port, p.ttl - 1, @intCast(index))
+        else
+            s.client.connect(.tcp, hostName(&host, remote), remote_port, @intCast(index))) orelse
+            return if (ttl_limited) s.drop() else s.reset(p, t);
         const e = &s.tcp[index];
         e.addr = p.dst;
         e.port = t.dst_port;
@@ -1149,6 +1246,9 @@ pub const Stack = struct {
         e.stream = stream;
         e.shut = false;
         e.credited = 0;
+        e.probe = ttl_limited;
+        e.syn_ttl = p.ttl;
+        e.ip_id = p.id;
         s.isn = s.isn *% 1_103_515_245 +% 12_345 +% @as(u32, @truncate(@as(u64, @bitCast(s.now))));
         e.conn.open(s.now, seg, s.isn, @intCast(max_frame - tcpPayloadAt(p.dst)));
         if (s.client.find(stream).?.connected) e.conn.connected(s.now);
