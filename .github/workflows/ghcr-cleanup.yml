@@ -60,6 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GHCR_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           args=(--keep "$KEEP" --json plan.json)
           [ -z "$PR" ] || args+=(--pr "$PR")
           build/ghcr-cleanup.sh "${args[@]}" $PACKAGES | tee plan.txt
