@@ -860,3 +860,79 @@ test "wasm-vm's extensions: downlink flow control (CREDIT)" {
     }
     try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .close = .voluntary } }, try nextNotContinue(&c));
 }
+
+test "wasm-vm's extensions: TCP ICMP errors (CONNECT_HOP_LIMIT), the policy and the probe limit" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null, .probe_rate = 1 });
+    defer f.stop();
+    const echo_port = f.echo.listener.socket.address.getPort();
+
+    // The server lists it.
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    const info = (try c.receive()).?;
+    var listed = false;
+    var it: wisp.ExtensionIterator = .{ .bytes = info.payload.info.extensions };
+    while (try it.next()) |ext| listed = listed or ext.id == .tcp_icmp_errors;
+    try testing.expect(listed);
+    c.close();
+
+    try handshake(&c, io, f.port(), &.{.tcp_icmp_errors});
+    defer c.close();
+    const probe = struct {
+        fn connect(id: u32, host: []const u8, port: u16) wisp.Packet {
+            return .{ .stream_id = id, .payload = .{ .connect_hop_limit = .{ .hop_limit = 5, .connect = .{ .stream_type = .tcp, .port = port, .hostname = host } } } };
+        }
+    };
+    // A probe that reaches its destination is a TCP stream like any other.
+    try c.send(probe.connect(1, "127.0.0.1", echo_port));
+    try c.expectPacket(.{ .stream_id = 1, .payload = .{ .@"continue" = 128 } });
+    try c.send(.{ .stream_id = 1, .payload = .{ .data = "ttl" } });
+    try c.expectPacket(.{ .stream_id = 1, .payload = .{ .data = "ttl" } });
+    try c.send(.{ .stream_id = 1, .payload = .{ .close = .voluntary } });
+    // A refused port: the CLOSE, no ICMP error (an RST isn't one).
+    const closed = try (net.IpAddress{ .ip6 = .loopback(0) }).listen(io, .{});
+    const closed_port = closed.socket.address.getPort();
+    var dead = closed;
+    dead.deinit(io);
+    try c.send(probe.connect(2, "::1", closed_port));
+    try c.expectPacket(.{ .stream_id = 2, .payload = .{ .close = .connection_refused } });
+    // The egress policy, as for every stream; only TCP.
+    try c.send(probe.connect(3, "10.0.0.1", 80));
+    try c.expectPacket(.{ .stream_id = 3, .payload = .{ .close = .blocked } });
+    try c.send(.{ .stream_id = 4, .payload = .{ .connect_hop_limit = .{ .hop_limit = 5, .connect = .{ .stream_type = .udp, .port = 53, .hostname = "127.0.0.1" } } } });
+    try c.expectPacket(.{ .stream_id = 4, .payload = .{ .close = .invalid_info } });
+    // 1 a second, 4 s' worth at once: three so far (not the UDP one), one more, then no more.
+    for (5..7) |id| try c.send(probe.connect(@intCast(id), "10.0.0.1", 80));
+    try c.expectPacket(.{ .stream_id = 5, .payload = .{ .close = .blocked } });
+    try c.expectPacket(.{ .stream_id = 6, .payload = .{ .close = .throttled } });
+    // Plain CONNECTs aren't counted.
+    try c.send(.{ .stream_id = 8, .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } } });
+    try c.expectPacket(.{ .stream_id = 8, .payload = .{ .@"continue" = 128 } });
+
+    // A client without the extension can't send one.
+    var plain: Client = undefined;
+    try handshake(&plain, io, f.port(), &.{});
+    defer plain.close();
+    try plain.send(probe.connect(1, "127.0.0.1", echo_port));
+    try plain.expectPacket(.{ .stream_id = 1, .payload = .{ .close = .invalid_info } });
+}
+
+test "the probe limit: a rate, bursts of 4 s' worth" {
+    const s = std.time.ns_per_s;
+    var l: server.ProbeLimiter = .init(4, 0);
+    for (0..16) |_| try testing.expect(l.take(0));
+    try testing.expect(!l.take(0));
+    try testing.expect(!l.take(s / 8));
+    try testing.expect(l.take(s / 4));
+    try testing.expect(!l.take(s / 4));
+    // Saved up again, no more than 16.
+    var n: usize = 0;
+    while (l.take(100 * s)) n += 1;
+    try testing.expectEqual(16, n);
+    var unlimited: server.ProbeLimiter = .init(0, 0);
+    for (0..1000) |_| try testing.expect(unlimited.take(0));
+}

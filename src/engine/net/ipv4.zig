@@ -16,6 +16,8 @@ pub const Packet = struct {
     dst: Addr,
     proto: u8,
     ttl: u8,
+    /// The identification.
+    id: u16,
     /// More fragments follow, or this one isn't the first.
     fragment: bool,
     /// The payload, cut to the header's total length.
@@ -40,6 +42,7 @@ pub fn parse(bytes: []const u8, trust_length: bool) ?Packet {
         .dst = bytes[16..20].*,
         .proto = bytes[9],
         .ttl = bytes[8],
+        .id = std.mem.readInt(u16, bytes[4..6], .big),
         .fragment = frag & 0x3fff != 0,
         .payload = bytes[ihl..end],
     };

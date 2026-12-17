@@ -384,22 +384,45 @@ handshake (other Wisp servers work as before, without them):
   can't reach says "Destination Host Unreachable" (iputils' `ping`; busybox's prints nothing), one
   the policy blocks "Packet filtered" (from the gateway), and UDP to a closed port gets "connection
   refused". The server needs nothing more for it than for the rest (the sockets' error queues,
-  `IP_RECVERR`). TCP sees ICMP errors only as before (below). Without the extension there are no
+  `IP_RECVERR`). TCP has an extension of its own (next). Without the extension there are no
   ICMP errors from beyond, the TTLs of the guest's packets don't matter, and a ping to an
   unreachable host just goes unanswered.
+- ICMP errors and the TTL for TCP: a SYN with a TTL / hop limit below 64 (a probe of `traceroute
+  -T`, `traceroute -T -6` or `tcptraceroute`; the guest's own connections have 64) goes out from the
+  server with that TTL, one less for the gateway (a TTL of 1 gets the time exceeded from the
+  gateway itself), so the router where it runs out answers it, and that answer reaches the guest
+  from the router. So TCP traceroute shows the hops as `traceroute -I` does, and the destination's
+  SYN-ACK (an open port: the server's connect succeeded, so the destination sees a connection
+  opened and closed again) or RST (a closed one) at the end. A probe that gets no answer gets the
+  guest nothing (a `*`), one the policy blocks a `!X` from the gateway. Each probe is a TCP
+  connect of its own for the server, which the egress policy judges like any (after DNS, every
+  probe), and the server takes at most 16 a second per connection (bursts of up to 64; `--probe-rate
+  <n>`, 0 for no limit; more get nothing). A guest connection whose SYN has a low TTL still works:
+  the probe is the connection (its packets keep that TTL). Any TCP connect that fails because of
+  an ICMP error a router sent (unreachable, a routing loop's time exceeded) gets the guest that
+  error, from that router, instead of one from the destination. ICMP errors for an established
+  connection aren't passed on: the guest's connection ends at the gateway, and the server's TCP
+  deals with them itself (a "packet too big" makes it send smaller segments; the guest's own
+  segments never cross that path). Without the extension a TTL-limited SYN is a connection like
+  any, and every hop of a TCP traceroute shows the destination.
+  This, like the ICMP errors above, shows the guest the routers between the server and the
+  destination, including the server host's own network: its home router or a cloud's internal
+  hops, by address (`traceroute -I` and UDP traceroute too). `--no-tcp-icmp-errors` turns TCP's
+  off, `--no-icmp-errors` the others, `--no-icmp` all of them.
 - Downlink flow control: the server sends each TCP connection's data at most 1 MiB ahead of what
   the guest took (the engine tells it what the guest took, CREDIT), and leaves the rest with the
   remote (TCP's own flow control), instead of the page buffering whatever the guest can't take
   yet (a download faster than the guest can take it: the whole rest of the file). Without it
   the page holds that data and offers it again once there is room.
 - `--no-half-close` (both half-closes), `--no-downlink-half-close` (the remote's side only),
-  `--no-icmp` (echo and errors), `--no-icmp-errors` and `--no-downlink-credit` turn them off. The
-  protocol is described in src/wisp/frame.zig.
+  `--no-icmp` (echo and errors), `--no-icmp-errors`, `--no-tcp-icmp-errors` and
+  `--no-downlink-credit` turn them off. The protocol is described in src/wisp/frame.zig.
 
 A TCP connection the server can't open because the host is unreachable, the connect timed out or
 the policy blocks it gets the guest an ICMP host unreachable (administratively prohibited for the
-policy), so its connect fails at once with "No route to host"; a refused port gets an RST
-("Connection refused"), as from a real host.
+policy; with the TCP ICMP errors extension the error a router sent, from it, if there was one), so
+its connect fails at once with "No route to host"; a refused port gets an RST ("Connection
+refused"), as from a real host.
 
 IPv6 too, when the server has it: the gateway's router advertisements give the guest an address
 in 2001:db8::/64 (SLAAC; a documentation prefix, but global, so programs prefer IPv6 to the
@@ -975,7 +998,8 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
   which the image doesn't.
   ICMP errors and traceroute (the ICMP errors extension) need no more: they come from the error
   queues of the UDP and ping sockets, which `nobody` has, so the log says `icmp errors on`
-  (traceroute -I and pings' errors need the ping sockets, UDP traceroute nothing).
+  (traceroute -I and pings' errors need the ping sockets, UDP traceroute nothing), and so do TCP's
+  (`tcp icmp errors on`: TCP sockets' `IP_TTL` and error queues).
 - It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
   which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
   The exception is your own machine: the site on Pages may open `ws://127.0.0.1:8080/` (e.g. the

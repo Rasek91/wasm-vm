@@ -23,6 +23,16 @@
 //! itself has no route (or a local firewall refuses it) becomes such an error without an address.
 //! HOP_LIMIT sets the socket's `IP_TTL` / `IPV6_UNICAST_HOPS`. None of this needs privileges.
 //!
+//! ICMP errors and the TTL for TCP (the TCP ICMP errors extension): a TCP stream's socket has
+//! `IP_RECVERR` / `IPV6_RECVERR` while it connects, so an ICMP error that ends the connect is in
+//! its error queue (with the router's address), and the client gets it before the CLOSE. Once
+//! connected the option goes off again: an established connection takes ICMP errors as the kernel
+//! does by default (soft errors, retried; the path MTU), instead of failing at the first. A
+//! CONNECT_HOP_LIMIT sets the socket's TTL / hop limit before the connect (and one SYN
+//! retransmission at most, `TCP_SYNCNT`): a traceroute probe, which a router on the way answers
+//! with a time exceeded. Probes pass the egress policy like every stream, each on its own, and
+//! `Config.probe_rate` limits how many a connection may open.
+//!
 //! ICMP echo streams use ping sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`/`IPPROTO_ICMPV6`), which
 //! Linux allows the groups in `net.ipv4.ping_group_range` (both families), or raw sockets
 //! (`CAP_NET_RAW`); `detectIcmp` finds out which, per family, and the server offers the
@@ -77,6 +87,11 @@ pub const Config = struct {
     icmp_errors: bool = true,
     /// wasm-vm's downlink flow control extension (CREDIT).
     downlink_credit: bool = true,
+    /// wasm-vm's TCP ICMP errors extension (CONNECT_HOP_LIMIT, ICMP_ERROR for TCP connects).
+    tcp_icmp_errors: bool = true,
+    /// TTL-limited TCP connects (CONNECT_HOP_LIMIT, traceroute's probes) a connection may open
+    /// per second, in bursts of up to `ProbeLimiter.burst_seconds`' worth; 0 is unlimited.
+    probe_rate: u32 = 16,
     /// wasm-vm's ICMP echo extension: the sockets to ping with (`detectIcmp`), none: not offered.
     icmp: IcmpSockets = .{},
     /// The per-stream CONTINUE window, in packets.
@@ -323,6 +338,32 @@ pub const Limiter = struct {
         l.tokens -= @intCast(n);
         if (l.tokens >= 0) return 0;
         return @divTrunc(-l.tokens * std.time.ns_per_s, rate);
+    }
+};
+
+/// Counts the TTL-limited TCP connects (traceroute's probes) of a connection: `rate` a second,
+/// and bursts of up to `burst_seconds`' worth (a traceroute sends many at once); 0 is unlimited.
+pub const ProbeLimiter = struct {
+    rate: u32,
+    /// The time saved up, in ns: each probe takes a `rate`th of a second of it.
+    saved: i64,
+    last: i64,
+
+    pub const burst_seconds = 4;
+
+    pub fn init(rate: u32, t: i64) ProbeLimiter {
+        return .{ .rate = rate, .saved = burst_seconds * std.time.ns_per_s, .last = t };
+    }
+
+    /// Whether a probe may go out at time `t` (ns); takes its share if so.
+    pub fn take(l: *ProbeLimiter, t: i64) bool {
+        if (l.rate == 0) return true;
+        const cost: i64 = @divTrunc(std.time.ns_per_s, l.rate);
+        l.saved = @min(burst_seconds * std.time.ns_per_s, l.saved + @max(0, t - l.last));
+        l.last = t;
+        if (l.saved < cost) return false;
+        l.saved -= cost;
+        return true;
     }
 };
 
@@ -605,6 +646,7 @@ const Loop = struct {
             .udp = l.config.udp,
             .up_limit = .init(l.config.rate, t),
             .down_limit = .init(l.config.rate, t),
+            .probes = .init(l.config.probe_rate, t),
             .started = t,
             .deadline = t + nanoseconds(l.config.handshake_timeout),
             .last_ping = t,
@@ -674,6 +716,7 @@ const Session = struct {
     icmp: u8 = 0,
     downlink_half_close: bool = false,
     icmp_errors: bool = false,
+    tcp_icmp_errors: bool = false,
     /// The downlink window of every TCP stream (the downlink flow control extension), 0: none.
     credit_window: u32 = 0,
     started: i64,
@@ -700,6 +743,8 @@ const Session = struct {
     out_blocked: bool = false,
     up_limit: Limiter,
     down_limit: Limiter,
+    /// CONNECT_HOP_LIMITs (the TCP ICMP errors extension).
+    probes: ProbeLimiter,
     /// Bandwidth waits: no uplink (downlink) moves until then.
     up_resume: ?i64 = null,
     down_resume: ?i64 = null,
@@ -776,7 +821,7 @@ const Session = struct {
         s.loop.enqueue(&s.src);
         if (!a.v2) return s.ready();
         s.phase = .info;
-        var extensions: [48]u8 = undefined;
+        var extensions: [64]u8 = undefined;
         var n: usize = 0;
         if (s.udp) n = wisp.putExtension(&extensions, n, .udp, "") catch unreachable;
         n = wisp.putExtension(&extensions, n, .stream_confirmation, "") catch unreachable;
@@ -786,6 +831,7 @@ const Session = struct {
         if (s.config().downlink_half_close) n = wisp.putExtension(&extensions, n, .downlink_half_close, "") catch unreachable;
         if (s.config().icmp_errors) n = wisp.putExtension(&extensions, n, .icmp_errors, "") catch unreachable;
         if (s.config().downlink_credit) n = wisp.putExtension(&extensions, n, .downlink_credit, "") catch unreachable;
+        if (s.config().tcp_icmp_errors) n = wisp.putExtension(&extensions, n, .tcp_icmp_errors, "") catch unreachable;
         s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
     }
 
@@ -815,6 +861,7 @@ const Session = struct {
                     .icmp => s.icmp = s.config().icmp.families(),
                     .downlink_half_close => s.downlink_half_close = s.config().downlink_half_close,
                     .icmp_errors => s.icmp_errors = s.config().icmp_errors,
+                    .tcp_icmp_errors => s.tcp_icmp_errors = s.config().tcp_icmp_errors,
                     .downlink_credit => if (s.config().downlink_credit and ext.payload.len >= 4) {
                         const window = std.mem.readInt(u32, ext.payload[0..4], .little);
                         if (window >= wisp.min_downlink_window) s.credit_window = window;
@@ -876,7 +923,8 @@ const Session = struct {
             return true;
         };
         switch (packet.payload) {
-            .connect => |c| s.connect(packet.stream_id, c),
+            .connect => |c| s.connect(packet.stream_id, c, 0),
+            .connect_hop_limit => |c| s.connect(packet.stream_id, c.connect, c.hop_limit),
             .data => |d| return s.data(packet.stream_id, d),
             .close => |reason| s.clientClose(packet.stream_id, reason),
             .shutdown => s.clientShutdown(packet.stream_id),
@@ -888,8 +936,10 @@ const Session = struct {
         return true;
     }
 
-    fn connect(s: *Session, id: u32, c: wisp.Connect) void {
+    /// A CONNECT, or (`hop_limit` != 0) a CONNECT_HOP_LIMIT.
+    fn connect(s: *Session, id: u32, c: wisp.Connect, hop_limit: u8) void {
         if (id == 0) return;
+        if (hop_limit != 0 and (!s.tcp_icmp_errors or c.stream_type != .tcp)) return s.refuse(id, c, .invalid_info);
         const gpa = s.loop.gpa;
         const host = std.mem.trim(u8, c.hostname, " ");
         const kind: wisp.StreamType = switch (c.stream_type) {
@@ -905,9 +955,10 @@ const Session = struct {
             return log.debug("conn {d}: duplicate stream {d}", .{ s.id, id });
         }
         if (s.live >= s.config().max_streams) return s.refuse(id, c, .throttled);
+        const t = now(s.loop.io);
+        if (hop_limit != 0 and !s.probes.take(t)) return s.refuse(id, c, .throttled);
 
         const st = gpa.create(Stream) catch return s.refuse(id, c, .throttled);
-        const t = now(s.loop.io);
         st.* = .{
             .session = s,
             .id = id,
@@ -921,6 +972,7 @@ const Session = struct {
             .started = t,
             .deadline = t + nanoseconds(s.config().connect_timeout),
             .last_active = t,
+            .ttl = hop_limit,
         };
         @memcpy(st.host_buffer[0..host.len], host);
         s.streams.put(gpa, id, st) catch {
@@ -1276,7 +1328,8 @@ const Stream = struct {
     /// ICMP: the stream pings through a raw socket, with this echo identifier.
     raw: bool = false,
     ident: u16 = 0,
-    /// UDP and ICMP: the TTL / hop limit of the datagrams (HOP_LIMIT), 0 for the default.
+    /// UDP and ICMP: the TTL / hop limit of the datagrams (HOP_LIMIT); TCP: of the connection's
+    /// packets (CONNECT_HOP_LIMIT). 0 for the default.
     ttl: u8 = 0,
     /// TCP with the downlink flow control extension: the DATA bytes the client can still take
     /// (`allowance`); at 0 the destination isn't read (`credit_blocked`) until a CREDIT comes.
@@ -1627,7 +1680,8 @@ const Stream = struct {
             .code = ee[6],
             .info = std.mem.readInt(u32, ee[8..12], .native),
             .from = from,
-            .original = original,
+            // TCP: the server's own SYN, of no use to the client.
+            .original = if (st.kind == .tcp) "" else original,
         });
     }
 
@@ -1656,14 +1710,34 @@ const Stream = struct {
     /// (with the address of the host that sent them), and has the stream's TTL.
     fn setupDatagram(st: *Stream) void {
         if (!st.session.icmp_errors) return;
-        const fd = st.fd.?;
-        const one: c_int = 1;
+        st.setRecvErr(true);
+        if (st.ttl != 0) st.applyTtl();
+    }
+
+    /// A new TCP socket, before its connect to `address` (the stream's `resolved`): with the TCP
+    /// ICMP errors extension, it queues the ICMP errors the connect gets; a probe's SYN goes out
+    /// with the stream's TTL, and once more at most (a traceroute waits a few seconds per probe).
+    fn setupConnect(st: *Stream, fd: Fd, address: net.IpAddress) void {
+        if (!st.session.tcp_icmp_errors) return;
+        st.fd = fd;
+        st.resolved = address;
+        st.setRecvErr(true);
+        if (st.ttl != 0) {
+            st.applyTtl();
+            const one: c_int = 1;
+            _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.SYNCNT, std.mem.asBytes(&one), @sizeOf(c_int));
+        }
+        st.fd = null;
+    }
+
+    /// Turns the socket's `IP_RECVERR` / `IPV6_RECVERR` on or off (off empties its error queue).
+    fn setRecvErr(st: *Stream, on: bool) void {
+        const value: c_int = @intFromBool(on);
         const level: i32, const name: u32 = switch (st.resolved.?) {
             .ip4 => .{ linux.SOL.IP, linux.IP.RECVERR },
             .ip6 => .{ linux.SOL.IPV6, linux.IPV6.RECVERR },
         };
-        _ = linux.setsockopt(fd, level, name, std.mem.asBytes(&one), @sizeOf(c_int));
-        if (st.ttl != 0) st.applyTtl();
+        _ = linux.setsockopt(st.fd.?, level, name, std.mem.asBytes(&value), @sizeOf(c_int));
     }
 
     /// A packet of `len` bytes went to the destination: count it and open a new window if due.
@@ -1899,6 +1973,7 @@ const Stream = struct {
             var storage: Io.Threaded.PosixAddress = undefined;
             switch (st.kind) {
                 .tcp => {
+                    st.setupConnect(fd, address);
                     const len = Io.Threaded.addressToPosix(&address, &storage);
                     const e = linux.errno(linux.connect(fd, &storage.any, len));
                     if (e != .SUCCESS and e != .INPROGRESS) {
@@ -1997,9 +2072,14 @@ const Stream = struct {
             if (!st.src.writable) return;
             return st.connected();
         }
+        st.failure = connectError(@enumFromInt(err));
+        // With the TCP ICMP errors extension: the ICMP error that ended the connect, if one did,
+        // for the client (a probe's, or the last address's: others are tried first).
+        const errors = if (st.session.tcp_icmp_errors and (st.ttl != 0 or st.next_address == st.address_count)) st.readErrors() else 0;
+        if (st.src.dead) return;
         _ = linux.close(fd);
         st.fd = null;
-        st.failure = connectError(@enumFromInt(err));
+        if (errors > 0) return st.openFailed(st.failure);
         st.tryNext();
     }
 
@@ -2009,6 +2089,7 @@ const Stream = struct {
         if (st.kind == .tcp) {
             const one: c_int = 1;
             _ = linux.setsockopt(st.fd.?, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
+            if (s.tcp_icmp_errors) st.setRecvErr(false);
         }
         log.info("conn {d} stream {d}: open {s} {s}:{d} via {f}", .{ s.id, st.id, streamTypeName(st.kind), st.host(), st.port, st.resolved.? });
         if (st.kind == .tcp and s.confirm) st.sendContinue(st.window.grant());
