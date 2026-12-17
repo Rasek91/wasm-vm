@@ -30,20 +30,24 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
 
 The site, what GitHub Pages serves (below), is the page with a demo image:
 ```sh
-build/site.sh [<dir>]   # into zig-out/site: zig-out/web, the Alpine demo in image/, bare/, registry/
+build/site.sh [<dir>]   # into zig-out/site: zig-out/web, the demos in image/ and desktop/, bare/, registry/
 ```
 It downloads Alpine Linux for aarch64 from the Alpine mirror (build/demo-image.sh, kept in
-`~/.cache/wasm-vm/demo`), builds the demo image with `wasm-vm image`, builds the demo OCI image
-(build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64 image, `alpine:3.24`, as an OCI
-image layout in zig-out/oci/alpine) and puts it into the site's static OCI registry, `registry/`
-(build/static-registry.sh, below), and checks GitHub Pages' limits: every file under 100 MB and
-the site under 1 GB (it is about 74 MB, 840 files). The demo image is reproducible: the same
-APKINDEX (the branch's packages at the time) gives the same image, byte for byte, on any machine
-(times are clamped to the newest package's build time). The image keeps the index it was built
+`~/.cache/wasm-vm/demo`), builds the demo image with `wasm-vm image` and the desktop demo next to
+it (`desktop/`, below: `DEMO=desktop build/demo-image.sh`, kept in `~/.cache/wasm-vm/desktop`),
+builds the demo OCI image (build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64
+image, `alpine:3.24`, as an OCI image layout in zig-out/oci/alpine) and puts it into the site's
+static OCI registry, `registry/` (build/static-registry.sh, below), and checks GitHub Pages'
+limits: every file under 100 MB and the site under 1 GB (it is about 253 MB, 3900 files: the demo
+64 MB, the desktop demo 178 MB). The demo images are reproducible: the same APKINDEX (the
+branch's packages at the time) gives the same image, byte for byte, on any machine (times are
+clamped to the newest package's build time). The image keeps the index it was built
 from, `image/APKINDEX.tar.gz`, and `image/SOURCES.txt` has its sha256 and version (e.g.
-`v3.24.4-272-g271f7eddc5f`). To build an older demo again exactly (the site's, or one pulled
-from ghcr.io, below), give build/demo-image.sh (or build/site.sh) its index, with the commit of
-wasm-vm it was built with:
+`v3.24.4-272-g271f7eddc5f`); the desktop demo also keeps those of its other repositories,
+`APKINDEX-community.tar.gz` and `APKINDEX-testing.tar.gz`. To build an older demo again exactly
+(the site's, or one pulled from ghcr.io, below), give build/demo-image.sh (or build/site.sh) its
+index, with the commit of wasm-vm it was built with (`DEMO=desktop` for the desktop demo: the
+other indexes are taken from next to the first):
 ```sh
 ALPINE_INDEX=<image dir>/APKINDEX.tar.gz build/demo-image.sh <out dir> [work dir]
 ```
@@ -101,10 +105,11 @@ browser's logs.
 CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and runs `zig build test`
 and `zig build test-node`. `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
 on it (every scenario in engine32 from a static server through coi-serviceworker, also `#oci=`
-from the site's registry there, and every scenario in engine64 with 2 vCPUs from `wasm-vm serve`),
-on pull requests too; it pushes the demo images to ghcr.io, deploys the site from main and runs
-`zig build e2e` against the deployed site (every scenario in engine32, `boot` and `snapshot` in
-engine64 with 2 vCPUs, and `#oci=` from its registry). `.github/workflows/wisp.yml` builds
+from the site's registry there and `boot`, `apk` and `display` on the desktop demo, and every
+scenario in engine64 with 2 vCPUs from `wasm-vm serve`), on pull requests too; it pushes the demo
+images to ghcr.io, deploys the site from main and runs `zig build e2e` against the deployed site
+(every scenario in engine32, `boot` and `snapshot` in engine64 with 2 vCPUs, `#oci=` from its
+registry, and `boot` and `display` on the desktop demo). `.github/workflows/wisp.yml` builds
 the Wisp server's container for amd64 and arm64, pushes it to ghcr.io and runs each on a runner
 of its architecture. `.github/workflows/ghcr-cleanup.yml` lists the old versions on ghcr.io and
 deletes them once that is turned on. (Deploy, below.)
@@ -131,6 +136,16 @@ Alpine). apk needs `#wisp=`, or under `#net=fetch` a CORS proxy: the page can't 
 mirrors by itself (they send no CORS headers), so `wasm-vm cors-proxy` relays them
 (`#net=fetch&proxy=http://127.0.0.1:8082/`, below). With `#display=1` fbcon shows on the canvas and root is logged in
 on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
+
+The desktop demo (`?image=desktop/`, opt-in: the default stays the small one) adds a graphical
+session and 3D to it, for the display below: Alpine Linux v3.25 with Weston, Mesa with its virgl
+driver, `eglinfo`, kmscube and glmark2-es2-wayland, and 1 GiB of RAM. On the live site:
+https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl (3D needs WebGL 2; without
+it `#display=1` alone, 2D). Its motd says what to try: `eglinfo -B -p gbm` (`virgl (wasm-vm WebGL
+2)`), `kmscube`, `weston-gl.sh` (Weston with the GL renderer; `weston.sh` with pixman) and then
+`glmark2-es2-wayland` (from the console or a weston-terminal). The image is 178 MB (chunks
+compressed), but like any image it is fetched as the guest reads it: about 19 MB to the shell prompt,
+then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM).
 
 ### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz`, `Image.zst` or EFI zboot `vmlinuz`, e.g. Alpine's
@@ -723,6 +738,12 @@ sends relative moves instead (Esc unlocks), for programs that want a mouse. The 
 gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
 ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
 started by seatd-launch (the pixman renderer by default; with `&gpu=virgl`, below, its GL renderer).
+The site's desktop demo (The demo, above) has all of this ready, 3D too:
+```sh
+# https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl   the live site
+# http://localhost:8080/?image=/desktop/#display=1&gpu=virgl               build/site.sh, then
+#                                               wasm-vm serve --root zig-out/site
+```
 - The display has an EDID (`/sys/class/drm/card0-Virtual-1/edid`, e.g. `di-edid-decode` of
   libdisplay-info-tools): monitor "wasm-vm", the display's mode as its preferred one at 60 Hz, and
   a few standard modes.
@@ -742,7 +763,7 @@ started by seatd-launch (the pixman renderer by default; with `&gpu=virgl`, belo
   has turned it off (or after 10 s): Weston changes its output's mode only for a monitor that is
   plugged in, so its desktop then fills the new canvas. The canvas is black for that moment.
 - `&gpu=virgl` (opt-in) adds 3D: the virtio-gpu offers virgl, so Mesa's virgl driver in the guest
-  (Alpine edge's Mesa: v3.24's is built without it) sends Gallium command streams, which the
+  (Alpine v3.25's Mesa: v3.24's is built without it) sends Gallium command streams, which the
   display's worker renders with the canvas's WebGL 2 context (`web/virgl.js`, shaders translated
   from TGSI to GLSL ES 3.0 by `web/tgsi.js`). The guest sees OpenGL 2.0 / OpenGL ES 2.0 (GLSL 1.20,
   `eglinfo` says `virgl (wasm-vm WebGL 2)`): kmscube, Weston's GL renderer and glmark2-es2-wayland
@@ -960,6 +981,7 @@ The workflows push every image to the GitHub Container Registry, under
 | what | where | how to use it |
 |---|---|---|
 | the site: the page and the demo | `https://rasek91.github.io/wasm-vm/` | a browser |
+| the desktop demo (Weston, Mesa's virgl) | `https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl` (in the site, `desktop/`) | a browser with WebGL 2 |
 | the demo OCI image (Alpine's minirootfs, linux/arm64) for `#oci=` | `https://rasek91.github.io/wasm-vm/registry/alpine:3.24` (static files in the site, `registry/`) | `#oci=` only: `https://rasek91.github.io/wasm-vm/#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24` |
 | the same image, the same digests | `ghcr.io/rasek91/wasm-vm/alpine:3.24` (`latest`) | `docker pull --platform linux/arm64`, podman, `oras`, `wasm-vm image --oci` |
 | the demo image (`zig-out/site/image`) as an OCI artifact | `ghcr.io/rasek91/wasm-vm/demo:main` | `oras pull ghcr.io/rasek91/wasm-vm/demo:main` gives `image/`; `wasm-vm serve --image image/` |
@@ -1075,3 +1097,6 @@ On a platform (each builds the image from this repository's `build/Dockerfile.wi
   index, `APKINDEX.tar.gz` next to it); their sources are in
   [aports](https://gitlab.alpinelinux.org/alpine/aports) (branch 3.24-stable) and at
   https://distfiles.alpinelinux.org. The demo is not made or endorsed by the Alpine Linux project.
+- The desktop demo (`DEMO=desktop build/demo-image.sh`, the site's `desktop/`): the same, from
+  Alpine Linux v3.25 (aports branch 3.25-stable), and glmark2 from edge/testing (aports master);
+  its `SOURCES.txt` lists them, with the indexes `APKINDEX*.tar.gz` next to it.
