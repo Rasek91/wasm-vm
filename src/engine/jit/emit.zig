@@ -7,9 +7,13 @@
 //!   runs them `delta` from there (ir/block_cache.zig): every PC it computes is a frame PC plus
 //!   `delta`. An edge to a block on another of the region's pages is taken only if that page's
 //!   bit is set in `mask` (it is mapped at `delta` too), else it leaves the region.
-//! - Guest registers live in wasm locals: the prologue loads every register the region touches
-//!   from `state`, and the epilogue stores the ones it writes, with `state.pc` and
-//!   `state.insns`.
+//! - Guest registers live in `state`: a block loads a register when it first reads it and
+//!   stores it when it writes it, so `state` holds them at every exit. A block that branches
+//!   to itself keeps the registers it uses in locals while it loops (loaded before the loop,
+//!   the ones it writes stored whenever it leaves). Registers in locals across the whole
+//!   region made TurboFan's register allocation the larger part of its compile (#46). NZCV
+//!   is a local (lazy flags, below), loaded in the prologue and stored in the epilogue with
+//!   `state.pc` and `state.insns`.
 //! - The blocks are laid out in order inside a dispatch loop (`loop { block { ... br_table } }`),
 //!   so `entry` starts at any block. An edge to a later block is a plain `br` (or falls through
 //!   to the next one); an edge back to an earlier block (or itself) goes through the
@@ -38,7 +42,9 @@
 //!   outside RAM, an access across a page boundary with the MMU on, or a store to a page that
 //!   holds translated code) returns 1 (`Exit.slow`) with the state precise at the start of that
 //!   instruction, and the dispatcher interprets it: faults become exceptions there. Stores check
-//!   the code map (vm/machine.zig `CodeMap`) for that.
+//!   the code map (vm/machine.zig `CodeMap`) for that. A slow exit branches to a tail of its
+//!   block with the instruction's index, which sets `state.pc` and the count: one edge per
+//!   block into the epilogue instead of one per access.
 //! - Instructions the engine performs (`ir.Exit.system`) and undefined ones leave the same way.
 //! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
 //! - `simd` ops are wasm SIMD where jit/emit_simd.zig and jit/emit_fp.zig know the instruction
@@ -54,8 +60,8 @@
 //!   FPSR. The FPSR flags the inline code raises (IXC, QC) are or'ed into v128 accumulators
 //!   (any lane set raises the flag) and folded into `state.fpsr` before such a helper call and
 //!   in the epilogue.
-//! - Within a block, values are wasm locals by IR index. Register reads that the block does not
-//!   overwrite later are used in place, and a register read after a write in the same block
+//! - Within a block, values are wasm locals, each free again after the value's last reader
+//!   (fewer locals for TurboFan to track). A register read after a write in the same block
 //!   reuses the written value. A condition on flags set by a compare in the same block becomes
 //!   a direct integer compare.
 //! - Flags are lazy: a flag op whose value only goes to NZCV (and to such conditions) just
@@ -344,20 +350,32 @@ const l_entry = 1;
 const l_delta = 2;
 const l_mask = 3;
 const n_params = 4;
-fn regLocal(r: u32) u32 {
-    return n_params + r;
-}
-const l_insns = n_params + Reg.count;
+// The i64 locals.
+const l_nzcv = n_params;
+const l_insns = n_params + 1;
 const l_pc = l_insns + 1;
 const l_off = l_insns + 2;
 /// The operands of the lazy flags (a, b, c of `nzcv_adc`, a of `nzcv_logic`).
 const l_flags = l_insns + 3;
 const n_scratch = 7;
 const l_scratch = l_insns + 6;
-const l_values = l_scratch + n_scratch;
-/// i64 locals before the values: the registers, insns, pc, off, the flag operands and the
-/// scratch.
-const n_fixed_i64 = Reg.count + 6 + n_scratch;
+const n_i64 = l_scratch + n_scratch - n_params;
+// The i32 locals.
+const l_kind = n_params + n_i64;
+const l_cur = l_kind + 1;
+const l_flags_kind = l_kind + 2;
+/// Non-zero if FPCR rules out the inline FP's fast path.
+const l_fpcr_slow = l_kind + 3;
+/// The instruction a slow exit leaves before, as an index in its block.
+const l_slow_insn = l_kind + 4;
+const n_i32 = 5;
+/// The address of a fast TLB entry or a link (an i32 or an i64, as addresses are).
+const l_entry_addr = l_kind + n_i32;
+/// The v128 locals of a region with SIMD&FP ops: the scratch, the flag accumulators, the V
+/// registers. The i64 locals of the values follow (`Fn.l_values`).
+const l_v128 = l_entry_addr + 1;
+/// The most bytes of the locals' declarations.
+const max_locals_bytes = 32;
 
 /// What the lazy flags are (the i32 local `l_flags_kind`): NZCV holds them already, or they
 /// are those of a flag op on the `l_flags` operands.
@@ -375,13 +393,16 @@ pub const Scratch = struct {
     copy: [ir.max_block_ops]bool,
     /// Flag ops that are only recorded (lazy flags), not computed.
     lazy: [ir.max_block_ops]bool,
+    /// The last op that reads a value (`ops.len`: the block's exit), and its value local.
+    last: [ir.max_block_ops]u32,
+    slot: [ir.max_block_ops]u32,
 };
 
 /// How to push a value.
 const Val = union(enum) {
     imm: u64,
-    /// A register local that the block does not write again.
-    reg: u8,
+    /// A register's local (NZCV's, or a looping block's): the block does not write it again.
+    reg: u32,
     /// The value's own local.
     local,
 };
@@ -399,61 +420,63 @@ pub const RegionBlock = struct {
 /// Emits the code entry (size, locals, body) of the region function for `blocks`.
 pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const RegionBlock, scratch: *Scratch) void {
     std.debug.assert(blocks.len > 0);
-    var max_ops: u32 = 0;
-    var touched: u64 = 0;
-    var written: u64 = 0;
-    for (blocks) |rb| {
-        const b = rb.block;
-        max_ops = @max(max_ops, @as(u32, @intCast(b.ops.len)));
-        for (b.ops) |op| switch (op) {
-            .get => |r| touched |= bit(r),
-            .set => |o| written |= bit(o.reg),
-            else => {},
-        };
-    }
-    touched |= written;
+    var nzcv_touched = false;
+    var nzcv_written = false;
+    for (blocks) |rb| for (rb.block.ops) |op| switch (op) {
+        .get => |r| nzcv_touched = nzcv_touched or r == .nzcv,
+        .set => |o| nzcv_written = nzcv_written or o.reg == .nzcv,
+        else => {},
+    };
 
     const has_simd = for (blocks) |rb| {
         if (for (rb.block.ops) |op| {
             if (op == .simd or op == .vload or op == .vstore) break true;
         } else false) break true;
     } else false;
-    const l_v128 = l_values + max_ops + 5;
     const vregs: VRegs = if (has_simd) .find(blocks, scratch, l_v128 + n_vscratch + n_flags) else .{};
+    const n_v128 = if (has_simd) n_vscratch + n_flags + vregs.count else 0;
 
     const size_at = w.reserve();
-    // Locals: the fixed i64s and one i64 per value, then kind, cur, the flags kind and the
-    // FPCR guard (i32), then the address of a fast TLB entry, then the v128 scratch, the flag
-    // accumulators and the V registers if there are SIMD&FP ops.
-    w.uleb(if (has_simd) 4 else 3);
-    w.uleb(n_fixed_i64 + max_ops);
-    w.byte(@intFromEnum(ValType.i64));
-    w.uleb(4);
-    w.byte(@intFromEnum(ValType.i32));
-    w.uleb(1);
-    w.byte(@intFromEnum(layout.addrType()));
-    if (has_simd) {
-        w.uleb(n_vscratch + n_flags + vregs.count);
-        w.byte(@intFromEnum(ValType.v128));
-    }
+    // The locals' declarations go here once the body says how many value locals it needs.
+    const locals_at = w.len;
+    w.bytes(&@as([max_locals_bytes]u8, @splat(0)));
     var f: Fn = .{
         .w = w,
         .layout = layout,
         .regime = regime,
         .blocks = blocks,
         .scratch = scratch,
-        .l_kind = l_values + max_ops,
-        .l_cur = l_values + max_ops + 1,
-        .l_flags_kind = l_values + max_ops + 2,
-        .l_fpcr_slow = l_values + max_ops + 3,
-        .l_entry_addr = l_values + max_ops + 4,
         .l_v128 = l_v128,
         .l_flags = l_v128 + n_vscratch,
+        .l_values = l_v128 + n_v128,
         .has_simd = has_simd,
         .vregs = vregs,
     };
-    f.body(touched, written);
+    f.body(nzcv_touched or nzcv_written, nzcv_written);
     w.op(.end);
+
+    // The fixed i64s, the i32s, the address, the v128s if there are SIMD&FP ops, the values.
+    var buf: [max_locals_bytes]u8 = undefined;
+    var d: Writer = .{ .buf = &buf };
+    d.uleb(if (has_simd) 5 else 4);
+    d.uleb(n_i64);
+    d.byte(@intFromEnum(ValType.i64));
+    d.uleb(n_i32);
+    d.byte(@intFromEnum(ValType.i32));
+    d.uleb(1);
+    d.byte(@intFromEnum(layout.addrType()));
+    if (has_simd) {
+        d.uleb(n_v128);
+        d.byte(@intFromEnum(ValType.v128));
+    }
+    d.uleb(f.n_values);
+    d.byte(@intFromEnum(ValType.i64));
+    std.debug.assert(!d.overflow);
+    if (w.overflow) return;
+    const body_at = locals_at + max_locals_bytes;
+    std.mem.copyForwards(u8, w.buf[locals_at + d.len ..], w.buf[body_at..w.len]);
+    @memcpy(w.buf[locals_at..][0..d.len], d.written());
+    w.len -= max_locals_bytes - d.len;
     w.patch(size_at);
 }
 
@@ -499,6 +522,7 @@ const state_limit = @offsetOf(State, "limit");
 const state_irq = @offsetOf(State, "irq");
 const state_links = @offsetOf(State, "links");
 const state_v = @offsetOf(State, "v");
+const state_nzcv = state_regs + 8 * @as(u32, @intFromEnum(Reg.nzcv));
 const state_fpcr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpcr));
 const state_fpsr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpsr));
 /// FPCR bits that must be clear for the inline FP's fast path: RMode and FZ
@@ -512,16 +536,15 @@ const Fn = struct {
     regime: Regime,
     blocks: []const RegionBlock,
     scratch: *Scratch,
-    l_kind: u32,
-    l_cur: u32,
-    l_flags_kind: u32,
-    /// Non-zero if FPCR rules out the inline FP's fast path.
-    l_fpcr_slow: u32,
-    l_entry_addr: u32,
     /// The first v128 scratch local (if the region has SIMD&FP ops).
     l_v128: u32,
     /// The flag accumulators (`Flag`).
     l_flags: u32,
+    /// The first value local, and how many the blocks use.
+    l_values: u32,
+    n_values: u32 = 0,
+    /// The value locals that are free in the block being emitted (a bit each).
+    free_values: [ir.max_block_ops / 64 + 1]u64 = undefined,
     has_simd: bool,
     vregs: VRegs,
     /// The flags that inline code raised.
@@ -536,6 +559,12 @@ const Fn = struct {
     page: u8 = 0,
     /// The level of the `loop` around a block that branches to itself, if it does.
     self_loop: ?u32 = null,
+    /// The level of the block's slow-exit tail (if the block has slow exits).
+    slow_tail: ?u32 = null,
+    /// The locals of the registers a block that loops keeps in locals while it runs, and the
+    /// ones it writes (stored to `state` whenever it leaves).
+    cached: [Reg.count]?u32 = @splat(null),
+    cached_written: u64 = 0,
     /// The value each register holds, if the current block wrote it.
     known: [Reg.count]?ir.Ref = undefined,
 
@@ -565,18 +594,18 @@ const Fn = struct {
         f.depth -= 1;
     }
 
-    fn body(f: *Fn, touched: u64, written: u64) void {
+    fn body(f: *Fn, nzcv_touched: bool, nzcv_written: bool) void {
         const w = f.w;
-        for (0..Reg.count) |r| if (touched >> @intCast(r) & 1 != 0) {
+        if (nzcv_touched) {
             w.local(.local_get, l_state);
-            w.mem(.i64_load, 3, state_regs + 8 * r);
-            w.local(.local_set, regLocal(@intCast(r)));
-        };
+            w.mem(.i64_load, 3, state_nzcv);
+            w.local(.local_set, l_nzcv);
+        }
         w.local(.local_get, l_state);
         w.mem(.i64_load, 3, state_insns);
         w.local(.local_set, l_insns);
         w.local(.local_get, l_entry);
-        w.local(.local_set, f.l_cur);
+        w.local(.local_set, l_cur);
         if (f.has_simd) {
             f.loadFpcr();
             f.loadVRegs(simd.all_registers);
@@ -585,7 +614,7 @@ const Fn = struct {
         f.open(.block, void_block); // exit
         f.open(.loop, void_block); // dispatch
         for (0..f.blocks.len) |_| f.open(.block, void_block);
-        w.local(.local_get, f.l_cur);
+        w.local(.local_get, l_cur);
         w.op(.br_table);
         w.uleb(f.blocks.len);
         for (0..f.blocks.len) |j| w.uleb(j);
@@ -601,26 +630,26 @@ const Fn = struct {
         f.close(); // loop
         f.close(); // exit
 
-        if (written & bit(.nzcv) != 0) f.materializeFlags();
-        f.flushFlags(f.raised);
-        for (0..Reg.count) |r| if (written >> @intCast(r) & 1 != 0) {
+        if (nzcv_written) {
+            f.materializeFlags();
             w.local(.local_get, l_state);
-            w.local(.local_get, regLocal(@intCast(r)));
-            w.mem(.i64_store, 3, state_regs + 8 * r);
-        };
+            w.local(.local_get, l_nzcv);
+            w.mem(.i64_store, 3, state_nzcv);
+        }
+        f.flushFlags(f.raised);
         w.local(.local_get, l_state);
         w.local(.local_get, l_pc);
         w.mem(.i64_store, 3, state_pc);
         w.local(.local_get, l_state);
         w.local(.local_get, l_insns);
         w.mem(.i64_store, 3, state_insns);
-        w.local(.local_get, f.l_kind);
+        w.local(.local_get, l_kind);
         w.op(.i32_eqz);
         f.open(.@"if", void_block);
         f.chain();
         f.close();
         // `kind_unlinked` is `next` too.
-        w.local(.local_get, f.l_kind);
+        w.local(.local_get, l_kind);
         w.i32Const(1);
         w.op(.i32_and);
     }
@@ -653,19 +682,19 @@ const Fn = struct {
         w.i64Const(64 - @ctz(@as(u64, BlockCache.links_len)));
         w.op(.i64_shr_u);
         w.op(.i32_wrap_i64);
-        w.local(.local_tee, f.l_cur);
+        w.local(.local_tee, l_cur);
         w.i32Const(@ctz(@as(u32, @sizeOf(BlockCache.Link))));
         w.op(.i32_shl);
         if (l.memory64) w.op(.i64_extend_i32_u);
         f.links();
         w.op(if (l.memory64) .i64_add else .i32_add);
-        w.local(.local_set, f.l_entry_addr);
+        w.local(.local_set, l_entry_addr);
         const table = @offsetOf(BlockCache.Links, "table");
-        w.local(.local_get, f.l_entry_addr);
+        w.local(.local_get, l_entry_addr);
         w.mem(.i64_load, 3, table + @offsetOf(BlockCache.Link, "va"));
         w.local(.local_get, l_pc);
         w.op(.i64_eq);
-        w.local(.local_get, f.l_entry_addr);
+        w.local(.local_get, l_entry_addr);
         w.mem(.i64_load, 3, table + @offsetOf(BlockCache.Link, "tag"));
         f.links();
         w.mem(.i64_load, 3, @offsetOf(BlockCache.Links, "keys") + 8 * (ctx & 1));
@@ -674,7 +703,7 @@ const Fn = struct {
         w.op(.i64_eq);
         w.op(.i32_and);
         f.open(.@"if", void_block);
-        w.local(.local_get, f.l_cur);
+        w.local(.local_get, l_cur);
         w.i32Const(first_link);
         w.op(.i32_add);
         w.op(.@"return");
@@ -699,6 +728,29 @@ const Fn = struct {
             .branch => |branch| branch.nonzero == b.pc or branch.zero == b.pc,
             .indirect, .undefined, .system => false,
         };
+        f.free_values = @splat(std.math.maxInt(u64));
+        // A block that loops keeps the registers it uses in locals while it runs.
+        f.cached = @splat(null);
+        f.cached_written = 0;
+        if (loops) {
+            for (b.ops) |op| switch (op) {
+                .get => |r| f.cache(r),
+                .set => |o| {
+                    f.cache(o.reg);
+                    if (o.reg != .nzcv) f.cached_written |= bit(o.reg);
+                },
+                else => {},
+            };
+        }
+        // Slow exits branch to the block's tail with the instruction's index (`slowExit`),
+        // after its code: `after` skips the tail.
+        f.slow_tail = null;
+        const after = f.depth + 1;
+        if (hasSlowExit(b)) {
+            f.open(.block, void_block); // after
+            f.open(.block, void_block); // the tail
+            f.slow_tail = f.depth;
+        }
         if (loops) {
             f.open(.loop, void_block);
             f.self_loop = f.depth;
@@ -720,10 +772,138 @@ const Fn = struct {
             }
         }
         f.analyzeFlags();
+
+        // A value's local is free again after its last reader.
+        const n: u32 = @intCast(b.ops.len);
+        @memset(s.last[0..n], 0);
+        @memset(s.slot[0..n], no_slot);
+        var buf: [max_reads]ir.Ref = undefined;
+        for (b.ops, 0..) |op, i| {
+            for (f.reads(op, &buf)) |d| s.last[d] = @intCast(i);
+        }
+        switch (b.exit) {
+            .branch => |branch| s.last[s.origin[branch.cond]] = n,
+            .indirect => |r| s.last[s.origin[r]] = n,
+            .jump, .undefined, .system => {},
+        }
         f.known = @splat(null);
-        for (b.ops, 0..) |op, i| f.emitOp(@intCast(i), op);
+        for (b.ops, 0..) |op, i| {
+            f.emitOp(@intCast(i), op);
+            for (f.reads(op, &buf)) |d| f.release(d, @intCast(i));
+        }
         f.emitExit();
         if (loops) f.close();
+        if (f.slow_tail != null) {
+            f.br(after);
+            f.close();
+            f.slow_tail = null;
+            f.flushCached();
+            // state.pc = the instruction's PC, and its block's count is taken back from it on.
+            f.pushPc(b.pc);
+            w.local(.local_get, l_slow_insn);
+            w.op(.i64_extend_i32_u);
+            w.i64Const(2);
+            w.op(.i64_shl);
+            w.op(.i64_add);
+            w.local(.local_set, l_pc);
+            w.i32Const(@intFromEnum(Exit.slow));
+            w.local(.local_set, l_kind);
+            w.local(.local_get, l_insns);
+            w.i64Const(b.insns);
+            w.op(.i64_sub);
+            w.local(.local_get, l_slow_insn);
+            w.op(.i64_extend_i32_u);
+            w.op(.i64_add);
+            w.local(.local_set, l_insns);
+            f.br(exit_level);
+            f.close();
+        }
+    }
+
+    /// Keeps register `r` in a local while the block runs (loaded now, before its loop).
+    fn cache(f: *Fn, r: Reg) void {
+        if (r == .nzcv or f.cached[@intFromEnum(r)] != null) return;
+        const l = f.l_values + f.takeValue();
+        f.cached[@intFromEnum(r)] = l;
+        f.w.local(.local_get, l_state);
+        f.w.mem(.i64_load, 3, state_regs + 8 * @as(u64, @intFromEnum(r)));
+        f.w.local(.local_set, l);
+    }
+
+    /// Stores the cached registers the block writes to `state`, before it leaves.
+    fn flushCached(f: *Fn) void {
+        const w = f.w;
+        for (f.cached, 0..) |cached, r| {
+            const l = cached orelse continue;
+            if (f.cached_written >> @intCast(r) & 1 == 0) continue;
+            w.local(.local_get, l_state);
+            w.local(.local_get, l);
+            w.mem(.i64_store, 3, state_regs + 8 * r);
+        }
+    }
+
+    /// Whether a block can take a slow exit: its memory accesses, and exits the engine
+    /// performs.
+    fn hasSlowExit(b: *const ir.Block) bool {
+        if (b.exit == .undefined or b.exit == .system) return true;
+        for (b.ops) |op| switch (op) {
+            .load, .store, .store_excl, .vload, .vstore => return true,
+            else => {},
+        };
+        return false;
+    }
+
+    const no_slot = std.math.maxInt(u32);
+    const max_reads = 4 * 7;
+
+    /// The values (as their `origin`) whose locals op `op` may read: its operands, and, for a
+    /// flag op it reads, that op's operands (a condition or NZCV write may read them in its
+    /// place), and the operand of a NOT among those (`fusion` compares with it).
+    fn reads(f: *const Fn, op: ir.Op, buf: *[max_reads]ir.Ref) []const ir.Ref {
+        const s = f.scratch;
+        var n: usize = 0;
+        var ops: [4]ir.Ref = undefined;
+        for (operands(op, &ops)) |ref| {
+            const d = s.origin[ref];
+            buf[n] = d;
+            n += 1;
+            const flag_op = f.block.ops[d];
+            if (flag_op != .nzcv_adc and flag_op != .nzcv_logic) continue;
+            var flag_ops: [4]ir.Ref = undefined;
+            for (operands(flag_op, &flag_ops)) |r| {
+                const e = s.origin[r];
+                buf[n] = e;
+                n += 1;
+                switch (f.block.ops[e]) {
+                    .not => |o| {
+                        buf[n] = s.origin[o.a];
+                        n += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// A local for value `k`: the first free one.
+    fn takeValue(f: *Fn) u32 {
+        for (&f.free_values, 0..) |*word, i| if (word.* != 0) {
+            const b: u6 = @intCast(@ctz(word.*));
+            word.* &= ~(@as(u64, 1) << b);
+            const slot: u32 = @intCast(i * 64 + b);
+            f.n_values = @max(f.n_values, slot + 1);
+            return slot;
+        };
+        unreachable;
+    }
+
+    /// Frees value `d`'s local if op `i` is its last reader.
+    fn release(f: *Fn, d: ir.Ref, i: u32) void {
+        const s = f.scratch;
+        if (s.last[d] != i or s.slot[d] == no_slot) return;
+        f.free_values[s.slot[d] / 64] |= @as(u64, 1) << @intCast(s.slot[d] % 64);
+        s.slot[d] = no_slot;
     }
 
     /// Finds the flag ops of the block whose value only goes to NZCV and to conditions that
@@ -766,15 +946,15 @@ const Fn = struct {
     /// Computes NZCV from the lazy flags, if they are lazy.
     fn materializeFlags(f: *Fn) void {
         const w = f.w;
-        w.local(.local_get, f.l_flags_kind);
+        w.local(.local_get, l_flags_kind);
         f.open(.@"if", void_block);
-        w.local(.local_get, f.l_flags_kind);
+        w.local(.local_get, l_flags_kind);
         w.i32Const(@intFromEnum(FlagsKind.logic_x));
         w.op(.i32_lt_u);
         f.open(.@"if", @intFromEnum(ValType.i64));
         for ([_]ir.Width{ .x, .w }, 0..) |width, i| {
             if (i == 0) {
-                w.local(.local_get, f.l_flags_kind);
+                w.local(.local_get, l_flags_kind);
                 w.i32Const(@intFromEnum(FlagsKind.adc_x));
                 w.op(.i32_eq);
                 f.open(.@"if", @intFromEnum(ValType.i64));
@@ -790,7 +970,7 @@ const Fn = struct {
         w.op(.@"else");
         for ([_]ir.Width{ .x, .w }, 0..) |width, i| {
             if (i == 0) {
-                w.local(.local_get, f.l_flags_kind);
+                w.local(.local_get, l_flags_kind);
                 w.i32Const(@intFromEnum(FlagsKind.logic_x));
                 w.op(.i32_eq);
                 f.open(.@"if", @intFromEnum(ValType.i64));
@@ -801,22 +981,23 @@ const Fn = struct {
         }
         f.close();
         f.close();
-        w.local(.local_set, regLocal(@intFromEnum(Reg.nzcv)));
+        w.local(.local_set, l_nzcv);
         w.i32Const(@intFromEnum(FlagsKind.nzcv));
-        w.local(.local_set, f.l_flags_kind);
+        w.local(.local_set, l_flags_kind);
         f.close();
     }
     pub fn push(f: *Fn, ref: ir.Ref) void {
         switch (f.scratch.vals[ref]) {
             .imm => |v| f.w.i64Const(v),
-            .reg => |r| f.w.local(.local_get, regLocal(r)),
-            .local => f.w.local(.local_get, l_values + f.scratch.origin[ref]),
+            .reg => |l| f.w.local(.local_get, l),
+            .local => f.w.local(.local_get, f.l_values + f.scratch.slot[f.scratch.origin[ref]]),
         }
     }
 
     /// Stores the i64 on the stack as value `k`.
     pub fn result(f: *Fn, k: ir.Ref) void {
-        f.w.local(.local_set, l_values + k);
+        f.scratch.slot[k] = f.takeValue();
+        f.w.local(.local_set, f.l_values + f.scratch.slot[k]);
         f.scratch.vals[k] = .local;
         f.scratch.origin[k] = k;
     }
@@ -871,7 +1052,7 @@ const Fn = struct {
         w.i64Const(fpcr_slow);
         w.op(.i64_and);
         w.op(.i32_wrap_i64);
-        w.local(.local_set, f.l_fpcr_slow);
+        w.local(.local_set, l_fpcr_slow);
     }
 
     /// FPSR |= the flags in `which` that were raised; clears their accumulators. (Before an MRS
@@ -920,7 +1101,7 @@ const Fn = struct {
 
     /// Pushes non-zero (an i32) if FPCR rules out the inline FP's fast path.
     pub fn fpcrSlow(f: *Fn) void {
-        f.w.local(.local_get, f.l_fpcr_slow);
+        f.w.local(.local_get, l_fpcr_slow);
     }
 
     /// Raises `flag` if any lane of the v128 mask on the stack is set (consumes it).
@@ -972,20 +1153,40 @@ const Fn = struct {
                     s.origin[k] = s.origin[v];
                     return;
                 }
-                if (r == .nzcv) f.materializeFlags();
+                if (f.cached[@intFromEnum(r)]) |l| {
+                    if (s.copy[k]) {
+                        w.local(.local_get, l);
+                        f.result(k);
+                    } else {
+                        s.vals[k] = .{ .reg = l };
+                        s.origin[k] = k;
+                    }
+                    return;
+                }
+                if (r != .nzcv) {
+                    w.local(.local_get, l_state);
+                    w.mem(.i64_load, 3, state_regs + 8 * @as(u64, @intFromEnum(r)));
+                    return f.result(k);
+                }
+                f.materializeFlags();
                 if (s.copy[k]) {
-                    w.local(.local_get, regLocal(@intFromEnum(r)));
+                    w.local(.local_get, l_nzcv);
                     f.result(k);
                 } else {
-                    s.vals[k] = .{ .reg = @intFromEnum(r) };
+                    s.vals[k] = .{ .reg = l_nzcv };
                     s.origin[k] = k;
                 }
             },
             .set => |o| {
                 f.known[@intFromEnum(o.reg)] = o.v;
                 if (o.reg == .nzcv) return f.setFlags(o.v);
+                if (f.cached[@intFromEnum(o.reg)]) |l| {
+                    f.push(o.v);
+                    return w.local(.local_set, l);
+                }
+                w.local(.local_get, l_state);
                 f.push(o.v);
-                w.local(.local_set, regLocal(@intFromEnum(o.reg)));
+                w.mem(.i64_store, 3, state_regs + 8 * @as(u64, @intFromEnum(o.reg)));
             },
 
             .add => |o| f.bin(k, o, .i64_add),
@@ -1195,17 +1396,17 @@ const Fn = struct {
             // and `state.v`), with the rest cleared; a store reads it.
             .vload => |o| {
                 f.address(o.addr, o.bytes, o.insn, false, false);
-                w.local(.local_set, f.l_entry_addr);
+                w.local(.local_set, l_entry_addr);
                 w.local(.local_get, l_state);
                 if (o.bytes == 16) {
-                    w.local(.local_get, f.l_entry_addr);
+                    w.local(.local_get, l_entry_addr);
                     emit_simd.op(w, .v128_load);
                     w.byte(0);
                     w.uleb(f.layout.ram);
                 } else {
                     const loads = [4]Op{ .i64_load8_u, .i64_load16_u, .i64_load32_u, .i64_load };
                     emit_simd.constant(w, 0);
-                    w.local(.local_get, f.l_entry_addr);
+                    w.local(.local_get, l_entry_addr);
                     w.mem(loads[std.math.log2_int(u8, o.bytes)], 0, f.layout.ram);
                     emit_simd.op(w, .i64x2_replace_lane);
                     w.byte(0);
@@ -1214,8 +1415,8 @@ const Fn = struct {
             },
             .vstore => |o| {
                 f.address(o.addr, o.bytes, o.insn, true, false);
-                w.local(.local_set, f.l_entry_addr);
-                w.local(.local_get, f.l_entry_addr);
+                w.local(.local_set, l_entry_addr);
+                w.local(.local_get, l_entry_addr);
                 f.getV(o.reg);
                 if (o.bytes == 16) {
                     emit_simd.op(w, .v128_store);
@@ -1468,9 +1669,9 @@ const Fn = struct {
         const d = s.origin[v];
         if (!s.lazy[d]) {
             f.push(v);
-            w.local(.local_set, regLocal(@intFromEnum(Reg.nzcv)));
+            w.local(.local_set, l_nzcv);
             w.i32Const(@intFromEnum(FlagsKind.nzcv));
-            w.local(.local_set, f.l_flags_kind);
+            w.local(.local_set, l_flags_kind);
             return;
         }
         const kind: FlagsKind = switch (f.block.ops[d]) {
@@ -1489,7 +1690,7 @@ const Fn = struct {
             else => unreachable,
         };
         w.i32Const(@intFromEnum(kind));
-        w.local(.local_set, f.l_flags_kind);
+        w.local(.local_set, l_flags_kind);
     }
 
     /// Pushes the NZCV of a logical result in the scratch: N and Z, C = V = 0.
@@ -1780,7 +1981,7 @@ const Fn = struct {
         if (!l.memory64) w.op(.i32_wrap_i64);
         w.local(.local_get, l_state);
         w.op(addr_add);
-        w.local(.local_tee, f.l_entry_addr);
+        w.local(.local_tee, l_entry_addr);
         w.mem(.i64_load, 3, table + @as(u64, if (store) @offsetOf(FastTlb.Entry, "write") else @offsetOf(FastTlb.Entry, "read")));
         w.local(.local_get, va);
         if (bytes != 1) {
@@ -1793,7 +1994,7 @@ const Fn = struct {
         f.open(.@"if", void_block);
         f.slowExit(insn);
         f.close();
-        w.local(.local_get, f.l_entry_addr);
+        w.local(.local_get, l_entry_addr);
         w.mem(.i64_load, 3, table + @offsetOf(FastTlb.Entry, "addend"));
         w.local(.local_get, va);
         w.op(.i64_add);
@@ -1836,21 +2037,19 @@ const Fn = struct {
         return pc -% f.block.pc +% f.frame;
     }
 
+    /// Leaves the region before instruction `insn` of the block, for the interpreter: through
+    /// the block's tail, which sets `state.pc` and takes the block's later instructions back
+    /// from the count.
     fn slowExit(f: *Fn, insn: u8) void {
         const w = f.w;
-        f.pushPc(f.block.pc +% 4 * @as(u64, insn));
-        w.local(.local_set, l_pc);
-        w.i32Const(@intFromEnum(Exit.slow));
-        w.local(.local_set, f.l_kind);
-        w.local(.local_get, l_insns);
-        w.i64Const(f.block.insns - insn);
-        w.op(.i64_sub);
-        w.local(.local_set, l_insns);
-        f.br(exit_level);
+        w.i32Const(insn);
+        w.local(.local_set, l_slow_insn);
+        f.br(f.slow_tail.?);
     }
 
     /// Leaves the region with `state.pc` = `pc` (a PC of the current block).
     fn exitTo(f: *Fn, pc: u64) void {
+        f.flushCached();
         f.pushPc(pc);
         f.w.local(.local_set, l_pc);
         f.br(exit_level);
@@ -1901,6 +2100,8 @@ const Fn = struct {
             f.exitTo(pc);
             f.close();
         }
+        const self = j == f.index and f.self_loop != null;
+        if (!self) f.flushCached();
         if (j > f.index) {
             if (can_fall_through and j == f.index + 1) return;
             return f.br(f.blockLevel(j));
@@ -1917,7 +2118,7 @@ const Fn = struct {
         f.close();
         if (j == f.index) if (f.self_loop) |level| return f.br(level);
         w.i32Const(j);
-        w.local(.local_set, f.l_cur);
+        w.local(.local_set, l_cur);
         f.br(loop_level);
     }
 
@@ -1939,7 +2140,7 @@ const Fn = struct {
                     f.returns(r);
                 } else {
                     w.i32Const(kind_unlinked);
-                    w.local(.local_set, f.l_kind);
+                    w.local(.local_set, l_kind);
                 }
                 f.push(r);
                 w.local(.local_set, l_pc);
@@ -1979,4 +2180,34 @@ fn operands(op: ir.Op, buf: *[4]ir.Ref) []const ir.Ref {
 fn put(buf: *[4]ir.Ref, refs: anytype) usize {
     inline for (refs, 0..) |r, i| buf[i] = r;
     return refs.len;
+}
+
+test "value locals are reused once their last reader is emitted" {
+    // x0 = x0 + 1, 39 times over: each value is read only by the next add.
+    var ops: [42]ir.Op = undefined;
+    ops[0] = .{ .get = Reg.x(0) };
+    ops[1] = .{ .imm = 1 };
+    for (0..39) |i| ops[2 + i] = .{ .add = .{ .a = if (i == 0) 0 else @intCast(1 + i), .b = 1 } };
+    ops[41] = .{ .set = .{ .reg = Reg.x(0), .v = 40 } };
+    const block: ir.Block = .{ .pc = 0x1000, .insns = 39, .ops = &ops, .exit = .{ .jump = 0x2000 } };
+    const scratch = try std.testing.allocator.create(Scratch);
+    defer std.testing.allocator.destroy(scratch);
+    var buf: [4096]u8 = undefined;
+    var w: Writer = .{ .buf = &buf };
+    const layout: Layout = .{ .memory64 = false, .ram = 0x10_0000, .ram_len = 1 << 20, .ram_base = 0x4000_0000, .code_map = 0x1000 };
+    function(&w, layout, .{}, &.{.{ .block = &block, .pc = 0x1000, .page = 0 }}, scratch);
+    try std.testing.expect(!w.overflow);
+    // After the body's size: the local groups. The last one is the values': the two the adds
+    // take turns with.
+    var at: usize = 5;
+    const groups = buf[at];
+    at += 1;
+    var count: u8 = 0;
+    for (0..groups) |_| {
+        count = buf[at];
+        try std.testing.expect(count < 0x80);
+        at += 2;
+    }
+    try std.testing.expectEqual(@as(u8, @intFromEnum(ValType.i64)), buf[at - 1]);
+    try std.testing.expectEqual(2, count);
 }
