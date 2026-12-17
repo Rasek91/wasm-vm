@@ -201,12 +201,7 @@ pub const Bus = struct {
 
     /// Reads `size` bytes (little-endian) for vCPU `cpu`, or null if nothing is mapped there.
     pub fn read(bus: *Bus, addr: u64, size: ir.Size, cpu: u32) ?u64 {
-        if (bus.ramBytes(addr, size.bytes())) |p| return switch (size) {
-            .b8 => p[0],
-            .b16 => std.mem.readInt(u16, p[0..2], .little),
-            .b32 => std.mem.readInt(u32, p[0..4], .little),
-            .b64 => std.mem.readInt(u64, p[0..8], .little),
-        };
+        if (bus.ramBytes(addr, size.bytes())) |p| return readBytes(p, size);
         if (bus.defer_devices) {
             bus.deferred = true;
             return null;
@@ -220,12 +215,7 @@ pub const Bus = struct {
     /// Writes the low `size` bytes of `value` for vCPU `cpu`; false if nothing is mapped there.
     pub fn write(bus: *Bus, addr: u64, size: ir.Size, value: u64, cpu: u32) bool {
         if (bus.ramBytes(addr, size.bytes())) |p| {
-            switch (size) {
-                .b8 => p[0] = @truncate(value),
-                .b16 => std.mem.writeInt(u16, p[0..2], @truncate(value), .little),
-                .b32 => std.mem.writeInt(u32, p[0..4], @truncate(value), .little),
-                .b64 => std.mem.writeInt(u64, p[0..8], value, .little),
-            }
+            writeBytes(p, size, value);
             bus.noteWrite(addr, size.bytes());
             return true;
         }
@@ -238,6 +228,24 @@ pub const Bus = struct {
         defer bus.lock.release();
         dev.write(dev.ctx, cpu, addr - dev.base, size, value);
         return true;
+    }
+
+    fn readBytes(p: [*]const u8, size: ir.Size) u64 {
+        return switch (size) {
+            .b8 => p[0],
+            .b16 => std.mem.readInt(u16, p[0..2], .little),
+            .b32 => std.mem.readInt(u32, p[0..4], .little),
+            .b64 => std.mem.readInt(u64, p[0..8], .little),
+        };
+    }
+
+    fn writeBytes(p: [*]u8, size: ir.Size, value: u64) void {
+        switch (size) {
+            .b8 => p[0] = @truncate(value),
+            .b16 => std.mem.writeInt(u16, p[0..2], @truncate(value), .little),
+            .b32 => std.mem.writeInt(u32, p[0..4], @truncate(value), .little),
+            .b64 => std.mem.writeInt(u64, p[0..8], value, .little),
+        }
     }
 
     fn noteWrite(bus: *const Bus, addr: u64, n: u8) void {
@@ -952,7 +960,8 @@ pub const Machine = struct {
         m.poll(cpu);
         const pc = s.pc;
         const insns = s.insns;
-        // (Two instances, so the usual one has no test of `exact` in it.)
+        // (Two instances, so the usual one has no test of `exact` in it. With two, the compiler
+        // no longer inlines what `dispatch` calls per block, so those calls say it themselves.)
         const stop = if (m.exact) m.dispatch(cpu, end, true) else m.dispatch(cpu, end, false);
         if (stop == null and s.pc == pc and s.insns == insns) return .{ .exception_loop = pc };
         return stop;
@@ -995,19 +1004,20 @@ pub const Machine = struct {
             .bus_error => |pa| return .{ .bus_error = .{ .pc = pc, .addr = pa } },
         };
         var chained = false;
-        while (true) {
+        blocks: while (true) {
             const e = found.entry;
             const limit = @min(end, s.timer.deadline);
             if (exact and s.insns + e.block.insns > limit) return m.single(cpu);
             if (cpu.jit) |jit| if (!exact or s.insns < m.regionLimit(exact, limit)) {
                 // (`step` set the limit for the first block.)
                 if (chained and e.region != 0) m.setLimit(cpu, m.regionLimit(exact, limit));
-                if (m.regionCall(cpu, pc, found)) |first| {
+                // (Most interpreted blocks have no region: no call to find that out.)
+                if (if (e.region != 0) m.regionCall(cpu, pc, found) else null) |first| {
                     var call = first;
                     while (true) {
                         // JIT code goes on through the links itself (`Jit.call`) and returns here
                         // when one is missing.
-                        switch (jit.call(call, cpu.cache, s)) {
+                        switch (@call(.always_inline, Jit.call, .{ jit, call, cpu.cache, s })) {
                             .next => {},
                             // The instruction at the PC needs the interpreter: MMIO, a code page,
                             // outside RAM, a TLB miss, or an instruction for the engine.
@@ -1021,9 +1031,18 @@ pub const Machine = struct {
                         // writes leave regions).
                         if (s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
                         if (exception.pendingInterrupt(s) != null) return null;
-                        const ctx: decode.Context = .of(s);
-                        const next = cpu.cache.findJump(s.pc, @bitCast(ctx), sysreg.asid(s)) orelse return null;
-                        call = m.regionCall(cpu, s.pc, next) orelse return null;
+                        const next = switch (m.entryAt(cpu, s.pc)) {
+                            .found => |f| f,
+                            else => return null,
+                        };
+                        call = (if (next.entry.region != 0) m.regionCall(cpu, s.pc, next) else null) orelse {
+                            // No region runs it: it is interpreted here, as after a `step`
+                            // (which would find nothing to do before it either).
+                            found = next;
+                            pc = s.pc;
+                            chained = true;
+                            continue :blocks;
+                        };
                     }
                 }
             };
@@ -1040,7 +1059,7 @@ pub const Machine = struct {
             if (e.block.exit == .system or e.block.exit == .undefined) return null;
             if (s.insns >= limit or m.eventsPending(cpu)) return null;
             if (exception.pendingInterrupt(s) != null) return null;
-            found = m.successor(cpu, e) orelse return null;
+            found = @call(.always_inline, successor, .{ m, cpu, e, pc }) orelse return null;
             pc = s.pc;
             chained = true;
         }
@@ -1048,19 +1067,24 @@ pub const Machine = struct {
 
     /// The block at the PC after block `e` left through a branch, as `entryAt` finds it (null
     /// if the fetch faults: `step` takes the exception), but first in the jump cache slot where
-    /// `e`'s successor was last time, without working out the context (the block's own: a
-    /// branch keeps it) and the slot. The jump cache ends up as a `step` would leave it.
-    fn successor(m: *Machine, cpu: Vcpu, e: *BlockCache.Entry) ?BlockCache.Found {
+    /// `e`'s successor was last time (that way, after a conditional branch), without working out
+    /// the context (the block's own: a branch keeps it) and the slot. `pc` is where `e` ran. The
+    /// jump cache ends up as a `step` would leave it.
+    fn successor(m: *Machine, cpu: Vcpu, e: *BlockCache.Entry, pc: u64) ?BlockCache.Found {
         const s = cpu.state;
         const cache = cpu.cache;
-        if (cache.findJumpIn(e.successor, s.pc, e.ctx, sysreg.asid(s))) |f| return f;
+        const way: u1 = switch (e.block.exit) {
+            .branch => |br| @intFromBool(s.pc -% pc != br.nonzero -% e.block.pc),
+            else => 0,
+        };
+        if (@call(.always_inline, BlockCache.findJumpIn, .{ cache, e.successor[way], s.pc, e.ctx, sysreg.asid(s) })) |f| return f;
         const generation = cache.generation;
         const found = switch (m.entryAt(cpu, s.pc)) {
             .found => |f| f,
             else => return null,
         };
         // (Unless translating it dropped blocks: `e` may be gone.)
-        if (generation == cache.generation) e.successor = cache.slotOf(found.jump);
+        if (generation == cache.generation) e.successor[way] = cache.slotOf(found.jump);
         return found;
     }
 
@@ -1085,7 +1109,7 @@ pub const Machine = struct {
         if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
         if (cpu.jit) |jit| {
             // Not if blocks were dropped (code writes, TLBI): `e` may be gone.
-            if (stop == null and !self_loop and generation == cpu.cache.generation) jit.hit(m, cpu, e, pc);
+            if (stop == null and !self_loop and generation == cpu.cache.generation) @call(.always_inline, Jit.hit, .{ jit, m, cpu, e, pc });
         }
         if (stop) |x| return x;
         if (self_loop) return .self_loop;
@@ -1223,6 +1247,25 @@ pub const Machine = struct {
             .to_insns = if (result.access == .ok) result.access.ok else 0,
         });
         return result.access;
+    }
+
+    /// `load` without the calls, for the interpreter, when it is that simple: the fast TLB has
+    /// the page (as JIT code finds it), it is RAM, and nothing is traced. Else null.
+    pub inline fn loadFast(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, unpriv: bool) ?u64 {
+        if (m.trace != null) return null;
+        const pa = fastPa(cpu.state, va, size, unpriv, false) orelse return null;
+        const p = m.bus.ramBytes(pa, size.bytes()) orelse return null;
+        return Bus.readBytes(p, size);
+    }
+
+    /// `store` the same way (`loadFast`); false if it didn't.
+    pub inline fn storeFast(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, value: u64, unpriv: bool) bool {
+        if (m.trace != null) return false;
+        const pa = fastPa(cpu.state, va, size, unpriv, true) orelse return false;
+        const p = m.bus.ramBytes(pa, size.bytes()) orelse return false;
+        Bus.writeBytes(p, size, value);
+        m.bus.noteWrite(pa, size.bytes());
+        return true;
     }
 
     /// A load and the PA it went to (the first byte's), if it got that far.
@@ -1778,8 +1821,8 @@ test "interpreted blocks go on to their successors in the jump cache slots they 
     const ctx: u16 = @bitCast(decode.Context.of(&t.state));
     const a = t.cache.lookup(ram_base, ctx).?;
     const b = t.cache.lookup(ram_base + 8, ctx).?;
-    try std.testing.expectEqual(b, t.cache.findJumpIn(a.successor, ram_base + 8, ctx, 0).?.entry);
-    try std.testing.expectEqual(a, t.cache.findJumpIn(b.successor, ram_base, ctx, 0).?.entry);
+    try std.testing.expectEqual(b, t.cache.findJumpIn(a.successor[0], ram_base + 8, ctx, 0).?.entry);
+    try std.testing.expectEqual(a, t.cache.findJumpIn(b.successor[0], ram_base, ctx, 0).?.entry);
 
     // After TLB maintenance they are looked up again.
     Machine.flush(t.vcpu(), .all);
@@ -1799,6 +1842,28 @@ test "interpreted blocks go on to their successors in the jump cache slots they 
     try std.testing.expectEqual(ram_base + 0x680, t.state.pc);
 }
 
+test "a conditional branch's successors have a slot each way" {
+    const t = try TestMachine.create(std.testing.allocator, 4096);
+    defer t.destroy(std.testing.allocator);
+    // 0: add x0, x0, #1; tbz x0, #0, 12; 8: b 0; 12: b 0
+    for ([_]u32{ 0x91000400, 0x36000040, 0x17fffffe, 0x17fffffd }, 0..) |insn, i| {
+        std.mem.writeInt(u32, t.ram[4 * i ..][0..4], insn, .little);
+    }
+    try std.testing.expectEqual(Stop.budget, t.run(300));
+    try std.testing.expectEqual(100, t.state.regs[0]);
+    // The first block goes both ways, in turn, and finds each successor in its own slot.
+    const ctx: u16 = @bitCast(decode.Context.of(&t.state));
+    const a = t.cache.lookup(ram_base, ctx).?;
+    const b = t.cache.lookup(ram_base + 8, ctx).?;
+    const c = t.cache.lookup(ram_base + 12, ctx).?;
+    const found = [2]?BlockCache.Found{
+        t.cache.findJumpIn(a.successor[0], ram_base + 8, ctx, 0) orelse t.cache.findJumpIn(a.successor[0], ram_base + 12, ctx, 0),
+        t.cache.findJumpIn(a.successor[1], ram_base + 8, ctx, 0) orelse t.cache.findJumpIn(a.successor[1], ram_base + 12, ctx, 0),
+    };
+    try std.testing.expect(found[0] != null and found[1] != null);
+    try std.testing.expect(found[0].?.entry != found[1].?.entry);
+    for (found) |f| try std.testing.expect(f.?.entry == b or f.?.entry == c);
+}
 test "no vCPU reads the counter lower than another has read it" {
     const gpa = std.testing.allocator;
     const t = try TestMachine.createSmp(gpa, 1 << 20, 2);

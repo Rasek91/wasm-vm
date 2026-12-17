@@ -23,8 +23,9 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
     // How far the block runs from where it was translated.
     const delta = start -% block.pc;
     // The ops by reference: copies of them cost a quarter of the time here.
-    for (block.ops, 0..) |*op, i| {
-        v[i] = switch (op.*) {
+    // (Each op's value slot alongside it: one bounds check for the block, not one per op.)
+    for (block.ops, v[0..block.ops.len]) |*op, *value| {
+        value.* = switch (op.*) {
             .imm => |*x| x.*,
             .pcrel => |*x| x.* +% delta,
             .get => |*r| state.get(r.*),
@@ -101,7 +102,7 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
             .select => |*o| trunc(o.width, if (v[o.c] != 0) v[o.t] else v[o.f]),
 
             .load => |*o| blk: {
-                const x = switch (m.load(cpu, v[o.addr], o.size, o.unpriv)) {
+                const x = m.loadFast(cpu, v[o.addr], o.size, o.unpriv) orelse switch (m.load(cpu, v[o.addr], o.size, o.unpriv)) {
                     .ok => |x| x,
                     .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .read),
                     .bus_error => |pa| return busError(block, state, start, o.insn, pa),
@@ -109,11 +110,11 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 break :blk trunc(o.width, if (o.signed) signExtend(x, o.size) else x);
             },
             .store => |*o| blk: {
-                switch (m.store(cpu, v[o.addr], o.size, v[o.v], o.unpriv)) {
+                if (!m.storeFast(cpu, v[o.addr], o.size, v[o.v], o.unpriv)) switch (m.store(cpu, v[o.addr], o.size, v[o.v], o.unpriv)) {
                     .ok => {},
                     .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
                     .bus_error => |pa| return busError(block, state, start, o.insn, pa),
-                }
+                };
                 break :blk 0;
             },
             .store_excl => |*o| switch (exclusive.storeOne(m, cpu, v[o.addr], v[o.mark], v[o.expected], v[o.v], o.size)) {
