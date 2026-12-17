@@ -10,7 +10,8 @@
 // 'started', render }: 'webgl', or 'offscreen' if WebGL 2 failed; virgl: null, or { ring, wake,
 // ram, ramBytes } for the renderer, which posts { type: 'virgl', stats } every second);
 // { type: 'capture', id } reads the canvas back ({ type: 'captured', id, image: { width, height,
-// data } or null }).
+// data } or null }); { type: 'virgl-dump', id } answers { type: 'virgl-dump', id, dump } with the
+// renderer's last programs (TGSI and GLSL) for debugging, or null without the renderer.
 
 import { Screen } from './display.js';
 import { Renderer } from './virgl.js';
@@ -23,8 +24,13 @@ const nextFrame = typeof requestAnimationFrame === 'function' ? requestAnimation
 
 onmessage = ({ data }) => {
   if (data.type === 'capture') {
-    const image = screen?.capture() ?? null;
-    postMessage({ type: 'captured', id: data.id, image }, image ? [image.data.buffer] : []);
+    const send = (image) => postMessage({ type: 'captured', id: data.id, image }, image ? [image.data.buffer] : []);
+    if (screen) screen.captureNext(send);
+    else send(null);
+    return;
+  }
+  if (data.type === 'virgl-dump') {
+    postMessage({ type: 'virgl-dump', id: data.id, dump: renderer?.dump() ?? null });
     return;
   }
   let render = data.render;
