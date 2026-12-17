@@ -48,9 +48,10 @@
 //! drops them all at once (`dropLinks`).
 //!
 //! Successors: the interpreter goes from a block straight on to the next one (vm/machine.zig
-//! `dispatch`). The block remembers the jump cache slot of the one it went on to last time
-//! (`Entry.successor`), so that it is looked up there without working out the context and the
-//! slot (`findJumpIn`), with all the checks of the jump cache.
+//! `dispatch`). The block remembers the jump cache slot of the one it went on to last time, one
+//! for each way a conditional branch goes (`Entry.successor`), so that it is looked up there
+//! without working out the context and the slot (`findJumpIn`), with all the checks of the jump
+//! cache.
 
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -116,8 +117,9 @@ pub const BlockCache = struct {
         /// Dispatched again since it was translated or since the last eviction (blocks that ran
         /// once, like most of the boot code, go first).
         used: bool = false,
-        /// The jump cache slot of the block the interpreter went on to last time (`findJumpIn`).
-        successor: u32 = 0,
+        /// The jump cache slot of the block the interpreter went on to last time (`findJumpIn`):
+        /// [1] after a conditional branch that went to its `zero` target, else [0].
+        successor: [2]u32 = .{ 0, 0 },
 
         pub fn ppage(e: *const Entry) u64 {
             return e.pa >> page_shift;
@@ -458,7 +460,8 @@ pub const BlockCache = struct {
     /// `findJump` in jump cache slot `index` (`slotOf`): the slot it looks at for `va` and `ctx`
     /// has the block if `findJump` finds it, no other slot ever does.
     pub fn findJumpIn(c: *BlockCache, index: u32, va: u64, ctx: u16, asid: u16) ?Found {
-        const f = c.jumpIn(&c.jumps[index], va, ctx, asid) orelse return null;
+        // (Inline: the interpreter's dispatcher looks here after every block.)
+        const f = @call(.always_inline, jumpIn, .{ c, &c.jumps[index], va, ctx, asid }) orelse return null;
         f.entry.used = true;
         return f;
     }
