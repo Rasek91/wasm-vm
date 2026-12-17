@@ -4,7 +4,7 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main]
+//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main][&gpu=virgl]
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
 //   display area, and again whenever the window is resized (the guest's driver picks it up).
 // - render: who puts the frames on the canvas (Screen). webgl (the default): a worker of its own
@@ -12,6 +12,11 @@
 //   rectangle straight from the shared memory into a WebGL 2 texture (texSubImage2D) and draws it;
 //   offscreen: that worker with a 2D context (an ImageData and putImageData); main: the page's main
 //   thread with a 2D context. Without OffscreenCanvas or WebGL 2 it falls back to the next one.
+// - gpu=virgl: the display can do 3D too (virtio-gpu's VIRGL feature: Mesa's virgl driver in the
+//   guest, OpenGL ES 3 / OpenGL 2.1). The guest's command streams go to a renderer in the display's
+//   worker (virgl.js, shaders by tgsi.js) that draws them with the canvas's WebGL 2 context. Needs
+//   render=webgl and WebGL 2 (else the display stays 2D, with a warning); not in check mode, and no
+//   snapshots with it.
 // Without #display= the guest has no display and no input devices, and nothing changes.
 //
 // Every animation frame the Screen looks at what the engine shares in the memory (gpu.zig
@@ -35,6 +40,7 @@ const RESIZE_MS = 300;
 // How long after a resize the display is plugged in again if the guest hasn't let go of it.
 const RECONNECT_MS = 10_000;
 const RENDERS = ['webgl', 'offscreen', 'main'];
+const GPUS = ['2d', 'virgl'];
 
 // Event types and codes (include/uapi/linux/input-event-codes.h).
 const EV_SYN = 0;
@@ -90,6 +96,7 @@ const CURSOR_SERIAL = 17;
 const MODE_WIDTH = 18;
 const MODE_HEIGHT = 19;
 const FLUSHES = 20;
+const VIRGL = 21; // the scanout shows a 3D resource: the renderer (virgl.js) puts it on the canvas
 const CURSOR_IMAGE = 128;
 
 // The page's display from its URL fragment, or null without #display=. `auto` takes its size from
@@ -100,15 +107,22 @@ export function displayOptions(hash) {
   if (display === null) return null;
   const render = params.get('render') ?? 'webgl';
   if (!RENDERS.includes(render)) throw new Error(`render= must be ${RENDERS.join(', ')}, not ${render}`);
-  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, render };
-  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, render };
+  const gpu = params.get('gpu') ?? '2d';
+  if (!GPUS.includes(gpu)) throw new Error(`gpu= must be ${GPUS.join(' or ')}, not ${gpu}`);
+  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, render, gpu };
+  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, render, gpu };
   const m = /^(\d+)x(\d+)$/.exec(display);
   const width = Number(m?.[1]);
   const height = Number(m?.[2]);
   if (!m || !validMode(width, height)) {
     throw new Error(`#display= must be 1, auto or <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}), not ${display}`);
   }
-  return { width, height, auto: false, render };
+  return { width, height, auto: false, render, gpu };
+}
+
+// Whether this browser can render gpu=virgl's 3D: the display's worker with WebGL 2.
+export function virglAvailable(options, canvas) {
+  return options.render === 'webgl' && pickRender('webgl', canvas) === 'webgl';
 }
 
 // The renderer `wanted` if this browser has it, else the next one that it has.
@@ -133,16 +147,19 @@ const FRAGMENT = `#version 300 es
 precision mediump float;
 uniform mediump sampler2D image;
 uniform int height;
+uniform ivec2 origin;
 out vec4 colour;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  colour = vec4(texelFetch(image, ivec2(p.x, height - 1 - p.y), 0).rgb, 1.0);
+  colour = vec4(texelFetch(image, ivec2(p.x, height - 1 - p.y) + origin, 0).rgb, 1.0);
 }`;
 
 // Puts the display at `address` of `memory` on `canvas` (an HTMLCanvasElement on the main thread,
 // an OffscreenCanvas in display-worker.js) with `render` ('webgl', else 2D), once per call of
 // frame(). Counts the frames it drew and the pixels it took in `counts` ([frames, pixels]; shared
-// with the main thread when in a worker).
+// with the main thread when in a worker). With gpu=virgl the renderer (virgl.js) shares its WebGL
+// context: while the scanout shows a 3D resource, the renderer calls present() on each flush, and
+// the Screen sets its own GL state again before it draws (`touched`).
 export class Screen {
   constructor({ memory, address, canvas, render, counts }) {
     this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
@@ -155,6 +172,9 @@ export class Screen {
     this.width = 0;
     this.height = 0;
     this.gl = render === 'webgl' ? this.initGl() : null;
+    this.virgl = false;
+    this.touched = false; // the renderer changed the GL state since the Screen last drew
+    this.source = null; // virgl: what the scanout shows ({ texture, x, y, width, height })
     this.render = this.gl ? 'webgl' : '2d';
     if (!this.gl) {
       this.ctx = canvas.getContext('2d', { alpha: false });
@@ -181,10 +201,55 @@ export class Screen {
     gl.useProgram(program);
     gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
     this.heightAt = gl.getUniformLocation(program, 'height');
-    gl.bindVertexArray(gl.createVertexArray());
+    this.originAt = gl.getUniformLocation(program, 'origin');
+    this.program = program;
+    this.vao = gl.createVertexArray();
+    gl.bindVertexArray(this.vao);
     gl.clearColor(0, 0, 0, 1);
     this.texture = null;
     return gl;
+  }
+
+  // The Screen's GL state again, after the renderer drew (it leaves anything bound).
+  restore(texture, width, height) {
+    const gl = this.gl;
+    this.touched = false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.bindSampler(0, null);
+    for (const cap of [gl.BLEND, gl.DEPTH_TEST, gl.STENCIL_TEST, gl.SCISSOR_TEST, gl.CULL_FACE, gl.RASTERIZER_DISCARD,
+      gl.POLYGON_OFFSET_FILL, gl.SAMPLE_ALPHA_TO_COVERAGE]) gl.disable(cap);
+    gl.colorMask(true, true, true, true);
+    gl.clearColor(0, 0, 0, 1);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
+    gl.viewport(0, 0, width, height);
+  }
+
+  // virgl: shows `texture`'s rectangle (rows from the top) on the canvas.
+  present(texture, x, y, width, height, count = true) {
+    const gl = this.gl;
+    this.source = { texture, x, y, width, height };
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+    this.restore(texture, width, height);
+    this.touched = true;
+    gl.uniform1i(this.heightAt, height);
+    gl.uniform2i(this.originAt, x, y);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (!count) return;
+    this.counts[0]++;
+    this.counts[1] += width * height;
   }
 
   // Takes the damage and puts it on the canvas; true if the scanout's size changed.
@@ -200,6 +265,7 @@ export class Screen {
     const width = u[WIDTH];
     const height = u[HEIGHT];
     const stride = u[STRIDE];
+    const virgl = u[VIRGL] !== 0;
     let [x0, y0, x1, y1] = [u[DIRTY], u[DIRTY + 1], u[DIRTY + 2], u[DIRTY + 3]];
     u[DIRTY + 2] = 0;
     Atomics.store(this.i32, LOCK, 0);
@@ -208,7 +274,22 @@ export class Screen {
     if (!enabled) {
       if (this.enabled) this.clear();
       this.enabled = false;
+      this.virgl = false;
       return false;
+    }
+    if (virgl) {
+      // The renderer puts it on the canvas (present()).
+      resized = width !== this.width || height !== this.height;
+      this.width = width;
+      this.height = height;
+      this.enabled = true;
+      this.virgl = true;
+      return resized;
+    }
+    if (this.virgl) {
+      // Back to a 2D resource: all of it.
+      this.virgl = false;
+      this.width = 0;
     }
     if (!this.enabled || width !== this.width || height !== this.height) {
       // A new scanout: all of it.
@@ -237,18 +318,25 @@ export class Screen {
       this.image = new ImageData(width, height);
       return;
     }
+    if (this.touched) this.restore(null, width, height);
     if (this.texture) gl.deleteTexture(this.texture);
     this.texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
     gl.viewport(0, 0, width, height);
     gl.uniform1i(this.heightAt, height);
+    gl.uniform2i(this.originAt, 0, 0);
   }
 
   // The rows [y0, y1) of [x0, x1) from the resource's `pixels` (rows `stride` bytes apart) to the canvas.
   put(pixels, stride, x0, y0, x1, y1) {
     const gl = this.gl;
     if (gl) {
+      if (this.touched) {
+        this.restore(this.texture, this.width, this.height);
+        gl.uniform1i(this.heightAt, this.height);
+        gl.uniform2i(this.originAt, 0, 0);
+      }
       // Straight from the shared memory into the texture, then all of the canvas from it.
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride / 4);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, y0, x1 - x0, y1 - y0, gl.RGBA, gl.UNSIGNED_BYTE, this.bytes,
@@ -266,6 +354,7 @@ export class Screen {
   }
 
   clear() {
+    if (this.gl && this.touched) this.restore(this.texture, this.canvas.width, this.canvas.height);
     if (this.gl) this.gl.clear(this.gl.COLOR_BUFFER_BIT);
     else this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
   }
@@ -273,10 +362,23 @@ export class Screen {
   // What the canvas shows: { width, height, data (RGBA rows from the top) }, or null when off.
   capture() {
     if (!this.enabled) return null;
-    const { width, height, gl } = this;
+    const { gl } = this;
+    let { width, height } = this;
     if (!gl) return { width, height, data: this.ctx.getImageData(0, 0, width, height).data };
     // The drawing buffer is gone once a frame is shown: draw it again and read it back.
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (this.virgl) {
+      if (!this.source) return null;
+      const s = this.source;
+      ({ width, height } = s);
+      this.present(s.texture, s.x, s.y, width, height, false);
+    } else {
+      if (this.touched) {
+        this.restore(this.texture, width, height);
+        gl.uniform1i(this.heightAt, height);
+        gl.uniform2i(this.originAt, 0, 0);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
     const up = new Uint8Array(width * height * 4);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, up);
     const data = new Uint8ClampedArray(up.length);
@@ -301,8 +403,8 @@ function modeFor(width, height) {
 // `cursorCanvas` for the cursor, inside `area`), and sends input to vCPU 0's worker with
 // `post(message)`; `devices` are the input devices' indexes ({ keyboard, tablet, mouse }).
 export class Display {
-  constructor({ memory, address, area, canvas, cursorCanvas, lockButton, devices, options, post }) {
-    Object.assign(this, { memory, area, canvas, cursorCanvas, lockButton, devices, options, post });
+  constructor({ memory, address, area, canvas, cursorCanvas, lockButton, devices, options, post, virgl = null }) {
+    Object.assign(this, { memory, area, canvas, cursorCanvas, lockButton, devices, options, post, virgl });
     this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.i32 = new Int32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.cursorBytes = new Uint8Array(memory.buffer, address + CURSOR_IMAGE, CURSOR * CURSOR * 4);
@@ -329,6 +431,8 @@ export class Display {
       this.worker.onmessage = ({ data }) => {
         if (data.type === 'started') {
           this.render = data.render;
+        } else if (data.type === 'virgl') {
+          this.virglStats = data.stats;
         } else if (data.type === 'captured') {
           const done = this.captures.get(data.id);
           this.captures.delete(data.id);
@@ -338,7 +442,7 @@ export class Display {
       this.worker.onerror = (e) => console.warn(`display: the worker failed (${e.message})`);
       const offscreen = canvas.transferControlToOffscreen();
       this.worker.postMessage({ memory, address, canvas: offscreen, render: this.render === 'webgl' ? 'webgl' : '2d',
-        counts: this.counts }, [offscreen]);
+        counts: this.counts, virgl }, [offscreen]);
     }
     this.pressed = new Set();
     this.buttons = new Set();
@@ -556,18 +660,26 @@ export class Display {
     const u = this.u32;
     return { ...this.counters, frames: this.counts[0], pixels: this.counts[1], render: this.render, enabled: this.enabled,
       width: this.size.width, height: this.size.height, mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES],
-      cursor: this.cursor, locked: this.locked };
+      cursor: this.cursor, locked: this.locked, ...(this.virgl ? { virgl: this.virglStats ?? null } : {}) };
   }
 }
 
 // vCPU 0's worker: gives the machine its display (`options` from displayOptions) and input devices
 // (after the disks, the network card and the shared directory), and hands the page's events to them.
 export class DisplayHost {
-  constructor(vm, { width, height }) {
+  constructor(vm, { width, height, virgl = false }) {
     this.vm = vm;
     this.address = vm.attachGpu(width, height);
+    // gpu=virgl: the ring to the renderer, and the word that wakes this worker (the renderer sets
+    // it when it moved on: poll() then hands the replies to the guest).
+    this.virgl = virgl ? { ring: vm.attachVirgl(), wake: vm.wakeAddress(0) } : null;
     this.devices = { keyboard: vm.attachInput('keyboard'), tablet: vm.attachInput('tablet'), mouse: vm.attachInput('mouse') };
     this.counters = { batches: 0, dropped: 0, resizes: 0, reconnects: 0 };
+  }
+
+  // After every slice (gpu=virgl only).
+  poll() {
+    this.vm.gpuPoll();
   }
 
   handle(data) {

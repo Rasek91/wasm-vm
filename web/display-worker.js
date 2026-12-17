@@ -4,13 +4,19 @@
 // the shared memory and draws it (WebGL 2: texSubImage2D of the damaged rectangle straight from
 // the memory; else a 2D context). It only reads the memory.
 //
-// Messages: { memory, address, canvas, render, counts } starts it (answered with { type:
-// 'started', render }: 'webgl', or 'offscreen' if WebGL 2 failed); { type: 'capture', id } reads
-// the canvas back ({ type: 'captured', id, image: { width, height, data } or null }).
+// With gpu=virgl the 3D renderer (virgl.js) runs here too, with the Screen's WebGL context.
+//
+// Messages: { memory, address, canvas, render, counts, virgl } starts it (answered with { type:
+// 'started', render }: 'webgl', or 'offscreen' if WebGL 2 failed; virgl: null, or { ring, wake,
+// ram, ramBytes } for the renderer, which posts { type: 'virgl', stats } every second);
+// { type: 'capture', id } reads the canvas back ({ type: 'captured', id, image: { width, height,
+// data } or null }).
 
 import { Screen } from './display.js';
+import { Renderer } from './virgl.js';
 
 let screen = null;
+let renderer = null;
 
 // Every animation frame (a timer where a worker has no requestAnimationFrame).
 const nextFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16);
@@ -33,6 +39,12 @@ onmessage = ({ data }) => {
   if (screen.render !== 'webgl') render = 'offscreen';
   else render = 'webgl';
   postMessage({ type: 'started', render });
+  if (data.virgl) {
+    // Without WebGL 2 it still takes the guest's work (and draws nothing).
+    renderer = new Renderer({ ...data.virgl, memory: data.memory, screen: render === 'webgl' ? screen : null,
+      post: (message) => postMessage(message) });
+    renderer.start();
+  }
   const frame = () => {
     screen.frame();
     nextFrame(frame);

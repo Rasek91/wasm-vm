@@ -28,19 +28,21 @@ const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kin
 // The engine's part of the memory: its data, stack and code maps and the snapshot buffer (40 MiB), per vCPU its state,
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
 // (main.zig net_heap_bytes, 24 MiB), with a shared directory its 9P server (main.zig
-// share_heap_bytes, 8 MiB), and with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB).
-// vm_init, vm_net_attach, vm_p9_attach and vm_gpu_attach fail if they outgrow this.
+// share_heap_bytes, 8 MiB), with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB), and
+// with its 3D side (gpu=virgl) the ring to the renderer (main.zig virgl_heap_bytes, 9 MiB).
+// vm_init, vm_net_attach, vm_p9_attach, vm_gpu_attach and vm_gpu_virgl fail if they outgrow this.
 const ENGINE_BASE_PAGES = 640;
 const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
 const ENGINE_SHARE_PAGES = 128;
 const ENGINE_GPU_PAGES = 1025;
+const ENGINE_VIRGL_PAGES = 144;
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
 // reference interpreter's copy of it.
-export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false) {
+export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false, virgl = false) {
   const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) +
-    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0);
+    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0) + (display && virgl ? ENGINE_VIRGL_PAGES : 0);
   return { enginePages, ramPages, pages: enginePages + ramPages * (check ? 2 : 1) };
 }
 
@@ -254,6 +256,16 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     gpuResize: (width, height) => vm.vm_gpu_resize(width, height) === 0,
     // Plugs the display in again if a resize unplugged it and the guest hasn't let go of it yet.
     gpuReconnect: () => vm.vm_gpu_reconnect() === 1,
+    // Makes the display 3D-capable (virgl, after attachGpu, before boot; not in check mode); returns
+    // the address of the ring its renderer reads (dev/virtio/virgl.zig Ring).
+    attachVirgl() {
+      expect('vm_gpu_virgl', vm.vm_gpu_virgl());
+      return vm.vm_gpu_ring() >>> 0;
+    },
+    // Hands the renderer's finished work back to the guest (after every slice of vCPU 0).
+    gpuPoll: () => vm.vm_gpu_poll(),
+    // The address of vCPU `c`'s wake word (what kick() sets).
+    wakeAddress: (c) => vm.vm_wake(c) >>> 0,
     gpuStats: () => Object.fromEntries(GPU_STATS.map((name, i) => [name, Number(vm.vm_gpu_stat(i))])),
 
     // Gives the machine an input device ('keyboard', 'tablet' or 'mouse': virtio-input in the next

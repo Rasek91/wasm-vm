@@ -99,7 +99,7 @@
 //                    &proxy=<url prefix> (and &proxyhosts=, as for #net=fetch): the registry's
 //                    URLs through a CORS proxy (`wasm-vm cors-proxy --registry`) for registries that
 //                    send no CORS headers (Docker Hub, ghcr.io, ...); the reference names the real one.
-//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main]
+//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main][&gpu=virgl]
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
 //                    or the size of the page's display area; drawn by a worker of its own with WebGL
 //                    2, or with a 2D context there, or on the main thread), and a virtio-input
@@ -107,7 +107,9 @@
 //                    "Lock mouse" button locks the pointer: relative moves), see display.js. The kernel command line gets
 //                    console=tty0 first (unless it names a tty console already): kernel messages go to
 //                    the display too, while ttyAMA0 stays the console (/dev/console). Without it the
-//                    guest has no display and no input devices.
+//                    guest has no display and no input devices. &gpu=virgl: 3D too (Mesa's virgl in
+//                    the guest, rendered with the canvas's WebGL 2 by virgl.js); needs render=webgl
+//                    and WebGL 2, not in check mode, no snapshots.
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
@@ -149,7 +151,7 @@ import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { pickFolder, shareOptions } from './share.js';
-import { Display, displayOptions } from './display.js';
+import { Display, displayOptions, virglAvailable } from './display.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
@@ -484,6 +486,18 @@ async function main() {
   const screen = displayOptions(location.hash);
   const displayArea = document.getElementById('display');
   if (screen?.auto) Object.assign(screen, Display.fitMode(displayArea));
+  let virglWarning = null;
+  if (screen?.gpu === 'virgl') {
+    // The 3D renderer is the host's GPU: what it draws a replay couldn't reproduce, and a snapshot
+    // couldn't keep its state.
+    if (check) throw new Error('#display=...&gpu=virgl doesn\'t run in check mode: the 3D renderer (the host\'s GPU) isn\'t deterministic');
+    if (snapshot) throw new Error('#display=...&gpu=virgl doesn\'t resume snapshots: they\'re of machines without the 3D renderer');
+    if (!virglAvailable(screen, document.getElementById('screen'))) {
+      virglWarning = 'gpu=virgl needs WebGL 2 in a worker (render=webgl): the display is 2D';
+      console.warn(`display: ${virglWarning}`);
+      screen.gpu = '2d';
+    }
+  }
   // With a display the kernel's messages go there too (console=tty0 first: ttyAMA0, the last,
   // stays /dev/console). An explicit ?append= is left alone.
   const ttyConsole = (cmdline) => (/(^|\s)console=tty\d/.test(cmdline) ? cmdline : `console=tty0 ${cmdline}`.trim());
@@ -519,7 +533,8 @@ async function main() {
     share.handle = picked.handle;
     share.name = picked.remembered ? `${picked.handle.name} (remembered; #share=pick:new picks another)` : picked.handle.name;
   }
-  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null);
+  const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null,
+    screen?.gpu === 'virgl');
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
   const engineResponse = await fetch(`engine${mem}.wasm`);
@@ -532,7 +547,7 @@ async function main() {
     timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
-    screen: screen && { width: screen.width, height: screen.height } };
+    screen: screen && { width: screen.width, height: screen.height, virgl: screen.gpu === 'virgl' } };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -579,7 +594,7 @@ async function main() {
   let displayEngine = null;
   // The network: the WebSocket's state (net.js WispSocket) and the engine's counters.
   net = network && { socket: { state: 'connecting' }, engine: null };
-  const warnings = [];
+  const warnings = virglWarning ? [virglWarning] : [];
   let readies = 0; // workers that have started
   // Check mode: the inputs from outside as the guest got them (replay.js), and the replay's state.
   const inputLog = [];
@@ -872,7 +887,8 @@ async function main() {
           display = new Display({ memory, address: data.display.address, area: displayArea,
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
             lockButton: document.getElementById('lock'), devices: data.display.devices, options: screen,
-            post: (message) => workers[0]?.postMessage(message) });
+            post: (message) => workers[0]?.postMessage(message),
+            virgl: data.display.virgl && { ...data.display.virgl, ram: enginePages * 65536, ramBytes: ramPages * 65536 } });
           window.vmDisplay = display;
           document.getElementById('screen').focus();
         }

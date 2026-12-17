@@ -235,6 +235,10 @@ pub const Virgl = struct {
     }
 
     /// Holds a fenced command's reply until the renderer is done with everything written so far.
+    pub fn heldFull(v: *const Virgl) bool {
+        return v.held_n == v.held.len;
+    }
+
     pub fn hold(v: *Virgl, head: u16, len: u32) void {
         std.debug.assert(v.held_n < v.held.len);
         v.held[(v.held_first + v.held_n) % @as(u32, v.held.len)] = .{ .head = head, .len = len, .seq = v.ring.seq };
@@ -505,7 +509,7 @@ pub fn caps() CapsV2 {
     c.max_texel_offset = 7;
     c.uniform_buffer_offset_alignment = 256;
     c.capability_bits = Cap.tgsi_invariant;
-    c.max_vertex_attrib_stride = 2048;
+    c.max_vertex_attrib_stride = 255; // WebGL's limit
     c.max_texture_2d_size = 8192;
     c.max_texture_3d_size = 256;
     c.max_texture_cube_size = 4096;

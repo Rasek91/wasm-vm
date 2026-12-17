@@ -64,6 +64,7 @@ let feed = () => {};
 let net = null;
 let share = null;
 let display = null;
+let gpu = null; // the display, if it has a 3D renderer to poll (gpu=virgl)
 // Paused for a snapshot: the next slice waits in `parked` until 'resume'.
 let paused = false;
 let parked = null;
@@ -321,6 +322,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     if (shared) share = await ShareHost.open(vm, memory, shared, { check });
     // The display and its input devices after that.
     if (screen) display = new DisplayHost(vm, screen);
+    if (display?.virgl) gpu = display;
     machine = { vm, memory, imageId, now, check };
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
@@ -352,7 +354,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       new BroadcastChannel((await snapshots()).CHANNEL).onmessage = ({ data }) => data?.type === 'removed' && compactSoon(COMPACT_DELETED_MS);
     }
   }
-  postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices } });
+  postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices, virgl: display.virgl } });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
   clock.insns0 = vm.insns();
@@ -381,6 +383,7 @@ function run(vm, clock, now, port, check) {
   disk?.poll();
   net?.poll();
   share?.poll();
+  gpu?.poll();
   let owed = check ? hostOwed() : null;
   const deadline = start + (disk?.busy ? DISK_SLICE_MS : SLICE_MS);
   let stop = null;
@@ -402,6 +405,7 @@ function run(vm, clock, now, port, check) {
       disk?.poll();
       net?.poll();
       share?.poll();
+      gpu?.poll();
       if (check) owed = hostOwed();
     } while (stop === 'budget' && !owed && performance.now() < deadline);
   }
