@@ -722,7 +722,7 @@ sends relative moves instead (Esc unlocks), for programs that want a mouse. The 
 `virtio-gpu`, `virtio_input` and `evdev` (modules in Alpine's linux-virt). The kernel command line
 gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
 ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
-started by seatd-launch. There is no 3D (no virgl).
+started by seatd-launch (the pixman renderer by default; with `&gpu=virgl`, below, its GL renderer).
 - The display has an EDID (`/sys/class/drm/card0-Virtual-1/edid`, e.g. `di-edid-decode` of
   libdisplay-info-tools): monitor "wasm-vm", the display's mode as its preferred one at 60 Hz, and
   a few standard modes.
@@ -741,6 +741,18 @@ started by seatd-launch. There is no 3D (no virgl).
   `vmDisplay.resize`) unplugs the display and plugs it in again with the new mode once the guest
   has turned it off (or after 10 s): Weston changes its output's mode only for a monitor that is
   plugged in, so its desktop then fills the new canvas. The canvas is black for that moment.
+- `&gpu=virgl` (opt-in) adds 3D: the virtio-gpu offers virgl, so Mesa's virgl driver in the guest
+  (Alpine edge's Mesa: v3.24's is built without it) sends Gallium command streams, which the
+  display's worker renders with the canvas's WebGL 2 context (`web/virgl.js`, shaders translated
+  from TGSI to GLSL ES 3.0 by `web/tgsi.js`). The guest sees OpenGL 2.0 / OpenGL ES 2.0 (GLSL 1.20,
+  `eglinfo` says `virgl (wasm-vm WebGL 2)`): kmscube, Weston's GL renderer and glmark2-es2-wayland
+  run. It needs WebGL 2 in the worker (`render=webgl`; headless Chrome needs `--enable-gpu`):
+  without it the display stays 2D and the status line says so. Not in check mode (the host's GPU
+  isn't deterministic) and not with snapshots (both refuse with a message). The command stream is
+  the guest's: every handle, length and offset is checked against its own resources and memory,
+  and resources, contexts, shaders and programs are capped, so a guest can only break its own
+  rendering. `window.vmDisplay.stats().virgl` counts what the renderer did; `vmDisplay.virglDump()`
+  gives the last programs (TGSI and GLSL) and failures.
 
 Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk.
 An overlay is keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt image starts
@@ -899,8 +911,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
-- `#display=1|<width>x<height>|auto&render=webgl|offscreen|main`: a display and a keyboard, tablet
-  and mouse (above; `render`: who draws the canvas); without it the guest has neither
+- `#display=1|<width>x<height>|auto&render=webgl|offscreen|main&gpu=2d|virgl`: a display and a
+  keyboard, tablet and mouse (above; `render`: who draws the canvas, `gpu=virgl`: 3D too); without
+  it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
   e.g. the site's `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and
