@@ -67,7 +67,16 @@ for pkg in "$@"; do
   ! grep -qi '^link:' "$W/headers" || { echo "$name: more tags than one page" >&2; exit 1; }
   : > "$W/tagmap"
   while read -r tag; do
-    d=$(reg -I -H "Accept: $ACCEPT" "https://ghcr.io/v2/$path/manifests/$tag" | tr -d '\r' | sed -n 's/^docker-content-digest: //Ip')
+    # A tag gone since the list (another run's delete, e.g. a closed pull request's) is skipped: it
+    # keeps nothing any more. Any other error stops the plan.
+    code=$(curl -sS --retry 3 -I -o "$W/head" -w '%{http_code}' -H "Authorization: Bearer $token" \
+      -H "Accept: $ACCEPT" "https://ghcr.io/v2/$path/manifests/$tag")
+    case $code in
+      200) ;;
+      404) echo "$name:$tag: gone since the tag list, skipped" >&2; continue ;;
+      *) echo "$name:$tag: HTTP $code" >&2; exit 1 ;;
+    esac
+    d=$(tr -d '\r' < "$W/head" | sed -n 's/^docker-content-digest: //Ip')
     [ -n "$d" ] || { echo "$name:$tag: no digest" >&2; exit 1; }
     echo "$tag $d" >> "$W/tagmap"
   done < "$W/tags"
