@@ -765,9 +765,18 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
 - `&gpu=virgl` (opt-in) adds 3D: the virtio-gpu offers virgl, so Mesa's virgl driver in the guest
   (Alpine v3.25's Mesa: v3.24's is built without it) sends Gallium command streams, which the
   display's worker renders with the canvas's WebGL 2 context (`web/virgl.js`, shaders translated
-  from TGSI to GLSL ES 3.0 by `web/tgsi.js`). The guest sees OpenGL 2.0 / OpenGL ES 2.0 (GLSL 1.20,
-  `eglinfo` says `virgl (wasm-vm WebGL 2)`): kmscube, Weston's GL renderer and glmark2-es2-wayland
-  run. It needs WebGL 2 in the worker (`render=webgl`; headless Chrome needs `--enable-gpu`):
+  from TGSI to GLSL ES 3.0 by `web/tgsi.js`). The guest sees OpenGL ES 3.0 and OpenGL 3.1, core
+  and compatibility profiles (GLSL ES 3.00, GLSL 1.40; `eglinfo` says `virgl (wasm-vm WebGL 2)`):
+  integer shaders and textures, uniform buffers, transform feedback, instancing, primitive restart,
+  4 render targets, 3D and array textures, sRGB, float, packed-float and 10-bit formats. kmscube,
+  Weston's GL renderer and glmark2-es2-wayland run. What WebGL 2 doesn't have, the guest does
+  without: no multisampling (Mesa renders such targets single-sampled), no texture buffers, no
+  geometry or tessellation shaders, no clip distances; occlusion queries always say something
+  passed (so conditional rendering always draws); transform feedback captures points, lines and
+  triangles drawn without indexes (all OpenGL ES 3.0 allows), at most 4 components a buffer when
+  separate; 32-bit float targets blend and filter only with the browser's `EXT_float_blend` and
+  `OES_texture_float_linear` (float targets need `EXT_color_buffer_float`); depth, RGB9E5, snorm and
+  R11G11B10F textures can't be read back. It needs WebGL 2 in the worker (`render=webgl`; headless Chrome needs `--enable-gpu`):
   without it the display stays 2D and the status line says so. Not in check mode (the host's GPU
   isn't deterministic) and not with snapshots (both refuse with a message). The command stream is
   the guest's: every handle, length and offset is checked against its own resources and memory,

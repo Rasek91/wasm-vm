@@ -348,10 +348,11 @@ pub fn estimate(target: u32, width: u32, height: u32, depth: u32, array_size: u3
 }
 
 // The capsets: what the renderer does (web/virgl.js), as Mesa's virgl driver reads it (struct
-// virgl_caps_v2 of src/virtio/virtio-gpu/virgl_hw.h). OpenGL ES 2.0 level: GLSL 1.20 without
-// native integers (the guest's shaders use floats only), one constant buffer, up to 4 render
-// targets, 2D/cube textures in RGBA8/BGRA8/R8/RG8/RGB565 and the depth formats, no multisampling,
-// no transform feedback, no queries.
+// virgl_caps_v2 of src/virtio/virtio-gpu/virgl_hw.h). OpenGL ES 3.0 level: GLSL 1.40 with native
+// integers, 12 uniform buffers a stage besides the constants, 4 render targets, 4 transform feedback
+// buffers, instancing, primitive restart; 2D, 3D, cube and array textures in the 8-bit, sRGB, 10-bit,
+// half and full float, packed float and integer formats WebGL 2 has, and the depth formats; no
+// multisampling (Mesa fakes it), no texture buffers, no geometry or tessellation shaders.
 
 /// Capset ids.
 pub const capset_virgl = 1;
@@ -453,30 +454,89 @@ pub const Formats = struct {
     pub const b8g8r8a8_unorm = 1;
     pub const b8g8r8x8_unorm = 2;
     pub const b5g6r5_unorm = 7;
+    pub const r10g10b10a2_unorm = 8;
     pub const z16_unorm = 16;
     pub const z32_float = 18;
     pub const z24_unorm_s8_uint = 19;
     pub const z24x8_unorm = 21;
+    pub const r32_float = 28;
+    pub const r32g32_float = 29;
+    pub const r32g32b32a32_float = 31;
     pub const r8_unorm = 64;
     pub const r8g8_unorm = 65;
     pub const r8g8b8a8_unorm = 67;
+    pub const r8_snorm = 74;
+    pub const r8g8_snorm = 75;
+    pub const r8g8b8a8_snorm = 77;
+    pub const r16_float = 91;
+    pub const r16g16_float = 92;
+    pub const r16g16b16a16_float = 94;
+    pub const b8g8r8a8_srgb = 100;
+    pub const b8g8r8x8_srgb = 101;
+    pub const r8g8b8a8_srgb = 104;
+    pub const r11g11b10_float = 124;
+    pub const r9g9b9e5_float = 125;
+    pub const z32_float_s8x24_uint = 126;
     pub const r8g8b8x8_unorm = 134;
+    pub const r8_uint = 177;
+    pub const r8g8_uint = 178;
+    pub const r8g8b8a8_uint = 180;
+    pub const r8_sint = 181;
+    pub const r8g8_sint = 182;
+    pub const r8g8b8a8_sint = 184;
+    pub const r16_uint = 185;
+    pub const r16g16_uint = 186;
+    pub const r16g16b16a16_uint = 188;
+    pub const r16_sint = 189;
+    pub const r16g16_sint = 190;
+    pub const r16g16b16a16_sint = 192;
+    pub const r32_uint = 193;
+    pub const r32g32_uint = 194;
+    pub const r32g32b32a32_uint = 196;
+    pub const r32_sint = 197;
+    pub const r32g32_sint = 198;
+    pub const r32g32b32a32_sint = 200;
+    pub const r8g8b8x8_srgb = 230;
+    pub const r10g10b10a2_uint = 253;
 
-    const colour = [_]u32{ b8g8r8a8_unorm, b8g8r8x8_unorm, b5g6r5_unorm, r8_unorm, r8g8_unorm, r8g8b8a8_unorm, r8g8b8x8_unorm };
-    const depth = [_]u32{ z16_unorm, z32_float, z24_unorm_s8_uint, z24x8_unorm };
+    /// Colour formats WebGL 2 renders to (the float ones with EXT_color_buffer_float) and reads
+    /// back.
+    const colour = [_]u32{
+        b8g8r8a8_unorm,     b8g8r8x8_unorm, b5g6r5_unorm,  r8_unorm,           r8g8_unorm,    r8g8b8a8_unorm,
+        r8g8b8x8_unorm,     b8g8r8a8_srgb,  b8g8r8x8_srgb, r8g8b8a8_srgb,      r8g8b8x8_srgb, r10g10b10a2_unorm,
+        r10g10b10a2_uint,   r32_float,      r32g32_float,  r32g32b32a32_float, r16_float,     r16g16_float,
+        r16g16b16a16_float, r8_uint,        r8g8_uint,     r8g8b8a8_uint,      r8_sint,       r8g8_sint,
+        r8g8b8a8_sint,      r16_uint,       r16g16_uint,   r16g16b16a16_uint,  r16_sint,      r16g16_sint,
+        r16g16b16a16_sint,  r32_uint,       r32g32_uint,   r32g32b32a32_uint,  r32_sint,      r32g32_sint,
+        r32g32b32a32_sint,
+    };
+    /// Rendered to, not read back.
+    const packed_float = [_]u32{r11g11b10_float};
+    /// Only sampled.
+    const sampled = [_]u32{ r9g9b9e5_float, r8_snorm, r8g8_snorm, r8g8b8a8_snorm };
+    const depth = [_]u32{ z16_unorm, z32_float, z24_unorm_s8_uint, z24x8_unorm, z32_float_s8x24_uint };
     const scanout = [_]u32{ b8g8r8a8_unorm, b8g8r8x8_unorm, r8g8b8a8_unorm, r8g8b8x8_unorm };
 };
 
 /// struct virgl_caps_bool_set1's bits.
 const Bset = struct {
+    const indep_blend_enable = 1 << 0;
+    const indep_blend_func = 1 << 1;
+    const conditional_render = 1 << 4;
+    const primitive_restart = 1 << 6;
     const blend_eq_sep = 1 << 7;
     const vertex_element_instance_divisor = 1 << 9;
+    const seamless_cube_map = 1 << 10;
+    const occlusion_query = 1 << 11;
     const fragment_coord_conventions = 1 << 15;
+    const ubo = 1 << 18;
 };
 
 /// VIRGL_CAP_* bits.
 const Cap = struct {
     const tgsi_invariant = 1 << 0;
+    const srgb_write_control = 1 << 15;
+    const fbo_mixed_color_formats = 1 << 18;
 };
 
 /// The pipe primitives the renderer draws (points, lines, line loops and strips, triangles,
@@ -487,20 +547,24 @@ pub fn caps() CapsV2 {
     var c = std.mem.zeroes(CapsV2);
     c.v1 = .{
         .max_version = 2,
-        .sampler = .of(&(Formats.colour ++ Formats.depth)),
-        .render = .of(&Formats.colour),
+        .sampler = .of(&(Formats.colour ++ Formats.packed_float ++ Formats.sampled ++ Formats.depth)),
+        .render = .of(&(Formats.colour ++ Formats.packed_float)),
         .depthstencil = .of(&Formats.depth),
         .vertexbuffer = .{},
-        .bset = Bset.blend_eq_sep | Bset.vertex_element_instance_divisor | Bset.fragment_coord_conventions,
-        .glsl_level = 120,
+        // Conditional rendering always draws: the occlusion queries' answer is always "passed".
+        .bset = Bset.indep_blend_enable | Bset.indep_blend_func | Bset.conditional_render | Bset.primitive_restart |
+            Bset.blend_eq_sep | Bset.vertex_element_instance_divisor | Bset.seamless_cube_map | Bset.occlusion_query |
+            Bset.fragment_coord_conventions | Bset.ubo,
+        .glsl_level = 140,
         .max_texture_array_layers = 256,
-        .max_streamout_buffers = 0,
+        .max_streamout_buffers = 4,
         .max_dual_source_render_targets = 0,
         .max_render_targets = 4,
         .max_samples = 1,
         .prim_mask = prim_mask,
         .max_tbo_size = 0,
-        .max_uniform_blocks = 1,
+        // Constant buffer 0 (the uniforms) and 12 uniform buffers: WebGL 2 has 12 blocks a stage.
+        .max_uniform_blocks = 13,
         .max_viewports = 1,
         .max_texture_gather_components = 0,
     };
@@ -518,7 +582,9 @@ pub fn caps() CapsV2 {
     c.min_texel_offset = -8;
     c.max_texel_offset = 7;
     c.uniform_buffer_offset_alignment = 256;
-    c.capability_bits = Cap.tgsi_invariant;
+    // Colour buffers of different formats in one framebuffer (WebGL 2 has them); sRGB buffers
+    // written without encoding (GL_FRAMEBUFFER_SRGB off: the renderer decodes what WebGL encodes).
+    c.capability_bits = Cap.tgsi_invariant | Cap.srgb_write_control | Cap.fbo_mixed_color_formats;
     c.max_vertex_attrib_stride = 255; // WebGL's limit
     c.max_texture_2d_size = 8192;
     c.max_texture_3d_size = 256;
@@ -535,7 +601,8 @@ pub fn caps() CapsV2 {
     // Vertex and fragment shaders' constant buffer 0 (the uniforms): in vec4s that WebGL 2 has room
     // for (at least 256 and 224), less what the renderer adds.
     c.max_const_buffer_size = .{ 240 * 16, 208 * 16, 0, 0, 0, 0 };
-    c.max_uniform_block_size = 208 * 16;
+    // A uniform buffer: WebGL 2's least MAX_UNIFORM_BLOCK_SIZE.
+    c.max_uniform_block_size = 16384;
     return c;
 }
 
@@ -560,6 +627,16 @@ test "caps: the layout Mesa reads, and the capsets" {
     try std.testing.expectEqual(22, c.host_feature_check_version);
     try std.testing.expect(c.v1.sampler.bitmask[0] & (1 << Formats.b8g8r8x8_unorm) != 0);
     try std.testing.expect(c.v1.render.bitmask[2] & (1 << (Formats.r8g8b8a8_unorm - 64)) != 0);
+    // GLSL 1.40 (native integers), uniform buffers, transform feedback, sRGB, integer and float formats.
+    try std.testing.expectEqual(140, c.v1.glsl_level);
+    try std.testing.expectEqual(13, c.v1.max_uniform_blocks);
+    try std.testing.expectEqual(4, c.v1.max_streamout_buffers);
+    try std.testing.expect(c.v1.render.bitmask[Formats.r8g8b8a8_srgb / 32] & (1 << (Formats.r8g8b8a8_srgb % 32)) != 0);
+    try std.testing.expect(c.v1.render.bitmask[Formats.r32g32b32a32_uint / 32] & (1 << (Formats.r32g32b32a32_uint % 32)) != 0);
+    try std.testing.expect(c.v1.sampler.bitmask[Formats.r9g9b9e5_float / 32] & (1 << (Formats.r9g9b9e5_float % 32)) != 0);
+    try std.testing.expect(c.v1.render.bitmask[Formats.r9g9b9e5_float / 32] & (1 << (Formats.r9g9b9e5_float % 32)) == 0);
+    try std.testing.expect(c.v1.depthstencil.bitmask[Formats.z32_float_s8x24_uint / 32] & (1 << (Formats.z32_float_s8x24_uint % 32)) != 0);
+    try std.testing.expect(c.supported_readback_formats.bitmask[Formats.r11g11b10_float / 32] & (1 << (Formats.r11g11b10_float % 32)) == 0);
     try std.testing.expectEqual(@sizeOf(CapsV1), capset(capset_virgl).?.len);
     try std.testing.expectEqual(@sizeOf(CapsV2), capset(capset_virgl2).?.len);
     try std.testing.expectEqual(null, capset(3));
