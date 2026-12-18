@@ -57,6 +57,11 @@ const SLICE_MS = 40; // then the worker's other work (frames, captures) gets a t
 const FLIP_WAIT_MS = 100; // a flush waits this long at most for an animation frame (a hidden page has none)
 const ATTRIBS = 16;
 const SAMPLERS = 16; // per stage: fragment units 0-15, vertex 16-31
+const MAX_UBOS = 12; // uniform buffers 1-12 a stage (0 is the constants): bindings stage * 12 + index - 1
+const SO_BUFFERS = 4; // transform feedback buffers
+const SO_OUTPUTS = 64;
+const MAX_SO_SETS = 64;
+const SRGB_FORMATS = new Set([100, 101, 104, 230]);
 
 // Commands of a stream (virgl_protocol.h virgl_context_cmd) and objects.
 const C = { nop: 0, createObject: 1, bindObject: 2, destroyObject: 3, setViewport: 4, setFramebuffer: 5,
@@ -76,10 +81,13 @@ const STAGES = 2; // vertex (0) and fragment (1): Mesa gets no others (virgl.zig
 // Gallium texture targets.
 const T = { buffer: 0, t1d: 1, t2d: 2, t3d: 3, cube: 4, rect: 5, t1dArray: 6, t2dArray: 7, cubeArray: 8 };
 
-// The formats the caps offer (virgl.zig Formats): texture formats as GL has them.
+// The formats the caps offer (virgl.zig Formats): texture formats as GL has them. kind: what the
+// shaders get (f floats, i ints, u uints); channels and bits: the guest's layout, for readbacks of
+// the formats that aren't 8 bits a channel (read: how they come out of readPixels).
 function textureFormats(gl) {
   const rgba = { internal: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE, bytes: 4, view: Uint8Array };
-  return new Map([
+  const srgb = { ...rgba, internal: gl.SRGB8_ALPHA8 };
+  const formats = new Map([
     [1, { ...rgba, bgra: true }], // B8G8R8A8_UNORM
     [2, { ...rgba, bgra: true, noAlpha: true }], // B8G8R8X8_UNORM
     [7, { internal: gl.RGB565, format: gl.RGB, type: gl.UNSIGNED_SHORT_5_6_5, bytes: 2, view: Uint16Array, rgb565: true }],
@@ -87,11 +95,50 @@ function textureFormats(gl) {
     [65, { internal: gl.RG8, format: gl.RG, type: gl.UNSIGNED_BYTE, bytes: 2, view: Uint8Array, channels: 2 }],
     [67, rgba], // R8G8B8A8_UNORM
     [134, { ...rgba, noAlpha: true }], // R8G8B8X8_UNORM
+    [100, { ...srgb, bgra: true }], // B8G8R8A8_SRGB
+    [101, { ...srgb, bgra: true, noAlpha: true }], // B8G8R8X8_SRGB
+    [104, srgb], // R8G8B8A8_SRGB
+    [230, { ...srgb, noAlpha: true }], // R8G8B8X8_SRGB
+    // R10G10B10A2_UNORM: readPixels gives the guest's layout.
+    [8, { internal: gl.RGB10_A2, format: gl.RGBA, type: gl.UNSIGNED_INT_2_10_10_10_REV, bytes: 4, view: Uint32Array,
+      read: 'packed' }],
+    [253, { internal: gl.RGB10_A2UI, format: gl.RGBA_INTEGER, type: gl.UNSIGNED_INT_2_10_10_10_REV, bytes: 4,
+      view: Uint32Array, kind: 'u', read: 'u', channels: 4, bits: [10, 10, 10, 2] }],
+    [28, { internal: gl.R32F, format: gl.RED, type: gl.FLOAT, bytes: 4, view: Float32Array, read: 'f', channels: 1, bits: 32, float32: true }],
+    [29, { internal: gl.RG32F, format: gl.RG, type: gl.FLOAT, bytes: 8, view: Float32Array, read: 'f', channels: 2, bits: 32, float32: true }],
+    [31, { internal: gl.RGBA32F, format: gl.RGBA, type: gl.FLOAT, bytes: 16, view: Float32Array, read: 'f', channels: 4, bits: 32, float32: true }],
+    [91, { internal: gl.R16F, format: gl.RED, type: gl.HALF_FLOAT, bytes: 2, view: Uint16Array, read: 'f', channels: 1, bits: 16 }],
+    [92, { internal: gl.RG16F, format: gl.RG, type: gl.HALF_FLOAT, bytes: 4, view: Uint16Array, read: 'f', channels: 2, bits: 16 }],
+    [94, { internal: gl.RGBA16F, format: gl.RGBA, type: gl.HALF_FLOAT, bytes: 8, view: Uint16Array, read: 'f', channels: 4, bits: 16 }],
+    // Sampled only (the caps don't offer reading them back).
+    [124, { internal: gl.R11F_G11F_B10F, format: gl.RGB, type: gl.UNSIGNED_INT_10F_11F_11F_REV, bytes: 4, view: Uint32Array }],
+    [125, { internal: gl.RGB9_E5, format: gl.RGB, type: gl.UNSIGNED_INT_5_9_9_9_REV, bytes: 4, view: Uint32Array }],
+    [74, { internal: gl.R8_SNORM, format: gl.RED, type: gl.BYTE, bytes: 1, view: Int8Array }],
+    [75, { internal: gl.RG8_SNORM, format: gl.RG, type: gl.BYTE, bytes: 2, view: Int8Array }],
+    [77, { internal: gl.RGBA8_SNORM, format: gl.RGBA, type: gl.BYTE, bytes: 4, view: Int8Array }],
     [16, { internal: gl.DEPTH_COMPONENT16, format: gl.DEPTH_COMPONENT, type: gl.UNSIGNED_SHORT, bytes: 2, view: Uint16Array, depth: true }],
     [18, { internal: gl.DEPTH_COMPONENT32F, format: gl.DEPTH_COMPONENT, type: gl.FLOAT, bytes: 4, view: Float32Array, depth: true }],
     [19, { internal: gl.DEPTH24_STENCIL8, format: gl.DEPTH_STENCIL, type: gl.UNSIGNED_INT_24_8, bytes: 4, view: Uint32Array, depth: true, stencil: true, z24: true }],
     [21, { internal: gl.DEPTH24_STENCIL8, format: gl.DEPTH_STENCIL, type: gl.UNSIGNED_INT_24_8, bytes: 4, view: Uint32Array, depth: true, z24: true }],
+    // Z32_FLOAT_S8X24_UINT: WebGL takes no data for it (rendered to, cleared and sampled only).
+    [126, { internal: gl.DEPTH32F_STENCIL8, format: gl.DEPTH_STENCIL, type: gl.FLOAT_32_UNSIGNED_INT_24_8_REV, bytes: 8,
+      view: Uint32Array, depth: true, stencil: true, noUpload: true }],
   ]);
+  // Integers: R, RG and RGBA of 8, 16 and 32 bits, unsigned (177-) and signed (181-, ...).
+  const ints = [[177, 8, 'u', gl.UNSIGNED_BYTE, Uint8Array, ['R8UI', 'RG8UI', null, 'RGBA8UI']],
+    [181, 8, 'i', gl.BYTE, Int8Array, ['R8I', 'RG8I', null, 'RGBA8I']],
+    [185, 16, 'u', gl.UNSIGNED_SHORT, Uint16Array, ['R16UI', 'RG16UI', null, 'RGBA16UI']],
+    [189, 16, 'i', gl.SHORT, Int16Array, ['R16I', 'RG16I', null, 'RGBA16I']],
+    [193, 32, 'u', gl.UNSIGNED_INT, Uint32Array, ['R32UI', 'RG32UI', null, 'RGBA32UI']],
+    [197, 32, 'i', gl.INT, Int32Array, ['R32I', 'RG32I', null, 'RGBA32I']]];
+  for (const [first, bits, kind, type, view, names] of ints) {
+    for (const n of [1, 2, 4]) {
+      formats.set(first + n - 1, { internal: gl[names[n - 1]], format: [gl.RED_INTEGER, gl.RG_INTEGER, 0, gl.RGBA_INTEGER][n - 1],
+        type, bytes: (n * bits) / 8, view, kind, read: kind, channels: n, bits });
+    }
+  }
+  for (const f of formats.values()) f.kind ??= 'f';
+  return formats;
 }
 
 // Vertex formats: Mesa's virgl takes every plain non-fixed one; WebGL has these.
@@ -213,7 +260,16 @@ class SubContext {
     this.zsurf = null;
     this.vbufs = [];
     this.ib = null;
-    this.consts = [new Float32Array(0), new Float32Array(0)];
+    // Constant buffer 0 a stage: its words (SET_CONSTANT_BUFFER), or a buffer (SET_UNIFORM_BUFFER 0).
+    this.consts = [new Uint32Array(0), new Uint32Array(0)];
+    this.constBuffers = [null, null];
+    // Uniform buffers 1-12 a stage: { res, offset, length }.
+    this.ubos = [[], []];
+    // Transform feedback: the targets bound (streamout target objects), queries counting.
+    this.so = [];
+    this.soSets = new Map(); // target handles -> the words written into each so far
+    this.soFilled = null;
+    this.queries = new Set();
     this.views = [[], []];
     this.samplers = [[], []];
     this.stencilRef = [0, 0];
@@ -262,6 +318,7 @@ class Context {
         return;
       }
       try {
+        this.r.commandCounts[((cmd & 63) << 4) | Math.min(obj, 15)]++;
         this.command(cmd, obj, len, words.subarray(i, i + 1 + len), floats.subarray(i, i + 1 + len));
       } catch (e) {
         this.r.error(`command ${cmd}: ${e.message}`, e);
@@ -311,6 +368,11 @@ class Context {
         }
         sub.cbufs = sub.cbufs.map((v) => (v === o ? null : v));
         if (sub.zsurf === o) sub.zsurf = null;
+        if (o.type === O.streamoutTarget) {
+          sub.so = sub.so.map((v) => (v === o ? null : v));
+          for (const key of sub.soSets.keys()) if (key.split(',').includes(String(b[1]))) sub.soSets.delete(key);
+        }
+        sub.queries.delete(o);
         return;
       }
       case C.setViewport:
@@ -351,7 +413,41 @@ class Context {
         need(2);
         const stage = b[1];
         if (stage >= STAGES || b[2] !== 0) return;
-        sub.consts[stage] = Float32Array.from(f.subarray(3, 1 + len).subarray(0, 4096 * 4));
+        sub.consts[stage] = b.slice(3, 1 + len).subarray(0, 4096 * 4);
+        sub.constBuffers[stage] = null;
+        return;
+      }
+      case C.setUniformBuffer: {
+        need(5);
+        const [stage, index, offset, length, handle] = [b[1], b[2], b[3], b[4], b[5]];
+        if (stage >= STAGES) return;
+        if (index > MAX_UBOS) fail(`uniform buffer ${index}`);
+        const res = handle ? this.resource(handle) : null;
+        if (res && res.target !== T.buffer) fail(`resource ${handle} isn't a buffer`);
+        const ubo = res ? { res, offset, length } : null;
+        if (index === 0) sub.constBuffers[stage] = ubo;
+        else sub.ubos[stage][index] = ubo;
+        return;
+      }
+      case C.setStreamoutTargets: {
+        need(1);
+        const n = len - 1;
+        if (n > SO_BUFFERS) fail('too many streamout targets');
+        const targets = [];
+        for (let i = 0; i < n; i++) targets.push(b[2 + i] ? this.object(b[2 + i], O.streamoutTarget) : null);
+        sub.so = targets;
+        sub.soFilled = null;
+        if (!targets.some((t) => t)) return;
+        // As virglrenderer does (Mesa's append bits are always 0): a set of targets bound again
+        // goes on where it stopped (a pause and a resume), a new set starts at the targets' starts.
+        const key = b.subarray(2, 2 + n).join(',');
+        let filled = sub.soSets.get(key);
+        if (!filled) {
+          if (sub.soSets.size >= MAX_SO_SETS) sub.soSets.delete(sub.soSets.keys().next().value);
+          filled = [0, 0, 0, 0];
+          sub.soSets.set(key, filled);
+        }
+        sub.soFilled = filled;
         return;
       }
       case C.setSamplerViews:
@@ -382,7 +478,7 @@ class Context {
         return;
       case C.clear:
         need(8, true);
-        r.clear(this, b[1], [f[2], f[3], f[4], f[5]], double(b[6], b[7]), b[8]);
+        r.clear(this, b[1], b.slice(2, 6), double(b[6], b[7]), b[8]);
         return;
       case C.clearSurface:
         need(10, true);
@@ -405,13 +501,24 @@ class Context {
         need(13, true);
         r.copyRegion(this, b);
         return;
-      case C.beginQuery:
+      case C.beginQuery: {
+        need(1);
+        const q = this.object(b[1], O.query);
+        q.count = 0;
+        q.overflow = false;
+        q.begin = performance.now();
+        sub.queries.add(q);
         return;
+      }
       case C.endQuery:
       case C.getQueryResult: {
         need(1);
-        const q = sub.objects.get(b[1]);
-        if (q?.type === O.query) r.queryDone(this, q);
+        const q = this.object(b[1], O.query);
+        if (cmd === C.endQuery) {
+          sub.queries.delete(q);
+          q.end = performance.now();
+        }
+        r.queryDone(q);
         return;
       }
       case C.createSubCtx: {
@@ -442,12 +549,12 @@ class Context {
         return;
       }
       // State that doesn't apply here (or nothing to do).
+      // Conditional rendering: occlusion queries always say something passed (queryDone), so draws
+      // go on whatever the condition.
+      case C.setRenderCondition:
       case C.setPolygonStipple:
       case C.setClipState:
       case C.setSampleMask:
-      case C.setStreamoutTargets:
-      case C.setRenderCondition:
-      case C.setUniformBuffer:
       case C.setTessState:
       case C.setMinSamples:
       case C.memoryBarrier:
@@ -477,7 +584,8 @@ class Context {
     switch (type) {
       case O.blend:
         if (len < 3) fail('bad blend state');
-        o = { s0: b[2], rt: b[4] ?? 0 };
+        // Colour buffers' blend states: 0-7 with independent blending, else 0's for all.
+        o = { s0: b[2], rt: Array.from({ length: 8 }, (_, i) => (b[2] & 1 ? b[4 + i] : b[4]) ?? 0) };
         break;
       case O.rasterizer:
         if (len < 9) fail('bad rasterizer state');
@@ -514,14 +622,20 @@ class Context {
         if (len < 5) fail('bad surface');
         const res = this.resource(b[2]);
         o = { res, format: b[3], level: b[4], first: b[5] & 0xffff, last: b[5] >>> 16 };
+        // The linear format's surface of an sRGB resource (GL_FRAMEBUFFER_SRGB off): written and
+        // cleared without encoding.
+        o.srgbRaw = SRGB_FORMATS.has(res.format) && !SRGB_FORMATS.has(o.format);
         break;
       }
       case O.query:
         if (len < 4) fail('bad query');
-        o = { kind: b[2] & 0xffff, offset: b[3], res: this.resource(b[4]) };
+        o = { kind: b[2] & 0xffff, offset: b[3], res: this.resource(b[4]), count: 0, overflow: false, begin: 0, end: 0 };
+        if (o.res.target !== T.buffer) fail('a query\'s resource must be a buffer');
         break;
       case O.streamoutTarget:
-        o = {};
+        if (len < 4) fail('bad streamout target');
+        o = { res: this.resource(b[2]), offset: b[3], size: b[4] };
+        if (o.res.target !== T.buffer) fail('a streamout target must be a buffer');
         break;
       default:
         fail(`unsupported object type ${type}`);
@@ -540,8 +654,22 @@ class Context {
     const soOutputs = b[5];
     if (!handle) fail('object handle 0');
     const cont = (offlen & 0x80000000) !== 0;
+    if (!cont && soOutputs > SO_OUTPUTS) fail('too many stream outputs');
     const head = cont || !soOutputs ? 5 : 5 + 2 * soOutputs + 4;
     if (len < head) fail('bad shader');
+    // Stream output (the vertex shader's transform feedback): strides (words), then a pair of words
+    // an output (register, first component, components, buffer, offset in words; stream).
+    let so = null;
+    if (!cont && soOutputs && stage === 0) {
+      so = { strides: Array.from(b.subarray(6, 10)), outputs: [] };
+      for (let i = 0; i < soOutputs; i++) {
+        const w = b[10 + 2 * i];
+        const out = { register: w & 0xff, start: (w >>> 8) & 3, count: (w >>> 10) & 7, buffer: (w >>> 13) & 7,
+          offset: w >>> 16 };
+        if (out.count === 0 || out.start + out.count > 4 || out.buffer >= SO_BUFFERS) fail('bad stream output');
+        so.outputs.push(out);
+      }
+    }
     const text = new Uint8Array(b.buffer, b.byteOffset + (head + 1) * 4, (len - head) * 4);
     let o;
     let at;
@@ -550,7 +678,7 @@ class Context {
       if (total > MAX_SHADER_BYTES) fail('shader too long');
       if (sub.objects.has(handle)) fail(`object ${handle} exists`);
       if (sub.objects.size >= MAX_OBJECTS) fail('too many objects');
-      o = { type: O.shader, stage, text: new Uint8Array(total), filled: 0, parsed: null, error: null,
+      o = { type: O.shader, stage, text: new Uint8Array(total), filled: 0, parsed: null, error: null, so,
         serial: ++this.r.serial };
       sub.objects.set(handle, o);
       at = 0;
@@ -587,6 +715,7 @@ export class Renderer {
     this.serial = 0;
     this.programs = new Map();
     this.framebuffers = new Map();
+    this.commandCounts = new Uint32Array(64 * 16);
     this.scanout = null;
     this.queued = null; // the flush the next animation frame shows: flushed()
     this.flip = null; // the flush that waits for the queued one to be shown: { scanout, seq }
@@ -613,6 +742,15 @@ export class Renderer {
     this.maxCube = gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE);
     this.maxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
     this.maxDrawBuffers = gl.getParameter(gl.MAX_DRAW_BUFFERS);
+    // Rendering to float formats, blending them (32 bits), filtering 32-bit floats, a blend state a
+    // colour buffer: what WebGL 2 has only as extensions (without them: incomplete framebuffers,
+    // no blending, nearest filtering, colour buffer 0's blend state for all).
+    this.ext = {};
+    for (const name of ['EXT_color_buffer_float', 'EXT_float_blend', 'OES_texture_float_linear', 'OES_draw_buffers_indexed']) {
+      this.ext[name] = gl.getExtension(name);
+    }
+    this.tfo = gl.createTransformFeedback();
+    this.scratchUbos = [];
     const canvas = gl.canvas;
     canvas.addEventListener?.('webglcontextlost', (e) => {
       e.preventDefault();
@@ -750,8 +888,13 @@ export class Renderer {
     const draw = d && { info: d.info, inputs: [...d.inputs], elements: (d.sub.elements?.elements ?? []).map((e) => e && { ...e, fmt: e.fmt && { ...e.fmt } }),
       vbufs: d.sub.vbufs.map((vb) => vb && { stride: vb.stride, offset: vb.offset, handle: vb.res.handle, bytes: vb.res.data?.length,
         floats: vb.res.data && [...new Float32Array(vb.res.data.buffer, vb.res.data.byteOffset, Math.min(64, vb.res.data.length >> 2))] }),
-      consts: d.sub.consts?.map((c) => c && [...c].slice(0, 64)) };
-    return { recent: this.recent ?? [], failures: this.failures ?? [], draw };
+      consts: d.sub.consts?.map((c) => c && [...new Float32Array(c.buffer, c.byteOffset, Math.min(64, c.length))]) };
+    // Commands seen (by command.object type), for what a program sends.
+    const commands = {};
+    this.commandCounts.forEach((n, i) => {
+      if (n) commands[`${i >> 4}.${i & 15}`] = n;
+    });
+    return { recent: this.recent ?? [], failures: this.failures ?? [], draw, commands, stats: this.statsNow() };
   }
 
   statsNow() {
@@ -1020,6 +1163,7 @@ export class Renderer {
       return;
     }
     if (!res.tex) return;
+    if (res.fmt.noUpload) fail(`format ${res.format} takes no uploads in WebGL`);
     const gl = this.gl;
     const b = this.box(res, t);
     const fmt = res.fmt;
@@ -1070,8 +1214,19 @@ export class Renderer {
     const gl = this.gl;
     const b = this.box(res, t);
     const fmt = res.fmt;
-    const rgba = this.stagingBytes(b.w * b.h * 4 * 2);
-    const packed = rgba.subarray(b.w * b.h * 4);
+    // readPixels' format and type for the resource's (WebGL reads 8-bit ones as RGBA bytes, integer
+    // ones as 32-bit RGBA, float ones as 32-bit float RGBA, RGB10A2 as it is).
+    const n = b.w * b.h;
+    let read;
+    if (fmt.read === 'u') read = { format: gl.RGBA_INTEGER, type: gl.UNSIGNED_INT, bytes: 16, view: Uint32Array };
+    else if (fmt.read === 'i') read = { format: gl.RGBA_INTEGER, type: gl.INT, bytes: 16, view: Int32Array };
+    else if (fmt.read === 'f') read = { format: gl.RGBA, type: gl.FLOAT, bytes: 16, view: Float32Array };
+    else if (fmt.read === 'packed') read = { format: gl.RGBA, type: fmt.type, bytes: 4, view: Uint32Array };
+    else if (fmt.bytes <= 4 && fmt.view === Uint8Array || fmt.rgb565) read = { format: gl.RGBA, type: gl.UNSIGNED_BYTE, bytes: 4, view: Uint8Array };
+    else fail(`format ${res.format} can't be read back`);
+    const all = this.stagingBytes(n * read.bytes + b.rowBytes * b.h);
+    const pixels = new read.view(all.buffer, 0, (n * read.bytes) / read.view.BYTES_PER_ELEMENT);
+    const packed = all.subarray(n * read.bytes, n * read.bytes + b.rowBytes * b.h);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
@@ -1079,9 +1234,8 @@ export class Renderer {
     for (let layer = 0; layer < b.d; layer++) {
       this.attach(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, res, t.level, b.z + layer);
       if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fail('can\'t read the resource');
-      const pixels = rgba.subarray(0, b.w * b.h * 4);
-      gl.readPixels(b.x, b.y, b.w, b.h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-      const out = convertOut(fmt, pixels, packed.subarray(0, b.rowBytes * b.h));
+      gl.readPixels(b.x, b.y, b.w, b.h, read.format, read.type, pixels);
+      const out = fmt.read ? packChannels(fmt, pixels, packed) : convertOut(fmt, pixels, packed);
       for (let row = 0; row < b.h; row++) {
         const from = t.offset + layer * b.layerStride + row * b.stride;
         const src = out.subarray(row * b.rowBytes, (row + 1) * b.rowBytes);
@@ -1112,14 +1266,42 @@ export class Renderer {
     this.toHost(res, t, null, data);
   }
 
-  queryDone(ctx, q) {
+  // A query's result into its resource (virgl_host_query_state: state 1 done, size, result).
+  // Occlusion: something passed (WebGL has no counts it could wait for); times: the renderer's
+  // clock (ns); primitives: counted by the draws (draw()).
+  queryDone(q) {
     const res = q.res;
-    if (res.target !== T.buffer || !res.data || q.offset + 16 > res.width) return;
+    if (!res.data || q.offset + 16 > res.width) return;
     const v = new DataView(new ArrayBuffer(16));
-    v.setUint32(0, 1, true); // VIRGL_QUERY_STATE_DONE
+    v.setUint32(0, 1, true);
     v.setUint32(4, 8, true);
-    // Occlusion: something passed; timestamps: now; the rest: 0.
-    const value = q.kind === 0 || q.kind === 1 || q.kind === 2 ? 1n : q.kind === 4 ? BigInt(Math.round(performance.now() * 1e6)) : 0n;
+    const ns = (ms) => BigInt(Math.round(ms * 1e6));
+    let value = 0n;
+    switch (q.kind) {
+      case 0: // occlusion counter
+      case 1: // occlusion predicate
+      case 11: // the same, conservative
+      case 9: // GPU finished
+        value = 1n;
+        break;
+      case 2: // timestamp
+        value = ns(performance.timeOrigin + performance.now());
+        break;
+      case 4: // time elapsed
+        value = ns(Math.max(0, (q.end || performance.now()) - q.begin));
+        break;
+      case 5: // primitives generated
+      case 6: // primitives emitted
+      case 7: // stream output statistics
+        value = BigInt(q.count);
+        break;
+      case 8: // stream output overflow
+      case 12:
+        value = q.overflow ? 1n : 0n;
+        break;
+      default: // 3 timestamp disjoint, 10 pipeline statistics
+        break;
+    }
     v.setBigUint64(8, value, true);
     const bytes = new Uint8Array(v.buffer);
     res.data.set(bytes, q.offset);
@@ -1224,7 +1406,7 @@ export class Renderer {
     gl.disable(gl.RASTERIZER_DISCARD);
     gl.colorMask(true, true, true, true);
     for (let i = 0; i < fb.formats.length; i++) {
-      if (buffers & (4 << i) && fb.formats[i]) gl.clearBufferfv(gl.COLOR, i, colour);
+      if (buffers & (4 << i) && fb.formats[i]) this.clearColour(i, fb.formats[i], colour, sub.cbufs[i]?.srgbRaw);
     }
     const d = buffers & 1;
     const s = buffers & 2 && fb.stencil;
@@ -1234,6 +1416,24 @@ export class Renderer {
     else if (d) gl.clearBufferfv(gl.DEPTH, 0, [depth]);
     else if (s) gl.clearBufferiv(gl.STENCIL, 0, [stencil]);
     this.stats.clears++;
+  }
+
+  // Colour buffer `i` (of format `fmt`) to `words` (a pipe_color_union: floats, or ints).
+  // raw: an sRGB buffer cleared to `words` as they are (WebGL encodes: decoded first).
+  clearColour(i, fmt, words, raw) {
+    const gl = this.gl;
+    if (fmt.kind === 'u') gl.clearBufferuiv(gl.COLOR, i, new Uint32Array(words));
+    else if (fmt.kind === 'i') gl.clearBufferiv(gl.COLOR, i, new Int32Array(words.buffer, words.byteOffset, 4));
+    else {
+      const c = Float32Array.from(new Float32Array(words.buffer, words.byteOffset, 4));
+      if (raw) {
+        for (let k = 0; k < 3; k++) {
+          const x = Math.min(1, Math.max(0, c[k]));
+          c[k] = x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+        }
+      }
+      gl.clearBufferfv(gl.COLOR, i, c);
+    }
   }
 
   clearSurface(ctx, b, f) {
@@ -1254,7 +1454,7 @@ export class Renderer {
       gl.colorMask(true, true, true, true);
       gl.depthMask(true);
       gl.stencilMask(0xff);
-      if (!res.fmt.depth) gl.clearBufferfv(gl.COLOR, 0, [f[3], f[4], f[5], f[6]]);
+      if (!res.fmt.depth) this.clearColour(0, res.fmt, b.slice(3, 7), surf.srgbRaw);
       else {
         const depth = double(b[3], b[4]);
         if (buffers & 1 && buffers & 2 && res.fmt.stencil) gl.clearBufferfi(gl.DEPTH_STENCIL, 0, depth, b[5]);
@@ -1291,7 +1491,18 @@ export class Renderer {
       [...Array(SAMPLERS).keys()].map((i) => this.swizzle(sub.views[stage][i])));
     const alphaFunc = sub.dsa && (sub.dsa.s0 >>> 8) & 1 ? (sub.dsa.s0 >>> 9) & 7 : 7;
     const cbufs = fb ? fb.formats.length : 1;
-    const key = `${vs.serial}/${fs.serial}/${swizzles[0].join(',')}/${swizzles[1].join(',')}/${alphaFunc}/${cbufs}`;
+    // What the colour buffers and the vertex inputs hold (WebGL wants the shader's types to match).
+    const cbufTypes = fb ? fb.formats.map((f, i) => (sub.cbufs[i]?.srgbRaw ? 'r' : f?.kind ?? 'f')) : [];
+    const elements = sub.elements?.elements ?? [];
+    const attribTypes = [...vs.parsed.inputs.keys()].map((i) => {
+      const kind = elements[i]?.fmt?.kind;
+      return kind === 'uint' ? 'u' : kind === 'sint' ? 'i' : 'f';
+    });
+    const attribs = [];
+    [...vs.parsed.inputs.keys()].forEach((i, n) => (attribs[i] = attribTypes[n]));
+    const flatshade = (sub.rasterizer?.s0 ?? 0) & 1;
+    const key = `${vs.serial}/${fs.serial}/${swizzles[0].join(',')}/${swizzles[1].join(',')}/${alphaFunc}/${cbufs}/` +
+      `${cbufTypes.join('')}/${attribTypes.join('')}/${flatshade}`;
     let p = this.programs.get(key);
     if (p !== undefined) return p;
     if (this.programs.size >= MAX_PROGRAMS) {
@@ -1301,7 +1512,9 @@ export class Renderer {
     }
     p = null;
     try {
-      const glsl = linkTgsi(vs.parsed, fs.parsed, { swizzles: { vs: swizzles[0], fs: swizzles[1] }, alphaFunc, cbufs });
+      const glsl = linkTgsi(vs.parsed, fs.parsed, { swizzles: { vs: swizzles[0], fs: swizzles[1] }, alphaFunc, cbufs,
+        cbufTypes, attribTypes: attribs, flatshade, so: vs.so });
+      if (glsl.xfb?.error) this.error(`transform feedback: ${glsl.xfb.error}`);
       p = this.link(glsl);
       this.recent ??= [];
       if (this.recent.length >= 8) this.recent.shift();
@@ -1329,6 +1542,11 @@ export class Renderer {
     const program = gl.createProgram();
     gl.attachShader(program, vs);
     gl.attachShader(program, fs);
+    const xfb = glsl.xfb && !glsl.xfb.error ? glsl.xfb : null;
+    if (xfb) {
+      gl.transformFeedbackVaryings(program, xfb.varyings.map((v) => v.name),
+        xfb.mode === 'separate' ? gl.SEPARATE_ATTRIBS : gl.INTERLEAVED_ATTRIBS);
+    }
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
       const log = (gl.getShaderInfoLog(vs) || '') + (gl.getShaderInfoLog(fs) || '') + (gl.getProgramInfoLog(program) || '');
@@ -1344,9 +1562,22 @@ export class Renderer {
     const loc = (name) => gl.getUniformLocation(program, name);
     for (const i of glsl.samplers.fs) gl.uniform1i(loc(`fs_s${i}`), i);
     for (const i of glsl.samplers.vs) gl.uniform1i(loc(`vs_s${i}`), SAMPLERS + i);
+    // Uniform buffers: stage * 12 + index - 1 (and the size each needs bound).
+    const ubos = [[], []];
+    ['vs', 'fs'].forEach((p, stage) => {
+      for (const d of glsl.ubos[p]) {
+        const block = gl.getUniformBlockIndex(program, `${p}_b${d}`);
+        if (block === gl.INVALID_INDEX) continue;
+        const binding = stage * MAX_UBOS + d - 1;
+        gl.uniformBlockBinding(program, block, binding);
+        ubos[stage].push({ index: d, binding, size: gl.getActiveUniformBlockParameter(program, block, gl.UNIFORM_BLOCK_DATA_SIZE) });
+      }
+    });
     this.stats.programs++;
     return { program, samplers: glsl.samplers, inputs: glsl.inputs, consts: [glsl.consts.vs, glsl.consts.fs],
-      constLoc: [loc('vs_c'), loc('fs_c')], vsAdj: loc('vs_adj'), fsAdj: loc('fs_adj') };
+      constLoc: [loc('vs_c'), loc('fs_c')], vsAdj: loc('vs_adj'), fsAdj: loc('fs_adj'), ubos,
+      levelLoc: [glsl.levels.vs ? loc('vs_lv') : null, glsl.levels.fs ? loc('fs_lv') : null], xfb,
+      attribTypes: glsl.attribTypes };
   }
 
   // A sampler view's swizzle (with an X format's alpha as 1) as tgsi.js's four digits.
@@ -1360,29 +1591,42 @@ export class Renderer {
     const gl = this.gl;
     const sub = ctx.sub;
     if (info.mode > 6 || info.count === 0 || info.count > MAX_DRAW_COUNT) return;
-    const fb = this.framebuffer(sub);
-    if (!fb || !fb.complete) return;
-    const p = this.program(sub, fb);
+    let fb = this.framebuffer(sub);
+    // Without colour or depth buffers a draw still feeds transform feedback: on the canvas's
+    // framebuffer (WebGL wants a complete one), with rasterization off.
+    const noFb = !fb || !fb.complete;
+    if (noFb) {
+      if (!sub.so.some((t) => t)) return;
+      fb = { fbo: null, width: 1, height: 1, formats: [], complete: true };
+    }
+    const p = this.program(sub, noFb ? null : fb);
     if (!p) return;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb.fbo);
     gl.useProgram(p.program);
     gl.bindVertexArray(this.vao);
 
     this.lastDraw = { sub, info, inputs: p.inputs };
-    // Vertex attributes: element i feeds IN[i].
+    // Vertex attributes: element i feeds IN[i] (integer ones as integers: the shader has them so).
     const elements = sub.elements?.elements ?? [];
     const used = new Set();
     for (const i of p.inputs) {
       const e = elements[i];
       const vb = e && sub.vbufs[e.buffer];
+      const type = p.attribTypes[i] ?? 'f';
       if (!e || !e.fmt || !vb || vb.res.dead || !vb.res.data || vb.stride > 255) {
         gl.disableVertexAttribArray(i);
-        gl.vertexAttrib4f(i, 0, 0, 0, 1);
+        if (type === 'u') gl.vertexAttribI4ui(i, 0, 0, 0, 1);
+        else if (type === 'i') gl.vertexAttribI4i(i, 0, 0, 0, 1);
+        else gl.vertexAttrib4f(i, 0, 0, 0, 1);
         continue;
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, this.glBuffer(vb.res, 'vertex'));
-      const normalized = e.fmt.kind === 'unorm' || e.fmt.kind === 'snorm';
-      gl.vertexAttribPointer(i, e.fmt.size, vertexType(gl, e.fmt), normalized, vb.stride, vb.offset + e.offset);
+      if (type !== 'f') {
+        gl.vertexAttribIPointer(i, e.fmt.size, vertexType(gl, e.fmt), vb.stride, vb.offset + e.offset);
+      } else {
+        const normalized = e.fmt.kind === 'unorm' || e.fmt.kind === 'snorm';
+        gl.vertexAttribPointer(i, e.fmt.size, vertexType(gl, e.fmt), normalized, vb.stride, vb.offset + e.offset);
+      }
       gl.vertexAttribDivisor(i, e.divisor);
       gl.enableVertexAttribArray(i);
       used.add(i);
@@ -1390,8 +1634,9 @@ export class Renderer {
     for (const i of this.enabledAttribs) if (!used.has(i)) gl.disableVertexAttribArray(i);
     this.enabledAttribs = used;
 
-    // Textures and samplers.
+    // Textures and samplers (and the views' levels, for TXQ).
     for (let stage = 0; stage < STAGES; stage++) {
+      const levels = p.levelLoc[stage] ? new Int32Array(SAMPLERS) : null;
       for (const i of p.samplers[stage === 0 ? 'vs' : 'fs']) {
         const unit = (stage === 0 ? SAMPLERS : 0) + i;
         const view = sub.views[stage][i];
@@ -1406,25 +1651,31 @@ export class Renderer {
             gl.texParameteri(res.glTarget, gl.TEXTURE_MAX_LEVEL, max);
             res.viewLevels = [base, max];
           }
+          if (levels) levels[i] = max - base + 1;
         } else {
           gl.bindTexture(gl.TEXTURE_2D, null);
         }
         gl.bindSampler(unit, sub.samplers[stage][i]?.sampler ?? null);
       }
+      if (levels) gl.uniform1iv(p.levelLoc[stage], levels);
     }
     gl.activeTexture(gl.TEXTURE0);
 
-    // Constants.
+    // Constants (as words: the shaders take integers from them too) and uniform buffers.
     for (let stage = 0; stage < STAGES; stage++) {
       const n = p.consts[stage];
-      if (!n || !p.constLoc[stage]) continue;
-      let data = sub.consts[stage];
-      if (data.length < n * 4) {
-        const padded = new Float32Array(n * 4);
-        padded.set(data);
-        data = padded;
+      if (n && p.constLoc[stage]) {
+        let data = sub.consts[stage];
+        const cb = sub.constBuffers[stage];
+        if (cb) data = this.bufferWords(cb, n * 16);
+        if (data.length < n * 4) {
+          const padded = new Uint32Array(n * 4);
+          padded.set(data);
+          data = padded;
+        }
+        gl.uniform4uiv(p.constLoc[stage], data, 0, n * 4);
       }
-      gl.uniform4fv(p.constLoc[stage], data, 0, n * 4);
+      for (const u of p.ubos[stage]) this.bindUbo(sub.ubos[stage][u.index], u);
     }
 
     // Fixed-function state.
@@ -1436,7 +1687,7 @@ export class Renderer {
       Math.round(2 * Math.abs(vp.sy)));
     if (halfz) gl.depthRange(vp.tz, vp.tz + vp.sz);
     else gl.depthRange(vp.tz - vp.sz, vp.tz + vp.sz);
-    gl.uniform4f(p.vsAdj, flip, halfz, rs.pointSize || 1, 0);
+    gl.uniform4f(p.vsAdj, flip, halfz, rs.pointSize || 1, info.indexed ? info.indexBias : 0);
     // gl_FragCoord.y to the fragment shader's convention: see tgsi.js.
     const fsProps = sub.shaders[1].parsed.props;
     const lower = fsProps.FS_COORD_ORIGIN === 'LOWER_LEFT';
@@ -1447,40 +1698,173 @@ export class Renderer {
     this.applyRasterizer(rs, sub);
     this.applyDsa(sub);
     this.applyBlend(sub, fb);
+    if (noFb) gl.enable(gl.RASTERIZER_DISCARD);
 
     // The draw.
     const mode = info.mode; // PIPE_PRIM_* 0-6 are GL's
     const instances = Math.max(1, info.instances);
+    let indices = null;
     if (info.indexed) {
-      const ib = sub.ib;
-      if (!ib || ib.res.dead || !ib.res.data) return;
-      const type = ib.size === 1 ? gl.UNSIGNED_BYTE : ib.size === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
-      const offset = ib.offset + info.start * ib.size;
-      if (offset + info.count * ib.size > ib.res.width) return;
-      if (info.indexBias !== 0) {
-        // WebGL has no base vertex: the indexes with the bias added.
-        const src = new DataView(ib.res.data.buffer, ib.res.data.byteOffset + offset, info.count * ib.size);
-        const out = new Uint32Array(info.count);
-        for (let i = 0; i < info.count; i++) {
-          const v = ib.size === 1 ? src.getUint8(i) : ib.size === 2 ? src.getUint16(i * 2, true) : src.getUint32(i * 4, true);
-          out[i] = Math.max(0, v + info.indexBias);
-        }
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.scratchIndices);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, out, gl.STREAM_DRAW);
-        gl.drawElementsInstanced(mode, info.count, gl.UNSIGNED_INT, 0, instances);
-      } else {
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.glBuffer(ib.res, 'index'));
-        if (offset % ib.size !== 0) return;
-        if (instances > 1) gl.drawElementsInstanced(mode, info.count, type, offset, instances);
-        else gl.drawElements(mode, info.count, type, offset);
-      }
-    } else if (instances > 1) {
-      gl.drawArraysInstanced(mode, info.start, info.count, instances);
-    } else {
-      gl.drawArrays(mode, info.start, info.count);
+      indices = this.indices(sub, info);
+      if (!indices) return;
     }
+    const xfb = this.beginXfb(sub, p, info, instances);
+    const run = (first, count, n) => {
+      if (indices) gl.drawElementsInstanced(mode, count, indices.type, indices.offset + first * indices.size, n);
+      else gl.drawArraysInstanced(mode, info.start + first, count, n);
+    };
+    if (xfb) {
+      run(0, xfb.count, xfb.instances);
+      this.endXfb(sub, xfb);
+      // What didn't fit into the buffers: drawn, not captured.
+      if (xfb.count < info.count && xfb.instances === instances) run(xfb.count, info.count - xfb.count, instances);
+      else if (xfb.instances < instances) run(0, info.count, instances - xfb.instances);
+    } else {
+      run(0, info.count, instances);
+    }
+    if (sub.queries.size) this.countPrimitives(sub, info, instances, xfb);
     gl.bindVertexArray(null);
     this.stats.draws++;
+  }
+
+  // The words of a constant/uniform buffer binding ({ res, offset, length }), at most `max` bytes.
+  bufferWords(cb, max) {
+    const res = cb.res;
+    if (res.dead || !res.data) return new Uint32Array(0);
+    const lo = Math.min(cb.offset, res.width);
+    const n = Math.min(cb.length || res.width, res.width - lo, max) & ~3;
+    const out = new Uint32Array(n >> 2);
+    new Uint8Array(out.buffer).set(res.data.subarray(lo, lo + n));
+    return out;
+  }
+
+  // A uniform buffer for block `u` ({ binding, size }): the guest's buffer where it's aligned and
+  // large enough for the block (WebGL insists), else a copy.
+  bindUbo(ubo, u) {
+    const gl = this.gl;
+    const align = this.uboAlign ??= gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+    if (ubo && !ubo.res.dead && ubo.res.data && ubo.offset % align === 0 && ubo.offset + u.size <= ubo.res.width) {
+      const buffer = this.glBuffer(ubo.res, 'vertex');
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, u.binding, buffer, ubo.offset, Math.max(u.size, Math.min(ubo.length, ubo.res.width - ubo.offset)));
+      return;
+    }
+    const words = ubo ? this.bufferWords(ubo, u.size) : new Uint32Array(0);
+    const bytes = new Uint8Array(u.size);
+    bytes.set(new Uint8Array(words.buffer));
+    let scratch = this.scratchUbos[u.binding];
+    if (!scratch) scratch = this.scratchUbos[u.binding] = gl.createBuffer();
+    gl.bindBuffer(gl.UNIFORM_BUFFER, scratch);
+    gl.bufferData(gl.UNIFORM_BUFFER, bytes, gl.STREAM_DRAW);
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, u.binding, scratch, 0, u.size);
+  }
+
+  // The index buffer for an indexed draw: { type, size, offset } with it bound, or null. WebGL
+  // always restarts primitives at the type's largest index, and has no base vertex: indexes that
+  // need either other than so are rewritten (as 32-bit ones, which have no restart below 2^32 - 1).
+  indices(sub, info) {
+    const gl = this.gl;
+    const ib = sub.ib;
+    if (!ib || ib.res.dead || !ib.res.data) return null;
+    const offset = ib.offset + info.start * ib.size;
+    if (offset + info.count * ib.size > ib.res.width || offset % ib.size !== 0) return null;
+    const max = ib.size === 1 ? 0xff : ib.size === 2 ? 0xffff : 0xffffffff;
+    const data = ib.res.data;
+    const Array_ = ib.size === 1 ? Uint8Array : ib.size === 2 ? Uint16Array : Uint32Array;
+    const src = new Array_(data.buffer, data.byteOffset + offset, info.count);
+    const remap = info.restart && info.restartIndex !== max;
+    const widen = !info.restart && ib.size < 4 && src.includes(max);
+    if (info.indexBias === 0 && !remap && !widen) {
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.glBuffer(ib.res, 'index'));
+      return { type: ib.size === 1 ? gl.UNSIGNED_BYTE : ib.size === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, size: ib.size, offset };
+    }
+    const out = new Uint32Array(info.count);
+    for (let i = 0; i < info.count; i++) {
+      const v = src[i];
+      out[i] = info.restart && v === info.restartIndex ? 0xffffffff : Math.min(0xfffffffe, Math.max(0, v + info.indexBias));
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.scratchIndices);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, out, gl.STREAM_DRAW);
+    return { type: gl.UNSIGNED_INT, size: 4, offset: 0 };
+  }
+
+  // Transform feedback for the draw, begun: { count, instances, prims, bindings } (what's
+  // captured), or null. WebGL captures points, lines and triangles of draws without indexes only
+  // (as OpenGL ES 3.0, so Mesa sends no others while it's on); as much as the targets hold.
+  beginXfb(sub, p, info, instances) {
+    const gl = this.gl;
+    if (!p.xfb || !sub.soFilled) return null;
+    const per = { 0: 1, 1: 2, 4: 3 }[info.mode];
+    if (!per || info.indexed) {
+      this.error(`transform feedback: primitive ${info.mode}${info.indexed ? ' (indexed)' : ''} isn't captured`);
+      return null;
+    }
+    const bindings = [];
+    let fit = Infinity;
+    for (const [j, buffer] of p.xfb.buffers.entries()) {
+      const t = sub.so[buffer];
+      if (!t || t.res.dead || !t.res.data) return null;
+      const stride = p.xfb.strides[j];
+      const start = t.offset + sub.soFilled[buffer];
+      const end = Math.min(t.offset + t.size, t.res.width);
+      if (start % 4 !== 0) return null;
+      const room = Math.max(0, end - start);
+      fit = Math.min(fit, Math.floor(room / stride));
+      bindings.push({ t, buffer, start, room, stride });
+    }
+    const verts = info.count - (info.count % per);
+    let count = verts;
+    let n = instances;
+    if (verts * instances > fit) {
+      if (instances === 1) count = fit - (fit % per);
+      else n = Math.floor(fit / Math.max(1, verts));
+    }
+    if (count === 0 || n === 0) {
+      for (const q of sub.queries) if (q.kind === 8 || q.kind === 12) q.overflow = true;
+      return null;
+    }
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.tfo);
+    for (const [j, b] of bindings.entries()) {
+      gl.bindBufferRange(gl.TRANSFORM_FEEDBACK_BUFFER, j, this.glBuffer(b.t.res, 'xfb'), b.start, b.room & ~3);
+    }
+    // (WebGL: a buffer that's captured into must have no other binding.)
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.beginTransformFeedback(per === 1 ? gl.POINTS : per === 2 ? gl.LINES : gl.TRIANGLES);
+    return { count, instances: n, per, bindings, written: (count / per) * n, overflow: count * n < verts * instances };
+  }
+
+  // Transform feedback ended: what it wrote back into the buffers' copies here (and so to the guest,
+  // whose transfers read those).
+  endXfb(sub, xfb) {
+    const gl = this.gl;
+    gl.endTransformFeedback();
+    for (let j = 0; j < xfb.bindings.length; j++) gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, j, null);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+    const verts = xfb.written * xfb.per;
+    for (const b of xfb.bindings) {
+      const res = b.t.res;
+      const bytes = Math.min(verts * b.stride, b.room);
+      const glb = res.gl.xfb;
+      gl.bindBuffer(gl.COPY_READ_BUFFER, glb.buffer);
+      gl.getBufferSubData(gl.COPY_READ_BUFFER, b.start, res.data, b.start, bytes);
+      gl.bindBuffer(gl.COPY_READ_BUFFER, null);
+      res.stale(b.start, b.start + bytes);
+      glb.lo = Infinity;
+      glb.hi = 0;
+      sub.soFilled[b.buffer] += bytes;
+    }
+    if (xfb.overflow) for (const q of sub.queries) if (q.kind === 8 || q.kind === 12) q.overflow = true;
+    this.stats.xfb = (this.stats.xfb ?? 0) + 1;
+  }
+
+  // Primitives generated and written (transform feedback) for the queries counting them.
+  countPrimitives(sub, info, instances, xfb) {
+    const n = info.count;
+    const prims = [n, n >> 1, n, Math.max(0, n - 1), n - (n % 3), Math.max(0, n - 2), Math.max(0, n - 2)][info.mode] ?? 0;
+    const generated = (info.mode === 4 ? prims / 3 : prims) * instances;
+    for (const q of sub.queries) {
+      if (q.kind === 5) q.count += generated;
+      else if (q.kind === 6 || q.kind === 7) q.count += xfb ? xfb.written : 0;
+    }
   }
 
   applyRasterizer(rs, sub) {
@@ -1549,31 +1933,52 @@ export class Renderer {
   applyBlend(sub, fb) {
     const gl = this.gl;
     const b = sub.blend;
-    const rt = b ? b.rt : 0xf << 27;
-    const mask = (rt >>> 27) & 0xf;
-    gl.colorMask(!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8));
     if (b && (b.s0 >>> 3) & 1) gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     else gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    if (!(rt & 1)) {
-      gl.disable(gl.BLEND);
-      return;
-    }
-    gl.enable(gl.BLEND);
-    // An X format's alpha is 1.
-    const noAlpha = fb.formats[0]?.noAlpha;
-    const factor = (f) => {
-      if (noAlpha) {
-        if (f === 0x04) return gl.ONE;
-        if (f === 0x14) return gl.ZERO;
-      }
-      return BLEND_FACTORS(gl)[f] ?? gl.ONE;
-    };
-    const FUNCS = [gl.FUNC_ADD, gl.FUNC_SUBTRACT, gl.FUNC_REVERSE_SUBTRACT, gl.MIN, gl.MAX];
-    gl.blendEquationSeparate(FUNCS[(rt >>> 1) & 7] ?? gl.FUNC_ADD, FUNCS[(rt >>> 14) & 7] ?? gl.FUNC_ADD);
-    gl.blendFuncSeparate(factor((rt >>> 4) & 0x1f), factor((rt >>> 9) & 0x1f), factor((rt >>> 17) & 0x1f),
-      factor((rt >>> 22) & 0x1f));
+    const rts = b ? b.rt : [0xf << 27];
+    const indexed = this.ext.OES_draw_buffers_indexed;
+    const n = indexed ? Math.max(1, fb.formats.length) : 1;
     const c = sub.blendColor;
     gl.blendColor(c[0], c[1], c[2], c[3]);
+    for (let i = 0; i < n; i++) {
+      const rt = rts[i] ?? rts[0];
+      const fmt = fb.formats[i];
+      const mask = (rt >>> 27) & 0xf;
+      const colourMask = [!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8)];
+      // Integer buffers don't blend; 32-bit float ones only with EXT_float_blend.
+      const on = (rt & 1) && !(fmt && fmt.kind !== 'f') && !(fmt?.float32 && !this.ext.EXT_float_blend);
+      // An X format's alpha is 1.
+      const noAlpha = fmt?.noAlpha;
+      const factor = (f) => {
+        if (noAlpha) {
+          if (f === 0x04) return gl.ONE;
+          if (f === 0x14) return gl.ZERO;
+        }
+        return BLEND_FACTORS(gl)[f] ?? gl.ONE;
+      };
+      const FUNCS = [gl.FUNC_ADD, gl.FUNC_SUBTRACT, gl.FUNC_REVERSE_SUBTRACT, gl.MIN, gl.MAX];
+      const eq = [FUNCS[(rt >>> 1) & 7] ?? gl.FUNC_ADD, FUNCS[(rt >>> 14) & 7] ?? gl.FUNC_ADD];
+      const fn = [factor((rt >>> 4) & 0x1f), factor((rt >>> 9) & 0x1f), factor((rt >>> 17) & 0x1f), factor((rt >>> 22) & 0x1f)];
+      if (indexed) {
+        indexed.colorMaskiOES(i, ...colourMask);
+        if (on) {
+          indexed.enableiOES(gl.BLEND, i);
+          indexed.blendEquationSeparateiOES(i, ...eq);
+          indexed.blendFuncSeparateiOES(i, ...fn);
+        } else {
+          indexed.disableiOES(gl.BLEND, i);
+        }
+      } else {
+        gl.colorMask(...colourMask);
+        if (on) {
+          gl.enable(gl.BLEND);
+          gl.blendEquationSeparate(...eq);
+          gl.blendFuncSeparate(...fn);
+        } else {
+          gl.disable(gl.BLEND);
+        }
+      }
+    }
   }
 
   // Copies.
@@ -1614,7 +2019,8 @@ export class Renderer {
       gl.drawBuffers([colour ? gl.COLOR_ATTACHMENT0 : gl.NONE]);
       if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE &&
         gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
-        gl.blitFramebuffer(sx, sy, sx + sw, sy + sh, dx, dy, dx + dw, dy + dh, bits, linear && colour ? gl.LINEAR : gl.NEAREST);
+        gl.blitFramebuffer(sx, sy, sx + sw, sy + sh, dx, dy, dx + dw, dy + dh, bits,
+          linear && colour && src.fmt.kind === 'f' ? gl.LINEAR : gl.NEAREST);
       }
       this.attach(gl.READ_FRAMEBUFFER, point(src), null, 0, 0);
       this.attach(gl.DRAW_FRAMEBUFFER, point(dst), null, 0, 0);
@@ -1710,6 +2116,58 @@ function convertOut(fmt, rgba, out) {
     for (let i = 0; i < n; i++) for (let c = 0; c < fmt.channels; c++) out[i * fmt.channels + c] = rgba[i * 4 + c];
   } else {
     out.set(rgba);
+  }
+  return out;
+}
+
+// readPixels' 32-bit RGBA (ints or floats; or RGB10A2 as it is) to the resource's layout: into
+// `out` (bytes), which it returns.
+const f32 = new Float32Array(1);
+const f32bits = new Uint32Array(f32.buffer);
+function half(v) {
+  f32[0] = v;
+  const x = f32bits[0];
+  const sign = (x >>> 16) & 0x8000;
+  const e = ((x >>> 23) & 0xff) - 127 + 15;
+  const m = x & 0x7fffff;
+  if (((x >>> 23) & 0xff) === 0xff) return sign | 0x7c00 | (m ? 0x200 : 0);
+  if (e >= 31) return sign | 0x7c00;
+  if (e <= 0) return e < -10 ? sign : sign | ((m | 0x800000) >> (14 - e));
+  return sign | (e << 10) | (m >> 13);
+}
+
+function packChannels(fmt, pixels, out) {
+  if (fmt.read === 'packed') {
+    out.set(new Uint8Array(pixels.buffer, pixels.byteOffset, out.length));
+    return out;
+  }
+  const n = out.length / fmt.bytes;
+  const dv = new DataView(out.buffer, out.byteOffset, out.length);
+  if (Array.isArray(fmt.bits)) {
+    // R10G10B10A2_UINT.
+    for (let i = 0; i < n; i++) {
+      const p = pixels.subarray(i * 4, i * 4 + 4);
+      dv.setUint32(i * 4, ((p[0] & 0x3ff) | ((p[1] & 0x3ff) << 10) | ((p[2] & 0x3ff) << 20) | ((p[3] & 3) << 30)) >>> 0, true);
+    }
+    return out;
+  }
+  const c = fmt.channels;
+  const size = fmt.bits / 8;
+  for (let i = 0; i < n; i++) {
+    for (let k = 0; k < c; k++) {
+      const v = pixels[i * 4 + k];
+      const at = (i * c + k) * size;
+      if (fmt.read === 'f') {
+        if (size === 4) dv.setFloat32(at, v, true);
+        else dv.setUint16(at, half(v), true);
+      } else if (size === 1) {
+        dv.setUint8(at, v & 0xff);
+      } else if (size === 2) {
+        dv.setUint16(at, v & 0xffff, true);
+      } else {
+        dv.setUint32(at, v >>> 0, true);
+      }
+    }
   }
   return out;
 }

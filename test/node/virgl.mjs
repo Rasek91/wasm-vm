@@ -34,6 +34,12 @@ function mockGl() {
     isContextLost: () => false,
     checkFramebufferStatus: () => gl.FRAMEBUFFER_COMPLETE,
     getUniformLocation: (_p, name) => ({ name }),
+    getUniformBlockIndex: () => 0,
+    getActiveUniformBlockParameter: () => 64,
+    getBufferSubData: (target, src, dst, dstOffset, n) => {
+      calls.push(['getBufferSubData', target, src, dstOffset, n]);
+      dst.fill(0x5a, dstOffset, dstOffset + n);
+    },
     readPixels: (x, y, w, h, _f, _t, out) => {
       calls.push(['readPixels', x, y, w, h]);
       out.fill(0x40);
@@ -123,6 +129,44 @@ IMM[0] FLT32 {0x3f800000, 0x00000000, 0x00000000, 0x3f000000}
   2: MOV OUT[1], IMM[0].xyzw
   3: END
 `;
+const VS_INT = `VERT
+DCL IN[0]
+DCL IN[1]
+DCL OUT[0], POSITION
+DCL OUT[1], GENERIC[0]
+DCL CONST[0]
+DCL CONST[1][0..3]
+DCL TEMP[0..1], LOCAL
+DCL ADDR[0]
+IMM[0] UINT32 {1, 2, 3, 4294967295}
+  0: UARL ADDR[0].x, IN[1].xxxx
+  1: MOV TEMP[0], CONST[1][ADDR[0].x+1]
+  2: UADD TEMP[1], -TEMP[0], IMM[0]
+  3: USHR TEMP[1].x, TEMP[1].xxxx, IMM[0].yyyy
+  4: ISLT TEMP[1].y, IN[1].xxxx, IMM[0].zzzz
+  5: UCMP TEMP[1].z, TEMP[1].yyyy, IMM[0].xxxx, IMM[0].wwww
+  6: MOV OUT[1], TEMP[1]
+  7: MOV OUT[0], IN[0]
+  8: END
+`;
+const FS_INT = `FRAG
+DCL IN[0], GENERIC[0], CONSTANT
+DCL OUT[0], COLOR
+DCL OUT[1], COLOR[1]
+DCL SAMP[0]
+DCL SVIEW[0], 2D, UINT
+DCL TEMP[0..2], LOCAL
+IMM[0] UINT32 {0, 7, 0, 0}
+  0: MOV TEMP[0].xy, IN[0].xyyy
+  1: MOV TEMP[0].w, IMM[0].xxxx
+  2: TXF TEMP[1], TEMP[0], SAMP[0], 2D
+  3: TXQ TEMP[2], IMM[0].xxxx, SAMP[0], 2D
+  4: UDIV TEMP[1].x, TEMP[1].xxxx, IMM[0].yyyy
+  5: UMAD TEMP[1].y, TEMP[2].wwww, TEMP[2].xxxx, IN[0].zzzz
+  6: MOV OUT[0], TEMP[1]
+  7: INEG OUT[1], TEMP[2]
+  8: END
+`;
 const FS = `FRAG
 PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1
 DCL IN[0], GENERIC[0], PERSPECTIVE
@@ -164,15 +208,17 @@ const tests = {
   'tgsi: a vertex and fragment shader to GLSL ES 3.00, linked by semantic'() {
     const out = linkTgsi(parseTgsi(VS), parseTgsi(FS), { swizzles: { fs: ['0125'] }, cbufs: 2 });
     assert.match(out.vs, /^#version 300 es/);
-    assert.match(out.vs, /layout\(location = 0\) in vec4 vs_in0;/);
+    assert.match(out.vs, /layout\(location = 0\) in highp vec4 vs_in0;/);
     assert.match(out.vs, /smooth out vec4 v_GENERIC0;/);
-    assert.match(out.vs, /t0 = vs_in0 \* vs_c\[0\] \+ vs_c\[1\];/);
-    assert.match(out.vs, /gl_Position = vec4\(o0\.x, o0\.y \* vs_adj\.x/);
+    // Registers hold bits: read as the instruction's type, written back as bits.
+    assert.match(out.vs, /t0 = floatBitsToUint\(vs_in0 \* uintBitsToFloat\(vs_c\[0\]\) \+ uintBitsToFloat\(vs_c\[1\]\)\);/);
+    assert.match(out.vs, /uniform uvec4 vs_c\[2\];/);
+    assert.match(out.vs, /p = uintBitsToFloat\(o0\);\n  gl_Position = vec4\(p\.x, p\.y \* vs_adj\.x/);
     assert.match(out.fs, /smooth in vec4 v_GENERIC0;/);
     // The sampler view's swizzle (an X format: alpha 1), colour 0 to both colour buffers.
-    assert.match(out.fs, /fs_tex0\(texture\(fs_s0, vec2\(fs_tc\.x, fs_tc\.y\)\)\)/);
-    assert.match(out.fs, /return vec4\(v\.x, v\.y, v\.z, 1\.0\)/);
-    assert.match(out.fs, /fs_out1 = o0;/);
+    assert.match(out.fs, /fs_tex0\(floatBitsToUint\(texture\(fs_s0, vec2\(fs_tc\.x, fs_tc\.y\)\)\)\)/);
+    assert.match(out.fs, /return uvec4\(v\.x, v\.y, v\.z, 1065353216u\)/);
+    assert.match(out.fs, /fs_out1 = uintBitsToFloat\(o0\);/);
     assert.deepEqual(out.samplers, { vs: [], fs: [0] });
     assert.deepEqual(out.inputs, [0]);
   },
@@ -198,7 +244,41 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     assert.match(vs, /vs_c\[clamp\(vs_a0\.x \+ 2, 0, 7\)\]/);
     assert.match(vs, /t_a1\[clamp\(vs_a0\.x \+ 1, 0, 3\)\]/);
     assert.match(vs, /for \(int i0 = 0; i0 < 65536; i0\+\+\)/);
-    assert.match(vs, /uintBitsToFloat\(2143289344u\), uintBitsToFloat\(2147483648u\), 0\.1, uintBitsToFloat\(1u\)/);
+    assert.match(vs, /uvec4\(2143289344u, 2147483648u, 1036831949u, 1u\)/);
+  },
+
+  'tgsi: integers, uniform buffers, integer textures, flat varyings, typed outputs, transform feedback'() {
+    const vs = parseTgsi(VS_INT);
+    const fs = parseTgsi(FS_INT);
+    const out = linkTgsi(vs, fs, { cbufs: 2, cbufTypes: ['u', 'i'], attribTypes: { 1: 'i' },
+      so: { strides: [5, 0, 0, 0], outputs: [{ register: 1, start: 0, count: 4, buffer: 0, offset: 0 },
+        { register: 0, start: 3, count: 1, buffer: 0, offset: 4 }] } });
+    // An integer attribute, a uniform buffer picked by index, UADD's negation an integer one.
+    assert.match(out.vs, /layout\(location = 1\) in highp ivec4 vs_in1;/);
+    assert.match(out.vs, /layout\(std140\) uniform vs_b1 \{ uvec4 vs_u1\[4\]; \};/);
+    assert.match(out.vs, /vs_u1\[clamp\(vs_a0\.x \+ 1, 0, 3\)\]/);
+    assert.match(out.vs, /uvec4\(-ivec4\(t0\)\)/);
+    assert.match(out.vs, /flat out uvec4 v_GENERIC0;/);
+    // Transform feedback: 5 words a vertex, interleaved.
+    assert.deepEqual(out.xfb.varyings.map((v) => [v.name, v.type]), [['xfb_0_0', 'uvec4'], ['xfb_0_1', 'uint']]);
+    assert.equal(out.xfb.mode, 'interleaved');
+    assert.deepEqual(out.xfb.strides, [20]);
+    assert.match(out.vs, /xfb_0_1 = uint\(o0\.w\);/);
+    // A flat input as bits, an unsigned texture fetched, TXQ's levels, the outputs typed.
+    assert.match(out.fs, /flat in uvec4 v_GENERIC0;/);
+    assert.match(out.fs, /uniform highp usampler2D fs_s0;/);
+    assert.match(out.fs, /texelFetch\(fs_s0, fs_tci\.xy, fs_tci\.w\)/);
+    assert.match(out.fs, /fs_lv\[0\]/);
+    assert.match(out.fs, /out highp uvec4 fs_out0;/);
+    assert.match(out.fs, /out highp ivec4 fs_out1;/);
+    assert.match(out.fs, /fs_out1 = ivec4\(o1\);/);
+    assert.match(out.fs, /xx_udiv\(/);
+    assert.deepEqual(out.ubos, { vs: [1], fs: [] });
+    assert.deepEqual(out.levels, { vs: false, fs: true });
+    // Separate buffers of more than 4 words: drawn, not captured.
+    const sep = linkTgsi(vs, fs, { so: { strides: [8, 4, 0, 0], outputs: [{ register: 1, start: 0, count: 4, buffer: 0, offset: 0 },
+      { register: 1, start: 0, count: 4, buffer: 0, offset: 4 }, { register: 0, start: 0, count: 4, buffer: 1, offset: 0 }] } });
+    assert.match(sep.xfb.error, /separate/);
   },
 
   'tgsi: malformed text throws TgsiError only, whatever it is'() {
@@ -210,9 +290,10 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     }
     // Mutations of a good shader: either GLSL or a TgsiError, never another exception or a hang.
     const next = random(7);
-    const src = VS + FS;
-    for (let i = 0; i < 3000; i++) {
-      const chars = [...(next() & 1 ? VS : FS)];
+    const src = VS + FS + VS_INT + FS_INT;
+    const shaders = [VS, FS, VS_INT, FS_INT];
+    for (let i = 0; i < 6000; i++) {
+      const chars = [...shaders[next() % 4]];
       for (let k = 0; k < 1 + (next() % 4); k++) {
         const at = next() % chars.length;
         const kind = next() % 3;
@@ -223,8 +304,10 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
       const mutated = chars.join('');
       try {
         const sh = parseTgsi(mutated);
-        if (sh.processor === 'vs') linkTgsi(sh, parseTgsi(FS));
-        else if (sh.processor === 'fs') linkTgsi(parseTgsi(VS), sh);
+        const so = next() & 1 ? { strides: [next() % 70, 4, 0, 0], outputs: [{ register: next() % 4, start: next() % 4, count: 1,
+          buffer: next() % 2, offset: next() % 70 }] } : undefined;
+        if (sh.processor === 'vs') linkTgsi(sh, parseTgsi(next() & 1 ? FS : FS_INT), { so });
+        else if (sh.processor === 'fs') linkTgsi(parseTgsi(VS_INT), sh, { so, cbufTypes: ['u', 'i'] });
       } catch (e) {
         if (!(e instanceof TgsiError)) throw new Error(`${e.stack}\n--- for ---\n${mutated}`);
       }
@@ -271,8 +354,9 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     const upload = calls.find((c) => c[0] === 'texSubImage2D');
     assert.deepEqual([...upload[9].subarray(0, 4)], [3, 2, 1, 4]);
     assert.ok(calls.some((c) => c[0] === 'clearBufferfv'));
-    const draw = calls.find((c) => c[0] === 'drawArrays');
-    assert.deepEqual(draw.slice(1), [t.gl.TRIANGLES, 0, 3].map((v, i) => (i === 0 ? 4 : v)));
+    const draw = calls.find((c) => c[0] === 'drawArraysInstanced');
+    assert.deepEqual(draw.slice(1), [4, 0, 3, 1]);
+    assert.ok(calls.some((c) => c[0] === 'uniform4uiv' && c[1]?.name === 'vs_c'));
     assert.ok(calls.some((c) => c[0] === 'vertexAttribPointer' && c[1] === 0 && c[2] === 3 && c[5] === 12));
     // Flipped viewport: y from the bottom, vs_adj.x = -1.
     assert.ok(calls.some((c) => c[0] === 'viewport' && c[1] === 0 && c[2] === 0 && c[3] === 4 && c[4] === 2));
@@ -358,6 +442,99 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     assert.equal(t.u32[2], flush);
   },
 
+  'ring: transform feedback, queries, integer clears, uniform buffers, primitive restart'() {
+    const t = setup();
+    withResources(t);
+    // Buffers: 9 captured into (64 bytes), 10 a query's (32), 12 indexes (16), 13 a uniform buffer (64);
+    // 11 an RGBA32UI texture 2x2.
+    t.push(OP.resourceCreate, [9, 0, 64, 0x10, 64, 1, 1, 1, 0, 0, 0]);
+    t.push(OP.resourceCreate, [10, 0, 64, 0x10, 32, 1, 1, 1, 0, 0, 0]);
+    t.push(OP.resourceCreate, [11, 2, 196, 0x2, 2, 2, 1, 1, 0, 0, 0]);
+    t.push(OP.resourceCreate, [12, 0, 64, 0x20, 16, 1, 1, 1, 0, 0, 0]);
+    t.push(OP.resourceCreate, [13, 0, 64, 0x10, 64, 1, 1, 1, 0, 0, 0]);
+    t.push(OP.attachBacking, [10, 1, 0x3000, 0, 32]);
+    t.push(OP.attachBacking, [12, 1, 0x4000, 0, 16]);
+    for (const id of [9, 10, 11, 12, 13]) t.push(OP.ctxAttach, [1, id]);
+    t.ram.set(new Uint8Array(new Uint16Array([0, 1, 2, 7, 3, 4, 5, 0]).buffer), 0x4000);
+    t.push(OP.toHost, [1, 12, 0, 0, 0, 0, 0, 0, 16, 1, 1, 0, 0]);
+    const vsText = new TextEncoder().encode(`${VS}\0`).length;
+    const stream = [
+      // The vertex shader with stream output: OUT[0] (4 words) to buffer 0, 4 words a vertex.
+      ...cmd(1, 4, [10, 0, vsText, 0, 1, 4, 0, 0, 0, 0 | (0 << 8) | (4 << 10) | (0 << 13) | (0 << 16), 0, ...text(VS)]),
+      ...shader(11, 1, FS),
+      ...cmd(31, 0, [10, 0]), ...cmd(31, 0, [11, 1]),
+      ...cmd(1, 5, [12, 0, 0, 0, 30]), ...cmd(2, 5, [12]),
+      ...cmd(6, 0, [12, 0, 8]),
+      ...cmd(1, 8, [13, 7, 2, 0, 0]),
+      ...cmd(5, 0, [1, 0, 13]),
+      ...cmd(1, 10, [20, 9, 0, 64]), // streamout target: resource 9, all of it
+      ...cmd(25, 0, [0, 20]),
+      ...cmd(1, 9, [21, 6, 0, 10]), // query: primitives emitted, into resource 10
+      ...cmd(1, 9, [22, 5, 16, 10]), // primitives generated
+      ...cmd(19, 0, [21]), ...cmd(19, 0, [22]),
+      ...cmd(8, 0, [0, 3, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0]), // 3 points, captured
+      ...cmd(8, 0, [0, 6, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0]), // 6 more: 1 fits (64 bytes)
+      ...cmd(20, 0, [21]), ...cmd(20, 0, [22]),
+      ...cmd(25, 0, [0]),
+      // Uniform buffer 1 of the vertex stage, constant buffer 0 from a buffer.
+      ...cmd(27, 0, [0, 1, 0, 64, 13]),
+      ...cmd(27, 0, [0, 0, 0, 32, 13]),
+      // Indexes with 7 as the restart index: rewritten to WebGL's.
+      ...cmd(11, 0, [12, 2, 0]),
+      ...cmd(8, 0, [0, 7, 4, 1, 1, 0, 0, 1, 7, 0, 5, 0]),
+      // An RGBA32UI colour buffer cleared to integers.
+      ...cmd(1, 8, [14, 11, 196, 0, 0]),
+      ...cmd(5, 0, [1, 0, 14]),
+      ...cmd(7, 0, [4, 1, 2, 0xffffffff, 4, 0, 0, 0]),
+    ];
+    t.push(OP.submit, [1, stream.length * 4, ...stream]);
+    t.run();
+    assert.equal(t.r.stats.errors, 0, JSON.stringify(t.r.stats.lastErrors));
+    const calls = t.gl.calls;
+    assert.ok(calls.some((c) => c[0] === 'transformFeedbackVaryings'));
+    assert.equal(calls.filter((c) => c[0] === 'beginTransformFeedback').length, 2);
+    const reads = calls.filter((c) => c[0] === 'getBufferSubData');
+    assert.deepEqual(reads.map((c) => [c[2], c[4]]), [[0, 48], [48, 16]]);
+    assert.equal(t.r.resources.get(9).data[0], 0x5a);
+    // The queries' results in the guest's memory: done, 8 bytes, 4 points written, 9 generated.
+    const q = new DataView(t.ram.buffer, t.ram.byteOffset + 0x3000, 32);
+    assert.deepEqual([q.getUint32(0, true), q.getUint32(4, true), Number(q.getBigUint64(8, true))], [1, 8, 4]);
+    assert.equal(Number(q.getBigUint64(24, true)), 9);
+    // The rest of the second draw, not captured.
+    assert.ok(calls.some((c) => c[0] === 'drawArraysInstanced' && c[2] === 1 && c[3] === 5));
+    // Indexes: 7 became 0xffffffff, as 32-bit ones.
+    const idx = calls.find((c) => c[0] === 'bufferData' && c[2] instanceof Uint32Array);
+    assert.deepEqual([...idx[2]], [0, 1, 2, 0xffffffff, 3, 4, 5]);
+    assert.ok(calls.some((c) => c[0] === 'drawElementsInstanced' && c[2] === 7 && c[3] === t.gl.UNSIGNED_INT));
+    assert.ok(calls.some((c) => c[0] === 'clearBufferuiv' && c[3][2] === 0xffffffff));
+  },
+
+  'streams: uniform buffers, streamout targets, queries and stream output with bad handles and sizes are refused'() {
+    const t = setup();
+    withResources(t);
+    const bad = [
+      cmd(27, 0, [0, 13, 0, 64, 8]), // uniform buffer 13
+      cmd(27, 0, [0, 1, 0, 64, 7]), // a texture as a uniform buffer
+      cmd(27, 0, [0, 1, 0, 64, 99]), // no resource 99
+      cmd(1, 10, [30, 7, 0, 64]), // a texture as a streamout target
+      cmd(1, 10, [31, 8, 0]), // too short
+      cmd(25, 0, [0, 1, 2, 3, 4, 5]), // 5 targets
+      cmd(25, 0, [0, 999]), // no such target
+      cmd(1, 9, [32, 5, 0, 7]), // a query into a texture
+      cmd(19, 0, [998]), // no such query
+      cmd(1, 4, [33, 0, 8, 0, 65, ...new Array(140).fill(0)]), // 65 stream outputs
+      cmd(1, 4, [34, 0, 8, 0, 1, 4, 0, 0, 0, (3 << 8) | (2 << 10), 0, ...text('VERT')]), // components past w
+      cmd(1, 4, [35, 0, 8, 0, 2, 4, 0, 0, 0]), // stream outputs past the command
+    ];
+    const stream = bad.flat();
+    // A query whose result lands past its buffer: taken, nothing written.
+    const ok = [...cmd(1, 9, [36, 5, 60, 8]), ...cmd(19, 0, [36]), ...cmd(20, 0, [36]), ...cmd(26, 0, [36, 0, 0])];
+    const last = t.push(OP.submit, [1, (stream.length + ok.length) * 4, ...stream, ...ok]);
+    t.run();
+    assert.equal(t.u32[2], last);
+    assert.equal(t.r.stats.errors, bad.length, JSON.stringify(t.r.stats.lastErrors));
+  },
+
   'ring: transfers outside the box, the backing or RAM, and resources of other contexts, are refused'() {
     const t = setup();
     withResources(t);
@@ -409,6 +586,58 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     t.run();
     assert.equal(t.u32[2], last);
     assert.equal(t.u32[1], t.u32[0]);
+  },
+
+  'streams: random uses of uniform buffers, transform feedback, queries, integer clears and restarts'() {
+    const t = setup();
+    withResources(t);
+    t.push(OP.resourceCreate, [9, 0, 64, 0x10, 256, 1, 1, 1, 0, 0, 0]);
+    t.push(OP.resourceCreate, [11, 2, 196, 0x2, 2, 2, 1, 1, 0, 0, 0]);
+    t.push(OP.attachBacking, [9, 1, 0x5000, 0, 256]);
+    t.push(OP.ctxAttach, [1, 9]);
+    t.push(OP.ctxAttach, [1, 11]);
+    const next = random(23);
+    // Mostly plausible values: handles that exist, sizes near the buffers', and garbage.
+    const pick = (...v) => (next() % 4 === 0 ? next() : v[next() % v.length]);
+    const vsLen = new TextEncoder().encode(`${VS_INT}\0`).length;
+    const fsLen = new TextEncoder().encode(`${FS_INT}\0`).length;
+    const setup0 = [
+      ...cmd(1, 4, [10, 0, vsLen, 0, 2, 5, 0, 0, 0, (1 << 0) | (4 << 10), 0, (3 << 8) | (1 << 10) | (4 << 16), 0, ...text(VS_INT)]),
+      ...cmd(1, 4, [11, 1, fsLen, 0, 0, ...text(FS_INT)]),
+      ...cmd(31, 0, [10, 0]), ...cmd(31, 0, [11, 1]),
+      ...cmd(1, 5, [12, 0, 0, 0, 31, 4, 0, 0, 196]), ...cmd(2, 5, [12]),
+      ...cmd(6, 0, [16, 0, 8]),
+      ...cmd(1, 8, [13, 11, 196, 0, 0]), ...cmd(5, 0, [1, 0, 13]),
+    ];
+    t.push(OP.submit, [1, setup0.length * 4, ...setup0]);
+    let last = 0;
+    for (let i = 0; i < 1500; i++) {
+      const words = [];
+      for (let k = 0; k < 1 + (next() % 12); k++) {
+        switch (next() % 10) {
+          case 0: words.push(...cmd(27, 0, [pick(0, 1, 2), pick(0, 1, 12, 13), pick(0, 16, 256, 60), pick(0, 64, 256, 4096), pick(8, 9, 7, 11)])); break;
+          case 1: words.push(...cmd(1, 10, [pick(20, 21, 22), pick(8, 9, 7), pick(0, 4, 3, 250), pick(0, 64, 256, 1 << 30)])); break;
+          case 2: words.push(...cmd(25, 0, [pick(0, 1, 3), ...Array.from({ length: next() % 6 }, () => pick(20, 21, 22, 0))])); break;
+          case 3: words.push(...cmd(1, 9, [pick(30, 31), pick(0, 2, 4, 5, 6, 8, 12, 99), pick(0, 8, 240, 250), pick(8, 9, 7)])); break;
+          case 4: words.push(...cmd(pick(19, 20, 21), 0, [pick(30, 31, 0), 1])); break;
+          case 5: words.push(...cmd(8, 0, [pick(0, 1), pick(1, 3, 7, 1 << 20), pick(0, 1, 4, 5, 6, 9), pick(0, 1), pick(0, 1, 3),
+            pick(0, -1 >>> 0, 5), 0, pick(0, 1), pick(0, 7, 0xffff), 0, 9, 0])); break;
+          case 6: words.push(...cmd(11, 0, [pick(8, 9), pick(1, 2, 4, 3), pick(0, 2, 7)])); break;
+          case 7: words.push(...cmd(7, 0, [pick(4, 12, 7), next(), next(), next(), next(), 0, 0, 0])); break;
+          case 8: words.push(...cmd(3, pick(9, 10), [pick(20, 21, 22, 30, 31)])); break;
+          default: words.push(...cmd(26, 0, [pick(30, 31), pick(0, 1), 0])); break;
+        }
+      }
+      last = t.push(OP.submit, [1, words.length * 4, ...words]);
+      if (i % 300 === 299) t.run(); // (before the ring wraps)
+    }
+    t.run();
+    assert.equal(t.u32[2], last);
+    assert.equal(t.u32[1], t.u32[0]);
+    assert.ok(t.r.stats.draws > 0 && t.r.stats.xfb > 0, JSON.stringify(t.r.stats));
+    if (process.env.VIRGL_FUZZ_STATS) console.log(JSON.stringify(t.r.stats));
+    // What the guest wrote stays in its buffers: RAM outside the backings untouched.
+    assert.ok(t.ram.subarray(0x5100, 0x6000).every((v) => v === 0));
   },
 
   'streams: object and shader limits, shader chunks outside the shader, unknown commands'() {

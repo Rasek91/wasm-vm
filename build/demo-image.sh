@@ -357,7 +357,7 @@ if [ "$DEMO" = desktop ]; then
 Alpine Linux with Weston and Mesa on wasm-vm: an aarch64 VM in your browser tab
 (https://github.com/Rasek91/wasm-vm). Disk writes stay in this browser (OPFS); "Reset disk" starts
 over. With #display=1&gpu=virgl in the URL the guest has 3D: Mesa's virgl driver, drawn with the
-page's WebGL 2 (OpenGL ES 2.0). Then try
+page's WebGL 2 (OpenGL ES 3.0, OpenGL 3.1). Then try
   eglinfo -B -p gbm     the renderer: virgl (wasm-vm WebGL 2)
   kmscube               a spinning cube on the display (Ctrl-C stops it)
   weston-gl.sh          Weston's desktop on the display, with its GL renderer; then, here or in a
