@@ -217,9 +217,15 @@ async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
   vm.onDiskRead((d, offset, len, dst) => disks[d].disk.readNow(offset, len, dst ? new Uint8Array(memory.buffer, dst, len) : null));
   let rounds = 0;
   let result;
-  while ((result = vm.loadDisk(entry ?? '')).status === 'disk_pending') {
-    rounds++;
-    await disks[0].disk.settle();
+  // Each round reads it all again: the caches keep every chunk until it's done (disk.js `hold`).
+  for (const d of disks) d.disk.hold(true);
+  try {
+    while ((result = vm.loadDisk(entry ?? '')).status === 'disk_pending') {
+      rounds++;
+      await disks[0].disk.settle();
+    }
+  } finally {
+    for (const d of disks) d.disk.hold(false);
   }
   if (result.status !== 'ok') throw new Error(`the direct loader: ${result.text || result.status}`);
   const newline = result.text.indexOf('\n');
@@ -296,7 +302,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null, container = null, clockJump = null }) {
+  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes }) {
   thisCpu = cpu;
   if (clockJump) {
     catchUp = { f: new Float64Array(clockJump, 0, 3 + nCpus), made: new Int32Array(clockJump, 8 * (3 + nCpus), 1), nCpus };
@@ -317,7 +323,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // resuming, minus the catch-up, which the counter gets later).
     vm.setRtc(rtc ?? (timeOrigin - (catchUp?.f[1] ?? 0)) / 1000);
     for (const d of image?.disks ?? []) {
-      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay), load: d.pack ? await packLoader(d) : null });
+      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay), load: d.pack ? await packLoader(d) : null,
+        cacheBytes });
       disk.id = d.id;
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, { ordered: check }));
     }
