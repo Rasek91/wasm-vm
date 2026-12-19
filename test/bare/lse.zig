@@ -1,8 +1,9 @@
-//! Bare-metal test of the LSE atomics (built with +lse):
+//! Bare-metal test of the LSE atomics and CRC32 (built with +lse and +crc):
 //! - every atomic memory operation (LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN,
 //!   SWP) in every size and ordering, and CAS, on edge-case values against a software model:
 //!   the old value returned, the new one stored, the bytes around untouched; the ST aliases;
 //!   CASP of W and X pairs; the alignment fault of a misaligned one;
+//! - CRC32B/H/W/X and CRC32CB/H/W/X over a buffer against a table-driven CRC;
 //! - hot loops of each, which the JIT compiles;
 //! - on every vCPU at once (GICD_TYPER tells how many): LDADD in each size, STADD, a CAS loop,
 //!   CASP loops on W and X pairs, LDSET/LDCLR of a bit each, LDEOR, LDUMAX, and a SWP spinlock
@@ -228,6 +229,89 @@ fn misaligned() void {
     check(0x4001, word(0) == pattern and word(1) == pattern and word(2) == pattern);
 }
 
+// CRC32.
+
+fn crcTable(comptime poly: u32) [256]u32 {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u32 = undefined;
+    for (0..256) |i| {
+        var c: u32 = @intCast(i);
+        for (0..8) |_| c = if (c & 1 != 0) c >> 1 ^ poly else c >> 1;
+        t[i] = c;
+    }
+    return t;
+}
+
+const table = crcTable(0xedb8_8320);
+const table_c = crcTable(0x82f6_3b78);
+
+fn softCrc(t: *const [256]u32, crc: u32, bytes: []const u8) u32 {
+    var c = crc;
+    for (bytes) |b| c = t[(c ^ b) & 0xff] ^ c >> 8;
+    return c;
+}
+
+fn crcInsn(comptime insn: []const u8, comptime r: []const u8, crc: u32, v: u64) u32 {
+    return @truncate(asm volatile (insn ++ " %[c:w], %[c0:w], %[v:" ++ r ++ "]"
+        : [c] "=r" (-> u64),
+        : [c0] "r" (crc),
+          [v] "r" (v),
+    ));
+}
+
+/// The CRC of `bytes` with the instructions: 8 bytes at a time, then 4, 2, 1.
+fn hardCrc(comptime c: bool, crc: u32, bytes: []const u8) u32 {
+    const p = if (c) "crc32c" else "crc32";
+    var r = crc;
+    var at: usize = 0;
+    while (at + 8 <= bytes.len) : (at += 8) r = crcInsn(p ++ "x", "x", r, std.mem.readInt(u64, bytes[at..][0..8], .little));
+    if (at + 4 <= bytes.len) {
+        r = crcInsn(p ++ "w", "w", r, std.mem.readInt(u32, bytes[at..][0..4], .little));
+        at += 4;
+    }
+    if (at + 2 <= bytes.len) {
+        r = crcInsn(p ++ "h", "w", r, std.mem.readInt(u16, bytes[at..][0..2], .little));
+        at += 2;
+    }
+    if (at < bytes.len) r = crcInsn(p ++ "b", "w", r, bytes[at]);
+    return r;
+}
+
+var buffer: [4096]u8 = undefined;
+
+fn crcs() void {
+    var x: u64 = 0x1234_5678;
+    for (&buffer) |*b| {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        b.* = @truncate(x >> 56);
+    }
+    // "123456789": CRC-32 0xcbf43926 and CRC-32C 0xe3069283 with the inversions around.
+    check(0x5000, ~hardCrc(false, 0xffff_ffff, "123456789") == 0xcbf4_3926);
+    check(0x5001, ~hardCrc(true, 0xffff_ffff, "123456789") == 0xe306_9283);
+    // Every start and length mod 8, and the bits above the operand size, which don't count.
+    for (0..8) |start| {
+        for (0..17) |len| {
+            const s = buffer[start..][0 .. 100 + len];
+            check(0x5010, hardCrc(false, 0xffff_ffff, s) == softCrc(&table, 0xffff_ffff, s));
+            check(0x5011, hardCrc(true, 0xffff_ffff, s) == softCrc(&table_c, 0xffff_ffff, s));
+        }
+    }
+    check(0x5020, crcInsn("crc32b", "w", 0x1234_5678, 0xffff_ff42) == softCrc(&table, 0x1234_5678, &.{0x42}));
+    check(0x5021, crcInsn("crc32ch", "w", 0x1234_5678, 0xffff_4241) == softCrc(&table_c, 0x1234_5678, &.{ 0x41, 0x42 }));
+    // A hot loop over the buffer (the JIT compiles it).
+    var crc: u32 = 0xffff_ffff;
+    var crc_c: u32 = 0xffff_ffff;
+    var soft: u32 = 0xffff_ffff;
+    var soft_c: u32 = 0xffff_ffff;
+    for (0..16) |_| {
+        crc = hardCrc(false, crc, &buffer);
+        crc_c = hardCrc(true, crc_c, &buffer);
+        soft = softCrc(&table, soft, &buffer);
+        soft_c = softCrc(&table_c, soft_c, &buffer);
+    }
+    check(0x5030, crc == soft and crc_c == soft_c);
+}
+
 fn hotLoops() void {
     var counter: u64 align(8) = 0;
     for (0..20_000) |_| _ = amo("ldaddal", "x", &counter, 3);
@@ -391,6 +475,7 @@ export fn main(x0: u64) void {
     memoryOps();
     compareAndSwap();
     misaligned();
+    crcs();
     hotLoops();
     smp(if (x0 != 0) x0 else default_rounds);
     rt.print(if (failures == 0) "lse ok\n" else "\n");

@@ -1679,6 +1679,7 @@ test {
     _ = @import("boot/btrfs.zig");
     _ = @import("cpu/exclusive.zig");
     _ = @import("cpu/atomic.zig");
+    _ = @import("cpu/crc32.zig");
     _ = @import("dev/gic.zig");
     _ = @import("dev/psci.zig");
     _ = @import("dev/timer.zig");

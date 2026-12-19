@@ -1932,7 +1932,7 @@ test "spin.elf: atomics and a ticket lock on 1, 2 and 4 vCPUs" {
     }
 }
 
-test "lse.elf: the LSE atomics, alone and on 1, 2 and 4 vCPUs" {
+test "lse.elf: the LSE atomics and CRC32, alone and on 1, 2 and 4 vCPUs" {
     for ([_]u32{ 1, 2, 4 }) |n| {
         const t = try runSmp(@embedFile("lse.elf"), n, 3);
         defer t.destroy(std.testing.allocator);

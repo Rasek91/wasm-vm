@@ -98,6 +98,9 @@ pub const AtomicOp = enum(u4) {
 pub const Atomic = struct { addr: Ref, v: Ref, size: Size, op: AtomicOp, insn: u8 };
 /// CAS: the `size` bytes at `addr` become `v` if they are `expected`, atomically.
 pub const Cas = struct { addr: Ref, expected: Ref, v: Ref, size: Size, insn: u8 };
+/// CRC32B/H/W/X (CRC32CB/H/W/X if `c`): the CRC `a` (32 bits) updated with the low `size`
+/// bytes of `b`.
+pub const Crc = struct { a: Ref, b: Ref, size: Size, c: bool };
 /// A load or store of SIMD&FP register `reg` (cpu/state.zig `State.v`): `bytes` is 1, 2, 4, 8
 /// or 16. Loads clear the rest of the register.
 pub const VMem = struct { addr: Ref, reg: u8, bytes: u8, insn: u8 };
@@ -172,6 +175,7 @@ pub const Op = union(enum) {
     /// (a full barrier; a write access even if it doesn't store). Its value is the old memory
     /// value, zero-extended.
     cas: Cas,
+    crc32: Crc,
     vload: VMem,
     vstore: VMem,
     simd: Simd,
@@ -353,6 +357,10 @@ pub const Builder = struct {
 
     pub fn cas(b: *Builder, addr: Ref, expected: Ref, v: Ref, size: Size) Ref {
         return b.emit(.{ .cas = .{ .addr = addr, .expected = expected, .v = v, .size = size, .insn = b.insnIndex() } });
+    }
+
+    pub fn crc32(b: *Builder, a: Ref, v: Ref, size: Size, c: bool) Ref {
+        return b.emit(.{ .crc32 = .{ .a = a, .b = v, .size = size, .c = c } });
     }
 
     pub fn vload(b: *Builder, addr: Ref, reg: u8, bytes: u8) void {
