@@ -996,6 +996,15 @@ export reads the overlay. A page closed or crashing during it leaves the disk an
 (chunks are copied and flushed before an index points to them, and a moved chunk's old copy stays
 until every index is rewritten).
 
+The disk supports discard and write zeroes (virtio-blk `VIRTIO_BLK_F_DISCARD` and
+`VIRTIO_BLK_F_WRITE_ZEROES`), so `fstrim -v /`, a filesystem mounted with `-o discard`, or
+`blkdiscard` give the room of deleted files back: a discarded or zeroed range reads as zeros from
+then on, and the overlay chunks it covers whole hold no data any more (chunks it covers in part get
+zeros written). The chunks left free are reused, and the overlay is compacted three seconds after
+the last discard. A snapshot keeps the chunks it points to. Chrome's `navigator.storage.estimate()`
+counts the smaller file only once the page is reloaded (it keeps counting the room the open file
+had); the file in OPFS is smaller at once.
+
 The disk's chunks are fetched as the guest reads them, so a network outage no longer turns into
 I/O errors in the guest. A fetch that fails because the network is gone (the browser offline, a
 broken connection, a server error: 408, 425, 429, 500, 502, 503 or 504) is tried again after

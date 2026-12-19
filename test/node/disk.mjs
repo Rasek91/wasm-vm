@@ -1,5 +1,6 @@
 // The disk overlay (web/disk.js Overlay, Disk) against a store in memory: reads, writes, flushes,
 // copy on write after a snapshot's freeze, going back to a frozen index, and reopening the store.
+// Discard and write zeroes: chunks dropped or marked zero, their slots free after a flush.
 // A network outage (retry.js): the reads wait it out, in check mode with the same completions as
 // without it, a 404 or a wrong hash is an I/O error at once, the browser offline doesn't count.
 // And DiskHost's check mode (`ordered`): completions in the order the requests were taken, each
@@ -360,6 +361,83 @@ const tests = {
     const again = disk(store);
     assert.deepEqual([...(await read(again, 10, 3))], [7, 2, 3]);
     assert.throws(() => d.overlay.adopt(new Uint32Array(N).fill(1000)), /fit/);
+  },
+
+  async 'discard: chunks covered whole hold no data, partly covered ones get zeros, a flush frees their slots'() {
+    const store = new MemoryStore();
+    const d = disk(store);
+    const o = d.overlay;
+    // Chunks 1-6 written (5 is a zero chunk in the image), then chunks 2-5 and parts of 1 and 6
+    // made zeros.
+    await write(d, CHUNK, new Uint8Array(6 * CHUNK).fill(0x77));
+    assert.equal(o.stats().chunks, 6);
+    const f = fetches;
+    assert.equal(await d.zeroes(2 * CHUNK - 512, 4 * CHUNK + 1024), null);
+    assert.equal(fetches, f, 'nothing fetched');
+    assert.deepEqual([...(await read(d, 2 * CHUNK - 513, 2))], [0x77, 0]);
+    assert.ok((await read(d, 2 * CHUNK, 4 * CHUNK)).every((b) => b === 0));
+    assert.deepEqual([...(await read(d, 6 * CHUNK + 511, 2))], [0, 0x77]);
+    // 2, 3, 4 marked zero over the image, 5 gone (the image has zeros there).
+    assert.deepEqual([o.has(5), o.zero(2), o.zero(4), o.stats().zero, o.stats().chunks], [false, true, true, 3, 2]);
+    assert.equal(o.counters.cleared, 4);
+    // Their slots wait for the flush (the index on disk could still point to them), then the
+    // next writes reuse them.
+    const slots = o.nSlots;
+    await write(d, 0, new Uint8Array(CHUNK).fill(1));
+    assert.equal(o.nSlots, slots + 1);
+    d.flush();
+    assert.equal(o.usage().free, 4);
+    await write(d, 7 * CHUNK, new Uint8Array(CHUNK).fill(2));
+    assert.equal(o.nSlots, slots + 1);
+    // A part of a zero chunk written: the rest stays zeros.
+    await write(d, 3 * CHUNK + 10, Uint8Array.of(5));
+    assert.deepEqual([...(await read(d, 3 * CHUNK + 9, 3))], [0, 5, 0]);
+    // A partial discard of an image chunk not in the overlay: fetched, copied, zeroed in part.
+    const d2 = disk(new MemoryStore());
+    await d2.zeroes(512, 512);
+    assert.deepEqual([...(await read(d2, 511, 3))], [1, 0, 0]);
+    assert.deepEqual([...(await read(d2, 1023, 2))], [0, 1]);
+    // Reopened: the same disk; compacted: the data file holds only the chunks in use.
+    const again = disk(store);
+    assert.ok((await read(again, 4 * CHUNK, 2 * CHUNK - 512)).every((b) => b === 0));
+    assert.deepEqual([...(await read(again, 3 * CHUNK + 9, 3))], [0, 5, 0]);
+    assert.deepEqual([...(await read(again, 6 * CHUNK + 511, 2))], [0, 0x77]);
+    await again.overlay.compact(async () => []);
+    assert.equal(store.size('data'), 5 * CHUNK); // chunks 0, 1, 3, 6, 7
+    assert.equal(again.overlay.usage().free, 0);
+    assert.deepEqual([...(await read(again, 7 * CHUNK, 1))], [2]);
+  },
+
+  async 'discard after a freeze: the snapshot keeps its chunks, adopt brings them back'() {
+    const store = new MemoryStore();
+    const d = disk(store);
+    await write(d, 0, new Uint8Array(2 * CHUNK).fill(9));
+    const frozen = d.overlay.freeze();
+    await d.zeroes(0, 2 * CHUNK);
+    assert.ok((await read(d, 0, 2 * CHUNK)).every((b) => b === 0));
+    d.flush();
+    assert.equal(d.overlay.usage().free, 0, 'the snapshot\'s slots stay');
+    const live = d.overlay.slots.slice();
+    d.overlay.adopt(frozen);
+    assert.ok((await read(d, 0, 2 * CHUNK)).every((b) => b === 9));
+    d.overlay.adopt(live); // an index with ZERO entries fits
+    assert.ok((await read(d, 0, 2 * CHUNK)).every((b) => b === 0));
+    d.overlay.done(frozen);
+    d.overlay.unpin([frozen, live]);
+    assert.equal(d.overlay.usage().free, 0);
+    d.overlay.unpin([live]);
+    assert.equal(d.overlay.usage().free, 2);
+  },
+
+  async 'ordered: a discard and a write zeroes complete in order with the reads around them'() {
+    const engine = new FakeEngine();
+    const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, { ordered: true });
+    const c = await boundaries(host, engine, [[[1, 0, CHUNK, 0, new Uint8Array(CHUNK).fill(3)], [11, 0, CHUNK, 0x1000], [0, 0, 512, 0x2000],
+      [13, 2 * CHUNK + 512, 512, 0x3000], [0, 2 * CHUNK + 512, 512, 0x4000], [0, 2 * CHUNK + 1024, 512, 0x5000]]]);
+    assert.deepEqual(c.map((x) => [x.id, x.status]), [[1, 0], [2, 0], [3, 0], [4, 0], [5, 0], [6, 0]]);
+    assert.deepEqual(c[2].data, [0, 0, 0, 0]);
+    assert.deepEqual(c[4].data, [0, 0, 0, 0]);
+    assert.deepEqual(c[5].data, [3, 3, 3, 3]);
   },
 
   async 'ordered: a read after a write sees it, though the write\'s chunk arrives last'() {

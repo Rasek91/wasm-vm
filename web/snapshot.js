@@ -49,6 +49,7 @@ const POOL_MAX = 8; // pool workers at most
 const POOL_START_MS = 20_000;
 const STALL_MS = 60_000; // a block taking this long: the pool is stuck
 const INDEX_HEADER = 64; // disk.js Overlay's index header
+const ZERO = 0xffffffff; // disk.js ZERO: an index entry for a chunk of zeros in no slot
 const HEADER = 64; // vm/snapshot.zig Header: the part read here
 const HEADER_MAX = 512; // ... and its most
 
@@ -581,7 +582,9 @@ export async function chunksInto(read, size, layout, o, what) {
   await pack();
   const slots = new Uint32Array(o.nChunks);
   for await (const { index, bytes } of P.readChunks(read, size, layout, o.chunkSize, o.nChunks, what)) {
-    slots[index] = o.append(await P.inflate(bytes, o.chunkSize, `${what} chunk ${index}`));
+    const chunk = await P.inflate(bytes, o.chunkSize, `${what} chunk ${index}`);
+    // All zeros (a chunk the guest discarded, disk.js ZERO): in no slot.
+    slots[index] = chunk.every((b) => b === 0) ? ZERO : o.append(chunk);
   }
   o.seal();
   return slots;
@@ -595,7 +598,7 @@ export async function encodeOverlay(o, slots) {
   for (const [index, slot] of slots.entries()) {
     if (slot === 0) continue;
     const bytes = new Uint8Array(o.chunkSize);
-    o.store.read('data', (slot - 1) * o.chunkSize, bytes);
+    if (slot !== ZERO) o.store.read('data', (slot - 1) * o.chunkSize, bytes);
     const packed = await P.deflate(bytes);
     pieces.push(P.chunkHead(index, packed.length), packed);
   }
@@ -777,7 +780,8 @@ async function exportNow(meta, sink) {
       await out.write(P.chunksHead(chunkSize));
       await inOrder(used.length, async (j) => {
         const index = used[j];
-        return { index, packed: await deflaters.deflate(await read((slots[index] - 1) * chunkSize, chunkSize)) };
+        const bytes = slots[index] === ZERO ? new Uint8Array(chunkSize) : await read((slots[index] - 1) * chunkSize, chunkSize);
+        return { index, packed: await deflaters.deflate(bytes) };
       }, async ({ index, packed }) => {
         await out.write(P.chunkHead(index, packed.length));
         await out.write(packed);

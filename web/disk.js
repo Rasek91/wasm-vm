@@ -12,6 +12,10 @@
 // until it gets through (retry.js): the guest's request waits meanwhile, it doesn't get an I/O
 // error. A 404, or a chunk whose hash isn't its name, is an I/O error at once.
 //
+// A discard or write zeroes (`zeroes`) makes its range read as zeros: the chunks it covers whole
+// hold no data from then on (the overlay drops them, or marks them zero where the image's chunk
+// isn't), the ones it covers in part get zeros written like a write's.
+//
 // Reads look at the overlay first, then the cache, then fetch. A write puts the whole chunk into the
 // overlay first (fetching it unless the write covers it all), so the overlay holds whole chunks.
 //
@@ -31,7 +35,8 @@ const DEFAULT_CACHE_BYTES = 64 << 20;
 
 // The overlay: the disk's written chunks in a store of two files, 'index' and 'data'. The data file
 // holds chunk-sized slots (slot k at k * chunkSize); the index is a 64-byte header and then, for
-// every chunk of the disk, its slot + 1 (0: not written, a Uint32 each, little-endian).
+// every chunk of the disk, its slot + 1 (0: not written; ZERO: all zeros, in no slot; a Uint32 each,
+// little-endian). An index from before ZERO existed has none: it opens as it is.
 //   header: 'wvm-ovl1', version (u32), chunk size, chunks, slots (the data file's), frozen (every
 //   slot a snapshot points to is below it), then 16 random bytes naming this overlay (a reset makes
 //   a new one, which the snapshots of the old one don't fit).
@@ -56,12 +61,16 @@ const DEFAULT_CACHE_BYTES = 64 << 20;
 //     an index part rewritten, part not, points to the same bytes either way;
 //   - the data file is cut only after that, and only after the last slot any index points to.
 //
+// A chunk made zeros (`clear`) leaves its slot at once; the slot stays pinned until the next flush
+// (the index on disk could point to it until then), then it's free like any other.
+//
 // A store: { read(file, at, dst) -> bytes read, write(file, at, src), size(file), truncate(file,
 // size), flush(), close(), persistent }. MemoryStore below; opfs.js SyncFiles for OPFS (worker.js
 // opens it).
 const INDEX_MAGIC = 'wvm-ovl1';
 const INDEX_VERSION = 1;
 const INDEX_HEADER = 64;
+export const ZERO = 0xffffffff; // an index entry: the chunk is all zeros, in no slot
 const MOVE_MS = 4; // compact: copies in steps of about this long, each flushed (the guest waits
 const MOVE_CHUNKS = 16; // meanwhile), and of at most this many chunks
 
@@ -72,7 +81,8 @@ export class Overlay {
     this.nSlots = 0;
     this.frozen = 0;
     this.instance = '';
-    this.counters = { slotWrites: 0, copies: 0, flushes: 0, reused: 0 };
+    this.counters = { slotWrites: 0, copies: 0, flushes: 0, reused: 0, cleared: 0 };
+    this.released = []; // slots `clear` took chunks out of since the last flush (pinned until it)
     // Per slot: pinned (1), and the chunk the live index has in it (-1: none). Free: neither.
     this.pinned = new Uint8Array(0);
     this.owner = new Int32Array(0);
@@ -92,10 +102,10 @@ export class Overlay {
       this.instance = hex(header.subarray(28, 44));
       store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
       // The slots are written before the index points to them: a slot past nSlots can't be in it.
-      if (this.slots.some((s) => s > this.nSlots)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
+      if (this.slots.some((s) => s > this.nSlots && s !== ZERO)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
       this.grow(this.nSlots);
       this.pinned.fill(1, 0, this.frozen);
-      this.slots.forEach((s, i) => s !== 0 && (this.owner[s - 1] = i));
+      this.slots.forEach((s, i) => inSlot(s) && (this.owner[s - 1] = i));
       this.reopened = true;
     } else {
       this.instance = hex(crypto.getRandomValues(new Uint8Array(16)));
@@ -142,11 +152,17 @@ export class Overlay {
   // Whether chunk `i` is here and its slot can be written in place.
   writable(i) {
     const s = this.slots[i];
-    return s !== 0 && this.pinned[s - 1] === 0;
+    return inSlot(s) && this.pinned[s - 1] === 0;
+  }
+
+  // Whether chunk `i` is here as zeros (ZERO).
+  zero(i) {
+    return this.slots[i] === ZERO;
   }
 
   // Copies [at, at + dst.length) of chunk `i` (which is here) into `dst`.
   read(i, at, dst) {
+    if (this.slots[i] === ZERO) return dst.fill(0);
     const n = this.store.read('data', (this.slots[i] - 1) * this.chunkSize + at, dst);
     // Past the end of the data file (a slot given out for a write that covers it): zeros.
     if (n < dst.length) dst.fill(0, n);
@@ -185,7 +201,7 @@ export class Overlay {
     const slot = this.take();
     if (bytes) this.store.write('data', slot * this.chunkSize, bytes);
     const old = this.slots[i];
-    if (old !== 0) {
+    if (inSlot(old)) {
       this.counters.copies++;
       this.owner[old - 1] = -1;
       this.freed(old - 1); // (pinned, so not free: that's why the chunk wasn't writable)
@@ -196,15 +212,41 @@ export class Overlay {
     this.writeIndex(i);
   }
 
+  // Chunk `i` all zeros, in no slot: not here at all if the image's chunk is zeros too
+  // (`imageZero`), else ZERO. Returns whether that took it out of a slot (which is free after the
+  // next flush).
+  clear(i, imageZero) {
+    const old = this.slots[i];
+    const now = imageZero ? 0 : ZERO;
+    if (old === now) return false;
+    this.slots[i] = now;
+    this.writeIndex(i);
+    if (!inSlot(old)) return false;
+    const s = old - 1;
+    this.owner[s] = -1;
+    if (this.pinned[s] === 0) {
+      this.pinned[s] = 1;
+      this.released.push(s);
+    }
+    this.counters.cleared++;
+    return true;
+  }
+
   flush() {
     this.counters.flushes++;
     this.store.flush();
+    // No index on disk points to the slots `clear` took chunks out of any more.
+    for (const s of this.released.splice(0)) {
+      if (this.owner[s] >= 0) continue;
+      this.pinned[s] = 0;
+      this.freed(s);
+    }
   }
 
   // Pins the slots index `slots` points to.
   pin(slots) {
     for (const s of slots) {
-      if (s === 0) continue;
+      if (!inSlot(s)) continue;
       this.pinned[s - 1] = 1;
       if (s > this.frozen) this.frozen = s;
     }
@@ -245,11 +287,11 @@ export class Overlay {
   // index had stay pinned too, until `refresh` (which flushes first) frees them: given out now, the
   // index on disk could still point to them.
   adopt(slots) {
-    if (slots.length !== this.nChunks || slots.some((s) => s > this.nSlots)) throw new Error('the snapshot\'s disk index doesn\'t fit the disk overlay');
+    if (!this.fits(slots)) throw new Error('the snapshot\'s disk index doesn\'t fit the disk overlay');
     const old = this.slots.slice();
-    for (const s of old) if (s !== 0) this.owner[s - 1] = -1;
+    for (const s of old) if (inSlot(s)) this.owner[s - 1] = -1;
     this.slots.set(slots);
-    this.slots.forEach((s, i) => s !== 0 && (this.owner[s - 1] = i));
+    this.slots.forEach((s, i) => inSlot(s) && (this.owner[s - 1] = i));
     this.pin(old);
     this.pin(slots);
     this.writeIndex();
@@ -258,19 +300,25 @@ export class Overlay {
   // Pins exactly the slots that `refs` (indexes: Uint32Arrays) and the snapshots being taken point
   // to; the others not in the live index are free, once the store is flushed (so no index on disk
   // points to them any more).
+  // Whether index `slots` fits this overlay.
+  fits(slots) {
+    return slots.length === this.nChunks && !slots.some((s) => s > this.nSlots && s !== ZERO);
+  }
+
   unpin(refs) {
     const t = performance.now();
     const pinned = new Uint8Array(this.pinned.length);
     let frozen = 0;
     for (const slots of [...refs, ...this.holds]) {
-      if (slots.length !== this.nChunks || slots.some((s) => s > this.nSlots)) throw new Error('a snapshot\'s disk index doesn\'t fit the disk overlay');
+      if (!this.fits(slots)) throw new Error('a snapshot\'s disk index doesn\'t fit the disk overlay');
       for (const s of slots) {
-        if (s === 0) continue;
+        if (!inSlot(s)) continue;
         pinned[s - 1] = 1;
         if (s > frozen) frozen = s;
       }
     }
     this.flush();
+    this.released = [];
     this.pinned = pinned;
     this.frozen = frozen;
     this.writeIndex();
@@ -368,7 +416,7 @@ export class Overlay {
           const out = slots.slice();
           let any = false;
           out.forEach((s, i) => {
-            const h = s !== 0 ? to.get(s - 1) : undefined;
+            const h = inSlot(s) ? to.get(s - 1) : undefined;
             if (h === undefined) return;
             out[i] = h + 1;
             any = true;
@@ -446,8 +494,12 @@ export class Overlay {
 
   stats() {
     let chunks = 0;
-    for (const s of this.slots) if (s !== 0) chunks++;
-    return { chunks, slots: this.nSlots, frozen: this.frozen, persistent: this.store.persistent, ...this.counters, compaction: { ...this.compaction } };
+    let zero = 0;
+    for (const s of this.slots) {
+      if (s === ZERO) zero++;
+      else if (s !== 0) chunks++;
+    }
+    return { chunks, zero, slots: this.nSlots, frozen: this.frozen, persistent: this.store.persistent, ...this.counters, compaction: { ...this.compaction } };
   }
 
   // The slots: { live (the live index's), pinned (snapshots'), used (either), free }.
@@ -461,6 +513,11 @@ export class Overlay {
     }
     return u;
   }
+}
+
+// Whether index entry `s` points to a slot.
+export function inSlot(s) {
+  return s !== 0 && s !== ZERO;
 }
 
 function hex(bytes) {
@@ -790,6 +847,35 @@ export class Disk {
     }
   }
 
+  // The guest's DISCARD and WRITE ZEROES: [pos, pos + total) reads as zeros from now on. The chunks
+  // it covers whole hold no data (Overlay.clear); zeros are written into the others where they
+  // don't read as zeros yet. Returns null when done, or a Promise (a chunk had to be fetched).
+  zeroes(pos, total) {
+    const c = this.counters;
+    c.zeroes = (c.zeroes ?? 0) + 1;
+    c.zeroedBytes = (c.zeroedBytes ?? 0) + total;
+    if (total === 0) return null;
+    const { first, last } = this.span(pos, total);
+    const writes = [];
+    for (let i = first; i <= last; i++) {
+      const start = i * this.chunkSize;
+      if (this.covered(i, pos, total)) {
+        if (this.overlay.clear(i, this.chunks[i] === null)) this.onClear?.();
+        const cached = this.cache.get(i);
+        if (cached && this.chunks[i] !== null) {
+          this.cache.delete(i);
+          this.cached -= cached.length;
+        }
+      } else if (!this.overlay.zero(i) && !(this.chunks[i] === null && !this.overlay.has(i))) {
+        const from = Math.max(pos, start);
+        const end = Math.min(pos + total, start + this.chunkSize);
+        writes.push(this.write(from, [this.zero.subarray(0, end - from)]));
+      }
+    }
+    const pending = writes.filter((w) => w);
+    return pending.length > 0 ? Promise.all(pending) : null;
+  }
+
   // The guest's FLUSH: the writes so far made durable.
   flush() {
     this.counters.flushes++;
@@ -805,6 +891,8 @@ export class Disk {
 const T_IN = 0;
 const T_OUT = 1;
 const T_FLUSH = 4;
+const T_DISCARD = 11;
+const T_WRITE_ZEROES = 13;
 const S_OK = 0;
 const S_IOERR = 1;
 
@@ -865,10 +953,11 @@ export class DiskHost {
   }
 
   // Carries out request `r`: null when it's done, else a promise.
-  exec({ kind, pos, pieces }) {
+  exec({ kind, pos, len, pieces }) {
     if (kind === T_IN) return this.disk.read(pos, pieces);
     if (kind === T_OUT) return this.disk.write(pos, pieces);
     if (kind === T_FLUSH) return this.disk.flush();
+    if (kind === T_DISCARD || kind === T_WRITE_ZEROES) return this.disk.zeroes(pos, len);
     throw new Error(`request type ${kind}`);
   }
 
@@ -894,7 +983,7 @@ export class DiskHost {
   // Ordered: fetches what the batch needs, then carries its requests out and completes them in
   // order (at once if every chunk is here and no earlier batch is still out).
   runBatch(batch) {
-    const fetches = batch.flatMap((r) => (r.kind === T_IN || r.kind === T_OUT ? this.disk.prefetch(r.pos, r.len, r.kind === T_OUT) : []));
+    const fetches = batch.flatMap((r) => (r.kind === T_FLUSH ? [] : this.disk.prefetch(r.pos, r.len, r.kind !== T_IN)));
     const first = this.inFlight === 0 && fetches.length === 0;
     this.inFlight += batch.length;
     if (first) {
