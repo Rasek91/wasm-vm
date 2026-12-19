@@ -1055,7 +1055,10 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
 - The egress policy keeps the server from being an open proxy: by default every public address is
   allowed, while private, loopback, link-local, CGNAT, multicast and other non-public ranges (IPv4
   and IPv6, also when a hostname resolves to them) and port 25 are blocked. `--allow`, `--deny`
-  and `--allow-only` change that, `--origin https://<owner>.github.io` accepts only that page,
+  and `--allow-only` change that (with `--allow-only`, `--allow port:` rules alone allow only those
+  ports, to any public address: `--allow port:80 --allow port:443 --allow-only` is the web only;
+  with CIDRs or hostnames too, both have to match), `--origin https://<owner>.github.io` accepts
+  only that page,
   and `--max-conns`, `--max-streams` and `--rate` limit the use (`wasm-vm wisp` lists them all).
 - `GET /healthz` answers 200 without a token: the platform's health check.
 - IPv6: the guests get it only if the server can connect over IPv6 (above). Docker's default
@@ -1093,6 +1096,80 @@ On a platform (each builds the image from this repository's `build/Dockerfile.wi
   `build/Dockerfile.wisp`), port 8080 (HTTP, path `/`), a secret `WISP_TOKEN` given to the service
   as the environment variable `WISP_TOKEN`, and an HTTP health check on `/healthz`. URL:
   `wss://<app>-<org>.koyeb.app/`.
+
+### The network on a Raspberry Pi
+`deploy/pi/` runs `wasm-vm wisp` as a service on a Raspberry Pi at home (a Pi 3 or later, with a
+64-bit kernel; a 32-bit userland is fine, the binary is static) or on any systemd Linux on arm64 or
+amd64, and makes the Pi a Tailscale exit node. No container engine: `deploy/pi/setup.sh` takes the
+static binary out of `ghcr.io/rasek91/wasm-vm/wisp` with the registry's HTTP API.
+
+By hand, once:
+1. Flash Raspberry Pi OS Lite with Raspberry Pi Imager, with ssh on (a key, no password) and the
+   Wi-Fi or Ethernet set. Pi 3s and later boot a 64-bit kernel by default (`uname -m` says
+   `aarch64`).
+2. `ssh pi@<pi-lan-ip>`; `sudo apt update && sudo apt full-upgrade`.
+3. Tailscale (optional, for the exit node): `curl -fsSL https://tailscale.com/install.sh | sh`, then
+   `sudo tailscale up` and log in.
+4. Copy `deploy/pi/` to the Pi and run `sudo ./setup.sh` (again after a change: it keeps the token
+   and the options file). `--origin <page>` (repeatable) names the pages that may use the server
+   (default: `https://rasek91.github.io`, `http://localhost:8080` and `http://127.0.0.1:8080`; a fork's
+   owner names their own), `--port` the port (8080), `--image` a tag or digest to follow,
+   `--no-exit-node` leaves Tailscale alone; `./setup.sh --help` lists the rest.
+5. The exit node: approve it in Tailscale's admin console (Machines > the Pi > Edit route
+   settings > Use as exit node). Until then it is only advertised.
+6. The router: forward TCP 8080 (the server) to the Pi for the networks whose browsers use it,
+   and UDP 41641 (Tailscale's port) for direct connections to it. Only within your own networks:
+   the server needs no port open to the internet (see the https note below).
+
+What `setup.sh` installs:
+- `/usr/local/lib/wasm-vm-wisp/wasm-vm`, out of the image for the machine's platform, every
+  manifest and blob checked against its sha256 digest; the previous one stays as `wasm-vm.prev`.
+  `/var/lib/wasm-vm-wisp/installed.json` says which digest is installed.
+- `/etc/wasm-vm-wisp/token`: a new random token (64 hex digits), root's only, never printed. The
+  page's link needs it: `sudo cat /etc/wasm-vm-wisp/token`. The service gets a copy from systemd
+  (`LoadCredential`), so the server itself can't read the file.
+- `/etc/wasm-vm-wisp/wisp.env`: the image to follow (`WISP_IMAGE`) and the server's options
+  (`WISP_ARGS`): the pages (`--origin`), at most 16 browsers at once (`--max-conns`), 128 streams
+  each, 8 MiB/s each way per browser (`--rate`), no SMTP (`--deny port:25`), and web, DNS and ssh
+  only (`--allow port:22 --allow port:53 --allow port:80 --allow port:443 --allow-only`). Private,
+  loopback, link-local and CGNAT addresses stay refused, so the guests reach neither the LAN, the
+  router, the Pi itself nor the tailnet. After a change: `sudo systemctl restart wasm-vm-wisp`.
+- `wasm-vm-wisp.service`: `Restart=always`, a user of its own made up at each start
+  (`DynamicUser`), no capabilities, `NoNewPrivileges`, a read-only system (`ProtectSystem=strict`),
+  no home directories, private `/tmp` and `/dev`, no kernel or cgroup settings, at most 256 MB.
+  Its seccomp settings (`SystemCallFilter`, `RestrictAddressFamilies`) cover only the
+  architectures systemd was built for: under a 32-bit userland (armhf systemd) they don't apply to
+  the aarch64 binary; under a 64-bit one they do.
+- `wasm-vm-wisp-health.timer`: every minute, `/healthz`; three misses in a row restart the service.
+- `wasm-vm-wisp-update.timer`: daily, `wasm-vm-wisp-update` resolves `WISP_IMAGE` (a tag moves to
+  its newest digest; `...@sha256:<digest>` stays put), installs a newer binary, restarts the
+  service and puts the old one back if `/healthz` doesn't answer within 30 s.
+  `sudo wasm-vm-wisp-update --check` tells whether there is a newer one, `--image <ref> --save`
+  switches to another tag or digest, `--binary <file>` installs one you built
+  (`zig build cli -Dtarget=aarch64-linux-musl`; the timer then leaves it alone until `--force`),
+  `--rollback` goes back to the previous one.
+- With Tailscale logged in: IP forwarding, `tailscale set --advertise-exit-node`, and
+  `wasm-vm-exit-node-guard.service`, which drops what the exit node's clients send to private,
+  link-local and CGNAT addresses beyond the tailnet (Tailscale would forward it into the LAN).
+  Funnel, Tailscale SSH and the tailnet's other settings stay as they are.
+- Logs go to the journal; cap it so the SD card isn't worn out (`SystemMaxUse=64M` in
+  `/etc/systemd/journald.conf.d/`). The token is never logged.
+
+The page reaches the server at `ws://<pi-lan-ip>:8080/`:
+- From a page on `http://localhost` or `http://127.0.0.1` (`wasm-vm serve`):
+  `http://127.0.0.1:8080/#wisp=ws://<pi-lan-ip>:8080/&token=<token>`. Chrome's local network access
+  checks (formerly Private Network Access) don't get in the way: they ask only when a page goes to
+  a more private address than its own, and the loopback page is already the most private.
+- From an https page (the site on Pages): it can't open `ws://` to a LAN address (mixed content).
+  Its way to the Pi is the page's Tailscale backend with the Pi as the exit node. Devices in the
+  tailnet can also get `wss://` from the Pi without opening anything to the internet:
+  `sudo tailscale serve --bg --https=443 http://127.0.0.1:8080` gives
+  `wss://<pi>.<tailnet>.ts.net/` (HTTPS within the tailnet only, with the tailnet's HTTPS
+  certificates turned on in the admin console's DNS page; `tailscale serve reset` undoes it).
+  Tailscale Funnel would put the same on the internet; `deploy/pi/` doesn't turn it on.
+- Older binaries (before `--allow-only` took port rules alone) refuse every stream with the
+  options above: follow `main`, or remove the `--allow port:` rules and `--allow-only` before
+  pinning an older digest.
 
 ## Licences
 - wasm-vm: Apache License 2.0 (`LICENSE`).

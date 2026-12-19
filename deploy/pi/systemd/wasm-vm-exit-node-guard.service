@@ -1,0 +1,17 @@
+# Keeps the traffic of the tailnet's exit node clients out of the local network (see
+# /usr/local/sbin/wasm-vm-exit-node-guard). Up before the network and Tailscale.
+[Unit]
+Description=Tailscale exit node: no forwarding into the local network
+DefaultDependencies=no
+Before=network-pre.target tailscaled.service
+Wants=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/wasm-vm-exit-node-guard add
+ExecStop=/usr/local/sbin/wasm-vm-exit-node-guard remove
+
+[Install]
+WantedBy=multi-user.target

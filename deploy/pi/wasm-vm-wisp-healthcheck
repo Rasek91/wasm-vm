@@ -1,0 +1,17 @@
+#!/bin/sh
+# wasm-vm-wisp-healthcheck: restarts the Wisp server when its /healthz doesn't answer
+# (wasm-vm-wisp-health.timer runs it every minute). systemd's Restart=always already restarts it
+# when it exits; this catches a server that runs but no longer serves.
+set -u
+port=$(sed -n 's/^WISP_PORT=//p' /etc/wasm-vm-wisp/wisp.env 2>/dev/null | tr -d '"')
+url="http://127.0.0.1:${port:-8080}/healthz"
+systemctl is-enabled --quiet wasm-vm-wisp.service || exit 0
+# Not while it is (re)starting.
+state=$(systemctl show -p ActiveState --value wasm-vm-wisp.service)
+[ "$state" = active ] || { echo "wasm-vm-wisp.service is $state: not checked"; exit 0; }
+for try in 1 2 3; do
+  curl -fsS -o /dev/null --max-time 5 "$url" && exit 0
+  sleep 5
+done
+echo "$url didn't answer 3 times: restarting wasm-vm-wisp.service"
+systemctl restart wasm-vm-wisp.service
