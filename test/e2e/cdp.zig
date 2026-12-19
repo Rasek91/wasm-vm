@@ -1,6 +1,7 @@
 //! A tiny Chrome DevTools Protocol client: one WebSocket (src/websocket/client.zig) to the
 //! browser's endpoint, commands sent one at a time and answered in order, pages driven through
-//! flattened target sessions. Events are skipped.
+//! flattened target sessions. Events are skipped, but for the page's question before it is left
+//! (beforeunload, while a machine runs), which is answered "leave" (with Page.enable on).
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,6 +15,8 @@ pub const Cdp = struct {
     ws: websocket.client.Client,
     prng: std.Random.DefaultPrng,
     next_id: u32 = 1,
+    /// The beforeunload questions answered "leave".
+    leaves: u32 = 0,
     /// The `error.message` of the last command that failed.
     last_error: [256]u8 = undefined,
     last_error_len: usize = 0,
@@ -68,7 +71,10 @@ pub const Cdp = struct {
             const message = try c.ws.read();
             const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, message.data, .{});
             if (value != .object) return error.BadAnswer;
-            const answer_id = value.object.get("id") orelse continue; // an event
+            const answer_id = value.object.get("id") orelse {
+                try c.event(arena, value);
+                continue;
+            };
             if (answer_id != .integer or answer_id.integer != id) continue;
             if (value.object.get("error")) |e| {
                 const text = if (e == .object) if (e.object.get("message")) |m| (if (m == .string) m.string else "?") else "?" else "?";
@@ -78,6 +84,25 @@ pub const Cdp = struct {
             }
             return value.object.get("result") orelse .null;
         }
+    }
+
+    /// Answers a page's beforeunload question with "leave": navigations and reloads wait for it
+    /// (the answer's own reply is skipped like an event's).
+    fn event(c: *Cdp, arena: std.mem.Allocator, value: std.json.Value) !void {
+        const method = getString(value, "method") orelse return;
+        if (!std.mem.eql(u8, method, "Page.javascriptDialogOpening")) return;
+        const params = value.object.get("params") orelse return;
+        const kind = getString(params, "type") orelse return;
+        if (!std.mem.eql(u8, kind, "beforeunload")) return;
+        const id = c.next_id;
+        c.next_id += 1;
+        try c.ws.write(.text, try std.json.Stringify.valueAlloc(arena, .{
+            .id = id,
+            .method = "Page.handleJavaScriptDialog",
+            .params = .{ .accept = true },
+            .sessionId = getString(value, "sessionId"),
+        }, .{ .emit_null_optional_fields = false }));
+        c.leaves += 1;
     }
 
     pub fn lastError(c: *const Cdp) []const u8 {

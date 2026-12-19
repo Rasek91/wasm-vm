@@ -341,6 +341,9 @@ pub fn contentType(path: []const u8) []const u8 {
         .{ ".wasm", "application/wasm" },
         .{ ".json", "application/json" },
         .{ ".md", "text/markdown; charset=utf-8" },
+        .{ ".webmanifest", "application/manifest+json" },
+        .{ ".svg", "image/svg+xml" },
+        .{ ".png", "image/png" },
     };
     const ext = std.fs.path.extension(path);
     for (types) |t| if (std.ascii.eqlIgnoreCase(ext, t[0])) return t[1];
@@ -421,6 +424,9 @@ test contentType {
     try std.testing.expectEqualStrings("text/javascript; charset=utf-8", contentType("vendor/xterm.mjs"));
     try std.testing.expectEqualStrings("text/css; charset=utf-8", contentType("vendor/xterm.css"));
     try std.testing.expectEqualStrings("application/json", contentType("vm.json"));
+    try std.testing.expectEqualStrings("application/manifest+json", contentType("manifest.webmanifest"));
+    try std.testing.expectEqualStrings("image/svg+xml", contentType("icon.svg"));
+    try std.testing.expectEqualStrings("image/png", contentType("icon-192.png"));
     try std.testing.expectEqualStrings("application/octet-stream", contentType("bare.elf"));
     try std.testing.expectEqualStrings("application/octet-stream", contentType("README"));
 }

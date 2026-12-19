@@ -150,7 +150,15 @@
 // Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
 // their disks, layers and writes; all the disk writes and snapshots; what no image uses) with the
 // browser's estimate, and removes pulled images, their layers only, or what no image uses
-// (window.vmStorage.list(), .remove(hex, { layersOnly }), .removeUnused(), .estimate()).
+// (window.vmStorage.list(), .remove(hex, { layersOnly }), .removeUnused(), .estimate()). It also
+// says whether the browser keeps that storage for good (navigator.storage.persist(), asked for at
+// the start: window.vmStorage.persisted(), .persist() asks again).
+//
+// Not losing the machine: leaving the page while it runs (closing the tab, reloading, another
+// URL) asks first; "Fullscreen" locks the keyboard where the browser can, so Esc and Ctrl-W reach
+// the guest (window.vmFullscreen); manifest.webmanifest makes the page an installable app, and
+// the page links a version of it that starts this page's URL; a tab whose disk writes are kept in
+// memory only (another tab has the disk) shows a badge for as long as it runs.
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
@@ -200,6 +208,23 @@ const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
+
+// Leaving the page while the machine runs (closing the tab or the window, reloading, typing
+// another URL, Ctrl-W outside fullscreen) asks first: its RAM goes with the page (the disks'
+// writes and the snapshots stay). Browsers ask only once the page had a click or a key, in words
+// of their own. The page's own navigations (Resume, Import, Replay log) don't ask; "Reset disk"
+// asks a question of its own.
+let leaving = false;
+addEventListener('beforeunload', (e) => {
+  if (leaving || workers.length === 0) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
+function leaveFor(url) {
+  leaving = true;
+  if (url === null) location.reload();
+  else location.assign(url);
+}
 // The network's end in the page: net.js WispSocket, fetchnet.js FetchNet, or tailnet.js TailNet.
 let wisp = null;
 // The network's state for the status line and window.vmLive (set by main).
@@ -256,6 +281,83 @@ document.getElementById('actions').addEventListener('click', () => openMenu(fals
 document.addEventListener('click', (e) => !bar.contains(e.target) && openMenu(false));
 statusLine.onclick = () => statusLine.classList.toggle('full');
 new ResizeObserver(() => document.documentElement.style.setProperty('--bar-h', `${bar.offsetHeight}px`)).observe(bar);
+
+// The badge that stays (index.html): this tab's disk writes are kept in memory only, gone with the
+// page (another tab of the image has its disks, or ?overlay=0). A tap says why in the status line.
+const badge = document.getElementById('badge');
+function notSaved(why, remedy) {
+  badge.hidden = false;
+  badge.title = `${why}: they're gone when this tab closes. ${remedy}`;
+  badge.onclick = () => status(badge.title, true, 15_000);
+  window.vmNotSaved = why;
+}
+
+// "Fullscreen" (in the bar, in the menu on phones): the page on the whole screen, with the keyboard
+// locked where the browser can (navigator.keyboard.lock: Chrome and Edge on computers), so that
+// Esc, Ctrl-W, Ctrl-T, Ctrl-N... go to the guest and not to the browser (holding Esc leaves
+// fullscreen). Hidden where a page can't go fullscreen (an iPhone: there the app added to the Home
+// Screen has no browser bar, manifest.webmanifest). window.vmFullscreen for the tests.
+const fullscreenButton = document.getElementById('fullscreen');
+const fullscreenElement = () => document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
+window.vmFullscreen = { on: false, keyboardLock: null };
+if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
+  fullscreenButton.hidden = false;
+  fullscreenButton.onclick = async () => {
+    const root = document.documentElement;
+    try {
+      if (fullscreenElement()) await (document.exitFullscreen ?? document.webkitExitFullscreen).call(document);
+      else await (root.requestFullscreen ?? root.webkitRequestFullscreen).call(root, { navigationUI: 'hide' });
+    } catch (e) {
+      status(`fullscreen: ${e.message}`, true, 5000);
+    }
+  };
+  const fullscreenChanged = async () => {
+    const on = fullscreenElement() !== null;
+    fullscreenButton.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
+    window.vmFullscreen = { on, keyboardLock: null };
+    if (!on) {
+      navigator.keyboard?.unlock?.();
+      return;
+    }
+    if (navigator.keyboard?.lock) {
+      try {
+        await navigator.keyboard.lock();
+        window.vmFullscreen.keyboardLock = 'locked';
+      } catch (e) {
+        window.vmFullscreen.keyboardLock = `${e.name}: ${e.message}`;
+      }
+    } else {
+      window.vmFullscreen.keyboardLock = 'unsupported';
+    }
+    status(window.vmFullscreen.keyboardLock === 'locked' ? 'fullscreen: Esc and keys like Ctrl-W go to the guest; hold Esc to leave' :
+      'fullscreen: Esc leaves it (this browser keeps Esc and Ctrl-W for itself)', false, 5000);
+    // Typing goes on where it was (not on a touch screen: the on-screen keyboard would open).
+    if (!matchMedia('(pointer: coarse)').matches) (document.getElementById('display').hidden ? term : document.getElementById('screen')).focus();
+  };
+  document.addEventListener('fullscreenchange', fullscreenChanged);
+  document.addEventListener('webkitfullscreenchange', fullscreenChanged);
+}
+
+// Persistent storage, asked for at the start: without it the browser may delete the disks' writes
+// and the snapshots when it runs short of space, and Safari does after 7 days without a visit.
+// Chrome decides by itself (it grants it to a site installed as an app or bookmarked, or used a
+// lot), Firefox asks. The Storage dialog says which, and asks again.
+const persistence = { state: 'asking', error: null };
+async function askPersist() {
+  try {
+    if (!navigator.storage?.persist) {
+      persistence.state = 'unsupported';
+    } else {
+      persistence.state = (await navigator.storage.persisted()) || (await navigator.storage.persist()) ? 'granted' : 'denied';
+    }
+  } catch (e) {
+    persistence.state = 'error';
+    persistence.error = e.message;
+  }
+  console.info(`storage: persistent ${persistence.state}${persistence.error ? ` (${persistence.error})` : ''}`);
+  return { ...persistence };
+}
+let persisted = askPersist();
 
 // The extra keys (touch screens, index.html): Esc, Tab, arrows and a few characters, typed into the
 // terminal as if from its keyboard; Ctrl and Alt apply to the next key, from the row or the
@@ -564,6 +666,7 @@ async function main() {
     diskIds.push(id);
     d.id = id;
   }
+  if (diskIds.length > 0 && !overlay && !check) notSaved('?overlay=0: the disk\'s writes are kept in memory only', 'Without ?overlay=0 they\'re kept.');
   const hashParams = new URLSearchParams(location.hash.slice(1));
   if (hashParams.has('reset')) {
     status('discarding the disk overlays and snapshots of this image');
@@ -589,7 +692,7 @@ async function main() {
     return `${location.pathname}?${search}${location.hash}`;
   };
   const importAndResume = (blob, name) =>
-    importFile(blob, name).then((m) => location.assign(resumeHere(m.id)), (e) => status(`import: ${e.message}`, true));
+    importFile(blob, name).then((m) => leaveFor(resumeHere(m.id)), (e) => status(`import: ${e.message}`, true));
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => {
     e.preventDefault();
@@ -618,6 +721,7 @@ async function main() {
     search.set('resume', m.id);
     history.replaceState(null, '', `${location.pathname}?${search}${location.hash}`);
   }
+  linkManifest(imageUrl ?? (oci ? `#oci=${oci.ref}` : null));
   let snapshot = null; // the meta.json of the snapshot to resume
   if (resume) {
     // Check mode resumes the snapshots taken in check mode, and only those.
@@ -923,7 +1027,7 @@ async function main() {
       row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}${m.check ? ' check' : ''}`;
       const go = document.createElement('button');
       go.textContent = 'Resume';
-      go.onclick = () => location.assign(resumeUrl(m.id, m.check));
+      go.onclick = () => leaveFor(resumeUrl(m.id, m.check));
       const out = document.createElement('button');
       out.textContent = 'Export';
       out.title = 'Save it as one file, to import into another browser';
@@ -1062,6 +1166,7 @@ async function main() {
         warnings.push(data.message);
         console.warn(data.message);
         status(data.message, true);
+        if (data.memoryOnly) notSaved(data.message, 'Another tab of this image may have its disk: close it and reload this one to keep the writes.');
         break;
       case 'paused':
         snapshots.paused?.(data.cpu);
@@ -1200,11 +1305,44 @@ async function main() {
   spawn(0);
 }
 
+// The page's web app manifest, for this page's URL: installed (Install app, Add to Home Screen) it
+// starts the same image with the same devices, not the default demo. manifest.webmanifest has the
+// rest (standalone, the icons); this one replaces it as a data: URL. One-shot parts of the URL stay
+// out (?import=, ?replay=, ?resume=<id>, #reset), and so does a Tailscale auth key (the app's page
+// shows Tailscale's login link instead). `what`: the image, for the app's name.
+async function linkManifest(what) {
+  const link = document.querySelector('link[rel="manifest"]');
+  // The parts of a query or fragment, as written, without those `drop` names.
+  const keep = (text, drop) => text.split('&').filter((p) => p && !drop(p.split('=')[0], p)).join('&');
+  const search = keep(location.search.slice(1), (k, p) => ['import', 'replay'].includes(k) || (k === 'resume' && p !== 'resume=1'));
+  const hash = keep(location.hash.slice(1), (k) => ['reset', 'auth', 'authkey'].includes(k));
+  if (!link || (!search && !hash)) return;
+  try {
+    const manifestUrl = new URL(link.getAttribute('href'), location.href);
+    const manifest = await (await fetch(manifestUrl)).json();
+    const absolute = (url) => new URL(url, manifestUrl).href;
+    const start = `${location.pathname}${search ? `?${search}` : ''}`;
+    Object.assign(manifest, {
+      id: absolute(start),
+      start_url: absolute(`${start}${hash ? `#${hash}` : ''}`),
+      scope: absolute(manifest.scope ?? './'),
+      icons: manifest.icons.map((icon) => ({ ...icon, src: absolute(icon.src) })),
+    });
+    if (what) {
+      manifest.name = `${manifest.name} ${what}`;
+      manifest.short_name = `${manifest.short_name} ${what.replace(/\/?vm\.json$|\/$/, '').split('/').pop()}`.slice(0, 24);
+    }
+    link.href = `data:application/manifest+json,${encodeURIComponent(JSON.stringify(manifest))}`;
+  } catch (e) {
+    console.warn(`manifest: ${e.message}`);
+  }
+}
+
 // "Storage": what the page keeps in OPFS (the pulled OCI images, their blobs, the disks' writes and
 // the snapshots) with the browser's estimate, and removing pulled images (the next visit pulls
 // again). window.vmStorage for the tests.
 window.vmStorage = { list: ociStorage, remove: removeOciImage, removeUnused: removeOciUnused,
-  estimate: () => navigator.storage.estimate() };
+  estimate: () => navigator.storage.estimate(), persisted: () => persisted, persist: () => (persisted = askPersist()) };
 const storagePanel = document.getElementById('storage');
 async function showStorage() {
   const s = await ociStorage().catch((e) => ({ error: e.message }));
@@ -1236,6 +1374,25 @@ async function showStorage() {
     return b;
   };
   line(`${mb(s.usage)} MB used of the ${mb(s.quota)} MB the browser allows this page`);
+  // Whether the browser keeps it for good, and a button that asks again.
+  const p = await persisted;
+  if (p.state === 'granted') {
+    line('persistent storage: yes, the browser keeps it until you remove it');
+  } else if (p.state === 'unsupported') {
+    line('persistent storage: this browser can\'t say; it may delete it when space runs short');
+  } else {
+    const ask = document.createElement('button');
+    ask.textContent = 'Ask again';
+    ask.title = 'Ask the browser to keep this page\'s storage for good';
+    ask.onclick = async () => {
+      ask.disabled = true;
+      const again = await (persisted = askPersist());
+      status(`storage: persistent storage: ${again.state === 'granted' ? 'yes' : 'no'}`, false, 5000);
+      showStorage();
+    };
+    line(`persistent storage: no${p.error ? ` (${p.error})` : ''}, the browser may delete it when space runs short (Safari: after 7 ` +
+      'days without a visit); Chrome keeps it for a site installed as an app or bookmarked ').append(ask);
+  }
   const table = document.createElement('table');
   if (s.images.length === 0) line('no pulled OCI images (#oci=)');
   for (const i of s.images) {
@@ -1283,21 +1440,22 @@ async function replayFile(file) {
     search.delete('import');
     if (log.resumed) search.set('resume', log.resumed);
     else search.delete('resume');
-    location.assign(`${location.pathname}?${search}${location.hash}`);
+    leaveFor(`${location.pathname}?${search}${location.hash}`);
   } catch (e) {
     status(`replay log ${file.name}: ${e instanceof SyntaxError ? 'not JSON' : e.message}`, true, 30_000);
   }
 }
 
-// "Reset disk": the page again with #reset (and without ?resume=).
+// "Reset disk": the page again with #reset (and without ?resume=), once confirmed.
 document.getElementById('reset').onclick = () => {
+  if (!confirm('Discard this image\'s disk writes and snapshots, and start over?')) return;
   const search = new URLSearchParams(location.search);
   search.delete('resume');
   const hash = new URLSearchParams(location.hash.slice(1));
   hash.delete('reset');
   const rest = hash.toString();
   history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}#${rest ? `${rest}&` : ''}reset`);
-  location.reload();
+  leaveFor(null);
 };
 
 main().catch((e) => {
