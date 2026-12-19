@@ -417,7 +417,7 @@ fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc:
         .at_s1e1r, .at_s1e1w, .at_s1e0r, .at_s1e0w => {
             const write = op == .at_s1e1w or op == .at_s1e0w;
             const el: u1 = if (op == .at_s1e0r or op == .at_s1e0w) 0 else 1;
-            s.set(.par_el1, mmu.at(&m.bus, s, cpu.tlb, arg, write, el));
+            s.set(.par_el1, m.translateAt(cpu, arg, write, el));
             return null;
         },
         .maintenance_el1, .maintenance_uci => return null,

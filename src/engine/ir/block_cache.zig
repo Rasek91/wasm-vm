@@ -230,9 +230,11 @@ pub const BlockCache = struct {
     link_asid_epochs: [256]u32,
     /// EL1 has links to lower half VAs (TLB maintenance of user VAs can reach them).
     link_low: bool,
-    /// EL0 has links of global translations in the lower half (TLB maintenance of one ASID's
-    /// VAs reaches them too).
-    link_global0: bool,
+    /// The vCPU may have used translations of global pages in the lower half since everything
+    /// was dropped: vm/machine.zig `translate` sets it before one is used. TLB maintenance by
+    /// VA with an ASID removes those under any ASID, so it can't keep the links of other
+    /// ASIDs then (a link depends on every page of its region, global or not).
+    low_global: bool,
     /// The current epoch of each class of jump cache entries (non-global lower half, non-global
     /// upper half, global lower half, global upper half: `jumpClass`) by VA page bucket.
     epochs: [4][epoch_buckets + 1]u32,
@@ -284,6 +286,7 @@ pub const BlockCache = struct {
         c.mask_epoch = 1;
         c.resetLinks();
         c.setLinkAsid(0);
+        c.low_global = false;
         c.n_blocks = 0;
         c.n_ops = 0;
         c.n_regions = 0;
@@ -545,11 +548,14 @@ pub const BlockCache = struct {
         // EL1's links are global: by ASID doesn't reach them, by VA only in their half. EL0's
         // of one ASID go alone, unless global ones could go too.
         switch (what) {
-            .all => c.dropLinks(.{ true, true }),
+            .all => {
+                c.dropLinks(.{ true, true });
+                c.low_global = false;
+            },
             .asid => |asid| c.dropAsidLinks(asid),
             .va => |x| {
                 const upper = x.va >> 55 & 1 != 0;
-                const one_asid = x.asid != null and !upper and !c.link_global0;
+                const one_asid = x.asid != null and !upper and !c.low_global;
                 if (one_asid) c.dropAsidLinks(x.asid.?);
                 c.dropLinks(.{ !one_asid, upper or c.link_low });
             },
@@ -695,7 +701,6 @@ pub const BlockCache = struct {
         const el = ctx & 1;
         if (el == 1 and !global) return;
         if (el == 1 and va >> 55 & 1 == 0) c.link_low = true;
-        if (el == 0 and global and va >> 55 & 1 == 0) c.link_global0 = true;
         c.links.table[linkSlot(va, ctx)] = .{
             .va = va,
             .tag = c.links.keys[el] | ctx,
@@ -718,7 +723,6 @@ pub const BlockCache = struct {
     fn dropLinks(c: *BlockCache, els: [2]bool) void {
         if (els[0]) {
             c.link_epochs[0] += 1;
-            c.link_global0 = false;
         }
         if (els[1]) {
             c.link_epochs[1] += 1;
@@ -745,7 +749,6 @@ pub const BlockCache = struct {
         c.link_asid_epochs = @splat(0);
         c.links.keys[1] = 1 << 32;
         c.link_low = false;
-        c.link_global0 = false;
     }
 
     fn filterSlot(ppage: u64) usize {
@@ -1051,16 +1054,23 @@ test "links: by VA and context under the key of their EL; what drops them" {
     c.flushJumps(.{ .asid = 0x101 });
     c.setLinkAsid(1);
     try std.testing.expectEqual(null, c.findLink(user_va, 0));
-    // Unless EL0 has links of global translations in the lower half: TLBI by VA reaches them.
+    // Unless the vCPU has used translations of global pages in the lower half: TLBI by VA
+    // reaches them under any ASID, and a link may depend on one even if not all of its pages
+    // are global (it was filled with `global` false: a region over global and non-global
+    // pages).
     c.setLinkAsid(1);
-    c.fillLink(0x50_0000, 0, true, user, 3, 1, 0, 1);
     fillUser(c, user);
+    c.low_global = true;
     c.flushJumps(.{ .asid = 2 });
-    try std.testing.expect(c.findLink(0x50_0000, 0) != null);
-    c.flushJumps(.{ .va = .{ .va = user_va, .asid = 2 } });
-    try std.testing.expectEqual(null, c.findLink(0x50_0000, 0));
+    try std.testing.expect(c.findLink(user_va, 0) != null);
+    c.flushJumps(.{ .va = .{ .va = 0x50_0000, .asid = 2 } });
     try std.testing.expectEqual(null, c.findLink(user_va, 0));
-    try std.testing.expect(!c.link_global0);
+    // TLBI of everything drops those translations too.
+    c.flushJumps(.all);
+    try std.testing.expect(!c.low_global);
+    fillUser(c, user);
+    c.flushJumps(.{ .va = .{ .va = 0x50_0000, .asid = 2 } });
+    try std.testing.expect(c.findLink(user_va, 0) != null);
 
     // Once EL1 has a link to a lower half VA (an identity mapping), a TLBI of a user VA drops
     // EL1's links too, until they are dropped.

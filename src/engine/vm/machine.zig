@@ -795,6 +795,8 @@ pub const Machine = struct {
         const code: u32 = if (stop == .poweroff) 1 else 2;
         _ = @cmpxchgStrong(u32, &m.halted, 0, code, .seq_cst, .seq_cst);
         for (m.cpus[0..m.n_cpus]) |*c| c.kick(smp.event_halt, true);
+        // A TLB broadcast waits no more.
+        m.flush_bell.ring();
     }
 
     /// Handles what other vCPUs asked of this one: invalidations, and the machine's halt.
@@ -924,9 +926,10 @@ pub const Machine = struct {
         waiting: *u32,
         tickets: *const [smp.max_cpus]u32,
 
-        /// Whether the wait is over (drops the vCPUs that have caught up), or the vCPU has
-        /// work of its own to do.
+        /// Whether the wait is over (drops the vCPUs that have caught up; all if the machine
+        /// halted, whose vCPUs may never answer), or the vCPU has work of its own to do.
         fn ready(w: FlushWait) bool {
+            if (w.m.haltStop() != null) w.waiting.* = 0;
             const mine = w.m.mailbox(w.cpu.state);
             if (mine.flushPending()) return true;
             var rest = w.waiting.*;
@@ -983,17 +986,19 @@ pub const Machine = struct {
         if (new != old) @atomicStore(u32, &mb.space, new, .seq_cst);
     }
 
-    /// Translates `va` for the vCPU (mmu.zig `translate`). Before a translation of a global page
-    /// in the lower half is used, the vCPU publishes that it may have one (`flushAll`), and
-    /// walks the tables again after that: a TLBI ...IS that didn't see it published came
-    /// before (the store and the sender's read of it are seq_cst, and the sender's DSB and the
-    /// fence here order the descriptor's write and the walk), so the walk sees the tables as
-    /// that TLBI left them.
+    /// Translates `va` for the vCPU (mmu.zig `translate`). Every translation the vCPU uses or
+    /// caches comes from here (AT too: `translateAt`). Before a translation of a global page in the
+    /// lower half is used, the vCPU notes that it may have one: for its own TLB maintenance by
+    /// VA with an ASID, which then can't keep other ASIDs' links (`BlockCache.low_global`),
+    /// and for the other vCPUs' (`flushAll`). It publishes that, and walks the tables again
+    /// after: a TLBI ...IS that didn't see it published came before (the store and the
+    /// sender's read of it are seq_cst, and the sender's DSB and the fence here order the
+    /// descriptor's write and the walk), so the walk sees the tables as that TLBI left them.
     fn translate(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, el: u1) mmu.Result {
         const s = cpu.state;
         const result = mmu.translate(&m.bus, s, cpu.tlb, va, kind, el);
         switch (result) {
-            .ok => |map| if (map.global and va >> 55 & 1 == 0) return m.lowGlobal(cpu, va, kind, el, result),
+            .ok => |map| if (map.global and va >> 55 & 1 == 0 and !cpu.cache.low_global) return m.lowGlobal(cpu, va, kind, el, result),
             .fault => {},
         }
         return result;
@@ -1002,12 +1007,20 @@ pub const Machine = struct {
     noinline fn lowGlobal(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, el: u1, result: mmu.Result) mmu.Result {
         const s = cpu.state;
         // (With the MMU off nothing is cached that TLB maintenance reaches.)
-        if (m.n_cpus == 1 or s.get(.sctlr_el1) & sysreg.sctlr_m == 0) return result;
-        if (@atomicLoad(u32, &m.mailbox(s).space, .monotonic) & smp.space_low_global != 0) return result;
+        if (s.get(.sctlr_el1) & sysreg.sctlr_m == 0) return result;
+        const published = m.n_cpus == 1 or
+            @atomicLoad(u32, &m.mailbox(s).space, .monotonic) & smp.space_low_global != 0;
+        cpu.cache.low_global = true;
+        if (published) return result;
         m.publishLowGlobal(cpu, true);
         smp.fence();
         cpu.tlb.flushVa(tlb.normalize(va), null);
         return mmu.translate(&m.bus, s, cpu.tlb, va, kind, el);
+    }
+
+    /// AT S1E1R/W and S1E0R/W: the PAR_EL1 value for translating `va` (through `translate`).
+    pub fn translateAt(m: *Machine, cpu: Vcpu, va: u64, write: bool, el: u1) u64 {
+        return mmu.par(m.translate(cpu, va, if (write) .write else .read, el));
     }
 
     /// Sets the instruction count at which JIT regions leave, unless that would hide a kick.
@@ -2072,4 +2085,60 @@ test "with SMP, the host holding workers up doesn't move the counter ahead of it
     }
     // Within 0.1% of the host's clock (it would be far ahead if the stalls added up).
     try std.testing.expect(last <= now + now / 1000);
+}
+
+test "TLB broadcasts: a vCPU with a global lower half translation, from AT too, is waited for under any ASID" {
+    const gpa = std.testing.allocator;
+    const t = try TestMachine.createSmp(gpa, 1 << 20, 2);
+    defer t.destroy(gpa);
+    const b = t.others[0].vcpu();
+    // Tables in RAM: VA 0x40_0000 (L0 0, L1 0, L2 2, L3 0) is a global page at PA `old`.
+    const put = struct {
+        fn f(tm: *TestMachine, pa: u64, desc: u64) void {
+            std.mem.writeInt(u64, tm.ram[@intCast(pa - ram_base)..][0..8], desc, .little);
+        }
+    }.f;
+    const l0 = ram_base + 0x1_0000;
+    const l1 = l0 + 0x1000;
+    const l2 = l0 + 0x2000;
+    const l3 = l0 + 0x3000;
+    const l3_new = l0 + 0x4000;
+    const old = ram_base + 0x8_0000;
+    const new = ram_base + 0x9_0000;
+    const page = 3 | 1 << 10 | 1 << 2; // valid, page, AF, MAIR index 1; global
+    put(t, l0, l1 | 3);
+    put(t, l1, l2 | 3);
+    put(t, l2 + 8 * 2, l3 | 3);
+    put(t, l3, old | page);
+    put(t, l3_new, new | page);
+    const va: u64 = 0x40_0000;
+    const s = b.state;
+    s.set(.mair_el1, 0xff00);
+    s.set(.tcr_el1, 16 | 16 << 16 | 2 << 30);
+    s.set(.ttbr0_el1, l0 | 5 << 48);
+    s.set(.sctlr_el1, sysreg.sctlr_res1 | sysreg.sctlr_m);
+    const mb = &t.machine.cpus[1];
+    @atomicStore(u32, &mb.running, 1, .seq_cst);
+    t.machine.publishSpace(b);
+    const other: block_cache.Translations = .{ .va = .{ .va = va, .asid = 7 } };
+    try std.testing.expect(!mb.mustWait(other));
+
+    // AT caches the translation, so vCPU 1 must be waited for by TLBI by VA with another ASID.
+    try std.testing.expectEqual(old, t.machine.translateAt(b, va, false, 1) & 0xffff_ffff_f000);
+    try std.testing.expect(b.cache.low_global);
+    try std.testing.expect(mb.mustWait(other));
+    try std.testing.expect(!mb.mustWait(.{ .asid = 7 }));
+
+    // The table moves (the old one stays in RAM, so the cached entry still matches it): after
+    // the TLBI reaches vCPU 1, AT sees the new page.
+    put(t, l2 + 8 * 2, l3_new | 3);
+    try std.testing.expectEqual(old, t.machine.translateAt(b, va, false, 1) & 0xffff_ffff_f000);
+    _ = mb.postFlush(other);
+    t.machine.catchUp(b);
+    try std.testing.expectEqual(new, t.machine.translateAt(b, va, false, 1) & 0xffff_ffff_f000);
+
+    // TLBI of everything drops it all: not waited for again until it translates one again.
+    t.machine.flush(b, .all);
+    try std.testing.expect(!b.cache.low_global);
+    try std.testing.expect(!mb.mustWait(other));
 }
