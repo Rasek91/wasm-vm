@@ -364,6 +364,23 @@ fn function(r: *Reader, params: [4]T, memory64: bool) Error!void {
                     _ = try c.pop(addr);
                     try c.push(.i64);
                 },
+                // The other read-modify-writes: add, and, or, xor, xchg; the opcodes of the
+                // sizes go 64, 8, 16, 32 bits in each.
+                .i64_rmw_add, .i64_rmw8_add_u, .i64_rmw16_add_u, .i64_rmw32_add_u, .i64_rmw_and, .i64_rmw8_and_u, .i64_rmw16_and_u, .i64_rmw32_and_u, .i64_rmw_or, .i64_rmw8_or_u, .i64_rmw16_or_u, .i64_rmw32_or_u, .i64_rmw_xor, .i64_rmw8_xor_u, .i64_rmw16_xor_u, .i64_rmw32_xor_u, .i64_rmw_xchg, .i64_rmw8_xchg_u, .i64_rmw16_xchg_u, .i64_rmw32_xchg_u => |o| {
+                    const natural: u8 = switch ((@intFromEnum(o) - 0x1f) % 7) {
+                        0 => 3,
+                        3 => 0,
+                        4 => 1,
+                        5 => 2,
+                        else => unreachable,
+                    };
+                    if (try r.byte() != natural) return error.BadMemarg;
+                    const offset = r.uleb(u64) catch return error.BadMemarg;
+                    if (!memory64 and offset > std.math.maxInt(u32)) return error.BadMemarg;
+                    _ = try c.pop(.i64);
+                    _ = try c.pop(addr);
+                    try c.push(.i64);
+                },
                 _ => return error.UnknownOpcode,
             },
             _ => return error.UnknownOpcode,

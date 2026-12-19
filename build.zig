@@ -159,7 +159,7 @@ pub fn build(b: *std.Build) void {
     cli_tests.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
-    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig", "simd.zig", "uart.zig", "phys.zig", "chain.zig" }) |source| {
+    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig", "simd.zig", "uart.zig", "phys.zig", "chain.zig", "lse.zig" }) |source| {
         const bare = addBare(b, source, "link.ld");
         const elf_name = b.fmt("{s}.elf", .{bare.name});
         engine_tests.addAnonymousImport(elf_name, .{ .root_source_file = bare.getEmittedBin() });
@@ -247,13 +247,15 @@ fn addTest(
 
 /// Cross-builds a bare-metal aarch64 test program from test/bare/ (assembly or Zig), linked by
 /// `linker_script` (from test/bare/). FP/SIMD is off (their startup code doesn't enable it),
-/// except in simd.zig.
+/// except in simd.zig. lse.zig has the LSE atomics.
 fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Build.Step.Compile {
     const fp = std.mem.eql(u8, source, "simd.zig");
+    const lse = std.mem.eql(u8, source, "lse.zig");
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
         .os_tag = .freestanding,
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic },
+        .cpu_features_add = if (lse) std.Target.aarch64.featureSet(&.{.lse}) else .empty,
         .cpu_features_sub = if (fp) .empty else std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),
     });
     const path = b.path(b.fmt("test/bare/{s}", .{source}));

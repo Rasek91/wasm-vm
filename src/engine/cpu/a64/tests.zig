@@ -301,6 +301,29 @@ const program_cases = [_]ProgramCase{
     .{ .text = "str x1, [sp, #-16]!", .code = &.{0xf81f_0fe1}, .in = &.{ .{ .x(1), 0x9 }, .{ .sp, 0x4000_8010 } }, .out = &.{.{ .sp, 0x4000_8000 }}, .mem = &.{.{ 0, 0x9 }} },
     .{ .text = "stp x1, x3, [x2, #-16]!", .code = &.{0xa9bf_0c41}, .in = &.{ .{ .x(1), 0x1 }, .{ .x(3), 0x2 }, .{ .x(2), 0x4000_8010 } }, .out = &.{.{ .x(2), 0x4000_8000 }}, .mem = &.{ .{ 0, 0x1 }, .{ 8, 0x2 } } },
     .{ .text = "stp w1, w3, [x2, #4]", .code = &.{0x2900_8c41}, .in = &.{ .{ .x(1), 0x1111_1111 }, .{ .x(3), 0x2222_2222 }, .{ .x(2), 0x4000_8000 } }, .out = &.{}, .mem = &.{ .{ 0, 0x1111_1111_8382_8180 }, .{ 8, 0x8f8e_8d8c_2222_2222 } } },
+    // LSE atomics: the old value to Rt (Rs for CAS), the new one in memory
+    .{ .text = "ldadd x1, x0, [x2]", .code = &.{0xf821_0040}, .in = &.{ .{ .x(1), 1 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8786_8584_8382_8180 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8181 }} },
+    .{ .text = "ldaddalb w1, w0, [x2]", .code = &.{0x38e1_0040}, .in = &.{ .{ .x(1), 0x17f }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x80 }}, .mem = &.{.{ 0, 0x8786_8584_8382_81ff }} },
+    .{ .text = "ldclrh w1, w0, [x2]", .code = &.{0x7821_1040}, .in = &.{ .{ .x(1), 0x0180 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8180 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8000 }} },
+    .{ .text = "ldeor w1, w0, [x2]", .code = &.{0xb821_2040}, .in = &.{ .{ .x(1), 0xffff_ffff }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8382_8180 }}, .mem = &.{.{ 0, 0x8786_8584_7c7d_7e7f }} },
+    .{ .text = "ldseta x1, x0, [x2]", .code = &.{0xf8a1_3040}, .in = &.{ .{ .x(1), 0x7000_0000_0000_0001 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8786_8584_8382_8180 }}, .mem = &.{.{ 0, 0xf786_8584_8382_8181 }} },
+    .{ .text = "ldsmaxb w1, w0, [x2]", .code = &.{0x3821_4040}, .in = &.{ .{ .x(1), 1 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x80 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8101 }} },
+    .{ .text = "ldsminlh w1, w0, [x2]", .code = &.{0x7861_5040}, .in = &.{ .{ .x(1), 0x7fff }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8180 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8180 }} },
+    .{ .text = "ldumax w1, w0, [x2]", .code = &.{0xb821_6040}, .in = &.{ .{ .x(1), 0x9000_0000 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8382_8180 }}, .mem = &.{.{ 0, 0x8786_8584_9000_0000 }} },
+    .{ .text = "ldumin x1, x0, [x2]", .code = &.{0xf821_7040}, .in = &.{ .{ .x(1), 5 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8786_8584_8382_8180 }}, .mem = &.{.{ 0, 5 }} },
+    .{ .text = "swpal x1, x0, [x2]", .code = &.{0xf8e1_8040}, .in = &.{ .{ .x(1), 0x1234 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x8786_8584_8382_8180 }}, .mem = &.{.{ 0, 0x1234 }} },
+    .{ .text = "swpb w1, w0, [x2]", .code = &.{0x3821_8040}, .in = &.{ .{ .x(1), 0x1234 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(0), 0x80 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8134 }} },
+    .{ .text = "stadd w1, [x2]", .code = &.{0xb821_005f}, .in = &.{ .{ .x(1), 0x1_0000_0001 }, .{ .x(2), 0x4000_8000 } }, .out = &.{}, .mem = &.{.{ 0, 0x8786_8584_8382_8181 }} },
+    .{ .text = "ldaddl x1, x1, [x2]", .code = &.{0xf861_0041}, .in = &.{ .{ .x(1), 1 }, .{ .x(2), 0x4000_8000 } }, .out = &.{.{ .x(1), 0x8786_8584_8382_8180 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8181 }} },
+    .{ .text = "ldadd x1, x0, [sp]", .code = &.{0xf821_03e0}, .in = &.{ .{ .x(1), 1 }, .{ .sp, 0x4000_8000 + 8 } }, .out = &.{.{ .x(0), 0x8f8e_8d8c_8b8a_8988 }}, .mem = &.{.{ 8, 0x8f8e_8d8c_8b8a_8989 }} },
+    .{ .text = "cas x1, x3, [x2]", .code = &.{0xc8a1_7c43}, .in = &.{ .{ .x(1), 0x8786_8584_8382_8180 }, .{ .x(2), 0x4000_8000 }, .{ .x(3), 7 } }, .out = &.{}, .mem = &.{.{ 0, 7 }} },
+    .{ .text = "casal x1, x3, [x2]", .code = &.{0xc8e1_fc43}, .in = &.{ .{ .x(2), 0x4000_8000 }, .{ .x(3), 7 } }, .out = &.{.{ .x(1), 0x8786_8584_8382_8180 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8180 }} },
+    .{ .text = "casb w1, w3, [x2]", .code = &.{0x08a1_7c43}, .in = &.{ .{ .x(1), 0x180 }, .{ .x(2), 0x4000_8000 }, .{ .x(3), 0x1234 } }, .out = &.{.{ .x(1), 0x80 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8134 }} },
+    .{ .text = "cash w1, w3, [x2]", .code = &.{0x48a1_7c43}, .in = &.{ .{ .x(1), 0x1234 }, .{ .x(2), 0x4000_8000 }, .{ .x(3), 7 } }, .out = &.{.{ .x(1), 0x8180 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8180 }} },
+    .{ .text = "casp x4, x5, x6, x7, [x2]", .code = &.{0x4824_7c46}, .in = &.{ .{ .x(2), 0x4000_8000 }, .{ .x(4), 0x8786_8584_8382_8180 }, .{ .x(5), 0x8f8e_8d8c_8b8a_8988 }, .{ .x(6), 1 }, .{ .x(7), 2 } }, .out = &.{}, .mem = &.{ .{ 0, 1 }, .{ 8, 2 } } },
+    .{ .text = "caspal x4, x5, x6, x7, [x2]", .code = &.{0x4864_fc46}, .in = &.{ .{ .x(2), 0x4000_8000 }, .{ .x(4), 0x8786_8584_8382_8180 }, .{ .x(6), 1 }, .{ .x(7), 2 } }, .out = &.{.{ .x(5), 0x8f8e_8d8c_8b8a_8988 }}, .mem = &.{ .{ 0, 0x8786_8584_8382_8180 }, .{ 8, 0x8f8e_8d8c_8b8a_8988 } } },
+    .{ .text = "casp w4, w5, w6, w7, [x2]", .code = &.{0x0824_7c46}, .in = &.{ .{ .x(2), 0x4000_8000 }, .{ .x(4), 0x8382_8180 }, .{ .x(5), 0x1_8786_8584 }, .{ .x(6), 0x1_0000_0001 }, .{ .x(7), 2 } }, .out = &.{.{ .x(5), 0x8786_8584 }}, .mem = &.{.{ 0, 0x2_0000_0001 }} },
+    .{ .text = "caspa w4, w5, w6, w7, [x2]", .code = &.{0x0864_7c46}, .in = &.{ .{ .x(2), 0x4000_8000 }, .{ .x(4), 0x8382_8180 }, .{ .x(6), 1 }, .{ .x(7), 2 } }, .out = &.{.{ .x(5), 0x8786_8584 }}, .mem = &.{.{ 0, 0x8786_8584_8382_8180 }} },
     // sp and xzr
     .{ .text = "mov sp, x1", .code = &.{0x9100_003f}, .in = &.{.{ .x(1), 0x100 }}, .out = &.{.{ .sp, 0x100 }} },
     .{ .text = "add sp, x1, #16", .code = &.{0x9100_403f}, .in = &.{.{ .x(1), 0x100 }}, .out = &.{.{ .sp, 0x110 }} },
@@ -343,7 +366,11 @@ const undefined_cases = [_]struct { u32, []const u8 }{
     .{ 0x1ee2_2820, "fadd h0, h1, h2 (FP16)" },
     .{ 0x4e28_4820, "aese v0.16b, v1.16b (Crypto)" },
     .{ 0x4e82_9420, "sdot v0.4s, v1.16b, v2.16b (v8.2)" },
-    .{ 0xc8a0_7c41, "cas x0, x1, [x2] (v8.1)" },
+    .{ 0xf8bf_c020, "ldapr x0, [x1] (v8.3)" },
+    .{ 0x4825_7c46, "casp x5, x6, x6, x7, [x2] (odd Rs)" },
+    .{ 0x0824_7c47, "casp w4, w5, w7, w8, [x2] (odd Rt)" },
+    .{ 0xc8a1_0043, "cas x1, x3, [x2] with Rt2 = 0" },
+    .{ 0xf821_9040, "atomic memory operation, o3 = 1 and opc = 001" },
     .{ 0x089f_7c20, "stllrb w0, [x1] (v8.1)" },
     .{ 0x7dc0_0020, "ldr h0 with opc = 11" },
     .{ 0x2ee2_8420, "sub v0.1d, v1.1d, v2.1d (size = 3, Q = 0)" },
@@ -497,4 +524,31 @@ test "blocks end after max_block_insns and at page boundaries" {
     try std.testing.expectEqual(ir.max_block_insns, t.cache.lookup(ram_base, ctx).?.block.insns);
     try std.testing.expectEqual(2, t.cache.lookup(ram_base + 4088, ctx).?.block.insns);
     try std.testing.expectEqual(3, t.cache.lookup(ram_base + 4096, ctx).?.block.insns); // add, add, b .
+}
+
+test "misaligned LSE atomics take an alignment fault, and leave the registers untouched" {
+    for ([_]struct { u32, []const u8, u64 }{
+        .{ 0xf821_0040, "ldadd x1, x0, [x2]", 4 },
+        .{ 0x7821_8040, "swph w1, w0, [x2]", 1 },
+        .{ 0xc8a0_7c41, "cas x0, x1, [x2]", 4 },
+        .{ 0x0824_7c46, "casp w4, w5, w6, w7, [x2]", 4 },
+        .{ 0x4824_7c46, "casp x4, x5, x6, x7, [x2]", 8 },
+    }) |c| {
+        errdefer std.debug.print("failed: {s}\n", .{c[1]});
+        const t = try create();
+        defer t.destroy(std.testing.allocator);
+        vectors(t);
+        t.state.set(.x(2), data + c[2]);
+        load(t, &.{c[0]});
+        const before = t.state.regs;
+        try std.testing.expectEqual(machine.Stop.self_loop, t.run(100));
+        try std.testing.expectEqual(vbar + 0x200, t.state.pc);
+        try std.testing.expectEqual(ram_base, t.state.get(.elr_el1));
+        const esr = t.state.get(.esr_el1);
+        try std.testing.expectEqual(0x25, esr >> 26); // a data abort at the same EL
+        try std.testing.expectEqual(0x21, esr & 0x3f); // alignment
+        try std.testing.expectEqual(data + c[2], t.state.get(.far_el1));
+        try std.testing.expectEqualSlices(u64, before[0..31], t.state.regs[0..31]);
+        try std.testing.expectEqual(0x8786_8584_8382_8180, std.mem.readInt(u64, t.ram[data - ram_base ..][0..8], .little));
+    }
 }

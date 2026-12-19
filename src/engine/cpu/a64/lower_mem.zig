@@ -7,6 +7,7 @@ const std = @import("std");
 const ir = @import("../../ir/ir.zig");
 const decode = @import("decode.zig");
 const exclusive = @import("../exclusive.zig");
+const atomic = @import("../atomic.zig");
 const extended = @import("lower_int.zig").extended;
 const Error = decode.Error;
 const getX = decode.getX;
@@ -36,8 +37,10 @@ pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64) Error!void {
             imm9(b, @bitCast(insn))
         else if (insn >> 10 & 3 == 0b10)
             regOffset(b, @bitCast(insn))
+        else if (insn >> 10 & 3 == 0b00)
+            atomic.lowerMemOp(b, insn)
         else
-            error.Undefined, // atomics, PAC loads
+            error.Undefined, // PAC loads
         else => error.Undefined, // LDAPR/STLUR, memory tags, ...
     };
 }

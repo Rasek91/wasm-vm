@@ -27,6 +27,7 @@ const decode = @import("a64/decode.zig");
 const state = @import("state.zig");
 const exception = @import("exception.zig");
 const machine = @import("../vm/machine.zig");
+const atomic = @import("atomic.zig");
 
 /// The load/store exclusive class (insn[29:24] = 0b001000).
 const Excl = packed struct(u32) { rt: u5, rn: u5, rt2: u5, o0: bool, rs: u5, o1: bool, l: bool, o2: bool, fixed: u6, size: u2 };
@@ -37,8 +38,9 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64) decode.Error!void {
     if (i.fixed != 0b001000) return error.Undefined;
     const size: ir.Size = @enumFromInt(i.size);
     if (i.o2) {
-        // LDAR, STLR. With o0 = 0 they are LDLAR/STLLR (LORegions) and with o1 = 1 CAS: v8.1.
-        if (i.o1 or !i.o0) return error.Undefined;
+        // LDAR, STLR. With o0 = 0 they are LDLAR/STLLR (LORegions), with o1 = 1 CAS (LSE).
+        if (i.o1) return atomic.lowerCas(b, insn, pc);
+        if (!i.o0) return error.Undefined;
         const addr = decode.getXSp(b, i.rn);
         if (i.l) {
             decode.setX(b, i.rt, b.load(addr, size, false, .x));
@@ -50,7 +52,7 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64) decode.Error!void {
         }
         return;
     }
-    if (i.o1 and i.size < 2) return error.Undefined; // CASP (v8.1)
+    if (i.o1 and i.size < 2) return atomic.lowerCas(b, insn, pc); // CASP (LSE)
     if (!i.l and i.o1) {
         b.exit = .{ .system = .{ .pc = pc, .insn = insn } };
         return;

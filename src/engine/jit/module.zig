@@ -339,7 +339,7 @@ test "regions of the bare programs are valid modules" {
         @embedFile("hello.elf"), @embedFile("arith.elf"),  @embedFile("smc.elf"),  @embedFile("edge.elf"),
         @embedFile("mmu.elf"),   @embedFile("faults.elf"), @embedFile("tlb.elf"),  @embedFile("excl.elf"),
         @embedFile("gic.elf"),   @embedFile("timer.elf"),  @embedFile("simd.elf"), @embedFile("phys.elf"),
-        @embedFile("chain.elf"),
+        @embedFile("chain.elf"), @embedFile("lse.elf"),
     };
     for (images) |image| {
         for ([_]bool{ false, true }) |memory64| {

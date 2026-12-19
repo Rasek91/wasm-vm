@@ -292,6 +292,32 @@ pub const Bus = struct {
         return swapped;
     }
 
+    /// Atomically replaces the `size` bytes at the aligned RAM address `addr` with `new` if they
+    /// hold `expected` (its low `size` bytes), and returns what they held (zero-extended). Null
+    /// if `addr` is not RAM.
+    pub fn exchangeIf(bus: *Bus, addr: u64, size: ir.Size, expected: u64, new: u64) ?u64 {
+        const want = expected & ones(size);
+        while (true) {
+            if (bus.compareExchange(addr, size, want, new) orelse return null) return want;
+            // It held something else just now: that is what it held at the compare.
+            const now = bus.loadAtomicSized(addr, size).?;
+            if (now != want) return now;
+        }
+    }
+
+    /// An aligned atomic RAM load of `size` bytes, zero-extended (null if not RAM).
+    pub fn loadAtomicSized(bus: *const Bus, addr: u64, size: ir.Size) ?u64 {
+        const p = bus.ramBytes(addr, size.bytes()) orelse return null;
+        return switch (size) {
+            .b64 => smp.load64(@ptrCast(@alignCast(p))),
+            inline else => |z| @atomicLoad(std.meta.Int(.unsigned, z.bits()), @as(*std.meta.Int(.unsigned, z.bits()), @ptrCast(@alignCast(p))), .seq_cst),
+        };
+    }
+
+    fn ones(size: ir.Size) u64 {
+        return if (size == .b64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(size.bits())) - 1;
+    }
+
     /// An aligned atomic RAM load (null if not RAM) and store (false if not RAM).
     pub fn loadAtomic(bus: *const Bus, addr: u64) ?u64 {
         const p = bus.ramBytes(addr, 8) orelse return null;
@@ -1547,12 +1573,10 @@ pub const Machine = struct {
     /// `va`: stores `values` if memory still holds `expected` (cpu/exclusive.zig).
     pub fn storeExclusive(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size, n: u2, expected: [2]u64, values: [2]u64) Exclusive {
         const s = cpu.state;
-        // Through the fast TLB first, as JIT code does for single registers (jit/emit.zig
-        // `storeExcl`), so both find the same translation (`fastPa`).
-        const pa = if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) va else if (fastPa(s, va, size, false, true)) |pa| pa else switch (m.translateData(cpu, va, size, .write, false)) {
+        const pa = switch (m.atomicPa(cpu, va, size)) {
             .ok => |pa| pa,
             .fault => |f| return .{ .fault = f },
-            .split => unreachable, // aligned
+            .split => unreachable,
         };
         if (!m.bus.isRam(pa)) return .not_ram;
         if (m.trace) |t| t.access(.{ .kind = .store, .size = size.bytes() * @as(u8, n), .el = s.el, .pc = va, .insns = s.insns, .to_pc = pa, .to_insns = values[0] });
@@ -1571,6 +1595,19 @@ pub const Machine = struct {
         return .{ .stored = true };
     }
 
+    /// The PA of an atomic access (a store-exclusive, cpu/atomic.zig) at the aligned `va`, which
+    /// needs write permission. Through the fast TLB first, as JIT code does (jit/emit.zig
+    /// `storeExcl`, `atomic`), so both find the same translation (`fastPa`).
+    pub fn atomicPa(m: *Machine, cpu: Vcpu, va: u64, size: ir.Size) DataTranslation {
+        const s = cpu.state;
+        if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) == 0) return .{ .ok = va };
+        if (fastPa(s, va, size, false, true)) |pa| return .{ .ok = pa };
+        return switch (m.translateData(cpu, va, size, .write, false)) {
+            .split => unreachable, // aligned
+            else => |t| t,
+        };
+    }
+
     /// The PA of a data access that the fast TLB answers, looked up exactly as JIT code does
     /// (jit/emit.zig `tlbAddress`): the entry of the VA's page, of the EL whose permissions
     /// apply, must carry the page of the access's last byte as its read (write) tag. So
@@ -1587,7 +1624,7 @@ pub const Machine = struct {
         return ram_base +% e.addend +% va;
     }
 
-    const DataTranslation = union(enum) {
+    pub const DataTranslation = union(enum) {
         ok: u64,
         fault: mmu.Fault,
         /// The access crosses into the next page: the PAs of both pages.
@@ -1919,6 +1956,14 @@ test "spin.elf: atomics and a ticket lock on 1, 2 and 4 vCPUs" {
         const t = try runSmp(@embedFile("spin.elf"), n, 20);
         defer t.destroy(std.testing.allocator);
         try std.testing.expectEqualStrings("spin ok\n", t.out.buffered());
+    }
+}
+
+test "lse.elf: the LSE atomics, alone and on 1, 2 and 4 vCPUs" {
+    for ([_]u32{ 1, 2, 4 }) |n| {
+        const t = try runSmp(@embedFile("lse.elf"), n, 3);
+        defer t.destroy(std.testing.allocator);
+        try std.testing.expectEqualStrings("lse ok\n", t.out.buffered());
     }
 }
 

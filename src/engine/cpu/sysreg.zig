@@ -91,8 +91,8 @@ const spsr_mask = 0xf030_03df;
 // The guest CPU, as the ID registers describe it: ARMv8.0-A, AArch64 only at EL0 and EL1 (no
 // EL2/EL3), 4K granule only, 48-bit PA, 16-bit ASIDs, no PMU, two breakpoints and watchpoints
 // (the debug registers read as zero and ignore writes). FP and AdvSIMD without the
-// half-precision arithmetic (FEAT_FP16) and without the optional instructions of ISAR0/ISAR1
-// (AES, SHA, CRC32, atomics, ...): cpu/a64/simd.zig.
+// half-precision arithmetic (FEAT_FP16) (cpu/a64/simd.zig); of the optional instructions of
+// ISAR0/ISAR1 only those of `id_aa64isar0`.
 /// Implementer 0 (software), architecture "see the ID registers", part 0x057.
 pub const midr = 0x000f_0570;
 /// EL0 and EL1 AArch64 only; FP and AdvSIMD implemented (0); CSV2 and CSV3: no speculation
@@ -100,6 +100,8 @@ pub const midr = 0x000f_0570;
 const id_aa64pfr0 = 0x1100_0000_0000_0011;
 const id_aa64dfr0 = 0x0010_1006; // ARMv8 debug, no PMU, 2 BRPs, 2 WRPs, 1 context comparator
 const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
+/// LSE atomics (2): cpu/atomic.zig. Linux's HWCAPs then show `atomics`.
+pub const id_aa64isar0 = 0x0000_0000_0020_0000;
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
 pub const ctr = 0xb444_c004;
 /// DC ZVA zeroes 64 bytes.
@@ -187,8 +189,9 @@ fn idRegister(crm: u4, op2: u3) u64 {
     return switch (crm) {
         4 => if (op2 == 0) id_aa64pfr0 else 0,
         5 => if (op2 == 0) id_aa64dfr0 else 0,
+        6 => if (op2 == 0) id_aa64isar0 else 0,
         7 => if (op2 == 0) id_aa64mmfr0 else 0,
-        else => 0, // AArch32 ID registers (no AArch32), ISAR0/1 (no optional instructions)
+        else => 0, // AArch32 ID registers (no AArch32), ISAR1 (none of its instructions)
     };
 }
 
@@ -294,6 +297,8 @@ test enc {
     // mrs x0, id_aa64mmfr0_el1 = 0xd5380700; mrs x0, midr_el1 = 0xd5380000
     try std.testing.expectEqual(0x0f00_0025, info(encOf(0xd538_0700)).?.storage.constant);
     try std.testing.expectEqual(midr, info(encOf(0xd538_0000)).?.storage.constant);
+    // mrs x0, id_aa64isar0_el1 = 0xd5380600: Atomic 2.
+    try std.testing.expectEqual(0x0000_0000_0020_0000, info(encOf(0xd538_0600)).?.storage.constant);
     // An unassigned ID register reads as zero; an unknown register doesn't exist.
     try std.testing.expectEqual(0, info(enc(3, 0, 0, 3, 7)).?.storage.constant);
     try std.testing.expectEqual(null, info(enc(3, 4, 1, 0, 0))); // SCTLR_EL2
