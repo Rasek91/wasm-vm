@@ -65,15 +65,19 @@ export class WispSocket {
     this.ws = null;
     this.open = false;
     this.failures = 0;
+    // The server took wisp-v2 once: it speaks it, and a failure is it being away, not refusing.
+    this.v2 = false;
     this.stopped = false;
     this.counters = { opened: 0, messagesIn: 0, messagesOut: 0, bytesIn: 0, bytesOut: 0 };
     this.connect();
   }
 
   // Wisp v2 with the token as a subprotocol; after two failures in a row, every other attempt
-  // as a v1 client (no subprotocol, the token in the URL), for servers that refuse subprotocols.
+  // as a v1 client (no subprotocol, the token in the URL), for servers that refuse subprotocols;
+  // never once the server has taken v2 (it restarting would otherwise cost the session wasm-vm's
+  // extensions and stream confirmation, which the guest's IPv6 and refused connects rely on).
   connect() {
-    const v1 = this.failures >= 2 && this.failures % 2 === 0;
+    const v1 = !this.v2 && this.failures >= 2 && this.failures % 2 === 0;
     let url = this.url;
     const protocols = v1 ? [] : ['wisp-v2'];
     if (this.token) {
@@ -91,6 +95,7 @@ export class WispSocket {
     this.status({ state: 'connecting' });
     ws.onopen = () => {
       this.failures = 0;
+      if (ws.protocol === 'wisp-v2') this.v2 = true;
       this.open = true;
       this.counters.opened++;
       console.info(`wisp: connected to ${this.url} (${ws.protocol || 'no subprotocol: wisp v1'})`);

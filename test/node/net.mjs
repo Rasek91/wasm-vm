@@ -1,9 +1,10 @@
 // The guest network's worker end (web/net.js NetHost): a held packet is offered again only once its
-// connection has room for it, and the packets of its stream after it wait their turn. Part of
+// connection has room for it, and the packets of its stream after it wait their turn. The main
+// thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting. Part of
 // `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
-import { NetHost } from '../../web/net.js';
+import { NetHost, WispSocket } from '../../web/net.js';
 
 // A Wisp DATA packet for stream `id`.
 function data(id, payload) {
@@ -54,6 +55,57 @@ const tests = {
     host.handle({ type: 'net-close' });
     assert.equal(calls.at(-1), 'close');
     assert.deepEqual(posted, []);
+  },
+
+  async 'reconnecting: v1 every other try after two failures, never once the server took v2'() {
+    // A WebSocket that fails or opens as told; setTimeout runs the retries at once.
+    const opened = [];
+    let behave = 'fail';
+    class FakeSocket {
+      constructor(url, protocols) {
+        this.url = url;
+        this.protocol = '';
+        opened.push(protocols.length ? `v2 ${url}` : `v1 ${url}`);
+        queueMicrotask(() => {
+          if (behave === 'open' && protocols.includes('wisp-v2')) {
+            this.protocol = 'wisp-v2';
+            this.onopen();
+          } else this.onclose({ code: 1006 });
+        });
+      }
+    }
+    const realSocket = globalThis.WebSocket;
+    const realTimeout = globalThis.setTimeout;
+    globalThis.WebSocket = FakeSocket;
+    const pending = [];
+    globalThis.setTimeout = (f) => pending.push(f);
+    const step = async () => {
+      await new Promise((r) => realTimeout(r, 0));
+      pending.shift()?.();
+      await new Promise((r) => realTimeout(r, 0));
+    };
+    try {
+      const w = new WispSocket({ url: 'ws://s/', token: 't0123456789abcdef' }, { deliver: () => {}, onStatus: () => {} });
+      for (let i = 0; i < 4; i++) await step();
+      // A server that never answers: v2, v2, then v1 (token in the URL) every other time.
+      assert.deepEqual(opened.slice(0, 5), ['v2 ws://s/', 'v2 ws://s/', 'v1 ws://s/?token=t0123456789abcdef', 'v2 ws://s/', 'v1 ws://s/?token=t0123456789abcdef']);
+      // It comes up and takes v2; then it goes away for a while: v2 only from now on.
+      behave = 'open';
+      opened.length = 0;
+      await step();
+      assert.deepEqual(opened, ['v2 ws://s/']);
+      assert.equal(w.v2, true);
+      behave = 'fail';
+      opened.length = 0;
+      w.ws.onclose({ code: 1006 });
+      for (let i = 0; i < 5; i++) await step();
+      assert.ok(opened.length >= 4);
+      assert.deepEqual(opened.filter((o) => o.startsWith('v1')), []);
+      w.stopped = true;
+    } finally {
+      globalThis.WebSocket = realSocket;
+      globalThis.setTimeout = realTimeout;
+    }
   },
 };
 
