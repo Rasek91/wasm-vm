@@ -713,7 +713,9 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
   [the network on a Raspberry Pi](#the-network-on-a-raspberry-pi) sets one up that keeps the
   guests out of its LAN. Without an exit node the guest reaches the tailnet only: connections
   elsewhere are refused at once ("No route to host").
-  A new exit node resets the guest's connections (the page's connection to the engine starts over).
+  A new exit node resets the guest's connections (the page's connection to the engine starts over),
+  once it answers a ping through the tailnet (or after 15 s), so the guest's first connections and
+  its IPv6 go through it.
 - What the guest gets: the same network as with `#wisp=` (10.0.2.15, the gateway 10.0.2.2, DNS
   10.0.2.3, DHCP), and the engine's TCP/IP stack and NAT turn its connections into Wisp streams as
   for a Wisp server; the far end is `tailnet.wasm` in a worker of the page, which opens each of them

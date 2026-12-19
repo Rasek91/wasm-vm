@@ -230,6 +230,10 @@ test('TailNet: the engine connects once vCPU 0 and the node are ready, again on 
   assert.deepEqual(delivered, []);
   assert.equal(reported.at(-1).state, 'connecting');
   assert.equal(reported.at(-1).tailscale.loginURL, 'https://login.example/a');
+  // An exit node that hasn't answered yet: the engine waits for it.
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '', exitNodePending: true } });
+  assert.deepEqual(delivered, []);
+  assert.equal(reported.at(-1).state, 'connecting');
   net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
   assert.deepEqual(delivered, [{ type: 'net-open', protocol: 'wisp-v2' }]);
   assert.deepEqual(posted, [{ type: 'open', generation: 1 }]);
@@ -242,6 +246,9 @@ test('TailNet: the engine connects once vCPU 0 and the node are ready, again on 
   assert.equal(delivered[1].bytes, bytes);
   // The same status again changes nothing; a new exit node starts over.
   net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  assert.equal(delivered.length, 2);
+  // A new exit node: the connection stays while it is pending, then starts over.
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '', exitNodePending: true } });
   assert.equal(delivered.length, 2);
   net.message({ type: 'status', status: { state: 'Running', exitNode: 'pi' } });
   assert.deepEqual(delivered.slice(2).map((m) => m.type), ['net-close', 'net-open']);
