@@ -5,8 +5,8 @@
 #   build/demo-image.sh <out dir> [work dir]
 # DEMO=desktop builds the desktop demo instead, the site's desktop/ (opt-in, next to the demo):
 # Alpine Linux v3.25 with Weston (drm backend, desktop shell, weston-terminal), Mesa with its virgl
-# driver for #display=...&gpu=virgl (eglinfo, kmscube, glmark2-es2-wayland) and fonts, 1 GiB of
-# RAM; /usr/local/bin/weston-gl.sh starts Weston with its GL renderer, weston.sh with pixman.
+# driver for #display=...&gpu=virgl (eglinfo, kmscube, glmark2-es2-wayland), its venus (Vulkan)
+# driver for #display=...&gpu=venus (vulkaninfo, vkcube) and fonts, 1 GiB of RAM; /usr/local/bin/weston-gl.sh starts Weston with its GL renderer, weston.sh with pixman.
 # Alpine v3.24's Mesa is built without virgl (`virtio_gpu: driver missing`), v3.25's has it;
 # glmark2 is only in edge/testing, so it comes from there, as `glmark2@testing` (a tagged
 # repository in /etc/apk/repositories), and is left out, with a warning, if edge has moved on to
@@ -59,7 +59,7 @@ case $DEMO in
     REPOS="main=$BRANCH/main community=$BRANCH/community testing=edge/testing"
     PACKAGES="$PACKAGES eudev seatd seatd-launch weston weston-backend-drm weston-shell-desktop weston-terminal
       weston-clients font-dejavu xkeyboard-config libdisplay-info-tools mesa-dri-gallium mesa-egl mesa-gles
-      mesa-gbm mesa-gl mesa-utils kmscube"
+      mesa-gbm mesa-gl mesa-utils kmscube mesa-vulkan-virtio vulkan-loader vulkan-tools"
     OPTIONAL="glmark2@testing"
     RAM=1024
     ;;
@@ -362,7 +362,9 @@ page's WebGL 2 (OpenGL ES 3.0, OpenGL 3.1). Then try
   kmscube               a spinning cube on the display (Ctrl-C stops it)
   weston-gl.sh          Weston's desktop on the display, with its GL renderer; then, here or in a
   glmark2-es2-wayland   weston-terminal (the panel's icon), GL clients such as glmark2
-weston.sh starts Weston with the pixman renderer (no 3D: #display=1 alone). Networking needs a
+weston.sh starts Weston with the pixman renderer (no 3D: #display=1 alone). With &gpu=venus (or
+&gpu=virgl,venus) it has Vulkan 1.1 too, drawn with the page's WebGPU: vulkaninfo --summary, and
+on weston.sh's desktop: vkcube --wsi wayland. Networking needs a
 Wisp server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`).
 
 EOT

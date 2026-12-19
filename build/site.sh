@@ -3,8 +3,9 @@
 #   index.html, *.js, vendor/, engine32.wasm, engine64.wasm, fetchnet.wasm, ocipull.wasm   the page (zig-out/web)
 #   coi-serviceworker.js   cross-origin isolation without COOP/COEP headers (web/vendor/README.md)
 #   image/                 the demo, Alpine Linux (build/demo-image.sh): the page boots it by default
-#   desktop/               the desktop demo, Alpine Linux with Weston and Mesa's virgl driver
-#                          (DEMO=desktop build/demo-image.sh), opt-in: ?image=desktop/#display=1&gpu=virgl
+#   desktop/               the desktop demo, Alpine Linux with Weston and Mesa's virgl and venus
+#                          drivers (DEMO=desktop build/demo-image.sh), opt-in:
+#                          ?image=desktop/#display=1&gpu=virgl (or &gpu=venus, &gpu=virgl,venus)
 #   bare/                  the bare test programs (?bare=bare/hello.elf)
 #   registry/              a static OCI registry with the demo OCI image (build/demo-oci.sh, its
 #                          layout in zig-out/oci/alpine): #oci=<the site's URL>registry/alpine:3.24

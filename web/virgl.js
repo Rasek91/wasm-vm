@@ -30,6 +30,10 @@
 // checked, backings must lie in guest RAM, and what the resources take is capped. A command that
 // fails is skipped (and counted); if the WebGL context is lost, the renderer still takes every
 // entry and says it's done, so the guest goes on (without pictures).
+//
+// With gpu=venus the ring also has the venus contexts' entries (Vulkan: their blobs, command
+// streams): this hands them to venus.js (`venus`), in order; one it isn't done with yet (it waits
+// for the GPU) holds the entries after it back.
 
 import { linkTgsi, parseTgsi } from './tgsi.js';
 
@@ -42,6 +46,7 @@ const R_STATE = 5;
 const RING_DATA = 64;
 const OP = { pad: 0, reset: 1, ctxCreate: 2, ctxDestroy: 3, ctxAttach: 4, ctxDetach: 5, resourceCreate: 6,
   resourceUnref: 7, attachBacking: 8, detachBacking: 9, toHost: 10, fromHost: 11, submit: 12, scanout: 13, flush: 14 };
+const CAPSET_VENUS = 4; // a ctxCreate's capset: the context is venus.js's
 
 // Limits (the device has its own on top: virgl.zig).
 const MAX_HOST_BYTES = 1536 * 2 ** 20; // what textures and buffers (with their copies here) take
@@ -720,6 +725,8 @@ export class Renderer {
     this.queued = null; // the flush the next animation frame shows: flushed()
     this.flip = null; // the flush that waits for the queued one to be shown: { scanout, seq }
     this.flipTimer = 0;
+    this.pending = null; // the Promise of the venus.js entry the ring waits for
+    this.venus = null; // gpu=venus: venus.js's Venus, which takes its contexts' entries
     this.staging = new ArrayBuffer(1 << 20);
     this.stats = { entries: 0, submits: 0, draws: 0, clears: 0, blits: 0, uploads: 0, readbacks: 0, presents: 0,
       programs: 0, shaderErrors: 0, errors: 0, lastErrors: [], skipped: 0 };
@@ -780,10 +787,40 @@ export class Renderer {
   // Takes the ring's entries until it's empty, a slice is up or a flush waits for the next
   // animation frame (vsync() goes on then), and else waits for more.
   loop() {
-    if (this.flip) return;
+    if (this.flip || this.pending) return;
+    const { any, write } = this.take();
+    if (any) {
+      if (this.screen && this.gl) this.screen.touched = true;
+      this.wakeVcpu();
+    }
+    const now = performance.now();
+    if (now - this.statsAt > 1000) {
+      this.statsAt = now;
+      this.post?.({ type: 'virgl', stats: this.statsNow() });
+    }
+    if (this.pending) return;
+    if (this.flip) {
+      this.flipTimer = setTimeout(() => this.vsync(), FLIP_WAIT_MS);
+      return;
+    }
+    if (any && Atomics.load(this.i32, R_WRITE) !== write) {
+      setTimeout(() => this.loop(), 0);
+      return;
+    }
+    const w = Atomics.waitAsync(this.i32, R_WRITE, write);
+    if (w.async) w.value.then(() => this.loop());
+    else setTimeout(() => this.loop(), 0);
+  }
+
+  // Takes the ring's entries until it's empty, a slice is up, a flush waits for the next animation
+  // frame or an entry of venus.js's isn't done yet (it returned a Promise: the entries after it wait
+  // for it). venus.js calls this too, before it reads its own rings: the device's entries before
+  // what the guest put into those come first. Returns whether it took any, and the write position.
+  take() {
     const t0 = performance.now();
     let any = false;
     let write;
+    if (this.flip || this.pending) return { any, write: Atomics.load(this.i32, R_WRITE) };
     for (;;) {
       write = Atomics.load(this.i32, R_WRITE);
       let read = this.u32[R_READ];
@@ -810,38 +847,31 @@ export class Renderer {
         Atomics.store(this.u32, R_DONE, seq);
       } else if (op !== OP.pad) {
         this.stats.entries++;
+        let result;
         try {
-          this.entry(op, this.words.subarray(at + 3, at + len));
+          result = this.entry(op, this.words.subarray(at + 3, at + len));
         } catch (e) {
           this.error(`ring entry ${op}: ${e.message}`, e);
         }
-        Atomics.store(this.u32, R_DONE, seq);
+        if (result instanceof Promise) this.waitFor(result, seq);
+        else Atomics.store(this.u32, R_DONE, seq);
       }
       read = (read + len * 4) >>> 0;
       Atomics.store(this.u32, R_READ, read);
       any = true;
-      if (this.flip || performance.now() - t0 > SLICE_MS) break;
+      if (this.flip || this.pending || performance.now() - t0 > SLICE_MS) break;
     }
-    if (any) {
-      if (this.screen && this.gl) this.screen.touched = true;
+    return { any, write };
+  }
+
+  // An entry (venus.js's) is done once `promise` settles: then the ring goes on.
+  waitFor(promise, seq) {
+    this.pending = promise.catch((e) => this.error(`venus: ${e.message}`, e)).then(() => {
+      this.pending = null;
+      Atomics.store(this.u32, R_DONE, seq);
       this.wakeVcpu();
-    }
-    const now = performance.now();
-    if (now - this.statsAt > 1000) {
-      this.statsAt = now;
-      this.post?.({ type: 'virgl', stats: this.statsNow() });
-    }
-    if (this.flip) {
-      this.flipTimer = setTimeout(() => this.vsync(), FLIP_WAIT_MS);
-      return;
-    }
-    if (any && Atomics.load(this.i32, R_WRITE) !== write) {
-      setTimeout(() => this.loop(), 0);
-      return;
-    }
-    const w = Atomics.waitAsync(this.i32, R_WRITE, write);
-    if (w.async) w.value.then(() => this.loop());
-    else setTimeout(() => this.loop(), 0);
+      this.loop();
+    });
   }
 
   // vCPU 0's worker hands the replies to the guest after its next slice: wakes it if it sleeps.
@@ -904,6 +934,10 @@ export class Renderer {
   }
 
   entry(op, p) {
+    // venus.js's contexts, their blobs and command streams.
+    if (op === OP.reset) this.venus?.reset();
+    else if (this.venus?.owns(op, p)) return this.venus.entry(op, p);
+    else if (op === OP.ctxCreate && p[1] === CAPSET_VENUS) fail('venus isn\'t running');
     if (this.lost && op !== OP.reset && op !== OP.ctxCreate && op !== OP.ctxDestroy && op !== OP.ctxAttach &&
       op !== OP.ctxDetach && op !== OP.resourceUnref && op !== OP.resourceCreate && op !== OP.attachBacking &&
       op !== OP.detachBacking) {

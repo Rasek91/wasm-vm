@@ -4,7 +4,7 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main][&gpu=virgl]
+//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus]
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
 //   display area, and again whenever the window is resized (the guest's driver picks it up).
 // - render: who puts the frames on the canvas (Screen). webgl (the default): a worker of its own
@@ -17,6 +17,13 @@
 //   worker (virgl.js, shaders by tgsi.js) that draws them with the canvas's WebGL 2 context. Needs
 //   render=webgl and WebGL 2 (else the display stays 2D, with a warning); not in check mode, and no
 //   snapshots with it.
+// - gpu=venus: Vulkan (Mesa's venus driver in the guest): its command streams go to a renderer in
+//   the display's worker (venus.js, loaded only then; shaders by spirv.js) that runs them with
+//   WebGPU. What it renders reaches the screen through the guest (a Vulkan program's frames are
+//   copied into memory the guest shows, Weston's for a Wayland client), so it needs WebGPU but not
+//   WebGL (else the display stays without it, with a warning); render=webgl or offscreen (a
+//   worker). gpu=virgl,venus: both (OpenGL by virgl.js, Vulkan by venus.js). Not in check mode, no
+//   snapshots.
 // Without #display= the guest has no display and no input devices, and nothing changes.
 //
 // Every animation frame the Screen looks at what the engine shares in the memory (gpu.zig
@@ -41,7 +48,7 @@ const RESIZE_MS = 300;
 const RECONNECT_MS = 10_000;
 const CAPTURE_WAIT_MS = 250; // gpu=virgl: how long a capture waits for the guest's next frame
 const RENDERS = ['webgl', 'offscreen', 'main'];
-const GPUS = ['2d', 'virgl'];
+const GPUS = ['2d', 'virgl', 'venus', 'virgl,venus'];
 
 // Event types and codes (include/uapi/linux/input-event-codes.h).
 const EV_SYN = 0;
@@ -108,8 +115,9 @@ export function displayOptions(hash) {
   if (display === null) return null;
   const render = params.get('render') ?? 'webgl';
   if (!RENDERS.includes(render)) throw new Error(`render= must be ${RENDERS.join(', ')}, not ${render}`);
-  const gpu = params.get('gpu') ?? '2d';
-  if (!GPUS.includes(gpu)) throw new Error(`gpu= must be ${GPUS.join(' or ')}, not ${gpu}`);
+  let gpu = params.get('gpu') ?? '2d';
+  if (gpu === 'venus,virgl') gpu = 'virgl,venus';
+  if (!GPUS.includes(gpu)) throw new Error(`gpu= must be ${GPUS.join(', ')}, not ${gpu}`);
   if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, render, gpu };
   if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, render, gpu };
   const m = /^(\d+)x(\d+)$/.exec(display);
@@ -121,9 +129,25 @@ export function displayOptions(hash) {
   return { width, height, auto: false, render, gpu };
 }
 
+// What gpu= asks for: OpenGL (virgl), Vulkan (venus).
+export function gpuKinds(gpu) {
+  return { gl: gpu === 'virgl' || gpu === 'virgl,venus', venus: gpu === 'venus' || gpu === 'virgl,venus' };
+}
+
 // Whether this browser can render gpu=virgl's 3D: the display's worker with WebGL 2.
 export function virglAvailable(options, canvas) {
   return options.render === 'webgl' && pickRender('webgl', canvas) === 'webgl';
+}
+
+// Whether this browser can render gpu=venus's Vulkan: the display's worker (render=webgl or
+// offscreen) and a WebGPU adapter. A Promise: why not (a string), or null if it can.
+export async function venusUnavailable(options, canvas) {
+  if (options.render === 'main' || pickRender(options.render, canvas) === 'main') return 'it needs the display\'s worker (render=webgl or offscreen)';
+  if (typeof navigator === 'undefined' || !navigator.gpu) return 'this browser has no WebGPU (it needs a secure context: https or localhost)';
+  try {
+    if (await navigator.gpu.requestAdapter()) return null;
+  } catch {}
+  return 'WebGPU has no adapter here (no GPU, or it is blocked)';
 }
 
 // The renderer `wanted` if this browser has it, else the next one that it has.
@@ -461,6 +485,8 @@ export class Display {
           this.render = data.render;
         } else if (data.type === 'virgl') {
           this.virglStats = data.stats;
+        } else if (data.type === 'venus') {
+          this.venusStats = data.stats;
         } else if (data.type === 'virgl-dump') {
           const done = this.captures.get(data.id);
           this.captures.delete(data.id);
@@ -702,19 +728,20 @@ export class Display {
     const u = this.u32;
     return { ...this.counters, frames: this.counts[0], pixels: this.counts[1], render: this.render, enabled: this.enabled,
       width: this.size.width, height: this.size.height, mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES],
-      cursor: this.cursor, locked: this.locked, ...(this.virgl ? { virgl: this.virglStats ?? null } : {}) };
+      cursor: this.cursor, locked: this.locked, ...(this.virgl ? { virgl: this.virglStats ?? null } : {}),
+      ...(this.virgl?.venus ? { venus: this.venusStats ?? null } : {}) };
   }
 }
 
 // vCPU 0's worker: gives the machine its display (`options` from displayOptions) and input devices
 // (after the disks, the network card and the shared directory), and hands the page's events to them.
 export class DisplayHost {
-  constructor(vm, { width, height, virgl = false }) {
+  constructor(vm, { width, height, virgl = false, venus = false, windowPages = 0 }) {
     this.vm = vm;
     this.address = vm.attachGpu(width, height);
-    // gpu=virgl: the ring to the renderer, and the word that wakes this worker (the renderer sets
-    // it when it moved on: poll() then hands the replies to the guest).
-    this.virgl = virgl ? { ring: vm.attachVirgl(), wake: vm.wakeAddress(0) } : null;
+    // gpu=virgl or venus: the ring to the renderer, and the word that wakes this worker (the renderer
+    // sets it when it moved on: poll() then hands the replies to the guest).
+    this.virgl = virgl || venus ? { ring: vm.attachVirgl({ gl: virgl, venus, windowPages }), wake: vm.wakeAddress(0), gl: virgl, venus } : null;
     this.devices = { keyboard: vm.attachInput('keyboard'), tablet: vm.attachInput('tablet'), mouse: vm.attachInput('mouse') };
     this.counters = { batches: 0, dropped: 0, resizes: 0, reconnects: 0 };
   }

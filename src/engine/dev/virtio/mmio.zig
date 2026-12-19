@@ -60,8 +60,11 @@ const r_queue_driver_low = 0x090;
 const r_queue_driver_high = 0x094;
 const r_queue_device_low = 0x0a0;
 const r_queue_device_high = 0x0a4;
+const r_shm_sel = 0x0ac;
 const r_shm_len_low = 0x0b0;
 const r_shm_len_high = 0x0b4;
+const r_shm_base_low = 0x0b8;
+const r_shm_base_high = 0x0bc;
 const r_config_generation = 0x0fc;
 const r_config = 0x100;
 
@@ -80,6 +83,15 @@ pub const Backend = struct {
     notify: *const fn (ctx: *anyopaque, index: u32) void,
     /// The driver reset the device: forget everything in flight.
     reset: *const fn (ctx: *anyopaque) void,
+    /// A shared memory region (guest-physical memory the device provides), if it has one.
+    shm: ?Shm = null,
+};
+
+/// A shared memory region: its id (the device type's meaning) and where it is.
+pub const Shm = struct {
+    id: u32,
+    base: u64,
+    len: u64,
 };
 
 pub const Transport = struct {
@@ -88,6 +100,9 @@ pub const Transport = struct {
     gic: *Gic,
     irq: u32,
     regs: Regs = .{},
+    /// The shared memory region the driver selected (SHMSel; not in `Regs`: only the 3D display
+    /// has a region, and it is never snapshotted).
+    shm_sel: u32 = 0,
 
     /// Everything the driver set (copied as a whole by check mode).
     pub const Regs = struct {
@@ -162,6 +177,11 @@ pub const Transport = struct {
         t.gic.setLevel(0, t.irq, t.regs.interrupt_status != 0);
     }
 
+    fn shmSelected(t: *const Transport) ?Shm {
+        const m = t.backend.shm orelse return null;
+        return if (m.id == t.shm_sel) m else null;
+    }
+
     fn selected(t: *Transport) ?*Queue {
         return t.queueOf(t.regs.queue_sel);
     }
@@ -191,7 +211,11 @@ pub const Transport = struct {
             r_interrupt_status => r.interrupt_status,
             r_status => r.status,
             // No shared memory regions: a length of -1.
-            r_shm_len_low, r_shm_len_high => 0xffff_ffff,
+            // No such region: a length of all ones.
+            r_shm_len_low => if (t.shmSelected()) |m| @as(u32, @truncate(m.len)) else 0xffff_ffff,
+            r_shm_len_high => if (t.shmSelected()) |m| @as(u32, @truncate(m.len >> 32)) else 0xffff_ffff,
+            r_shm_base_low => if (t.shmSelected()) |m| @as(u32, @truncate(m.base)) else 0xffff_ffff,
+            r_shm_base_high => if (t.shmSelected()) |m| @as(u32, @truncate(m.base >> 32)) else 0xffff_ffff,
             r_config_generation => 0,
             else => 0,
         };
@@ -217,6 +241,7 @@ pub const Transport = struct {
                 else => {},
             },
             r_queue_sel => r.queue_sel = v,
+            r_shm_sel => t.shm_sel = v,
             r_queue_num => if (t.selected()) |q| {
                 if (!q.ready and v != 0 and v <= t.backend.queue_max and std.math.isPowerOfTwo(v)) q.num = @intCast(v);
             },

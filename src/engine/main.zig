@@ -1297,14 +1297,33 @@ comptime {
     std.debug.assert(@sizeOf(VirglHost) + 64 <= virgl_heap_bytes);
 }
 
-/// Makes the display 3D-capable (virgl; after `vm_gpu_attach`, before `vm_boot`; not in check
-/// mode, whose reference device couldn't follow the renderer). Returns a `Status`; the page's
-/// renderer reads the ring at `vm_gpu_ring`.
-export fn vm_gpu_virgl() u32 {
+/// Makes the display 3D-capable (after `vm_gpu_attach`, before `vm_boot`; not in check mode, whose
+/// reference device couldn't follow the renderer): `kinds` bit 0 OpenGL (virgl), bit 1 Vulkan
+/// (venus), which also takes the `window_pages` wasm pages right after the RAM as the device's
+/// host-visible window (virgl.zig). Returns a `Status`; the page's renderer reads the ring at
+/// `vm_gpu_ring`.
+export fn vm_gpu_virgl(kinds: u32, window_pages: u32) u32 {
     if (instance.gpu == null or instance.check != null or instance.virgl != null) return @intFromEnum(Status.bad_device);
+    if (kinds == 0 or kinds > 3) return @intFromEnum(Status.bad_device);
+    const venus = kinds & 2 != 0;
+    if (venus != (window_pages != 0)) return @intFromEnum(Status.bad_device);
+    const m = &instance.machine;
+    const ram = m.bus.ram;
+    var window_len: usize = 0;
+    if (venus) {
+        const ram_page: u32 = @intCast(@intFromPtr(ram.ptr) / wasm_page);
+        const first = ram_page + @as(u32, @intCast(ram.len / wasm_page));
+        if (!inMemory(first, window_pages)) return @intFromEnum(Status.bad_ram);
+        window_len = @as(usize, window_pages) * wasm_page;
+        // The code map covers the window too (vm/machine.zig `Bus.window`); nothing ran yet.
+        const code_pages = alloc(machine.CodeMap.len(ram.len + window_len), 16) orelse return @intFromEnum(Status.bad_ram);
+        @memset(code_pages, 0);
+        m.code.pages = code_pages;
+        m.bus.window = window_len;
+    }
     const bytes = alloc(@sizeOf(VirglHost), 64) orelse return @intFromEnum(Status.bad_ram);
     const h: *VirglHost = @ptrCast(@alignCast(bytes.ptr));
-    h.state.init(&h.ring);
+    h.state.init(&h.ring, .{ .gl = kinds & 1 != 0, .venus = venus }, machine.ram_base + ram.len, window_len);
     instance.virgl = h;
     locked(&instance.machine, gpu.Gpu.attachVirgl, .{ &instance.machine.gpu, &h.state });
     return @intFromEnum(Status.ok);

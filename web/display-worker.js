@@ -8,9 +8,13 @@
 // every animation frame it puts the guest's next flipped frame on the canvas (vsync()), and a
 // guest that flips faster than that waits for it, so it flips at the canvas's rate.
 //
+// With gpu=venus the Vulkan renderer (venus.js, imported only then) runs here too, with WebGPU:
+// virgl.js's Renderer takes the ring and hands it what is venus's.
+//
 // Messages: { memory, address, canvas, render, counts, virgl } starts it (answered with { type:
 // 'started', render }: 'webgl', or 'offscreen' if WebGL 2 failed; virgl: null, or { ring, wake,
-// ram, ramBytes } for the renderer, which posts { type: 'virgl', stats } every second);
+// ram, ramBytes, gl, venus, window, windowBytes } for the renderer, which posts { type: 'virgl',
+// stats } every second, and venus.js { type: 'venus', stats });
 // { type: 'capture', id } reads the canvas back ({ type: 'captured', id, image: { width, height,
 // data } or null }); { type: 'virgl-dump', id } answers { type: 'virgl-dump', id, dump } with the
 // renderer's last programs (TGSI and GLSL) for debugging, or null without the renderer.
@@ -24,7 +28,7 @@ let renderer = null;
 // Every animation frame (a timer where a worker has no requestAnimationFrame).
 const nextFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16);
 
-onmessage = ({ data }) => {
+onmessage = async ({ data }) => {
   if (data.type === 'capture') {
     const send = (image) => postMessage({ type: 'captured', id: data.id, image }, image ? [image.data.buffer] : []);
     if (screen) screen.captureNext(send);
@@ -49,8 +53,19 @@ onmessage = ({ data }) => {
   postMessage({ type: 'started', render });
   if (data.virgl) {
     // Without WebGL 2 it still takes the guest's work (and draws nothing).
-    renderer = new Renderer({ ...data.virgl, memory: data.memory, screen: render === 'webgl' ? screen : null,
-      post: (message) => postMessage(message) });
+    const post = (message) => postMessage(message);
+    renderer = new Renderer({ ...data.virgl, memory: data.memory, screen: render === 'webgl' && data.virgl.gl !== false ? screen : null,
+      post });
+    if (data.virgl.venus) {
+      try {
+        const { Venus } = await import('./venus.js');
+        renderer.venus = await Venus.create({ memory: data.memory, window: data.virgl.window, windowBytes: data.virgl.windowBytes,
+          renderer, post });
+      } catch (e) {
+        console.warn(`venus: the renderer didn't start (${e.message}): the guest's Vulkan draws nothing`);
+        console.warn(e);
+      }
+    }
     renderer.start();
   }
   const frame = () => {
