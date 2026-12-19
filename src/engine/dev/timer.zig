@@ -8,6 +8,11 @@
 //! vCPU runs, the counter is a pure function of its state, which keeps check mode's reference
 //! interpreter in step; it never goes backwards; and the instruction count at which a timer
 //! fires is known in advance (`deadline`), so the run loop and JIT regions stop right there.
+//! The extrapolation guesses: when the host held the worker up, the measured rate is too high
+//! for the next slices and the counter gets ahead of the host's clock. It can't go back, so it
+//! runs slower until the host's clock has caught up (`steer`); otherwise every such guess would
+//! add up (and with SMP, vm/machine.zig `readCounter` takes every vCPU to the one furthest
+//! ahead, so the guesses of all of them would add up).
 //! Check mode doesn't follow the host's clock at all (`syncVirtual`), so its runs replay: there
 //! the counter is a function of the instruction count alone (and of the WFIs that skipped ahead),
 //! not of where the run slices ended.
@@ -53,7 +58,11 @@ pub const Timer = extern struct {
     /// The counter was `base` when the vCPU had completed `base_insns` instructions.
     base: u64 = 0,
     base_insns: u64 = 0,
+    /// Ticks per instruction from `base` on: `speed`, or slower while the counter is ahead of
+    /// the host's clock (`steer`).
     rate: u64 = initial_rate,
+    /// The vCPU's speed as measured against the host's clock (ticks per instruction).
+    speed: u64 = initial_rate,
     /// The host time (in ticks) and the instruction count of the last `sync`.
     host: u64 = 0,
     host_insns: u64 = 0,
@@ -80,25 +89,41 @@ fn ticks(insns: u64, rate: u64) u64 {
     return @truncate(@as(u128, insns) * rate >> 32);
 }
 
-/// Brings the counter up to the host time `now` (in ticks; the host clock may start anywhere)
-/// and measures the rate. The engine then updates the timers (the deadline moves).
+/// Brings the counter up to the host time `now` (in ticks; the host clock may start anywhere),
+/// measures the vCPU's speed and sets the rate until the next sync. The engine then updates the
+/// timers (the deadline moves).
 pub fn sync(s: *State, now: u64) void {
     const t = &s.timer;
     const current = count(s);
+    const insns = s.insns -% t.host_insns;
     if (t.synced != 0 and t.idled == 0) {
-        const insns = s.insns -% t.host_insns;
         const elapsed = now -% t.host;
         if (insns >= min_measure_insns and now > t.host) {
-            const measured: u64 = @intCast(@min(@as(u128, elapsed) * one / insns, max_rate));
-            t.rate = std.math.clamp((3 * t.rate + measured) / 4, min_rate, max_rate);
+            // At most twice the speed so far: the host holding the worker up for a while
+            // isn't the vCPU getting slower (`steer` takes care of the counter's lead if the
+            // speed was wrong after all).
+            const measured: u64 = @intCast(@min(@as(u128, elapsed) * one / insns, 2 * @as(u128, t.speed), max_rate));
+            t.speed = std.math.clamp((3 * t.speed + measured) / 4, min_rate, max_rate);
         }
     }
+    t.rate = steer(t.speed, current -| now, @max(insns, min_measure_insns));
     t.base = @max(now, current);
     t.base_insns = s.insns;
     t.host = now;
     t.host_insns = s.insns;
     t.synced = 1;
     t.idled = 0;
+}
+
+/// The rate for the next interval, when the counter is `lead` ticks ahead of the host's clock:
+/// over `horizon` instructions (as many as in the last interval) it gains `lead` ticks fewer
+/// than at `speed`, so it meets the host's clock again by then, but it runs at least at a
+/// quarter of `speed` (a larger lead takes several intervals).
+fn steer(speed: u64, lead: u64, horizon: u64) u64 {
+    if (lead == 0) return speed;
+    const slower = @as(u128, lead) * one / horizon;
+    const rate = if (slower < speed) speed - @as(u64, @intCast(slower)) else 0;
+    return @max(rate, speed / 4, min_rate);
 }
 
 /// Moves the counter forward to `to` (vm/machine.zig `readCounter`: another vCPU has read
@@ -234,22 +259,75 @@ test "the counter extrapolates between syncs and never goes backwards" {
     // 100 MIPS at 62.5 MHz: 0.625 ticks per instruction.
     s.insns = 1_000_000;
     try std.testing.expectEqual(1000 + 625_000, count(&s));
-    // The host says less time passed: the counter keeps its value, and the rate drops toward
-    // the measured 0.1 ticks per instruction.
+    // The host says less time passed: the counter keeps its value, and the speed drops toward
+    // the measured 0.1 ticks per instruction. The counter is ahead of the host's clock, by more
+    // than it would gain in an interval like the last: it runs at a quarter of the speed.
     sync(&s, 1000 + 100_000);
     try std.testing.expectEqual(1000 + 625_000, count(&s));
-    try std.testing.expect(s.timer.rate < initial_rate);
-    // More time passed: the counter jumps to the host's time.
-    const rate = s.timer.rate;
+    const speed = s.timer.speed;
+    try std.testing.expect(speed < initial_rate);
+    try std.testing.expectEqual(speed / 4, s.timer.rate);
+    // More time passed: the counter jumps to the host's time, at the speed again.
     sync(&s, 10_000_000);
     try std.testing.expectEqual(10_000_000, count(&s));
-    try std.testing.expectEqual(rate, s.timer.rate); // no instructions ran: no measurement
+    try std.testing.expectEqual(speed, s.timer.speed); // no instructions ran: no measurement
+    try std.testing.expectEqual(speed, s.timer.rate);
     // An idle interval doesn't count either.
     s.insns += 20_000;
     markIdle(&s);
     sync(&s, 20_000_000);
-    try std.testing.expectEqual(rate, s.timer.rate);
+    try std.testing.expectEqual(speed, s.timer.speed);
     try std.testing.expectEqual(20_000_000, count(&s));
+}
+
+test "a counter ahead of the host's clock slows down until the clock catches up" {
+    var s: State = .{};
+    sync(&s, 0);
+    // 100_000 instructions at the initial 0.625 ticks per instruction, while the host's clock
+    // moved 50_000 ticks: 12_500 ahead.
+    s.insns = 100_000;
+    sync(&s, 50_000);
+    try std.testing.expectEqual(62_500, count(&s));
+    // The measured 0.5 moves the speed to 0.59375; the next 100_000 instructions gain 12_500
+    // ticks fewer than that: 0.46875 per instruction.
+    try std.testing.expectEqual(one * 59_375 / 100_000, s.timer.speed);
+    try std.testing.expectEqual(one * 46_875 / 100_000, s.timer.rate);
+    // The vCPU goes on at 0.5 ticks per instruction: the lead shrinks every interval, and the
+    // counter never goes backwards.
+    var last = count(&s);
+    var lead: u64 = 12_500;
+    for (2..20) |i| {
+        s.insns = i * 100_000;
+        const now = i * 50_000;
+        try std.testing.expect(count(&s) >= last);
+        const ahead = count(&s) -| now;
+        try std.testing.expect(ahead < lead or ahead == 0);
+        lead = ahead;
+        sync(&s, now);
+        last = count(&s);
+    }
+    try std.testing.expect(lead < 100);
+}
+
+test "after the host held the worker up, the counter doesn't stay ahead of its clock" {
+    // 100 MIPS (0.625 ticks per instruction) in slices of 100_000 instructions, reading the
+    // counter halfway; in one slice the host holds the worker up for 16 ms. That slice measures
+    // the vCPU as slow, the next ones run ahead of the host's clock, and the counter can't go
+    // back: it slows down until the clock catches up.
+    var s: State = .{};
+    var now: u64 = 0;
+    var last: u64 = 0;
+    for (0..1000) |i| {
+        sync(&s, now);
+        s.insns += 50_000;
+        try std.testing.expect(count(&s) >= last);
+        last = count(&s);
+        s.insns += 50_000;
+        now += 62_500 + if (i == 100) @as(u64, 1_000_000) else 0;
+    }
+    sync(&s, now);
+    // Within 1000 ticks (16 us); it would stay 1_000_000 ahead otherwise.
+    try std.testing.expect(count(&s) <= now + 1000);
 }
 
 test "the virtual counter follows the instructions and skips WFI to the next timer" {
