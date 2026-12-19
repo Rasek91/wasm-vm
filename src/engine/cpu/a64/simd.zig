@@ -1,6 +1,6 @@
 //! The FP and AdvSIMD instructions of ARMv8.0-A (without the optional FP16, dot product and RDM
-//! extensions), and the Cryptographic Extension's AES and PMULL (cpu/a64/crypto.zig): their
-//! decoding and their reference semantics on the vCPU state.
+//! extensions), and the Cryptographic Extension's (AES, PMULL, SHA-1, SHA-256, SHA-512, SHA-3:
+//! cpu/a64/crypto.zig): their decoding and their reference semantics on the vCPU state.
 //!
 //! The decoder (a64/lower_fp.zig) lowers each instruction to one IR `simd` op that names it by
 //! its encoding, plus the general-purpose register reads and writes it needs, and loads and
@@ -250,7 +250,7 @@ fn dispatch(c: *Ctx) Error!void {
         if (insn >> 31 == 0) return advsimdScalar(c);
         return undef();
     }
-    if (insn >> 31 != 0) return undef(); // Crypto (SHA3, SHA512, SM3, SM4)
+    if (insn >> 31 != 0) return cryptoWide(c); // SHA-512, SHA-3 (and SM3, SM4)
     return advsimdVector(c);
 }
 
@@ -295,7 +295,8 @@ fn advsimdScalar(c: *Ctx) Error!void {
     }
     if (!c.bit(21)) {
         if (c.field(23, 21) == 0 and !c.bit(15) and c.bit(10)) return scalarCopy(c);
-        return undef(); // SHA, three same extra, FP16
+        if (c.field(23, 22) == 0 and !c.bit(15) and c.field(11, 10) == 0) return shaThree(c);
+        return undef(); // three same extra, FP16
     }
     if (c.field(11, 10) == 0) return threeDifferent(c, true);
     if (c.bit(10)) return threeSame(c, true);
@@ -303,6 +304,7 @@ fn advsimdScalar(c: *Ctx) Error!void {
         switch (insn >> 17 & 0x1f) {
             0b10000 => return twoRegMisc(c, true),
             0b11000 => return scalarPairwise(c),
+            0b10100 => return shaTwo(c),
             else => return undef(),
         }
     }
@@ -929,6 +931,75 @@ fn aes(c: *Ctx) Error!void {
         0b00101 => crypto.aesd(d, n),
         0b00110 => crypto.aesmc(n),
         else => crypto.aesimc(n),
+    }, 128);
+}
+
+/// SHA1C, SHA1P, SHA1M, SHA1SU0, SHA256H, SHA256H2, SHA256SU1 (three-register SHA).
+fn shaThree(c: *Ctx) Error!void {
+    if (c.insn >> 24 != 0x5e) return undef();
+    const opcode = c.field(14, 12);
+    if (opcode == 0b111) return undef();
+    const s = c.s orelse return;
+    const d = vget(s, c.rd());
+    const n = vget(s, c.rn());
+    const m = vget(s, c.rm());
+    vset(s, c.rd(), switch (opcode) {
+        0b000 => crypto.sha1Hash(.c, d, @truncate(n), m),
+        0b001 => crypto.sha1Hash(.p, d, @truncate(n), m),
+        0b010 => crypto.sha1Hash(.m, d, @truncate(n), m),
+        0b011 => crypto.sha1su0(d, n, m),
+        0b100 => crypto.sha256Hash(d, n, m, true),
+        0b101 => crypto.sha256Hash(n, d, m, false),
+        else => crypto.sha256su1(d, n, m),
+    }, 128);
+}
+
+/// SHA1H, SHA1SU1, SHA256SU0 (two-register SHA).
+fn shaTwo(c: *Ctx) Error!void {
+    if (c.insn & 0xfffe_0c00 != 0x5e28_0800) return undef();
+    const opcode = c.field(16, 12);
+    if (opcode > 0b00010) return undef();
+    const s = c.s orelse return;
+    const d = vget(s, c.rd());
+    const n = vget(s, c.rn());
+    vset(s, c.rd(), switch (opcode) {
+        0b00000 => crypto.sha1h(n),
+        0b00001 => crypto.sha1su1(d, n),
+        else => crypto.sha256su0(d, n),
+    }, 128);
+}
+
+/// SHA512H, SHA512H2, SHA512SU0, SHA512SU1, EOR3, RAX1, XAR, BCAX (bits 31:24 = 0xce).
+fn cryptoWide(c: *Ctx) Error!void {
+    const insn = c.insn;
+    if (insn >> 24 != 0xce) return undef();
+    const Kind = enum { sha512h, sha512h2, sha512su1, rax1, sha512su0, eor3, bcax, xar };
+    const kind: Kind = if (insn & 0xffe0_f000 == 0xce60_8000)
+        @enumFromInt(c.field(11, 10)) // SHA512H, SHA512H2, SHA512SU1, RAX1
+    else if (insn & 0xffff_fc00 == 0xcec0_8000)
+        .sha512su0
+    else if (insn & 0xffe0_8000 == 0xce00_0000)
+        .eor3
+    else if (insn & 0xffe0_8000 == 0xce20_0000)
+        .bcax
+    else if (insn & 0xffe0_0000 == 0xce80_0000)
+        .xar
+    else
+        return undef();
+    const s = c.s orelse return;
+    const d = vget(s, c.rd());
+    const n = vget(s, c.rn());
+    const m = vget(s, c.rm());
+    const a = vget(s, c.field(14, 10));
+    vset(s, c.rd(), switch (kind) {
+        .sha512h => crypto.sha512h(d, n, m),
+        .sha512h2 => crypto.sha512h2(d, n, m),
+        .sha512su1 => crypto.sha512su1(d, n, m),
+        .rax1 => crypto.rax1(n, m),
+        .sha512su0 => crypto.sha512su0(d, n),
+        .eor3 => n ^ m ^ a,
+        .bcax => n ^ (m & ~a),
+        .xar => crypto.xar(n, m, @truncate(c.field(15, 10))),
     }, 128);
 }
 

@@ -397,8 +397,11 @@ const n_i32 = 5;
 /// The address of a fast TLB entry or a link (an i32 or an i64, as addresses are).
 const l_entry_addr = l_kind + n_i32;
 /// The v128 locals of a region with SIMD&FP ops: the scratch, the flag accumulators, the V
-/// registers. The i64 locals of the values follow (`Fn.l_values`).
+/// registers. The i32 scratch of its inline code follows (`Fn.ilocal`), then the i64 locals
+/// of the values (`Fn.l_values`).
 const l_v128 = l_entry_addr + 1;
+/// The i32 scratch locals of a region with SIMD&FP ops (for jit/emit_simd.zig).
+pub const n_iscratch = 9;
 /// The most bytes of the locals' declarations.
 const max_locals_bytes = 32;
 
@@ -473,7 +476,7 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
         .scratch = scratch,
         .l_v128 = l_v128,
         .l_flags = l_v128 + n_vscratch,
-        .l_values = l_v128 + n_v128,
+        .l_values = l_v128 + n_v128 + @as(u32, if (has_simd) n_iscratch else 0),
         .has_simd = has_simd,
         .vregs = vregs,
     };
@@ -483,7 +486,7 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
     // The fixed i64s, the i32s, the address, the v128s if there are SIMD&FP ops, the values.
     var buf: [max_locals_bytes]u8 = undefined;
     var d: Writer = .{ .buf = &buf };
-    d.uleb(if (has_simd) 5 else 4);
+    d.uleb(if (has_simd) 6 else 4);
     d.uleb(n_i64);
     d.byte(@intFromEnum(ValType.i64));
     d.uleb(n_i32);
@@ -493,6 +496,8 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
     if (has_simd) {
         d.uleb(n_v128);
         d.byte(@intFromEnum(ValType.v128));
+        d.uleb(n_iscratch);
+        d.byte(@intFromEnum(ValType.i32));
     }
     d.uleb(f.n_values);
     d.byte(@intFromEnum(ValType.i64));
@@ -1150,6 +1155,12 @@ const Fn = struct {
     /// The ops of the block being emitted.
     pub fn opsOf(f: *const Fn) []const ir.Op {
         return f.block.ops;
+    }
+
+    /// i32 scratch local `i`.
+    pub fn ilocal(f: *const Fn, i: u32) u32 {
+        std.debug.assert(f.has_simd and i < n_iscratch);
+        return f.l_values - n_iscratch + i;
     }
 
     /// Pushes 1 if condition `c` holds for the NZCV value `nzcv`, else 0 (an i64).
