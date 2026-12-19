@@ -138,8 +138,11 @@ pub const Kernel = struct {
 };
 
 /// Unpacks the kernel file staged at `ram[file_offset..][0..len]` to its place, zeroes the
-/// rest of its memory and the staging area, and returns where it is.
-pub fn load(ram: []u8, file_offset: usize, len: usize) Error!Kernel {
+/// rest of its memory (the BSS) and the staging area, and returns where it is. `fresh`: RAM is
+/// zeros apart from the staged file (a new wasm memory), so the memory between the kernel's end
+/// and the staging area stays untouched (zeroing it would make all of RAM resident before the
+/// guest runs); else that is zeroed too.
+pub fn load(ram: []u8, file_offset: usize, len: usize, fresh: bool) Error!Kernel {
     const file = ram[file_offset..][0..len];
     const n = try unpack(file, ram[kernel_offset..file_offset]);
     const h = try header(ram[kernel_offset..][0..n]);
@@ -149,8 +152,13 @@ pub fn load(ram: []u8, file_offset: usize, len: usize) Error!Kernel {
     if (entry + size > ram.len or n + @as(usize, @intCast(h.text_offset)) > file_offset - kernel_offset)
         return error.TooLarge;
     if (h.text_offset != 0) std.mem.copyBackwards(u8, ram[entry..][0..n], ram[kernel_offset..][0..n]);
-    // The staging area may overlap the BSS: zero both.
-    @memset(ram[entry + n .. @max(entry + size, file_offset + len)], 0);
+    // The staging area may overlap the BSS (the Image itself ends below it: checked above).
+    if (fresh) {
+        @memset(ram[entry + n .. entry + size], 0);
+        @memset(ram[@max(entry + size, file_offset)..@max(entry + size, file_offset + len)], 0);
+    } else {
+        @memset(ram[entry + n .. @max(entry + size, file_offset + len)], 0);
+    }
     @memset(ram[kernel_offset..entry], 0);
     return .{ .entry = entry, .end = entry + size };
 }
@@ -257,25 +265,41 @@ test load {
     const gpa = std.testing.allocator;
     const ram = try gpa.alloc(u8, 8 << 20);
     defer gpa.free(ram);
-    @memset(ram, 0xaa);
     var buf: [4096]u8 = undefined;
     const gz = try gzip(gpa, testImage(&buf, 0x10_0000));
     defer gpa.free(gz);
     const at = stageOffset(ram.len, gz.len).?;
     try std.testing.expectEqual(0, at % stage_align);
-    @memcpy(ram[at..][0..gz.len], gz);
-    const k = try load(ram, at, gz.len);
-    try std.testing.expectEqual(Kernel{ .entry = kernel_offset, .end = kernel_offset + 0x10_0000 }, k);
-    try std.testing.expectEqualSlices(u8, testImage(&buf, 0x10_0000), ram[kernel_offset..][0..4096]);
-    // BSS and the staging area are zero.
-    try std.testing.expect(std.mem.allEqual(u8, ram[kernel_offset + 4096 .. k.end], 0));
-    try std.testing.expect(std.mem.allEqual(u8, ram[at..][0..gz.len], 0));
-    try std.testing.expectEqual(4 << 20, initrdOffset(k));
+    for ([_]bool{ true, false }) |fresh| {
+        @memset(ram, 0xaa);
+        @memcpy(ram[at..][0..gz.len], gz);
+        const k = try load(ram, at, gz.len, fresh);
+        try std.testing.expectEqual(Kernel{ .entry = kernel_offset, .end = kernel_offset + 0x10_0000 }, k);
+        try std.testing.expectEqualSlices(u8, testImage(&buf, 0x10_0000), ram[kernel_offset..][0..4096]);
+        // BSS and the staging area are zero; what is between them only if RAM wasn't fresh (a
+        // fresh RAM's 0xaa here stands for the zeros it already has).
+        try std.testing.expect(std.mem.allEqual(u8, ram[kernel_offset + 4096 .. k.end], 0));
+        try std.testing.expect(std.mem.allEqual(u8, ram[at..][0..gz.len], 0));
+        try std.testing.expect(std.mem.allEqual(u8, ram[k.end..at], if (fresh) 0xaa else 0));
+        try std.testing.expectEqual(0xaa, ram[kernel_offset - 1]);
+        try std.testing.expectEqual(4 << 20, initrdOffset(k));
+    }
+
+    // The BSS ending inside the staging area, and past it.
+    for ([_]u64{ at + 16 - kernel_offset, at + stage_align / 2 - kernel_offset }) |image_size| {
+        @memset(ram, 0xaa);
+        const gz2 = try gzip(gpa, testImage(&buf, image_size));
+        defer gpa.free(gz2);
+        @memcpy(ram[at..][0..gz2.len], gz2);
+        const k = try load(ram, at, gz2.len, true);
+        try std.testing.expect(std.mem.allEqual(u8, ram[kernel_offset + 4096 .. @max(k.end, at + gz2.len)], 0));
+        try std.testing.expect(std.mem.allEqual(u8, ram[@max(k.end, at + gz2.len)..], 0xaa));
+    }
 
     // An image_size beyond RAM.
     const big = try gzip(gpa, testImage(&buf, 64 << 20));
     defer gpa.free(big);
     @memcpy(ram[at..][0..big.len], big);
-    try std.testing.expectError(error.TooLarge, load(ram, at, big.len));
+    try std.testing.expectError(error.TooLarge, load(ram, at, big.len, true));
     try std.testing.expectEqual(null, stageOffset(ram.len, 7 << 20));
 }

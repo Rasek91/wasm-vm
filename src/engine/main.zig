@@ -158,6 +158,9 @@ pub const Vm = struct {
     /// The kernel loaded by `loadKernel`, and the initrd (RAM offsets).
     kernel: ?image.Kernel,
     initrd: ?[2]usize,
+    /// Whether the RAM is still as `init` got it, zeros: nothing unpacked, loaded, restored or
+    /// run on it since (staged kernel files aside). `loadKernel` zeroes less then.
+    ram_fresh: bool,
     dtb_builder: dtb.Builder,
     /// The network behind the network card, if it has one (`attachNet`).
     net: ?*NetHost,
@@ -172,8 +175,8 @@ pub const Vm = struct {
     disk_order: [machine.max_disks]InOrder(2 * blk.queue_max),
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
-    /// entry of `cpus`, with the JIT and check mode off. `code_pages` needs
-    /// `machine.CodeMap.len(ram.len)` bytes.
+    /// entry of `cpus`, with the JIT and check mode off. `ram` must be zeros (a new wasm memory
+    /// is). `code_pages` needs `machine.CodeMap.len(ram.len)` bytes.
     pub fn init(vm: *Vm, ram: []u8, code_pages: []u8, cpus: []const *Cpu) void {
         vm.uart_out = .fixed(&vm.uart_buffer);
         vm.uart_taken = 0;
@@ -189,6 +192,7 @@ pub const Vm = struct {
         vm.check = null;
         vm.kernel = null;
         vm.initrd = null;
+        vm.ram_fresh = true;
         vm.net = null;
         vm.share = null;
         vm.gpu = null;
@@ -216,14 +220,19 @@ pub const Vm = struct {
     /// more than one vCPU (to start the others), else UNDEFINED.
     pub fn loadElf(vm: *Vm, file: []const u8) elf.Error!void {
         vm.machine.psci = vm.n_cpus > 1;
+        vm.ram_fresh = false;
         vm.reset(try vm.machine.loadElf(file), 0);
     }
 
-    /// Unpacks the kernel file the host staged at RAM offset `at` (`image.stageOffset`).
+    /// Unpacks the kernel file the host staged at RAM offset `at` (`image.stageOffset`). On fresh
+    /// RAM it zeroes only the kernel's BSS and the staging area, so the pages in between stay
+    /// untouched (not resident) until the guest uses them; else all of it.
     pub fn loadKernel(vm: *Vm, at: usize, len: usize) image.Error!void {
         vm.kernel = null;
         vm.initrd = null;
-        vm.kernel = try image.load(vm.machine.bus.ram, at, len);
+        const fresh = vm.ram_fresh;
+        vm.ram_fresh = false;
+        vm.kernel = try image.load(vm.machine.bus.ram, at, len, fresh);
     }
 
     pub const LoadError = loader.Error || image.Error;
@@ -240,11 +249,10 @@ pub const Vm = struct {
         const kernel_size: usize = @intCast(@min(p.kernel.size(), ram.len));
         const at = image.stageOffset(ram.len, kernel_size) orelse return error.TooLarge;
         try p.kernel.read(ram[at..][0..kernel_size]);
-        if (d.missed) {
-            // Ask for the initrds now too: one round of fetches for all of it.
-            for (p.initrds) |i| try i.read(null);
-            return error.Missing;
-        }
+        // Ask for the initrds now too: one round of fetches for all of it. The kernel is unpacked
+        // once everything is there, so only once, onto fresh RAM (`loadKernel`).
+        for (p.initrds) |i| try i.read(null);
+        if (d.missed) return error.Missing;
         try vm.loadKernel(at, kernel_size);
         const start = image.initrdOffset(vm.kernel.?);
         var end = start;
@@ -276,6 +284,7 @@ pub const Vm = struct {
             .virtio_slots = vm.machine.virtioSlots(),
         }, ram[0..image.dtb_max]);
         vm.machine.psci = true;
+        vm.ram_fresh = false;
         vm.reset(machine.ram_base + kernel.entry, machine.ram_base);
     }
 
@@ -576,6 +585,7 @@ pub const Vm = struct {
     /// one it was taken of (its devices attached, nothing booted, no vCPU run). Returns the extents
     /// the snapshot's data goes to (in `out`); once it's there, `restored`.
     pub fn restore(vm: *Vm, image_id: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) snap.LoadError![]const snap.Extent {
+        vm.ram_fresh = false;
         var states: [smp.max_cpus]*state.State = undefined;
         for (vm.cpus[0..vm.n_cpus], states[0..vm.n_cpus]) |c, *st| st.* = &c.slot.state;
         return snap.load(&vm.machine, vm.parts(&states), comptime pack(build_options.version), image_id, bytes, out, why);
@@ -1721,6 +1731,7 @@ const TestVm = struct {
         errdefer gpa.destroy(vm);
         const ram = try gpa.alloc(u8, ram_size);
         errdefer gpa.free(ram);
+        @memset(ram, 0);
         const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
         errdefer gpa.free(code_pages);
         const cpus = try gpa.alloc(*Cpu, n_cpus);
@@ -1810,6 +1821,14 @@ test "Vm boots boot.img like a Linux kernel" {
     try std.testing.expectEqual(machine.ram_base + image.kernel_offset, t.cpuState(0).pc);
     try std.testing.expectEqual(machine.Stop.poweroff, t.run(0, 1_000_000, 0));
     try std.testing.expectEqualStrings("boot ok console=ttyAMA0 boot-test\n", t.takeUart(0));
+
+    // Loaded again on RAM that isn't fresh: the memory between the kernel and the staging area is
+    // zeroed too, so the guest finds what it found the first time.
+    const end = t.kernel.?.end;
+    @memset(ram[end..at], 0xaa);
+    @memcpy(ram[at..][0..file.len], file);
+    try t.loadKernel(at, file.len);
+    try std.testing.expect(std.mem.allEqual(u8, ram[end..], 0));
 
     // Bare ELFs on one vCPU get no PSCI: HVC is UNDEFINED again.
     try t.loadElf(@embedFile("hello.elf"));
