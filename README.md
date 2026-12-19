@@ -1031,26 +1031,37 @@ and `?ram` default to the snapshot's, and the engine says what doesn't match. Af
   The guest keeps its address and DHCP lease, since the network always hands out the same ones.
 - The shared directory's open files are reopened by path the next time the guest uses them. A file
   the host removed or renamed in the meantime gives an error.
-- The guest's clock continues from the snapshot's time, so its wall clock lags behind by however
-  long the snapshot sat. The RTC reads the real time, so `hwclock -s` in the guest fixes this
-  (Debian has it in util-linux-extra; without it, `date -s @$(cat /sys/class/rtc/rtc0/since_epoch)`
-  does the same), and so does NTP (chrony, systemd-timesyncd, busybox `ntpd`) if the guest has
-  network.
-- `?catchup=1` makes the guest's clock catch up by itself instead: its counter jumps forward by
-  the time the snapshot sat, as if the guest had slept meanwhile. So `date` is right again,
-  timers that came due meanwhile fire, and `uptime` counts the time too. This needs nothing in the
-  guest (no agent, no NTP). The jump waits for a quiet moment, when every vCPU waits for an
-  interrupt with no timer due soon: a guest caught in the middle of something takes the time that
-  passed in a moment for a stall (the kernel's RCU and soft lockup warnings).
-  `window.vmResumed.caughtUp` says when it happened. Limits:
-  - A guest that is never quiet (a busy one; an idle Debian sometimes isn't either) never catches
-    up, and its clock stays behind as without `?catchup=1`.
-  - systemd counts the jump against the watchdog of its services: after a jump of more than about
-    3 minutes it kills and restarts journald, logind, udevd, resolved, timesyncd and networkd
-    (Debian's log shows "Watchdog timeout"). They come back by themselves, but on such guests
-    `hwclock -s` or NTP is the gentler fix. Alpine (OpenRC) takes jumps of any size quietly.
+- The guest's clock catches up with the time the snapshot sat, as if the guest had slept meanwhile.
+  So `date` is right again, timers that came due meanwhile fire, and `uptime` counts the time too.
+  This needs nothing in the guest (no agent, no NTP). The guest's counter (the clock its kernel
+  runs on) moves forward in steps, only while every vCPU waits for an interrupt and the guest
+  waits for no disk or shared directory reply: a guest caught in the middle of something would take the time that
+  passed in a moment for a stall (the kernel's soft lockup, RCU stall and hung task warnings).
+  - The steps are 30 seconds at most, so the timers that come due in one step fire before the
+    next one is made. That way systemd's services ping their watchdogs in time, and systemd
+    doesn't kill and restart them, which it does after one jump of more than 3 minutes. While a
+    timer is due within 50 ms, the step only goes as far as that timer.
+  - Each step runs the guest's timers that came due, and what they start, before the next one. An
+    idle Alpine catches up an hour in under a second, or a few seconds with programs that wake up
+    every second. Debian takes minutes: systemd's services and the hourly and daily jobs that came
+    due keep it busy. So whatever is left 10 seconds after the resume goes in one step, at the next
+    moment every vCPU waits with no timer due soon. If that step is longer than 3 minutes, systemd
+    may restart the services whose watchdog it overran (journald, logind, udevd, networkd, ...).
+    They come back by themselves.
+  - `window.vmResumed.caughtUp` says when it was done, in how many steps and how long the last one
+    was; `window.vmResumed.behindMs` says how far behind the clock is meanwhile.
+
+  Limits:
+  - A guest that is never quiet (a busy one) catches up only once it is idle. Until then its clock
+    stays behind.
   - If the host's clock is behind the snapshot's (another machine), there is nothing to catch up.
-- In check mode (`?check=1`) the clock follows the instructions, as always there (no `?catchup=1`).
+  - `?catchup=0` turns this off: the guest's clock then continues from the snapshot's time, so its
+    wall clock lags behind by however long the snapshot sat. The RTC reads the real time, so
+    `hwclock -s` in the guest fixes this (Debian has it in util-linux-extra; without it,
+    `date -s @$(cat /sys/class/rtc/rtc0/since_epoch)` does the same), and so does NTP (chrony,
+    systemd-timesyncd, busybox `ntpd`) if the guest has network.
+- In check mode (`?check=1`) the clock follows the instructions, as always there: it doesn't catch
+  up, so a resumed run and its replays stay the same.
 
 Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
 snapshot taken in check mode (and only those; a normal page resumes only normal ones). The
@@ -1186,8 +1197,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting; with
   `?check=1` the latest one taken in check mode, and with `?replay=` too a log of a run resumed
   from it
-- `?catchup=1`: resuming, the guest's clock catches up with the time the snapshot sat (above; not in
-  check mode)
+- `?catchup=0`: resuming, the guest's clock continues from the snapshot's time instead of catching
+  up with the time the snapshot sat (above; check mode never catches up)
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a

@@ -65,8 +65,9 @@
 //                    snapshot's); the disks go back to what they were then. With ?check=1 it resumes
 //                    a snapshot taken in check mode (only those), and the run goes on in lockstep;
 //                    with ?replay= too, the log of a run resumed from that snapshot.
-//   ?catchup=1       resuming: the guest's clock catches up with the time the snapshot sat (below);
-//                    not in check mode. Without it the clock goes on from the snapshot's time.
+//   ?catchup=0       resuming: the guest's clock goes on from the snapshot's time (it lags by the
+//                    time the snapshot sat) instead of catching up with it (the default, below; never
+//                    in check mode).
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
@@ -162,12 +163,14 @@
 //     gone; its address and DHCP lease stay valid (the network hands out fixed ones);
 //   - the shared directory's open files are opened again by path when the guest next uses them (one
 //     removed or renamed by the host meanwhile gives an error);
-//   - the guest's clock goes on from the snapshot's time: its wall clock lags by the time between
-//     snapshot and resume (hwclock -s or NTP fixes it; the RTC reads the real time). With
-//     ?catchup=1 it catches up instead: its counter jumps by that time, at the first moment every
-//     vCPU waits for a timer that isn't due soon (a busy guest's once it idles), as if the guest
-//     had slept meanwhile. Its wall clock is the host's again, timers that came due fire, uptime
-//     counts the time too; systemd restarts the services whose watchdog the jump overran;
+//   - the guest's clock catches up with the time between snapshot and resume, as if the guest had
+//     slept meanwhile: its counter moves forward by that time in steps of 30 s at most, each at a
+//     moment every vCPU waits for a timer that isn't due soon (a busy guest's once it idles), and
+//     what is left 10 s after the resume in one step (worker.js catchUp). Its wall clock is the
+//     host's again, timers that came due fire (each step's before the next: systemd's watchdogs
+//     see their pings), uptime counts the time too. With ?catchup=0 (and in check mode) the clock
+//     goes on from the snapshot's time instead: its wall clock lags by the time it sat (hwclock -s
+//     or NTP fixes it; the RTC reads the real time);
 //   - the disks go back to the snapshot (the writes since are discarded);
 //   - check mode's snapshots also have the disks' writes (in memory there); a resumed run's input
 //     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
@@ -219,7 +222,8 @@ const params = new URLSearchParams(location.search);
 let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
-const catchUp = params.get('catchup') === '1';
+// Resuming: the guest's clock catches up with the time the snapshot sat (not in check mode).
+const catchUp = params.get('catchup') !== '0' && !check;
 const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
 let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 // (Default: settings.js defaultCpus, the host's cores up to 4; 1 in check mode and for ?bare=.)
@@ -644,7 +648,7 @@ async function main() {
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 43)) throw new Error(`?rtc must be now or seconds since 1970, not ${params.get('rtc')}`);
   if (params.has('catchup') && !['0', '1'].includes(params.get('catchup'))) throw new Error(`?catchup must be 0 or 1, not ${params.get('catchup')}`);
-  if (catchUp && check) throw new Error('?catchup=1 doesn\'t apply in check mode: its clock follows the instructions');
+  if (params.get('catchup') === '1' && check) throw new Error('?catchup=1 doesn\'t apply in check mode: its clock follows the instructions');
   // The input log to replay, and the snapshot its run resumed (null: a run from boot).
   let replay = null;
   let replayOutput = null; // the recorded output, compared with this run's (replay.js)
@@ -1048,7 +1052,7 @@ async function main() {
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
   const snapshots = { busy: false, paused: null, done: null };
-  let clockMs = 0; // resuming: how long ago the snapshot was taken (with ?catchup=1 the guest's clock catches up)
+  let clockMs = 0; // resuming: how long ago the snapshot was taken (the guest's clock catches up, unless ?catchup=0)
   const takeSnapshot = async () => {
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
     if (readies < nCpus) throw new Error('the machine is still starting');
@@ -1301,14 +1305,18 @@ async function main() {
           `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
         break;
       case 'resumed':
-        window.vmResumed = { id: snapshot.id, ...data, clockMs, catchUp, caughtUp: null };
+        // behindMs: how far the guest's clock is behind now (what it hasn't caught up yet).
+        window.vmResumed = { id: snapshot.id, ...data, clockMs, catchUp, caughtUp: null,
+          get behindMs() {
+            return options.clockJump ? Math.max(clockMs - new Float64Array(options.clockJump, 0, 1)[0], 0) : clockMs;
+          } };
         status(`resumed snapshot ${snapshot.id} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
           `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''}` +
-          `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, once it is idle` :
-            `; the guest's clock is ${duration(clockMs)} behind, the time it sat (?catchup=1 catches it up)`})`);
+          `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
+            `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
         break;
       case 'caught-up':
-        window.vmResumed.caughtUp = { ms: data.ms, afterMs: data.afterMs };
+        window.vmResumed.caughtUp = { ms: data.ms, afterMs: data.afterMs, steps: data.steps, lastMs: data.lastMs };
         break;
       case 'warning':
         warnings.push(data.message);
@@ -1450,15 +1458,16 @@ async function main() {
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
   const starting = () => (snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
   status(starting());
-  // Resuming: the page's clock goes on from the snapshot's. With ?catchup=1 it then catches up with
-  // the time since it was taken (`clockMs`: none if the host's clock is behind the snapshot's) in
-  // one jump, at the guest's first quiet moment (worker.js catchUp). Check mode's clock follows the
+  // Resuming: the page's clock goes on from the snapshot's. Unless ?catchup=0, it then catches up
+  // with the time since it was taken (`clockMs`: none if the host's clock is behind the snapshot's)
+  // in steps, at the guest's quiet moments (worker.js catchUp). Check mode's clock follows the
   // instructions.
   if (snapshot) {
     options.timeOrigin = performance.timeOrigin + performance.now() - snapshot.nowMs;
     if (!check) clockMs = Math.max(options.timeOrigin - (snapshot.clockOrigin ?? options.timeOrigin), 0);
     if (catchUp && clockMs > 0) {
-      options.clockJump = new SharedArrayBuffer(8 * (4 + nCpus));
+      // Float64s 0-2 and one per vCPU, then Int32s: the steps made and one per vCPU.
+      options.clockJump = new SharedArrayBuffer(8 * (3 + nCpus) + 4 * (1 + nCpus));
       new Float64Array(options.clockJump, 0, 3).set([0, clockMs, Infinity]);
     }
   }
