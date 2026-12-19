@@ -125,15 +125,8 @@ pub fn build(b: *std.Build) void {
     // Just zig-out/bin/wasm-vm (e.g. for build/Dockerfile.wisp), without the engines and the page.
     const cli_step = b.step("cli", "Build only the wasm-vm binary");
     cli_step.dependOn(&b.addInstallArtifact(cli, .{}).step);
-    // The page goes next to the engines: zig-out/web/{index.html,main.js,worker.js,vendor/}.
+    // The page goes next to the engines: zig-out/web/{index.html,main.js,worker.js,sw.js,vendor/}.
     b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "" });
-    // A service worker controls only the pages at or below its directory: this one goes next to
-    // index.html (web/vendor/README.md).
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(
-        b.path("web/vendor/coi-serviceworker.js"),
-        .{ .custom = "web" },
-        "coi-serviceworker.js",
-    ).step);
 
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
@@ -199,7 +192,7 @@ pub fn build(b: *std.Build) void {
     // memory, snapshot compression and export files (web/pack.js), and the display's options and
     // frames (web/display.js), the 3D renderer and its shaders (web/virgl.js, web/tgsi.js), and venus
     // with its codec and shader translator (web/venus.js, web/venus-codec.js, web/spirv.js), in node.
-    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs", "test/node/display.mjs", "test/node/virgl.mjs", "test/node/venus.mjs" }) |script| {
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/snapshot.mjs", "test/node/display.mjs", "test/node/virgl.mjs", "test/node/venus.mjs", "test/node/offline.mjs" }) |script| {
         const node_tests = b.addSystemCommand(&.{ "node", script });
         node_tests.has_side_effects = true;
         test_step.dependOn(&node_tests.step);

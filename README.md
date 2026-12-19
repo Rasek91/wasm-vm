@@ -17,7 +17,7 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
 ```
 - `zig-out/bin/wasm-vm`: the command line tool, a static Linux binary (x86_64; another with e.g.
   `-Dtarget=aarch64-linux-musl`). `zig build cli` builds only this.
-- `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, `coi-serviceworker.js`),
+- `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, the service worker `sw.js`),
   `fetchnet.wasm` (the fetch network's end in the page, below), `ocipull.wasm` (the page's OCI
   pull, below) and the two engine builds:
   `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
@@ -107,7 +107,7 @@ browser's logs.
   `--devtools-port` (default: free ones the system picks), and `--url <url>` to open a page served
   by something else, e.g.
   `python3 -m http.server -d zig-out/site 8000` and `--url http://127.0.0.1:8000/`: without the
-  COOP/COEP headers the page is isolated by coi-serviceworker (it says which).
+  COOP/COEP headers the page is isolated by its service worker, `sw.js` (it says which).
 - `--oci <ref>` boots an OCI image (`#oci=<ref>`, no network) instead of the scenarios and checks
   `uname -a` and `/etc/os-release`, e.g. from the site's own registry:
   `--url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24`.
@@ -121,7 +121,7 @@ CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and ru
 and `zig build test-node`, and for src/tailnet/ `gofmt`, `go vet` (for the host and for js/wasm),
 the Go unit tests with the race detector, and `build/tailnet.sh` twice from two directories (the
 same bytes). `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
-on it (every scenario in engine32 from a static server through coi-serviceworker, also `#oci=`
+on it (every scenario in engine32 from a static server through the service worker, also `#oci=`
 from the site's registry there and `boot`, `apk` and `display` on the desktop demo, and every
 scenario in engine64 with 2 vCPUs from `wasm-vm serve`), on pull requests too; it pushes the demo
 images to ghcr.io, deploys the site from main and runs `zig build e2e` against the deployed site
@@ -219,6 +219,21 @@ The machine is hard to lose by mistake:
   it, and asks again.
 - A second tab of the same image keeps its disk writes in memory only (the first has the disk):
   it shows a "writes not saved" badge in the bar for as long as it runs (a tap says why).
+- Offline: after one visit the page itself (its scripts and engines, about 5 MB) loads without a
+  network, from its service worker's cache (`web/sw.js`), installed as an app or not. "Make
+  available offline" (in the menu) downloads the whole image into the browser's storage, with its
+  progress in the status line and on the button (a click stops it; the next one goes on): its
+  kernel, initrd and every chunk of its disk that isn't all zeros (the demo about 65 MB, the
+  desktop about 180 MB; for more than 200 MB it asks first, saying how much at most). The image
+  then boots without a network. Without it an image booted online before still has what it read
+  (chunks are kept as they're fetched), and the status line says that the rest loads once the
+  network is back. Storage lists the offline images, their size and what booting read, to
+  remove. A new version of the site is picked up on the next load online: its service worker
+  downloads all the new files (checking each one's SHA-256) before the page switches to them and
+  reloads, so the page never runs a mix of two versions; with another tab of the site open the
+  page keeps the old version until that one closes. A new version of an image (its vm.json
+  changed) shows "Update offline copy": the chunks it shares with the old one are copied, not
+  downloaded.
 
 The "Settings" button (in the bar, or under Menu on a phone) sets these options without editing
 the URL: the image (the demo, the desktop demo or another image's URL), RAM, CPUs, the display
@@ -1259,9 +1274,12 @@ main only when the repository is set up for it; until then the deploy job is ski
 The site is then at `https://<owner>.github.io/wasm-vm/` and boots the demo;
 `#wisp=wss://<your wisp server>/&token=<token>` gives it a network. Pages can't send the COOP/COEP
 headers that make the page cross-origin isolated (needed for the shared memory of the vCPUs):
-coi-serviceworker (`web/vendor/`) adds them from a service worker, so the first visit reloads
-once. The page has it send `Cross-Origin-Embedder-Policy: require-corp` in every browser (its own
-default for browsers that aren't Chrome or Firefox is `credentialless`, which Safari doesn't have). The same goes for any other static host serving `zig-out/site` over https. After deploying,
+the page's service worker (`web/sw.js`) adds them, so the first visit reloads once. It sends
+`Cross-Origin-Embedder-Policy: require-corp` in every browser (`credentialless` isn't in Safari).
+It also keeps the page's files for offline use, all of one version: `build/site.sh` writes the
+version and every file's SHA-256 into it, so a deployment is a new version, which the page picks
+up on its next load online (above, the demo). The same goes for any other static host serving
+`zig-out/site` over https. After deploying,
 the workflow boots the live site with `zig build e2e` (both engines, and `#oci=` from its
 registry).
 
@@ -1470,7 +1488,7 @@ The page reaches the server at `ws://<pi-lan-ip>:8080/`:
   uses, among them [Tailscale](https://github.com/tailscale/tailscale) and wireguard-go (BSD-3 and
   MIT), gVisor (Apache 2.0) and Go itself (BSD-3), unmodified; `tailnet-licenses.txt` next to it has
   each one's licence. `wasm_exec.js` is the Go toolchain's (BSD-3).
-- `web/vendor/`: xterm.js and coi-serviceworker, both MIT; versions and checksums in
+- `web/vendor/`: xterm.js, MIT; its version and checksums in
   `web/vendor/README.md`.
 - The demo image (`build/demo-image.sh`): [Alpine Linux](https://alpinelinux.org) v3.24 for aarch64,
   its minirootfs, its packages and their dependencies and its linux-virt kernel, unmodified but for
