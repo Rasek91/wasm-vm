@@ -20,6 +20,19 @@
 //! and offset in them. This side checks what it hands over: contexts and resources exist, sizes and
 //! counts are capped (`max_contexts`, `max_resources`, `max_bytes`, `max_submit`), backings lie in
 //! guest RAM.
+//!
+//! Two kinds of contexts, by the capset a context is made for (VIRTIO_GPU_F_CONTEXT_INIT): virgl
+//! (OpenGL, web/virgl.js) and venus (Vulkan, gpu=venus: web/venus.js renders it with WebGPU). The
+//! page picks which the device offers (`Kinds`). Venus needs blob resources
+//! (VIRTIO_GPU_F_RESOURCE_BLOB): memory the renderer keeps (RESOURCE_CREATE_BLOB of HOST3D blobs)
+//! that the guest maps (RESOURCE_MAP_BLOB) into the device's host-visible region, a window of
+//! guest-physical memory right after the RAM (virtio's shared memory region 1). The window is in
+//! the page's memory right after the RAM too (vm/machine.zig `Bus.window`): the guest reads and
+//! writes it like RAM, and the renderer keeps a mapped blob's bytes there while it's mapped (it
+//! copies them in when it maps it, which the reply waits for, and out when it's unmapped). Venus
+//! sends its commands through rings in such blobs, which the renderer reads by itself, and through
+//! SUBMIT_3D; a fence on one of a context's rings (VIRTIO_GPU_FLAG_INFO_RING_IDX) is signalled
+//! once that ring's GPU work up to it is done.
 
 const std = @import("std");
 const smp = @import("../../cpu/smp.zig");
@@ -36,16 +49,46 @@ pub const Cmd = struct {
     pub const transfer_to_host_3d = 0x0205;
     pub const transfer_from_host_3d = 0x0206;
     pub const submit_3d = 0x0207;
+    pub const resource_create_blob = 0x010c;
+    pub const resource_map_blob = 0x0208;
+    pub const resource_unmap_blob = 0x0209;
 };
 
 pub const Resp = struct {
     pub const ok_capset_info = 0x1102;
     pub const ok_capset = 0x1103;
+    pub const ok_map_info = 0x1106;
     pub const err_invalid_context_id = 0x1204;
 };
 
-/// VIRTIO_GPU_F_VIRGL.
+/// VIRTIO_GPU_F_VIRGL (also needed for venus: Linux has no 3D at all without it),
+/// VIRTIO_GPU_F_RESOURCE_BLOB and VIRTIO_GPU_F_CONTEXT_INIT.
 pub const f_virgl: u64 = 1 << 0;
+pub const f_resource_blob: u64 = 1 << 3;
+pub const f_context_init: u64 = 1 << 4;
+
+/// VIRTIO_GPU_FLAG_INFO_RING_IDX: the fence is on the context's ring `ring_idx`.
+pub const flag_info_ring_idx = 2;
+/// Rings a context may have (Linux's limit).
+pub const max_rings = 64;
+
+/// The shared memory region with the host-visible window (VIRTIO_GPU_SHM_ID_HOST_VISIBLE).
+pub const shm_host_visible = 1;
+/// VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE.
+pub const blob_mem_host3d = 2;
+pub const blob_flag_mappable = 1;
+/// VIRTIO_GPU_MAP_CACHE_CACHED: the guest maps blobs as normal memory.
+pub const map_cache_cached = 1;
+/// A blob's size, and where it's mapped, in pages (the guest's mapping granule).
+pub const blob_page = 4096;
+
+/// Which contexts the device offers.
+pub const Kinds = struct {
+    /// virgl (OpenGL): capsets VIRGL and VIRGL2.
+    gl: bool = true,
+    /// venus (Vulkan): capset VENUS, blob resources and the host-visible window.
+    venus: bool = false,
+};
 
 pub const max_contexts = 64;
 pub const max_resources = 8192;
@@ -66,7 +109,7 @@ pub const Op = enum(u32) {
     pad = 0,
     /// The device was reset: every context and resource is gone.
     reset = 1,
-    /// ctx.
+    /// ctx, capset (`capset_virgl2` or `capset_venus`).
     ctx_create = 2,
     ctx_destroy = 3,
     /// ctx, resource.
@@ -89,6 +132,16 @@ pub const Op = enum(u32) {
     scanout = 13,
     /// resource, x, y, w, h: the scanout's resource is ready to be shown.
     flush = 14,
+    /// ctx, resource, blob_mem, blob_flags, blob_id low, high, size low, high (a venus context's
+    /// HOST3D blob: blob_id 0 new memory, else the id of the context's VkDeviceMemory).
+    resource_create_blob = 15,
+    /// resource, offset low, high: the blob is mapped at that offset of the window.
+    map_blob = 16,
+    /// resource: no longer mapped.
+    unmap_blob = 17,
+    /// ctx, bytes, ring (0: done once carried out; r + 1: a fence on ring r, done once the GPU
+    /// work on that ring is), then the command stream's words (a venus context's SUBMIT_3D).
+    venus_submit = 18,
 };
 
 /// The ring in the shared memory, as web/virgl.js reads it (by these offsets). Positions count
@@ -124,6 +177,11 @@ pub const Resource = struct {
     height: u32 = 0,
     bytes: u64 = 0,
     has_backing: bool = false,
+    /// A blob (venus): mappable, and mapped at `offset` of the window.
+    blob: bool = false,
+    mappable: bool = false,
+    mapped: bool = false,
+    offset: u64 = 0,
 };
 
 /// A command whose reply waits for the renderer (`seq`): the chain's head and the reply's length.
@@ -143,7 +201,13 @@ pub const Stats = struct {
 
 pub const Virgl = struct {
     ring: *Ring,
+    kinds: Kinds = .{},
+    /// The host-visible window (venus): its guest-physical address and size (0: none).
+    window_base: u64 = 0,
+    window_len: u64 = 0,
     contexts: [max_contexts]u32 = @splat(0),
+    /// Each context's capset.
+    context_capsets: [max_contexts]u8 = @splat(0),
     resources: [max_resources]Resource = @splat(.{}),
     bytes: u64 = 0,
     held: [256]Held = undefined,
@@ -154,9 +218,13 @@ pub const Virgl = struct {
     stats: Stats = .{},
 
     /// Field by field: `.{}` of the whole would put a copy of these megabytes in the engine's data.
-    pub fn init(v: *Virgl, ring: *Ring) void {
+    pub fn init(v: *Virgl, ring: *Ring, kinds: Kinds, window_base: u64, window_len: u64) void {
         v.ring = ring;
+        v.kinds = kinds;
+        v.window_base = window_base;
+        v.window_len = window_len;
         @memset(&v.contexts, 0);
+        @memset(&v.context_capsets, 0);
         @memset(&v.resources, .{});
         v.bytes = 0;
         v.held_first = 0;
@@ -171,6 +239,7 @@ pub const Virgl = struct {
     /// The device was reset: nothing is held, and the renderer drops everything.
     pub fn reset(v: *Virgl) void {
         @memset(&v.contexts, 0);
+        @memset(&v.context_capsets, 0);
         @memset(&v.resources, .{});
         v.bytes = 0;
         v.held_first = 0;
@@ -275,12 +344,51 @@ pub const Virgl = struct {
         return std.mem.indexOfScalar(u32, &v.contexts, id) != null;
     }
 
+    /// The capset of context `id` (it exists).
+    pub fn capsetOf(v: *const Virgl, id: u32) u32 {
+        const slot = std.mem.indexOfScalar(u32, &v.contexts, id) orelse return 0;
+        return v.context_capsets[slot];
+    }
+
     /// False if it exists or there are as many as there may be.
-    pub fn addContext(v: *Virgl, id: u32) bool {
+    pub fn addContext(v: *Virgl, id: u32, capset_id: u32) bool {
         if (id == 0 or v.hasContext(id)) return false;
         const slot = std.mem.indexOfScalar(u32, &v.contexts, 0) orelse return false;
         v.contexts[slot] = id;
+        v.context_capsets[slot] = @intCast(capset_id);
         v.counts();
+        return true;
+    }
+
+    /// The capsets the device offers, in GET_CAPSET_INFO's order.
+    pub fn capsets(v: *const Virgl, out: *[3]u32) []const u32 {
+        var n: usize = 0;
+        if (v.kinds.gl) {
+            out[0..2].* = .{ capset_virgl, capset_virgl2 };
+            n = 2;
+        }
+        if (v.kinds.venus) {
+            out[n] = capset_venus;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// Whether the device offers capset `id` for contexts.
+    pub fn offers(v: *const Virgl, id: u32) bool {
+        return switch (id) {
+            capset_virgl, capset_virgl2 => v.kinds.gl,
+            capset_venus => v.kinds.venus,
+            else => false,
+        };
+    }
+
+    /// Whether `[offset, offset + len)` of the window is free of mapped blobs.
+    pub fn windowFree(v: *const Virgl, offset: u64, len: u64) bool {
+        for (v.resources) |r| {
+            if (r.id == 0 or !r.mapped) continue;
+            if (offset < r.offset + r.bytes and r.offset < offset + len) return false;
+        }
         return true;
     }
 
@@ -357,6 +465,7 @@ pub fn estimate(target: u32, width: u32, height: u32, depth: u32, array_size: u3
 /// Capset ids.
 pub const capset_virgl = 1;
 pub const capset_virgl2 = 2;
+pub const capset_venus = 4;
 
 const FormatMask = extern struct {
     bitmask: [16]u32 = @splat(0),
@@ -609,11 +718,50 @@ pub fn caps() CapsV2 {
 /// The bytes GET_CAPSET answers for capset `id` (v1 for VIRGL, v2 for VIRGL2), or null.
 pub fn capset(id: u32) ?[]const u8 {
     const all = comptime std.mem.toBytes(caps());
+    const venus = comptime std.mem.toBytes(venusCaps());
     return switch (id) {
         capset_virgl => all[0..@sizeOf(CapsV1)],
         capset_virgl2 => &all,
+        capset_venus => &venus,
         else => null,
     };
+}
+
+/// The venus capset (struct virgl_renderer_capset_venus of Mesa's venus_hw.h): what the venus
+/// renderer (web/venus.js) speaks.
+pub const CapsVenus = extern struct {
+    wire_format_version: u32,
+    /// The Vulkan headers' version the protocol is encoded with: Mesa sends no structs of later
+    /// versions (web/venus-schema.js has those of 1.0 to 1.2).
+    vk_xml_version: u32,
+    vk_ext_command_serialization_spec_version: u32,
+    vk_mesa_venus_protocol_spec_version: u32,
+    supports_blob_id_0: u32,
+    /// Bit N: Vulkan extension number N is known to the renderer (bit 0: the mask is valid).
+    vk_extension_mask1: [32]u32,
+    allow_vk_wait_syncs: u32,
+    supports_multiple_timelines: u32,
+    use_guest_vram: u32,
+};
+
+/// VK_EXT_command_serialization and VK_MESA_venus_protocol, the protocol's own extensions: the
+/// renderer knows no other (Mesa then leaves every other extension's structs out).
+const ext_command_serialization = 384;
+const ext_mesa_venus_protocol = 385;
+
+pub fn venusCaps() CapsVenus {
+    var c = std.mem.zeroes(CapsVenus);
+    c.wire_format_version = 1;
+    c.vk_xml_version = (1 << 22) | (2 << 12); // 1.2.0
+    c.vk_ext_command_serialization_spec_version = 1;
+    // 1: without VkRingPriorityInfoMESA.
+    c.vk_mesa_venus_protocol_spec_version = 1;
+    c.supports_blob_id_0 = 1;
+    c.vk_extension_mask1[0] = 1;
+    for ([_]u32{ ext_command_serialization, ext_mesa_venus_protocol }) |e| c.vk_extension_mask1[e / 32] |= @as(u32, 1) << @intCast(e % 32);
+    c.allow_vk_wait_syncs = 1;
+    c.supports_multiple_timelines = 1;
+    return c;
 }
 
 test "caps: the layout Mesa reads, and the capsets" {
@@ -640,6 +788,10 @@ test "caps: the layout Mesa reads, and the capsets" {
     try std.testing.expectEqual(@sizeOf(CapsV1), capset(capset_virgl).?.len);
     try std.testing.expectEqual(@sizeOf(CapsV2), capset(capset_virgl2).?.len);
     try std.testing.expectEqual(null, capset(3));
+    // Mesa 26's struct virgl_renderer_capset_venus.
+    try std.testing.expectEqual(160, capset(capset_venus).?.len);
+    const venus = venusCaps();
+    try std.testing.expect(venus.vk_extension_mask1[12] & (1 << 0) != 0 and venus.vk_extension_mask1[12] & (1 << 1) != 0);
 }
 
 test "estimate: sizes in range, mipmaps, buffers" {

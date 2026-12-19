@@ -293,10 +293,20 @@ pub const Gpu = struct {
     }
 
     fn setBackend(g: *Gpu) void {
+        var features = mmio.f_version_1 | mmio.f_indirect_desc | f_edid;
+        var shm: ?mmio.Shm = null;
+        if (g.virgl) |v| {
+            features |= virgl.f_virgl;
+            if (v.kinds.venus) {
+                features |= virgl.f_resource_blob | virgl.f_context_init;
+                shm = .{ .id = virgl.shm_host_visible, .base = v.window_base, .len = v.window_len };
+            }
+        }
         g.transport.backend = .{
             .ctx = g,
             .device_id = device_id,
-            .features = mmio.f_version_1 | mmio.f_indirect_desc | f_edid | if (g.virgl != null) virgl.f_virgl else 0,
+            .shm = shm,
+            .features = features,
             .n_queues = 2,
             .queue_max = queue_max,
             .config = config,
@@ -564,7 +574,7 @@ pub const Gpu = struct {
                 continue;
             }
             const r = g.command(req);
-            if (r.fenced) if (g.virgl) |v| {
+            if (r.held) if (g.virgl) |v| {
                 v.hold(head, r.len);
                 continue;
             };
@@ -588,17 +598,20 @@ pub const Gpu = struct {
         if (v.stalled and v.hasRoom() and !v.heldFull()) g.process(control_queue);
     }
 
-    const Reply = struct { len: u32, fenced: bool };
+    const Reply = struct { len: u32, held: bool };
 
-    /// One control command: the bytes of the reply written, and whether it has a fence.
+    /// One control command: the bytes of the reply written, and whether the reply waits for the
+    /// renderer (a fence, or a blob being mapped).
     fn command(g: *Gpu, req: Request) Reply {
         var hdr: [hdr_len]u8 = undefined;
-        if (!req.read(0, &hdr)) return .{ .len = 0, .fenced = false };
+        if (!req.read(0, &hdr)) return .{ .len = 0, .held = false };
         g.stats.commands += 1;
         var out: [hdr_len + capset_room]u8 = @splat(0);
         const kind = le(hdr[0..4]);
         const ctx = le(hdr[16..20]);
+        const flags = le(hdr[4..8]);
         var reply_len: usize = hdr_len;
+        var held = false;
         const resp: u32 = switch (kind) {
             Cmd.get_display_info => g.displayInfo(out[hdr_len..]),
             Cmd.get_edid => g.getEdid(req, out[hdr_len..]),
@@ -610,8 +623,8 @@ pub const Gpu = struct {
             Cmd.resource_attach_backing => g.attachBacking(req),
             Cmd.resource_detach_backing => g.detachBacking(req),
             else => if (g.virgl) |v| switch (kind) {
-                virgl.Cmd.get_capset_info => capsetInfo(req, out[hdr_len..]),
-                virgl.Cmd.get_capset => getCapset(req, out[hdr_len..], &reply_len),
+                virgl.Cmd.get_capset_info => capsetInfo(v, req, out[hdr_len..]),
+                virgl.Cmd.get_capset => getCapset(v, req, out[hdr_len..], &reply_len),
                 virgl.Cmd.ctx_create => ctxCreate(v, req, ctx),
                 virgl.Cmd.ctx_destroy => ctxDestroy(v, ctx),
                 virgl.Cmd.ctx_attach_resource => ctxResource(g, v, req, ctx, .ctx_attach),
@@ -619,13 +632,16 @@ pub const Gpu = struct {
                 virgl.Cmd.resource_create_3d => g.create3d(v, req),
                 virgl.Cmd.transfer_to_host_3d => transfer3d(v, req, ctx, .transfer_to_host),
                 virgl.Cmd.transfer_from_host_3d => transfer3d(v, req, ctx, .transfer_from_host),
-                virgl.Cmd.submit_3d => submit3d(v, req, ctx),
+                virgl.Cmd.submit_3d => submit3d(v, req, ctx, flags, hdr[20]),
+                virgl.Cmd.resource_create_blob => if (v.kinds.venus) createBlob(g, v, req, ctx) else Resp.err_unspec,
+                virgl.Cmd.resource_map_blob => if (v.kinds.venus) mapBlob(v, req, out[hdr_len..], &held) else Resp.err_unspec,
+                virgl.Cmd.resource_unmap_blob => if (v.kinds.venus) unmapBlob(v, req) else Resp.err_unspec,
                 else => Resp.err_unspec,
             } else Resp.err_unspec,
         };
         if (resp >= Resp.err_unspec) g.stats.errors += 1;
         std.mem.writeInt(u32, out[0..4], resp, .little);
-        const fenced = le(hdr[4..8]) & flag_fence != 0;
+        const fenced = flags & flag_fence != 0;
         if (fenced) {
             // The fence (and its context and ring) go back as they came.
             std.mem.writeInt(u32, out[4..8], flag_fence, .little);
@@ -636,9 +652,10 @@ pub const Gpu = struct {
             Resp.ok_edid => edid_reply_len,
             virgl.Resp.ok_capset_info => hdr_len + 16,
             virgl.Resp.ok_capset => reply_len,
+            virgl.Resp.ok_map_info => hdr_len + 8,
             else => hdr_len,
         };
-        return .{ .len = req.reply(out[0..len]), .fenced = fenced };
+        return .{ .len = req.reply(out[0..len]), .held = fenced or held };
     }
 
     fn displayInfo(g: *Gpu, out: []u8) u32 {
@@ -796,7 +813,7 @@ pub const Gpu = struct {
             return Resp.ok_nodata;
         }
         if (g.find3d(id)) |r| {
-            if (!rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
+            if (r.blob or !rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
             g.setScanout(.{ .resource = id, .rect = rect });
             return Resp.ok_nodata;
         }
@@ -851,7 +868,7 @@ pub const Gpu = struct {
         const rect = Rect.read(b[0..16]);
         const id = le(b[16..20]);
         if (g.find3d(id)) |r| {
-            if (!rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
+            if (r.blob or !rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
             if (g.scanout.resource == id) g.flush3d(rect);
             return Resp.ok_nodata;
         }
@@ -1001,8 +1018,11 @@ pub const Gpu = struct {
         var c: [16]u8 = @splat(0);
         std.mem.writeInt(u32, c[0..4], g.events, .little);
         std.mem.writeInt(u32, c[8..12], 1, .little);
-        // num_capsets: VIRGL and VIRGL2.
-        if (g.virgl != null) std.mem.writeInt(u32, c[12..16], 2, .little);
+        // num_capsets: VIRGL and VIRGL2, VENUS (`virgl.Kinds`).
+        if (g.virgl) |v| {
+            var ids: [3]u32 = undefined;
+            std.mem.writeInt(u32, c[12..16], @intCast(v.capsets(&ids).len), .little);
+        }
         return if (offset < c.len) c[offset] else 0;
     }
 
@@ -1037,37 +1057,43 @@ pub const Gpu = struct {
 
 // The 3D commands (virgl.zig). Each checks what it can and hands the rest to the renderer.
 
-/// struct virtio_gpu_get_capset_info: the capset's index; the reply: its id, version, size.
-fn capsetInfo(req: Request, out: []u8) u32 {
+/// struct virtio_gpu_get_capset_info: the capset's index; the reply: its id, its version (the
+/// highest: VIRGL 1, VIRGL2 2, VENUS 0) and its size.
+fn capsetInfo(v: *const virgl.Virgl, req: Request, out: []u8) u32 {
     const index = req.int(hdr_len) orelse return Resp.err_unspec;
-    const id: u32 = switch (index) {
-        0 => virgl.capset_virgl,
-        1 => virgl.capset_virgl2,
-        else => return Resp.err_invalid_parameter,
-    };
+    var ids: [3]u32 = undefined;
+    const list = v.capsets(&ids);
+    if (index >= list.len) return Resp.err_invalid_parameter;
+    const id = list[index];
     std.mem.writeInt(u32, out[0..4], id, .little);
-    std.mem.writeInt(u32, out[4..8], id, .little);
+    std.mem.writeInt(u32, out[4..8], if (id == virgl.capset_venus) 0 else id, .little);
     std.mem.writeInt(u32, out[8..12], @intCast(virgl.capset(id).?.len), .little);
     return virgl.Resp.ok_capset_info;
 }
 
 /// struct virtio_gpu_get_capset: id, version; the reply: the capset's bytes.
-fn getCapset(req: Request, out: []u8, len: *usize) u32 {
+fn getCapset(v: *const virgl.Virgl, req: Request, out: []u8, len: *usize) u32 {
     const id = req.int(hdr_len) orelse return Resp.err_unspec;
+    if (!v.offers(id)) return Resp.err_invalid_parameter;
     const bytes = virgl.capset(id) orelse return Resp.err_invalid_parameter;
     @memcpy(out[0..bytes.len], bytes);
     len.* = hdr_len + bytes.len;
     return virgl.Resp.ok_capset;
 }
 
-/// struct virtio_gpu_ctx_create: the header's context id (the name and the capset aren't needed:
-/// there is only virgl).
+/// struct virtio_gpu_ctx_create: nlen, context_init (VIRTIO_GPU_F_CONTEXT_INIT: the capset in its
+/// low byte, 0 for virgl), the debug name (not needed); the header has the context's id.
 fn ctxCreate(v: *virgl.Virgl, req: Request, ctx: u32) u32 {
-    _ = req;
-    if (!v.addContext(ctx)) return if (ctx == 0 or v.hasContext(ctx)) virgl.Resp.err_invalid_context_id else Resp.err_out_of_memory;
-    const p = v.reserve(1) orelse unreachable;
-    p[0] = ctx;
-    v.commit(.ctx_create, 1);
+    const init = req.int(hdr_len + 4) orelse return Resp.err_unspec;
+    const capset_id: u32 = switch (init & 0xff) {
+        0, virgl.capset_virgl, virgl.capset_virgl2 => virgl.capset_virgl2,
+        else => |c| c,
+    };
+    if (!v.offers(capset_id)) return Resp.err_invalid_parameter;
+    if (!v.addContext(ctx, capset_id)) return if (ctx == 0 or v.hasContext(ctx)) virgl.Resp.err_invalid_context_id else Resp.err_out_of_memory;
+    const p = v.reserve(2) orelse unreachable;
+    p[0..2].* = .{ ctx, capset_id };
+    v.commit(.ctx_create, 2);
     return Resp.ok_nodata;
 }
 
@@ -1120,24 +1146,89 @@ fn transfer3d(v: *virgl.Virgl, req: Request, ctx: u32, op: virgl.Op) u32 {
     return Resp.ok_nodata;
 }
 
-/// struct virtio_gpu_cmd_submit: the size, then the command stream.
-fn submit3d(v: *virgl.Virgl, req: Request, ctx: u32) u32 {
+/// struct virtio_gpu_cmd_submit: the size, then the command stream. A venus context's says which
+/// ring its fence is on (if it has one).
+fn submit3d(v: *virgl.Virgl, req: Request, ctx: u32, flags: u32, ring_idx: u8) u32 {
     const size = req.int(hdr_len) orelse return Resp.err_unspec;
     if (!v.hasContext(ctx)) return virgl.Resp.err_invalid_context_id;
     if (size % 4 != 0 or size > virgl.max_submit) return Resp.err_invalid_parameter;
+    const venus = v.capsetOf(ctx) == virgl.capset_venus;
+    const on_ring = flags & flag_fence != 0 and flags & virgl.flag_info_ring_idx != 0;
+    if (on_ring and ring_idx >= virgl.max_rings) return Resp.err_invalid_parameter;
+    const head: u32 = if (venus) 3 else 2;
     const words = size / 4;
-    const p = v.reserve(2 + words) orelse unreachable;
-    if (!req.read(hdr_len + 8, std.mem.sliceAsBytes(p[2..][0..words]))) return Resp.err_unspec;
+    const p = v.reserve(head + words) orelse unreachable;
+    if (!req.read(hdr_len + 8, std.mem.sliceAsBytes(p[head..][0..words]))) return Resp.err_unspec;
     p[0..2].* = .{ ctx, size };
+    if (venus) p[2] = if (on_ring) @as(u32, ring_idx) + 1 else 0;
     v.stats.submits += 1;
     v.stats.submit_bytes += size;
-    v.commit(.submit, 2 + words);
+    v.commit(if (venus) .venus_submit else .submit, head + words);
+    return Resp.ok_nodata;
+}
+
+/// struct virtio_gpu_resource_create_blob: resource_id, blob_mem, blob_flags, nr_entries, blob_id
+/// (u64), size (u64), then the entries (none: only HOST3D blobs, of a venus context, the
+/// renderer's memory).
+fn createBlob(g: *Gpu, v: *virgl.Virgl, req: Request, ctx: u32) u32 {
+    var b: [32]u8 = undefined;
+    if (!req.read(hdr_len, &b)) return Resp.err_unspec;
+    const id = le(b[0..4]);
+    const mem = le(b[4..8]);
+    const blob_flags = le(b[8..12]);
+    const blob_id = std.mem.readInt(u64, b[16..24], .little);
+    const size = std.mem.readInt(u64, b[24..32], .little);
+    if (!v.hasContext(ctx) or v.capsetOf(ctx) != virgl.capset_venus) return virgl.Resp.err_invalid_context_id;
+    if (mem != virgl.blob_mem_host3d or le(b[12..16]) != 0) return Resp.err_invalid_parameter;
+    if (blob_flags & ~@as(u32, 7) != 0) return Resp.err_invalid_parameter;
+    // A mappable blob must fit in the window.
+    if (size == 0 or size % virgl.blob_page != 0 or size > v.window_len) return Resp.err_invalid_parameter;
+    if (id == 0 or g.exists(id)) return Resp.err_invalid_resource_id;
+    const r = v.addResource(id, 0, 0, size) orelse return Resp.err_out_of_memory;
+    r.blob = true;
+    r.mappable = blob_flags & virgl.blob_flag_mappable != 0;
+    const p = v.reserve(8) orelse unreachable;
+    p[0..8].* = .{ ctx, id, mem, blob_flags, @truncate(blob_id), @truncate(blob_id >> 32), @truncate(size), @truncate(size >> 32) };
+    v.commit(.resource_create_blob, 8);
+    return Resp.ok_nodata;
+}
+
+/// struct virtio_gpu_resource_map_blob: resource_id, padding, offset (u64, in the window); the
+/// reply: map_info. It waits until the renderer has the blob's bytes in the window.
+fn mapBlob(v: *virgl.Virgl, req: Request, out: []u8, held: *bool) u32 {
+    var b: [16]u8 = undefined;
+    if (!req.read(hdr_len, &b)) return Resp.err_unspec;
+    const id = le(b[0..4]);
+    const offset = std.mem.readInt(u64, b[8..16], .little);
+    const r = v.find(id) orelse return Resp.err_invalid_resource_id;
+    if (!r.blob or !r.mappable or r.mapped) return Resp.err_invalid_parameter;
+    if (offset % virgl.blob_page != 0 or offset > v.window_len or v.window_len - offset < r.bytes) return Resp.err_invalid_parameter;
+    if (!v.windowFree(offset, r.bytes)) return Resp.err_invalid_parameter;
+    r.mapped = true;
+    r.offset = offset;
+    const p = v.reserve(3) orelse unreachable;
+    p[0..3].* = .{ id, @truncate(offset), @truncate(offset >> 32) };
+    v.commit(.map_blob, 3);
+    std.mem.writeInt(u32, out[0..4], virgl.map_cache_cached, .little);
+    held.* = true;
+    return virgl.Resp.ok_map_info;
+}
+
+/// struct virtio_gpu_resource_unmap_blob: resource_id, padding.
+fn unmapBlob(v: *virgl.Virgl, req: Request) u32 {
+    const id = req.int(hdr_len) orelse return Resp.err_unspec;
+    const r = v.find(id) orelse return Resp.err_invalid_resource_id;
+    if (!r.mapped) return Resp.err_invalid_parameter;
+    r.mapped = false;
+    const p = v.reserve(1) orelse unreachable;
+    p[0] = id;
+    v.commit(.unmap_blob, 1);
     return Resp.ok_nodata;
 }
 
 /// RESOURCE_ATTACH_BACKING of a 3D resource: the entries go to the renderer, checked to lie in RAM.
 fn attachBacking3d(v: *virgl.Virgl, r: *virgl.Resource, req: Request, n: u32) u32 {
-    if (r.has_backing or n == 0 or n > max_entries) return Resp.err_unspec;
+    if (r.blob or r.has_backing or n == 0 or n > max_entries) return Resp.err_unspec;
     const p = v.reserve(2 + 3 * n) orelse unreachable;
     var i: u32 = 0;
     while (i < n) {
@@ -1825,7 +1916,14 @@ test "Gpu: GET_EDID, and a resize unplugs the monitor until the guest lets go of
 /// A control command for the 3D tests: `words` after the header (with a fence if `fence` isn't 0,
 /// and context `ctx`), `data` as a second buffer, a reply of up to `reply_len` bytes. Returns
 /// whether the device answered (a fenced command may wait) and the reply's type.
-fn send3d(d: *TestDriver, kind: u32, ctx: u32, fence: u64, words: []const u32, data: []const u8, reply_len: u32) struct { done: bool, resp: u32 } {
+fn send3d(d: *TestDriver, kind: u32, ctx: u32, fence: u64, words: []const u32, data: []const u8, reply_len: u32) Sent3d {
+    return send3dRing(d, kind, ctx, fence, null, words, data, reply_len);
+}
+
+const Sent3d = struct { done: bool, resp: u32 };
+
+/// `send3d` with the fence on ring `ring` (VIRTIO_GPU_FLAG_INFO_RING_IDX) if it isn't null.
+fn send3dRing(d: *TestDriver, kind: u32, ctx: u32, fence: u64, ring: ?u8, words: []const u32, data: []const u8, reply_len: u32) Sent3d {
     const t = &d.gpu.transport;
     const q = &t.regs.queues[control_queue];
     const m = d.ram.memory();
@@ -1833,8 +1931,9 @@ fn send3d(d: *TestDriver, kind: u32, ctx: u32, fence: u64, words: []const u32, d
     var b: [hdr_len + 64]u8 = @splat(0);
     std.mem.writeInt(u32, b[0..4], kind, .little);
     if (fence != 0) {
-        std.mem.writeInt(u32, b[4..8], flag_fence, .little);
+        std.mem.writeInt(u32, b[4..8], flag_fence | if (ring != null) @as(u32, virgl.flag_info_ring_idx) else 0, .little);
         std.mem.writeInt(u64, b[8..16], fence, .little);
+        b[20] = ring orelse 0;
     }
     std.mem.writeInt(u32, b[16..20], ctx, .little);
     for (words, 0..) |v, i| std.mem.writeInt(u32, b[hdr_len + 4 * i ..][0..4], v, .little);
@@ -1886,7 +1985,7 @@ test "Gpu: virgl capsets, contexts, 3D resources, the ring and fences held for t
     defer gpa.destroy(ring);
     const v = try gpa.create(virgl.Virgl);
     defer gpa.destroy(v);
-    v.init(ring);
+    v.init(ring, .{}, 0, 0);
     var gic: Gic = .{};
     var irq: u32 = 0;
     gic.attach(0, &irq);
@@ -1947,7 +2046,7 @@ test "Gpu: virgl capsets, contexts, 3D resources, the ring and fences held for t
     var n = ringEntries(ring, 0, &entries);
     try std.testing.expectEqual(4, n);
     try std.testing.expectEqual(@intFromEnum(virgl.Op.ctx_create), entries[0][0][0]);
-    try std.testing.expectEqualSlices(u32, &.{5}, entries[0][1]);
+    try std.testing.expectEqualSlices(u32, &.{ 5, virgl.capset_virgl2 }, entries[0][1]);
     try std.testing.expectEqualSlices(u32, create[0..11], entries[1][1]);
     try std.testing.expectEqualSlices(u32, &.{ 5, 7 }, entries[2][1]);
     try std.testing.expectEqualSlices(u32, &.{ 7, 2, 0x5000, 0, 4096, 0x7000, 0, 4096 }, entries[3][1]);
@@ -2025,6 +2124,105 @@ test "Gpu: virgl capsets, contexts, 3D resources, the ring and fences held for t
     try std.testing.expectEqual(@intFromEnum(virgl.Op.reset), entries[0][0][0]);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0, 0 }, entries[1][1]);
     try std.testing.expectEqual(.{ 0, 0 }, .{ ring.contexts, ring.resources });
+}
+
+test "Gpu: venus: its capset, context init, blobs mapped into the window, fences on rings" {
+    const gpa = std.testing.allocator;
+    const ram = try gpa.create(queue.TestRam);
+    defer gpa.destroy(ram);
+    const ring = try gpa.create(virgl.Ring);
+    defer gpa.destroy(ring);
+    const v = try gpa.create(virgl.Virgl);
+    defer gpa.destroy(v);
+    const window_base = 0x1_0000_0000;
+    v.init(ring, .{ .gl = false, .venus = true }, window_base, 1 << 20);
+    var gic: Gic = .{};
+    var irq: u32 = 0;
+    gic.attach(0, &irq);
+    var g: Gpu = undefined;
+    var display: Display = undefined;
+    var pool: [4 * unit]u8 = undefined;
+    var d = setup(ram, &gic, &g, &display, &pool, 4);
+    g.attachVirgl(v);
+    const dev = g.device(0x0a00_0000);
+    // VIRGL, EDID, RESOURCE_BLOB, CONTEXT_INIT; one capset; shared memory region 1 is the window.
+    dev.write(dev.ctx, 0, 0x014, .b32, 0);
+    try std.testing.expectEqual(1 | 1 << 1 | 1 << 3 | 1 << 4, dev.read(dev.ctx, 0, 0x010, .b32) & 0x1b);
+    try std.testing.expectEqual(1, dev.read(dev.ctx, 0, 0x10c, .b32));
+    try std.testing.expectEqual(0xffff_ffff, dev.read(dev.ctx, 0, 0x0b0, .b32));
+    dev.write(dev.ctx, 0, 0x0ac, .b32, virgl.shm_host_visible);
+    try std.testing.expectEqual(.{ 1 << 20, 0, 0, 1 }, .{ dev.read(dev.ctx, 0, 0x0b0, .b32), dev.read(dev.ctx, 0, 0x0b4, .b32), dev.read(dev.ctx, 0, 0x0b8, .b32), dev.read(dev.ctx, 0, 0x0bc, .b32) });
+
+    // The capset: VENUS, version 0, Mesa's struct; virgl's aren't offered.
+    var r = send3d(&d, virgl.Cmd.get_capset_info, 0, 0, &.{ 0, 0 }, &.{}, 64);
+    try std.testing.expectEqual(virgl.Resp.ok_capset_info, r.resp);
+    const info = d.ram.bytes[TestDriver.reply_at - TestDriver.base + hdr_len ..][0..12];
+    try std.testing.expectEqualSlices(u32, &.{ virgl.capset_venus, 0, 160 }, &.{ le(info[0..4]), le(info[4..8]), le(info[8..12]) });
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.get_capset_info, 0, 0, &.{ 1, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.get_capset, 0, 0, &.{ 2, 2 }, &.{}, 64).resp);
+    r = send3d(&d, virgl.Cmd.get_capset, 0, 0, &.{ 4, 0 }, &.{}, hdr_len + 160);
+    try std.testing.expectEqual(virgl.Resp.ok_capset, r.resp);
+
+    // Contexts: venus by context_init; a virgl one isn't offered.
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.ctx_create, 3, 0, &.{ 0, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.ok_nodata, send3d(&d, virgl.Cmd.ctx_create, 3, 0, &.{ 0, virgl.capset_venus }, &.{}, 64).resp);
+    try std.testing.expectEqual(virgl.capset_venus, v.capsetOf(3));
+
+    // Blobs: HOST3D of a venus context, page-sized, fitting the window, ids not taken.
+    const blob = [_]u32{ 9, virgl.blob_mem_host3d, virgl.blob_flag_mappable, 0, 0, 0, 0x2000, 0 };
+    try std.testing.expectEqual(virgl.Resp.err_invalid_context_id, send3d(&d, virgl.Cmd.resource_create_blob, 4, 0, &blob, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_create_blob, 3, 0, &.{ 9, 1, 1, 0, 0, 0, 0x2000, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_create_blob, 3, 0, &.{ 9, 2, 1, 0, 0, 0, 0x2001, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_create_blob, 3, 0, &.{ 9, 2, 1, 0, 0, 0, 0, 1 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.ok_nodata, send3d(&d, virgl.Cmd.resource_create_blob, 3, 0, &blob, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_resource_id, send3d(&d, virgl.Cmd.resource_create_blob, 3, 0, &blob, &.{}, 64).resp);
+    // Memory 0x55 of the context, not mappable.
+    try std.testing.expectEqual(Resp.ok_nodata, send3d(&d, virgl.Cmd.resource_create_blob, 3, 0, &.{ 10, 2, 0, 0, 0x55, 0, 0x1000, 0 }, &.{}, 64).resp);
+    // Not a 3D resource to show, nor one with a backing.
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, Cmd.set_scanout, 0, 0, &.{ 0, 0, 0, 0, 0, 9 }, &.{}, 64).resp);
+
+    // Mapped in the window: page-aligned, inside it, not over another; the reply (CACHED) waits
+    // for the renderer.
+    const q = &g.transport.regs.queues[control_queue];
+    const m = d.ram.memory();
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_map_blob, 0, 0, &.{ 9, 0, 0x800, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_map_blob, 0, 0, &.{ 9, 0, 0xff000, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_map_blob, 0, 0, &.{ 10, 0, 0, 0 }, &.{}, 64).resp);
+    const mark = ring.write;
+    r = send3d(&d, virgl.Cmd.resource_map_blob, 0, 0, &.{ 9, 0, 0x4000, 0 }, &.{}, 64);
+    try std.testing.expect(!r.done);
+    const used = m.read(u16, q.device + 2).?;
+    ring.done = ring.seq;
+    g.poll();
+    try std.testing.expectEqual(used +% 1, m.read(u16, q.device + 2).?);
+    const reply = d.ram.bytes[TestDriver.reply_at - TestDriver.base ..];
+    try std.testing.expectEqual(.{ virgl.Resp.ok_map_info, virgl.map_cache_cached }, .{ le(reply[0..4]), le(reply[hdr_len..][0..4]) });
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_map_blob, 0, 0, &.{ 9, 0, 0, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.ok_nodata, send3d(&d, virgl.Cmd.resource_unmap_blob, 0, 0, &.{ 9, 0 }, &.{}, 64).resp);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3d(&d, virgl.Cmd.resource_unmap_blob, 0, 0, &.{ 9, 0 }, &.{}, 64).resp);
+
+    // A command stream with a fence on ring 2, and one without.
+    const stream = [_]u8{ 1, 0, 0, 0, 2, 0, 0, 0 };
+    r = send3dRing(&d, virgl.Cmd.submit_3d, 3, 7, 2, &.{ 8, 0 }, &stream, 64);
+    try std.testing.expect(!r.done);
+    try std.testing.expectEqual(Resp.err_invalid_parameter, send3dRing(&d, virgl.Cmd.submit_3d, 3, 8, 64, &.{ 8, 0 }, &stream, 64).resp);
+    try std.testing.expectEqual(Resp.ok_nodata, send3d(&d, virgl.Cmd.submit_3d, 3, 0, &.{ 0, 0 }, &.{}, 64).resp);
+
+    var entries: [8][2][]const u32 = undefined;
+    const n = ringEntries(ring, mark, &entries);
+    try std.testing.expectEqual(4, n);
+    try std.testing.expectEqual(@intFromEnum(virgl.Op.map_blob), entries[0][0][0]);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 0x4000, 0 }, entries[0][1]);
+    try std.testing.expectEqualSlices(u32, &.{9}, entries[1][1]);
+    try std.testing.expectEqual(@intFromEnum(virgl.Op.venus_submit), entries[2][0][0]);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 8, 3, 1, 2 }, entries[2][1]);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 0, 0 }, entries[3][1]);
+    try std.testing.expectEqual(@intFromEnum(virgl.Op.unmap_blob), entries[1][0][0]);
+    // The blob's creation went before (from the ring's start).
+    const all = ringEntries(ring, 0, &entries);
+    try std.testing.expect(all >= 3);
+    try std.testing.expectEqualSlices(u32, &.{ 3, virgl.capset_venus }, entries[0][1]);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 9, 2, 1, 0, 0, 0x2000, 0 }, entries[1][1]);
 }
 
 test "Gpu: a cursor in an XRGB resource keeps its alpha" {

@@ -156,7 +156,8 @@ driver, `eglinfo`, kmscube and glmark2-es2-wayland, and 1 GiB of RAM. On the liv
 https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl (3D needs WebGL 2; without
 it `#display=1` alone, 2D). Its motd says what to try: `eglinfo -B -p gbm` (`virgl (wasm-vm WebGL
 2)`), `kmscube`, `weston-gl.sh` (Weston with the GL renderer; `weston.sh` with pixman) and then
-`glmark2-es2-wayland` (from the console or a weston-terminal). The image is 178 MB (chunks
+`glmark2-es2-wayland` (from the console or a weston-terminal). With `&gpu=venus` (WebGPU) it has
+Vulkan too: `vulkaninfo --summary`, and `vkcube --wsi wayland` on `weston.sh`'s desktop. The image is 179 MB (chunks
 compressed), but like any image it is fetched as the guest reads it: about 19 MB to the shell prompt,
 then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM).
 
@@ -872,6 +873,28 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
   hidden page (no animation frames) gets a frame every 100 ms. 2D flips aren't paced: Linux's
   driver doesn't wait for anything after a 2D flip (Weston's pixman renderer paces itself at the
   mode's 60 Hz), and check mode doesn't change.
+- `&gpu=venus` (opt-in) adds Vulkan: the virtio-gpu offers a venus capset with blob resources
+  and a host-visible memory region (dmesg: `+resource_blob +host_visible`), so Mesa's venus driver
+  in the guest (mesa-vulkan-virtio) sends Vulkan command streams, which the display's worker runs
+  with the page's WebGPU (`web/venus.js`; SPIR-V shaders translated to WGSL by `web/spirv.js`;
+  the stream's layout from virglrenderer's generated venus protocol, `web/venus-schema.js`, made
+  by `build/venus-schema.mjs`). `vulkaninfo` shows `Virtio-GPU Venus (wasm-vm WebGPU)`, Vulkan
+  1.1 without device extensions; `vkcube --wsi wayland` runs on Weston's desktop (`weston.sh`, the
+  pixman renderer: Mesa copies each frame into the window's shared memory). `&gpu=virgl,venus`
+  gives both (OpenGL through virgl, Vulkan through venus). The guest maps Vulkan memory through a
+  128 MiB window after its RAM (the host-visible region); its contents are copied to WebGPU
+  buffers before the GPU reads them and back after it wrote them. What WebGPU can't do, the guest
+  goes without: no geometry or tessellation shaders, no multisampling, no wide lines or large
+  points, no logic ops, no depth bounds, no triangle fans, no sparse resources, no linear-tiled
+  images and no image blits (no format reports BLIT), queries return zeros, one queue, one memory
+  type, and no compute yet. It needs WebGPU in the display's worker (`render=webgl`; headless
+  Chrome needs `--enable-gpu --enable-unsafe-webgpu`, and `--enable-features=Vulkan` for the GPU
+  rather than SwiftShader): without it the status line says so and the guest has no Vulkan device.
+  Its code (about 270 KB, 58 KB compressed) is fetched only with `gpu=venus`. Not in check mode or
+  with snapshots (both refuse, as with virgl). The command stream is the guest's: every handle,
+  count, size and offset is checked, objects, rings and memory are capped, and a command that
+  breaks a rule makes that context lost (the guest's driver reports the device lost), so a guest
+  can only break its own rendering. `window.vmDisplay.stats().venus` counts what the renderer did.
 
 Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk.
 An overlay is keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt image starts
@@ -1033,8 +1056,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
-- `#display=1|<width>x<height>|auto&render=webgl|offscreen|main&gpu=2d|virgl`: a display and a
-  keyboard, tablet and mouse (above; `render`: who draws the canvas, `gpu=virgl`: 3D too); without
+- `#display=1|<width>x<height>|auto&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus`: a
+  display and a keyboard, tablet and mouse (above; `render`: who draws the canvas, `gpu=virgl`: 3D
+  too, `gpu=venus`: Vulkan); without
   it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,

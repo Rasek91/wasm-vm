@@ -3,7 +3,7 @@
 // context that record what they're given. Part of `zig build test`:
 //   node test/node/display.mjs
 import assert from 'node:assert/strict';
-import { Screen, displayOptions } from '../../web/display.js';
+import { Screen, displayOptions, gpuKinds } from '../../web/display.js';
 
 // node has no ImageData.
 globalThis.ImageData ??= class {
@@ -81,7 +81,12 @@ const tests = {
     assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, render: 'webgl', gpu: 'virgl' });
     assert.throws(() => displayOptions('#display=2561x1600'), /2560x1600/);
     assert.throws(() => displayOptions('#display=1&render=gpu'), /render=/);
-    assert.throws(() => displayOptions('#display=1&gpu=venus'), /gpu=/);
+    assert.equal(displayOptions('#display=1&gpu=venus').gpu, 'venus');
+    assert.equal(displayOptions('#display=1&gpu=venus,virgl').gpu, 'virgl,venus');
+    assert.deepEqual(gpuKinds('virgl,venus'), { gl: true, venus: true });
+    assert.deepEqual(gpuKinds('venus'), { gl: false, venus: true });
+    assert.deepEqual(gpuKinds('2d'), { gl: false, venus: false });
+    assert.throws(() => displayOptions('#display=1&gpu=vulkan'), /gpu=/);
   },
 
   '2D: a new scanout all of it, then the damaged rectangle, counted; off clears'() {

@@ -187,6 +187,10 @@ pub const PageLog = struct {
 pub const Bus = struct {
     /// Guest RAM at `ram_base`.
     ram: []u8,
+    /// Bytes right after the RAM (in the host's memory as in the guest's) that are memory too but
+    /// not RAM to the guest: the 3D display's host-visible region (gpu=venus, gpu.zig). No code
+    /// runs from them, and the code map covers them (`CodeMap.len` of both).
+    window: usize = 0,
     devices: []const Device,
     code: *CodeMap,
     /// Check mode records the reference interpreter's RAM writes here.
@@ -319,8 +323,9 @@ pub const Bus = struct {
 
     fn ramBytes(bus: *const Bus, addr: u64, len: u8) ?[*]u8 {
         const offset = addr -% ram_base;
-        if (offset >= bus.ram.len or bus.ram.len - offset < len) return null;
-        return bus.ram[@intCast(offset)..].ptr;
+        const end = bus.ram.len + bus.window;
+        if (offset >= end or end - offset < len) return null;
+        return bus.ram.ptr + @as(usize, @intCast(offset));
     }
 
     fn device(bus: *const Bus, addr: u64, size: ir.Size) ?*const Device {

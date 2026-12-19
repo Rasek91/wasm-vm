@@ -29,21 +29,25 @@ const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kin
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
 // (main.zig net_heap_bytes, 24 MiB), with a shared directory its 9P server (main.zig
 // share_heap_bytes, 8 MiB), with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB), and
-// with its 3D side (gpu=virgl) the ring to the renderer (main.zig virgl_heap_bytes, 9 MiB).
+// with its 3D side (gpu=virgl or venus) the ring to the renderer (main.zig virgl_heap_bytes, 9 MiB).
 // vm_init, vm_net_attach, vm_p9_attach, vm_gpu_attach and vm_gpu_virgl fail if they outgrow this.
+// With gpu=venus the device's host-visible window takes VENUS_WINDOW_PAGES after the RAM (virgl.zig),
+// and the code map 16 KiB more of the engine's part.
 const ENGINE_BASE_PAGES = 640;
 const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
 const ENGINE_SHARE_PAGES = 128;
 const ENGINE_GPU_PAGES = 1025;
 const ENGINE_VIRGL_PAGES = 144;
+export const VENUS_WINDOW_PAGES = 2048; // 128 MiB
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
-// reference interpreter's copy of it.
-export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false, virgl = false) {
+// reference interpreter's copy of it, or (gpu=venus, never in check mode) the 3D display's window.
+export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false, virgl = false, venus = false) {
   const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) +
-    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0) + (display && virgl ? ENGINE_VIRGL_PAGES : 0);
-  return { enginePages, ramPages, pages: enginePages + ramPages * (check ? 2 : 1) };
+    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0) + (display && (virgl || venus) ? ENGINE_VIRGL_PAGES : 0);
+  const windowPages = display && venus && !check ? VENUS_WINDOW_PAGES : 0;
+  return { enginePages, ramPages, windowPages, pages: enginePages + ramPages * (check ? 2 : 1) + windowPages };
 }
 
 // Options: module (the engine's WebAssembly.Module), memory, mem ('32' or '64'), cpu (this
@@ -256,10 +260,11 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     gpuResize: (width, height) => vm.vm_gpu_resize(width, height) === 0,
     // Plugs the display in again if a resize unplugged it and the guest hasn't let go of it yet.
     gpuReconnect: () => vm.vm_gpu_reconnect() === 1,
-    // Makes the display 3D-capable (virgl, after attachGpu, before boot; not in check mode); returns
+    // Makes the display 3D-capable (after attachGpu, before boot; not in check mode): OpenGL (virgl)
+    // if `gl`, Vulkan (venus) if `venus`, with the window of `windowPages` after the RAM; returns
     // the address of the ring its renderer reads (dev/virtio/virgl.zig Ring).
-    attachVirgl() {
-      expect('vm_gpu_virgl', vm.vm_gpu_virgl());
+    attachVirgl({ gl = true, venus = false, windowPages = 0 } = {}) {
+      expect('vm_gpu_virgl', vm.vm_gpu_virgl((gl ? 1 : 0) | (venus ? 2 : 0), venus ? windowPages : 0));
       return vm.vm_gpu_ring() >>> 0;
     },
     // Hands the renderer's finished work back to the guest (after every slice of vCPU 0).
