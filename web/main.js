@@ -16,7 +16,10 @@
 //   ?entry=<n|title> full disks: the boot entry (default: the configuration's default)
 //   ?extra=<text>    full disks: arguments added to the entry's command line (default: the image's,
 //                    console=ttyAMA0); ?append= replaces the entry's command line instead
-//   ?ram=<MiB>       guest RAM (default 256, or the image's)
+//   ?ram=<MiB>       guest RAM (default 256, or the image's; on a device with less memory less:
+//                    at most a quarter of it, device.js, except in check mode)
+//   ?cache=<MiB>     the disks' chunk cache in memory (default 16 to 256, by the device's memory:
+//                    device.js); window.vmDevice: { gb, ram, cache } as the page chose them
 //   ?smp=<n>         vCPUs, 1 to 8 (default 1), each on a worker of its own
 //   ?mem=32|64       the engine build (default 32)
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
@@ -176,6 +179,7 @@ import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
+import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, waitText, watch } from './retry.js';
 
@@ -756,6 +760,9 @@ async function main() {
     history.replaceState(null, '', `${location.pathname}?${search}${location.hash}`);
   }
   linkManifest(imageUrl ?? (oci ? `#oci=${oci.ref}` : null));
+  // The default RAM scaled to the device (a snapshot's own RAM below goes first); check mode's
+  // isn't, so a run replays the same anywhere.
+  if (!params.has('ram') && !check) ramMiB = defaultRam(ramMiB);
   let snapshot = null; // the meta.json of the snapshot to resume
   if (resume) {
     // Check mode resumes the snapshots taken in check mode, and only those.
@@ -785,6 +792,9 @@ async function main() {
   }
   const ramPages = ramMiB * 16;
   if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
+  const cacheMiB = params.has('cache') ? Number(params.get('cache')) : chunkCacheBytes() / 1048576;
+  if (!(cacheMiB >= 1 && cacheMiB <= 4096 && cacheMiB % 1 === 0)) throw new Error(`?cache must be 1 to 4096 MiB, not ${params.get('cache')}`);
+  window.vmDevice = { gb: deviceGb(), ram: ramMiB, cache: cacheMiB };
   // A full disk's command line is the boot entry's, unless ?append= replaces it.
   let append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
 
@@ -878,7 +888,7 @@ async function main() {
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container,
+    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages } };

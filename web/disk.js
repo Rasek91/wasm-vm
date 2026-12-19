@@ -14,11 +14,20 @@
 //
 // Reads look at the overlay first, then the cache, then fetch. A write puts the whole chunk into the
 // overlay first (fetching it unless the write covers it all), so the overlay holds whole chunks.
+//
+// The cache: the image's chunks fetched lately, in memory, up to `cacheBytes` (device.js scales it
+// to the device: 16 to 256 MiB); beyond that the one used longest ago goes. The guest keeps what it
+// reads in its own page cache anyway, and a chunk fetched again usually comes from the browser's
+// HTTP cache (which the browser keeps within its own bounds). The overlay (the guest's writes) is
+// never in the cache, so it's never evicted. A read or write waiting for chunks uses the bytes
+// its fetches brought even if they were evicted meanwhile, so a cache smaller than what's in
+// flight costs fetches, never progress. The direct loader runs its load again until every chunk
+// it read is here, so the cache keeps everything while it runs (`hold`).
 
 import { fetchRetry } from './retry.js';
 
 const SECTOR = 512;
-const CACHE_BYTES = 1 << 30; // fetched chunks kept in memory (the oldest go first beyond this)
+const DEFAULT_CACHE_BYTES = 64 << 20;
 
 // The overlay: the disk's written chunks in a store of two files, 'index' and 'data'. The data file
 // holds chunk-sized slots (slot k at k * chunkSize); the index is a 64-byte header and then, for
@@ -527,16 +536,19 @@ export class Disk {
   // `base`: the URL of the image directory (ending in '/'); `overlay`: where the writes go (default:
   // in memory).
   // `load(i)`: chunk `i`'s stored bytes (a promise of an ArrayBuffer), instead of fetching them.
-  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks }, { verify = true, overlay = null, load = null } = {}) {
+  // `cacheBytes`: the most the cache keeps.
+  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks },
+    { verify = true, overlay = null, load = null, cacheBytes = DEFAULT_CACHE_BYTES } = {}) {
     if (chunks.length * chunkSize !== size) throw new Error(`the disk index has ${chunks.length} chunks of ${chunkSize} bytes for ${size} bytes`);
-    Object.assign(this, { base, size, chunkSize, compression, chunks, verify, load });
-    this.cache = new Map(); // chunk index -> Uint8Array (insertion order = age)
+    Object.assign(this, { base, size, chunkSize, compression, chunks, verify, load, cacheBytes });
+    this.cache = new Map(); // chunk index -> Uint8Array (insertion order: the one used longest ago first)
     this.cached = 0;
+    this.holding = false;
     this.fetching = new Map(); // chunk index -> Promise<Uint8Array>
     this.overlay = overlay ?? new Overlay(new MemoryStore(), chunkSize, chunks.length);
     this.zero = new Uint8Array(chunkSize);
     this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0, flushes: 0,
-      retries: 0 };
+      retries: 0, evictions: 0 };
   }
 
   get sectors() {
@@ -548,10 +560,35 @@ export class Disk {
     return this.overlay.has(i) || this.chunks[i] === null || this.cache.has(i);
   }
 
-  // The image's chunk `i` (not the overlay's) if it's here (cache or zero), else null.
+  // The image's chunk `i` (not the overlay's) if it's here (cache or zero), else null. A cached
+  // one becomes the one used last.
   peek(i) {
     if (this.chunks[i] === null) return this.zero;
-    return this.cache.get(i) ?? null;
+    const c = this.cache.get(i);
+    if (!c) return null;
+    if (this.last !== i) {
+      this.cache.delete(i);
+      this.cache.set(i, c);
+      this.last = i;
+    }
+    return c;
+  }
+
+  // While `on`, the cache keeps every chunk (the direct loader); after, it's back within its bound.
+  hold(on) {
+    this.holding = on;
+    this.trim();
+  }
+
+  // Evicts the chunks used longest ago until the cache is within its bound.
+  trim() {
+    if (this.holding) return;
+    for (const [k, v] of this.cache) {
+      if (this.cached <= this.cacheBytes) break;
+      this.cache.delete(k);
+      this.cached -= v.length;
+      this.counters.evictions++;
+    }
   }
 
   // The image's chunk, fetched if needed.
@@ -595,12 +632,9 @@ export class Disk {
     // Written meanwhile? The overlay has it now.
     if (this.overlay.has(i)) return bytes;
     this.cache.set(i, bytes);
+    this.last = i;
     this.cached += bytes.length;
-    for (const [k, v] of this.cache) {
-      if (this.cached <= CACHE_BYTES) break;
-      this.cache.delete(k);
-      this.cached -= v.length;
-    }
+    this.trim();
     return bytes;
   }
 
@@ -654,31 +688,39 @@ export class Disk {
     this.counters.readBytes += total;
     if (total === 0) return null;
     const { first, last } = this.span(pos, total);
-    const missing = [];
-    for (let i = first; i <= last; i++) if (!this.here(i)) missing.push(this.chunk(i));
-    if (missing.length === 0) {
+    let some = false;
+    for (let i = first; i <= last && !some; i++) some = !this.here(i);
+    if (!some) {
       this.copyOut(pos, dests);
       return null;
     }
-    // A chunk evicted from the cache before the copy is fetched again (only with far more in flight
-    // than the cache holds).
-    const copy = () => {
-      const { first: f, last: l } = this.span(pos, total);
-      const again = [];
-      for (let i = f; i <= l; i++) if (!this.here(i)) again.push(this.chunk(i));
-      if (again.length > 0) return Promise.all(again).then(copy);
-      this.copyOut(pos, dests);
-      return undefined;
-    };
-    return Promise.all(missing).then(copy);
+    return this.gather(first, last, () => false, new Map()).then((got) => this.copyOut(pos, dests, got));
   }
 
-  copyOut(pos, dests) {
+  // Puts the image's chunks first...last that are neither in the overlay nor `skip(i)` into `got`
+  // (chunk index -> bytes), those that aren't here fetched (one here at first but evicted while the
+  // others came, then). Resolves to `got`, which keeps them however the cache changes meanwhile.
+  async gather(first, last, skip, got) {
+    for (;;) {
+      const fetches = [];
+      for (let i = first; i <= last; i++) {
+        if (this.overlay.has(i) || skip(i) || got.has(i)) continue;
+        const here = this.peek(i);
+        if (here) got.set(i, here);
+        else fetches.push(this.chunk(i).then((bytes) => got.set(i, bytes)));
+      }
+      if (fetches.length === 0) return got;
+      await Promise.all(fetches);
+    }
+  }
+
+  // `got`: chunks gathered for this copy (`gather`), which the cache may have evicted.
+  copyOut(pos, dests, got = null) {
     for (const d of dests) {
       this.each(pos, d.length, (i, at, done, n) => {
         const out = d.subarray(done, done + n);
         if (this.overlay.has(i)) this.overlay.read(i, at, out);
-        else out.set(this.peek(i).subarray(at, at + n));
+        else out.set((got?.get(i) ?? this.peek(i)).subarray(at, at + n));
       });
       pos += d.length;
     }
@@ -691,17 +733,14 @@ export class Disk {
     this.counters.writtenBytes += total;
     if (total === 0) return null;
     const { first, last } = this.span(pos, total);
-    const missing = [];
-    for (let i = first; i <= last; i++) {
-      if (this.overlay.has(i) || this.covered(i, pos, total)) continue;
-      if (!this.peek(i)) missing.push(this.chunk(i));
-    }
-    const apply = () => this.copyIn(pos, sources, total, first, last);
-    if (missing.length === 0) {
-      apply();
+    const skip = (i) => this.covered(i, pos, total);
+    let some = false;
+    for (let i = first; i <= last && !some; i++) some = !this.overlay.has(i) && !skip(i) && !this.peek(i);
+    if (!some) {
+      this.copyIn(pos, sources, total, first, last, null);
       return null;
     }
-    return Promise.all(missing).then(apply);
+    return this.gather(first, last, skip, new Map()).then((got) => this.copyIn(pos, sources, total, first, last, got));
   }
 
   // Starts fetching what a read (or a write: `write`) of [pos, pos + total) needs that isn't here;
@@ -723,7 +762,8 @@ export class Disk {
     return pos <= start && pos + total >= start + this.chunkSize;
   }
 
-  copyIn(pos, sources, total, first, last) {
+  // `got`: as copyOut's. Everything it needs is here (or in `got`) when it's called.
+  copyIn(pos, sources, total, first, last, got) {
     // First every chunk writable: a new slot for one the write covers, else a copy of what the
     // chunk holds now (a frozen slot's, or the image's).
     for (let i = first; i <= last; i++) {
@@ -735,10 +775,7 @@ export class Disk {
         this.overlay.read(i, 0, bytes);
         this.overlay.put(i, bytes);
       } else {
-        const base = this.peek(i);
-        // Evicted from the cache since it arrived: fetch it again, then start over.
-        if (!base) return this.chunk(i).then(() => this.copyIn(pos, sources, total, first, last));
-        this.overlay.put(i, base);
+        this.overlay.put(i, got?.get(i) ?? this.peek(i));
       }
       const c = this.cache.get(i);
       if (c) {
@@ -750,7 +787,6 @@ export class Disk {
       this.each(pos, s.length, (i, at, done, n) => this.overlay.write(i, at, s.subarray(done, done + n)));
       pos += s.length;
     }
-    return undefined;
   }
 
   // The guest's FLUSH: the writes so far made durable.
@@ -760,7 +796,7 @@ export class Disk {
   }
 
   stats() {
-    return { ...this.counters, cachedBytes: this.cached, overlay: this.overlay.stats(), fetching: this.fetching.size };
+    return { ...this.counters, cachedBytes: this.cached, cacheBytes: this.cacheBytes, overlay: this.overlay.stats(), fetching: this.fetching.size };
   }
 }
 

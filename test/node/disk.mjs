@@ -5,11 +5,14 @@
 // And DiskHost's check mode (`ordered`): completions in the order the requests were taken, each
 // at the boundary it was taken at, the same whatever the fetches' timing. The compaction: free
 // slots reused, slots moved with the snapshots' indexes, the guest writing and a snapshot taken
-// meanwhile, a crash at every write it makes, 10 snapshot/resume/delete cycles of 50 MB.
+// meanwhile, a crash at every write it makes, 10 snapshot/resume/delete cycles of 50 MB. The chunk
+// cache: within its bound, the chunk used longest ago evicted first, requests bigger than it, the
+// direct loader's hold, and the RAM and cache device.js scales to the device.
 // Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay } from '../../web/disk.js';
+import { chunkCacheBytes, defaultRam } from '../../web/device.js';
 import { BOOT_PATIENCE_MS, fetchRetry, networkBack, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
 
 // The pauses between tries of a failed fetch (retry.js), short here: 2 ms, doubling up to 10.
@@ -765,6 +768,68 @@ const tests = {
     console.log(`     data file after 10 cycles: ${(compacted.size / 1e6).toFixed(1)} MB (in use ${(compacted.used / 1e6).toFixed(1)} MB), without compaction ${(grown.size / 1e6).toFixed(1)} MB`);
   },
 };
+
+Object.assign(tests, {
+  async 'the cache stays within its bound and evicts the chunk used longest ago'() {
+    const d = new Disk(spec(), { verify: false, cacheBytes: 2 * CHUNK });
+    fetches = 0;
+    await read(d, 0, 10); // chunk 0
+    await read(d, CHUNK, 10); // 1
+    await read(d, 0, 10); // 0 again: 1 is now the one used longest ago
+    await read(d, 2 * CHUNK, 10); // 2: evicts 1
+    assert.equal(fetches, 3);
+    assert.ok(d.cached <= 2 * CHUNK);
+    assert.equal(d.stats().evictions, 1);
+    assert.deepEqual([...d.cache.keys()], [0, 2]);
+    assert.equal((await read(d, 0, 1))[0], 1); // still here
+    assert.equal(fetches, 3);
+    assert.equal((await read(d, CHUNK + 5, 1))[0], 2); // fetched again
+    assert.equal(fetches, 4);
+  },
+
+  async 'a request over more chunks than the cache holds reads and writes the right bytes'() {
+    delay = (i) => (N - i) * 3; // the last chunks come first, evicting the first ones
+    try {
+      const d = new Disk(spec(), { verify: false, cacheBytes: 1 });
+      const all = await read(d, 0, N * CHUNK);
+      for (let i = 0; i < N; i++) assert.equal(all[i * CHUNK + 7], i === 5 ? 0 : i + 1, `chunk ${i}`);
+      assert.equal(d.cached, 0);
+      // A write over parts of chunks 1 to 3: their image bytes come along although none stays cached.
+      await write(d, CHUNK + 100, new Uint8Array(2 * CHUNK).fill(0xee));
+      // Many reads later (none of it cached), the writes are still there: the overlay isn't the cache.
+      for (let k = 0; k < 3; k++) await read(d, 0, N * CHUNK);
+      const back = await read(d, CHUNK, 3 * CHUNK);
+      assert.equal(back[99], 2);
+      assert.equal(back[100], 0xee);
+      assert.equal(back[2 * CHUNK + 99], 0xee);
+      assert.equal(back[2 * CHUNK + 100], 4);
+    } finally {
+      delay = () => 0;
+    }
+  },
+
+  async 'the direct loader\'s hold keeps every chunk until it ends'() {
+    const d = new Disk(spec(), { verify: false, cacheBytes: CHUNK });
+    d.hold(true);
+    const dest = new Uint8Array(4 * CHUNK);
+    assert.equal(d.readNow(0, 4 * CHUNK, dest), false);
+    await d.settle();
+    assert.equal(d.readNow(0, 4 * CHUNK, dest), true);
+    assert.equal(dest[3 * CHUNK], 4);
+    d.hold(false);
+    assert.ok(d.cached <= CHUNK);
+  },
+
+  async 'RAM and chunk cache scaled to the device'() {
+    // [GB, the demo's 256 MiB, the desktop's 1024, the cache in MiB]
+    for (const [gb, demo, desktop, cache] of [[0.25, 128, 128, 16], [0.5, 128, 128, 16], [1, 256, 256, 32], [2, 256, 512, 64],
+      [4, 256, 1024, 128], [8, 256, 1024, 256], [32, 256, 1024, 256]]) {
+      assert.deepEqual([defaultRam(256, gb), defaultRam(1024, gb), chunkCacheBytes(gb) >> 20], [demo, desktop, cache], `${gb} GB`);
+    }
+    assert.equal(defaultRam(64, 0.5), 64); // an image asking for less keeps it
+    assert.equal(defaultRam(3072, 8), 2048);
+  },
+});
 
 let failed = 0;
 for (const [name, test] of Object.entries(tests).filter(([n]) => !process.env.ONLY || n.includes(process.env.ONLY))) {

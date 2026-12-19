@@ -182,8 +182,8 @@ twice, until tapped again), the arrows, `|`, `~`, `/`, `-` and Paste (the clipbo
 paste into). With the keyboard open the page shrinks to what it leaves free, so the prompt stays in
 sight. The shared memory's maximum is what the machine needs, not the engine build's 4 or 16 GiB:
 Safari (every browser on an iPhone or iPad) reserves all of it up front. If the browser can't give
-the page that much, the page says so and to try less RAM (`?ram=256`); the desktop demo's 1 GiB
-may be too much for a phone.
+the page that much, the page says so and to try less RAM (`?ram=256`). The default RAM is scaled
+to the device's memory (below, `?ram=`): an iPhone gets the desktop demo with 512 MiB.
 
 The machine is hard to lose by mistake:
 - Leaving the page while the machine runs (closing the tab, reloading, another URL) asks first:
@@ -1059,7 +1059,12 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   command line and RAM are the defaults
 - `?entry=<n|title>`, `?extra=<args>`: with a full disk image, the boot entry (default: the boot
   config's default) and the arguments added to its command line (default: the image's)
-- `?ram=<MiB>`: guest RAM (default 256, or the image's)
+- `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:
+  `navigator.deviceMemory`, an iPhone or iPad counting as 2 GB and a phone as 4 GB at most, so
+  512 MiB there for the desktop demo; not in check mode)
+- `?cache=<MiB>`: the disk chunks kept in memory (default 32 MiB per GB of the device's memory, 16
+  to 256 MiB; the one used longest ago goes first, a chunk fetched again mostly comes from the HTTP
+  cache, and the guest's writes are never evicted)
 - `?mem=64`: the Memory64 engine
 - `?smp=<n>`: vCPUs, 1 to 8 (default 1), each on a Web Worker of its own
 - `?jit=0`: interpreter only, no wasm JIT
