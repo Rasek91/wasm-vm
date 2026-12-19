@@ -10,6 +10,7 @@ const lower_sys = @import("../cpu/a64/lower_sys.zig");
 const smp = @import("../cpu/smp.zig");
 const simd = @import("../cpu/a64/simd.zig");
 const exclusive = @import("../cpu/exclusive.zig");
+const atomic = @import("../cpu/atomic.zig");
 
 /// Executes one block on the vCPU at `state.pc` (the block may have been translated at another
 /// VA: ir.zig) and sets `state.pc` to its successor, or to the exception vector if an
@@ -119,6 +120,16 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
             },
             .store_excl => |*o| switch (exclusive.storeOne(m, cpu, v[o.addr], v[o.mark], v[o.expected], v[o.v], o.size)) {
                 .ok => |status| status,
+                .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
+                .bus_error => |pa| return busError(block, state, start, o.insn, pa),
+            },
+            .atomic => |*o| switch (atomic.rmw(m, cpu, v[o.addr], o.op, v[o.v], o.size)) {
+                .ok => |old| old,
+                .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
+                .bus_error => |pa| return busError(block, state, start, o.insn, pa),
+            },
+            .cas => |*o| switch (atomic.cas(m, cpu, v[o.addr], v[o.expected], v[o.v], o.size)) {
+                .ok => |old| old,
                 .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
                 .bus_error => |pa| return busError(block, state, start, o.insn, pa),
             },

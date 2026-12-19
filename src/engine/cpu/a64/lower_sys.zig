@@ -38,6 +38,7 @@ const machine = @import("../../vm/machine.zig");
 const timer = @import("../../dev/timer.zig");
 const psci = @import("../../dev/psci.zig");
 const exclusive = @import("../exclusive.zig");
+const atomic = @import("../atomic.zig");
 const lower_fp = @import("lower_fp.zig");
 
 pub const eret = 0xd69f_03e0;
@@ -314,6 +315,7 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
         return null;
     }
     if (exclusive.isStore(insn)) return exclusive.store(m, cpu, insn);
+    if (atomic.isCasPair(insn)) return atomic.casPair(m, cpu, insn);
     if (insn >> 22 != 0b1101010100) return undefinedInstruction(s);
     const i: Sys = @bitCast(insn);
     const sctlr = s.get(.sctlr_el1);

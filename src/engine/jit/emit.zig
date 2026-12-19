@@ -176,6 +176,26 @@ pub const Op = enum(u8) {
 pub const AtomicOp = enum(u8) {
     fence = 0x03,
     i64_load = 0x11,
+    i64_rmw_add = 0x1f,
+    i64_rmw8_add_u = 0x22,
+    i64_rmw16_add_u = 0x23,
+    i64_rmw32_add_u = 0x24,
+    i64_rmw_and = 0x2d,
+    i64_rmw8_and_u = 0x30,
+    i64_rmw16_and_u = 0x31,
+    i64_rmw32_and_u = 0x32,
+    i64_rmw_or = 0x34,
+    i64_rmw8_or_u = 0x37,
+    i64_rmw16_or_u = 0x38,
+    i64_rmw32_or_u = 0x39,
+    i64_rmw_xor = 0x3b,
+    i64_rmw8_xor_u = 0x3e,
+    i64_rmw16_xor_u = 0x3f,
+    i64_rmw32_xor_u = 0x40,
+    i64_rmw_xchg = 0x42,
+    i64_rmw8_xchg_u = 0x45,
+    i64_rmw16_xchg_u = 0x46,
+    i64_rmw32_xchg_u = 0x47,
     i64_rmw_cmpxchg = 0x49,
     i64_rmw8_cmpxchg_u = 0x4c,
     i64_rmw16_cmpxchg_u = 0x4d,
@@ -847,7 +867,7 @@ const Fn = struct {
     fn hasSlowExit(b: *const ir.Block) bool {
         if (b.exit == .undefined or b.exit == .system) return true;
         for (b.ops) |op| switch (op) {
-            .load, .store, .store_excl, .vload, .vstore => return true,
+            .load, .store, .store_excl, .atomic, .cas, .vload, .vstore => return true,
             else => {},
         };
         return false;
@@ -1392,6 +1412,8 @@ const Fn = struct {
                 w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
             },
             .store_excl => |o| f.storeExcl(k, o),
+            .atomic => |o| f.atomicRmw(k, o),
+            .cas => |o| f.cas(k, o),
             // After the checks (no partial transfers): a load writes the register (its local
             // and `state.v`), with the rest cleared; a store reads it.
             .vload => |o| {
@@ -1501,6 +1523,121 @@ const Fn = struct {
         w.op(.i64_ne);
         w.op(.i64_extend_i32_u);
         f.close();
+        f.result(k);
+    }
+
+    /// A misaligned atomic (an alignment fault) takes the slow exit, then the usual reasons of
+    /// a store. Leaves the access's address (`l_off`, as an address) on the stack.
+    fn atomicAddress(f: *Fn, addr: ir.Ref, size: ir.Size, insn: u8) void {
+        const w = f.w;
+        const bytes = size.bytes();
+        if (bytes > 1) {
+            f.push(addr);
+            w.i64Const(bytes - 1);
+            w.op(.i64_and);
+            w.op(.i64_eqz);
+            w.op(.i32_eqz);
+            f.open(.@"if", void_block);
+            f.slowExit(insn);
+            f.close();
+        }
+        f.address(addr, bytes, insn, true, false);
+    }
+
+    /// The access's address again, from `l_off`.
+    fn offAddress(f: *Fn) void {
+        f.w.local(.local_get, l_off);
+        if (!f.layout.memory64) f.w.op(.i32_wrap_i64);
+    }
+
+    fn atomicMemarg(f: *Fn, o: AtomicOp, size: ir.Size) void {
+        f.w.atomic(o);
+        f.w.byte(@intFromEnum(size));
+        f.w.uleb(f.layout.ram);
+    }
+
+    /// LDADD, LDCLR, LDEOR, LDSET, SWP: the wasm read-modify-write instruction (LDCLR is an
+    /// AND with the complement). The max/min: a compare-exchange loop.
+    fn atomicRmw(f: *Fn, k: ir.Ref, o: ir.Atomic) void {
+        const w = f.w;
+        f.atomicAddress(o.addr, o.size, o.insn);
+        const z = @intFromEnum(o.size);
+        const direct: ?[4]AtomicOp = switch (o.op) {
+            .add => .{ .i64_rmw8_add_u, .i64_rmw16_add_u, .i64_rmw32_add_u, .i64_rmw_add },
+            .clr => .{ .i64_rmw8_and_u, .i64_rmw16_and_u, .i64_rmw32_and_u, .i64_rmw_and },
+            .eor => .{ .i64_rmw8_xor_u, .i64_rmw16_xor_u, .i64_rmw32_xor_u, .i64_rmw_xor },
+            .set => .{ .i64_rmw8_or_u, .i64_rmw16_or_u, .i64_rmw32_or_u, .i64_rmw_or },
+            .swp => .{ .i64_rmw8_xchg_u, .i64_rmw16_xchg_u, .i64_rmw32_xchg_u, .i64_rmw_xchg },
+            .smax, .smin, .umax, .umin => null,
+        };
+        if (direct) |ops| {
+            f.push(o.v);
+            if (o.op == .clr) {
+                w.i64Const(std.math.maxInt(u64));
+                w.op(.i64_xor);
+            }
+            f.atomicMemarg(ops[z], o.size);
+            f.result(k);
+            return;
+        }
+        // old = the memory value (a guess: the compare-exchange checks it), then until the
+        // compare-exchange finds old there: new = op(old, v), old = what it found.
+        const old = l_scratch;
+        const found = l_scratch + 1;
+        const v = l_scratch + 2;
+        const loads = [4]Op{ .i64_load8_u, .i64_load16_u, .i64_load32_u, .i64_load };
+        w.mem(loads[z], 0, f.layout.ram);
+        w.local(.local_set, old);
+        // The operand as the comparison sees it: sign- or zero-extended from the size.
+        const signed = o.op == .smax or o.op == .smin;
+        f.push(o.v);
+        if (z < 3) {
+            if (signed) {
+                w.op(([3]Op{ .i64_extend8_s, .i64_extend16_s, .i64_extend32_s })[z]);
+            } else {
+                w.i64Const((@as(u64, 1) << @intCast(8 * @as(u32, o.size.bytes()))) - 1);
+                w.op(.i64_and);
+            }
+        }
+        w.local(.local_set, v);
+        f.open(.loop, void_block);
+        const loop = f.depth;
+        f.offAddress();
+        w.local(.local_get, old);
+        // Keep old where it wins: old >= v for max, old <= v for min.
+        w.local(.local_get, old);
+        w.local(.local_get, v);
+        w.local(.local_get, old);
+        if (signed and z < 3) w.op(([3]Op{ .i64_extend8_s, .i64_extend16_s, .i64_extend32_s })[z]);
+        w.local(.local_get, v);
+        w.op(switch (o.op) {
+            .smax => .i64_ge_s,
+            .smin => .i64_le_s,
+            .umax => .i64_ge_u,
+            .umin => .i64_le_u,
+            else => unreachable,
+        });
+        w.op(.select);
+        f.atomicMemarg(([4]AtomicOp{ .i64_rmw8_cmpxchg_u, .i64_rmw16_cmpxchg_u, .i64_rmw32_cmpxchg_u, .i64_rmw_cmpxchg })[z], o.size);
+        w.local(.local_tee, found);
+        w.local(.local_get, old);
+        w.op(.i64_ne);
+        f.open(.@"if", void_block);
+        w.local(.local_get, found);
+        w.local(.local_set, old);
+        f.br(loop);
+        f.close();
+        f.close();
+        w.local(.local_get, old);
+        f.result(k);
+    }
+
+    /// CAS: a compare-exchange, whose result is the old value (zero-extended), as CAS's.
+    fn cas(f: *Fn, k: ir.Ref, o: ir.Cas) void {
+        f.atomicAddress(o.addr, o.size, o.insn);
+        f.push(o.expected);
+        f.push(o.v);
+        f.atomicMemarg(([4]AtomicOp{ .i64_rmw8_cmpxchg_u, .i64_rmw16_cmpxchg_u, .i64_rmw32_cmpxchg_u, .i64_rmw_cmpxchg })[@intFromEnum(o.size)], o.size);
         f.result(k);
     }
 
@@ -2171,6 +2308,8 @@ fn operands(op: ir.Op, buf: *[4]ir.Ref) []const ir.Ref {
         .load => |o| put(buf, .{o.addr}),
         .store => |o| put(buf, .{ o.addr, o.v }),
         .store_excl => |o| put(buf, .{ o.addr, o.mark, o.expected, o.v }),
+        .atomic => |o| put(buf, .{ o.addr, o.v }),
+        .cas => |o| put(buf, .{ o.addr, o.expected, o.v }),
         .vload, .vstore => |o| put(buf, .{o.addr}),
         .simd => |o| put(buf, .{o.a}),
     };

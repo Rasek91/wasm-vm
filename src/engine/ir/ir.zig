@@ -80,6 +80,24 @@ pub const Store = struct { addr: Ref, v: Ref, size: Size, unpriv: bool = false, 
 /// A store-exclusive of one register (cpu/exclusive.zig): `mark` and `expected` are the
 /// exclusive monitor's address and value.
 pub const StoreExcl = struct { addr: Ref, mark: Ref, expected: Ref, v: Ref, size: Size, insn: u8 };
+/// The operation of an `atomic` op (the LSE atomic memory operations, cpu/atomic.zig).
+pub const AtomicOp = enum(u4) {
+    add,
+    /// AND NOT (LDCLR).
+    clr,
+    eor,
+    /// OR (LDSET).
+    set,
+    smax,
+    smin,
+    umax,
+    umin,
+    swp,
+};
+/// LDADD and the others, SWP: `size` bytes at `addr` become `op`(old, v), atomically.
+pub const Atomic = struct { addr: Ref, v: Ref, size: Size, op: AtomicOp, insn: u8 };
+/// CAS: the `size` bytes at `addr` become `v` if they are `expected`, atomically.
+pub const Cas = struct { addr: Ref, expected: Ref, v: Ref, size: Size, insn: u8 };
 /// A load or store of SIMD&FP register `reg` (cpu/state.zig `State.v`): `bytes` is 1, 2, 4, 8
 /// or 16. Loads clear the rest of the register.
 pub const VMem = struct { addr: Ref, reg: u8, bytes: u8, insn: u8 };
@@ -147,6 +165,13 @@ pub const Op = union(enum) {
     /// `mark` and memory still holds `expected` there, stores `v`, as one atomic
     /// compare-exchange (a full barrier). Its value is 0 if it stored, else 1.
     store_excl: StoreExcl,
+    /// An alignment fault unless `addr` is aligned to `size`; then one atomic read-modify-write
+    /// (a full barrier). Its value is the old memory value, zero-extended.
+    atomic: Atomic,
+    /// An alignment fault unless `addr` is aligned to `size`; then one atomic compare-exchange
+    /// (a full barrier; a write access even if it doesn't store). Its value is the old memory
+    /// value, zero-extended.
+    cas: Cas,
     vload: VMem,
     vstore: VMem,
     simd: Simd,
@@ -320,6 +345,14 @@ pub const Builder = struct {
 
     pub fn storeExcl(b: *Builder, addr: Ref, mark: Ref, expected: Ref, v: Ref, size: Size) Ref {
         return b.emit(.{ .store_excl = .{ .addr = addr, .mark = mark, .expected = expected, .v = v, .size = size, .insn = b.insnIndex() } });
+    }
+
+    pub fn atomic(b: *Builder, op: AtomicOp, addr: Ref, v: Ref, size: Size) Ref {
+        return b.emit(.{ .atomic = .{ .addr = addr, .v = v, .size = size, .op = op, .insn = b.insnIndex() } });
+    }
+
+    pub fn cas(b: *Builder, addr: Ref, expected: Ref, v: Ref, size: Size) Ref {
+        return b.emit(.{ .cas = .{ .addr = addr, .expected = expected, .v = v, .size = size, .insn = b.insnIndex() } });
     }
 
     pub fn vload(b: *Builder, addr: Ref, reg: u8, bytes: u8) void {
