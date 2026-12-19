@@ -167,7 +167,8 @@ pub fn printHex(v: u64) void {
     print(&buf);
 }
 
-/// Stops the machine: the engine ends the run at a branch to itself.
+/// Stops the machine: the engine ends the run at a branch to itself, as long as nothing can
+/// interrupt it (IRQs masked, or no timer armed: vm/machine.zig `selfLoop`).
 pub fn halt() noreturn {
     while (true) asm volatile ("b .");
 }
