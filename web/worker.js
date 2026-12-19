@@ -22,8 +22,8 @@
 // saved ('snapshot-saved'), while the copies are still being compressed ('snapshot-done' when the
 // snapshot is written). A page resuming a snapshot gives vCPU 0's
 // worker `resume` (its meta.json): it sets the machine up as usual, then loads the snapshot instead
-// of booting (decompressed by the pool). With ?catchup=1 the guest's clock then catches up with the
-// time the snapshot sat, at the first quiet moment (`catchUp`).
+// of booting (decompressed by the pool). The guest's clock then catches up with the time the
+// snapshot sat, in steps at quiet moments (`catchUp`; not with ?catchup=0 or in check mode).
 //
 // Check mode (one vCPU) replays: the guest's clock follows its instructions, the RTC starts at a
 // fixed time, and the host's replies reach the guest at fixed instruction counts. After every
@@ -54,9 +54,12 @@ const BUDGET = 100_000;
 const SLICE_MS = 20; // return to the event loop this often
 const MAX_IDLE_MS = 100; // WFI without an armed timer, or powered off: look again this often
 const DISK_SLICE_MS = 2; // while disk chunks are on their way: return to the event loop this often
-// Resuming: the guest's clock catches up when every vCPU waits for an interrupt with no timer due
-// for this long.
+// Resuming: the guest's clock catches up in steps of STEP_MS while every vCPU waits for an
+// interrupt with no timer due for QUIET_MS, and to the next timer while one is due sooner; what is
+// left after STEPS_MS in one step (`catchUp`).
 const QUIET_MS = 50;
+const STEP_MS = 30_000;
+const STEPS_MS = 10_000;
 
 // Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
 let input = new Uint8Array(0);
@@ -80,16 +83,29 @@ const getPool = () => (pool ??= snapshots().then((s) => s.Pool.start(machine.mem
   throw e;
 }));
 let thisCpu = -1;
-// Resuming a snapshot with ?catchup=1 (main.js gives the workers `clockJump`, shared by them all):
-// the guest's clock goes on from the snapshot's, then catches up with the time the snapshot sat in
-// one jump of its counter, as if the guest had slept that long. The jump waits for a quiet moment:
-// every vCPU in WFI with no timer due for QUIET_MS (a busy guest catches up once it idles). A
-// kernel that is just waiting for its next timer takes any jump as a long sleep, while one in the
-// middle of something takes the time that passed in a moment for a stall: an RCU grace period under
-// way, a CPU running a task (soft lockup), systemd's watchdogs for its services. Float64s: 0 the
-// milliseconds added to the clock (0 until the jump), 1 the time the snapshot sat, 2 the host's
-// time at the resume, then per vCPU the host's time until which it is quiet (0 while it runs);
-// after them an Int32, set by the worker that makes the jump. Null once the jump is made.
+// Resuming a snapshot (main.js gives the workers `clockJump`, shared by them all, unless ?catchup=0
+// or check mode): the guest's clock goes on from the snapshot's, then catches up with the time the
+// snapshot sat, as if the guest had slept that long: its counter moves forward in steps, made only
+// while every vCPU waits for an interrupt (WFI) and the host owes the guest no disk or shared
+// directory replies (a busy guest catches up once it idles). A kernel that is just waiting for its
+// next timer takes a step as a sleep, while one in the middle of something would take the time that
+// passed in a moment for a stall (a CPU running a task: soft lockup; a task waiting for the disk:
+// hung task). If the next timer of any vCPU is due within QUIET_MS (an RCU grace period under way,
+// the timers of the last step still settling), the step goes to that timer only: nothing fires
+// late, the guest just doesn't wait for it in real time. Otherwise the step is STEP_MS. It is short
+// so that the timers that come due in one step fire before the next: a service pings systemd's
+// watchdog (every 90 to 135 s of its 3 minutes) before systemd sees it overdue, so nothing gets
+// restarted (one jump of the whole time made systemd kill and restart journald, logind, udevd, ...).
+// But every step runs the guest's timers that came due, and the jobs they start, before the next
+// one: an idle Alpine catches up an hour in under a second, Debian (systemd's services, the hourly
+// and daily jobs that came due) takes minutes. So what is left STEPS_MS after the resume goes in
+// one step at the next quiet moment (systemd may then restart the services whose watchdog it
+// overran; they come back by themselves).
+// Float64s: 0 the milliseconds added to the clock so far, 1 the time the snapshot sat, 2 the host's
+// time at the resume, then per vCPU the host's time of its next timer (Infinity: none) while it
+// waits for an interrupt (0 while it runs). After them Int32s: 0 the steps made, times 2 (odd while
+// a worker makes one), then per vCPU the steps (times 2) its next timer was measured after: a slice
+// that began before the last step saw the old clock, so it doesn't count. Null once caught up.
 let catchUp = null;
 const hostNow = () => performance.timeOrigin + performance.now();
 // vCPU 0's worker in check mode: the inputs from outside, delivered at the start of a slice.
@@ -307,7 +323,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
   replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null, kept = [] }) {
   thisCpu = cpu;
   if (clockJump) {
-    catchUp = { f: new Float64Array(clockJump, 0, 3 + nCpus), made: new Int32Array(clockJump, 8 * (3 + nCpus), 1), nCpus };
+    catchUp = { f: new Float64Array(clockJump, 0, 3 + nCpus), steps: new Int32Array(clockJump, 8 * (3 + nCpus), 1 + nCpus), nCpus, seen: 0 };
   }
   // Before anything else: inputs that come in meanwhile wait for the first slice.
   if (check && cpu === 0) inputs = new InputLog(deliver, replay);
@@ -397,7 +413,10 @@ function run(vm, clock, now, port, check) {
     return;
   }
   const start = performance.now();
-  if (catchUp) catchUp.f[3 + vm.cpu] = 0;
+  if (catchUp) {
+    catchUp.f[3 + vm.cpu] = 0;
+    catchUp.seen = Atomics.load(catchUp.steps, 0);
+  }
   const disk = disks.length > 0 ? diskHost : null;
   disk?.poll();
   net?.poll();
@@ -512,23 +531,39 @@ async function release() {
   return { kept, transfer };
 }
 
-// After a slice of a resumed machine whose clock hasn't caught up yet (`catchUp`): notes whether the
-// vCPU waits for an interrupt (`idleMs` until its next timer, -1 none) or runs (null), and makes
-// the jump if every vCPU is quiet now. Then wakes them all, to see it.
+// After a slice of a resumed machine whose clock hasn't caught up yet (`catchUp`): notes when the
+// vCPU's next timer is due if it waits for an interrupt (`idleMs` until then, -1 none) or that it
+// runs (null; and vCPU 0's worker while the host owes the guest replies), and makes the next step
+// if every vCPU waits now, as measured since the last step. Then wakes them all, to see it.
 function catchUpWhenQuiet(vm, idleMs) {
-  const { f, made, nCpus } = catchUp;
-  if (Atomics.load(made, 0) !== 0) {
+  const { f, steps, nCpus, seen } = catchUp;
+  if (f[0] >= f[1]) {
     catchUp = null;
     return;
   }
   const t = hostNow();
-  f[3 + vm.cpu] = idleMs === null ? 0 : idleMs < 0 ? Infinity : t + idleMs;
-  for (let c = 0; c < nCpus; c++) if (!(f[3 + c] >= t + QUIET_MS)) return;
-  catchUp = null;
-  if (Atomics.compareExchange(made, 0, 0, 1) !== 0) return;
-  f[0] = f[1];
+  const owed = vm.cpu === 0 && (disks.some((d) => d.busy) || share?.pending);
+  f[3 + vm.cpu] = idleMs === null || owed ? 0 : idleMs < 0 ? Infinity : t + idleMs;
+  Atomics.store(steps, 1 + vm.cpu, seen);
+  const made = Atomics.load(steps, 0);
+  if (made % 2 !== 0 || seen !== made) return;
+  let next = Infinity;
+  for (let c = 0; c < nCpus; c++) {
+    if (Atomics.load(steps, 1 + c) !== made || f[3 + c] === 0) return;
+    next = Math.min(next, f[3 + c] - t);
+  }
+  // A timer due already: its vCPU's worker wakes for it by itself.
+  if (next <= 0) return;
+  if (Atomics.compareExchange(steps, 0, made, made + 1) !== made) return;
+  // (A hair past the timer: the counter is in whole ticks.)
+  const from = f[0];
+  f[0] = next < QUIET_MS ? Math.min(from + next + 0.001, f[1]) : t - f[2] < STEPS_MS ? Math.min(from + STEP_MS, f[1]) : f[1];
+  Atomics.store(steps, 0, made + 2);
   for (let c = 0; c < nCpus; c++) vm.kick(c);
-  postMessage({ type: 'caught-up', ms: f[1], afterMs: t - f[2] });
+  if (f[0] >= f[1]) {
+    catchUp = null;
+    postMessage({ type: 'caught-up', ms: f[1], afterMs: t - f[2], steps: made / 2 + 1, lastMs: f[1] - from });
+  }
 }
 
 // Check mode: a promise that resolves once the host has answered every request the guest made to

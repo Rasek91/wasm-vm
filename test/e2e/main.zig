@@ -17,7 +17,8 @@
 //!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
 //!             again; `poweroff`, then the "Power on" button: the same
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
-//!             after it; `?resume=1`: the variable is back, the later file is gone
+//!             after it; `?resume=1`: the variable is back, the later file is gone, the guest's clock
+//!             catches up with the time the snapshot sat (`date` is the host's again)
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
@@ -802,7 +803,8 @@ fn startAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u3
     run.log("shell prompt again {d:.1} s into the run, after `{s}`: {s}", .{ prompt_s, command, p.status_text });
 }
 
-/// A snapshot, and ?resume=1: the shell's state is back, the disk is as it was at the snapshot.
+/// A snapshot, and ?resume=1: the shell's state is back, the disk is as it was at the snapshot,
+/// and the guest's clock has caught up with the time the snapshot sat (the default).
 fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
     try p.open(arena, .net);
     const token = try randomName(p.run, arena, "snapshot-");
@@ -820,6 +822,23 @@ fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
         .expect = &.{ try std.fmt.allocPrint(arena, "variable: {s}", .{token}), "after-gone" },
         .show = true,
     });
+    const caught_up = try p.waitEvaluate(arena, "window.vmResumed?.catchUp && window.vmResumed.behindMs === 0 ? JSON.stringify(window.vmResumed) : ''", 60) orelse {
+        p.run.log("FAIL: the guest's clock didn't catch up: {s}", .{try p.evaluate(arena, "JSON.stringify(window.vmResumed)")});
+        return error.CheckFailed;
+    };
+    p.run.log("ok: the guest's clock caught up: {s}", .{caught_up});
+    const text = try p.check(arena, .{ .command = "echo guest-time=$(date +%s)", .expect = &.{"guest-time="} });
+    const host = try std.fmt.parseFloat(f64, try p.evaluate(arena, "String(Date.now() / 1000)"));
+    const at = std.mem.find(u8, text, "guest-time=").? + "guest-time=".len;
+    var end = at;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    const guest: f64 = @floatFromInt(std.fmt.parseInt(u64, text[at..end], 10) catch 0);
+    // (`date +%s` truncates: up to a second behind, and the command takes a moment.)
+    if (@abs(guest - host) > 3) {
+        p.run.log("FAIL: the guest's clock is {d:.1} s off the host's after the resume", .{guest - host});
+        return error.CheckFailed;
+    }
+    p.run.log("ok: the guest's clock is {d:.1} s off the host's after the resume", .{guest - host});
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An
