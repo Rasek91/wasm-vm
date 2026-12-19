@@ -186,9 +186,16 @@ let resume = params.get('resume');
 const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 let build = buildName();
 const statusLine = document.getElementById('status');
-const term = new Terminal({ convertEol: true }); // bare programs print bare \n
-term.open(document.getElementById('terminal'));
+// convertEol: bare programs print bare \n. getWinSizeChars: the terminal answers CSI 18 t with its
+// size (CSI 8 ; rows ; cols t), which is how the demo's shell learns it (below).
+// On a phone (a screen under 600 CSS px on its short side) a smaller font: about 46 columns in portrait.
+const phone = Math.min(window.screen.width, window.screen.height) < 600;
+const term = new Terminal({ convertEol: true, windowOptions: { getWinSizeChars: true }, ...(phone ? { fontSize: 13 } : {}) });
+const termBox = document.getElementById('terminal');
+term.open(termBox);
 term.focus();
+fitTerminal();
+window.vmTerminal = term; // (for the tests: its cols and rows)
 const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
@@ -197,6 +204,139 @@ let workers = [];
 let wisp = null;
 // The network's state for the status line and window.vmLive (set by main).
 let net = null;
+
+// The terminal fills its box (as xterm.js's fit addon does it: whole cells, room for the
+// scrollbar), again whenever the box changes size: the window, a phone turned, an on-screen
+// keyboard. The guest's serial console has no way to carry the size: the demo's shell asks the
+// terminal for it before each command (build/demo-image.sh, /etc/profile.d/winsize.sh; busybox's
+// `resize` does it once, in any image).
+function fitTerminal() {
+  const cell = term._core?._renderService?.dimensions?.css?.cell;
+  if (!cell?.width || !cell?.height) return;
+  const box = getComputedStyle(termBox);
+  const scrollbar = term.options.scrollback === 0 ? 0 : (term.options.overviewRuler?.width || 14);
+  const cols = Math.max(2, Math.floor((parseFloat(box.width) - scrollbar) / cell.width));
+  const rows = Math.max(1, Math.floor(parseFloat(box.height) / cell.height));
+  if (!(cols > 0 && rows > 0) || (cols === term.cols && rows === term.rows)) return;
+  term.resize(cols, rows);
+  term.scrollToBottom();
+}
+let fitFrame = 0;
+new ResizeObserver(() => {
+  cancelAnimationFrame(fitFrame);
+  fitFrame = requestAnimationFrame(fitTerminal);
+}).observe(termBox);
+
+// Where the browser doesn't resize the page for an on-screen keyboard (iOS; others do with the
+// viewport's interactive-widget=resizes-content), the page shrinks to the part the keyboard
+// leaves (the visual viewport), so the prompt stays above it. Not while zoomed in.
+const viewport = window.visualViewport;
+if (viewport) {
+  const followViewport = () => {
+    const covered = viewport.scale < 1.01 && viewport.height < innerHeight - 1;
+    document.documentElement.style.setProperty('--vvh', covered ? `${viewport.height}px` : '');
+    document.body.style.transform = covered && viewport.offsetTop ? `translateY(${viewport.offsetTop}px)` : '';
+  };
+  viewport.addEventListener('resize', followViewport);
+  viewport.addEventListener('scroll', followViewport);
+}
+
+// Phones: the bar's buttons in a menu (index.html), the status in full on a tap.
+const bar = document.getElementById('bar');
+const menu = document.getElementById('menu');
+const openMenu = (open) => {
+  bar.classList.toggle('open', open);
+  menu.setAttribute('aria-expanded', String(open));
+};
+menu.onclick = (e) => {
+  e.stopPropagation();
+  openMenu(!bar.classList.contains('open'));
+};
+document.getElementById('actions').addEventListener('click', () => openMenu(false));
+document.addEventListener('click', (e) => !bar.contains(e.target) && openMenu(false));
+statusLine.onclick = () => statusLine.classList.toggle('full');
+new ResizeObserver(() => document.documentElement.style.setProperty('--bar-h', `${bar.offsetHeight}px`)).observe(bar);
+
+// The extra keys (touch screens, index.html): Esc, Tab, arrows and a few characters, typed into the
+// terminal as if from its keyboard; Ctrl and Alt apply to the next key, from the row or the
+// on-screen keyboard (a second tap keeps them on until a third). Taps on the row leave the focus
+// (and so the on-screen keyboard) where it is.
+const modifiers = { ctrl: 0, alt: 0 }; // 0 off, 1 the next key, 2 until tapped again
+const keyRow = document.getElementById('keys');
+const modifierButton = (name) => keyRow.querySelector(`[data-key="${name}"]`);
+const showModifiers = () => {
+  for (const name of ['ctrl', 'alt']) {
+    modifierButton(name).classList.toggle('on', modifiers[name] === 1);
+    modifierButton(name).classList.toggle('locked', modifiers[name] === 2);
+  }
+};
+// Takes the modifiers for one key: { ctrl, alt }, and the one-shot ones are off again.
+const takeModifiers = () => {
+  const taken = { ctrl: modifiers.ctrl > 0, alt: modifiers.alt > 0 };
+  for (const name of ['ctrl', 'alt']) if (modifiers[name] === 1) modifiers[name] = 0;
+  if (taken.ctrl || taken.alt) showModifiers();
+  return taken;
+};
+// A character with Ctrl (the control character a terminal's keyboard sends) and Alt (Esc first).
+function modified(ch, { ctrl, alt }) {
+  if (ctrl) {
+    const c = ch.toUpperCase().charCodeAt(0);
+    if (c >= 0x40 && c <= 0x5f) ch = String.fromCharCode(c & 0x1f);
+    else if (ch === ' ' || ch === '2') ch = '\x00';
+    else if (ch === '/') ch = '\x1f';
+    else if (ch === '?') ch = '\x7f';
+  }
+  return alt ? `\x1b${ch}` : ch;
+}
+// What a modifier armed on the row does to the next key typed (one character; a longer piece, from
+// an IME, gets it on its first).
+let fromRow = false; // the row's own keys have their modifiers already
+const applyModifiers = (text) => {
+  if (fromRow || !(modifiers.ctrl || modifiers.alt) || text.length === 0 || text.startsWith('\x1b')) return text;
+  return modified(text[0], takeModifiers()) + text.slice(1);
+};
+const ARROWS = { up: 'A', down: 'B', right: 'C', left: 'D' };
+async function extraKey(key) {
+  if (key === 'ctrl' || key === 'alt') {
+    modifiers[key] = (modifiers[key] + 1) % 3;
+    showModifiers();
+    return;
+  }
+  if (key === 'paste') {
+    let text = null;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      text = prompt('Paste the text to type into the terminal here');
+    }
+    if (text) typeFromRow(() => term.paste(text));
+    return;
+  }
+  const mods = takeModifiers();
+  if (key in ARROWS) {
+    // Modified arrows as xterm sends them (CSI 1;<1 + Alt 2 + Ctrl 4> A), plain ones in the cursor
+    // key mode the program set (application mode: SS3 A).
+    const m = 1 + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
+    const seq = m > 1 ? `\x1b[1;${m}${ARROWS[key]}` : `${term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b['}${ARROWS[key]}`;
+    typeFromRow(() => term.input(seq));
+    return;
+  }
+  const text = key === 'esc' ? '\x1b' : key === 'tab' ? '\t' : key;
+  typeFromRow(() => term.input(key.length === 1 ? modified(text, mods) : mods.alt ? `\x1b${text}` : text));
+}
+function typeFromRow(type) {
+  fromRow = true;
+  try {
+    type();
+  } finally {
+    fromRow = false;
+  }
+}
+for (const type of ['pointerdown', 'mousedown']) keyRow.addEventListener(type, (e) => e.target.closest('button') && e.preventDefault());
+keyRow.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-key]');
+  if (b) extraKey(b.dataset.key);
+});
 
 // The SHA-256 (hex) of engine build `m` (32 or 64), fetched once.
 const engineHashes = new Map();
@@ -575,7 +715,17 @@ async function main() {
   const { pages, enginePages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null,
     screen?.gpu === 'virgl');
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
-  const memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, MAX_PAGES[mem]));
+  // The memory's maximum is what the machine needs (the engine never grows it): Safari reserves
+  // the whole maximum up front, and fails on a phone for the build's 4 or 16 GiB.
+  let memory;
+  try {
+    memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, pages));
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    const less = ramMiB > 256 ? 256 : Math.max(16, ramMiB >> 1);
+    throw new Error(`the browser couldn't give the page ${Math.ceil(pages / 16)} MiB of memory (${ramMiB} MiB of guest RAM and the engine's own): ` +
+      `try less RAM, e.g. ?ram=${less} in the URL (${e.message})`);
+  }
   const engineResponse = await fetch(`engine${mem}.wasm`);
   if (!engineResponse.ok) throw new Error(`engine${mem}.wasm: ${engineResponse.status} ${engineResponse.statusText}`);
   const engineBytes = new Uint8Array(await engineResponse.arrayBuffer());
@@ -1032,7 +1182,7 @@ async function main() {
     worker.postMessage({ ...options, cpu });
   };
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
-  term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(text) }));
+  term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
   status(snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
   // Resuming: the page's clock goes on from the snapshot's. With ?catchup=1 it then catches up with

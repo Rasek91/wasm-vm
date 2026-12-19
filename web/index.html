@@ -2,16 +2,24 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>wasm-vm</title>
   <link rel="stylesheet" href="vendor/xterm.css">
-  <!-- Cross-origin isolation where the server sends no COOP/COEP (GitHub Pages): web/vendor/README.md -->
+  <!-- Cross-origin isolation where the server sends no COOP/COEP (GitHub Pages): web/vendor/README.md.
+       COEP require-corp in every browser: the script's default for those that aren't Chrome or Firefox,
+       credentialless, isn't in Safari, which then loses the isolation from the second visit on. -->
+  <script>window.coi = { coepCredentialless: () => false };</script>
   <script src="coi-serviceworker.js"></script>
   <style>
     html, body { height: 100%; margin: 0; background: #000; }
+    /* --vvh: the visual viewport's height while an on-screen keyboard covers part of the page where
+       the browser doesn't resize the page for it (iOS; main.js) */
+    body { height: var(--vvh, 100%); }
     [hidden] { display: none !important; }
     body { display: flex; flex-direction: column; }
-    #terminal { flex: 1; min-height: 0; padding: 4px; }
+    #terminal { flex: 1; min-height: 0; min-width: 0; padding: 4px; overflow: hidden; }
+    /* (16 px or more: iOS zooms into a smaller text field it focuses) */
+    .xterm .xterm-helper-textarea { font-size: 16px; }
     #display { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
     #display:not([hidden]) ~ #terminal { flex: none; height: 30vh; overflow: hidden; }
     #screen { outline: none; }
@@ -26,6 +34,32 @@
       color: #ddd; background: #333; border: 1px solid #555; }
     #snapshots table, #storage table { border-collapse: collapse; }
     #snapshots td, #storage td { padding: 2px 6px; white-space: nowrap; }
+    /* The extra keys a phone's keyboard lacks, on touch screens only */
+    #keys { display: none; gap: 3px; padding: 3px; background: #181818; }
+    #keys button { flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 2px; font: 13px sans-serif; color: #eee;
+      background: #3a3a3a; border: 1px solid #555; border-radius: 4px; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+    #keys button.on { background: #2a6db0; border-color: #6af; }
+    #keys button.locked { background: #b05a2a; border-color: #fa6; }
+    @media (pointer: coarse) { #keys { display: flex; } }
+    #menu { display: none; }
+    #actions { display: contents; }
+    /* Phones (narrow, or short in landscape): the bar on top with the status in at most 2 lines (a
+       tap shows all of it) and the buttons in a menu */
+    @media (max-width: 760px), (max-height: 500px) {
+      #bar { order: -1; position: relative; flex: none; }
+      #status { font-size: 11px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+        padding-block: 0; margin-block: 2px; }
+      #status.full { display: block; -webkit-line-clamp: none; }
+      #menu { display: block; flex: none; }
+      #bar #menu { font: 14px sans-serif; padding: 4px 10px; }
+      #exit-node { max-width: 30vw; }
+      #actions { display: none; position: absolute; top: 100%; right: 0; z-index: 10; flex-direction: column; gap: 4px; padding: 6px;
+        background: #333; border: 1px solid #555; }
+      #bar.open #actions { display: flex; }
+      #bar #actions button { font: 15px sans-serif; padding: 8px 14px; text-align: left; }
+      #snapshots, #storage { position: fixed; top: calc(var(--bar-h, 32px) + 4px); bottom: auto; left: 4px; right: 4px; max-height: 60vh; }
+      #display:not([hidden]) ~ #terminal { height: 30%; }
+    }
     #auth { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px;
       padding: 12px; font: 13px sans-serif; color: #ddd; background: #333; border: 1px solid #555; }
     #picker { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 8px; }
@@ -39,10 +73,27 @@
     <button id="lock" hidden>Lock mouse</button>
   </div>
   <div id="terminal"></div>
+  <div id="keys">
+    <button data-key="esc">Esc</button>
+    <button data-key="tab">Tab</button>
+    <button data-key="ctrl" title="Ctrl for the next key (tap twice: until tapped again)">Ctrl</button>
+    <button data-key="alt" title="Alt for the next key (tap twice: until tapped again)">Alt</button>
+    <button data-key="left" aria-label="Left">&larr;</button>
+    <button data-key="down" aria-label="Down">&darr;</button>
+    <button data-key="up" aria-label="Up">&uarr;</button>
+    <button data-key="right" aria-label="Right">&rarr;</button>
+    <button data-key="|">|</button>
+    <button data-key="~">~</button>
+    <button data-key="/">/</button>
+    <button data-key="-">-</button>
+    <button data-key="paste">Paste</button>
+  </div>
   <div id="bar">
     <div id="status">loading</div>
     <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
+    <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
+    <div id="actions">
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
     <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
     <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
@@ -52,6 +103,7 @@
     <input id="log-file" type="file" accept=".json,application/json" hidden>
     <button id="reset" title="Discard this image's disk writes and snapshots, and start over">Reset disk</button>
     <button id="storage-button" title="What the page keeps in the browser's storage: pulled OCI images, disk writes, snapshots">Storage</button>
+    </div>
   </div>
   <div id="snapshots" hidden></div>
   <div id="storage" hidden></div>

@@ -324,6 +324,38 @@ printf '#!/bin/sh\nexec /bin/login -f root\n' > "$R/usr/local/sbin/autologin"
 chmod 755 "$R/usr/local/sbin/autologin"
 for t in ttyAMA0 tty1; do grep -qx $t "$R/etc/securetty" 2>/dev/null || echo $t >> "$R/etc/securetty"; done
 sed -i 's/^root:[^:]*:/root::/' "$R/etc/shadow"
+# root's shell is bash (it asks the terminal for its size before each command: winsize.sh, below).
+sed -i '/^root:/s|:/bin/sh$|:/bin/bash|' "$R/etc/passwd"
+# The terminal's size on the serial console, which can't carry it: before each command (PS0) the
+# shell asks the terminal (the page's xterm.js answers CSI 18 t with CSI 8;rows;cols t) and sets it
+# with stty when it changed, so programs see the page's size, after it changed too. Not while input
+# is waiting (a paste, typing ahead): it would be read with the answer. A terminal that doesn't
+# answer within 2 s isn't asked again in that shell.
+mkdir -p "$R/etc/profile.d"
+cat > "$R/etc/profile.d/winsize.sh" <<'EOT'
+if [ -n "$BASH_VERSION" ] && [[ $- == *i* ]]; then
+  case $(tty 2>/dev/null) in
+  /dev/ttyAMA* | /dev/ttyS* | /dev/hvc*)
+    __winsize() {
+      local reply
+      [ -z "${__winsize_off-}" ] || return
+      {
+        read -t 0 && return
+        printf '\e[18t'
+        # (A terminal that doesn't answer: not asked again.)
+        IFS= read -rs -d t -t 2 reply || { __winsize_off=1; return; }
+      } </dev/tty >/dev/tty
+      [[ $reply =~ \[8\;([0-9]+)\;([0-9]+)$ ]] || return
+      [ "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" = "${__winsize_set-}" ] && return
+      stty rows "${BASH_REMATCH[1]}" cols "${BASH_REMATCH[2]}" </dev/tty
+      __winsize_set="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    }
+    __winsize
+    PS0='${ __winsize; }'
+    ;;
+  esac
+fi
+EOT
 echo '/dev/vda / ext4 rw,noatime 0 1' > "$R/etc/fstab"
 echo wasm-vm > "$R/etc/hostname"
 cat > "$R/etc/motd" <<'EOT'
