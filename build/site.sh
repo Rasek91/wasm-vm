@@ -3,7 +3,9 @@
 #   index.html, *.js, vendor/, engine32.wasm, engine64.wasm, fetchnet.wasm, ocipull.wasm   the page (zig-out/web)
 #   tailnet.wasm, wasm_exec.js, tailnet-licenses.txt   #net=tailscale's end in the page (build/tailnet.sh;
 #                          needs Go), loaded only by pages that use it
-#   coi-serviceworker.js   cross-origin isolation without COOP/COEP headers (web/vendor/README.md)
+#   sw.js                  the service worker: cross-origin isolation without COOP/COEP headers, and
+#                          offline use; build/sw-version.sh writes its BUILD line (the version,
+#                          and the SHA-256 of every file it keeps for offline use)
 #   image/                 the demo, Alpine Linux (build/demo-image.sh): the page boots it by default
 #   desktop/               the desktop demo, Alpine Linux with Weston and Mesa's virgl and venus
 #                          drivers (DEMO=desktop build/demo-image.sh), opt-in:
@@ -24,6 +26,7 @@ zig build ${ZIG_BUILD_FLAGS:-}
 rm -rf "$OUT" && mkdir -p "$OUT"
 cp -R zig-out/web/. "$OUT/"
 build/tailnet.sh "$OUT"
+build/sw-version.sh "$OUT"
 cp -R zig-out/bare "$OUT/bare"
 build/demo-image.sh "$OUT/image" ${2:+"$2"}
 DEMO=desktop build/demo-image.sh "$OUT/desktop" ${2:+"$2-desktop"}

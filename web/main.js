@@ -203,6 +203,13 @@
 // the guest (window.vmFullscreen); manifest.webmanifest makes the page an installable app, and
 // the page links a version of it that starts this page's URL; a tab whose disk writes are kept in
 // memory only (another tab has the disk) shows a badge for as long as it runs.
+//
+// Offline (offline.js, sw.js): after one visit the page itself (its scripts, the engines) loads
+// without a network; "Make available offline" downloads the whole image into the browser's storage
+// (asking first for a big one), so it boots without a network too, and the images booted online
+// keep what they read. "Storage" lists them with their size, to remove. A new version of the site
+// is picked up on the next load online: all its files at once, never mixed with the old version's
+// (window.vmOffline for the tests: .state(), .make(), .list(), .remove(name), .seen(), .removeSeen(), .shell()).
 import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
@@ -219,6 +226,7 @@ import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, settingsPanel } from './settings.js';
+import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -585,7 +593,9 @@ function netWaitChanged(from, wait) {
   showNetWait();
 }
 function showNetWait() {
-  if (netWait && performance.now() >= errorUntil) status(waitText(netWait), false, 1500);
+  // (Offline, what's waited for isn't kept for offline use: offline.js.)
+  const hint = netWait?.offline ? ' · this isn\'t available offline: "Make available offline", while online, keeps a whole image' : '';
+  if (netWait && performance.now() >= errorUntil) status(`${waitText(netWait)}${hint}`, false, 1500);
 }
 watch((wait) => netWaitChanged('page', wait));
 
@@ -655,24 +665,43 @@ async function main() {
   // A shared memory needs SharedArrayBuffer, which browsers only allow on cross-origin isolated
   // pages: served with Cross-Origin-Opener-Policy: same-origin and
   // Cross-Origin-Embedder-Policy: require-corp (wasm-vm serve sends both).
+  const sw = navigator.serviceWorker;
   if (!crossOriginIsolated) {
-    // On a host that can't send the headers (GitHub Pages), coi-serviceworker.js registers a
-    // service worker that adds them, and the page has to be loaded again through it. The script
-    // reloads the page as soon as the worker installs; when that reload was too early (the worker
-    // wasn't active yet, so it didn't see the page's request), reload once it is (a few times at most).
-    const sw = navigator.serviceWorker;
-    const reloads = Number(sessionStorage.getItem('coiReloads') ?? 0);
-    if (isSecureContext && sw && reloads < 3 && document.querySelector('script[src$="coi-serviceworker.js"]')) {
-      status('starting the service worker that makes the page cross-origin isolated, then reloading');
-      await Promise.race([sw.ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
-      sessionStorage.setItem('coiReloads', String(reloads + 1));
-      location.reload();
+    // On a host that can't send the headers (GitHub Pages), the page's service worker (sw.js) adds
+    // them, and the page has to be loaded again through it, once the worker is active (it
+    // downloads the page's files first, for offline use); a few times at most.
+    const reloads = Number(sessionStorage.getItem('swReloads') ?? 0);
+    if (isSecureContext && sw && reloads < 3) {
+      status('starting the service worker that makes the page cross-origin isolated and keeps it for offline use, then reloading');
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      // The worker may be active already: Chrome loads a page reloaded while the one before was
+      // still loading past it, uncontrolled. Then only the reload, and once the page has loaded:
+      // a reload before that can come to nothing.
+      const reg = await Promise.race([sw.getRegistration().catch(() => null), wait(3000)]);
+      if (reg?.active) {
+        if (document.readyState !== 'complete') await new Promise((resolve) => addEventListener('load', resolve, { once: true }));
+      } else {
+        try {
+          await sw.register('sw.js');
+        } catch (e) {
+          throw new Error(`the page is not cross-origin isolated, and its service worker (sw.js) didn't start: ${e.message}`);
+        }
+        await Promise.race([sw.ready, wait(120_000)]);
+      }
+      sessionStorage.setItem('swReloads', String(reloads + 1));
+      // (Again if it came to nothing.)
+      for (let i = 1; i <= 5; i++) {
+        location.reload();
+        await wait(1000 * i);
+      }
       await new Promise(() => {});
     }
     throw new Error('the page is not cross-origin isolated: serve it with COOP/COEP headers (wasm-vm serve), or with ' +
-      'coi-serviceworker.js next to it over https or from localhost');
+      'sw.js next to it over https or from localhost');
   }
-  sessionStorage.removeItem('coiReloads');
+  sessionStorage.removeItem('swReloads');
+  // Isolated by the service worker: a new version of the site, if there is one, is picked up now.
+  if (sw?.controller) await updatePage((text) => status(text, false, 10_000), () => leaveFor(null));
   // #oci=...&auth=: out of the URL before anything else reads it (after the reloads above, which
   // need it still).
   const ociAuth = takeAuth();
@@ -728,6 +757,12 @@ async function main() {
     const json = absolute(imageUrl.endsWith('.json') ? imageUrl : `${imageUrl.replace(/\/?$/, '/')}vm.json`);
     imageText = await fetchRetry(json, { read: (r) => r.text(), patience: BOOT_PATIENCE_MS });
     spec = JSON.parse(imageText);
+    offlineImage = { json, text: imageText, state: sw?.controller ? await offlineState(json, imageText).catch(() => 'none') : null };
+    offlineButton();
+    if (!navigator.onLine && offlineImage.state !== 'current') {
+      status('offline: this image isn\'t available offline, only what it read before is here: the rest loads once the network is ' +
+        'back (Make available offline, while online, keeps all of it)', false, 30_000);
+    }
     image = { base: absolute('./', json), disks: [spec.disk, ...(spec.disks ?? [])].filter((d) => d), boot: spec.boot ?? null };
     if (spec.boot === 'disk' && !kernel) {
       image.boot = 'disk';
@@ -1708,6 +1743,68 @@ async function linkManifest(what) {
   }
 }
 
+// "Make available offline": the whole image into the browser's storage (offline.js makeOffline),
+// asking first for a big one; the progress in the status line and on the button, which stops it.
+// Shown for an image (?image=, the demo) on a page with the service worker.
+let offlineImage = null; // { json: its vm.json's URL, text: its vm.json, state: offline.js offlineState }
+let offlineRun = null; // an AbortController while it downloads
+const BIG_OFFLINE = 200e6;
+const offlineBtn = document.getElementById('offline');
+function offlineButton(percent = null) {
+  offlineBtn.hidden = !offlineImage?.state;
+  if (offlineBtn.hidden) return;
+  offlineBtn.textContent = percent !== null ? `Stop offline download (${percent}%)` :
+    { current: 'Available offline', older: 'Update offline copy', partial: 'Finish offline download', none: 'Make available offline' }[offlineImage.state];
+}
+async function refreshOffline() {
+  if (!offlineImage?.state) return;
+  offlineImage.state = await offlineState(offlineImage.json, offlineImage.text).catch(() => offlineImage.state);
+  if (!offlineRun) offlineButton();
+}
+async function makeAvailableOffline() {
+  if (offlineRun) {
+    offlineRun.abort();
+    return;
+  }
+  if (offlineImage.state === 'current') {
+    storagePanel.hidden = false;
+    showStorage();
+    return;
+  }
+  const { json, text } = offlineImage;
+  const plan = offlinePlan(json, text);
+  if (plan.most > BIG_OFFLINE) {
+    const e = await navigator.storage?.estimate?.().catch(() => null);
+    const free = e ? ` (${mb(e.quota - e.usage)} MB of the browser's storage is free for this page)` : '';
+    if (!confirm(`Make this image available offline? It downloads at most ${mb(plan.most)} MB: the ${plan.chunks.length} parts of its disk ` +
+      `that aren't empty (compressed, usually much less), and keeps them in this browser${free}.`)) return;
+  }
+  offlineRun = new AbortController();
+  const t0 = performance.now();
+  offlineButton(0);
+  try {
+    const r = await makeOffline(json, text, { signal: offlineRun.signal, onProgress: (p) => {
+      const percent = Math.floor((100 * p.done) / Math.max(1, p.total));
+      offlineButton(percent);
+      status(`offline: ${p.done} of ${p.total} parts, ${mb(p.downloaded)} MB downloaded${p.copied ? `, ${mb(p.copied)} MB were here already` : ''} ` +
+        `(${percent}%)`, false, 3000);
+    } });
+    offlineImage.state = 'current';
+    const p = await persisted;
+    status(`offline: this image is available offline now: ${mb(r.bytes)} MB, in ${duration(performance.now() - t0)}` +
+      (p.state === 'granted' ? '' : '; the browser may still delete it when space runs short (Storage: persistent storage)'), false, 15_000);
+  } catch (e) {
+    const stopped = e.name === 'AbortError';
+    status(stopped ? 'offline: stopped; what\'s downloaded stays, and the button goes on from there' : `offline: ${e.message}`, !stopped, 15_000);
+  }
+  offlineRun = null;
+  await refreshOffline();
+  if (!storagePanel.hidden) showStorage();
+}
+offlineBtn.onclick = makeAvailableOffline;
+window.vmOffline = { state: () => offlineImage?.state ?? null, make: makeAvailableOffline, list: offlineImages, remove: removeOffline,
+  seen: seenBytes, removeSeen, shell: shellKept, refresh: refreshOffline };
+
 // "Storage": what the page keeps in OPFS (the pulled OCI images, their blobs, the disks' writes and
 // the snapshots) with the browser's estimate, and removing pulled images (the next visit pulls
 // again). window.vmStorage for the tests.
@@ -1762,6 +1859,34 @@ async function showStorage() {
     };
     line(`persistent storage: no${p.error ? ` (${p.error})` : ''}, the browser may delete it when space runs short (Safari: after 7 ` +
       'days without a visit); Chrome keeps it for a site installed as an app or bookmarked ').append(ask);
+  }
+  // Offline (offline.js): the page's own files, the images made available offline, and what the
+  // images booted online read.
+  const shell = await shellKept().catch(() => null);
+  line(shell ? `offline: the page itself (version ${shell.version.slice(0, 8)}): ${mb(shell.bytes)} MB` :
+    'offline: the page itself isn\'t kept (no service worker: served with COOP/COEP headers, or not built by build/site.sh)');
+  const offline = await offlineImages().catch(() => []);
+  const here = new URL('./', location.href).href;
+  const offlineTable = document.createElement('table');
+  for (const i of offline) {
+    const row = offlineTable.insertRow();
+    row.insertCell().textContent = i.base.startsWith(here) ? i.base.slice(here.length) || './' : i.base;
+    row.cells[0].title = i.json ?? i.base;
+    row.insertCell().textContent = i.complete ? `available offline${i.at ? ` since ${new Date(i.at).toLocaleString()}` : ''}` :
+      `download stopped at ${i.chunks} of ${i.total ?? '?'} parts`;
+    row.insertCell().textContent = `${mb(i.bytes)} MB`;
+    row.insertCell().append(button('Remove', 'Remove this offline copy (online, the image loads as before)', async () => {
+      const bytes = await removeOffline(i.name);
+      await refreshOffline();
+      return bytes;
+    }));
+  }
+  if (offline.length === 0) line('no images available offline (Make available offline)');
+  storagePanel.append(offlineTable);
+  const seen = await seenBytes().catch(() => ({ files: 0, bytes: 0 }));
+  if (seen.files > 0) {
+    line(`read by images booted online (kept for offline use): ${seen.files} files, ${mb(seen.bytes)} MB `).append(
+      button('Remove', 'Remove what images read while online (online, they load it again)', removeSeen));
   }
   const table = document.createElement('table');
   if (s.images.length === 0) line('no pulled OCI images (#oci=)');
@@ -1837,6 +1962,13 @@ document.getElementById('reset').onclick = () => {
 };
 
 main().catch((e) => {
+  // (A request failing for want of a network: say what to do.)
+  if (!navigator.onLine || (e instanceof TypeError && /fetch|network|load/i.test(e.message))) {
+    status(`offline? ${e.message}: what the page needs isn't available offline. Load it once while online (and use ` +
+      '"Make available offline" for the whole image), then it works without a network', true);
+    finish({ error: e.message });
+    return;
+  }
   status(e.message, true);
   finish({ error: e.message });
 });
