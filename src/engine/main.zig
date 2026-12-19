@@ -1048,12 +1048,12 @@ export fn vm_run(cpu: u32, budget: u32, now_ms: f64) u32 {
     return @intFromEnum(std.meta.activeTag(instance.run(cpu, budget, now)));
 }
 
-/// After an `idle` stop: the milliseconds until the vCPU's next timer fires, or -1 if no timer
-/// is armed or the vCPU is off (only a wakeup from outside can make it run). In check mode
+/// After an `idle` stop: the milliseconds until the vCPU's next timer fires (or the RTC's alarm,
+/// for vCPU 0), or -1 if neither is armed or the vCPU is off (only a wakeup from outside can make it run). In check mode
 /// the next run skips to the timer (virtual time), so there's nothing to wait for: 0.
 export fn vm_idle_ms(cpu: u32) f64 {
     if (instance.machine.affinity(cpu) == .off) return -1;
-    const ticks = timer.ticksToNext(instance.cpuState(cpu)) orelse return -1;
+    const ticks = instance.machine.idleTicks(instance.vcpu(cpu)) orelse return -1;
     if (instance.machine.virtual_time) return 0;
     return @as(f64, @floatFromInt(ticks)) / (timer.frequency / 1000);
 }

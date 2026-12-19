@@ -83,8 +83,11 @@ pub const tcr_epd1 = 1 << 23;
 pub const tcr_as = 1 << 36;
 pub const tcr_tbi0 = 1 << 37;
 pub const tcr_tbi1 = 1 << 38;
+/// E0PD0/E0PD1 (FEAT_E0PD): EL0 accesses to the lower/upper half fault (cpu/mmu.zig).
+pub const tcr_e0pd0 = 1 << 55;
+pub const tcr_e0pd1 = 1 << 56;
 /// T0SZ, EPD0, IRGN0, ORGN0, SH0, TG0, T1SZ, A1, EPD1, IRGN1, ORGN1, SH1, TG1, IPS, AS, TBI0/1.
-const tcr_mask = 0x77_ffff_ffbf;
+const tcr_mask = 0x77_ffff_ffbf | tcr_e0pd0 | tcr_e0pd1;
 
 const spsr_mask = 0xf030_03df;
 
@@ -104,6 +107,8 @@ const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
 /// cpu/a64/crypto.zig, cpu/crc32.zig, cpu/atomic.zig. Linux's HWCAPs then show `aes pmull sha1
 /// sha2 crc32 atomics sha3 sha512`.
 pub const id_aa64isar0 = 0x0000_0001_0021_2120;
+/// E0PD: with KASLR, Linux then keeps the kernel's mappings global instead of turning on KPTI.
+const id_aa64mmfr2 = 1 << 60;
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
 pub const ctr = 0xb444_c004;
 /// DC ZVA zeroes 64 bytes.
@@ -192,7 +197,11 @@ fn idRegister(crm: u4, op2: u3) u64 {
         4 => if (op2 == 0) id_aa64pfr0 else 0,
         5 => if (op2 == 0) id_aa64dfr0 else 0,
         6 => if (op2 == 0) id_aa64isar0 else 0,
-        7 => if (op2 == 0) id_aa64mmfr0 else 0,
+        7 => switch (op2) {
+            0 => id_aa64mmfr0,
+            2 => id_aa64mmfr2,
+            else => 0,
+        },
         else => 0, // AArch32 ID registers (no AArch32), ISAR1 (none of its instructions)
     };
 }
