@@ -1,5 +1,6 @@
-//! The FP and AdvSIMD instructions of ARMv8.0-A (without the optional FP16, dot product, RDM
-//! and Crypto extensions): their decoding and their reference semantics on the vCPU state.
+//! The FP and AdvSIMD instructions of ARMv8.0-A (without the optional FP16, dot product and RDM
+//! extensions), and the Cryptographic Extension's AES and PMULL (cpu/a64/crypto.zig): their
+//! decoding and their reference semantics on the vCPU state.
 //!
 //! The decoder (a64/lower_fp.zig) lowers each instruction to one IR `simd` op that names it by
 //! its encoding, plus the general-purpose register reads and writes it needs, and loads and
@@ -23,6 +24,7 @@ const std = @import("std");
 const state_mod = @import("../state.zig");
 const State = state_mod.State;
 const fp = @import("../fp.zig");
+const crypto = @import("crypto.zig");
 
 pub const Error = error{Undefined};
 
@@ -277,7 +279,8 @@ fn advsimdVector(c: *Ctx) Error!void {
         switch (insn >> 17 & 0x1f) {
             0b10000 => return twoRegMisc(c, false),
             0b11000 => return acrossLanes(c),
-            else => return undef(), // AES, FP16
+            0b10100 => return aes(c),
+            else => return undef(), // FP16
         }
     }
     return undef();
@@ -840,8 +843,13 @@ fn threeDifferent(c: *Ctx, scalar: bool) Error!void {
     const opcode = c.field(15, 12);
     const q = c.bit(30);
     if (opcode == 0b1110) {
-        // PMULL: 8-bit only (the 64-bit form is Crypto).
-        if (u or scalar or size != 0) return undef();
+        // PMULL: 8 bits, and 64 bits (FEAT_PMULL).
+        if (u or scalar or size == 1 or size == 2) return undef();
+        if (size == 3) {
+            const s = c.s orelse return;
+            const part: u7 = if (q) 64 else 0;
+            return vset(s, c.rd(), crypto.clmul64(@truncate(vget(s, c.rn()) >> part), @truncate(vget(s, c.rm()) >> part)), 128);
+        }
     } else {
         if (size == 3) return undef();
         switch (opcode) {
@@ -904,6 +912,24 @@ fn threeDifferent(c: *Ctx, scalar: bool) Error!void {
         putInt(&r, wide, i, v);
     }
     vset(s, c.rd(), r, if (scalar) wide else 128);
+}
+
+// The Cryptographic Extension (cpu/a64/crypto.zig).
+
+/// AESE, AESD, AESMC, AESIMC.
+fn aes(c: *Ctx) Error!void {
+    if (c.insn & 0xfffe_0c00 != 0x4e28_0800) return undef();
+    const opcode = c.field(16, 12);
+    if (opcode < 0b00100 or opcode > 0b00111) return undef();
+    const s = c.s orelse return;
+    const d = vget(s, c.rd());
+    const n = vget(s, c.rn());
+    vset(s, c.rd(), switch (opcode) {
+        0b00100 => crypto.aese(d, n),
+        0b00101 => crypto.aesd(d, n),
+        0b00110 => crypto.aesmc(n),
+        else => crypto.aesimc(n),
+    }, 128);
 }
 
 /// Two-register miscellaneous (vector and scalar).
@@ -1933,8 +1959,8 @@ test "classify finds the general-purpose operands" {
     try t.expectEqual(Io{ .out = .{ .x = 0 } }, try classify(0x0e07_3c20));
     try t.expectEqual(Io{ .in = .{ .x = 1 } }, try classify(0x4e04_0c20));
     try t.expectEqual(Io{}, try classify(0x4ea2_8420));
-    // aese v0.16b, v1.16b (Crypto) / fadd h0, h1, h2 (FP16) / sdot (v8.2)
-    try t.expectError(error.Undefined, classify(0x4e28_4820));
+    // sm4e v0.4s, v1.4s (SM4) / fadd h0, h1, h2 (FP16) / sdot (v8.2)
+    try t.expectError(error.Undefined, classify(0xcec0_8420));
     try t.expectError(error.Undefined, classify(0x1ee2_2820));
     try t.expectError(error.Undefined, classify(0x4e82_9420));
 }

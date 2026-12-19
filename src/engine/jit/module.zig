@@ -29,6 +29,7 @@ const machine = @import("../vm/machine.zig");
 const Context = @import("../cpu/a64/decode.zig").Context;
 const sysreg = @import("../cpu/sysreg.zig");
 const crc32 = @import("../cpu/crc32.zig");
+const crypto = @import("../cpu/a64/crypto.zig");
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 
@@ -180,6 +181,7 @@ pub const Jit = struct {
             .ram_base = machine.ram_base,
             .code_map = @intFromPtr(m.code.pages.ptr) & mask,
             .crc_tables = @intFromPtr(&crc32.tables) & mask,
+            .aes_tables = @intFromPtr(&crypto.tables) & mask,
         };
     }
 

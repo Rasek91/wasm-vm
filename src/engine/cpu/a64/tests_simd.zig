@@ -143,6 +143,16 @@ const cases = [_]Case{
     .{ .text = "st4 {v1.b-v4.b}[15], [x1]", .insn = 0x4d20_3c21, .x1 = data, .out = fill, .mem = 0x8f8e_8d8c_8b8a_8988_8786_8584_4433_1f0f },
     .{ .text = "stp q1, q2, [x1, #-32]!", .insn = 0xadbf_0821, .x1 = data + 32, .out = fill, .mem = p1, .x1_after = data },
     .{ .text = "str s1, [x1], #4", .insn = 0xbc00_4421, .x1 = data, .out = fill, .mem = 0x8f8e_8d8c_8b8a_8988_8786_8584_0302_0100, .x1_after = data + 4 },
+    // The Cryptographic Extension. AES: FIPS-197 C.1's first round (the state in byte order:
+    // input ^ key, SubBytes and ShiftRows, MixColumns; the inverse cipher's InvShiftRows and
+    // InvSubBytes); PMULL with values from cpu/a64/crypto.zig, which its tests check against the
+    // bit-by-bit definition and std.crypto's GHASH.
+    .{ .text = "aese v0.16b, v1.16b", .insn = 0x4e28_4820, .v0 = 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, .out = 0xe7d0_caba_51b7_70cd_04e1_6009_8ce0_5363 },
+    .{ .text = "aesmc v0.16b, v1.16b", .insn = 0x4e28_6820, .v1 = 0xe7d0_caba_51b7_70cd_04e1_6009_8ce0_5363, .out = 0x1af9_b91d_293b_bef7_92bc_f557_1564_725f },
+    .{ .text = "aesd v0.16b, v1.16b", .insn = 0x4e28_5820, .v0 = 0x9ff5_9f3d_0b10_ca2b_274e_ef89_a7fd_d57a, .v1 = 0, .out = 0x89b6_108b_6e21_610b_9e77_b5f2_3d7c_6ebd },
+    .{ .text = "aesimc v0.16b, v1.16b", .insn = 0x4e28_7820, .v1 = 0x1af9_b91d_293b_bef7_92bc_f557_1564_725f, .out = 0xe7d0_caba_51b7_70cd_04e1_6009_8ce0_5363 },
+    .{ .text = "pmull v0.1q, v1.1d, v2.1d", .insn = 0x0ee2_e020, .out = 0x0065_1054_0021_1010_0075_1044_0031_1000 },
+    .{ .text = "pmull2 v0.1q, v1.2d, v2.2d", .insn = 0x4ee2_e020, .out = 0x00a5_1094_00e1_10d0_00b5_1084_00f1_10c0 },
 };
 
 fn create() !*TestMachine {

@@ -314,6 +314,8 @@ pub const Layout = struct {
     code_map: u64,
     /// Wasm address of cpu/crc32.zig `tables`.
     crc_tables: u64 = 0,
+    /// Wasm address of cpu/a64/crypto.zig `tables`.
+    aes_tables: u64 = 0,
 
     pub fn addrType(l: Layout) ValType {
         return if (l.memory64) .i64 else .i32;
@@ -577,6 +579,8 @@ const Fn = struct {
     /// The block being emitted.
     index: u32 = 0,
     block: *const ir.Block = undefined,
+    /// The `simd` op that jit/emit_simd.zig emitted together with the one before it, if any.
+    fused: ?ir.Ref = null,
     /// Where the block is in the region's frame, and its page there.
     frame: u64 = 0,
     page: u8 = 0,
@@ -646,6 +650,7 @@ const Fn = struct {
             f.close();
             f.index = @intCast(i);
             f.block = rb.block;
+            f.fused = null;
             f.frame = rb.pc;
             f.page = rb.page;
             f.emitBlock();
@@ -1140,6 +1145,11 @@ const Fn = struct {
     pub fn vlocal(f: *const Fn, i: u32) u32 {
         std.debug.assert(i < n_vscratch);
         return f.l_v128 + i;
+    }
+
+    /// The ops of the block being emitted.
+    pub fn opsOf(f: *const Fn) []const ir.Op {
+        return f.block.ops;
     }
 
     /// Pushes 1 if condition `c` holds for the NZCV value `nzcv`, else 0 (an i64).
