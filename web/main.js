@@ -184,7 +184,7 @@ import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
-import { BOOT_PATIENCE_MS, fetchRetry, waitText, watch } from './retry.js';
+import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -488,15 +488,25 @@ function duration(ms) {
 }
 
 // The status line; a message with `holdMs` stays that long unless an error comes (the running
-// progress doesn't replace it).
+// progress doesn't replace it). `percent`: a download's, as a bar behind the text.
 let heldUntil = 0;
 let errorUntil = 0; // an error stays at least 10 s, also while waiting for the network
-function status(text, error = false, holdMs = 0) {
+function status(text, error = false, holdMs = 0, percent = null) {
   if (!error && !holdMs && performance.now() < heldUntil) return;
   heldUntil = holdMs ? performance.now() + holdMs : 0;
   if (error) errorUntil = performance.now() + 10_000;
   statusLine.textContent = `${build} · ${text}`;
   statusLine.classList.toggle('error', error);
+  statusLine.classList.toggle('progress', percent !== null);
+  statusLine.style.setProperty('--progress', `${percent ?? 0}%`);
+}
+
+// A download's progress (retry.js readProgress) on the status line: the file, how much of how much, the
+// percentage (and its bar) when the size is known.
+function downloading(url, { loaded, total }) {
+  const name = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || url);
+  const percent = total ? Math.min(100, Math.floor((100 * loaded) / total)) : null;
+  status(`downloading ${name}: ${total ? `${mb(loaded)} of ${mb(total)} MB (${percent}%)` : `${mb(loaded)} MB`}`, false, 0, percent);
 }
 
 // The fetches waiting for the network (retry.js waiting()): the page's own and vCPU 0's worker's
@@ -653,6 +663,7 @@ async function main() {
   let image = null;
   let imageText = '';
   let spec = null;
+  let sizes = null;
   if (imageUrl) {
     const json = absolute(imageUrl.endsWith('.json') ? imageUrl : `${imageUrl.replace(/\/?$/, '/')}vm.json`);
     imageText = await fetchRetry(json, { read: (r) => r.text(), patience: BOOT_PATIENCE_MS });
@@ -667,6 +678,9 @@ async function main() {
       kernel ??= absolute(spec.kernel, json);
     }
     if (!params.has('initrd') && spec.initrd) params.set('initrd', absolute(spec.initrd, json));
+    // The sizes of its kernel and initrd (if they are the ones booted), for the downloads' progress.
+    const size = (name, url) => (spec[name] && url === absolute(spec[name], json) ? spec[`${name}_size`] ?? null : null);
+    sizes = { kernel: size('kernel', kernel), initrd: size('initrd', params.get('initrd')) };
     if (!params.has('append') && spec.append) params.set('append', spec.append);
     if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
   }
@@ -896,7 +910,7 @@ async function main() {
     throw new Error(`the browser couldn't give the page ${Math.ceil(pages / 16)} MiB of memory (${ramMiB} MiB of guest RAM and the engine's own): ` +
       `try less RAM, e.g. ?ram=${less} in the URL (${e.message})`);
   }
-  const engineBytes = new Uint8Array(await fetchRetry(`engine${mem}.wasm`, { patience: BOOT_PATIENCE_MS }));
+  const engineBytes = await fetchRetry(`engine${mem}.wasm`, { patience: BOOT_PATIENCE_MS, read: readProgress((p) => downloading(`engine${mem}.wasm`, p)) });
   const [module, engineHash] = await Promise.all([WebAssembly.compile(engineBytes), sha256(engineBytes).then(hex)]);
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
@@ -904,7 +918,8 @@ async function main() {
     timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
-    screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages } };
+    screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
+    sizes };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -1206,6 +1221,12 @@ async function main() {
     switch (data.type) {
       case 'uart':
         uart(data.bytes, data.at, data.insns);
+        break;
+      case 'download':
+        downloading(data.url, data);
+        break;
+      case 'unpacking':
+        status(`unpacking ${kernel}`);
         break;
       case 'booting':
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);

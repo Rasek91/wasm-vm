@@ -154,6 +154,13 @@ mirrors by itself (they send no CORS headers), so `wasm-vm cors-proxy` relays th
 (`#net=fetch&proxy=http://127.0.0.1:8082/`, below). With `#display=1` fbcon shows on the canvas and root is logged in
 on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
 
+The first visit downloads about 16 MB before the shell prompt (GitHub Pages gzips what it serves):
+the engine, the kernel (8.6 MB: linux-virt's Image compressed with zstd, instead of the 10.4 MB
+of its zboot file's gzip), the initrd, and the disk chunks the boot reads (about 6 MB). The status
+line shows each download with how much of how much has arrived and a bar behind it
+("downloading kernel: 3.4 of 8.6 MB (39%)"), then the disk's "N MB fetched" while it boots; a visit
+within 10 minutes takes them from the browser's cache, a later one only checks them.
+
 The desktop demo (`?image=desktop/`, opt-in: the default stays the small one) adds a graphical
 session and 3D to it, for the display below: Alpine Linux v3.25 with Weston, Mesa with its virgl
 driver, `eglinfo`, kmscube and glmark2-es2-wayland, and 1 GiB of RAM. On the live site:
@@ -162,7 +169,7 @@ it `#display=1` alone, 2D). Its motd says what to try: `eglinfo -B -p gbm` (`vir
 2)`), `kmscube`, `weston-gl.sh` (Weston with the GL renderer; `weston.sh` with pixman) and then
 `glmark2-es2-wayland` (from the console or a weston-terminal). With `&gpu=venus` (WebGPU) it has
 Vulkan too: `vulkaninfo --summary`, and `vkcube --wsi wayland` on `weston.sh`'s desktop. The image is 179 MB (chunks
-compressed), but like any image it is fetched as the guest reads it: about 19 MB to the shell prompt,
+compressed), but like any image it is fetched as the guest reads it: about 18 MB to the shell prompt,
 then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM). Its disk
 is a 4 GiB filesystem with 3.5 GiB free: `apk add firefox` (370 MiB) fits, and Firefox runs under
 Weston (`weston.sh`, then `firefox` from a weston-terminal or the console).

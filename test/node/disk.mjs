@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay } from '../../web/disk.js';
 import { chunkCacheBytes, defaultRam } from '../../web/device.js';
-import { BOOT_PATIENCE_MS, fetchRetry, networkBack, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
+import { BOOT_PATIENCE_MS, fetchRetry, networkBack, readProgress, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
 
 // The pauses between tries of a failed fetch (retry.js), short here: 2 ms, doubling up to 10.
 timing.firstMs = 2;
@@ -766,6 +766,31 @@ const tests = {
     assert.equal(compacted.size, compacted.used);
     assert.ok(grown.size > 3 * compacted.size, 'without it, the data file only grows');
     console.log(`     data file after 10 cycles: ${(compacted.size / 1e6).toFixed(1)} MB (in use ${(compacted.used / 1e6).toFixed(1)} MB), without compaction ${(grown.size / 1e6).toFixed(1)} MB`);
+  },
+
+  'download progress (readProgress): the total from the size given, or an uncompressed Content-Length': async () => {
+    const parts = [new Uint8Array(1000).fill(1), new Uint8Array(500).fill(2)];
+    const response = (headers) => new Response(new ReadableStream({
+      async pull(c) {
+        await new Promise((r) => setTimeout(r, 110));
+        const p = parts[c.n = (c.n ?? -1) + 1];
+        p ? c.enqueue(p) : c.close();
+      },
+    }), { headers });
+    const read = async (headers, size) => {
+      const seen = [];
+      const bytes = await readProgress((p) => seen.push(p), size)(response(headers));
+      assert.equal(bytes.length, 1500);
+      assert.deepEqual([bytes[0], bytes[1499]], [1, 2]);
+      return seen;
+    };
+    // Each part reported (100 ms apart), then the end, whose total is what came.
+    assert.deepEqual(await read({ 'content-length': '1500' }), [{ loaded: 1000, total: 1500 }, { loaded: 1500, total: 1500 }, { loaded: 1500, total: 1500 }]);
+    // Compressed: Content-Length isn't the size; vm.json's size is.
+    assert.deepEqual((await read({ 'content-length': '600', 'content-encoding': 'gzip' }))[0], { loaded: 1000, total: null });
+    assert.deepEqual((await read({ 'content-length': '600', 'content-encoding': 'gzip' }, 1500))[0], { loaded: 1000, total: 1500 });
+    // Encoding hidden (cross-origin): a Content-Length the body outgrows is dropped.
+    assert.deepEqual((await read({ 'content-length': '600' }))[0], { loaded: 1000, total: null });
   },
 };
 
