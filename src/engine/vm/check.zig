@@ -179,6 +179,9 @@ pub const Check = struct {
                 const stop = interp.exec(&e.block, &c.machine, cpu);
                 const self_loop = e.block.isSelfLoop();
                 if (c.machine.eventsPending(cpu)) _ = c.machine.handleEvents(cpu);
+                // As the vCPU's `interpret` does: a wait marks the timer idle (the next sync skips
+                // to the timer) and updates the interrupt lines.
+                if (stop == null and self_loop) _ = c.machine.selfLoop(cpu);
                 c.trace.step(.{ .kind = .block, .pc = from, .insns = before, .to_pc = s.pc, .to_insns = s.insns });
                 if (stop != null or self_loop) return;
             } else {
@@ -360,6 +363,42 @@ test Check {
     t.ram[0x8000] = 1;
     try std.testing.expectEqual(machine.Stop.divergence, c.run(&t.machine, t.vcpu(), 1000));
     try std.testing.expect(std.mem.startsWith(u8, c.text(), "RAM at 0x40008000 is 0x01"));
+}
+
+test "a b . waiting for the timer: both sides wait, and take the interrupt at the same instruction" {
+    const gpa = std.testing.allocator;
+    const t = try machine.TestMachine.create(gpa, 64 << 10);
+    defer t.destroy(gpa);
+    const c = try gpa.create(Check);
+    defer gpa.destroy(c);
+    const ram = try gpa.alloc(u8, t.ram.len);
+    defer gpa.free(ram);
+    const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
+    defer gpa.free(code_pages);
+    c.init(&t.machine, ram, code_pages, &t.out);
+
+    // Twice: the same instruction count at the end both times (the host's clock plays no
+    // part), and no divergence (the reference's timer skipped to the interrupt as the vCPU's).
+    var insns: [2]u64 = undefined;
+    for (&insns) |*n| {
+        machine.setUpSpin(t, 0, 100_000);
+        c.reset(&t.machine, &t.state);
+        var idles: u32 = 0;
+        const stop = while (idles < 100) : (idles += 1) {
+            t.machine.syncTime(t.vcpu(), 0);
+            c.syncTime(0);
+            const x = c.run(&t.machine, t.vcpu(), 1_000_000);
+            if (x != .idle) break x;
+        } else machine.Stop.budget;
+        try std.testing.expectEqualStrings("", c.text());
+        try std.testing.expectEqual(machine.Stop.self_loop, stop);
+        try std.testing.expectEqual(1, idles);
+        try std.testing.expectEqual(machine.ram_base + 0xa80, t.state.pc);
+        n.* = t.state.insns;
+    }
+    try std.testing.expectEqual(insns[0], insns[1]);
+    // The `b .`, then (the counter skipped to the timer) the vector's `b .`.
+    try std.testing.expectEqual(2, insns[0]);
 }
 
 test "TLBs holding different entries don't make the sides diverge" {

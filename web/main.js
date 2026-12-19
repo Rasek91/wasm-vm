@@ -539,7 +539,8 @@ function finish(result) {
   window.vmResult = { done: true, output, ...result };
 }
 
-// Stops that end a run the way the guest meant to.
+// Stops that end a run the way the guest meant to (self_loop: a `b .` that nothing can interrupt,
+// vm/machine.zig `selfLoop`; with IRQs on and a timer armed it's a wait, `idle`).
 const CLEAN_STOPS = ['self_loop', 'poweroff', 'reset'];
 
 async function exists(url) {

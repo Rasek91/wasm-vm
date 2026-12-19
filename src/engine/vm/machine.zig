@@ -35,6 +35,7 @@ const Jit = @import("../jit/module.zig").Jit;
 const decode = @import("../cpu/a64/decode.zig");
 const State = @import("../cpu/state.zig").State;
 const FastTlb = @import("../cpu/state.zig").FastTlb;
+const daif_i = @import("../cpu/state.zig").daif_i;
 const sysreg = @import("../cpu/sysreg.zig");
 const exception = @import("../cpu/exception.zig");
 const mmu = @import("../cpu/mmu.zig");
@@ -341,7 +342,9 @@ pub const Bus = struct {
 pub const Stop = union(enum) {
     /// The instruction budget is used up.
     budget,
-    /// The guest spins on `b .` (finished, or waiting for an interrupt that can't come yet).
+    /// The guest spins on `b .` with nothing that could ever end it: IRQs masked (PSTATE.I,
+    /// a halted kernel), or no timer armed and no interrupt pending (a bare program that is
+    /// done). With IRQs unmasked and a timer armed it's waiting, not done: `idle` (`selfLoop`).
     self_loop,
     /// An instruction at this PC took an exception whose vector is this PC again (an unmapped
     /// or undefined vector, typically VBAR_EL1 not set up): it would loop forever.
@@ -352,7 +355,9 @@ pub const Stop = union(enum) {
     divergence,
     /// The vCPU executed WFI with no interrupt pending: nothing to do until the next timer
     /// deadline (dev/timer.zig `ticksToNext`) or an interrupt from outside. The PC is past the
-    /// WFI, so running again just continues.
+    /// WFI, so running again just continues. Also a `b .` with IRQs unmasked and a timer armed
+    /// (`selfLoop`): the PC stays at it, so running again spins once more (one instruction)
+    /// unless the interrupt has come.
     idle,
     /// PSCI SYSTEM_OFF (or CPU_OFF of the only vCPU).
     poweroff,
@@ -750,6 +755,28 @@ pub const Machine = struct {
             if (m.trace) |t| t.step(.{ .kind = if (kind == .fiq) .fiq else .irq, .pc = s.pc, .insns = s.insns });
             exception.takeInterrupt(s, kind);
         }
+    }
+
+    /// What a `b .` that just ran (the PC is still at it) means. With IRQs masked (PSTATE.I),
+    /// nothing can end it: `self_loop` (a halted kernel, a bare program that is done). With IRQs
+    /// unmasked it waits for an interrupt, as WFI does (a user program's `for (;;);`, which the
+    /// timer preempts): null if one is pending already (the next `step` takes it), else `idle`
+    /// while a timer is armed, so the host sleeps until it fires (or an interrupt comes from
+    /// outside) instead of spinning. With no timer armed (a bare program that is done with IRQs
+    /// still on) it's `self_loop` as before; so is a timer that fired without raising an
+    /// interrupt (its line off at the GIC), at the next look.
+    /// Each look is the one instruction of the `b .`: a wait costs one instruction per wakeup,
+    /// like a WFI, so the instruction counts (and check mode, where the reference decides the
+    /// same at the same instruction, vm/check.zig `follow`) don't depend on how long the host
+    /// slept.
+    pub fn selfLoop(m: *Machine, cpu: Vcpu) ?Stop {
+        const s = cpu.state;
+        if (s.get(.daif) & daif_i != 0) return .self_loop;
+        m.updateTimers(cpu);
+        if (exception.pendingInterrupt(s) != null) return null;
+        if (timer.ticksToNext(s) == null) return .self_loop;
+        timer.markIdle(s);
+        return .idle;
     }
 
     /// Copies a bare ELF image into RAM and returns its entry point.
@@ -1281,7 +1308,7 @@ pub const Machine = struct {
             if (stop == null and !self_loop and generation == cpu.cache.generation) @call(.always_inline, Jit.hit, .{ jit, m, cpu, e, pc });
         }
         if (stop) |x| return x;
-        if (self_loop) return .self_loop;
+        if (self_loop) return m.selfLoop(cpu);
         return null;
     }
 
@@ -1313,7 +1340,7 @@ pub const Machine = struct {
         const stop = interp.exec(&block, m, cpu);
         if (m.eventsPending(cpu)) if (m.handleEvents(cpu)) |halt_stop| return halt_stop;
         if (stop) |x| return x;
-        if (block.isSelfLoop()) return .self_loop;
+        if (block.isSelfLoop()) return m.selfLoop(cpu);
         return null;
     }
 
@@ -1938,6 +1965,76 @@ test "run stops at the budget, at bus errors and at exception loops" {
     // Falling off the end of RAM.
     t.state.pc = ram_base + 4096;
     try std.testing.expectEqual(Stop{ .bus_error = .{ .pc = ram_base + 4096, .addr = ram_base + 4096 } }, t.run(10));
+}
+
+/// Sets up `t` to spin on `b .` at the start of RAM with the IRQ vectors (VBAR_EL1 + 0x280,
+/// current EL with SP_ELx) on a `b .` too, PSTATE.DAIF = `daif`, and the virtual timer's PPI
+/// enabled at the GIC, armed to fire `ticks` ticks from now unless null.
+pub fn setUpSpin(t: *TestMachine, daif: u64, ticks: ?u64) void {
+    const b_self = 0x14000000;
+    @memset(t.ram[0..0x1000], 0);
+    std.mem.writeInt(u32, t.ram[0..4], b_self, .little);
+    std.mem.writeInt(u32, t.ram[0xa80..][0..4], b_self, .little);
+    t.state = .{ .pc = ram_base };
+    t.state.set(.vbar_el1, ram_base + 0x800);
+    t.state.set(.daif, daif);
+    t.cache.reset();
+    const g = &t.machine.gic;
+    g.distWrite(0, 0x000, .b32, 1);
+    g.distWrite(0, 0x100, .b32, 1 << timer.ppi_virt);
+    g.cpuWrite(0, 0x00, .b32, 1);
+    g.cpuWrite(0, 0x04, .b32, 0xff);
+    if (ticks) |d| {
+        t.state.timer.ctl[@intFromEnum(timer.Which.virt)] = timer.ctl_enable;
+        t.state.timer.cval[@intFromEnum(timer.Which.virt)] = timer.count(&t.state) + d;
+    }
+    t.machine.updateTimers(t.vcpu());
+}
+
+test "b . with IRQs unmasked waits for the next interrupt like WFI; masked, or with nothing to wait for, it ends" {
+    const t = try TestMachine.create(std.testing.allocator, 1 << 16);
+    defer t.destroy(std.testing.allocator);
+
+    // IRQs masked (a halted kernel): the end, timer or not.
+    setUpSpin(t, daif_i, 1000);
+    try std.testing.expectEqual(Stop.self_loop, t.run(1_000_000));
+    try std.testing.expectEqual(1, t.state.insns);
+    try std.testing.expectEqual(ram_base, t.state.pc);
+
+    // IRQs unmasked, no timer armed (a bare program that is done): the end too.
+    setUpSpin(t, 0, null);
+    try std.testing.expectEqual(Stop.self_loop, t.run(1_000_000));
+    try std.testing.expectEqual(1, t.state.insns);
+
+    // IRQs unmasked with the timer armed (a user program's `for (;;);`): it waits, one
+    // instruction per look, without the budget running out, and the timer's interrupt ends
+    // the wait: the vCPU takes it at the `b .` (and stops on the vector's own, masked, `b .`).
+    setUpSpin(t, 0, 1000);
+    try std.testing.expectEqual(Stop.idle, t.run(1_000_000));
+    try std.testing.expectEqual(1, t.state.insns);
+    try std.testing.expectEqual(ram_base, t.state.pc);
+    try std.testing.expectEqual(1, t.state.timer.idled);
+    const stop, const idles = t.runTimed(10_000, 1_000_000);
+    try std.testing.expectEqual(Stop.self_loop, stop);
+    try std.testing.expect(idles >= 1);
+    try std.testing.expectEqual(ram_base + 0xa80, t.state.pc);
+    try std.testing.expectEqual(ram_base, t.state.get(.elr_el1));
+    try std.testing.expect(t.state.insns <= 2 + idles);
+
+    // An interrupt that is pending when the `b .` has run: no stop, the next step takes it.
+    setUpSpin(t, 0, 1000);
+    t.state.timer.cval[@intFromEnum(timer.Which.virt)] = 0;
+    try std.testing.expectEqual(null, t.machine.selfLoop(t.vcpu()));
+    try std.testing.expectEqual(Stop.self_loop, t.run(1_000_000));
+    try std.testing.expectEqual(ram_base + 0xa80, t.state.pc);
+    try std.testing.expectEqual(ram_base, t.state.get(.elr_el1));
+
+    // With `exact` (check mode), the single instructions decide the same.
+    t.machine.exact = true;
+    setUpSpin(t, 0, 1000);
+    try std.testing.expectEqual(Stop.idle, t.machine.single(t.vcpu()).?);
+    setUpSpin(t, daif_i, 1000);
+    try std.testing.expectEqual(Stop.self_loop, t.machine.single(t.vcpu()).?);
 }
 
 test "exact: runs stop exactly at the budget, and blocks before device accesses" {

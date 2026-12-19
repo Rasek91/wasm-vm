@@ -1043,6 +1043,10 @@ exclusives, the GIC and the timers, `spin.elf` (an atomics and spinlock stress t
 AdvSIMD, `uart.elf` echoes a line typed into the terminal, and `bench.elf` and
 `benchmmu.elf` measure speed with the MMU off and on.
 Then open http://localhost:8080.
+A bare program ends by spinning on a branch to itself (`b .`), and the run stops there, when
+nothing can interrupt it: IRQs masked, or no timer armed. With IRQs unmasked and a timer armed, a
+`b .` is only waiting, as a WFI is (a Linux program's `for (;;);`, which the timer preempts): the
+vCPU sleeps until the timer or another interrupt, without using the host's CPU meanwhile.
 
 ### URL options
 The page runs what its URL says, else the server's `image/` (`serve --image`, or the site's demo),
