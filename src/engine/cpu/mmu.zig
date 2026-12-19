@@ -2,8 +2,8 @@
 //! TTBR0_EL1 (bit 55 clear) and TTBR1_EL1 (bit 55 set), walks starting at level 0, 1 or 2 by
 //! TCR_EL1.TxSZ, block mappings at levels 1 and 2, and the ARMv8.0 permission model: AP and
 //! APTable, UXN/PXN and their table forms, WXN, no privileged execution of EL0-writable pages,
-//! and no execution from Device memory. Hardware access flag management is ARMv8.1, so AF = 0
-//! faults.
+//! and no execution from Device memory; and E0PD (ARMv8.5: EL0 accesses to a half fault).
+//! Hardware access flag management is ARMv8.1, so AF = 0 faults.
 //!
 //! The walk reads descriptors from guest RAM through the bus; descriptors anywhere else give a
 //! synchronous external abort on the walk. Output addresses are 48 bits.
@@ -78,6 +78,9 @@ pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Acces
     if (sctlr & sysreg.sctlr_m == 0) return .{ .ok = .{ .pa = va & ~@as(u64, 0xfff) } };
 
     const h = halfOf(s, va) orelse return .{ .fault = .{ .kind = .translation } };
+    // E0PD: EL0 can't reach that half at all, mapped or not (a level 0 translation fault).
+    if (el == 0 and s.get(.tcr_el1) & @as(u64, if (h.upper) sysreg.tcr_e0pd1 else sysreg.tcr_e0pd0) != 0)
+        return .{ .fault = .{ .kind = .translation } };
     const page = tlb.normalize(va) & ~@as(u64, 0xfff);
     const asid = sysreg.asid(s);
     const entry = t.lookupCurrent(page, asid, bus, Bus.readRam) orelse blk: {
@@ -297,6 +300,11 @@ test "4-level walk, block mappings and the TTBR1 half" {
     try std.testing.expectEqual(Fault{ .kind = .walk_abort }, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0000_0000, .read, 1).fault);
     t.state.set(.ttbr1_el1, l0);
     try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 1).ok.pa);
+    // E0PD1: EL0 gets a level 0 translation fault in the upper half, EL1 doesn't.
+    t.state.set(.tcr_el1, t.state.get(.tcr_el1) | sysreg.tcr_e0pd1);
+    try std.testing.expectEqual(Fault{ .kind = .translation }, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 0).fault);
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 1).ok.pa);
+    t.state.set(.tcr_el1, t.state.get(.tcr_el1) & ~@as(u64, sysreg.tcr_e0pd1));
 
     // A cached walk is used while its final descriptor holds the same value: a change to it
     // shows at once, TLBI or not.

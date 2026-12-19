@@ -1,6 +1,6 @@
 //! The device tree that describes the board to Linux: a flattened device tree blob (DTB,
 //! version 17) built from scratch, with the memory, the CPUs, PSCI, the GIC, the generic timer,
-//! the PL011 and /chosen (command line, console, initrd, RNG seed, the fetch network's CA).
+//! the PL011 and /chosen (command line, console, initrd, RNG and KASLR seeds, the fetch network's CA).
 //!
 //! `Builder` writes the structure and strings blocks; `generate` describes the board with it.
 //! `property` walks a DTB to find a property (the tests use it to read the tree back).
@@ -174,7 +174,9 @@ pub const Board = struct {
     bootargs: []const u8 = "",
     /// Guest-physical [start, end) of the initrd.
     initrd: ?[2]u64 = null,
-    /// Entropy for the kernel's RNG (`rng-seed`), if any.
+    /// Entropy for the kernel's RNG (`rng-seed`), if any. The kernel's base address is randomized
+    /// (KASLR) from it too: `kaslr-seed`, a hash of it (so check mode, which boots with a fixed
+    /// seed, puts the kernel at the same place every run).
     seed: []const u8 = "",
     /// The fetch network's CA certificate (PEM), if the page has that network: `wasm-vm,fetch-ca`
     /// in /chosen, which the guest reads from /sys/firmware/devicetree/base/chosen.
@@ -191,6 +193,11 @@ pub const stdout_path = std.fmt.comptimePrint("/pl011@{x}", .{machine.pl011_base
 const spi = 0;
 const ppi = 1;
 const level_high = 4;
+
+/// The `kaslr-seed` for an RNG seed: never 0 (to the kernel that means no seed).
+fn kaslrSeed(seed: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x6b61_736c_72, seed) | 1;
+}
 
 /// Writes the board's DTB to `out` with the builder `b` (storage only) and returns it.
 pub fn generate(b: *Builder, board: Board, out: []u8) Error![]u8 {
@@ -209,7 +216,10 @@ pub fn generate(b: *Builder, board: Board, out: []u8) Error![]u8 {
         b.propU64("linux,initrd-start", r[0]);
         b.propU64("linux,initrd-end", r[1]);
     }
-    if (board.seed.len > 0) b.prop("rng-seed", board.seed);
+    if (board.seed.len > 0) {
+        b.prop("rng-seed", board.seed);
+        b.propU64("kaslr-seed", kaslrSeed(board.seed));
+    }
     if (board.fetch_ca.len > 0) b.propString("wasm-vm,fetch-ca", board.fetch_ca);
     b.end();
 
@@ -438,6 +448,8 @@ test generate {
     try std.testing.expectEqual(0x4400_0000, cellsOf(try p(dtb, "/chosen", "linux,initrd-start"))[1]);
     try std.testing.expectEqual(0x4410_0000, cellsOf(try p(dtb, "/chosen", "linux,initrd-end"))[1]);
     try std.testing.expectEqualStrings("0123456789abcdef", try p(dtb, "/chosen", "rng-seed"));
+    try std.testing.expectEqual(kaslrSeed("0123456789abcdef"), std.mem.readInt(u64, (try p(dtb, "/chosen", "kaslr-seed"))[0..8], .big));
+    try std.testing.expect(kaslrSeed("0123456789abcdef") != kaslrSeed("0123456789abcdeg"));
     try std.testing.expectEqualStrings("-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----\n\x00", try p(dtb, "/chosen", "wasm-vm,fetch-ca"));
     try std.testing.expectEqualSlices(u32, &.{ 0, 0x4000_0000, 0, 256 << 20 }, cellsOf(try p(dtb, "/memory@40000000", "reg"))[0..4]);
     try std.testing.expectEqualStrings("memory\x00", try p(dtb, "/memory@40000000", "device_type"));
@@ -464,6 +476,7 @@ test generate {
     try std.testing.expectEqual(0xf04, cellsOf(property(smp, "/timer", "interrupts").?)[2]);
     try std.testing.expectEqual(null, property(smp, "/chosen", "linux,initrd-start"));
     try std.testing.expectEqual(null, property(smp, "/chosen", "rng-seed"));
+    try std.testing.expectEqual(null, property(smp, "/chosen", "kaslr-seed"));
     try std.testing.expectEqual(null, property(smp, "/chosen", "wasm-vm,fetch-ca"));
     try std.testing.expectEqual(null, property(smp, "/virtio_mmio@a000000", "reg"));
 

@@ -72,7 +72,7 @@ pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
 pub const pl011_irq = gic.spi_base + 1;
-/// The PL031's interrupt (SPI 2, as on QEMU's virt board; it never fires).
+/// The PL031's interrupt (SPI 2, as on QEMU's virt board): its alarm.
 pub const pl031_irq = gic.spi_base + 2;
 pub const virtio_irq = gic.spi_base + 16;
 /// Disks at most (virtio-blk).
@@ -492,7 +492,7 @@ pub const Machine = struct {
         m.cpus = @splat(.{});
         m.code = .{ .pages = code_pages, .cpus = m.cpus[0..n_cpus] };
         m.bus = .{ .ram = ram, .devices = &.{}, .code = &m.code };
-        m.rtc = .{ .counter = .{ .ctx = m, .f = rtcCounter } };
+        m.rtc = .{ .counter = .{ .ctx = m, .f = rtcCounter }, .gic = &m.gic, .irq = pl031_irq };
         m.devices[0..fixed_devices].* = .{
             .{ .base = gic_dist_base, .size = gic.dist_size, .ctx = &m.gic, .read = distRead, .write = distWrite },
             .{ .base = gic_cpu_base, .size = gic.cpu_size, .ctx = &m.gic, .read = cpuRead, .write = cpuWrite },
@@ -736,8 +736,32 @@ pub const Machine = struct {
     /// Brings the vCPU's counter up to the host time `now` (in counter ticks; ignored with
     /// `virtual_time`) and its timers with it. Called before every run slice.
     pub fn syncTime(m: *Machine, cpu: Vcpu, now: u64) void {
-        if (m.virtual_time) timer.syncVirtual(cpu.state) else timer.sync(cpu.state, now);
+        const s = cpu.state;
+        if (m.virtual_time) {
+            // An idle vCPU 0 skips ahead to the RTC's alarm too, if that comes first: the RTC's
+            // time is the counter's base (`rtcCounter`), so to where the base reaches it.
+            const alarm: ?u64 = if (cpuIndexOf(s) != 0) null else if (m.rtcAlarm()) |at| at -| s.timer.base else null;
+            timer.syncVirtual(s, alarm);
+        } else timer.sync(s, now);
         m.updateTimers(cpu);
+    }
+
+    /// The counter value at which the RTC's alarm fires (vCPU 0's time), if one is armed.
+    fn rtcAlarm(m: *Machine) ?u64 {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        return m.rtc.alarmCount(0);
+    }
+
+    /// After an `idle` stop: the counter ticks until the vCPU has something to do without an
+    /// interrupt from outside: its next timer, and for vCPU 0 also the RTC's alarm (it looks at
+    /// the alarm, `updateTimers`). Null if neither is armed.
+    pub fn idleTicks(m: *Machine, cpu: Vcpu) ?u64 {
+        const s = cpu.state;
+        const next = timer.ticksToNext(s);
+        if (cpuIndexOf(s) != 0) return next;
+        const alarm = (m.rtcAlarm() orelse return next) -| timer.count(s);
+        return if (next) |n| @min(n, alarm) else alarm;
     }
 
     /// Before an MRS of the counter (or of a TimerValue, which is relative to it): keeps the
@@ -769,6 +793,8 @@ pub const Machine = struct {
         m.bus.lock.acquire();
         m.gic.setLevel(index, timer.ppi_phys, timer.level(s, .phys));
         m.gic.setLevel(index, timer.ppi_virt, timer.level(s, .virt));
+        // The RTC's time moves with vCPU 0's counter: its alarm may be due.
+        if (index == 0) m.rtc.update(0);
         m.bus.lock.release();
         s.timer.deadline = timer.deadline(s);
     }
@@ -800,7 +826,7 @@ pub const Machine = struct {
         if (s.get(.daif) & daif_i != 0) return .self_loop;
         m.updateTimers(cpu);
         if (exception.pendingInterrupt(s) != null) return null;
-        if (timer.ticksToNext(s) == null) return .self_loop;
+        if (m.idleTicks(cpu) == null) return .self_loop;
         timer.markIdle(s);
         return .idle;
     }

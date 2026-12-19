@@ -142,9 +142,14 @@ pub fn advance(s: *State, to: u64) void {
 /// instruction count however the run was cut into slices: no rounding at the slices' ends,
 /// which depend on the JIT. So the counter, and with it every timer interrupt, is a function of
 /// the instructions run, whatever the host's clock does, and a check run replays exactly.
-pub fn syncVirtual(s: *State) void {
+/// `other`: the ticks to something else the vCPU waits for (the RTC's alarm), if any: it skips
+/// to whichever comes first.
+pub fn syncVirtual(s: *State, other: ?u64) void {
     const t = &s.timer;
-    if (t.idled != 0) t.base +%= ticksToNext(s) orelse 0;
+    if (t.idled != 0) {
+        const next = ticksToNext(s);
+        t.base +%= if (next) |n| (if (other) |o| @min(n, o) else n) else other orelse 0;
+    }
     t.host = count(s);
     t.host_insns = s.insns;
     t.synced = 1;
@@ -332,25 +337,25 @@ test "after the host held the worker up, the counter doesn't stay ahead of its c
 
 test "the virtual counter follows the instructions and skips WFI to the next timer" {
     var s: State = .{};
-    syncVirtual(&s);
+    syncVirtual(&s, null);
     try std.testing.expectEqual(0, count(&s));
     s.insns = 1_000_000;
-    syncVirtual(&s);
+    syncVirtual(&s, null);
     try std.testing.expectEqual(625_000, count(&s));
     try std.testing.expectEqual(initial_rate, s.timer.rate);
     // A WFI with CNTV due in 1000 ticks: the next sync jumps there, once.
     write(&s, cntv_tval, 1000);
     write(&s, cntv_ctl, ctl_enable);
     markIdle(&s);
-    syncVirtual(&s);
+    syncVirtual(&s, null);
     try std.testing.expectEqual(626_000, count(&s));
     try std.testing.expect(level(&s, .virt));
-    syncVirtual(&s);
+    syncVirtual(&s, null);
     try std.testing.expectEqual(626_000, count(&s));
     // Without an armed timer, a WFI doesn't move the counter.
     write(&s, cntv_ctl, 0);
     markIdle(&s);
-    syncVirtual(&s);
+    syncVirtual(&s, null);
     try std.testing.expectEqual(626_000, count(&s));
 }
 
