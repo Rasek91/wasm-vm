@@ -217,6 +217,22 @@ The machine is hard to lose by mistake:
 - A second tab of the same image keeps its disk writes in memory only (the first has the disk):
   it shows a "writes not saved" badge in the bar for as long as it runs (a tap says why).
 
+The "Settings" button (in the bar, or under Menu on a phone) sets these options without editing
+the URL: the image (the demo, the desktop demo or another image's URL), RAM, CPUs, the display
+(off, 1024x768 or the page's size, with its `&scale=`) and its 3D (OpenGL, Vulkan, both), the network (none, `#net=fetch`
+with an optional CORS proxy, a Wisp server's URL and token, or Tailscale with an optional auth key,
+exit node and host name) and a shared folder (in the browser's storage, or one picked on the
+device). It shows what runs now and the URL for the settings it shows, to copy, bookmark or share;
+"Apply" goes to that URL, which starts the machine again with them. The URL stays the
+configuration: options in it win. The page remembers the settings last applied for each image in
+the browser (localStorage, with the Wisp server's URL and token, the CORS proxy and the Tailscale
+host name and exit node): a visit without any of these options (the page's plain URL, or only
+`?image=`) starts with them, and "Reset to defaults" forgets them. A Tailscale auth key typed there
+is neither stored nor put into the URL (unlike `#authkey=`): it stays in that tab only
+(sessionStorage), for its reloads. Without a network the status line says `no network`. The
+number of CPUs defaults to the device's cores up to 4 (2 on a phone), one per worker; `?smp=1`
+runs one.
+
 ### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz`, `Image.zst` or EFI zboot `vmlinuz`, e.g. Alpine's
 `netboot/vmlinuz-virt`; the stage 5b tests used Linux 6.18 from Alpine v3.24):
@@ -1098,7 +1114,7 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   to 256 MiB; the one used longest ago goes first, a chunk fetched again mostly comes from the HTTP
   cache, and the guest's writes are never evicted)
 - `?mem=64`: the Memory64 engine
-- `?smp=<n>`: vCPUs, 1 to 8 (default 1), each on a Web Worker of its own
+- `?smp=<n>`: vCPUs, 1 to 8 (default: the device's cores up to 4, 2 on a phone; 1 in check mode and for `?bare=`), each on a Web Worker of its own
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first
   divergence (one vCPU only), with snapshots too (above). A run replays exactly: the guest's clock

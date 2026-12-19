@@ -20,7 +20,8 @@
 //                    at most a quarter of it, device.js, except in check mode)
 //   ?cache=<MiB>     the disks' chunk cache in memory (default 16 to 256, by the device's memory:
 //                    device.js); window.vmDevice: { gb, ram, cache } as the page chose them
-//   ?smp=<n>         vCPUs, 1 to 8 (default 1), each on a worker of its own
+//   ?smp=<n>         vCPUs, 1 to 8 (default: the host's cores, at most 4, 2 on a phone; 1 in check
+//                    mode and for ?bare=), each on a worker of its own
 //   ?mem=32|64       the engine build (default 32)
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
 //   ?check=1         check mode: a reference interpreter runs in lockstep and the run stops at the
@@ -169,6 +170,10 @@
 //   - check mode's snapshots also have the disks' writes (in memory there); a resumed run's input
 //     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
 //
+// Settings (settings.js): the "Settings" button's panel sets the image, RAM, vCPUs, display, GPU,
+// network and shared directory by going to the URL with those options (shown, to bookmark or share).
+// It remembers them per image: a visit without these options gets the last ones applied.
+//
 // Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
 // their disks, layers and writes; all the disk writes and snapshots; what no image uses) with the
 // browser's estimate, and removes pulled images, their layers only, or what no image uses
@@ -193,6 +198,7 @@ import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, store
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
+import { applyRemembered, defaultCpus, settingsPanel } from './settings.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -203,6 +209,8 @@ const STATUS_MS = 250;
 // Check mode's real-time clock at boot: 2026-01-01T00:00:00Z.
 const CHECK_RTC = 1767225600;
 
+// A visit without settings in its URL: the ones last applied with "Settings" for its image.
+const remembered = applyRemembered();
 const params = new URLSearchParams(location.search);
 let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
@@ -210,7 +218,8 @@ const check = params.get('check') === '1';
 const catchUp = params.get('catchup') === '1';
 const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
 let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
-let nCpus = Number(params.get('smp') ?? 1);
+// (Default: settings.js defaultCpus, the host's cores up to 4; 1 in check mode and for ?bare=.)
+let nCpus = Number(params.get('smp') ?? (check ? 1 : defaultCpus()));
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
 const overlay = params.has('overlay') ? params.get('overlay') !== '0' : !check;
 const rtc = !params.has('rtc') ? (check ? CHECK_RTC : null) : params.get('rtc') === 'now' ? null : Number(params.get('rtc'));
@@ -666,6 +675,10 @@ async function main() {
     else if (await exists('bare.elf')) bare = 'bare.elf';
     else throw new Error('nothing to run: pass ?image=, ?kernel= or ?bare=, or start wasm-vm serve with --image, --kernel or --bare');
   }
+  if (bare && !params.has('smp')) {
+    nCpus = 1;
+    build = buildName();
+  }
   const absolute = (url, base = location.href) => (url ? new URL(url, base).href : null);
   // An image: vm.json gives the kernel, initrd, command line, RAM and disk.
   let image = null;
@@ -830,6 +843,7 @@ async function main() {
   const cacheMiB = params.has('cache') ? Number(params.get('cache')) : chunkCacheBytes() / 1048576;
   if (!(cacheMiB >= 1 && cacheMiB <= 4096 && cacheMiB % 1 === 0)) throw new Error(`?cache must be 1 to 4096 MiB, not ${params.get('cache')}`);
   window.vmDevice = { gb: deviceGb(), ram: ramMiB, cache: cacheMiB };
+  running = { ram: ramMiB, smp: nCpus };
   // A full disk's command line is the boot entry's, unless ?append= replaces it.
   let append = params.get('append') ?? (image?.boot === 'disk' ? null : DEFAULT_APPEND);
 
@@ -1188,7 +1202,7 @@ async function main() {
       `, the output the same so far (${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)`;
   };
   const netStatus = () => {
-    if (!net) return '';
+    if (!net) return network ? '' : ' · no network (Settings)';
     if (replay) return ' · net: from the input log';
     const s = net.socket;
     if (s.protocol === 'fetch') {
@@ -1632,6 +1646,14 @@ async function replayFile(file) {
     status(`replay log ${file.name}: ${e instanceof SyntaxError ? 'not JSON' : e.message}`, true, 30_000);
   }
 }
+
+// "Settings" (settings.js): the URL options in a form; what this page runs with, once known.
+let running = null;
+settingsPanel(document.getElementById('settings'), document.getElementById('settings-button'), {
+  current: () => running,
+  onClose: () => term.focus(),
+});
+if (remembered) console.info(`settings: the ones last applied for this image (Settings, Reset to defaults forgets them): ${location.href}`);
 
 // "Reset disk": the page again with #reset (and without ?resume=), once confirmed.
 document.getElementById('reset').onclick = () => {

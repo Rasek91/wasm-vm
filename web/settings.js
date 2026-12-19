@@ -1,0 +1,363 @@
+// The "Settings" panel: the image, RAM, vCPUs, display, GPU, network and shared directory, as a
+// form that builds the page's own URL options (main.js's list: ?image=, ?ram=, ?smp=, #display=,
+// &gpu=, #net=, #wisp=, #share=) and goes to that URL. The URL stays the configuration: it can
+// be bookmarked or shared, and options in it win.
+//
+// Remembered (localStorage, this browser only): the settings last applied, per image, and the Wisp
+// server's URL and token, the CORS proxy and the Tailscale host name and exit node. A visit to the
+// page without any of these options (only ?image=, or nothing) gets that image's remembered ones
+// put into its URL before it starts ("Reset to defaults" forgets them). A Tailscale auth key is
+// never put into localStorage nor into the URL: it stays in this tab's sessionStorage, which
+// tailnet.js reads when the URL has no &authkey=.
+
+import { defaultRam } from './device.js';
+
+const STORE = 'wasm-vm-settings';
+export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
+// The site's images (build/site.sh): the default is image/.
+const IMAGES = [
+  { value: '', label: 'Demo: Alpine Linux, console (small)' },
+  { value: 'desktop/', label: 'Desktop: Alpine with Weston, OpenGL and Vulkan' },
+];
+const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072];
+const MAX_RAM = 3072;
+// Phones: more than this rarely fits (the browser's memory for a tab); the page says so if it doesn't.
+const PHONE_RAM = 1024;
+const MAX_CPUS = 8;
+// The search options the panel sets, and the fragment's: everything else in the URL stays.
+const SEARCH_KEYS = ['image', 'ram', 'smp'];
+const HASH_KEYS = ['display', 'scale', 'gpu', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
+// A network's own extra options: kept while the network stays the same kind.
+const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
+// One-shot search options: not carried into another configuration.
+const ONE_SHOT = ['resume', 'import', 'replay'];
+
+// A phone: a screen under 600 CSS px on its short side (as main.js).
+const phone = () => Math.min(window.screen.width, window.screen.height) < 600;
+
+// The default vCPU count: the host's cores, at most 4 (2 on a phone), for a kernel's boot.
+export function defaultCpus() {
+  const cores = navigator.hardwareConcurrency || 1;
+  return Math.max(1, Math.min(cores, phone() ? 2 : 4));
+}
+
+function load() {
+  try {
+    return JSON.parse(localStorage.getItem(STORE)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function save(stored) {
+  try {
+    localStorage.setItem(STORE, JSON.stringify(stored));
+  } catch {
+    // (storage off: nothing remembered)
+  }
+}
+
+const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
+
+// The settings in a URL (a Location or URL).
+export function settingsOf(url) {
+  const search = new URLSearchParams(url.search);
+  const hash = new URLSearchParams(url.hash.slice(1));
+  const net = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
+  const share = hash.get('share');
+  return {
+    image: imageKey(search.get('image')),
+    ram: search.get('ram') ?? '',
+    smp: search.get('smp') ?? '',
+    display: hash.has('display') ? hash.get('display') || '1' : '',
+    scale: hash.get('scale') ?? '',
+    gpu: hash.get('gpu') ?? '2d',
+    net,
+    wisp: hash.get('wisp') ?? '',
+    token: hash.get('token') ?? '',
+    proxy: hash.get('proxy') ?? '',
+    hostname: hash.get('hostname') ?? '',
+    exitnode: hash.get('exitnode') ?? '',
+    authkey: hash.get('authkey') ?? '',
+    share: share === null ? 'none' : share.startsWith('pick') ? 'pick' : 'opfs',
+    shareDir: share?.startsWith('opfs:') ? share.slice(5) : '',
+  };
+}
+
+// What's wrong with these settings (in the page's own limits), or ''.
+export function problem(s) {
+  if (s.ram !== '' && !(/^\d+$/.test(s.ram) && Number(s.ram) >= 16 && Number(s.ram) <= MAX_RAM)) return `RAM must be 16 to ${MAX_RAM} MiB`;
+  if (s.smp !== '' && !(/^\d+$/.test(s.smp) && Number(s.smp) >= 1 && Number(s.smp) <= MAX_CPUS)) return `CPUs must be 1 to ${MAX_CPUS}`;
+  if (s.image !== '' && /^\s|\s$/.test(s.image)) return 'the image URL has spaces around it';
+  if (s.net === 'wisp' && !/^wss?:\/\/[^\s/]+/.test(s.wisp)) return 'the Wisp server needs a ws:// or wss:// URL';
+  if (s.net === 'fetch' && s.proxy && !/^https?:\/\/\S+$/.test(s.proxy)) return 'the CORS proxy must be an http:// or https:// URL';
+  if (s.net === 'tailscale') {
+    if (/[\s#&]/.test(s.authkey)) return 'the auth key must be a Tailscale auth key (tskey-...)';
+    if (s.hostname && !/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(s.hostname)) return 'the host name: letters, digits and -, up to 63';
+    if (/\s/.test(s.exitnode)) return 'the exit node: a name, a Tailscale IP or auto';
+  }
+  if (s.share === 'opfs' && /[#&]/.test(s.shareDir)) return 'the folder name has # or &';
+  return '';
+}
+
+// The URL for these settings, from `from` (the page's URL): the options the panel doesn't set stay.
+// With `withKey`, a Tailscale auth key goes into it too (never: the panel keeps it in the tab).
+export function settingsUrl(s, from = location) {
+  const search = new URLSearchParams(from.search);
+  const hash = new URLSearchParams(from.hash.slice(1));
+  const oldNet = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
+  for (const k of [...SEARCH_KEYS, ...ONE_SHOT]) search.delete(k);
+  for (const k of [...HASH_KEYS, 'reset']) hash.delete(k);
+  if (oldNet !== s.net) for (const k of NET_EXTRAS[oldNet] ?? []) hash.delete(k);
+  if (s.share === 'none') hash.delete('tag');
+  if (s.image) search.set('image', s.image);
+  if (s.ram) search.set('ram', s.ram);
+  if (s.smp) search.set('smp', s.smp);
+  if (s.display) {
+    hash.set('display', s.display);
+    if (s.display === 'auto' && s.scale) hash.set('scale', s.scale);
+    if (s.gpu && s.gpu !== '2d') hash.set('gpu', s.gpu);
+  } else {
+    hash.delete('render');
+  }
+  if (s.net === 'fetch') {
+    hash.set('net', 'fetch');
+    if (s.proxy) hash.set('proxy', s.proxy);
+  } else if (s.net === 'wisp') {
+    hash.set('wisp', s.wisp);
+    if (s.token) hash.set('token', s.token);
+  } else if (s.net === 'tailscale') {
+    hash.set('net', 'tailscale');
+    if (s.hostname) hash.set('hostname', s.hostname);
+    if (s.exitnode) hash.set('exitnode', s.exitnode);
+  }
+  if (s.share === 'opfs') hash.set('share', s.shareDir ? `opfs:${s.shareDir}` : 'opfs');
+  else if (s.share === 'pick') hash.set('share', 'pick');
+  // (URLSearchParams encodes ':' and '/' too: the page reads them either way, but a URL to read and
+  // share is nicer without.)
+  const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',');
+  const q = tidy(search);
+  const h = tidy(hash);
+  return `${from.origin}${from.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`;
+}
+
+// Before main.js reads its URL: a visit without any of the panel's options gets the image's
+// remembered settings into its URL (history.replaceState: no reload). Returns whether it did.
+export function applyRemembered() {
+  const search = new URLSearchParams(location.search);
+  if ([...search.keys()].some((k) => k !== 'image') || location.hash.length > 1) return false;
+  const stored = load();
+  const remembered = stored.images?.[imageKey(search.get('image'))];
+  if (!remembered) return false;
+  const s = { ...settingsOf(location), ...remembered, image: imageKey(search.get('image')) };
+  if (s.net === 'wisp') Object.assign(s, { wisp: stored.wisp?.url ?? '', token: stored.wisp?.token ?? '' });
+  if (s.net === 'fetch') s.proxy = stored.proxy ?? '';
+  if (s.net === 'tailscale') Object.assign(s, { hostname: stored.tailscale?.hostname ?? '', exitnode: stored.tailscale?.exitnode ?? '' });
+  if (problem(s)) return false;
+  const url = settingsUrl(s);
+  if (url === location.href) return false;
+  history.replaceState(null, '', url);
+  return true;
+}
+
+function remember(s) {
+  const stored = load();
+  stored.images ??= {};
+  const { ram, smp, display, scale, gpu, net, share, shareDir } = s;
+  stored.images[s.image] = { ram, smp, display, scale, gpu, net, share, shareDir };
+  if (s.net === 'wisp') stored.wisp = { url: s.wisp, token: s.token };
+  if (s.net === 'fetch') stored.proxy = s.proxy;
+  if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
+  save(stored);
+}
+
+// Goes to `url`: a reload when only the fragment changes (assigning that only scrolls).
+function go(url) {
+  const next = new URL(url);
+  if (next.pathname === location.pathname && next.search === location.search) {
+    history.pushState(null, '', url);
+    location.reload();
+  } else {
+    location.assign(url);
+  }
+}
+
+const virglLikely = () => {
+  try {
+    return typeof OffscreenCanvas !== 'undefined' && !!new OffscreenCanvas(1, 1).getContext('webgl2');
+  } catch {
+    return false;
+  }
+};
+
+// The panel: `dialog` is index.html's #settings, opened by `button`. `current` gives what the
+// running page resolved ({ ram, smp } or null), `onClose` runs when it closes.
+export function settingsPanel(dialog, button, { current = () => null, onClose = () => {} } = {}) {
+  const form = dialog.querySelector('form');
+  const $ = (name) => form.elements[name];
+  const out = dialog.querySelector('#settings-url');
+  const why = dialog.querySelector('#settings-problem');
+  const note = dialog.querySelector('#settings-note');
+  const cores = navigator.hardwareConcurrency || 1;
+  const imageDefaults = new Map();
+
+  const fill = (select, items) => {
+    select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
+  };
+  const read = () => ({
+    image: $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
+    ram: $('ram').value,
+    smp: $('smp').value,
+    display: $('display').value,
+    scale: $('scale').value,
+    gpu: $('gpu').value,
+    net: $('net').value,
+    wisp: $('wisp').value.trim(),
+    token: $('token').value.trim(),
+    proxy: $('proxy').value.trim(),
+    hostname: $('hostname').value.trim(),
+    exitnode: $('exitnode').value.trim(),
+    authkey: $('authkey').value.trim(),
+    share: $('share').value,
+    shareDir: $('share-dir').value.trim(),
+  });
+
+  // The image's own RAM size, for "the image's default" (its vm.json).
+  const ramDefault = async (image) => {
+    if (!imageDefaults.has(image)) {
+      const dir = image || 'image/';
+      const json = dir.endsWith('.json') ? dir : `${dir.replace(/\/?$/, '/')}vm.json`;
+      imageDefaults.set(image, fetch(new URL(json, location.href)).then((r) => (r.ok ? r.json() : null)).then((j) => j && defaultRam(j.ram ?? 256)).catch(() => null));
+    }
+    return imageDefaults.get(image);
+  };
+
+  const update = () => {
+    const s = read();
+    dialog.querySelector('#settings-image-url').hidden = $('image').value !== 'other';
+    $('gpu').disabled = !s.display;
+    dialog.querySelector('#settings-scale').hidden = s.display !== 'auto';
+    for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs']]) {
+      dialog.querySelector(`#settings-${name}`).hidden = !on;
+    }
+    const bad = problem(s);
+    why.textContent = bad;
+    form.elements.apply.disabled = !!bad;
+    out.value = bad ? '' : settingsUrl(s);
+    const hints = [];
+    if (phone() && Number(s.ram) > PHONE_RAM) hints.push(`more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`);
+    if (s.net === 'tailscale' && s.authkey) hints.push('the auth key stays in this tab only: it isn\'t in the URL above nor stored');
+    if (s.net === 'tailscale' && !s.authkey) hints.push('without an auth key the bar shows a "Log in to Tailscale" link');
+    if (s.share === 'pick') hints.push('the page asks for the folder when it starts');
+    if (s.gpu !== '2d' && s.display && s.gpu.includes('venus') && !navigator.gpu) hints.push('this browser has no WebGPU: no Vulkan');
+    if (s.gpu !== '2d' && s.display && s.gpu.includes('virgl') && !virglLikely()) hints.push('this browser has no WebGL 2 in a worker: no OpenGL');
+    note.textContent = hints.join('; ');
+  };
+
+  // The image's RAM choices: its default first.
+  const ramChoices = async (image, value) => {
+    const def = await ramDefault(image);
+    const items = [['', `The image's default${def ? ` (${def} MiB)` : ''}`]];
+    for (const r of RAM_CHOICES) items.push([String(r), `${r} MiB${phone() && r > PHONE_RAM ? ' (may not fit on a phone)' : ''}`]);
+    if (value && !RAM_CHOICES.includes(Number(value))) items.push([value, `${value} MiB`]);
+    fill($('ram'), items);
+    $('ram').value = value;
+    update();
+  };
+
+  const show = (s) => {
+    const known = IMAGES.some((i) => i.value === s.image);
+    $('image').value = known ? s.image : 'other';
+    $('image-url').value = known ? '' : s.image;
+    const smpItems = [['', `Default (${defaultCpus()}: this device has ${cores} core${cores === 1 ? '' : 's'})`]];
+    for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);
+    fill($('smp'), smpItems);
+    $('smp').value = s.smp;
+    const displayItems = [['', 'Off: the terminal only'], ['1', 'On, 1024x768'], ['auto', 'On, the size of the page']];
+    if (s.display && !['1', 'auto'].includes(s.display)) displayItems.push([s.display, `On, ${s.display}`]);
+    fill($('display'), displayItems);
+    $('display').value = s.display;
+    $('scale').value = ['1', '2', '3', '4'].includes(s.scale) ? s.scale : '';
+    $('gpu').value = ['2d', 'virgl', 'venus', 'virgl,venus'].includes(s.gpu) ? s.gpu : s.gpu === 'venus,virgl' ? 'virgl,venus' : '2d';
+    $('net').value = s.net;
+    $('wisp').value = s.wisp;
+    $('token').value = s.token;
+    $('proxy').value = s.proxy;
+    $('hostname').value = s.hostname;
+    $('exitnode').value = s.exitnode;
+    $('authkey').value = s.authkey || sessionStorage.getItem(AUTHKEY_SESSION) || '';
+    $('share').value = s.share;
+    $('share-dir').value = s.shareDir;
+    ramChoices(s.image, s.ram);
+  };
+
+  // Empty fields of the network from what's remembered.
+  const withRemembered = (s) => {
+    const stored = load();
+    if (!s.wisp && stored.wisp) Object.assign(s, { wisp: stored.wisp.url ?? '', token: s.token || stored.wisp.token || '' });
+    if (!s.proxy && stored.proxy) s.proxy = stored.proxy;
+    if (!s.hostname && stored.tailscale?.hostname) s.hostname = stored.tailscale.hostname;
+    if (!s.exitnode && stored.tailscale?.exitnode) s.exitnode = stored.tailscale.exitnode;
+    return s;
+  };
+
+  if (!window.showDirectoryPicker) $('share').querySelector('option[value="pick"]').disabled = true;
+  fill($('image'), [...IMAGES.map((i) => [i.value, i.label]), ['other', 'Another image (its URL)']]);
+  // The site's desktop image may not be there (wasm-vm serve --image serves one image).
+  const probeImages = () => {
+    for (const option of $('image').options) {
+      if (!option.value || option.value === 'other') continue;
+      ramDefault(option.value).then((ram) => {
+        option.disabled = ram === null && option.value !== $('image').value;
+      });
+    }
+  };
+
+  form.addEventListener('input', update);
+  form.addEventListener('change', (e) => {
+    // Another image: its remembered settings, if any.
+    if (e.target.name !== 'image' && e.target.name !== 'image-url') return;
+    const image = read().image;
+    const mine = load().images?.[image];
+    if (mine) show(withRemembered({ ...read(), ...mine, image }));
+    else ramChoices(image, '');
+  });
+  form.elements.copy.onclick = async () => {
+    out.select();
+    try {
+      await navigator.clipboard.writeText(out.value);
+      form.elements.copy.textContent = 'Copied';
+    } catch {
+      document.execCommand?.('copy');
+    }
+    setTimeout(() => (form.elements.copy.textContent = 'Copy'), 1500);
+  };
+  form.elements.cancel.onclick = () => dialog.close();
+  form.elements.defaults.onclick = () => {
+    const stored = load();
+    if (stored.images) delete stored.images[read().image];
+    save(stored);
+    show(withRemembered({ ...settingsOf(new URL(location.origin + location.pathname)), image: read().image, net: 'none' }));
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const s = read();
+    if (problem(s)) return;
+    remember(s);
+    if (s.net === 'tailscale' && s.authkey) sessionStorage.setItem(AUTHKEY_SESSION, s.authkey);
+    else sessionStorage.removeItem(AUTHKEY_SESSION);
+    dialog.close();
+    go(settingsUrl(s));
+  };
+  dialog.addEventListener('close', onClose);
+
+  button.onclick = () => {
+    const s = withRemembered(settingsOf(location));
+    show(s);
+    probeImages();
+    const resolved = current();
+    const running = dialog.querySelector('#settings-running');
+    running.textContent = resolved ? `Running now: ${resolved.smp} CPU${resolved.smp === 1 ? '' : 's'}, ${resolved.ram} MiB of RAM.` : '';
+    dialog.showModal();
+  };
+}
