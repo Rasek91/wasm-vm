@@ -55,7 +55,8 @@ pub const usage =
     \\                      link-local ranges), a port (port:8080; default: 80 and 443 only) or a
     \\                      hostname (deb.debian.org, *.debian.org; with --allow-only); repeatable
     \\  --deny <rule>       deny a CIDR / IP, port or hostname; wins over --allow; repeatable
-    \\  --allow-only        allow only the hosts and CIDRs --allow names
+    \\  --allow-only        allow only the hosts and CIDRs --allow names (port rules don't
+    \\                      count: the ports are 80, 443 and the allowed ones anyway)
     \\  --origin <origin>   allowed page Origin (e.g. https://user.github.io); repeatable;
     \\                      default: any
     \\  --max-conns <n>     connections at once (default: 64)
@@ -131,9 +132,10 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
 }
 
 /// Whether the proxy may listen on `address` with these options: a loopback address always,
-/// any other only with a token or an allow-list.
-pub fn safeToListen(address: net.IpAddress, token: bool, allow_only: bool) bool {
-    return token or allow_only or isLoopback(address);
+/// any other only with a token or an allow-list of hosts or CIDRs (`allow_list`: the policy
+/// restricts the addresses; port rules alone don't).
+pub fn safeToListen(address: net.IpAddress, token: bool, allow_list: bool) bool {
+    return token or allow_list or isLoopback(address);
 }
 
 fn isLoopback(address: net.IpAddress) bool {
@@ -166,14 +168,15 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
     };
 
     const address = try net.IpAddress.parse(options.addr, options.port);
-    if (!safeToListen(address, token != null, options.allow_only)) {
+    const policy: Policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only };
+    if (!safeToListen(address, token != null, policy.restrictsAddresses())) {
         log.err("--addr {s} is not a loopback address: anyone who reaches it could use the proxy. " ++
             "Give it a token (--token-file, --token-env) or an allow-list (--allow <host> ... --allow-only)", .{options.addr});
         return error.OpenProxy;
     }
 
     var proxy: Proxy = try .init(gpa, io, .{
-        .policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only },
+        .policy = policy,
         .token = token,
         .origins = options.origins,
         .max_connections = options.max_connections,
@@ -691,7 +694,7 @@ pub fn destination(uri: std.Uri, host_buffer: *[net.HostName.max_len]u8) error{B
 
 /// Ports 80 and 443, and the ones an allow rule names; never the denied ones.
 pub fn allowsPort(policy: *const Policy, port: u16) bool {
-    if (!policy.allowsPort(port)) return false;
+    if (policy.deniesPort(port)) return false;
     if (port == 80 or port == 443) return true;
     for (policy.allow) |rule| if (rule == .ports and rule.ports.contains(port)) return true;
     return false;
@@ -807,6 +810,19 @@ test "no open proxy: other addresses than loopback need a token or an allow-list
     try testing.expect(!safeToListen(ip("192.168.1.2"), false, false));
     try testing.expect(safeToListen(ip("0.0.0.0"), true, false));
     try testing.expect(safeToListen(ip("0.0.0.0"), false, true));
+
+    // Port rules alone aren't an allow-list: the proxy would reach any public host.
+    const ports: Policy = .{ .allow_only = true, .allow = &.{try .parse("port:8080")} };
+    try testing.expect(!ports.restrictsAddresses());
+    const hosts: Policy = .{ .allow_only = true, .allow = &.{ try .parse("deb.debian.org"), try .parse("port:8080") } };
+    try testing.expect(hosts.restrictsAddresses());
+    // Its ports stay 80, 443 and the allowed ones, with --allow-only too.
+    for ([_]*const Policy{ &ports, &hosts }) |p| {
+        try testing.expect(allowsPort(p, 80) and allowsPort(p, 443) and allowsPort(p, 8080));
+        try testing.expect(!allowsPort(p, 22) and !allowsPort(p, 25));
+    }
+    const denied: Policy = .{ .allow = &.{try .parse("port:8080")}, .deny = &.{try .parse("port:443")} };
+    try testing.expect(!allowsPort(&denied, 443) and allowsPort(&denied, 8080));
 }
 
 test parseTarget {
