@@ -38,6 +38,8 @@ const (
 	DefaultHostname = "wasm-vm"
 	AutoExitNode    = "auto"
 	pollInterval    = 2 * time.Second
+	// how long the exit node gets to answer a ping before it is used anyway
+	exitNodeCheckTimeout = 15 * time.Second
 )
 
 // Start joins the tailnet as an ephemeral node (it goes away soon after the page does), the way
@@ -288,7 +290,7 @@ func (node *Node) refresh() {
 	status := node.status
 	status.ExitNodeWanted = wanted
 	status.ExitNodes = exitNodes
-	status.ExitNode = ""
+	status.ExitNode, status.ExitNodePending = "", false
 	status.Self, status.Addresses, status.Peers = "", nil, 0
 	if networkMap != nil {
 		status.Self = ShortName(networkMap.SelfName())
@@ -297,8 +299,19 @@ func (node *Node) refresh() {
 		}
 		status.Peers = len(networkMap.Peers)
 		for _, peer := range networkMap.Peers {
-			if peer.StableID() == prefs.ExitNodeID() && prefs.ExitNodeID() != "" {
+			if peer.StableID() != prefs.ExitNodeID() || prefs.ExitNodeID() == "" {
+				continue
+			}
+			// the exit node counts once a ping comes back through it: until Tailscale has set up
+			// its routes and WireGuard, the engine's IPv6 check and the first DNS answers would fail
+			if node.exitNodeReady == peer.StableID() {
 				status.ExitNode = ShortName(peer.Name())
+				break
+			}
+			status.ExitNodePending = true
+			if !node.exitNodeChecking && peer.Addresses().Len() > 0 {
+				node.exitNodeChecking = true
+				go node.checkExitNode(peer.StableID(), peer.Addresses().At(0).Addr())
 			}
 		}
 	}
@@ -316,6 +329,40 @@ func (node *Node) refresh() {
 	}
 	node.reported = status
 	node.notify(status)
+}
+
+// checkExitNode pings the exit node through WireGuard (TSMP) until it answers, for up to
+// exitNodeCheckTimeout; then the exit node counts as ready either way.
+func (node *Node) checkExitNode(id tailcfg.StableNodeID, address netip.Addr) {
+	ctx, cancel := context.WithTimeout(context.Background(), exitNodeCheckTimeout)
+	defer cancel()
+	for ctx.Err() == nil {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
+		result, err := node.backend.Ping(attemptCtx, address, tailcfg.PingTSMP, 0)
+		attemptCancel()
+
+		if err == nil && result.Err != "" {
+			err = errors.New(result.Err)
+		}
+
+		if err == nil {
+			node.logger.Debug("Exit node answers", "exitNode", id, "latency", result.LatencySeconds)
+			break
+		}
+		node.logger.Debug("Exit node doesn't answer yet", "exitNode", id, "error", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if ctx.Err() != nil {
+		node.logger.Warn("Exit node didn't answer a ping, using it anyway", "exitNode", id)
+	}
+	node.mutex.Lock()
+	node.exitNodeReady = id
+	node.exitNodeChecking = false
+	node.mutex.Unlock()
+	node.refresh()
 }
 
 // ShortName is a node's name without the tailnet's domain.

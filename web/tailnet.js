@@ -193,13 +193,14 @@ export class TailNet {
     this.report();
   }
 
-  // Connects the engine once both ends are ready; starts over on a new exit node; disconnects if
-  // the node stops running.
+  // Connects the engine once both ends are ready (and a new exit node answers through the tailnet,
+  // or had 15 s to, so the engine's IPv6 check goes through it); starts over on a new exit node;
+  // disconnects if the node stops running.
   settle() {
     const running = this.node.state === 'Running';
     const exitNode = this.node.exitNode ?? '';
     if (this.connected && (!running || exitNode !== this.exitNode)) this.disconnect();
-    if (!this.connected && running && this.engineReady) {
+    if (!this.connected && running && this.engineReady && !this.node.exitNodePending) {
       this.exitNode = exitNode;
       this.connected = true;
       this.generation++;

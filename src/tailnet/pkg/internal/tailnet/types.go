@@ -10,6 +10,7 @@ import (
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/tstun"
+	"tailscale.com/tailcfg"
 	"tailscale.com/wgengine/netstack"
 )
 
@@ -37,10 +38,12 @@ type Status struct {
 	Addresses []string `json:"addresses,omitzero"`
 	Peers     int      `json:"peers"`
 	// the exit node in use (its name), and what the page asked for
-	ExitNode       string     `json:"exitNode,omitzero"`
-	ExitNodeWanted string     `json:"exitNodeWanted,omitzero"`
-	ExitNodes      []ExitNode `json:"exitNodes,omitzero"`
-	Error          string     `json:"error,omitzero"`
+	ExitNode       string `json:"exitNode,omitzero"`
+	ExitNodeWanted string `json:"exitNodeWanted,omitzero"`
+	// the exit node is set, but no ping has come back through it yet
+	ExitNodePending bool       `json:"exitNodePending,omitzero"`
+	ExitNodes       []ExitNode `json:"exitNodes,omitzero"`
+	Error           string     `json:"error,omitzero"`
 }
 
 // ExitNode is a peer that offers itself as an exit node.
@@ -67,7 +70,10 @@ type Node struct {
 	// the exit node the page asked for, and whether it is set in the prefs
 	exitNodeWanted  string
 	exitNodeApplied bool
-	loginStarted    bool
+	// the exit node whose path answered a ping (or that got its chance), and a check under way
+	exitNodeReady    tailcfg.StableNodeID
+	exitNodeChecking bool
+	loginStarted     bool
 	// ICMP echo identifier -> its stream's conn
 	pingers   map[uint16]*pingConn
 	nextIdent uint16
