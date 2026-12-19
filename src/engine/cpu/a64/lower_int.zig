@@ -206,7 +206,13 @@ fn dataProc2(b: *ir.Builder, i: RegReg) Error!void {
         0b001001 => b.bin(.lshr, n, m, width),
         0b001010 => b.bin(.ashr, n, m, width),
         0b001011 => b.bin(.ror, n, m, width),
-        else => return error.Undefined, // CRC32, PAC, ...
+        // CRC32B/H/W/X, CRC32CB/H/W/X (C = bit 12): only the X form has sf set.
+        0b010000...0b010111 => blk: {
+            const size: ir.Size = @enumFromInt(i.opcode & 3);
+            if ((size == .b64) != i.sf) return error.Undefined;
+            break :blk b.crc32(n, m, size, i.opcode & 4 != 0);
+        },
+        else => return error.Undefined, // PAC, ...
     };
     setX(b, i.rd, r);
 }

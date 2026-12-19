@@ -247,7 +247,7 @@ fn addTest(
 
 /// Cross-builds a bare-metal aarch64 test program from test/bare/ (assembly or Zig), linked by
 /// `linker_script` (from test/bare/). FP/SIMD is off (their startup code doesn't enable it),
-/// except in simd.zig. lse.zig has the LSE atomics.
+/// except in simd.zig. lse.zig has the LSE atomics and CRC32.
 fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Build.Step.Compile {
     const fp = std.mem.eql(u8, source, "simd.zig");
     const lse = std.mem.eql(u8, source, "lse.zig");
@@ -255,7 +255,7 @@ fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Bu
         .cpu_arch = .aarch64,
         .os_tag = .freestanding,
         .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.generic },
-        .cpu_features_add = if (lse) std.Target.aarch64.featureSet(&.{.lse}) else .empty,
+        .cpu_features_add = if (lse) std.Target.aarch64.featureSet(&.{ .lse, .crc }) else .empty,
         .cpu_features_sub = if (fp) .empty else std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),
     });
     const path = b.path(b.fmt("test/bare/{s}", .{source}));

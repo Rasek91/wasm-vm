@@ -11,6 +11,7 @@ const smp = @import("../cpu/smp.zig");
 const simd = @import("../cpu/a64/simd.zig");
 const exclusive = @import("../cpu/exclusive.zig");
 const atomic = @import("../cpu/atomic.zig");
+const crc32 = @import("../cpu/crc32.zig");
 
 /// Executes one block on the vCPU at `state.pc` (the block may have been translated at another
 /// VA: ir.zig) and sets `state.pc` to its successor, or to the exception vector if an
@@ -133,6 +134,7 @@ pub fn exec(block: *const ir.Block, m: *machine.Machine, cpu: machine.Vcpu) ?mac
                 .fault => |f| return abort(block, state, start, o.insn, v[o.addr], f, .write),
                 .bus_error => |pa| return busError(block, state, start, o.insn, pa),
             },
+            .crc32 => |*o| crc32.update(@truncate(v[o.a]), v[o.b], o.size, o.c),
             .vload => |*o| blk: {
                 // Both halves of a 16-byte load before the register changes.
                 var halves: [2]u64 = .{ 0, 0 };

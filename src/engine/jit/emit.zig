@@ -78,6 +78,7 @@ const emit_simd = @import("emit_simd.zig");
 const simd = @import("../cpu/a64/simd.zig");
 const fp = @import("../cpu/fp.zig");
 const BlockCache = @import("../ir/block_cache.zig").BlockCache;
+const crc32_tables = @import("../cpu/crc32.zig");
 
 /// Wasm opcodes used by the JIT (and checked by validate.zig).
 pub const Op = enum(u8) {
@@ -311,6 +312,8 @@ pub const Layout = struct {
     ram_base: u64,
     /// Wasm address of `CodeMap.pages`.
     code_map: u64,
+    /// Wasm address of cpu/crc32.zig `tables`.
+    crc_tables: u64 = 0,
 
     pub fn addrType(l: Layout) ValType {
         return if (l.memory64) .i64 else .i32;
@@ -1414,6 +1417,7 @@ const Fn = struct {
             .store_excl => |o| f.storeExcl(k, o),
             .atomic => |o| f.atomicRmw(k, o),
             .cas => |o| f.cas(k, o),
+            .crc32 => |o| f.crc32(k, o),
             // After the checks (no partial transfers): a load writes the register (its local
             // and `state.v`), with the rest cleared; a store reads it.
             .vload => |o| {
@@ -1638,6 +1642,56 @@ const Fn = struct {
         f.push(o.expected);
         f.push(o.v);
         f.atomicMemarg(([4]AtomicOp{ .i64_rmw8_cmpxchg_u, .i64_rmw16_cmpxchg_u, .i64_rmw32_cmpxchg_u, .i64_rmw_cmpxchg })[@intFromEnum(o.size)], o.size);
+        f.result(k);
+    }
+
+    /// CRC32 and CRC32C through cpu/crc32.zig's tables, four bytes at a time (slicing by 4):
+    /// x = crc ^ data; crc = (crc >> 8n) ^ table[n-1][x's byte 0] ^ ... ^ table[0][byte n-1].
+    fn crc32(f: *Fn, k: ir.Ref, o: ir.Crc) void {
+        const w = f.w;
+        const crc = l_scratch;
+        const data = l_scratch + 1;
+        const x = l_scratch + 2;
+        f.push(o.a);
+        w.i64Const(0xffff_ffff);
+        w.op(.i64_and);
+        w.local(.local_set, crc);
+        f.push(o.b);
+        w.local(.local_set, data);
+        const n: u32 = @min(o.size.bytes(), 4);
+        for (0..@as(u32, if (o.size == .b64) 2 else 1)) |chunk| {
+            if (chunk == 1) {
+                w.local(.local_get, data);
+                w.i64Const(32);
+                w.op(.i64_shr_u);
+                w.local(.local_set, data);
+            }
+            w.local(.local_get, crc);
+            w.local(.local_get, data);
+            w.op(.i64_xor);
+            w.local(.local_set, x);
+            if (n < 4) {
+                w.local(.local_get, crc);
+                w.i64Const(8 * n);
+                w.op(.i64_shr_u);
+            } else w.i64Const(0);
+            for (0..n) |j| {
+                w.local(.local_get, x);
+                if (j != 0) {
+                    w.i64Const(8 * j);
+                    w.op(.i64_shr_u);
+                }
+                w.i64Const(0xff);
+                w.op(.i64_and);
+                w.i64Const(2);
+                w.op(.i64_shl);
+                if (!f.layout.memory64) w.op(.i32_wrap_i64);
+                w.mem(.i64_load32_u, 2, f.layout.crc_tables + crc32_tables.tableOffset(o.c, n - 1 - @as(u32, @intCast(j))));
+                w.op(.i64_xor);
+            }
+            w.local(.local_set, crc);
+        }
+        w.local(.local_get, crc);
         f.result(k);
     }
 
@@ -2310,6 +2364,7 @@ fn operands(op: ir.Op, buf: *[4]ir.Ref) []const ir.Ref {
         .store_excl => |o| put(buf, .{ o.addr, o.mark, o.expected, o.v }),
         .atomic => |o| put(buf, .{ o.addr, o.v }),
         .cas => |o| put(buf, .{ o.addr, o.expected, o.v }),
+        .crc32 => |o| put(buf, .{ o.a, o.b }),
         .vload, .vstore => |o| put(buf, .{o.addr}),
         .simd => |o| put(buf, .{o.a}),
     };
