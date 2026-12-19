@@ -44,7 +44,7 @@ OUT=$(realpath -m "$1")
 DEMO=${DEMO:-alpine}
 WASM_VM=${WASM_VM:-$REPO/zig-out/bin/wasm-vm}
 MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
-PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt"
+PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt kbd-bkeymaps"
 # REPOS: <name>=<path under the mirror>, searched in this order (the first one with a package
 # wins); the first is the branch's main, the others are named in SOURCES.txt by their path
 # without the branch (community, edge/testing). A package wanted as <name>@<repository> may come
@@ -391,6 +391,19 @@ iface lo inet loopback
 auto eth0
 iface eth0 inet dhcp
 EOT
+# The display's keyboard layout (#display=...&kbd=, web/keymap.js): the kernel command line's
+# wasmvm.kbd=<layout>[-<variant>] (none: us) is the console's keymap (kbd-bkeymaps' file of that
+# name, busybox loadkmap: wasmvm-boot) and Weston's xkb layout (weston.sh).
+mkdir -p "$R/usr/local/bin"
+cat > "$R/usr/local/bin/wasmvm-kbd" <<'EOT'
+#!/bin/sh
+# Prints the display's keyboard layout from the kernel command line (wasmvm.kbd=, else us).
+for a in $(cat /proc/cmdline); do
+  case $a in wasmvm.kbd=*) kbd=${a#wasmvm.kbd=} ;; esac
+done
+echo "${kbd:-us}"
+EOT
+chmod 755 "$R/usr/local/bin/wasmvm-kbd"
 printf '%s\n' '# eth0 only when the machine has it (the page'"'"'s network card: #wisp=, #net=).' \
   '[ -e /sys/class/net/eth0 ] || cfgfile=/etc/network/interfaces.lo' > "$R/etc/conf.d/networking"
 printf 'auto lo\niface lo inet loopback\n' > "$R/etc/network/interfaces.lo"
@@ -399,13 +412,14 @@ printf 'auto lo\niface lo inet loopback\n' > "$R/etc/network/interfaces.lo"
 # did in several: /sys (sysfs mounted debugfs, tracefs, pstore, bpf and more too), the console's log
 # level (dmesg), the login records (bootmisc) and the drivers of the devices there are, as hwdrivers
 # loads them (virtio_net with a network card; #display=: virtio-gpu, fbcon, virtio-input, evdev;
-# 9p with a shared folder), without hwdrivers' busybox mdev (devtmpfs has the device nodes). Left
+# 9p with a shared folder), without hwdrivers' busybox mdev (devtmpfs has the device nodes), and
+# the console's keymap (wasmvm.kbd=, above). Left
 # out: modules (/etc/modules), bootmisc's /tmp cleaning and hwclock (the kernel set the clock from
 # the RTC already: osclock is the clock). OpenRC's dependency cache (savecache) stays off: a tab
 # closed during the boot leaves it empty on the disk, and the next boot then starts no service.
 cat > "$R/etc/init.d/wasmvm-boot" <<'EOT'
 #!/sbin/openrc-run
-description="wasm-vm's boot: /sys, the console's log level, the login records and the drivers of the devices there are"
+description="wasm-vm's boot: /sys, the console's log level, the login records, the drivers of the devices there are and the console's keymap"
 
 depend() {
 	after devfs
@@ -424,6 +438,9 @@ start() {
 	done
 	[ -e /dev/fb0 ] && ! [ -e /sys/module/fbcon ] && modprobe -b -q fbcon
 	eend 0
+	# The display's keyboard layout (wasmvm.kbd=) as the console's keymap.
+	kbd=$(/usr/local/bin/wasmvm-kbd)
+	[ "$kbd" = us ] || zcat "/usr/share/bkeymaps/${kbd%%-*}/$kbd.bmap.gz" | loadkmap || ewarn "no $kbd keymap"
 }
 EOT
 chmod 755 "$R/etc/init.d/wasmvm-boot"
@@ -488,9 +505,6 @@ panel-position=top
 clock-format=seconds
 animation=none
 startup-animation=none
-
-[keyboard]
-keymap_layout=us
 EOT
   mkdir -p "$R/usr/local/bin" "$R/etc/profile.d"
   cat > "$R/usr/local/bin/weston.sh" <<'EOT'
@@ -505,6 +519,18 @@ udevadm trigger --action=add && udevadm settle
 [ -e /var/cache/fontconfig/.done ] || { fc-cache -f >/dev/null 2>&1; mkdir -p /var/cache/fontconfig; touch /var/cache/fontconfig/.done; }
 export XDG_RUNTIME_DIR=/tmp/xdg
 mkdir -p -m 0700 $XDG_RUNTIME_DIR
+# The display's keyboard layout (#display=...&kbd=: wasmvm.kbd=<layout>[-<variant>]) in [keyboard]
+# of a copy of weston.ini (the user's, else /etc/xdg's), unless it has a keymap_layout of its own.
+kbd=$(/usr/local/bin/wasmvm-kbd)
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/weston.ini
+[ -e "$conf" ] || conf=/etc/xdg/weston/weston.ini
+if ! grep -q '^keymap_layout' "$conf"; then
+  variant=; case $kbd in *-*) variant="keymap_variant=${kbd#*-}" ;; esac
+  awk -v layout="keymap_layout=${kbd%%-*}" -v variant="$variant" '
+    { print } /^\[keyboard\]/ { print layout; if (variant) print variant; done = 1 }
+    END { if (!done) { print "[keyboard]"; print layout; if (variant) print variant } }' "$conf" > $XDG_RUNTIME_DIR/weston.ini
+  set -- --config=$XDG_RUNTIME_DIR/weston.ini "$@"
+fi
 seatd-launch -- weston --backend=drm --renderer="$renderer" --shell=desktop --socket=wayland-1 \
   --log=/tmp/weston${WESTON_LOG_SUFFIX:-}.log "$@" >/dev/null 2>&1 &
 echo "Weston ($renderer renderer) is starting on the display; its log: /tmp/weston${WESTON_LOG_SUFFIX:-}.log"

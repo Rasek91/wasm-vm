@@ -75,10 +75,10 @@ function canvasGl() {
 const tests = {
   'options: modes, auto and the renderer'() {
     assert.equal(displayOptions('#foo=1'), null);
-    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d' });
-    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, scale: null, render: 'main', gpu: '2d' });
-    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, scale: null, render: 'offscreen', gpu: '2d' });
-    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, scale: null, render: 'webgl', gpu: 'virgl' });
+    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d', kbd: null });
+    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, scale: null, render: 'main', gpu: '2d', kbd: null });
+    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, scale: null, render: 'offscreen', gpu: '2d', kbd: null });
+    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, scale: null, render: 'webgl', gpu: 'virgl', kbd: null });
     assert.throws(() => displayOptions('#display=2561x1600'), /2560x1600/);
     assert.throws(() => displayOptions('#display=1&render=gpu'), /render=/);
     assert.equal(displayOptions('#display=1&gpu=venus').gpu, 'venus');
@@ -115,6 +115,24 @@ const tests = {
     assert.deepEqual(keyEvents('up', { alt: true }), [[KEY, 56, 1], SYN, [KEY, 103, 1], SYN, [KEY, 103, 0], SYN, [KEY, 56, 0]]);
     assert.deepEqual(keyEvents('Backspace'), [[KEY, 14, 1], SYN, [KEY, 14, 0]]);
     assert.equal(keyEvents('é'), null);
+  },
+
+  'keys: characters as the guest layout (kbd=) types them, with AltGr; kbd= checked'() {
+    const [SYN, KEY] = [[0, 0, 0], 1];
+    // Hungarian: z and y swapped, ö where 0 is on a US keyboard, @ is AltGr+V.
+    assert.deepEqual(keyEvents('y', { kbd: 'hu' }), [[KEY, 44, 1], SYN, [KEY, 44, 0]]);
+    assert.deepEqual(keyEvents('ö', { kbd: 'hu' }), [[KEY, 11, 1], SYN, [KEY, 11, 0]]);
+    assert.deepEqual(keyEvents('0', { kbd: 'hu' }), [[KEY, 41, 1], SYN, [KEY, 41, 0]]);
+    assert.deepEqual(keyEvents('@', { kbd: 'hu' }), [[KEY, 100, 1], SYN, [KEY, 47, 1], SYN, [KEY, 47, 0], SYN, [KEY, 100, 0]]);
+    assert.deepEqual(keyEvents('Ő', { kbd: 'hu' }), [[KEY, 42, 1], SYN, [KEY, 26, 1], SYN, [KEY, 26, 0], SYN, [KEY, 42, 0]]);
+    // German, a variant by its layout's table; an unknown layout as US.
+    assert.deepEqual(keyEvents('z', { kbd: 'de-nodeadkeys' }), [[KEY, 21, 1], SYN, [KEY, 21, 0]]);
+    assert.deepEqual(keyEvents('ß', { kbd: 'de' }), [[KEY, 12, 1], SYN, [KEY, 12, 0]]);
+    assert.deepEqual(keyEvents('z', { kbd: 'xx' }), [[KEY, 44, 1], SYN, [KEY, 44, 0]]);
+    assert.equal(keyEvents('ő', { kbd: 'de' }), null);
+    assert.equal(displayOptions('#display=1&kbd=hu').kbd, 'hu');
+    assert.equal(displayOptions('#display=1&kbd=de-nodeadkeys').kbd, 'de-nodeadkeys');
+    assert.throws(() => displayOptions('#display=1&kbd=../x'), /kbd=/);
   },
 
   '2D: a new scanout all of it, then the damaged rectangle, counted; off clears'() {

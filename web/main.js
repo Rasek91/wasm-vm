@@ -176,7 +176,7 @@
 //     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
 //
 // Settings (settings.js): the "Settings" button's panel sets the image, RAM, vCPUs, display, GPU,
-// network and shared directory by going to the URL with those options (shown, to bookmark or share).
+// keyboard layout, network and shared directory by going to the URL with those options (shown, to bookmark or share).
 // It remembers them per image: a visit without these options gets the last ones applied.
 //
 // Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
@@ -200,6 +200,7 @@ import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, filesPanel } from './sharefiles.js';
 import { opfsDirectory } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
+import { detectKbd } from './keymap.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
@@ -896,6 +897,15 @@ async function main() {
   if (screen && !params.has('append')) {
     if (append !== null) append = ttyConsole(append);
     else if (image) image.extra = ttyConsole(image.extra);
+  }
+  // The display's keyboard layout (kbd=, else the page's keyboard's where Chrome tells it, else us)
+  // goes to the guest on the kernel command line (wasmvm.kbd=: its console's keymap and Weston's).
+  if (screen) {
+    screen.kbd ??= (await detectKbd()) ?? 'us';
+    if (screen.kbd !== 'us') {
+      if (image?.boot === 'disk') image.extra = `${image.extra ?? ''} wasmvm.kbd=${screen.kbd}`.trim();
+      else if (append !== null) append = `${append} wasmvm.kbd=${screen.kbd}`.trim();
+    }
   }
 
   const network = netOptions(location.hash);

@@ -4,7 +4,7 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus]
+//   #display=1|<width>x<height>|auto[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>]
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
 //   display area, and again whenever the window is resized (the guest's driver picks it up). auto
 //   counts in the screen's own pixels: a guest pixel is `scale` of them (default: the page's
@@ -28,6 +28,10 @@
 //   WebGL (else the display stays without it, with a warning); render=webgl or offscreen (a
 //   worker). gpu=virgl,venus: both (OpenGL by virgl.js, Vulkan by venus.js). Not in check mode, no
 //   snapshots.
+// - kbd: the guest's keyboard layout (keymap.js): us, gb, de, hu, fr, ... or <layout>-<variant>,
+//   default: the page's keyboard's, where Chrome tells it (main.js), else us. Keys go to the guest
+//   as the physical keys they are (KeyboardEvent.code), and the guest's console and Weston map them
+//   with this layout (the kernel command line's wasmvm.kbd=), so its characters are the layout's.
 // Without #display= the guest has no display and no input devices, and nothing changes.
 //
 // Every animation frame the Screen looks at what the engine shares in the memory (gpu.zig
@@ -43,10 +47,13 @@
 // fingers scroll (the wheel), or tapped together click the right button. A cancelled touch (the
 // browser took it) lets go of every button. The "Keyboard" button (touch screens only) focuses a
 // hidden text field, which opens the on-screen keyboard: what it types goes to the guest's keyboard
-// as a US keyboard's keys (with Shift where needed), and the page's extra keys (Esc, Tab, Ctrl,
-// Alt, arrows: main.js) go to the display while it has the keyboard. While the on-screen keyboard
+// as the keys that type it on the guest's layout (kbd=, with Shift or AltGr where needed), and the
+// page's extra keys (Esc, Tab, Ctrl, Alt, arrows: main.js) go to the display while it has the
+// keyboard. While the on-screen keyboard
 // is open the terminal below is hidden and an auto display keeps its mode (the canvas shrinks).
 // vCPU 0's worker (DisplayHost): attaches the devices and hands the batches to the engine.
+
+import { layoutChars, validKbd } from './keymap.js';
 
 const DEFAULT_WIDTH = 1024;
 const DEFAULT_HEIGHT = 768;
@@ -114,21 +121,11 @@ const SHIFT = KEYS.ShiftLeft;
 const CTRL = KEYS.ControlLeft;
 const ALT = KEYS.AltLeft;
 
-// Characters to a US keyboard's keys: [code, with Shift].
-const CHARS = { ' ': [KEYS.Space, false], '\n': [KEYS.Enter, false], '\r': [KEYS.Enter, false], '\t': [KEYS.Tab, false] };
-for (let i = 0; i < 26; i++) {
-  const code = KEYS[`Key${String.fromCharCode(65 + i)}`];
-  CHARS[String.fromCharCode(97 + i)] = [code, false];
-  CHARS[String.fromCharCode(65 + i)] = [code, true];
-}
-for (const [plain, shifted, name] of [['1', '!', 'Digit1'], ['2', '@', 'Digit2'], ['3', '#', 'Digit3'], ['4', '$', 'Digit4'],
-  ['5', '%', 'Digit5'], ['6', '^', 'Digit6'], ['7', '&', 'Digit7'], ['8', '*', 'Digit8'], ['9', '(', 'Digit9'],
-  ['0', ')', 'Digit0'], ['-', '_', 'Minus'], ['=', '+', 'Equal'], ['[', '{', 'BracketLeft'], [']', '}', 'BracketRight'],
-  ['\\', '|', 'Backslash'], [';', ':', 'Semicolon'], ["'", '"', 'Quote'], ['`', '~', 'Backquote'], [',', '<', 'Comma'],
-  ['.', '>', 'Period'], ['/', '?', 'Slash']]) {
-  CHARS[plain] = [KEYS[name], false];
-  CHARS[shifted] = [KEYS[name], true];
-}
+const ALTGR = KEYS.AltRight;
+
+// Characters every layout types with the same key: [code, with Shift, with AltGr] (the rest: keymap.js).
+const SPACES = { ' ': [KEYS.Space, false, false], '\n': [KEYS.Enter, false, false], '\r': [KEYS.Enter, false, false],
+  '\t': [KEYS.Tab, false, false] };
 // KeyboardEvent.key to a code where the event has no code (on-screen keyboards), and the page's
 // extra keys (main.js).
 const NAMED = { Enter: KEYS.Enter, Backspace: KEYS.Backspace, Tab: KEYS.Tab, Escape: KEYS.Escape, Delete: KEYS.Delete,
@@ -136,12 +133,13 @@ const NAMED = { Enter: KEYS.Enter, Backspace: KEYS.Backspace, Tab: KEYS.Tab, Esc
   End: KEYS.End, PageUp: KEYS.PageUp, PageDown: KEYS.PageDown, esc: KEYS.Escape, tab: KEYS.Tab, up: KEYS.ArrowUp,
   down: KEYS.ArrowDown, left: KEYS.ArrowLeft, right: KEYS.ArrowRight };
 
-// The keyboard's events for character or named key `key` with `ctrl` and `alt` (and Shift where
-// the character needs it), with a SYN after each, or null for one a US keyboard doesn't have.
-export function keyEvents(key, { ctrl = false, alt = false } = {}) {
-  const [code, shift] = NAMED[key] !== undefined ? [NAMED[key], false] : CHARS[key] ?? [];
+// The keyboard's events for character or named key `key` with `ctrl` and `alt` (and Shift or AltGr
+// where the character needs them on keyboard layout `kbd`, keymap.js), with a SYN after each, or
+// null for one the layout doesn't have.
+export function keyEvents(key, { ctrl = false, alt = false, kbd = 'us' } = {}) {
+  const [code, shift, altGr] = NAMED[key] !== undefined ? [NAMED[key], false, false] : SPACES[key] ?? layoutChars(kbd).get(key) ?? [];
   if (code === undefined) return null;
-  const mods = [ctrl && CTRL, alt && ALT, shift && SHIFT].filter(Boolean);
+  const mods = [ctrl && CTRL, alt && ALT, shift && SHIFT, altGr && ALTGR].filter(Boolean);
   const events = [];
   for (const m of mods) events.push([EV_KEY, m, 1], SYN);
   events.push([EV_KEY, code, 1], SYN, [EV_KEY, code, 0]);
@@ -182,20 +180,22 @@ export function displayOptions(hash) {
   let gpu = params.get('gpu') ?? '2d';
   if (gpu === 'venus,virgl') gpu = 'virgl,venus';
   if (!GPUS.includes(gpu)) throw new Error(`gpu= must be ${GPUS.join(', ')}, not ${gpu}`);
+  const kbd = params.get('kbd');
+  if (kbd !== null && !validKbd(kbd)) throw new Error(`kbd= must be a keyboard layout (us, de, hu, de-nodeadkeys, ...), not ${kbd}`);
   const scaleText = params.get('scale');
   const scale = scaleText === null ? null : Number(scaleText);
   if (scale !== null && !(Number.isInteger(scale) && scale >= 1 && scale <= MAX_SCALE)) {
     throw new Error(`scale= must be 1 to ${MAX_SCALE} (screen pixels a guest pixel), not ${scaleText}`);
   }
-  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, scale, render, gpu };
-  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, scale, render, gpu };
+  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, scale, render, gpu, kbd };
+  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, scale, render, gpu, kbd };
   const m = /^(\d+)x(\d+)$/.exec(display);
   const width = Number(m?.[1]);
   const height = Number(m?.[2]);
   if (!m || !validMode(width, height)) {
     throw new Error(`#display= must be 1, auto or <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}), not ${display}`);
   }
-  return { width, height, auto: false, scale, render, gpu };
+  return { width, height, auto: false, scale, render, gpu, kbd };
 }
 
 // What gpu= asks for: OpenGL (virgl), Vulkan (venus).
@@ -993,7 +993,7 @@ export class Display {
   }
 
   // The on-screen keyboard: the keyboard button focuses a hidden text field (a canvas can't open
-  // the keyboard). Text typed into it goes to the guest as a US keyboard's keys: what changed in
+  // the keyboard). Text typed into it goes to the guest as the guest layout's keys: what changed in
   // the field (an IME's composition too: Backspaces for what it took back), then the field is
   // emptied. Keys that come with a code and type no text (Enter, Backspace on an empty field,
   // arrows, a hardware keyboard's Ctrl+C) go as those keys, held as long as they're held.
@@ -1068,11 +1068,12 @@ export class Display {
     return document.activeElement === this.canvas || this.typing();
   }
 
-  // Types `text` as a US keyboard's keys, each character with the modifiers the extra keys armed;
-  // characters such a keyboard doesn't have are left out (counted in `untyped`).
+  // Types `text` as the keys of the guest's keyboard layout (kbd=), each character with the
+  // modifiers the extra keys armed; characters the layout doesn't have are left out (counted in
+  // `untyped`).
   typeText(text) {
     for (const ch of text) {
-      const events = keyEvents(ch, this.modifiers?.() ?? {});
+      const events = keyEvents(ch, { ...this.modifiers?.(), kbd: this.options.kbd });
       if (!events) {
         this.counters.untyped++;
         continue;
@@ -1085,7 +1086,7 @@ export class Display {
   // Types character or named key `key` (Enter, Backspace, an extra key's esc, tab, up, down, left,
   // right) with `mods` ({ ctrl, alt }).
   typeKey(key, mods = {}) {
-    const events = keyEvents(key, mods);
+    const events = keyEvents(key, { ...mods, kbd: this.options.kbd });
     if (!events) return;
     this.counters.typed++;
     this.typedQueue.push(events);

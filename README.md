@@ -222,7 +222,8 @@ The machine is hard to lose by mistake:
 
 The "Settings" button (in the bar, or under Menu on a phone) sets these options without editing
 the URL: the image (the demo, the desktop demo or another image's URL), RAM, CPUs, the display
-(off, 1024x768 or the page's size, with its `&scale=`) and its 3D (OpenGL, Vulkan, both), the network (none, `#net=fetch`
+(off, 1024x768 or the page's size, with its `&scale=`), its 3D (OpenGL, Vulkan, both) and its
+keyboard layout (`&kbd=`: automatic, or one of the layouts the page knows), the network (none, `#net=fetch`
 with an optional CORS proxy, a Wisp server's URL and token, or Tailscale with an optional auth key,
 exit node and host name) and a shared folder (in the browser's storage, or one picked on the
 device). It shows what runs now and the URL for the settings it shows, to copy, bookmark or share;
@@ -883,7 +884,17 @@ from the canvas:
 # http://localhost:8080/?image=/image/#display=auto        the size of the page, following it
 # http://localhost:8080/?image=/image/#display=auto&scale=1   every pixel of a phone's screen
 ```
-Click the canvas to type into it. The pointer is an absolute tablet. "Lock mouse" locks it and
+Click the canvas to type into it. Keys go to the guest as the physical keys they are, and the
+guest maps them with its keyboard layout: `&kbd=<layout>` (`us`, `gb`, `de`, `hu`, `fr`, `es`,
+`it`, ... or `<layout>-<variant>` such as `de-nodeadkeys`; default: the computer's own layout where
+Chrome tells it, else `us`). The kernel command line gets it as `wasmvm.kbd=<layout>`, and the
+demo images load it as the console's keymap (kbd-bkeymaps' file of that name) and give it to
+Weston as its xkb layout: with `&kbd=hu` (a Hungarian layout, as an example) the key right of T
+types z, the key right of 9 types ö and AltGr+V @, on the console and in weston-terminal alike.
+Text the page types itself (the on-screen keyboard, the extra keys, Paste) goes through the same
+layout, each character to the key that types it there; the page knows the characters of us, gb,
+de, ch, fr, be, es, it, pt, nl, se, no, dk, pl, cz, sk, hu and ro (other layouts: a US keyboard's).
+The pointer is an absolute tablet. "Lock mouse" locks it and
 sends relative moves instead (Esc unlocks), for programs that want a mouse.
 `#display=auto` counts in the screen's own pixels: a guest pixel is `scale` of them, by default the
 page's devicePixelRatio rounded (1 on most desktops, 2 or 3 on phones), so about as big as a CSS
@@ -895,7 +906,7 @@ window by its title bar), a long press (half a second) clicks the right button, 
 up or down scroll (the content follows them), and two fingers tapped together click the right
 button. When the browser takes a touch away (a cancel), every button is let go. The "Keyboard"
 button in the bar (touch screens only) opens the on-screen keyboard for the display: what it types
-reaches the guest as a US keyboard's keys, the extra keys row (Esc, Tab, Ctrl, Alt, arrows, Paste)
+reaches the guest as the keys that type it on the guest's keyboard layout (below), the extra keys row (Esc, Tab, Ctrl, Alt, arrows, Paste)
 types into the display while it has the keyboard, and the terminal below makes room until the
 keyboard closes (a tap on the button again, or on the terminal). The guest's kernel needs
 `virtio-gpu`, `virtio_input` and `evdev` (modules in Alpine's linux-virt). The kernel command line
@@ -1192,9 +1203,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#share=opfs[:<dir>]|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
   the OPFS directory `share` (not in check mode), `off`: no shared directory
-- `#display=1|<width>x<height>|auto&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus`: a
+- `#display=1|<width>x<height>|auto&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>`: a
   display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
-  too, `gpu=venus`: Vulkan); without
+  too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout); without
   it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
