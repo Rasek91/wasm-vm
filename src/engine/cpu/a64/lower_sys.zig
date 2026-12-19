@@ -13,8 +13,10 @@
 //! which ends the run with `idle` when no interrupt is pending. WFE, SEV and SEVL are NOPs.
 //!
 //! Barriers: DSB and DMB are full fences between the vCPUs (wasm `atomic.fence`). TLB
-//! maintenance is complete when the TLBI finishes: a TLBI ...IS waits until the other vCPUs have
-//! done it too (vm/machine.zig `flushAll`), so DSB has nothing more to wait for. ISB ends the
+//! maintenance is complete when the TLBI finishes: a TLBI ...IS waits until no other vCPU can
+//! use what it removes (vm/machine.zig `flushAll`), so DSB has nothing more to wait for. A
+//! write of TTBR0, TTBR1 or TCR that changes the ASID publishes it to the other vCPUs and does
+//! the TLB maintenance they queued without waiting (`publishSpace`). ISB ends the
 //! block and leaves JIT code, so the next instruction is translated in the new context, after
 //! the vCPU dropped its blocks of code that another vCPU rewrote (and announced with a DSB).
 
@@ -368,8 +370,14 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
                 const effect = sysreg.write(s, e, info, xt(s, i.rt)) catch return undo(s, pc, undefinedInstruction);
                 switch (effect) {
                     .none => {},
-                    .regime => s.fast_tlb.flush(),
-                    .user_regime => s.fast_tlb.flushLower(),
+                    .regime => {
+                        s.fast_tlb.flush();
+                        m.publishSpace(cpu);
+                    },
+                    .user_regime => {
+                        s.fast_tlb.flushLower();
+                        m.publishSpace(cpu);
+                    },
                     .timer => m.updateTimers(cpu),
                 }
             }
@@ -432,7 +440,7 @@ fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc:
             return null;
         },
     };
-    if (shareable) m.flushAll(cpu, what) else machine.Machine.flush(cpu, what);
+    if (shareable) m.flushAll(cpu, what) else m.flush(cpu, what);
     return null;
 }
 

@@ -1081,10 +1081,12 @@ export fn vm_debug(cpu: u32, index: u32) u64 {
 /// run by JIT code, 1 regions compiled, 2 blocks in them, 3 module bytes, 4 failed compiles,
 /// 5 slow exits, 6 block cache resets, 7 invalidations by code writes, 8 TLB maintenance
 /// (jump cache flushes), 9 blocks dropped, 10 evictions, 11 regions evicted, 12 jump cache
-/// misses, 13 region calls, 14 region calls through a link (without the dispatcher).
+/// misses, 13 region calls, 14 region calls through a link (without the dispatcher), 15 TLBI
+/// ...IS broadcast, 16 other vCPUs they waited for, 17 and didn't (cpu/smp.zig `mustWait`).
 export fn vm_stat(cpu: u32, index: u32) u64 {
     const c = instance.cpus[cpu];
     const s = c.jit.stats;
+    const mb = &instance.machine.cpus[cpu];
     return switch (index) {
         0 => s.insns,
         1 => s.regions,
@@ -1101,6 +1103,9 @@ export fn vm_stat(cpu: u32, index: u32) u64 {
         12 => c.cache.counters.jump_misses,
         13 => s.calls,
         14 => s.links,
+        15 => mb.broadcasts,
+        16 => mb.waited,
+        17 => mb.skipped,
         else => 0,
     };
 }

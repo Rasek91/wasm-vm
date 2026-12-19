@@ -38,7 +38,8 @@ const FastTlb = @import("../cpu/state.zig").FastTlb;
 const sysreg = @import("../cpu/sysreg.zig");
 const exception = @import("../cpu/exception.zig");
 const mmu = @import("../cpu/mmu.zig");
-const Tlb = @import("../cpu/tlb.zig").Tlb;
+const tlb = @import("../cpu/tlb.zig");
+const Tlb = tlb.Tlb;
 const Pl011 = @import("../dev/pl011.zig").Pl011;
 const gic = @import("../dev/gic.zig");
 const Gic = gic.Gic;
@@ -436,6 +437,8 @@ pub const Machine = struct {
     /// has no 64-bit atomics in Zig).
     counter_floor: u64,
     counter_lock: smp.Lock,
+    /// Where vCPUs wait for each other's TLB maintenance (`flushAll`).
+    flush_bell: smp.Doorbell,
     /// Check mode: what this machine's vCPU did last (interrupts and interpreted accesses;
     /// vm/check.zig records the steps).
     trace: ?*Trace,
@@ -484,6 +487,7 @@ pub const Machine = struct {
         m.region_insns = 0;
         m.counter_floor = 0;
         m.counter_lock = .{};
+        m.flush_bell = .{};
         m.trace = null;
         m.resetCpus();
     }
@@ -756,6 +760,8 @@ pub const Machine = struct {
     pub fn enter(m: *Machine, cpu: Vcpu, now: u64) ?Stop {
         const mb = m.mailbox(cpu.state);
         @atomicStore(u32, &mb.wake, 0, .seq_cst);
+        // (Its ASID may have changed meanwhile: a reset, a snapshot. `handleEvents` follows.)
+        m.publishSpace(cpu);
         @atomicStore(u32, &mb.running, 1, .seq_cst);
         if (m.haltStop()) |stop| return stop;
         switch (@atomicLoad(smp.Power, &mb.power, .seq_cst)) {
@@ -772,6 +778,8 @@ pub const Machine = struct {
     /// Ends a run slice: the vCPU doesn't execute guest code until the next `enter`.
     pub fn leave(m: *Machine, cpu: Vcpu) void {
         @atomicStore(u32, &m.mailbox(cpu.state).running, 0, .seq_cst);
+        // A TLB broadcast may wait for it.
+        m.flush_bell.ring();
     }
 
     fn haltStop(m: *const Machine) ?Stop {
@@ -809,17 +817,20 @@ pub const Machine = struct {
         const work = mb.take();
         if (work.empty()) return;
         if (work.flush_all) {
-            flush(cpu, .all);
-        } else for (work.flushes[0..work.n_flushes]) |what| flush(cpu, what);
+            m.flush(cpu, .all);
+        } else for (work.flushes[0..work.n_flushes]) |what| m.flush(cpu, what);
         if (work.code_all) {
             cpu.cache.reset();
         } else for (work.code[0..work.n_code]) |page| cpu.cache.invalidatePage(page);
         mb.finish(work.ticket);
+        // A TLB broadcast may wait for it.
+        m.flush_bell.ring();
     }
 
     /// TLB maintenance on this vCPU: its TLB, its jump cache (VA → block, the blocks stay) and
-    /// its fast TLB (not ASID-tagged, but only its lower half has non-global pages).
-    pub fn flush(cpu: Vcpu, what: block_cache.Translations) void {
+    /// its fast TLB (not ASID-tagged: its lower half has the current ASID's pages, and global
+    /// ones; its upper half global pages only).
+    pub fn flush(m: *Machine, cpu: Vcpu, what: block_cache.Translations) void {
         const fast = &cpu.state.fast_tlb;
         switch (what) {
             .all => {
@@ -828,7 +839,8 @@ pub const Machine = struct {
             },
             .asid => |asid| {
                 cpu.tlb.flushAsid(asid);
-                fast.flushLower();
+                // (Another ASID's pages aren't in it, and global ones stay.)
+                if (asid == sysreg.asid(cpu.state)) fast.flushLower();
             },
             .va => |x| {
                 cpu.tlb.flushVa(x.va, x.asid);
@@ -836,30 +848,166 @@ pub const Machine = struct {
             },
         }
         cpu.cache.flushJumps(what);
+        // No translation of a global page in the lower half is left (`translate`).
+        if (what == .all) m.publishLowGlobal(cpu, false);
     }
 
-    /// TLB maintenance on every vCPU (TLBI ...IS): done here, then on the others, and waits
-    /// until every other vCPU that runs guest code has done it.
+    // TLB maintenance across vCPUs (TLBI ...IS).
+    //
+    // A TLBI ...IS completes once no vCPU can use a translation it removes. Every other vCPU
+    // gets it queued (`Mailbox.postFlush`) and does it at its next dispatch step, and the
+    // TLBI waits only for those that could use such a translation before then
+    // (`Mailbox.mustWait`):
+    // - A vCPU that doesn't run guest code (`running` 0) handles its mailbox in `enter`, after
+    //   it set `running`.
+    // - TLBI by ASID removes only non-global translations of the ASID. Translations are
+    //   tagged with their ASID everywhere a vCPU keeps them (TLB, jump cache, EL0's links)
+    //   or only held for the current ASID (the fast TLB's lower half, dropped at a switch), so
+    //   a vCPU that runs another ASID can't use them until it switches to that ASID. Each
+    //   vCPU publishes its ASID (`Mailbox.space`, `publishSpace`) at every switch, before it
+    //   runs code in the new address space, and then does what is queued for it.
+    // - TLBI by VA with an ASID also removes global translations of the VA. In the upper half
+    //   those are the kernel's, any vCPU may have them: it waits. In the lower half a vCPU
+    //   publishes that it may have one (`space_low_global`, set by `translate` before the
+    //   translation is used, cleared when TLBI of everything drops them all); without, the
+    //   rule is the one for TLBI by ASID. (Linux maps user pages non-global, so only its
+    //   identity map makes them, at boot and around suspend.)
+    // - TLBI of everything, and by VA for all ASIDs, wait for every running vCPU.
+    //
+    // Why the ASID check is enough (the classic Dekker pattern, with seq_cst atomics, which
+    // are one total order): the sender sets the target's `event_flush` (a read-modify-write)
+    // and then reads its `space`; a target that switches ASID stores its `space` and then
+    // reads its `events`. If the sender read the old ASID, its read came before the target's
+    // store, so the target's read of `events` after the store sees the bit (or the target had
+    // already taken the queue), and it does the queued work before it runs a single
+    // instruction under the new ASID. If the sender read the new ASID, it waits. The same
+    // holds for `running` and `enter`.
+    //
+    // ASID reuse: a vCPU that runs ASID A has done every TLBI by A whose sender didn't wait
+    // for it, so when the OS reuses an ASID (Linux: after a rollover, with a local flush on
+    // each CPU first), no stale translation from its previous owner survives on any vCPU
+    // that runs it. Doing queued work late only removes more, never less. There is no EL2
+    // here (no VMIDs, no stage 2): the EL1&0 regime is the only one.
+
+    /// TLB maintenance on every vCPU (TLBI ...IS): done here, queued for the others, and
+    /// waits for those that `mustWait` says could still use a translation it removes.
     pub fn flushAll(m: *Machine, cpu: Vcpu, what: block_cache.Translations) void {
-        flush(cpu, what);
+        m.flush(cpu, what);
         const self = cpuIndexOf(cpu.state);
+        const mine = &m.cpus[self];
+        mine.broadcasts +%= 1;
+        if (m.n_cpus == 1) return;
         var tickets: [smp.max_cpus]u32 = undefined;
-        for (m.cpus[0..m.n_cpus], 0..) |*c, i| {
-            if (i != self) tickets[i] = c.postFlush(what);
-        }
+        var waiting: u32 = 0;
         for (m.cpus[0..m.n_cpus], 0..) |*c, i| {
             if (i == self) continue;
-            var spins: u32 = 0;
-            while (!c.caughtUp(tickets[i])) : (spins += 1) {
-                // Another vCPU may be waiting for this one in turn.
-                if (m.eventsPending(cpu)) m.catchUp(cpu);
-                if (spins < 1000) {
-                    std.atomic.spinLoopHint();
-                } else {
-                    smp.wait(&c.done, @atomicLoad(u32, &c.done, .seq_cst), 50_000);
-                }
+            const post = c.postFlush(what);
+            tickets[i] = post.ticket;
+            // (After the post: see above.)
+            if (c.mustWait(what)) {
+                waiting |= @as(u32, 1) << @intCast(i);
+                mine.waited +%= 1;
+                c.hurry();
+            } else {
+                mine.skipped +%= 1;
+                if (post.urgent) c.hurry();
             }
         }
+        // A target may sleep in a broadcast of its own.
+        m.flush_bell.ring();
+        if (waiting != 0) m.waitFlushes(cpu, waiting, &tickets);
+    }
+
+    const FlushWait = struct {
+        m: *Machine,
+        cpu: Vcpu,
+        waiting: *u32,
+        tickets: *const [smp.max_cpus]u32,
+
+        /// Whether the wait is over (drops the vCPUs that have caught up), or the vCPU has
+        /// work of its own to do.
+        fn ready(w: FlushWait) bool {
+            const mine = w.m.mailbox(w.cpu.state);
+            if (mine.flushPending()) return true;
+            var rest = w.waiting.*;
+            while (rest != 0) : (rest &= rest - 1) {
+                const i = @ctz(rest);
+                if (w.m.cpus[i].caughtUp(w.tickets[i])) w.waiting.* &= ~(@as(u32, 1) << @intCast(i));
+            }
+            return w.waiting.* == 0;
+        }
+    };
+
+    /// Waits until the vCPUs in `waiting` (a bit each) did the TLB maintenance numbered
+    /// `tickets`: spins a little, then sleeps on the doorbell. Meanwhile it does what others
+    /// post to it (they may wait for it in turn).
+    noinline fn waitFlushes(m: *Machine, cpu: Vcpu, waiting: u32, tickets: *const [smp.max_cpus]u32) void {
+        var left = waiting;
+        const w: FlushWait = .{ .m = m, .cpu = cpu, .waiting = &left, .tickets = tickets };
+        const mine = m.mailbox(cpu.state);
+        var spins: u32 = 0;
+        while (true) : (spins += 1) {
+            if (mine.flushPending()) m.catchUp(cpu);
+            if (w.ready()) {
+                if (left == 0) return;
+                continue;
+            }
+            if (spins < 200) {
+                std.atomic.spinLoopHint();
+            } else {
+                // (A timeout only in case a ring was missed: every way a wait ends rings.)
+                m.flush_bell.sleep(w, FlushWait.ready, 1_000_000);
+            }
+        }
+    }
+
+    /// Publishes the vCPU's address space for TLB broadcasts (`Mailbox.space`), and does the
+    /// TLB maintenance queued for it, which they may not have waited for: call it after its
+    /// ASID changed, before it runs code under the new one.
+    pub fn publishSpace(m: *Machine, cpu: Vcpu) void {
+        if (m.n_cpus == 1) return;
+        const mb = m.mailbox(cpu.state);
+        const old = @atomicLoad(u32, &mb.space, .monotonic);
+        const new = (old & ~@as(u32, 0xffff)) | sysreg.asid(cpu.state);
+        if (new == old) return;
+        @atomicStore(u32, &mb.space, new, .seq_cst);
+        if (m.eventsPending(cpu)) m.catchUp(cpu);
+    }
+
+    /// Sets or clears the vCPU's `space_low_global`.
+    fn publishLowGlobal(m: *Machine, cpu: Vcpu, on: bool) void {
+        if (m.n_cpus == 1) return;
+        const mb = m.mailbox(cpu.state);
+        const old = @atomicLoad(u32, &mb.space, .monotonic);
+        const new = if (on) old | smp.space_low_global else old & ~@as(u32, smp.space_low_global);
+        if (new != old) @atomicStore(u32, &mb.space, new, .seq_cst);
+    }
+
+    /// Translates `va` for the vCPU (mmu.zig `translate`). Before a translation of a global page
+    /// in the lower half is used, the vCPU publishes that it may have one (`flushAll`), and
+    /// walks the tables again after that: a TLBI ...IS that didn't see it published came
+    /// before (the store and the sender's read of it are seq_cst, and the sender's DSB and the
+    /// fence here order the descriptor's write and the walk), so the walk sees the tables as
+    /// that TLBI left them.
+    fn translate(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, el: u1) mmu.Result {
+        const s = cpu.state;
+        const result = mmu.translate(&m.bus, s, cpu.tlb, va, kind, el);
+        switch (result) {
+            .ok => |map| if (map.global and va >> 55 & 1 == 0) return m.lowGlobal(cpu, va, kind, el, result),
+            .fault => {},
+        }
+        return result;
+    }
+
+    noinline fn lowGlobal(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, el: u1, result: mmu.Result) mmu.Result {
+        const s = cpu.state;
+        // (With the MMU off nothing is cached that TLB maintenance reaches.)
+        if (m.n_cpus == 1 or s.get(.sctlr_el1) & sysreg.sctlr_m == 0) return result;
+        if (@atomicLoad(u32, &m.mailbox(s).space, .monotonic) & smp.space_low_global != 0) return result;
+        m.publishLowGlobal(cpu, true);
+        smp.fence();
+        cpu.tlb.flushVa(tlb.normalize(va), null);
+        return mmu.translate(&m.bus, s, cpu.tlb, va, kind, el);
     }
 
     /// Sets the instruction count at which JIT regions leave, unless that would hide a kick.
@@ -919,6 +1067,7 @@ pub const Machine = struct {
         mb.lock.release();
         // Whatever was queued is moot now.
         mb.finish(mb.take().ticket);
+        m.flush_bell.ring();
         // The instruction counter keeps counting (for the host's statistics).
         const insns = cpu.state.insns;
         m.resetCpu(cpu, index, entry, context);
@@ -933,6 +1082,8 @@ pub const Machine = struct {
         s.set(.mpidr_el1, s.get(.mpidr_el1) | index);
         cpu.cache.reset();
         cpu.tlb.* = .{};
+        m.publishLowGlobal(cpu, false);
+        m.publishSpace(cpu);
         // Its interrupt output was cleared with the state.
         m.bus.lock.acquire();
         defer m.bus.lock.release();
@@ -1158,7 +1309,7 @@ pub const Machine = struct {
     /// page.
     fn fetch(m: *Machine, cpu: Vcpu, pc: u64) Fetch {
         const s = cpu.state;
-        const map = switch (mmu.translate(&m.bus, s, cpu.tlb, pc, .fetch, @intCast(s.el))) {
+        const map = switch (m.translate(cpu, pc, .fetch, @intCast(s.el))) {
             .ok => |map| map,
             .fault => |f| return .{ .abort = f },
         };
@@ -1215,7 +1366,7 @@ pub const Machine = struct {
                 const va = (vpage << block_cache.page_shift) +% delta;
                 // (Regions don't span the VA halves: see jit/module.zig.)
                 if ((va ^ pc) >> 55 & 1 != 0) continue;
-                const map = switch (mmu.translate(&m.bus, s, cpu.tlb, va, .fetch, @intCast(s.el))) {
+                const map = switch (m.translate(cpu, va, .fetch, @intCast(s.el))) {
                     .ok => |map| map,
                     .fault => continue,
                 };
@@ -1406,13 +1557,13 @@ pub const Machine = struct {
         const n = size.bytes();
         const aligned = va % n == 0;
         if (sctlr & sysreg.sctlr_a != 0 and !aligned) return .{ .fault = .{ .kind = .alignment } };
-        const map = switch (mmu.translate(&m.bus, s, cpu.tlb, va, kind, el)) {
+        const map = switch (m.translate(cpu, va, kind, el)) {
             .ok => |map| map,
             .fault => |f| return .{ .fault = f },
         };
         if (map.device() and !aligned) return .{ .fault = .{ .kind = .alignment } };
         if (va % page_size + n > page_size) {
-            const next = switch (mmu.translate(&m.bus, s, cpu.tlb, va + n - 1, kind, el)) {
+            const next = switch (m.translate(cpu, va + n - 1, kind, el)) {
                 .ok => |next| next,
                 .fault => |f| return .{ .fault = .{ .kind = f.kind, .level = f.level, .next_page = true } },
             };
@@ -1825,7 +1976,7 @@ test "interpreted blocks go on to their successors in the jump cache slots they 
     try std.testing.expectEqual(a, t.cache.findJumpIn(b.successor[0], ram_base, ctx, 0).?.entry);
 
     // After TLB maintenance they are looked up again.
-    Machine.flush(t.vcpu(), .all);
+    t.machine.flush(t.vcpu(), .all);
     try std.testing.expectEqual(Stop.budget, t.run(1000));
     try std.testing.expectEqual(500, t.state.regs[0]);
     try std.testing.expectEqual(4, t.cache.counters.jump_misses);

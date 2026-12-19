@@ -45,7 +45,9 @@
 //! doesn't: EL1 only gets links whose translations are all global (the kernel's), so they
 //! survive address space switches. A key also changes with everything that could make its
 //! links wrong (TLB maintenance that could reach them, dropped regions, moved blocks), which
-//! drops them all at once (`dropLinks`).
+//! drops them all at once (`dropLinks`). EL0's key also has an epoch per ASID (by its low 8
+//! bits) in it, so TLB maintenance of one ASID (another process's, broadcast by another vCPU)
+//! drops only its links (`dropAsidLinks`).
 //!
 //! Successors: the interpreter goes from a block straight on to the next one (vm/machine.zig
 //! `dispatch`). The block remembers the jump cache slot of the one it went on to last time, one
@@ -197,7 +199,8 @@ pub const BlockCache = struct {
     /// The links of a vCPU, where its JIT code finds them (`State.links`).
     pub const Links = extern struct {
         /// What the tags of the valid links of each EL are without their context: its
-        /// `link_epochs` << 32, for EL0 | the ASID << 16.
+        /// `link_epochs` << 32, for EL0 plus the ASID's `link_asid_epochs` there | the ASID <<
+        /// 16 (`key0`).
         keys: [2]u64,
         table: [links_len]Link,
     };
@@ -221,8 +224,15 @@ pub const BlockCache = struct {
     links: Links,
     /// Change whenever links of the EL may have become wrong (`dropLinks`); never 0.
     link_epochs: [2]u32,
+    /// Change whenever EL0's links of the ASIDs (by their low 8 bits) may have become wrong
+    /// (`dropAsidLinks`). Each epoch and their sums stay below 2^32 (`max_link_epoch`), so a key
+    /// never comes round again: everything is dropped first.
+    link_asid_epochs: [256]u32,
     /// EL1 has links to lower half VAs (TLB maintenance of user VAs can reach them).
     link_low: bool,
+    /// EL0 has links of global translations in the lower half (TLB maintenance of one ASID's
+    /// VAs reaches them too).
+    link_global0: bool,
     /// The current epoch of each class of jump cache entries (non-global lower half, non-global
     /// upper half, global lower half, global upper half: `jumpClass`) by VA page bucket.
     epochs: [4][epoch_buckets + 1]u32,
@@ -272,10 +282,8 @@ pub const BlockCache = struct {
         c.epochs = @splat(@splat(1));
         c.asid_epochs = @splat(1);
         c.mask_epoch = 1;
-        @memset(&c.links.table, .{});
-        c.link_epochs = @splat(1);
-        c.links.keys = @splat(1 << 32);
-        c.link_low = false;
+        c.resetLinks();
+        c.setLinkAsid(0);
         c.n_blocks = 0;
         c.n_ops = 0;
         c.n_regions = 0;
@@ -534,12 +542,18 @@ pub const BlockCache = struct {
         }
         c.mask_epoch +%= 1;
         if (c.mask_epoch == 0) c.dropJumps();
-        // EL1's links are global: by ASID doesn't reach them, by VA only in their half.
-        c.dropLinks(switch (what) {
-            .all => .{ true, true },
-            .asid => .{ true, false },
-            .va => |x| .{ true, x.va >> 55 & 1 != 0 or c.link_low },
-        });
+        // EL1's links are global: by ASID doesn't reach them, by VA only in their half. EL0's
+        // of one ASID go alone, unless global ones could go too.
+        switch (what) {
+            .all => c.dropLinks(.{ true, true }),
+            .asid => |asid| c.dropAsidLinks(asid),
+            .va => |x| {
+                const upper = x.va >> 55 & 1 != 0;
+                const one_asid = x.asid != null and !upper and !c.link_global0;
+                if (one_asid) c.dropAsidLinks(x.asid.?);
+                c.dropLinks(.{ !one_asid, upper or c.link_low });
+            },
+        }
         c.counters.tlbi +%= 1;
     }
 
@@ -656,8 +670,22 @@ pub const BlockCache = struct {
     /// Makes EL0's links valid for ASID `asid` (the dispatcher calls this before it enters a
     /// region: only the engine changes the ASID).
     pub fn setLinkAsid(c: *BlockCache, asid: u16) void {
-        c.links.keys[0] = @as(u64, c.link_epochs[0]) << 32 | @as(u64, asid) << 16;
+        c.links.keys[0] = c.key0(asid);
     }
+
+    /// EL0's key for ASID `asid`.
+    fn key0(c: *const BlockCache, asid: u16) u64 {
+        const epoch = c.link_epochs[0] + c.link_asid_epochs[@as(u8, @truncate(asid))];
+        return @as(u64, epoch) << 32 | @as(u64, asid) << 16;
+    }
+
+    /// The ASID EL0's links are valid for now.
+    fn linkAsid(c: *const BlockCache) u16 {
+        return @truncate(c.links.keys[0] >> 16);
+    }
+
+    /// Below this, epochs and the sum of two stay below 2^32 (and above 0).
+    const max_link_epoch = 1 << 31;
 
     /// Records that JIT code continues at `va` in context `ctx` by entering region `region` at
     /// its block `entry` (block `e`), `delta` from its frame with the pages in `mask` mapped
@@ -667,6 +695,7 @@ pub const BlockCache = struct {
         const el = ctx & 1;
         if (el == 1 and !global) return;
         if (el == 1 and va >> 55 & 1 == 0) c.link_low = true;
+        if (el == 0 and global and va >> 55 & 1 == 0) c.link_global0 = true;
         c.links.table[linkSlot(va, ctx)] = .{
             .va = va,
             .tag = c.links.keys[el] | ctx,
@@ -687,19 +716,36 @@ pub const BlockCache = struct {
 
     /// Invalidates the links of EL0 and/or EL1.
     fn dropLinks(c: *BlockCache, els: [2]bool) void {
-        for (els, &c.link_epochs, &c.links.keys) |drop, *epoch, *key| {
-            if (!drop) continue;
-            epoch.* +%= 1;
-            key.* = @as(u64, epoch.*) << 32 | (key.* & 0xffff_ffff);
+        if (els[0]) {
+            c.link_epochs[0] += 1;
+            c.link_global0 = false;
         }
-        if (els[1]) c.link_low = false;
-        if (c.link_epochs[0] != 0 and c.link_epochs[1] != 0) return;
-        // Old tags could match again.
+        if (els[1]) {
+            c.link_epochs[1] += 1;
+            c.link_low = false;
+        }
+        // Old keys could come round again.
+        if (c.link_epochs[0] == max_link_epoch or c.link_epochs[1] == max_link_epoch) c.resetLinks();
+        c.links.keys[1] = @as(u64, c.link_epochs[1]) << 32;
+        c.setLinkAsid(c.linkAsid());
+    }
+
+    /// Invalidates EL0's links of ASID `asid` (and of those that share its low 8 bits).
+    fn dropAsidLinks(c: *BlockCache, asid: u16) void {
+        const epoch = &c.link_asid_epochs[@as(u8, @truncate(asid))];
+        epoch.* += 1;
+        if (epoch.* == max_link_epoch) c.resetLinks();
+        c.setLinkAsid(c.linkAsid());
+    }
+
+    /// No links, and the epochs from the start (keys need setting after).
+    fn resetLinks(c: *BlockCache) void {
         @memset(&c.links.table, .{});
-        for (&c.link_epochs, &c.links.keys) |*epoch, *key| {
-            if (epoch.* == 0) epoch.* = 1;
-            key.* = @as(u64, epoch.*) << 32 | (key.* & 0xffff_ffff);
-        }
+        c.link_epochs = @splat(1);
+        c.link_asid_epochs = @splat(0);
+        c.links.keys[1] = 1 << 32;
+        c.link_low = false;
+        c.link_global0 = false;
     }
 
     fn filterSlot(ppage: u64) usize {
@@ -989,6 +1035,32 @@ test "links: by VA and context under the key of their EL; what drops them" {
     c.flushJumps(.{ .va = .{ .va = 0xffff_0000_4010_0000, .asid = null } });
     try std.testing.expectEqual(null, c.findLink(user_va, 0));
     try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    fillUser(c, user);
+    c.flushJumps(.{ .va = .{ .va = user_va, .asid = null } });
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+
+    // Another ASID's (by its low 8 bits) leaves them, also when it runs later; then its own go.
+    fillUser(c, user);
+    c.flushJumps(.{ .asid = 2 });
+    c.flushJumps(.{ .va = .{ .va = user_va, .asid = 3 } });
+    try std.testing.expect(c.findLink(user_va, 0) != null);
+    c.setLinkAsid(2);
+    c.setLinkAsid(1);
+    try std.testing.expect(c.findLink(user_va, 0) != null);
+    c.setLinkAsid(2);
+    c.flushJumps(.{ .asid = 0x101 });
+    c.setLinkAsid(1);
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    // Unless EL0 has links of global translations in the lower half: TLBI by VA reaches them.
+    c.setLinkAsid(1);
+    c.fillLink(0x50_0000, 0, true, user, 3, 1, 0, 1);
+    fillUser(c, user);
+    c.flushJumps(.{ .asid = 2 });
+    try std.testing.expect(c.findLink(0x50_0000, 0) != null);
+    c.flushJumps(.{ .va = .{ .va = user_va, .asid = 2 } });
+    try std.testing.expectEqual(null, c.findLink(0x50_0000, 0));
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expect(!c.link_global0);
 
     // Once EL1 has a link to a lower half VA (an identity mapping), a TLBI of a user VA drops
     // EL1's links too, until they are dropped.
@@ -1017,14 +1089,23 @@ test "links: by VA and context under the key of their EL; what drops them" {
     c.evict();
     try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
 
-    // A link from an epoch that comes round again (after 2^32 drops) doesn't match then.
+    // A link from an epoch that could come round again (after 2^31 drops) doesn't match then.
     c.reset();
     const k = addBlock(c, 0x4012_3000, 1);
     fillKernel(c, k);
-    c.link_epochs[1] = std.math.maxInt(u32);
+    c.link_epochs[1] = BlockCache.max_link_epoch - 1;
     c.dropLinks(.{ false, true });
     try std.testing.expectEqual(1, c.link_epochs[1]);
     try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
     fillKernel(c, k);
     try std.testing.expect(c.findLink(kernel_va, 1) != null);
+    const u = addBlock(c, 0x4100_0000, 0);
+    fillUser(c, u);
+    c.link_asid_epochs[1] = BlockCache.max_link_epoch - 1;
+    c.flushJumps(.{ .asid = 1 });
+    try std.testing.expectEqual(0, c.link_asid_epochs[1]);
+    try std.testing.expectEqual(null, c.findLink(user_va, 0));
+    try std.testing.expectEqual(null, c.findLink(kernel_va, 1));
+    fillUser(c, u);
+    try std.testing.expect(c.findLink(user_va, 0) != null);
 }

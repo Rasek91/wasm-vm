@@ -14,7 +14,8 @@ const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'seg
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
-  'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links']; // main.zig vm_stat
+  'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links', 'tlbiBroadcasts', 'tlbiWaited',
+  'tlbiSkipped']; // main.zig vm_stat
 const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'framesOut', 'bytesIn', 'bytesOut', 'dropped',
   'tcpOpened', 'udpOpened', 'up', 'down', 'held', 'icmp', 'icmpOpened', 'extensions']; // main.zig vm_net_stat
 const WISP_STATES = ['none', 'handshake', 'ready'];
