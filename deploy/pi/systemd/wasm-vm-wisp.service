@@ -13,7 +13,8 @@ StartLimitIntervalSec=0
 [Service]
 EnvironmentFile=/etc/wasm-vm-wisp/wisp.env
 LoadCredential=token:/etc/wasm-vm-wisp/token
-ExecStart=/usr/local/lib/wasm-vm-wisp/wasm-vm wisp --token-file %d/token --addr ${WISP_ADDR} --port ${WISP_PORT} $WISP_ARGS
+# (wasm-vm-wisp-start adds a --deny for each network this machine is on: the LAN's IPv6 prefix.)
+ExecStart=/usr/local/sbin/wasm-vm-wisp-start /usr/local/lib/wasm-vm-wisp/wasm-vm wisp --token-file %d/token --addr ${WISP_ADDR} --port ${WISP_PORT} $WISP_ARGS
 Restart=always
 RestartSec=5
 

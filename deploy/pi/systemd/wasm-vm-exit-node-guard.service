@@ -5,7 +5,7 @@ Description=Tailscale exit node: no forwarding into the local network
 DefaultDependencies=no
 Before=network-pre.target tailscaled.service
 Wants=network-pre.target
-After=local-fs.target
+After=local-fs.target systemd-sysctl.service
 
 [Service]
 Type=oneshot

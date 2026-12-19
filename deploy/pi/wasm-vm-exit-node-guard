@@ -3,9 +3,11 @@
 # the local network. Tailscale forwards whatever its exit node clients send; without this a client
 # (the page's Tailscale backend, or anyone in the tailnet allowed to use the exit node) could reach
 # the router and the other hosts of the LAN through it. Packets from tailscale0 that leave by
-# another interface to a private, link-local or CGNAT address are dropped (in the mangle table's
-# FORWARD chain, which Tailscale's own rules in the filter table can't accept first). The internet
-# and the tailnet itself are unaffected.
+# another interface to a private, link-local or CGNAT address, or to a network this machine is on
+# (wasm-vm-local-nets: the LAN's IPv6 prefix is public), are dropped (in the mangle table's FORWARD
+# chain, which Tailscale's own rules in the filter table can't accept first). The internet and the
+# tailnet itself are unaffected. `add` again replaces the rules (the health check does, when the
+# networks change).
 set -eu
 chain=WASM-VM-EXIT-LAN
 v4="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4"
@@ -23,7 +25,19 @@ rules() { # rules <iptables|ip6tables> <add|remove> <prefixes>
     $t -w -t mangle -X $chain 2>/dev/null || true
   fi
 }
+local=$(/usr/local/sbin/wasm-vm-local-nets --no-tailscale 2>/dev/null || true)
+v4="$v4 $(printf '%s\n' "$local" | grep -v : || true)"
+v6="$v6 $(printf '%s\n' "$local" | grep : || true)"
+# The interfaces stay IPv6 hosts, so they keep taking router advertisements (see
+# /etc/sysctl.d/99-wasm-vm-exit-node.conf): all.forwarding alone decides about forwarding.
+hosts() {
+  for f in /proc/sys/net/ipv6/conf/*/forwarding; do
+    i=${f#/proc/sys/net/ipv6/conf/}; i=${i%/forwarding}
+    case $i in all|default|lo|tailscale0) ;; *) echo 0 > "$f" ;; esac
+  done
+}
 case ${1:-} in
-  add|remove) rules iptables "$1" "$v4"; rules ip6tables "$1" "$v6" ;;
+  add) hosts; rules iptables add "$v4"; rules ip6tables add "$v6" ;;
+  remove) rules iptables remove "$v4"; rules ip6tables remove "$v6" ;;
   *) echo "usage: $0 add|remove" >&2; exit 2 ;;
 esac

@@ -19,7 +19,8 @@
 #     registry's HTTP API, no container engine; every download checked against its digest);
 #   - /etc/wasm-vm-wisp/token: a new random token (root only, never printed), unless there is one;
 #   - /etc/wasm-vm-wisp/wisp.env: the server's options (WISP_ARGS) and image (WISP_IMAGE);
-#   - wasm-vm-wisp.service (hardened, an unprivileged user of its own, Restart=always),
+#   - wasm-vm-wisp.service (hardened, an unprivileged user of its own, Restart=always, with a
+#     --deny for each network the machine is on: wasm-vm-wisp-start, wasm-vm-local-nets),
 #     wasm-vm-wisp-health.timer (every minute: /healthz, a restart if it doesn't answer) and
 #     wasm-vm-wisp-update.timer (daily: a newer image for WISP_IMAGE, rolled back if it fails);
 #   - with Tailscale logged in: IP forwarding, wasm-vm-exit-node-guard.service (no forwarding
@@ -69,7 +70,8 @@ fi
 
 step "the programs and units"
 install -d -m 755 /usr/local/sbin /usr/local/lib/wasm-vm-wisp /var/lib/wasm-vm-wisp /etc/wasm-vm-wisp
-install -m 755 "$here/wasm-vm-wisp-update" "$here/wasm-vm-wisp-healthcheck" "$here/wasm-vm-exit-node-guard" /usr/local/sbin/
+install -m 755 "$here/wasm-vm-wisp-update" "$here/wasm-vm-wisp-healthcheck" "$here/wasm-vm-wisp-start" \
+  "$here/wasm-vm-local-nets" "$here/wasm-vm-exit-node-guard" /usr/local/sbin/
 install -m 644 "$here"/systemd/*.service "$here"/systemd/*.timer /etc/systemd/system/
 
 step "the token"
@@ -101,7 +103,9 @@ WISP_PORT=$port
 # The pages that may use it (--origin, exact: scheme, host and port), a few browsers at once
 # (--max-conns), each up to 8 MiB/s each way (--rate). No SMTP. Web, DNS and ssh only: the
 # port rules with --allow-only allow those ports and no others, to any public address (private,
-# loopback, link-local and CGNAT addresses stay refused, so the guests can't reach the LAN).
+# loopback, link-local and CGNAT addresses stay refused, and the service adds a --deny for each
+# network this machine is on, the LAN's public IPv6 prefix too: the guests can't reach the LAN).
+# Keep WISP_ADDR an IPv4 address: 0.0.0.0 doesn't listen on the machine's public IPv6 address.
 # \`wasm-vm wisp\` lists the options.
 WISP_ARGS="${args}--max-conns 16 --max-streams 128 --rate 8M --deny port:25 --allow port:22 --allow port:53 --allow port:80 --allow port:443 --allow-only"
 CONF
@@ -128,7 +132,7 @@ systemctl restart wasm-vm-wisp.service
 systemctl start "${timers[@]}"
 ok=0
 for _ in $(seq 30); do
-  if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$port/healthz"; then ok=1; break; fi
+  if curl -fs -o /dev/null --max-time 3 "http://127.0.0.1:$port/healthz"; then ok=1; break; fi
   sleep 1
 done
 if [ "$ok" = 1 ]; then
@@ -149,9 +153,13 @@ elif ! tailscale status >/dev/null 2>&1; then
   echo "not logged in: sudo tailscale up, and run this again"
 else
   cat > /etc/sysctl.d/99-wasm-vm-exit-node.conf <<'CONF'
-# A Tailscale exit node forwards its clients' traffic (deploy/pi/setup.sh).
+# A Tailscale exit node forwards its clients' traffic (deploy/pi/setup.sh). Whether IPv6 is
+# forwarded is all.forwarding's call; the interfaces themselves stay hosts (forwarding 0), or the
+# kernel and dhcpcd would ignore the router's advertisements on them and the machine would lose
+# its own IPv6 route (wasm-vm-exit-node-guard sets the ones already up back to 0 at boot).
 net.ipv4.ip_forward = 1
 net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.default.forwarding = 0
 CONF
   sysctl -q -p /etc/sysctl.d/99-wasm-vm-exit-node.conf
   systemctl enable --quiet --now wasm-vm-exit-node-guard.service
