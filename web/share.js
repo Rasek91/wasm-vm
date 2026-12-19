@@ -12,8 +12,11 @@
 //                                   boots with it at once if the browser still allows it, else it
 //                                   offers it again (a click to allow it) next to the picker; :new
 //                                   shows only the picker
+//   #share=off                      no shared directory
 // - tag: the mount tag (default share).
-// Without #share= the guest has no shared directory.
+// Without #share= a page booting a Linux kernel shares the OPFS directory share (main.js: not in
+// check mode, and resuming a snapshot only if it had it); the demo images mount it at /root/share
+// (build/demo-image.sh) and the page puts files into it and downloads them (sharefiles.js).
 //
 // vCPU 0's worker (ShareHost): after every slice it asks the engine for the next operation on the
 // directory (vm_p9_next: the server answers what it can itself) and carries it out. Operations on
@@ -43,17 +46,18 @@ const CALL_ATTRS = 128;
 const ATTR = 80;
 const CALL_SIZE = CALL_ATTRS + 16 * ATTR;
 
-// The page's shared directory from its URL fragment, or null without #share=.
-export function shareOptions(hash) {
+// The page's shared directory from its URL fragment, or null with #share=off. Without #share=:
+// `fallback`'s (a #share= value), or null without one.
+export function shareOptions(hash, fallback = null) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
-  const share = params.get('share');
-  if (share === null) return null;
+  const share = params.get('share') ?? fallback;
+  if (share === null || share === 'off') return null;
   const tag = params.get('tag') ?? DEFAULT_TAG;
   const bytes = new TextEncoder().encode(tag).length;
   if (bytes < 1 || bytes > 64) throw new Error(`&tag= must be 1 to 64 bytes, not ${JSON.stringify(tag)}`);
   if (share === 'pick' || share === 'pick:new') return { kind: 'pick', tag, name: 'a picked folder', fresh: share === 'pick:new' };
   const m = /^opfs(?::(.*))?$/.exec(share);
-  if (!m) throw new Error(`#share= must be opfs, opfs:<dir>, pick or pick:new, not ${share}`);
+  if (!m) throw new Error(`#share= must be opfs, opfs:<dir>, pick, pick:new or off, not ${share}`);
   const dir = (m[1] ?? DEFAULT_DIR).replace(/^\/+|\/+$/g, '');
   return { kind: 'opfs', dir, tag, name: `opfs:${dir}` };
 }

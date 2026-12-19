@@ -88,13 +88,15 @@
 //                    (Tailscale's client in tailnet.wasm, loaded only then), the guest reaches its
 //                    machines, and the internet through the exit node if one is picked (also in the
 //                    bar). Without authkey the bar shows Tailscale's login link. See tailnet.js.
-//   #share=opfs[:<dir>]|pick[:new]&tag=<tag>
+//   #share=opfs[:<dir>]|pick[:new]|off&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
 //                    page's button (remembered: the next time it's used again, or offered again if the
 //                    browser asks for permission; pick:new picks another), see share.js. Modes,
 //                    owners, times and symbolic links are kept in the directory's .wasm-vm-meta.json
-//                    (sharemeta.js). Without it the guest has no shared directory.
+//                    (sharemeta.js). Without it a Linux guest (not check mode's) shares the OPFS
+//                    directory share; off: no shared directory. "Files" and files dropped on the page
+//                    add files to it and download its files (sharefiles.js).
 //   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>:<token>
 //                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
 //                    layers made into the disk `wasm-vm image --oci` would make, booted on the kernel
@@ -192,6 +194,8 @@ import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { pickFolder, shareOptions } from './share.js';
+import { ShareFiles, filesPanel } from './sharefiles.js';
+import { opfsDirectory } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
@@ -779,13 +783,20 @@ async function main() {
   };
   const importAndResume = (blob, name) =>
     importFile(blob, name).then((m) => leaveFor(resumeHere(m.id)), (e) => status(`import: ${e.message}`, true));
+  // Files dropped on the page go into the shared directory (sharefiles.js), but for one snapshot
+  // export (.snapshot), imported, or one input log, replayed; without a shared directory one file
+  // is either.
+  let shareFiles = null;
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => {
     e.preventDefault();
-    const file = e.dataTransfer?.files?.[0];
+    const dropped = [...(e.dataTransfer?.files ?? [])];
+    const file = dropped.length === 1 ? dropped[0] : null;
+    const log = file && (shareFiles ? /^wasm-vm-input-log.*\.json$/i : /\.json$/i).test(file.name);
     // (An input log goes where "Replay log" takes it.)
-    if (file && /\.json$/i.test(file.name)) replayFile(file);
-    else if (file) importAndResume(file, file.name);
+    if (log) replayFile(file);
+    else if (file && (!shareFiles || /\.snapshot$/i.test(file.name))) importAndResume(file, file.name);
+    else if (shareFiles && dropped.length > 0) shareFiles.add(dropped);
   });
   const picker = document.getElementById('import-file');
   document.getElementById('import').onclick = () => picker.click();
@@ -912,12 +923,37 @@ async function main() {
       },
     });
   }
-  const share = shareOptions(location.hash);
+  // Without #share= a Linux guest gets the OPFS directory share (not in check mode; resuming a
+  // snapshot, only if it had a shared directory, an OPFS one by its name), if the browser has OPFS.
+  let shareFallback = null;
+  if (!bare && !check) {
+    const had = snapshot ? snapshot.devices?.share ?? null : 'opfs';
+    shareFallback = had === null ? null : had.startsWith('opfs') ? had : 'pick';
+  }
+  let share = shareOptions(location.hash, shareFallback);
+  if (share?.kind === 'opfs' && !new URLSearchParams(location.hash.slice(1)).has('share')) {
+    try {
+      await opfsDirectory(share.dir);
+    } catch (e) {
+      console.warn(`share: no shared directory (OPFS: ${e?.message ?? e})`);
+      share = null;
+    }
+  }
   if (share?.kind === 'pick') {
     const picked = await pickFolder(document.getElementById('pick'), document.getElementById('pick-again'), { fresh: share.fresh, status });
     share.handle = picked.handle;
     share.name = picked.remembered ? `${picked.handle.name} (remembered; #share=pick:new picks another)` : picked.handle.name;
   }
+  // "Files": the shared directory's files, to add and download (check mode: download only).
+  shareFiles = share && new ShareFiles(share, { status, readOnly: check });
+  const noShare = bare ? 'no shared folder: a bare program has none' :
+    check ? 'no shared folder: check mode has one only with #share= in the URL' :
+    snapshot && shareFallback === null ? `no shared folder: snapshot ${snapshot.id} was taken without one` :
+    shareFallback === null || new URLSearchParams(location.hash.slice(1)).get('share') === 'off' ? 'no shared folder (#share=off)' :
+    'no shared folder: this browser keeps no files for the page (OPFS)';
+  const files = filesPanel(document.getElementById('files'), document.getElementById('files-pick'), shareFiles, noShare);
+  document.getElementById('files-button').onclick = files.toggle;
+  window.vmShare = shareFiles; // (tests)
   const { pages, enginePages, windowPages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null,
     kinds.gl, kinds.venus);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);

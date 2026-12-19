@@ -52,10 +52,12 @@
     /* Stays while the page runs: this tab's disk writes are in memory only (main.js) */
     #badge { flex: none; font: bold 11px sans-serif; color: #fff; background: #b35900; padding: 2px 6px; border-radius: 3px;
       white-space: nowrap; cursor: help; }
-    #snapshots, #storage { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
+    #snapshots, #storage, #files { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
       color: #ddd; background: #333; border: 1px solid #555; }
-    #snapshots table, #storage table { border-collapse: collapse; }
-    #snapshots td, #storage td { padding: 2px 6px; white-space: nowrap; }
+    #snapshots table, #storage table, #files table { border-collapse: collapse; }
+    #snapshots td, #storage td, #files td { padding: 2px 6px; white-space: nowrap; }
+    #files td:first-child { white-space: normal; overflow-wrap: anywhere; }
+    #files .tools { margin: 4px 0; }
     /* The extra keys a phone's keyboard lacks, on touch screens only */
     #keys { display: none; gap: 3px; padding: 3px; background: #181818; }
     #keys button { flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 2px; font: 13px sans-serif; color: #eee;
@@ -80,8 +82,9 @@
         background: #333; border: 1px solid #555; }
       #bar.open #actions { display: flex; }
       #bar #actions button { font: 15px sans-serif; padding: 8px 14px; text-align: left; }
-      #snapshots, #storage { position: fixed; top: calc(var(--bar-h, 32px) + 4px); bottom: auto; left: 4px; right: 4px; max-height: 60vh; }
+      #snapshots, #storage, #files { position: fixed; top: calc(var(--bar-h, 32px) + 4px); bottom: auto; left: 4px; right: 4px; max-height: 60vh; }
       #display:not([hidden]) ~ #terminal { height: 30%; }
+      #files button { font-size: 14px; padding: 6px 10px; }
     }
     #auth { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px;
       padding: 12px; font: 13px sans-serif; color: #ddd; background: #333; border: 1px solid #555; }
@@ -141,6 +144,7 @@
     <div id="actions">
     <button id="settings-button" title="The image, RAM, CPUs, display, GPU, network and shared folder: the page starts again with them">Settings</button>
     <button id="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
+    <button id="files-button" title="The shared folder (/root/share in the demo): add files to it from this device (or drop them on the page), download its files">Files</button>
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
     <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
     <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
@@ -154,6 +158,8 @@
   </div>
   <div id="snapshots" hidden></div>
   <div id="storage" hidden></div>
+  <div id="files" hidden></div>
+  <input id="files-pick" type="file" multiple hidden>
   <form id="auth" hidden>
     <div id="auth-what"></div>
     <input id="auth-user" autocomplete="username" placeholder="user name" spellcheck="false">
@@ -203,8 +209,8 @@
         <label>Host name <input name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></label>
       </fieldset>
       <label>Shared folder <select name="share">
+        <option value="opfs">In the browser's storage (OPFS; /root/share in the demo)</option>
         <option value="none">None</option>
-        <option value="opfs">In the browser's storage (OPFS)</option>
         <option value="pick">A folder on this device</option>
       </select></label>
       <fieldset id="settings-opfs" hidden>
