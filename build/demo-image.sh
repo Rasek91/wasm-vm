@@ -11,6 +11,10 @@
 # glmark2 is only in edge/testing, so it comes from there, as `glmark2@testing` (a tagged
 # repository in /etc/apk/repositories), and is left out, with a warning, if edge has moved on to
 # libraries v3.25 doesn't have. Its work dir defaults to .../wasm-vm/desktop.
+# The disk: a 2 GiB filesystem (the desktop's: 4 GiB), room for `apk add build-base python3 git`
+# (the desktop's: for Firefox); DISK_MIB=<MiB> sets another size. Its free space costs nothing to
+# download (all-zero chunks aren't stored, the free inodes are zeros too) nor to keep (the page's
+# overlay holds only the chunks the guest writes).
 # Everything comes from the Alpine mirror over HTTPS (ALPINE_MIRROR, default dl-cdn): the
 # minirootfs release (checked against its .sha256) and the latest packages of the branch, resolved
 # with their dependencies from its APKINDEX (main; the desktop: main, then community, then
@@ -50,6 +54,7 @@ case $DEMO in
     REPOS="main=$BRANCH/main"
     OPTIONAL=
     RAM=
+    DISK=2048
     ;;
   desktop)
     # To move to a newer stable branch: BRANCH and MINIROOTFS here (and if glmark2 reaches the
@@ -62,9 +67,11 @@ case $DEMO in
       mesa-gbm mesa-gl mesa-utils kmscube"
     OPTIONAL="glmark2@testing"
     RAM=1024
+    DISK=4096
     ;;
   *) echo "DEMO=$DEMO: alpine (the default) or desktop" >&2; exit 2 ;;
 esac
+DISK=${DISK_MIB:-$DISK}
 WORK=$(realpath -m "${2:-${XDG_CACHE_HOME:-$HOME/.cache}/wasm-vm/$([ "$DEMO" = alpine ] && echo demo || echo "$DEMO")}")
 B=$MIRROR/$BRANCH
 umask 022
@@ -414,7 +421,7 @@ fi
 find "$R" -newermt "@$EPOCH" -print0 | xargs -0r touch -h -d "@$EPOCH"
 
 rm -rf "$OUT"
-"$WASM_VM" image --rootfs "$R" --kernel "$R/boot/vmlinuz-virt" --modules "$R/lib/modules/$KVER" --out "$OUT" ${RAM:+--ram "$RAM"}
+"$WASM_VM" image --rootfs "$R" --kernel "$R/boot/vmlinuz-virt" --modules "$R/lib/modules/$KVER" --out "$OUT" --size "$DISK" ${RAM:+--ram "$RAM"}
 {
   if [ "$DEMO" = alpine ]; then
     echo "The demo image of wasm-vm (build/demo-image.sh): Alpine Linux $BRANCH for aarch64, kernel $KVER,"
