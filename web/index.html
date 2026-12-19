@@ -142,7 +142,7 @@
     <button id="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
     <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
     <div id="actions">
-    <button id="settings-button" title="The image, RAM, CPUs, display, GPU, network and shared folder: the page starts again with them">Settings</button>
+    <button id="settings-button" title="The image, RAM, CPUs, display, GPU, keyboard layout, network and shared folder: the page starts again with them">Settings</button>
     <button id="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
     <button id="files-button" title="The shared folder (/root/share in the demo): add files to it from this device (or drop them on the page), download its files">Files</button>
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
@@ -190,6 +190,7 @@
         <option value="venus">Vulkan (venus; WebGPU)</option>
         <option value="virgl,venus">OpenGL and Vulkan</option>
       </select></label>
+      <label>Keyboard <select name="kbd" title="The guest's keyboard layout on the display (the console and Weston)"></select></label>
       <label>Network <select name="net">
         <option value="none">None</option>
         <option value="fetch">Web only, no server (HTTP and HTTPS)</option>

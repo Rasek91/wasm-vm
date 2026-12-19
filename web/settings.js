@@ -1,6 +1,6 @@
-// The "Settings" panel: the image, RAM, vCPUs, display, GPU, network and shared directory, as a
-// form that builds the page's own URL options (main.js's list: ?image=, ?ram=, ?smp=, #display=,
-// &gpu=, #net=, #wisp=, #share=) and goes to that URL. The URL stays the configuration: it can
+// The "Settings" panel: the image, RAM, vCPUs, display, GPU, keyboard layout, network and shared
+// directory, as a form that builds the page's own URL options (main.js's list: ?image=, ?ram=,
+// ?smp=, #display=, &gpu=, &kbd=, #net=, #wisp=, #share=) and goes to that URL. The URL stays the configuration: it can
 // be bookmarked or shared, and options in it win.
 //
 // Remembered (localStorage, this browser only): the settings last applied, per image, and the Wisp
@@ -11,6 +11,7 @@
 // tailnet.js reads when the URL has no &authkey=.
 
 import { defaultRam } from './device.js';
+import { LAYOUT_NAMES, validKbd } from './keymap.js';
 
 const STORE = 'wasm-vm-settings';
 export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
@@ -26,7 +27,7 @@ const PHONE_RAM = 1024;
 const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['image', 'ram', 'smp'];
-const HASH_KEYS = ['display', 'scale', 'gpu', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
+const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // One-shot search options: not carried into another configuration.
@@ -72,6 +73,7 @@ export function settingsOf(url) {
     display: hash.has('display') ? hash.get('display') || '1' : '',
     scale: hash.get('scale') ?? '',
     gpu: hash.get('gpu') ?? '2d',
+    kbd: hash.get('kbd') ?? '',
     net,
     wisp: hash.get('wisp') ?? '',
     token: hash.get('token') ?? '',
@@ -89,6 +91,7 @@ export function settingsOf(url) {
 export function problem(s) {
   if (s.ram !== '' && !(/^\d+$/.test(s.ram) && Number(s.ram) >= 16 && Number(s.ram) <= MAX_RAM)) return `RAM must be 16 to ${MAX_RAM} MiB`;
   if (s.smp !== '' && !(/^\d+$/.test(s.smp) && Number(s.smp) >= 1 && Number(s.smp) <= MAX_CPUS)) return `CPUs must be 1 to ${MAX_CPUS}`;
+  if (s.kbd && !validKbd(s.kbd)) return 'the keyboard layout: an xkb layout name (us, de, hu, de-nodeadkeys, ...)';
   if (s.image !== '' && /^\s|\s$/.test(s.image)) return 'the image URL has spaces around it';
   if (s.net === 'wisp' && !/^wss?:\/\/[^\s/]+/.test(s.wisp)) return 'the Wisp server needs a ws:// or wss:// URL';
   if (s.net === 'fetch' && s.proxy && !/^https?:\/\/\S+$/.test(s.proxy)) return 'the CORS proxy must be an http:// or https:// URL';
@@ -118,6 +121,7 @@ export function settingsUrl(s, from = location) {
     hash.set('display', s.display);
     if (s.display === 'auto' && s.scale) hash.set('scale', s.scale);
     if (s.gpu && s.gpu !== '2d') hash.set('gpu', s.gpu);
+    if (s.kbd) hash.set('kbd', s.kbd);
   } else {
     hash.delete('render');
   }
@@ -165,8 +169,8 @@ export function applyRemembered() {
 function remember(s) {
   const stored = load();
   stored.images ??= {};
-  const { ram, smp, display, scale, gpu, net, share, shareDir } = s;
-  stored.images[s.image] = { ram, smp, display, scale, gpu, net, share, shareDir };
+  const { ram, smp, display, scale, gpu, kbd, net, share, shareDir } = s;
+  stored.images[s.image] = { ram, smp, display, scale, gpu, kbd, net, share, shareDir };
   if (s.net === 'wisp') stored.wisp = { url: s.wisp, token: s.token };
   if (s.net === 'fetch') stored.proxy = s.proxy;
   if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
@@ -213,6 +217,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     display: $('display').value,
     scale: $('scale').value,
     gpu: $('gpu').value,
+    kbd: $('kbd').value,
     net: $('net').value,
     wisp: $('wisp').value.trim(),
     token: $('token').value.trim(),
@@ -238,6 +243,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const s = read();
     dialog.querySelector('#settings-image-url').hidden = $('image').value !== 'other';
     $('gpu').disabled = !s.display;
+    $('kbd').disabled = !s.display;
     dialog.querySelector('#settings-scale').hidden = s.display !== 'auto';
     for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs']]) {
       dialog.querySelector(`#settings-${name}`).hidden = !on;
@@ -281,6 +287,10 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     $('display').value = s.display;
     $('scale').value = ['1', '2', '3', '4'].includes(s.scale) ? s.scale : '';
     $('gpu').value = ['2d', 'virgl', 'venus', 'virgl,venus'].includes(s.gpu) ? s.gpu : s.gpu === 'venus,virgl' ? 'virgl,venus' : '2d';
+    const kbdItems = [['', 'Automatic (this computer\'s, else US)'], ...Object.entries(LAYOUT_NAMES).map(([k, name]) => [k, `${name} (${k})`])];
+    if (s.kbd && !LAYOUT_NAMES[s.kbd]) kbdItems.push([s.kbd, s.kbd]);
+    fill($('kbd'), kbdItems);
+    $('kbd').value = s.kbd;
     $('net').value = s.net;
     $('wisp').value = s.wisp;
     $('token').value = s.token;
