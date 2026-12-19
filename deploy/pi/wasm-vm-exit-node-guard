@@ -1,0 +1,29 @@
+#!/bin/sh
+# wasm-vm-exit-node-guard add|remove: keeps the tailnet's traffic through this exit node out of
+# the local network. Tailscale forwards whatever its exit node clients send; without this a client
+# (the page's Tailscale backend, or anyone in the tailnet allowed to use the exit node) could reach
+# the router and the other hosts of the LAN through it. Packets from tailscale0 that leave by
+# another interface to a private, link-local or CGNAT address are dropped (in the mangle table's
+# FORWARD chain, which Tailscale's own rules in the filter table can't accept first). The internet
+# and the tailnet itself are unaffected.
+set -eu
+chain=WASM-VM-EXIT-LAN
+v4="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4"
+v6="fc00::/7 fe80::/10 ff00::/8"
+rules() { # rules <iptables|ip6tables> <add|remove> <prefixes>
+  t=$1 action=$2 prefixes=$3
+  if [ "$action" = add ]; then
+    $t -w -t mangle -N $chain 2>/dev/null || $t -w -t mangle -F $chain
+    for p in $prefixes; do $t -w -t mangle -A $chain -d "$p" -j DROP; done
+    $t -w -t mangle -C FORWARD -i tailscale0 ! -o tailscale0 -j $chain 2>/dev/null ||
+      $t -w -t mangle -I FORWARD 1 -i tailscale0 ! -o tailscale0 -j $chain
+  else
+    while $t -w -t mangle -D FORWARD -i tailscale0 ! -o tailscale0 -j $chain 2>/dev/null; do :; done
+    $t -w -t mangle -F $chain 2>/dev/null || true
+    $t -w -t mangle -X $chain 2>/dev/null || true
+  fi
+}
+case ${1:-} in
+  add|remove) rules iptables "$1" "$v4"; rules ip6tables "$1" "$v6" ;;
+  *) echo "usage: $0 add|remove" >&2; exit 2 ;;
+esac

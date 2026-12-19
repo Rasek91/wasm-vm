@@ -1,0 +1,8 @@
+[Unit]
+Description=wasm-vm Wisp server update from its image (WISP_IMAGE)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wasm-vm-wisp-update

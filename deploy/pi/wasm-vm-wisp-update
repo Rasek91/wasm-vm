@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""wasm-vm-wisp-update: installs `wasm-vm` (the Wisp server) from its container image.
+
+The image is ghcr.io/rasek91/wasm-vm/wisp (WISP_IMAGE in /etc/wasm-vm-wisp/wisp.env): a static
+binary alone on an empty image. This takes the binary out of the image for this machine's
+platform, with nothing but the registry's HTTP API (no container engine):
+  - it resolves the tag (or takes the pinned digest, `...@sha256:<hex>`), and checks every
+    manifest and blob it downloads against its sha256 digest;
+  - it does nothing when the digest is the one installed (unless --force);
+  - it installs the binary next to the old one (kept as wasm-vm.prev), restarts the service and
+    waits for /healthz; if that fails it puts the old one back.
+What is installed is in /var/lib/wasm-vm-wisp/installed.json.
+
+  wasm-vm-wisp-update                       follow WISP_IMAGE (the timer runs this)
+  wasm-vm-wisp-update --check               only say whether there is a newer one
+  wasm-vm-wisp-update --image <ref> --save  switch to another tag or digest and keep it in wisp.env
+  wasm-vm-wisp-update --binary <file>       install a binary you built
+                                            (zig build cli -Dtarget=aarch64-linux-musl); the
+                                            timer then leaves it alone until --force or --image
+  wasm-vm-wisp-update --rollback            put wasm-vm.prev back
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONF = "/etc/wasm-vm-wisp/wisp.env"
+LIB = "/usr/local/lib/wasm-vm-wisp"
+STATE = "/var/lib/wasm-vm-wisp/installed.json"
+SERVICE = "wasm-vm-wisp.service"
+BINARY = "wasm-vm"
+MAX_DOCUMENT = 4 << 20
+MAX_BLOB = 256 << 20
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
+GZIP_LAYERS = ("application/vnd.oci.image.layer.v1.tar+gzip", "application/vnd.docker.image.rootfs.diff.tar.gzip")
+TAR_LAYERS = ("application/vnd.oci.image.layer.v1.tar",)
+
+
+def log(message):
+    print(message, flush=True)
+
+
+class Failed(Exception):
+    pass
+
+
+def read_conf():
+    values = {}
+    try:
+        with open(CONF) as f:
+            for line in f:
+                m = re.match(r"^\s*([A-Z_]+)=(.*)$", line)
+                if m:
+                    values[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def save_image(ref):
+    with open(CONF) as f:
+        lines = f.read().splitlines()
+    out, found = [], False
+    for line in lines:
+        if re.match(r"^\s*WISP_IMAGE=", line):
+            out.append(f"WISP_IMAGE={ref}")
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        out.append(f"WISP_IMAGE={ref}")
+    tmp = CONF + ".new"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONF)
+
+
+def parse_ref(ref):
+    """registry/repository:tag or registry/repository@sha256:hex -> (registry, repository, tag, digest)"""
+    if "/" not in ref:
+        raise Failed(f"{ref}: give the registry too (ghcr.io/<owner>/wasm-vm/wisp:main)")
+    registry, rest = ref.split("/", 1)
+    digest = tag = None
+    if "@" in rest:
+        rest, digest = rest.split("@", 1)
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise Failed(f"{ref}: the digest must be sha256:<64 hex digits>")
+    name, _, last = rest.rpartition("/")
+    if ":" in last:
+        last, tag = last.split(":", 1)
+    repository = f"{name}/{last}" if name else last
+    if not digest and not tag:
+        tag = "latest"
+    return registry, repository, tag, digest
+
+
+class NoAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Blobs redirect to a CDN: the registry's token stays with the registry."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+opener = urllib.request.build_opener(NoAuthOnRedirect)
+
+
+class Registry:
+    def __init__(self, registry, repository):
+        self.base = f"https://{registry}/v2/{repository}"
+        self.repository = repository
+        self.token = None
+
+    def _open(self, url, accept=None):
+        for attempt in range(2):
+            headers = {"User-Agent": "wasm-vm-wisp-update"}
+            if accept:
+                headers["Accept"] = accept
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
+            try:
+                return opener.open(urllib.request.Request(url, headers=headers), timeout=60)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0 and self.token is None:
+                    self._login(e.headers.get("WWW-Authenticate", ""))
+                    continue
+                raise Failed(f"GET {url}: HTTP {e.code}") from None
+            except (urllib.error.URLError, OSError) as e:
+                raise Failed(f"GET {url}: {e}") from None
+        raise Failed(f"GET {url}: not authorized")
+
+    def _login(self, challenge):
+        """An anonymous pull token, from the realm the registry's Bearer challenge names."""
+        params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        if not challenge.lower().startswith("bearer") or "realm" not in params:
+            raise Failed(f"the registry wants {challenge or 'a login'}: only public images")
+        query = {"service": params.get("service", ""), "scope": params.get("scope", f"repository:{self.repository}:pull")}
+        url = params["realm"] + "?" + urllib.parse.urlencode(query)
+        try:
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "wasm-vm-wisp-update"}), timeout=60) as r:
+                body = json.loads(r.read(MAX_DOCUMENT))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise Failed(f"token from {params['realm']}: {e}") from None
+        self.token = body.get("token") or body.get("access_token")
+        if not self.token:
+            raise Failed(f"token from {params['realm']}: none in the answer")
+
+    def manifest(self, reference, digest=None):
+        """The manifest or index for a tag or digest, checked against `digest` (or the
+        registry's Docker-Content-Digest for a tag): (media type, document, digest)."""
+        with self._open(f"{self.base}/manifests/{reference}", ACCEPT) as r:
+            body = r.read(MAX_DOCUMENT + 1)
+            said = r.headers.get("Docker-Content-Digest")
+            media = r.headers.get("Content-Type", "").split(";")[0].strip()
+        if len(body) > MAX_DOCUMENT:
+            raise Failed(f"manifest {reference}: too big")
+        actual = "sha256:" + hashlib.sha256(body).hexdigest()
+        want = digest or said
+        if want is None:
+            raise Failed(f"manifest {reference}: the registry sent no digest to check it against")
+        if actual != want:
+            raise Failed(f"manifest {reference}: sha256 {actual}, expected {want}")
+        document = json.loads(body)
+        return document.get("mediaType", media), document, actual
+
+    def blob(self, digest, size, path):
+        if size > MAX_BLOB:
+            raise Failed(f"blob {digest}: {size} bytes is too big")
+        h = hashlib.sha256()
+        n = 0
+        with self._open(f"{self.base}/blobs/{digest}") as r, open(path, "wb") as f:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if n > size:
+                    raise Failed(f"blob {digest}: more than its {size} bytes")
+                h.update(chunk)
+                f.write(chunk)
+        if n != size or "sha256:" + h.hexdigest() != digest:
+            raise Failed(f"blob {digest}: {n} bytes with sha256:{h.hexdigest()}, expected {size} bytes")
+
+
+def machine_platform():
+    machine = platform.machine()
+    return {"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}.get(machine, machine)
+
+
+def resolve(ref, arch):
+    """(index digest, platform manifest digest, platform manifest) for `ref` on linux/`arch`."""
+    registry, repository, tag, digest = parse_ref(ref)
+    reg = Registry(registry, repository)
+    media, document, top = reg.manifest(digest or tag, digest)
+    if media in INDEXES or "manifests" in document:
+        chosen = [m for m in document.get("manifests", [])
+                  if m.get("platform", {}).get("os") == "linux" and m.get("platform", {}).get("architecture") == arch]
+        if not chosen:
+            raise Failed(f"{ref}: no linux/{arch} image in the index")
+        _, manifest, mdigest = reg.manifest(chosen[0]["digest"], chosen[0]["digest"])
+    else:
+        manifest, mdigest = document, top
+    return reg, top, mdigest, manifest
+
+
+def extract(reg, manifest, work):
+    """The binary out of the image's layers (a later layer's file wins)."""
+    found = None
+    for i, layer in enumerate(manifest.get("layers", [])):
+        media = layer.get("mediaType", "")
+        if media not in GZIP_LAYERS + TAR_LAYERS:
+            raise Failed(f"layer {layer.get('digest')}: {media} is not a tar or tar+gzip layer")
+        path = os.path.join(work, f"layer{i}")
+        reg.blob(layer["digest"], int(layer["size"]), path)
+        stream = gzip.open(path, "rb") if media in GZIP_LAYERS else open(path, "rb")
+        with stream, tarfile.open(fileobj=stream, mode="r|") as tar:
+            for member in tar:
+                if member.name.lstrip("./") == BINARY and member.isreg():
+                    if member.size > MAX_BLOB:
+                        raise Failed(f"{BINARY}: too big")
+                    out = os.path.join(work, BINARY)
+                    with tar.extractfile(member) as src, open(out, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    found = out
+    if not found:
+        raise Failed(f"no /{BINARY} in the image")
+    return found
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def runs(path):
+    """The binary starts on this machine: `wasm-vm wisp` alone prints its usage."""
+    try:
+        r = subprocess.run([path, "wisp"], capture_output=True, timeout=20)
+    except OSError as e:
+        raise Failed(f"{path} doesn't run here: {e}") from None
+    if b"usage: wasm-vm wisp" not in r.stderr + r.stdout:
+        raise Failed(f"{path} doesn't run here: no usage text (exit {r.returncode})")
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True).returncode == 0
+
+
+def healthy(port, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as r:
+                if r.status == 200:
+                    return True
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(1)
+    return False
+
+
+def restart(port):
+    if not systemctl("is-enabled", "--quiet", SERVICE):
+        log(f"{SERVICE} is not enabled: not restarted")
+        return True
+    systemctl("restart", SERVICE)
+    return healthy(port, 30)
+
+
+def install(path, record, port, no_restart):
+    os.makedirs(LIB, mode=0o755, exist_ok=True)
+    current = os.path.join(LIB, BINARY)
+    new = current + ".new"
+    shutil.copyfile(path, new)
+    os.chmod(new, 0o755)
+    runs(new)
+    if os.path.exists(current):
+        os.replace(current, current + ".prev")
+    os.replace(new, current)
+    os.makedirs(os.path.dirname(STATE), mode=0o755, exist_ok=True)
+    previous = load_state()
+    record["installed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    record["previous"] = {k: v for k, v in previous.items() if k != "previous"} or None
+    write_state(record)
+    log(f"installed {record.get('image', record.get('source'))} ({record['binary_sha256']})")
+    if no_restart:
+        return
+    if restart(port):
+        log(f"{SERVICE}: /healthz answers")
+        return
+    log(f"{SERVICE}: no /healthz within 30 s, putting the previous binary back")
+    rollback(port)
+    raise Failed("the new binary didn't come up; rolled back")
+
+
+def rollback(port):
+    current = os.path.join(LIB, BINARY)
+    prev = current + ".prev"
+    if not os.path.exists(prev):
+        raise Failed(f"no {prev} to go back to")
+    os.replace(prev, current)
+    state = load_state()
+    if state.get("previous"):
+        write_state(dict(state["previous"], rolled_back_at=time.strftime("%Y-%m-%dT%H:%M:%S%z")))
+    log(f"rolled back to {sha256_file(current)}")
+    if not restart(port):
+        raise Failed(f"{SERVICE} doesn't come up with the previous binary either")
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def write_state(state):
+    tmp = STATE + ".new"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, STATE)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--image", help="image reference (default: WISP_IMAGE from wisp.env)")
+    p.add_argument("--save", action="store_true", help="keep --image in wisp.env")
+    p.add_argument("--platform", default=machine_platform(), help="architecture (default: this machine's)")
+    p.add_argument("--check", action="store_true", help="say whether there's a newer image, change nothing")
+    p.add_argument("--force", action="store_true", help="install even if the digest is the installed one")
+    p.add_argument("--binary", help="install this file instead of pulling")
+    p.add_argument("--no-restart", action="store_true", help="don't restart the service")
+    p.add_argument("--rollback", action="store_true", help="put the previous binary back")
+    a = p.parse_args()
+    conf = read_conf()
+    port = conf.get("WISP_PORT", "8080")
+    if os.geteuid() != 0 and not a.check:
+        raise Failed("run it as root (sudo)")
+    if a.rollback:
+        return rollback(port)
+    if a.binary:
+        return install(a.binary, {"source": os.path.abspath(a.binary), "binary_sha256": sha256_file(a.binary)}, port, a.no_restart)
+    ref = a.image or conf.get("WISP_IMAGE")
+    if not ref:
+        raise Failed(f"no image: WISP_IMAGE in {CONF}, or --image")
+    state = load_state()
+    if state.get("source") and not (a.image or a.force or a.check):
+        log(f"a binary of your own is installed ({state['source']}, {state.get('binary_sha256')}): left alone;"
+            f" --force goes back to {ref}")
+        return
+    reg, top, mdigest, manifest = resolve(ref, a.platform)
+    current = os.path.join(LIB, BINARY)
+    same = (state.get("manifest_digest") == mdigest and os.path.exists(current)
+            and sha256_file(current) == state.get("binary_sha256"))
+    if a.check:
+        log(f"{ref}: {top} (linux/{a.platform} {mdigest}); installed: {state.get('manifest_digest', 'nothing')}"
+            f" -> {'up to date' if same else 'an update is available'}")
+        return
+    if same and not a.force:
+        log(f"{ref}: up to date ({mdigest})")
+        if a.save:
+            save_image(ref)
+        return
+    with tempfile.TemporaryDirectory(prefix="wasm-vm-wisp-update.", dir="/var/tmp") as work:
+        path = extract(reg, manifest, work)
+        record = {"image": ref, "index_digest": top, "manifest_digest": mdigest, "platform": f"linux/{a.platform}",
+                  "binary_sha256": sha256_file(path)}
+        install(path, record, port, a.no_restart)
+    if a.save:
+        save_image(ref)
+        log(f"WISP_IMAGE={ref} in {CONF}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Failed as e:
+        print(f"wasm-vm-wisp-update: {e}", file=sys.stderr)
+        sys.exit(1)

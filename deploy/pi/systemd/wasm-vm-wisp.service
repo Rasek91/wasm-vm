@@ -1,0 +1,59 @@
+# wasm-vm's Wisp server (`wasm-vm wisp`): the network of the browser VM, as a hardened service.
+# Installed by deploy/pi/setup.sh; its options are in /etc/wasm-vm-wisp/wisp.env, the token in
+# /etc/wasm-vm-wisp/token (root only: systemd hands the service a copy, LoadCredential).
+[Unit]
+Description=wasm-vm Wisp server
+Documentation=https://github.com/Rasek91/wasm-vm#the-network-on-a-raspberry-pi
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/usr/local/lib/wasm-vm-wisp/wasm-vm
+# Never give up restarting.
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/wasm-vm-wisp/wisp.env
+LoadCredential=token:/etc/wasm-vm-wisp/token
+ExecStart=/usr/local/lib/wasm-vm-wisp/wasm-vm wisp --token-file %d/token --addr ${WISP_ADDR} --port ${WISP_PORT} $WISP_ARGS
+Restart=always
+RestartSec=5
+
+# An unprivileged user of its own, made up at each start; no capabilities.
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Read-only system, no home directories, its own /tmp and /dev, no kernel or cgroup knobs.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+# These work by seccomp, for the architectures systemd itself was built for: on a 32-bit
+# Raspberry Pi OS (armhf userland, 64-bit kernel) they don't cover the aarch64 binary's system
+# calls, on a 64-bit one they do.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Bounds on a 1 GB Pi; the server's own are --max-conns, --max-streams and --rate.
+MemoryMax=256M
+TasksMax=256
+LimitNOFILE=16384
+# Bytes in and out, for `systemctl status`.
+IPAccounting=yes
+
+[Install]
+WantedBy=multi-user.target

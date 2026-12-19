@@ -1,0 +1,7 @@
+[Unit]
+Description=wasm-vm Wisp server health check (/healthz)
+After=wasm-vm-wisp.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wasm-vm-wisp-healthcheck
