@@ -100,9 +100,10 @@ pub const midr = 0x000f_0570;
 const id_aa64pfr0 = 0x1100_0000_0000_0011;
 const id_aa64dfr0 = 0x0010_1006; // ARMv8 debug, no PMU, 2 BRPs, 2 WRPs, 1 context comparator
 const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
-/// AES with PMULL (2), CRC32 (1), LSE atomics (2): cpu/a64/crypto.zig, cpu/crc32.zig,
-/// cpu/atomic.zig. Linux's HWCAPs then show `aes pmull crc32 atomics`.
-pub const id_aa64isar0 = 0x0000_0000_0021_0020;
+/// AES with PMULL (2), SHA1 (1), SHA2 with SHA-512 (2), CRC32 (1), LSE atomics (2), SHA3 (1):
+/// cpu/a64/crypto.zig, cpu/crc32.zig, cpu/atomic.zig. Linux's HWCAPs then show `aes pmull sha1
+/// sha2 crc32 atomics sha3 sha512`.
+pub const id_aa64isar0 = 0x0000_0001_0021_2120;
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
 pub const ctr = 0xb444_c004;
 /// DC ZVA zeroes 64 bytes.
@@ -298,8 +299,8 @@ test enc {
     // mrs x0, id_aa64mmfr0_el1 = 0xd5380700; mrs x0, midr_el1 = 0xd5380000
     try std.testing.expectEqual(0x0f00_0025, info(encOf(0xd538_0700)).?.storage.constant);
     try std.testing.expectEqual(midr, info(encOf(0xd538_0000)).?.storage.constant);
-    // mrs x0, id_aa64isar0_el1 = 0xd5380600: AES 2, CRC32 1, Atomic 2.
-    try std.testing.expectEqual(0x0000_0000_0021_0020, info(encOf(0xd538_0600)).?.storage.constant);
+    // mrs x0, id_aa64isar0_el1 = 0xd5380600: AES 2, SHA1 1, SHA2 2, CRC32 1, Atomic 2, SHA3 1.
+    try std.testing.expectEqual(0x0000_0001_0021_2120, info(encOf(0xd538_0600)).?.storage.constant);
     // An unassigned ID register reads as zero; an unknown register doesn't exist.
     try std.testing.expectEqual(0, info(enc(3, 0, 0, 3, 7)).?.storage.constant);
     try std.testing.expectEqual(null, info(enc(3, 4, 1, 0, 0))); // SCTLR_EL2

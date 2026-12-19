@@ -9,7 +9,7 @@
 //! FPSR flags (`sweep`), so the same output in every mode also compares the JIT with the
 //! interpreter. `fastPath` checks the JIT's inline FP (and its fallbacks) against fixed values.
 //! `cryptoSweep` checks the AES instructions and 64-bit PMULL (which the JIT inlines) against
-//! their definitions.
+//! their definitions, and sums the SHA instructions.
 
 const std = @import("std");
 
@@ -1165,7 +1165,8 @@ fn fastPath() void {
 }
 
 // The Cryptographic Extension. AES and 64-bit PMULL, which the JIT inlines, against the
-// definitions (FIPS 197, the multiplications done bit by bit).
+// definitions (FIPS 197, the multiplications done bit by bit); the SHA and SHA-3 instructions
+// only go into the checksum (their known answers are in the engine's unit tests).
 
 const crypto_rounds = 64;
 
@@ -1251,6 +1252,23 @@ fn refClmul(a: u64, b: u64) u128 {
     return @as(u128, hi) << 64 | lo;
 }
 
+const crypto_insns = [_][]const u8{
+    "sha1c q0, s1, v2.4s",                 "sha1p q0, s1, v2.4s",
+    "sha1m q0, s1, v2.4s",                 "sha1su0 v0.4s, v1.4s, v2.4s",
+    "sha1h s0, s1",                        "sha1su1 v0.4s, v1.4s",
+    "sha256h q0, q1, v2.4s",               "sha256h2 q0, q1, v2.4s",
+    "sha256su0 v0.4s, v1.4s",              "sha256su1 v0.4s, v1.4s, v2.4s",
+    "sha512h q0, q1, v2.2d",               "sha512h2 q0, q1, v2.2d",
+    "sha512su0 v0.2d, v1.2d",              "sha512su1 v0.2d, v1.2d, v2.2d",
+    "eor3 v0.16b, v1.16b, v2.16b, v0.16b", "bcax v0.16b, v1.16b, v2.16b, v0.16b",
+    "rax1 v0.2d, v1.2d, v2.2d",            "xar v0.2d, v1.2d, v2.2d, #10",
+    // The same register twice.
+    "sha256h q0, q1, v0.4s",               "sha256h2 q0, q0, v2.4s",
+    "sha256su0 v0.4s, v0.4s",              "sha256su1 v0.4s, v0.4s, v0.4s",
+    "sha1c q0, s0, v0.4s",                 "sha1su1 v0.4s, v0.4s",
+    "sha1su0 v0.4s, v0.4s, v0.4s",         "sha1h s0, s0",
+};
+
 fn cryptoSweep(r: usize) u64 {
     var seed: u64 = 0x9e37_79b9_7f4a_7c15 *% (r + 1);
     var vals: [3]u128 = undefined;
@@ -1292,5 +1310,11 @@ fn cryptoSweep(r: usize) u64 {
     check(run("pmull v0.1q, v1.1d, v2.1d", &in_).v0, refClmul(@truncate(v1), @truncate(v2)));
     check(run("pmull2 v0.1q, v1.2d, v2.2d", &in_).v0, refClmul(@truncate(v1 >> 64), @truncate(v2 >> 64)));
     check(run("pmull v0.1q, v0.1d, v0.1d", &in_).v0, refClmul(@truncate(v0), @truncate(v0)));
-    return 0;
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    inline for (crypto_insns) |text| {
+        const out = run(text, &in_).v0;
+        h = (h ^ @as(u64, @truncate(out))) *% 0x100_0000_01b3;
+        h = (h ^ @as(u64, @truncate(out >> 64))) *% 0x100_0000_01b3;
+    }
+    return h;
 }

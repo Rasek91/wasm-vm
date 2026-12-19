@@ -699,11 +699,13 @@ fn polyMulLong(f: anytype, k: ir.Ref, insn: u32) void {
     f.noResult(k);
 }
 
-// The Cryptographic Extension's AES instructions and 64-bit PMULL, which AES-GCM runs most.
+// The Cryptographic Extension's AES, 64-bit PMULL, SHA-1 and SHA-256 instructions (SHA-512
+// and SHA-3 go to the helper).
 
-/// AESE, AESD, AESMC, AESIMC, PMULL and PMULL2 of 64-bit elements. False (nothing emitted)
-/// for others.
+/// AESE, AESD, AESMC, AESIMC, PMULL and PMULL2 of 64-bit elements, the SHA-1 and SHA-256
+/// instructions. False (nothing emitted) for others.
 fn cryptoInline(f: anytype, k: ir.Ref, insn: u32) bool {
+    if (insn & 0xffe0_8c00 == 0x5e00_0000 or insn & 0xfffe_0c00 == 0x5e28_0800) return sha(f, k, insn);
     if (insn & 0xfffe_0c00 == 0x4e28_0800) {
         const opcode: u5 = @truncate(insn >> 12);
         if (opcode < 0b00100 or opcode > 0b00111) return false;
@@ -822,6 +824,297 @@ fn aes(f: anytype, k: ir.Ref, insn: u32, opcode: u5) void {
     }
     f.storeV(@as(u5, @truncate(insn)));
     f.noResult(k);
+}
+
+/// SHA1C, SHA1P, SHA1M, SHA1SU0, SHA256H, SHA256H2, SHA256SU1 (three registers), SHA1H,
+/// SHA1SU1, SHA256SU0 (two), as cpu/a64/crypto.zig. The hash rounds are scalar code on the
+/// elements in i32 scratch locals; the rotation of the state that ends each round is a renaming
+/// of the locals. The schedule updates are vector code.
+fn sha(f: anytype, k: ir.Ref, insn: u32) bool {
+    const w: *Writer = f.w;
+    const d: u5 = @truncate(insn);
+    const n: u5 = @truncate(insn >> 5);
+    const m: u5 = @truncate(insn >> 16);
+    const three = insn >> 24 == 0x5e and insn >> 21 & 1 == 0;
+    const opcode: u5 = @truncate(insn >> 12);
+    if (three and opcode & 7 == 7 or !three and opcode > 2) return false;
+    const x = f.vlocal(sx);
+    const y = f.vlocal(sy);
+    if (three) switch (opcode & 7) {
+        0b000, 0b001, 0b010 => sha1Hash(f, d, n, m, @truncate(opcode)),
+        0b011 => {
+            // SHA1SU0: Vn<63:0>:Vd<127:64> ^ Vd ^ Vm.
+            w.local(.local_get, emit.state_local);
+            f.getV(d);
+            f.getV(n);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 });
+            f.getV(d);
+            op(w, .v128_xor);
+            f.getV(m);
+            op(w, .v128_xor);
+        },
+        0b100 => sha256Hash(f, d, n, m, true),
+        0b101 => sha256Hash(f, n, d, m, false),
+        else => {
+            // SHA256SU1: d + (n1, n2, n3, m0) + sigma1 of (m2, m3), then of the first two
+            // results.
+            w.local(.local_get, emit.state_local);
+            f.getV(d);
+            f.getV(n);
+            f.getV(m);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
+            op(w, .i32x4_add);
+            w.local(.local_tee, x);
+            f.getV(m);
+            f.getV(m);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+            sigma(f, .{ 17, 19, 10 });
+            op(w, .i32x4_add);
+            w.local(.local_tee, y);
+            w.local(.local_get, x);
+            w.local(.local_get, y);
+            w.local(.local_get, y);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 });
+            sigma(f, .{ 17, 19, 10 });
+            op(w, .i32x4_add);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31 });
+        },
+    } else switch (opcode) {
+        0b00000 => {
+            // SHA1H: ROL(Vn<31:0>, 30), zero-extended.
+            w.local(.local_get, emit.state_local);
+            constant(w, 0);
+            f.getV(n);
+            op(w, .i32x4_extract_lane);
+            w.byte(0);
+            w.i32Const(2);
+            w.op(.i32_rotr);
+            op(w, .i32x4_replace_lane);
+            w.byte(0);
+        },
+        0b00001 => {
+            // SHA1SU1: T = Vd ^ (Vn >> 32); ROL(T_i, 1), and ROL(T_0, 2) into the top element.
+            w.local(.local_get, emit.state_local);
+            f.getV(d);
+            f.getV(n);
+            constant(w, 0);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
+            op(w, .v128_xor);
+            w.local(.local_set, x);
+            rotl32(f, x, 1);
+            rotl32(f, x, 2);
+            constant(w, 0);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3 });
+            op(w, .v128_xor);
+        },
+        else => {
+            // SHA256SU0: d + sigma0 of (d1, d2, d3, n0).
+            w.local(.local_get, emit.state_local);
+            f.getV(d);
+            f.getV(d);
+            f.getV(n);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
+            sigma(f, .{ 7, 18, 3 });
+            op(w, .i32x4_add);
+        },
+    }
+    f.storeV(d);
+    f.noResult(k);
+    return true;
+}
+
+/// Pushes v128 local `l` rotated left by `by` in every 32-bit element.
+fn rotl32(f: anytype, l: u32, by: u5) void {
+    const w: *Writer = f.w;
+    w.local(.local_get, l);
+    w.i32Const(by);
+    op(w, .i32x4_shl);
+    w.local(.local_get, l);
+    w.i32Const(32 - @as(u32, by));
+    op(w, .i32x4_shr_u);
+    op(w, .v128_or);
+}
+
+/// Replaces the v128 on the stack with the SHA-256 schedule's sigma of every element:
+/// ROR(x, r0) ^ ROR(x, r1) ^ (x >> s). Uses scratch `sw`.
+fn sigma(f: anytype, r: [3]u5) void {
+    const w: *Writer = f.w;
+    const t = f.vlocal(sw);
+    w.local(.local_set, t);
+    for (0..2) |i| {
+        w.local(.local_get, t);
+        w.i32Const(r[i]);
+        op(w, .i32x4_shr_u);
+        w.local(.local_get, t);
+        w.i32Const(32 - @as(u32, r[i]));
+        op(w, .i32x4_shl);
+        op(w, .v128_or);
+        if (i == 1) op(w, .v128_xor);
+    }
+    w.local(.local_get, t);
+    w.i32Const(r[2]);
+    op(w, .i32x4_shr_u);
+    op(w, .v128_xor);
+}
+
+/// Sets i32 scratch locals `to` to the elements of Vn.
+fn elements(f: anytype, reg: u5, to: [4]u32) void {
+    const w: *Writer = f.w;
+    for (to, 0..) |l, i| {
+        f.getV(reg);
+        op(w, .i32x4_extract_lane);
+        w.byte(@intCast(i));
+        w.local(.local_set, f.ilocal(l));
+    }
+}
+
+/// Pushes the state local and a vector of i32 scratch locals `from` (for `storeV`).
+fn gather(f: anytype, from: [4]u32) void {
+    const w: *Writer = f.w;
+    w.local(.local_get, emit.state_local);
+    constant(w, 0);
+    for (from, 0..) |l, i| {
+        w.local(.local_get, f.ilocal(l));
+        op(w, .i32x4_replace_lane);
+        w.byte(@intCast(i));
+    }
+}
+
+/// Pushes i32 scratch local `l` rotated right by r0, r1 and r2, XORed (SHA-256's Sigma).
+fn bigSigma(f: anytype, l: u32, r: [3]u5) void {
+    const w: *Writer = f.w;
+    for (r, 0..) |by, i| {
+        w.local(.local_get, f.ilocal(l));
+        w.i32Const(by);
+        w.op(.i32_rotr);
+        if (i != 0) w.op(.i32_xor);
+    }
+}
+
+/// Pushes the choose (`choose`), parity or majority function of i32 scratch locals b, c, e.
+fn sha1Function(f: anytype, which: u2, b: u32, c: u32, e: u32) void {
+    const w: *Writer = f.w;
+    const lb = f.ilocal(b);
+    const lc = f.ilocal(c);
+    const le = f.ilocal(e);
+    switch (which) {
+        0 => {
+            // e ^ (b & (c ^ e))
+            w.local(.local_get, le);
+            w.local(.local_get, lb);
+            w.local(.local_get, lc);
+            w.local(.local_get, le);
+            w.op(.i32_xor);
+            w.op(.i32_and);
+            w.op(.i32_xor);
+        },
+        1 => {
+            w.local(.local_get, lb);
+            w.local(.local_get, lc);
+            w.op(.i32_xor);
+            w.local(.local_get, le);
+            w.op(.i32_xor);
+        },
+        else => {
+            // (b & c) | (e & (b | c))
+            w.local(.local_get, lb);
+            w.local(.local_get, lc);
+            w.op(.i32_and);
+            w.local(.local_get, le);
+            w.local(.local_get, lb);
+            w.local(.local_get, lc);
+            w.op(.i32_or);
+            w.op(.i32_and);
+            w.op(.i32_or);
+        },
+    }
+}
+
+/// SHA1C (choose), SHA1P (parity), SHA1M (majority): four rounds on X = Vd, Y = Vn<31:0>
+/// with W = Vm.
+fn sha1Hash(f: anytype, d: u5, n: u5, m: u5, which: u2) void {
+    const w: *Writer = f.w;
+    var xs: [4]u32 = .{ 0, 1, 2, 3 };
+    var ye: u32 = 4;
+    elements(f, d, xs);
+    f.getV(n);
+    op(w, .i32x4_extract_lane);
+    w.byte(0);
+    w.local(.local_set, f.ilocal(ye));
+    for (0..4) |e| {
+        // Y += ROL(X0, 5) + f(X1, X2, X3) + W[e]; X1 = ROL(X1, 30).
+        w.local(.local_get, f.ilocal(ye));
+        w.local(.local_get, f.ilocal(xs[0]));
+        w.i32Const(27);
+        w.op(.i32_rotr);
+        w.op(.i32_add);
+        sha1Function(f, which, xs[1], xs[2], xs[3]);
+        w.op(.i32_add);
+        f.getV(m);
+        op(w, .i32x4_extract_lane);
+        w.byte(@intCast(e));
+        w.op(.i32_add);
+        w.local(.local_set, f.ilocal(ye));
+        w.local(.local_get, f.ilocal(xs[1]));
+        w.i32Const(2);
+        w.op(.i32_rotr);
+        w.local(.local_set, f.ilocal(xs[1]));
+        // (Y:X) rotated left by 32 bits: X = (Y, X0, X1, X2), Y = X3. (Through a copy: an
+        // array literal assigned to xs would read the xs it is writing.)
+        const ox = xs;
+        xs = .{ ye, ox[0], ox[1], ox[2] };
+        ye = ox[3];
+    }
+    gather(f, xs);
+}
+
+/// SHA256H (X = Vd, Y = Vn, the result X) and SHA256H2 (X = Vn, Y = Vd, the result Y): four
+/// rounds with W = Vm.
+fn sha256Hash(f: anytype, xr: u5, yr: u5, m: u5, part1: bool) void {
+    const w: *Writer = f.w;
+    var xs: [4]u32 = .{ 0, 1, 2, 3 };
+    var ys: [4]u32 = .{ 4, 5, 6, 7 };
+    const t = f.ilocal(8);
+    elements(f, xr, xs);
+    elements(f, yr, ys);
+    for (0..4) |e| {
+        // t = Y3 + Sigma1(Y0) + Ch(Y0, Y1, Y2) + W[e]
+        w.local(.local_get, f.ilocal(ys[3]));
+        bigSigma(f, ys[0], .{ 6, 11, 25 });
+        w.op(.i32_add);
+        sha1Function(f, 0, ys[0], ys[1], ys[2]);
+        w.op(.i32_add);
+        f.getV(m);
+        op(w, .i32x4_extract_lane);
+        w.byte(@intCast(e));
+        w.op(.i32_add);
+        w.local(.local_set, t);
+        // X3 += t; Y3 = t + Sigma0(X0) + Maj(X0, X1, X2)
+        w.local(.local_get, f.ilocal(xs[3]));
+        w.local(.local_get, t);
+        w.op(.i32_add);
+        w.local(.local_set, f.ilocal(xs[3]));
+        w.local(.local_get, t);
+        bigSigma(f, xs[0], .{ 2, 13, 22 });
+        w.op(.i32_add);
+        sha1Function(f, 2, xs[0], xs[1], xs[2]);
+        w.op(.i32_add);
+        w.local(.local_set, f.ilocal(ys[3]));
+        // (Y:X) rotated left by 32 bits (through copies, as in `sha1Hash`).
+        const ox = xs;
+        const oy = ys;
+        xs = .{ oy[3], ox[0], ox[1], ox[2] };
+        ys = .{ ox[3], oy[0], oy[1], oy[2] };
+    }
+    gather(f, if (part1) xs else ys);
 }
 
 /// Pushes the bytes of scratch `sx` looked up in S-box `which` (cpu/a64/crypto.zig `tables`):
@@ -1900,7 +2193,7 @@ test "inlining covers the common vector instructions" {
         _ = try simd.Structure.of(insn);
         try std.testing.expect(inlined(insn));
     }
-    // The AES instructions and 64-bit PMULL are inline too.
+    // The AES, SHA-1 and SHA-256 instructions and 64-bit PMULL are inline too.
     for ([_]u32{
         0x4e28_4820, // aese v0.16b, v1.16b
         0x4e28_5820, // aesd v0.16b, v1.16b
@@ -1908,14 +2201,29 @@ test "inlining covers the common vector instructions" {
         0x4e28_7820, // aesimc v0.16b, v1.16b
         0x0ee2_e020, // pmull v0.1q, v1.1d, v2.1d
         0x4ee2_e020, // pmull2 v0.1q, v1.2d, v2.2d
+        0x5e02_0020, // sha1c q0, s1, v2.4s
+        0x5e02_1020, // sha1p q0, s1, v2.4s
+        0x5e02_2020, // sha1m q0, s1, v2.4s
+        0x5e02_3020, // sha1su0 v0.4s, v1.4s, v2.4s
+        0x5e02_4020, // sha256h q0, q1, v2.4s
+        0x5e02_5020, // sha256h2 q0, q1, v2.4s
+        0x5e02_6020, // sha256su1 v0.4s, v1.4s, v2.4s
+        0x5e28_0820, // sha1h s0, s1
+        0x5e28_1820, // sha1su1 v0.4s, v1.4s
+        0x5e28_2820, // sha256su0 v0.4s, v1.4s
     }) |insn| {
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
         _ = try simd.classify(insn);
         try std.testing.expect(inlined(insn));
     }
-    // Not inlined: SQSHL (register).
+    // Not inlined: SQSHL (register), and the SHA-512 and SHA-3 instructions (the helper does
+    // them).
     for ([_]u32{
         0x4ea2_4c20, // sqshl v0.4s, v1.4s, v2.4s
+        0xce62_8020, // sha512h q0, q1, v2.2d
+        0xcec0_8020, // sha512su0 v0.2d, v1.2d
+        0xce02_0c20, // eor3 v0.16b, v1.16b, v2.16b, v3.16b
+        0xce82_2820, // xar v0.2d, v1.2d, v2.2d, #10
     }) |insn| {
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
         _ = try simd.classify(insn);
@@ -1943,8 +2251,8 @@ pub fn validateProbe(code: []const u8) !void {
         "\x02\x11\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01s\x00\x01" ++
         "\x03\x02\x01\x00" ++
         "\x07\x05\x01\x01f\x00\x01";
-    // Locals 4-29: v128; then the code, i32.const 0 and end.
-    const locals = "\x01\x1a\x7b";
+    // Locals 4-29: v128, 30-38: i32; then the code, i32.const 0 and end.
+    const locals = "\x02\x1a\x7b\x09\x7f";
     var buf: [8 * max_inline_bytes]u8 = undefined;
     var w: Writer = .{ .buf = &buf };
     w.bytes(header);
@@ -2002,6 +2310,10 @@ pub const Probe = struct {
 
     pub fn vlocal(_: *const Probe, i: u32) u32 {
         return 10 + i;
+    }
+
+    pub fn ilocal(_: *const Probe, i: u32) u32 {
+        return 30 + i;
     }
 
     pub fn opsOf(_: *const Probe) []const ir.Op {

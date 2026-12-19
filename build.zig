@@ -259,7 +259,7 @@ fn addBare(b: *std.Build, source: []const u8, linker_script: []const u8) *std.Bu
         .cpu_features_add = if (lse)
             std.Target.aarch64.featureSet(&.{ .lse, .crc })
         else if (fp)
-            std.Target.aarch64.featureSet(&.{.aes})
+            std.Target.aarch64.featureSet(&.{ .aes, .sha2, .sha3 })
         else
             .empty,
         .cpu_features_sub = if (fp) .empty else std.Target.aarch64.featureSet(&.{ .fp_armv8, .neon }),

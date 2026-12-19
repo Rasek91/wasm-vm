@@ -145,14 +145,32 @@ const cases = [_]Case{
     .{ .text = "str s1, [x1], #4", .insn = 0xbc00_4421, .x1 = data, .out = fill, .mem = 0x8f8e_8d8c_8b8a_8988_8786_8584_0302_0100, .x1_after = data + 4 },
     // The Cryptographic Extension. AES: FIPS-197 C.1's first round (the state in byte order:
     // input ^ key, SubBytes and ShiftRows, MixColumns; the inverse cipher's InvShiftRows and
-    // InvSubBytes); PMULL with values from cpu/a64/crypto.zig, which its tests check against the
-    // bit-by-bit definition and std.crypto's GHASH.
+    // InvSubBytes); the others with values from cpu/a64/crypto.zig, which its tests check
+    // against FIPS 180 and std.crypto.
     .{ .text = "aese v0.16b, v1.16b", .insn = 0x4e28_4820, .v0 = 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, .out = 0xe7d0_caba_51b7_70cd_04e1_6009_8ce0_5363 },
     .{ .text = "aesmc v0.16b, v1.16b", .insn = 0x4e28_6820, .v1 = 0xe7d0_caba_51b7_70cd_04e1_6009_8ce0_5363, .out = 0x1af9_b91d_293b_bef7_92bc_f557_1564_725f },
     .{ .text = "aesd v0.16b, v1.16b", .insn = 0x4e28_5820, .v0 = 0x9ff5_9f3d_0b10_ca2b_274e_ef89_a7fd_d57a, .v1 = 0, .out = 0x89b6_108b_6e21_610b_9e77_b5f2_3d7c_6ebd },
     .{ .text = "aesimc v0.16b, v1.16b", .insn = 0x4e28_7820, .v1 = 0x1af9_b91d_293b_bef7_92bc_f557_1564_725f, .out = 0xe7d0_caba_51b7_70cd_04e1_6009_8ce0_5363 },
     .{ .text = "pmull v0.1q, v1.1d, v2.1d", .insn = 0x0ee2_e020, .out = 0x0065_1054_0021_1010_0075_1044_0031_1000 },
     .{ .text = "pmull2 v0.1q, v1.2d, v2.2d", .insn = 0x4ee2_e020, .out = 0x00a5_1094_00e1_10d0_00b5_1084_00f1_10c0 },
+    .{ .text = "sha1c q0, s1, v2.4s", .insn = 0x5e02_0020, .out = 0x5c1b_9b1a_3aea_9a42_9f76_4943_bf9b_b861 },
+    .{ .text = "sha1p q0, s1, v2.4s", .insn = 0x5e02_1020, .out = 0x5c1b_9b1a_0cfc_ac54_af84_552c_7f92_6f3d },
+    .{ .text = "sha1m q0, s1, v2.4s", .insn = 0x5e02_2020, .out = 0x5c1b_9b1a_1c0b_bb63_3006_d9b4_018e_a613 },
+    .{ .text = "sha1su0 v0.4s, v1.4s, v2.4s", .insn = 0x5e02_3020, .out = 0xbdbd_bdbd_bdbd_bdbd_1716_1514_1312_1110 },
+    .{ .text = "sha1h s0, s1", .insn = 0x5e28_0820, .out = 0x00c0_8040 },
+    .{ .text = "sha1su1 v0.4s, v1.4s", .insn = 0x5e28_1820, .out = 0xc1c5_c9cd_5557_5153_5d5f_595b_4547_4143 },
+    .{ .text = "sha256h q0, q1, v2.4s", .insn = 0x5e02_4020, .out = 0x46af_87e0_d5d9_a8da_c707_3bb8_0160_50d3 },
+    .{ .text = "sha256h2 q0, q1, v2.4s", .insn = 0x5e02_5020, .out = 0x5e5c_5a56_ab0a_fb33_0417_f5bd_6a5a_c2de },
+    .{ .text = "sha256su0 v0.4s, v1.4s", .insn = 0x5e28_2820, .out = 0x25cb_ea87_dc3c_3c3b_dc3c_3c3b_dc3c_3c3b },
+    .{ .text = "sha256su1 v0.4s, v1.4s, v2.4s", .insn = 0x5e02_6020, .out = 0x7ab7_fdde_cc89_87ad_7dd9_fa98_fc55_7311 },
+    .{ .text = "sha512h q0, q1, v2.2d", .insn = 0xce62_8020, .out = 0x18d7_a15d_27e0_8c45_9f50_47bc_df87_1262 },
+    .{ .text = "sha512h2 q0, q1, v2.2d", .insn = 0xce62_8420, .out = 0xda7f_6c21_0d42_aee3_9a24_8392_5795_a675 },
+    .{ .text = "sha512su0 v0.2d, v1.2d", .insn = 0xcec0_8020, .out = 0xa92f_ae32_b329_ac28_1be1_e1e1_e1e1_e1e1 },
+    .{ .text = "sha512su1 v0.2d, v1.2d, v2.2d", .insn = 0xce62_8820, .out = 0xfe31_1477_6a9d_9fc2_34c7_eb8e_8174_3719 },
+    .{ .text = "eor3 v0.16b, v1.16b, v2.16b, v3.16b", .insn = 0xce02_0c20, .out = 0x2323_2323_2323_2323_2323_2323_2323_2323 },
+    .{ .text = "bcax v0.16b, v1.16b, v2.16b, v4.16b", .insn = 0xce22_1020, .out = 0x1414_1414_1010_1010_1414_1414_1010_1010 },
+    .{ .text = "rax1 v0.2d, v1.2d, v2.2d", .insn = 0xce62_8c20, .out = 0x3132_3734_3d3e_3b38_292a_2f2c_2526_2320 },
+    .{ .text = "xar v0.2d, v1.2d, v2.2d, #10", .insn = 0xce82_2820, .out = 0x0404_0404_0404_0404_0404_0404_0404_0404 },
 };
 
 fn create() !*TestMachine {
