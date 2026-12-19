@@ -185,6 +185,28 @@ Safari (every browser on an iPhone or iPad) reserves all of it up front. If the 
 the page that much, the page says so and to try less RAM (`?ram=256`); the desktop demo's 1 GiB
 may be too much for a phone.
 
+The machine is hard to lose by mistake:
+- Leaving the page while the machine runs (closing the tab, reloading, another URL) asks first:
+  its RAM goes with the page (the disk writes and the snapshots stay). Browsers ask only once the
+  page had a click or a key, in their own words. The page's own Resume, Import and Replay log
+  don't ask; "Reset disk" asks whether to discard the disk writes and snapshots.
+- "Fullscreen" (in the bar; in the menu on a phone) puts the page on the whole screen and, where
+  the browser allows it (`navigator.keyboard.lock`: Chrome and Edge on a computer), sends Esc,
+  Ctrl-W (delete a word in bash and vi) and the other keys the browser would take to the guest;
+  holding Esc leaves fullscreen. An iPhone has no fullscreen for pages (no button there): add the
+  page to the Home Screen instead.
+- The page is an installable app ("Install app", "Add to Home Screen"; `manifest.webmanifest`):
+  it opens standalone, without the browser's bar. The app starts the URL it was installed from, so
+  `?image=desktop/#display=1&gpu=virgl` installs the desktop demo; `?resume=<id>`, `?import=`,
+  `?replay=`, `#reset` and a Tailscale `authkey` stay out of it.
+- The page asks the browser to keep its storage for good (`navigator.storage.persist()`): without
+  that the browser may delete the disk writes and the snapshots when it runs short of space, and
+  Safari does after 7 days without a visit. Chrome grants it by itself to a site installed as an
+  app or bookmarked (or used a lot), Firefox asks. The Storage dialog says whether the page has
+  it, and asks again.
+- A second tab of the same image keeps its disk writes in memory only (the first has the disk):
+  it shows a "writes not saved" badge in the bar for as long as it runs (a tap says why).
+
 ### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz`, `Image.zst` or EFI zboot `vmlinuz`, e.g. Alpine's
 `netboot/vmlinuz-virt`; the stage 5b tests used Linux 6.18 from Alpine v3.24):
@@ -908,7 +930,8 @@ with a fresh one. Reads look in the overlay first, then in the chunks. The overl
 when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` in the URL (or the
 "Reset disk" button) discards the image's overlays and snapshots before it starts. `?overlay=0`
 keeps the writes in memory only. If another tab already has the disk, this one keeps its writes
-in memory and says so in the status line. Overlays and snapshots live under `wasm-vm/` in the
+in memory and says so in the status line, and with a "writes not saved" badge in the bar that
+stays (`?overlay=0` too). Overlays and snapshots live under `wasm-vm/` in the
 origin's OPFS. Chunks that a resume or a deleted snapshot left behind are reused for the next
 writes, and the overlay is compacted two seconds after the start and whenever a snapshot is deleted
 (in any tab): the chunks in use move into the free room below them and the file is cut after the

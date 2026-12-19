@@ -4,6 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>wasm-vm</title>
+  <!-- Installable (Add to Home Screen, Install app): standalone, without the browser's bar. main.js
+       links this page's own URL's version (its image and devices) instead. -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#222222">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-180.png">
   <link rel="stylesheet" href="vendor/xterm.css">
   <!-- Cross-origin isolation where the server sends no COOP/COEP (GitHub Pages): web/vendor/README.md.
        COEP require-corp in every browser: the script's default for those that aren't Chrome or Firefox,
@@ -30,6 +39,9 @@
     #ts-login { font: bold 12px sans-serif; color: #fff; background: #246; padding: 2px 8px; }
     #status { flex: 1; min-width: 0; padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; overflow-wrap: anywhere; }
     #status.error { color: #fff; background: #a00; }
+    /* Stays while the page runs: this tab's disk writes are in memory only (main.js) */
+    #badge { flex: none; font: bold 11px sans-serif; color: #fff; background: #b35900; padding: 2px 6px; border-radius: 3px;
+      white-space: nowrap; cursor: help; }
     #snapshots, #storage { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
       color: #ddd; background: #333; border: 1px solid #555; }
     #snapshots table, #storage table { border-collapse: collapse; }
@@ -90,10 +102,12 @@
   </div>
   <div id="bar">
     <div id="status">loading</div>
+    <span id="badge" role="status" hidden>writes not saved</span>
     <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
     <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
     <div id="actions">
+    <button id="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
     <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
     <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>

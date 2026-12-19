@@ -11,8 +11,8 @@
 //!             (`apk info -e`), `apk add less` installs only less, `apk audit --system` (also
 //!             with `--check-permissions`, owners and modes, on the disk: /bin/bbsuid's 4111) and
 //!             `apk fix` find nothing to do
-//!   overlay   a file written and synced, the page reloaded: the file is still there (the disk
-//!             overlay in OPFS)
+//!   overlay   a file written and synced, the page reloaded (it asks first: beforeunload,
+//!             answered "leave"): the file is still there (the disk overlay in OPFS)
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
 //!             after it; `?resume=1`: the variable is back, the later file is gone
 //!   share     `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
@@ -305,6 +305,8 @@ fn e2e(run: *Run) !void {
     const attached = try cdp.call(arena, null, "Target.attachToTarget", .{ .targetId = target_id, .flatten = true });
     const session = try gpa.dupe(u8, getString(attached, "sessionId") orelse return error.BadAnswer);
     defer gpa.free(session);
+    // (The page asks before it is left while a machine runs: Cdp answers, and needs Page's events.)
+    _ = try cdp.call(arena, session, "Page.enable", struct {}{});
 
     var page: Page = .{ .run = run, .cdp = &cdp, .session = session };
     defer page.stop_reason.deinit(gpa);
@@ -714,9 +716,15 @@ fn overlay(p: *Page, arena: std.mem.Allocator) !void {
     const token = try randomName(p.run, arena, "overlay-");
     _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-overlay && sync && cat /root/e2e-overlay", .{token}), .expect = &.{token} });
     try overlayInOpfs(p, arena);
+    const leaves = p.cdp.leaves;
     try p.reload(arena);
     try p.prompt();
     p.kind = .net;
+    if (p.cdp.leaves == leaves) {
+        p.run.log("FAIL: the page didn't ask before the reload (beforeunload) while its machine ran", .{});
+        return error.CheckFailed;
+    }
+    p.run.log("ok: the page asked before the reload (beforeunload), answered \"leave\"", .{});
     try overlayInOpfs(p, arena);
     _ = try p.check(arena, .{ .command = "cat /root/e2e-overlay", .expect = &.{token} });
 }

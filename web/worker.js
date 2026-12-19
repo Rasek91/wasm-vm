@@ -229,10 +229,13 @@ async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
     fetches: s.fetches, fetchedBytes: s.fetchedBytes });
 }
 
-// The disk's overlay: in OPFS unless `persist` is false or that fails (then in memory, with a warning).
+// The disk's overlay: in OPFS unless `persist` is false or that fails (then in memory, with a
+// warning that the page shows for good: `memoryOnly`).
 async function openOverlay(spec, persist) {
   const n = spec.size / spec.chunk_size;
-  if (persist && syncAccess()) {
+  if (persist && !syncAccess()) {
+    postMessage({ type: 'warning', memoryOnly: true, message: 'this browser can\'t write OPFS files from a worker: the disk\'s writes are kept in memory only' });
+  } else if (persist) {
     try {
       const store = await SyncFiles.open(`${(await snapshots()).DISKS}/${spec.id}`, ['index', 'data']);
       try {
@@ -242,7 +245,7 @@ async function openOverlay(spec, persist) {
         throw e;
       }
     } catch (e) {
-      postMessage({ type: 'warning', message: `the disk's overlay can't be in OPFS (${e.message}): its writes are kept in memory only` });
+      postMessage({ type: 'warning', memoryOnly: true, message: `the disk's overlay can't be in OPFS (${e.message}): its writes are kept in memory only` });
     }
   }
   return new Overlay(new MemoryStore(), spec.chunk_size, n);
