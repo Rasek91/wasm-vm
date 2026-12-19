@@ -39,7 +39,8 @@ const FLUSH_MS = 0;
 export function tailnetOptions(params) {
   if (params.get('net') !== 'tailscale') return null;
   if (params.has('wisp')) throw new Error('#net=tailscale and #wisp= exclude each other: pick one');
-  const authKey = params.get('authkey') ?? '';
+  // (Or the key the Settings panel kept in this tab, settings.js: not in the URL nor stored.)
+  const authKey = params.get('authkey') ?? globalThis.sessionStorage?.getItem('wasm-vm-tailscale-authkey') ?? '';
   if (/[\s#&]/.test(authKey)) throw new Error('#authkey= must be a Tailscale auth key (tskey-...)');
   const hostname = params.get('hostname') ?? 'wasm-vm';
   if (!/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(hostname)) {

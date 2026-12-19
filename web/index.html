@@ -85,6 +85,25 @@
     }
     #auth { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px;
       padding: 12px; font: 13px sans-serif; color: #ddd; background: #333; border: 1px solid #555; }
+    #settings { width: min(34em, 94vw); max-height: 90dvh; box-sizing: border-box; padding: 12px; overflow: auto; font: 14px sans-serif;
+      color: #ddd; background: #2a2a2a; border: 1px solid #666; }
+    #settings::backdrop { background: rgb(0 0 0 / 50%); }
+    #settings h2 { margin: 0 0 8px; font-size: 16px; }
+    #settings label { display: grid; grid-template-columns: 7em 1fr; align-items: center; gap: 6px; margin: 6px 0; }
+    #settings fieldset { margin: 4px 0; padding: 0 0 0 7.4em; border: 0; }
+    #settings fieldset label { grid-template-columns: 7em 1fr; }
+    /* (16 px: iOS zooms into a smaller field it focuses) */
+    #settings select, #settings input, #settings textarea { min-width: 0; font: 16px sans-serif; box-sizing: border-box; width: 100%; }
+    #settings textarea { height: 4.5em; font: 13px monospace; resize: vertical; }
+    #settings-image-url { grid-column: 2; }
+    #settings .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    #settings .row button { font: 15px sans-serif; padding: 6px 14px; }
+    #settings-problem { color: #f88; }
+    #settings-note, #settings-running { color: #aaa; font-size: 13px; }
+    @media (max-width: 500px) {
+      #settings label, #settings fieldset label { grid-template-columns: 1fr; gap: 2px; }
+      #settings fieldset { padding-left: 1em; }
+    }
     #picker { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 8px; }
     #picker button { padding: 12px 20px; font: 16px sans-serif; }
   </style>
@@ -120,6 +139,7 @@
     <button id="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
     <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
     <div id="actions">
+    <button id="settings-button" title="The image, RAM, CPUs, display, GPU, network and shared folder: the page starts again with them">Settings</button>
     <button id="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
     <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
@@ -140,6 +160,67 @@
     <input id="auth-secret" type="password" autocomplete="off" placeholder="token or password">
     <div><button type="submit">Pull</button> <button type="button" id="auth-cancel">Without</button></div>
   </form>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form method="dialog">
+      <h2 id="settings-title">Settings</h2>
+      <div id="settings-running"></div>
+      <label>Image <select name="image"></select></label>
+      <label id="settings-image-url" hidden><span></span><input name="image-url" placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off"></label>
+      <label>RAM <select name="ram"></select></label>
+      <label>CPUs <select name="smp"></select></label>
+      <label>Display <select name="display"></select></label>
+      <fieldset id="settings-scale" hidden>
+        <label>Scale <select name="scale">
+          <option value="">Default (the screen's pixel ratio)</option>
+          <option value="1">1: every screen pixel (small text)</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+        </select></label>
+      </fieldset>
+      <label>3D <select name="gpu">
+        <option value="2d">None (2D)</option>
+        <option value="virgl">OpenGL (virgl; WebGL 2)</option>
+        <option value="venus">Vulkan (venus; WebGPU)</option>
+        <option value="virgl,venus">OpenGL and Vulkan</option>
+      </select></label>
+      <label>Network <select name="net">
+        <option value="none">None</option>
+        <option value="fetch">Web only, no server (HTTP and HTTPS)</option>
+        <option value="wisp">Wisp server (everything)</option>
+        <option value="tailscale">Tailscale (your tailnet)</option>
+      </select></label>
+      <fieldset id="settings-fetch" hidden>
+        <label>CORS proxy <input name="proxy" placeholder="optional: http://127.0.0.1:8082/" spellcheck="false" autocapitalize="off"></label>
+      </fieldset>
+      <fieldset id="settings-wisp" hidden>
+        <label>Server <input name="wisp" placeholder="wss://host/ or ws://127.0.0.1:8081/" spellcheck="false" autocapitalize="off"></label>
+        <label>Token <input name="token" type="password" autocomplete="off" placeholder="the server's token, if it has one" spellcheck="false"></label>
+      </fieldset>
+      <fieldset id="settings-tailscale" hidden>
+        <label>Auth key <input name="authkey" type="password" autocomplete="off" placeholder="optional: tskey-auth-... (else a login link)" spellcheck="false"></label>
+        <label>Exit node <input name="exitnode" placeholder="optional: a machine's name, or auto" spellcheck="false" autocapitalize="off"></label>
+        <label>Host name <input name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></label>
+      </fieldset>
+      <label>Shared folder <select name="share">
+        <option value="none">None</option>
+        <option value="opfs">In the browser's storage (OPFS)</option>
+        <option value="pick">A folder on this device</option>
+      </select></label>
+      <fieldset id="settings-opfs" hidden>
+        <label>Folder <input name="share-dir" placeholder="share" spellcheck="false" autocapitalize="off"></label>
+      </fieldset>
+      <div id="settings-problem" role="alert"></div>
+      <div id="settings-note"></div>
+      <label>URL <textarea id="settings-url" readonly></textarea></label>
+      <div class="row">
+        <button name="apply" value="apply" type="submit">Apply (starts again)</button>
+        <button name="copy" type="button">Copy</button>
+        <button name="defaults" type="button" title="Forget the settings remembered for this image">Reset to defaults</button>
+        <button name="cancel" type="button">Cancel</button>
+      </div>
+    </form>
+  </dialog>
   <div id="picker">
     <button id="pick-again" hidden></button>
     <button id="pick" hidden>Pick the folder to share</button>
