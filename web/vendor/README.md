@@ -20,6 +20,9 @@ isolated on hosts that can't send COOP/COEP headers (GitHub Pages): a service wo
 every response, then the page reloads once. A service worker only controls pages at or below its
 own directory, so `zig build` also installs it as `zig-out/web/coi-serviceworker.js`, next to
 `index.html`; with `wasm-vm serve` the page is isolated already and the script does nothing.
+index.html sets `window.coi = { coepCredentialless: () => false }` before it loads, so the worker
+sends `COEP: require-corp` in every browser: the script's default for those that aren't Chrome or
+Firefox, `credentialless`, isn't in Safari, which then loses the isolation from the second visit on.
 Source: https://registry.npmjs.org/coi-serviceworker/-/coi-serviceworker-0.1.7.tgz
 (integrity `sha512-bjSUqEngCPOkErY2vbyWsaIGCNRODYzlNycaREVw5s12/C8SM+RnRUUeX6pZbTtov6C52ZLY/+tvHK+BDxuUuA==`),
 `coi-serviceworker.js` sha256 `d12bd536e27e39a773d7dc7adb1a1167d24002293e97ac81c995fb00cf8d4d5a`,

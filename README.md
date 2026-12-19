@@ -160,6 +160,24 @@ it `#display=1` alone, 2D). Its motd says what to try: `eglinfo -B -p gbm` (`vir
 compressed), but like any image it is fetched as the guest reads it: about 19 MB to the shell prompt,
 then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM).
 
+The terminal fills the page's terminal area and follows its size (the window, a phone turned, an
+on-screen keyboard). A serial console has no way to tell the guest that size, so the demos' shell
+(bash) asks the terminal for it before each command (`/etc/profile.d/winsize.sh`: the escape
+sequence `CSI 18 t`, which the page's xterm.js answers, then `stty rows <n> cols <n>` when it
+changed): `stty size`, `vi`, `top` and `less` see the page's size. Not while the shell has input
+waiting (a paste, typing ahead), which it would read with the answer; then at the next command.
+In another image busybox's `resize` sets it once.
+
+On a phone (narrow, or short in landscape) the bar is at the top, its status in at most two lines
+(a tap shows all of it) and its buttons in a menu. A touch screen gets a row of the keys phone
+keyboards lack: Esc, Tab, Ctrl and Alt (for the next key, from the row or the keyboard; tapped
+twice, until tapped again), the arrows, `|`, `~`, `/`, `-` and Paste (the clipboard, or a box to
+paste into). With the keyboard open the page shrinks to what it leaves free, so the prompt stays in
+sight. The shared memory's maximum is what the machine needs, not the engine build's 4 or 16 GiB:
+Safari (every browser on an iPhone or iPad) reserves all of it up front. If the browser can't give
+the page that much, the page says so and to try less RAM (`?ram=256`); the desktop demo's 1 GiB
+may be too much for a phone.
+
 ### Linux, images, devices
 Boot an arm64 Linux kernel (an `Image`, `Image.gz`, `Image.zst` or EFI zboot `vmlinuz`, e.g. Alpine's
 `netboot/vmlinuz-virt`; the stage 5b tests used Linux 6.18 from Alpine v3.24):
@@ -1052,7 +1070,8 @@ The site is then at `https://<owner>.github.io/wasm-vm/` and boots the demo;
 `#wisp=wss://<your wisp server>/&token=<token>` gives it a network. Pages can't send the COOP/COEP
 headers that make the page cross-origin isolated (needed for the shared memory of the vCPUs):
 coi-serviceworker (`web/vendor/`) adds them from a service worker, so the first visit reloads
-once. The same goes for any other static host serving `zig-out/site` over https. After deploying,
+once. The page has it send `Cross-Origin-Embedder-Policy: require-corp` in every browser (its own
+default for browsers that aren't Chrome or Firefox is `credentialless`, which Safari doesn't have). The same goes for any other static host serving `zig-out/site` over https. After deploying,
 the workflow boots the live site with `zig build e2e` (both engines, and `#oci=` from its
 registry).
 
