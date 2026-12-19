@@ -88,8 +88,9 @@ its own; about 2 minutes for all of them here):
   and the "Power on" button: the same.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
   after it; `?resume=1`: the variable is back and the later file gone.
-- `share`: `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
-  mounts the share, reads it and writes one, and the page reads that.
+- `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
+  a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
+  the page lists and reads that.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
   redraws the canvas.
@@ -809,8 +810,20 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
 - Check mode records the network's messages as with the other networks: `?check=1#net=tailscale`
   replays with `?replay=` and `#net=tailscale` (no key, no tailnet then).
 
-Share a directory with the guest: with `#share=` in the page's URL the guest gets a virtio-9p
-device, and mounts it with 9P2000.L:
+Move files between your device and the guest: drop files on the page (or tap "Files", then "Add
+files", on a phone too) and they are in the guest's `/root/share`; copy a file into `/root/share`
+in the guest and "Files" lists it with a "Download" button. The page shares the OPFS directory
+`share` with a Linux guest by default (not in check mode, and resuming a snapshot only if it had
+one; `#share=off` turns it off), and the demo images mount it at `/root/share` at boot (with the
+tag `share`, without the guest's page cache, so each side sees the other's files at once). An
+added file is read and written piece by piece (never whole in memory), under a hidden name
+(`.<name>.part`) until it is complete, and replaces a file of that name, unless the guest has that
+one open; "Files" opens folders but downloads only files (tar a folder in the guest). Dropping one
+`.snapshot` export still imports it, and one `wasm-vm-input-log*.json` replays it. In check mode
+"Files" only downloads (the guest's files must stay those of the recording).
+
+Share another directory: with `#share=` in the page's URL the guest gets a virtio-9p device for
+it, and mounts it with 9P2000.L (the demo images at `/root/share` themselves):
 ```sh
 # http://localhost:8080/?image=/image/#share=opfs:mydir      the browser's OPFS directory mydir
 # http://localhost:8080/?image=/image/#share=pick            a folder on your disk
@@ -1156,9 +1169,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&dns=<ip[:port]>&ipv6=0&tsverbose=1`:
   the guest's network through the page's own node in your tailnet (above): its machines, and the
   internet through the exit node; without `authkey` the page shows Tailscale's login link
-- `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
-  (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
-  shared directory
+- `#share=opfs[:<dir>]|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
+  (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
+  the OPFS directory `share` (not in check mode), `off`: no shared directory
 - `#display=1|<width>x<height>|auto&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus`: a
   display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
   too, `gpu=venus`: Vulkan); without

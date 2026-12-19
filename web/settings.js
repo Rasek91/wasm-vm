@@ -79,7 +79,8 @@ export function settingsOf(url) {
     hostname: hash.get('hostname') ?? '',
     exitnode: hash.get('exitnode') ?? '',
     authkey: hash.get('authkey') ?? '',
-    share: share === null ? 'none' : share.startsWith('pick') ? 'pick' : 'opfs',
+    // (Without #share= the page shares OPFS's share: main.js; #share=off is none.)
+    share: share === 'off' ? 'none' : share?.startsWith('pick') ? 'pick' : 'opfs',
     shareDir: share?.startsWith('opfs:') ? share.slice(5) : '',
   };
 }
@@ -131,7 +132,8 @@ export function settingsUrl(s, from = location) {
     if (s.hostname) hash.set('hostname', s.hostname);
     if (s.exitnode) hash.set('exitnode', s.exitnode);
   }
-  if (s.share === 'opfs') hash.set('share', s.shareDir ? `opfs:${s.shareDir}` : 'opfs');
+  if (s.share === 'none') hash.set('share', 'off');
+  else if (s.share === 'opfs' && s.shareDir) hash.set('share', `opfs:${s.shareDir}`);
   else if (s.share === 'pick') hash.set('share', 'pick');
   // (URLSearchParams encodes ':' and '/' too: the page reads them either way, but a URL to read and
   // share is nicer without.)

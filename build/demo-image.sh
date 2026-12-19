@@ -373,6 +373,8 @@ Alpine Linux on wasm-vm: an aarch64 VM in your browser tab (https://github.com/R
 Disk writes stay in this browser (OPFS); "Reset disk" starts over. Networking needs a Wisp
 server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`), then try
   wget -qO- https://example.com     curl -I https://alpinelinux.org     apk update
+Files dropped on the page (or added with Files) are in /root/share; files copied there can be
+downloaded with the page's Files.
 
 EOT
 # Networking: eth0 on DHCP (busybox udhcpc through ifupdown-ng), when the machine has a network
@@ -425,6 +427,29 @@ for s in sysinit:devfs sysinit:wasmvm-boot boot:osclock boot:hostname boot:syslo
   mkdir -p "$R/etc/runlevels/$lvl" && ln -sf "/etc/init.d/$svc" "$R/etc/runlevels/$lvl/$svc"
 done
 mkdir -p "$R/etc/runlevels/default" "$R/etc/runlevels/shutdown"
+# The page's shared folder (#share=; on by default), mounted at /root/share before the login when
+# the machine has one with the tag share: the page's "Files" puts files there and downloads them.
+# No cache, so the guest sees the files the page adds at once and the page the guest's writes.
+cat > "$R/etc/init.d/share" <<'EOT'
+#!/sbin/openrc-run
+description="Mounts the page's shared folder at /root/share"
+
+depend() {
+	after modules
+}
+
+start() {
+	modprobe -q 9pnet_virtio 2>/dev/null
+	grep -qs share /sys/bus/virtio/drivers/9pnet_virtio/virtio*/mount_tag || return 0
+	mountpoint -q /root/share && return 0
+	ebegin "Mounting the page's shared folder at /root/share"
+	mkdir -p /root/share
+	mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000 share /root/share
+	eend $?
+}
+EOT
+chmod 755 "$R/etc/init.d/share"
+ln -sf /etc/init.d/share "$R/etc/runlevels/default/share"
 grep -qx /bin/bash "$R/etc/shells" || echo /bin/bash >> "$R/etc/shells"
 
 # The desktop: Weston (started by hand: weston-gl.sh, weston.sh) with udevd for libinput and
@@ -442,7 +467,8 @@ page's WebGL 2 (OpenGL ES 3.0, OpenGL 3.1). Then try
 weston.sh starts Weston with the pixman renderer (no 3D: #display=1 alone). With &gpu=venus (or
 &gpu=virgl,venus) it has Vulkan 1.1 too, drawn with the page's WebGPU: vulkaninfo --summary, and
 on weston.sh's desktop: vkcube --wsi wayland. Networking needs a
-Wisp server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`).
+Wisp server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`). Files dropped on the
+page (or added with Files) are in /root/share, and the page's Files downloads the files there.
 
 EOT
   mkdir -p "$R/etc/xdg/weston"

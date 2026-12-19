@@ -18,8 +18,9 @@
 //!             again; `poweroff`, then the "Power on" button: the same
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
 //!             after it; `?resume=1`: the variable is back, the later file is gone
-//!   share     `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
-//!             mounts the share (9p), reads it and writes one, which the page then reads
+//!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
+//!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
+//!             (9p, /root/share) and writes one, which the page then lists and reads
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it
 //! A failure exits 1, after the guest's output, the page's status line and the servers' and the
@@ -821,39 +822,42 @@ fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
     });
 }
 
-/// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page.
+/// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An
+/// image without the demo's mount (`--e2e-image=`) gets it mounted by hand at the same place.
 fn share(p: *Page, arena: std.mem.Allocator) !void {
     const run = p.run;
     try p.open(arena, .share);
     const from_page = try randomName(run, arena, "from-the-page-");
     const from_guest = try randomName(run, arena, "from-the-guest-");
     const put = try std.fmt.allocPrint(arena,
-        \\(async () => {{ const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('{s}', {{ create: true }});
-        \\  const w = await (await d.getFileHandle('page.txt', {{ create: true }})).createWritable();
-        \\  await w.write('{s}\n'); await w.close(); return 'ok'; }})()
-    , .{ run.share_dir, from_page });
-    _ = try p.evaluate(arena, put);
-    run.log("ok: the page wrote page.txt into OPFS {s}/", .{run.share_dir});
+        \\(async () => {{ for (let k = 0; !window.vmShare && k < 300; k++) await new Promise((r) => setTimeout(r, 100));
+        \\  return String(await window.vmShare.add([new File(['{s}\n'], 'page.txt')])); }})()
+    , .{from_page});
+    const added = try p.evaluate(arena, put);
+    if (!std.mem.eql(u8, added, "1")) {
+        run.log("FAIL: the page added {s} files to the share, not 1", .{added});
+        return error.CheckFailed;
+    }
+    run.log("ok: the page added page.txt to OPFS {s}/", .{run.share_dir});
     _ = try p.check(arena, .{
-        .command = "mkdir -p /mnt/share && mount -t 9p -o trans=virtio share /mnt/share && cat /mnt/share/page.txt",
+        .command = "(mountpoint -q /root/share || (mkdir -p /root/share && mount -t 9p -o trans=virtio share /root/share)) && cat /root/share/page.txt",
         .expect = &.{from_page},
         .timeout_s = 120,
     });
     _ = try p.check(arena, .{
-        .command = try std.fmt.allocPrint(arena, "echo {s} > /mnt/share/guest.txt && sync && ls /mnt/share", .{from_guest}),
+        .command = try std.fmt.allocPrint(arena, "echo {s} > /root/share/guest.txt && sync && ls /root/share", .{from_guest}),
         .expect = &.{ "guest.txt", "page.txt" },
     });
     const get = try std.fmt.allocPrint(arena,
-        \\(async () => {{ const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('{s}');
-        \\  return (await (await d.getFileHandle('guest.txt')).getFile()).text(); }})()
-    , .{run.share_dir});
+        \\(async () => {{ const e = (await window.vmShare.list([])).find((e) => e.name === 'guest.txt');
+        \\  return e ? (await e.handle.getFile()).text() : ''; }})()
+    , .{});
     const got = try p.waitEvaluate(arena, get, 30) orelse "";
     if (!std.mem.eql(u8, std.mem.trimEnd(u8, got, "\n"), from_guest)) {
         run.log("FAIL: guest.txt in OPFS has \"{s}\", not {s}", .{ got, from_guest });
         return error.CheckFailed;
     }
-    run.log("ok: the page read guest.txt from OPFS: {s}", .{std.mem.trimEnd(u8, got, "\n")});
-    _ = try p.check(arena, .{ .command = "umount /mnt/share && echo unmounted", .expect = &.{"unmounted"} });
+    run.log("ok: the page listed and read guest.txt from OPFS: {s}", .{std.mem.trimEnd(u8, got, "\n")});
 }
 
 /// The canvas (as the page reads it back, web/display.js `capture`): its size, the pixels that
