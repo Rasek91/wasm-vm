@@ -203,9 +203,15 @@ fn walk(bus: *const Bus, s: *const State, va: u64, upper: bool, inputsize: u7) W
     }
 }
 
-/// AT S1E1R/W and S1E0R/W: the PAR_EL1 value for translating `va`.
+/// AT S1E1R/W and S1E0R/W: the PAR_EL1 value for translating `va` (vm/machine.zig `translateAt`, which
+/// translates through the machine, does the same).
 pub fn at(bus: *const Bus, s: *const State, t: *Tlb, va: u64, write: bool, el: u1) u64 {
-    return switch (translate(bus, s, t, va, if (write) .write else .read, el)) {
+    return par(translate(bus, s, t, va, if (write) .write else .read, el));
+}
+
+/// The PAR_EL1 value for the result of an AT.
+pub fn par(result: Result) u64 {
+    return switch (result) {
         // ATTR in 63:56, PA in 47:12, SH = 0b11 (inner shareable) for Normal memory.
         .ok => |m| @as(u64, m.attr) << 56 | (m.pa & oa_mask) | @as(u64, if (m.device()) 0b10 else 0b11) << 7,
         // F = 1, FST, and bit 11 RES1.
