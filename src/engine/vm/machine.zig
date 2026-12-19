@@ -1887,3 +1887,38 @@ test "no vCPU reads the counter lower than another has read it" {
     t.machine.readCounter(a);
     try std.testing.expectEqual(2100, timer.count(a.state));
 }
+
+test "with SMP, the host holding workers up doesn't move the counter ahead of its clock" {
+    // 4 vCPUs at 100 MIPS (0.625 ticks per instruction), at once, in slices of 100_000
+    // instructions that read the counter halfway. The host holds each worker up for 16 ms every
+    // 10th slice, each at another time. The events go in the order of the host's clock.
+    const gpa = std.testing.allocator;
+    const t = try TestMachine.createSmp(gpa, 1 << 20, 4);
+    defer t.destroy(gpa);
+    const cpus = [4]Vcpu{ t.vcpu(), t.others[0].vcpu(), t.others[1].vcpu(), t.others[2].vcpu() };
+    var at: [4]u64 = .{ 0, 15_625, 31_250, 46_875 }; // host time of each vCPU's next event
+    var halfway: [4]bool = @splat(false);
+    var slices: [4]u64 = @splat(0);
+    var last: u64 = 0;
+    var now: u64 = 0;
+    while (now < 10 * timer.frequency) {
+        const i = std.mem.indexOfMin(u64, &at);
+        now = at[i];
+        const s = cpus[i].state;
+        if (halfway[i]) {
+            // No vCPU reads the counter lower than any read it before.
+            t.machine.readCounter(cpus[i]);
+            try std.testing.expect(timer.count(s) >= last);
+            last = timer.count(s);
+            slices[i] += 1;
+            at[i] += if (slices[i] % 10 == i) 31_250 + 1_000_000 else 31_250;
+        } else {
+            t.machine.syncTime(cpus[i], now);
+            at[i] += 31_250;
+        }
+        s.insns += 50_000;
+        halfway[i] = !halfway[i];
+    }
+    // Within 0.1% of the host's clock (it would be far ahead if the stalls added up).
+    try std.testing.expect(last <= now + now / 1000);
+}
