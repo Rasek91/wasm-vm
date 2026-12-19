@@ -18,7 +18,8 @@
     #cursor { position: absolute; pointer-events: none; }
     #lock { position: absolute; top: 4px; right: 4px; font: 12px sans-serif; opacity: 0.7; }
     #bar { display: flex; align-items: center; gap: 4px; padding-right: 4px; background: #222; }
-    #bar button { font: 11px sans-serif; padding: 1px 6px; }
+    #bar button, #bar select { font: 11px sans-serif; padding: 1px 6px; }
+    #ts-login { font: bold 12px sans-serif; color: #fff; background: #246; padding: 2px 8px; }
     #status { flex: 1; min-width: 0; padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; overflow-wrap: anywhere; }
     #status.error { color: #fff; background: #a00; }
     #snapshots, #storage { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
@@ -40,6 +41,8 @@
   <div id="terminal"></div>
   <div id="bar">
     <div id="status">loading</div>
+    <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
+    <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
     <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
     <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
     <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>

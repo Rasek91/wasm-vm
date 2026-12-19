@@ -26,7 +26,43 @@ jobs:
       - run: zig build test -Dmemory=64
       - name: node --check web/*.js
         run: for f in web/*.js; do node --input-type=module --check < "$f"; done
+      # tailnet.wasm (#net=tailscale), for test-node's test of it.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/tailnet/go.mod
+          cache-dependency-path: src/tailnet/go.sum
+      - run: build/tailnet.sh
       - run: zig build test-node
+        env:
+          TAILNET_REQUIRED: 1
+
+  # The Tailscale network's end in the page (src/tailnet/, Go): vet for the host and for js/wasm, the
+  # unit tests with the race detector, and tailnet.wasm reproducible (the same bytes from another
+  # directory) and within its size budget (build/tailnet.sh).
+  tailnet:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/tailnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/tailnet/go.mod
+          cache-dependency-path: src/tailnet/go.sum
+      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet -tags unit ./...
+      - run: GOOS=js GOARCH=wasm go vet ./...
+      - run: CGO_ENABLED=1 go test -tags unit -race -count=1 ./...
+      - name: tailnet.wasm, and again from another directory
+        run: |
+          ../../build/tailnet.sh "$RUNNER_TEMP/one" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/again"
+          git -C "$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$RUNNER_TEMP/again"
+          (cd "$RUNNER_TEMP/again" && build/tailnet.sh "$RUNNER_TEMP/two")
+          sha256sum "$RUNNER_TEMP"/one/* "$RUNNER_TEMP"/two/* | tee -a "$GITHUB_STEP_SUMMARY"
+          cmp "$RUNNER_TEMP/one/tailnet.wasm" "$RUNNER_TEMP/two/tailnet.wasm"
+          cmp "$RUNNER_TEMP/one/tailnet-licenses.txt" "$RUNNER_TEMP/two/tailnet-licenses.txt"
 
   # #94: the engines depend only on the source and the Zig version (build/wasm-reproducible.zig).
   # The same commit built again in another directory, on one CPU (the compiler numbers some names
