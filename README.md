@@ -145,7 +145,11 @@ themselves: `/lib/apk/db/installed`, `scripts.tar.gz`, `triggers`, `/etc/apk/wor
 what is installed, and `apk audit --system` and `apk fix` find nothing to do (`apk audit` lists the
 configuration files the demo changed: `/etc/inittab`, `/etc/shadow`, ...; `--check-permissions`
 adds only the filesystems mounted at boot, `/proc`, `/sys`, `/dev/shm` and `/run/lock`, as on any
-Alpine). apk needs `#wisp=`, or under `#net=fetch` a CORS proxy: the page can't read Alpine's
+Alpine). The disk is a 2 GiB filesystem with about 1.9 GiB free, room to work: `apk add build-base
+python3 git` (gcc, make, Python and git, about 300 MiB) fits with 1.6 GiB to spare. Its free space
+costs nothing to download (all-zero chunks aren't stored) or to keep: the browser stores only the
+chunks the guest writes (`DISK_MIB=<MiB> build/demo-image.sh` builds another size). apk needs
+`#wisp=`, or under `#net=fetch` a CORS proxy: the page can't read Alpine's
 mirrors by itself (they send no CORS headers), so `wasm-vm cors-proxy` relays them
 (`#net=fetch&proxy=http://127.0.0.1:8082/`, below). With `#display=1` fbcon shows on the canvas and root is logged in
 on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
@@ -159,7 +163,9 @@ it `#display=1` alone, 2D). Its motd says what to try: `eglinfo -B -p gbm` (`vir
 `glmark2-es2-wayland` (from the console or a weston-terminal). With `&gpu=venus` (WebGPU) it has
 Vulkan too: `vulkaninfo --summary`, and `vkcube --wsi wayland` on `weston.sh`'s desktop. The image is 179 MB (chunks
 compressed), but like any image it is fetched as the guest reads it: about 19 MB to the shell prompt,
-then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM).
+then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM). Its disk
+is a 4 GiB filesystem with 3.5 GiB free: `apk add firefox` (370 MiB) fits, and Firefox runs under
+Weston (`weston.sh`, then `firefox` from a weston-terminal or the console).
 
 The terminal fills the page's terminal area and follows its size (the window, a phone turned, an
 on-screen keyboard). A serial console has no way to tell the guest that size, so the demos' shell
