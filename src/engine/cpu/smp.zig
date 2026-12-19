@@ -10,9 +10,16 @@
 //!   (`Atomics.waitAsync`) while the vCPU waits for an interrupt or is off.
 //!
 //! The vCPU handles its events at its next dispatch step, before it takes interrupts. A TLBI
-//! ...IS waits until every other vCPU that is executing guest code (`running`) has done its
-//! part, so no vCPU uses a stale translation after the TLBI completes; vCPUs that don't run
-//! catch up before they run again.
+//! ...IS is queued for every other vCPU, and waits until each one that could still use a
+//! translation it removes has done its part, so no vCPU uses a stale translation after the
+//! TLBI completes (vm/machine.zig `flushAll` has the argument):
+//! - vCPUs that don't execute guest code (`running`) catch up before they run again;
+//! - for TLBI by ASID, and by VA with an ASID in the lower half of the VA space, vCPUs that run
+//!   another address space (`space`: each publishes its ASID) catch up before they switch to
+//!   that ASID, so it doesn't wait for them either. They do it at their next dispatch step, or
+//!   at the switch if that comes first;
+//! - the others it waits for, kicked out of their JIT code, spinning a little and then sleeping
+//!   on the machine's `Doorbell`, which every vCPU rings when it has done some.
 //!
 //! Synchronization is with wasm atomics (seq_cst unless noted), `Lock` for short critical
 //! sections, and the wasm wait/notify instructions (on the host: spinning and yielding, which
@@ -153,6 +160,11 @@ pub const event_halt = 1 << 3;
 /// A device has a request for the host (vCPU 0's worker handles them).
 pub const event_io = 1 << 4;
 
+/// `Mailbox.space` has the ASID in its low 16 bits, and this bit if the vCPU may have
+/// translations of global pages in the lower half of the VA space (TLBI by VA with an ASID
+/// removes those too, whatever ASID the vCPU runs).
+pub const space_low_global = 1 << 16;
+
 pub const Mailbox = struct {
     /// The worker sleeps on this while the vCPU has nothing to do. Reasons to wake set it to 1;
     /// the vCPU clears it when it starts running (`enter`).
@@ -161,6 +173,9 @@ pub const Mailbox = struct {
     events: u32 = 0,
     /// 1 while the vCPU's worker executes guest code: TLB broadcasts wait for it.
     running: u32 = 0,
+    /// The address space the vCPU runs in, for TLB broadcasts: its ASID and `space_low_global`.
+    /// Only the vCPU writes it, before it runs another ASID (vm/machine.zig `publishSpace`).
+    space: u32 = 0,
     power: Power = .off,
     /// CPU_ON's entry point and context ID, for the vCPU to start with.
     entry: u64 = 0,
@@ -179,9 +194,14 @@ pub const Mailbox = struct {
     n_code: u32 = 0,
     code_all: bool = false,
     /// Broadcast TLB maintenance posted to this vCPU, and how much of it it has done (wrapping
-    /// counters; `done` is atomic).
+    /// counters, atomic; `posted` changes under `lock`).
     posted: u32 = 0,
     done: u32 = 0,
+    /// TLBI ...IS done by this vCPU, and the other vCPUs it waited for or didn't (for vm_stat;
+    /// only the vCPU writes them).
+    broadcasts: u64 = 0,
+    waited: u64 = 0,
+    skipped: u64 = 0,
 
     pub const max_flushes = 16;
     pub const max_code = 8;
@@ -203,8 +223,18 @@ pub const Mailbox = struct {
         }
     }
 
-    /// Queues TLB maintenance for the vCPU and returns the request's number for `waitDone`.
-    pub fn postFlush(mb: *Mailbox, what: Translations) u32 {
+    /// What `postFlush` returns.
+    pub const Post = struct {
+        /// The request's number, for `caughtUp`.
+        ticket: u32,
+        /// The queue is half full: the vCPU should look at it soon (`hurry`), before it turns
+        /// into dropping all translations.
+        urgent: bool,
+    };
+
+    /// Queues TLB maintenance for the vCPU and sets its `event_flush` (a seq_cst read-modify-
+    /// write, last). It doesn't leave its JIT code for it: `hurry` does that.
+    pub fn postFlush(mb: *Mailbox, what: Translations) Post {
         mb.lock.acquire();
         if (mb.n_flushes == max_flushes) {
             mb.flush_all = true;
@@ -212,11 +242,17 @@ pub const Mailbox = struct {
             mb.flushes[mb.n_flushes] = what;
             mb.n_flushes += 1;
         }
-        mb.posted +%= 1;
-        const ticket = mb.posted;
+        const ticket = mb.posted +% 1;
+        @atomicStore(u32, &mb.posted, ticket, .seq_cst);
+        const urgent = mb.n_flushes >= max_flushes / 2;
         mb.lock.release();
-        mb.kick(event_flush, false);
-        return ticket;
+        _ = @atomicRmw(u32, &mb.events, .Or, event_flush, .seq_cst);
+        return .{ .ticket = ticket, .urgent = urgent };
+    }
+
+    /// Makes the vCPU's JIT code leave at the next back edge, so it handles its events soon.
+    pub fn hurry(mb: *Mailbox) void {
+        if (mb.state) |s| store64(&s.limit, 0);
     }
 
     /// Queues the invalidation of the code on physical page `page`.
@@ -280,6 +316,58 @@ pub const Mailbox = struct {
         const done = @atomicLoad(u32, &mb.done, .seq_cst);
         return @as(i32, @bitCast(done -% ticket)) >= 0;
     }
+
+    /// Whether TLB maintenance posted to the vCPU isn't done yet (a vCPU that waits for others
+    /// does its own meanwhile: they may wait for it in turn).
+    pub fn flushPending(mb: *const Mailbox) bool {
+        return @atomicLoad(u32, &mb.posted, .seq_cst) != @atomicLoad(u32, &mb.done, .seq_cst);
+    }
+
+    /// Whether the vCPU may still use a translation that `what` removes, so a TLBI ...IS that
+    /// posted it must wait for the vCPU. Call it after `postFlush` (see vm/machine.zig
+    /// `flushAll`). No: it doesn't execute guest code, or `what` only removes translations of
+    /// an ASID other than the one it runs (and none of global pages it may have).
+    pub fn mustWait(mb: *const Mailbox, what: Translations) bool {
+        if (@atomicLoad(u32, &mb.running, .seq_cst) == 0) return false;
+        const space = @atomicLoad(u32, &mb.space, .seq_cst);
+        const asid: u16 = @truncate(space);
+        return switch (what) {
+            .all => true,
+            // (Global translations stay.)
+            .asid => |a| a == asid,
+            // Global translations of the VA go too: the upper half has the kernel's.
+            .va => |x| if (x.asid) |a|
+                x.va >> 55 & 1 != 0 or space & space_low_global != 0 or a == asid
+            else
+                true,
+        };
+    }
+};
+
+/// Where vCPUs that wait for others sleep: they sleep while `seq` is unchanged, and whoever
+/// may have ended a wait rings (`ring`), which changes it and wakes them, if there are any.
+pub const Doorbell = extern struct {
+    seq: u32 align(64) = 0,
+    /// How many vCPUs are about to sleep or sleep.
+    sleepers: u32 = 0,
+
+    /// Wakes the sleepers, if any. After the change that may end their wait (seq_cst): a
+    /// sleeper either sees the change after it counted itself in `sleepers`, or is counted when
+    /// this looks, and then it doesn't sleep (`seq` changed) or is woken.
+    pub fn ring(d: *Doorbell) void {
+        if (@atomicLoad(u32, &d.sleepers, .seq_cst) == 0) return;
+        _ = @atomicRmw(u32, &d.seq, .Add, 1, .seq_cst);
+        notify(&d.seq);
+    }
+
+    /// Sleeps until a `ring` (or `timeout_ns`, or spuriously), unless `ready(ctx)` already
+    /// holds after the sleeper counted itself.
+    pub fn sleep(d: *Doorbell, ctx: anytype, comptime ready: fn (@TypeOf(ctx)) bool, timeout_ns: i64) void {
+        const seq = @atomicLoad(u32, &d.seq, .seq_cst);
+        _ = @atomicRmw(u32, &d.sleepers, .Add, 1, .seq_cst);
+        if (!ready(ctx)) wait(&d.seq, seq, timeout_ns);
+        _ = @atomicRmw(u32, &d.sleepers, .Sub, 1, .seq_cst);
+    }
 };
 
 test Lock {
@@ -320,7 +408,12 @@ test Mailbox {
     // Flushes queue up to the limit, then turn into "all"; code pages are kept once each.
     @atomicStore(u32, &mb.running, 1, .seq_cst);
     var ticket: u32 = 0;
-    for (0..Mailbox.max_flushes + 1) |i| ticket = mb.postFlush(.{ .asid = @intCast(i) });
+    for (0..Mailbox.max_flushes + 1) |i| {
+        const post = mb.postFlush(.{ .asid = @intCast(i) });
+        try std.testing.expectEqual(i + 1 >= Mailbox.max_flushes / 2, post.urgent);
+        ticket = post.ticket;
+    }
+    try std.testing.expect(mb.flushPending());
     mb.postCode(7);
     mb.postCode(7);
     try std.testing.expect(!mb.caughtUp(ticket));
@@ -331,9 +424,50 @@ test Mailbox {
     try std.testing.expectEqual(ticket, w.ticket);
     mb.finish(w.ticket);
     try std.testing.expect(mb.caughtUp(ticket));
+    try std.testing.expect(!mb.flushPending());
     try std.testing.expect(mb.take().empty());
     // A vCPU that doesn't run is caught up by definition.
     _ = mb.postFlush(.all);
     @atomicStore(u32, &mb.running, 0, .seq_cst);
     try std.testing.expect(mb.caughtUp(mb.posted));
+}
+
+test "Mailbox.mustWait" {
+    var mb: Mailbox = .{};
+    const user: u64 = 0x40_0000;
+    const kernel: u64 = 0xffff_8000_0000_0000;
+    // Not running: never.
+    try std.testing.expect(!mb.mustWait(.all));
+    @atomicStore(u32, &mb.running, 1, .seq_cst);
+    mb.space = 5;
+    try std.testing.expect(mb.mustWait(.all));
+    try std.testing.expect(mb.mustWait(.{ .asid = 5 }));
+    try std.testing.expect(!mb.mustWait(.{ .asid = 6 }));
+    try std.testing.expect(mb.mustWait(.{ .va = .{ .va = user, .asid = 5 } }));
+    try std.testing.expect(!mb.mustWait(.{ .va = .{ .va = user, .asid = 6 } }));
+    // Any ASID, or the upper half (global kernel pages): always.
+    try std.testing.expect(mb.mustWait(.{ .va = .{ .va = user, .asid = null } }));
+    try std.testing.expect(mb.mustWait(.{ .va = .{ .va = kernel, .asid = 6 } }));
+    // With global pages in the lower half, TLBI by VA reaches them under any ASID.
+    mb.space = 5 | space_low_global;
+    try std.testing.expect(mb.mustWait(.{ .va = .{ .va = user, .asid = 6 } }));
+    try std.testing.expect(!mb.mustWait(.{ .asid = 6 }));
+}
+
+test Doorbell {
+    // Sleeping with the condition already true returns at once (the host's `wait` only yields).
+    var d: Doorbell = .{};
+    d.ring();
+    try std.testing.expectEqual(0, d.seq);
+    const True = struct {
+        fn f(_: void) bool {
+            return true;
+        }
+    };
+    d.sleep({}, True.f, 1000);
+    try std.testing.expectEqual(0, d.sleepers);
+    // A ring with a sleeper counted changes `seq`.
+    d.sleepers = 1;
+    d.ring();
+    try std.testing.expectEqual(1, d.seq);
 }
