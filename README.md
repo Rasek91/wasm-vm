@@ -2,14 +2,16 @@
 Run virtual machines in your browser: an aarch64 full-system emulator written from scratch in Zig
 and compiled to WebAssembly. It boots arm64 Linux in a Chrome tab with several vCPUs (a Web Worker
 each, on one shared memory), a JIT to wasm, virtio disks, a network through a Wisp server (or HTTP
-and HTTPS through the page's own fetch(), no server needed), a shared folder and a display, and
+and HTTPS through the page's own fetch(), no server needed, or the page joining your Tailscale
+tailnet), a shared folder and a display, and
 keeps disk writes and snapshots in the browser (OPFS). The `wasm-vm` command line tool serves the
 page, builds disk images, and is the Wisp server and a CORS proxy for the fetch network and the
 page's OCI pull.
 
 ## Build
 Needs [Zig](https://ziglang.org) 0.16.0; the tests also need node 22 or later, and `zig build e2e`
-Chrome or Chromium.
+Chrome or Chromium. The Tailscale network's `tailnet.wasm` needs [Go](https://go.dev) (the version
+in `src/tailnet/go.mod`, 1.27.5; an older `go` fetches it), and so does `build/site.sh`.
 ```sh
 zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for another mode)
 ```
@@ -27,6 +29,14 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
   (they change with the number of CPUs): build/wasm-reproducible.zig. `-Doptimize=Debug` builds
   keep both, for DevTools.
 - `zig-out/bare/`: the bare test programs (below).
+
+`build/tailnet.sh` adds `zig-out/web/tailnet.wasm`, the Tailscale network's end in the page
+(`#net=tailscale`, below; Go, src/tailnet/), with the Go toolchain's `wasm_exec.js` that loads it
+and `tailnet-licenses.txt` (the licences of the modules in it). Tailscale's version is pinned in
+src/tailnet/go.mod (and every module's checksum in go.sum), and the build is reproducible: the same
+Go and source give the same bytes in any directory (CI builds it twice and compares). It is about
+28 MB (6.5 MB with gzip, as GitHub Pages sends it), within its budget of 32 MB and 8 MB, which the
+script checks; the page loads it only for `#net=tailscale`.
 
 The site, what GitHub Pages serves (below), is the page with a demo image:
 ```sh
@@ -57,7 +67,8 @@ only the branch's latest versions: a package that has since been updated is gone
 Tests:
 ```sh
 zig build test          # unit tests (and the disk overlay's, in node)
-zig build test-node     # the bare programs on the wasm32 engine, and the fetch network, in node
+zig build test-node     # the bare programs on the wasm32 engine, the fetch and Tailscale networks, in node
+(cd src/tailnet && go test -tags unit ./...)   # the Tailscale network's Go side
 build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (needs the internet)
 ```
 `zig build e2e` starts `wasm-vm serve` with the page and zig-out/site/image and `wasm-vm wisp` with
@@ -103,7 +114,9 @@ browser's logs.
   (`--disable-features=LocalNetworkAccessChecks`).
 
 CI: `.github/workflows/ci.yml` checks the formatting, builds both engines and runs `zig build test`
-and `zig build test-node`. `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
+and `zig build test-node`, and for src/tailnet/ `gofmt`, `go vet` (for the host and for js/wasm),
+the Go unit tests with the race detector, and `build/tailnet.sh` twice from two directories (the
+same bytes). `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
 on it (every scenario in engine32 from a static server through coi-serviceworker, also `#oci=`
 from the site's registry there and `boot`, `apk` and `display` on the desktop demo, and every
 scenario in engine64 with 2 vCPUs from `wasm-vm serve`), on pull requests too; it pushes the demo
@@ -672,6 +685,55 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   replays with `?replay=` (no network then), and the log carries the CA the recording put into the
   initramfs and the device tree.
 
+Or let the page join your [Tailscale](https://tailscale.com) tailnet: with `#net=tailscale` the page
+becomes a node of it (an ephemeral one), with Tailscale's own client compiled to wasm, as
+[WebVM](https://webvm.io) does, and the guest reaches the tailnet's machines by their Tailscale
+addresses and, through an exit node you pick, the internet. No server of your own is needed: the
+page talks to Tailscale's coordination server and its DERP relays over HTTPS and WebSockets.
+```sh
+# http://localhost:8080/?image=/image/#net=tailscale&authkey=tskey-auth-...                    the tailnet
+# http://localhost:8080/?image=/image/#net=tailscale&authkey=tskey-auth-...&exitnode=<machine>  and the internet
+# http://localhost:8080/?image=/image/#net=tailscale        Tailscale's login page instead of a key
+ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/   # in the guest
+```
+- Login: `&authkey=` takes an auth key from the tailnet's admin console (Settings > Keys; best
+  reusable, ephemeral, and with a tag whose access rules allow what the guest needs). Like the rest
+  of the fragment it stays in the browser: the page's server never sees it, it goes only to
+  Tailscale's coordination server, and nothing stores it (but the browser's history keeps the URL).
+  Without a key the bar shows "Log in to Tailscale", a link to Tailscale's login page: the node
+  joins as whoever logs in there. The status line says how it's going (`net: tailscale ...`).
+- The node is ephemeral: the tailnet forgets it soon after the page is gone (the page logs it out
+  when it closes, which removes it at once). Its name is `&hostname=` (default `wasm-vm`; Tailscale
+  adds `-1`, `-2`... when the name is taken). `&controlurl=<https://...>` uses another coordination
+  server (e.g. Headscale).
+- Exit node: opt-in. `&exitnode=<name or Tailscale IP>` or `auto` (the first online one), or the
+  picker in the bar, which lists the tailnet's exit nodes (those not approved yet, and offline
+  ones, are marked). A machine offers itself with `tailscale set --advertise-exit-node`, and the
+  admin has to approve it (admin console, the machine's "Edit route settings");
+  [the network on a Raspberry Pi](#the-network-on-a-raspberry-pi) sets one up that keeps the
+  guests out of its LAN. Without an exit node the guest reaches the tailnet only: connections
+  elsewhere are refused at once ("No route to host").
+  A new exit node resets the guest's connections (the page's connection to the engine starts over),
+  once it answers a ping through the tailnet (or after 15 s), so the guest's first connections and
+  its IPv6 go through it.
+- What the guest gets: the same network as with `#wisp=` (10.0.2.15, the gateway 10.0.2.2, DNS
+  10.0.2.3, DHCP), and the engine's TCP/IP stack and NAT turn its connections into Wisp streams as
+  for a Wisp server; the far end is `tailnet.wasm` in a worker of the page, which opens each of them
+  in Tailscale's userspace network stack (gVisor's netstack): TCP (with the half-closes and the
+  downlink flow control of `wasm-vm wisp`), UDP, and ping (the echo requests go into the tailnet as
+  packets from the node's address, the replies come back the same way). The destinations: the
+  tailnet's machines (their 100.x.y.z and fd7a:115c:a1e0:: addresses, the subnets they route), and
+  everything else through the exit node, if one is in use. DNS goes to Tailscale's own resolver in
+  the page (`&dns=` changes that): MagicDNS names (`<machine>.<tailnet>.ts.net`), and the rest as
+  the tailnet's DNS settings say, through the exit node's resolver when there is one. IPv6: the
+  guest gets it (as with a Wisp server, above) if the exit node has it; `&ipv6=0` keeps it IPv4
+  only. No traceroute (ICMP errors), and no connections into the guest.
+- The tailnet's access rules apply to the node as to any (with a tagged key, its tag's).
+- `tailnet.wasm` (about 6.5 MB to download) loads only for `#net=tailscale`; `&tsverbose=1` puts
+  Tailscale's own logs on the console. Tailscale's log upload is left out of it.
+- Check mode records the network's messages as with the other networks: `?check=1#net=tailscale`
+  replays with `?replay=` and `#net=tailscale` (no key, no tailnet then).
+
 Share a directory with the guest: with `#share=` in the page's URL the guest gets a virtio-9p
 device, and mounts it with 9P2000.L:
 ```sh
@@ -940,13 +1002,16 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   check mode)
 - `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>&ipv6=0`: the guest's network through
   a Wisp server (above, with `wasm-vm wisp`'s half-close, ping and traceroute); without it (or
-  `#net=fetch`) the guest has no network card. IPv4 and, if the server reaches it, IPv6; `ipv6=0`
-  keeps the guest IPv4 only
+  `#net=fetch` or `#net=tailscale`) the guest has no network card. IPv4 and, if the server reaches
+  it, IPv6; `ipv6=0` keeps the guest IPv4 only
 - `#net=fetch&ports=<port,...>&proxy=<url prefix>&proxyhosts=<host,...>`: the guest's network
   through the page's `fetch()`, no server (above; WebSockets through the browser's
   WebSocketStream or WebSocket); `ports` are the TCP ports that take HTTP or TLS (default
   80,443,8080,8443); `proxy` a CORS proxy for the URLs of all hosts or of `proxyhosts` (e.g.
   `wasm-vm cors-proxy`, above)
+- `#net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&dns=<ip[:port]>&ipv6=0&tsverbose=1`:
+  the guest's network through the page's own node in your tailnet (above): its machines, and the
+  internet through the exit node; without `authkey` the page shows Tailscale's login link
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
@@ -1192,6 +1257,10 @@ The page reaches the server at `ws://<pi-lan-ip>:8080/`:
 
 ## Licences
 - wasm-vm: Apache License 2.0 (`LICENSE`).
+- `tailnet.wasm` (`build/tailnet.sh`): wasm-vm's src/tailnet/ compiled with Go and the modules it
+  uses, among them [Tailscale](https://github.com/tailscale/tailscale) and wireguard-go (BSD-3 and
+  MIT), gVisor (Apache 2.0) and Go itself (BSD-3), unmodified; `tailnet-licenses.txt` next to it has
+  each one's licence. `wasm_exec.js` is the Go toolchain's (BSD-3).
 - `web/vendor/`: xterm.js and coi-serviceworker, both MIT; versions and checksums in
   `web/vendor/README.md`.
 - The demo image (`build/demo-image.sh`): [Alpine Linux](https://alpinelinux.org) v3.24 for aarch64,

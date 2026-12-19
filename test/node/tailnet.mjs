@@ -1,0 +1,299 @@
+// The Tailscale network's end in the page (web/tailnet.js TailnetBackend on zig-out/web/tailnet.wasm,
+// from build/tailnet.sh) in node, with the wasm's loopback network instead of a tailnet (servers
+// inside the wasm on 127.0.0.1, ICMP echo answered in memory, 192.0.2.0/24 without a route): the
+// Wisp handshake and its extensions, TCP with both half-closes, HTTP, UDP, ping over IPv4 and IPv6,
+// refused and unreachable destinations, a protocol error, a new connection after a reset; and
+// TailNet's connection to the engine (it opens once vCPU 0 and the node are both ready, starts over
+// on a new exit node, drops the packets of an earlier connection), and the options.
+//   node test/node/tailnet.mjs <zig-out>
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { netOptions } from '../../web/net.js';
+import { TailNet, TailnetBackend, tailnetOptions } from '../../web/tailnet.js';
+
+const out = process.argv[2] ?? 'zig-out';
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// Wisp packets: type, u32 stream id (little-endian), payload.
+function packet(type, id, payload = new Uint8Array(0)) {
+  const p = new Uint8Array(5 + payload.length);
+  p[0] = type;
+  new DataView(p.buffer).setUint32(1, id, true);
+  p.set(payload, 5);
+  return p.buffer;
+}
+const connect = (id, kind, host, port) => {
+  const h = enc.encode(host);
+  const b = new Uint8Array(3 + h.length);
+  b[0] = kind;
+  new DataView(b.buffer).setUint16(1, port, true);
+  b.set(h, 3);
+  return packet(1, id, b);
+};
+const TCP = 1;
+const UDP = 2;
+const ICMP = 0xe1;
+const data = (id, bytes) => packet(2, id, typeof bytes === 'string' ? enc.encode(bytes) : bytes);
+const close = (id) => packet(4, id, new Uint8Array([2]));
+const shutdown = (id) => packet(0xe0, id);
+const extension = (id, payload = []) => {
+  const b = new Uint8Array(5 + payload.length);
+  b[0] = id;
+  new DataView(b.buffer).setUint32(1, payload.length, true);
+  b.set(payload, 5);
+  return b;
+};
+// The engine's INFO, as src/wisp/client.zig sends it to a server with all of wasm-vm's extensions
+// this one has (half-close, ICMP, downlink half-close, a 1 MiB downlink window).
+const clientInfo = () => {
+  const window = new Uint8Array(4);
+  new DataView(window.buffer).setUint32(0, 1 << 20, true);
+  const exts = [extension(1), extension(5), extension(0xe0), extension(0xe1), extension(0xe2), extension(0xe4, [...window])];
+  return packet(5, 0, new Uint8Array([2, 0, ...exts.flatMap((e) => [...e])]));
+};
+function extensions(payload) {
+  const list = [];
+  for (let at = 2; at < payload.length;) {
+    const n = new DataView(payload.buffer, payload.byteOffset + at + 1, 4).getUint32(0, true);
+    list.push([payload[at], [...payload.subarray(at + 5, at + 5 + n)]]);
+    at += 5 + n;
+  }
+  return list;
+}
+
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, what, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error(`timeout: ${what}`);
+    await tick(5);
+  }
+}
+
+// The engine's side: the packets the backend sends.
+class Engine {
+  constructor(backend) {
+    this.backend = backend;
+    this.packets = [];
+  }
+
+  got(ps) {
+    for (const buf of ps) {
+      const b = new Uint8Array(buf);
+      this.packets.push({ type: b[0], id: new DataView(buf).getUint32(1, true), payload: b.subarray(5) });
+    }
+  }
+
+  send(...ps) {
+    const error = this.backend.input(ps);
+    assert.equal(error, null);
+  }
+
+  of(id, type = null) {
+    return this.packets.filter((p) => p.id === id && (type === null || p.type === type));
+  }
+
+  text(id) {
+    return dec.decode(Buffer.concat(this.of(id, 2).map((p) => p.payload)));
+  }
+
+  async closed(id) {
+    await until(() => this.of(id, 4).length > 0, `CLOSE on stream ${id}`);
+    return this.of(id, 4)[0].payload[0];
+  }
+}
+
+if (!existsSync(join(out, 'web/tailnet.wasm'))) {
+  console.log(`skipped: no ${join(out, 'web/tailnet.wasm')} (build/tailnet.sh builds it, with Go)`);
+  process.exit(process.env.TAILNET_REQUIRED ? 1 : 0);
+}
+await import(pathToFileURL(resolve(out, 'web/wasm_exec.js')).href);
+const module = new WebAssembly.Module(readFileSync(join(out, 'web/tailnet.wasm')));
+let engine = null;
+const statuses = [];
+const backend = await TailnetBackend.start(module, globalThis.Go, {
+  config: { loopback: true },
+  send: (ps) => engine.got(ps),
+  onStatus: (s) => statuses.push(s),
+});
+engine = new Engine(backend);
+
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+test('the handshake: INFO with UDP, stream confirmation and wasm-vm\'s extensions, then the window', async () => {
+  backend.open();
+  await until(() => engine.packets.length >= 2, 'INFO and CONTINUE');
+  const [info, window] = engine.packets;
+  assert.equal(info.type, 5);
+  assert.deepEqual([...info.payload.subarray(0, 2)], [2, 0]);
+  assert.deepEqual(extensions(info.payload), [[1, []], [5, []], [0xe0, []], [0xe2, []], [0xe4, []], [0xe1, [3]]]);
+  assert.equal(window.type, 3);
+  assert.equal(window.id, 0);
+  assert.equal(new DataView(window.payload.buffer, window.payload.byteOffset).getUint32(0, true), 128);
+  engine.send(clientInfo());
+  assert.deepEqual(statuses.at(-1), { state: 'Running', self: 'loopback', peers: 0 });
+});
+
+test('TCP: confirmed, data both ways, the guest\'s FIN and the destination\'s, then the CLOSE', async () => {
+  engine.send(connect(1, TCP, '127.0.0.1', 7));
+  await until(() => engine.of(1, 3).length === 1, 'the stream confirmation');
+  engine.send(data(1, 'hello '), data(1, 'tailnet'), shutdown(1));
+  await until(() => engine.of(1, 0xe0).length === 1, 'the destination\'s FIN');
+  assert.equal(engine.text(1), 'HELLO TAILNET');
+  // Both sides are done: the server ends the stream.
+  assert.equal(await engine.closed(1), 0x02);
+});
+
+test('HTTP over a TCP stream', async () => {
+  engine.send(connect(2, TCP, '127.0.0.1', 80));
+  await until(() => engine.of(2, 3).length === 1, 'the stream confirmation');
+  engine.send(data(2, 'GET / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n'));
+  await until(() => engine.of(2, 0xe0).length === 1, 'the end of the response');
+  const text = engine.text(2);
+  assert.match(text, /^HTTP\/1\.1 200 OK\r\n/);
+  assert.ok(text.endsWith('\r\n\r\nhello from the loopback tailnet\n'), text);
+  engine.send(close(2));
+});
+
+test('UDP: each datagram on its own', async () => {
+  engine.send(connect(3, UDP, '127.0.0.1', 9));
+  engine.send(data(3, 'one'), data(3, 'two'));
+  await until(() => engine.of(3, 2).length === 2, 'two datagrams back');
+  assert.deepEqual(engine.of(3, 2).map((p) => dec.decode(p.payload)), ['one', 'two']);
+  engine.send(close(3));
+});
+
+test('ping: echo replies over IPv4 and IPv6', async () => {
+  const request = (type) => new Uint8Array([type, 0, 0, 0, 0x12, 0x34, 0, 7, 0xaa, 0xbb]);
+  engine.send(connect(4, ICMP, '100.64.0.1', 0), data(4, request(8)));
+  engine.send(connect(5, ICMP, 'fd7a:115c:a1e0::1', 0), data(5, request(128)));
+  await until(() => engine.of(4, 2).length === 1 && engine.of(5, 2).length === 1, 'the echo replies');
+  assert.deepEqual([...engine.of(4, 2)[0].payload], [0, 0, 0, 0, 0x12, 0x34, 0, 7, 0xaa, 0xbb]);
+  assert.deepEqual([...engine.of(5, 2)[0].payload], [129, 0, 0, 0, 0x12, 0x34, 0, 7, 0xaa, 0xbb]);
+  engine.send(close(4), close(5));
+});
+
+test('refused, unreachable and invalid destinations get the CLOSE reason the engine maps', async () => {
+  engine.send(connect(6, TCP, '127.0.0.1', 8));
+  assert.equal(await engine.closed(6), 0x44);
+  engine.send(connect(7, TCP, '192.0.2.1', 80));
+  assert.equal(await engine.closed(7), 0x42);
+  engine.send(connect(8, UDP, '192.0.2.1', 53));
+  assert.equal(await engine.closed(8), 0x42);
+  engine.send(connect(9, ICMP, '192.0.2.1', 0));
+  assert.equal(await engine.closed(9), 0x42);
+  engine.send(connect(10, TCP, 'peer.example', 80));
+  assert.equal(await engine.closed(10), 0x42);
+  engine.send(connect(11, TCP, '127.0.0.1', 0));
+  assert.equal(await engine.closed(11), 0x41);
+  const c = backend.counters();
+  assert.equal(c.active, 0);
+  assert.equal(c.refused, 6);
+  // Streams opened (those whose connect failed too).
+  assert.equal(c.tcp, 4);
+  assert.equal(c.udp, 2);
+  assert.equal(c.icmp, 3);
+});
+
+test('a protocol error, a reset that cuts the streams, and a new connection', async () => {
+  assert.match(backend.input([new Uint8Array([2, 1]).buffer]), /truncated/);
+  engine.send(connect(12, TCP, '127.0.0.1', 7));
+  await until(() => engine.of(12, 3).length === 1, 'the stream confirmation');
+  backend.reset();
+  assert.equal(backend.counters().active, 0);
+  engine.packets = [];
+  backend.open();
+  await until(() => engine.packets.length >= 2, 'a new handshake');
+  assert.equal(engine.packets[0].type, 5);
+  await tick(50);
+  assert.equal(engine.of(12).length, 0);
+});
+
+// TailNet on the main thread, with a stand-in for its worker.
+function tailNet() {
+  const delivered = [];
+  const posted = [];
+  const reported = [];
+  const net = new TailNet((m) => delivered.push(m), (s) => reported.push(s));
+  net.worker = { postMessage: (m) => posted.push(m) };
+  return { net, delivered, posted, reported };
+}
+
+test('TailNet: the engine connects once vCPU 0 and the node are ready, again on a new exit node', () => {
+  const { net, delivered, posted, reported } = tailNet();
+  net.message({ type: 'status', status: { state: 'NeedsLogin', loginURL: 'https://login.example/a' } });
+  net.open();
+  assert.deepEqual(delivered, []);
+  assert.equal(reported.at(-1).state, 'connecting');
+  assert.equal(reported.at(-1).tailscale.loginURL, 'https://login.example/a');
+  // An exit node that hasn't answered yet: the engine waits for it.
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '', exitNodePending: true } });
+  assert.deepEqual(delivered, []);
+  assert.equal(reported.at(-1).state, 'connecting');
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  assert.deepEqual(delivered, [{ type: 'net-open', protocol: 'wisp-v2' }]);
+  assert.deepEqual(posted, [{ type: 'open', generation: 1 }]);
+  assert.equal(reported.at(-1).state, 'open');
+  // Packets of this connection go to the engine; those of an earlier one don't.
+  const bytes = new ArrayBuffer(5);
+  net.message({ type: 'packets', packets: [bytes], generation: 1 });
+  net.message({ type: 'packets', packets: [new ArrayBuffer(5)], generation: 0 });
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].bytes, bytes);
+  // The same status again changes nothing; a new exit node starts over.
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  assert.equal(delivered.length, 2);
+  // A new exit node: the connection stays while it is pending, then starts over.
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '', exitNodePending: true } });
+  assert.equal(delivered.length, 2);
+  net.message({ type: 'status', status: { state: 'Running', exitNode: 'pi' } });
+  assert.deepEqual(delivered.slice(2).map((m) => m.type), ['net-close', 'net-open']);
+  assert.deepEqual(posted.slice(1), [{ type: 'reset' }, { type: 'open', generation: 2 }]);
+  // The node stops: the engine's connection closes until it runs again.
+  net.message({ type: 'status', status: { state: 'Starting', exitNode: 'pi' } });
+  assert.equal(delivered.at(-1).type, 'net-close');
+  net.send([new ArrayBuffer(5)]);
+  assert.equal(posted.at(-1).type, 'reset');
+  net.message({ type: 'protocol', error: 'truncated' });
+  assert.equal(delivered.at(-1).type, 'net-close');
+  net.setExitNode('auto');
+  net.login();
+  assert.deepEqual(posted.slice(-2), [{ type: 'exitnode', name: 'auto' }, { type: 'login' }]);
+  net.message({ type: 'error', message: 'tailnet.wasm: 404 Not Found' });
+  assert.equal(reported.at(-1).state, 'closed');
+  assert.equal(reported.at(-1).error, 'tailnet.wasm: 404 Not Found');
+});
+
+test('options', () => {
+  const p = (s) => new URLSearchParams(s);
+  assert.equal(tailnetOptions(p('net=fetch')), null);
+  assert.deepEqual(tailnetOptions(p('net=tailscale')), { mode: 'tailscale', authKey: '', hostname: 'wasm-vm', controlURL: '', exitNode: '',
+    verbose: false, resolver: '100.100.100.100', resolverPort: 53, ipv6: true });
+  assert.deepEqual(netOptions('#net=tailscale&authkey=tskey-auth-abc-def&exitnode=pi&hostname=vm-1&dns=1.1.1.1&ipv6=0&tsverbose=1&controlurl=https://hs.example'),
+    { mode: 'tailscale', authKey: 'tskey-auth-abc-def', hostname: 'vm-1', controlURL: 'https://hs.example', exitNode: 'pi', verbose: true,
+      resolver: '1.1.1.1', resolverPort: 53, ipv6: false });
+  assert.throws(() => netOptions('#net=tailscale&wisp=ws://x/'), /exclude each other/);
+  assert.throws(() => netOptions('#net=tailscale&hostname=a_b'), /#hostname=/);
+  assert.throws(() => netOptions('#net=tailscale&controlurl=http://hs.example'), /#controlurl=/);
+  assert.throws(() => netOptions('#net=tailscale&dns=fd00::1'), /#dns=/);
+  assert.throws(() => netOptions('#net=tailscale&ipv6=2'), /#ipv6=/);
+  assert.throws(() => netOptions('#net=tailscale&authkey=a b'), /#authkey=/);
+  assert.throws(() => netOptions('#net=bogus'), /fetch, tailscale, or wisp/);
+});
+
+let failed = 0;
+for (const t of tests) {
+  try {
+    await t.fn();
+    console.log(`ok   ${t.name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${t.name}\n     ${e.stack}`);
+  }
+}
+console.log(`${tests.length - failed} of ${tests.length} passed`);
+process.exit(failed ? 1 : 0);

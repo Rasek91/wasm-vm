@@ -70,7 +70,7 @@
 //   #wisp=<url>&token=<token>&dns=<ip[:port]>&ipv6=0
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
-//                    the page's server. Without it (or #net=fetch) the guest has no network card.
+//                    the page's server. Without it (or #net=) the guest has no network card.
 //                    The guest gets IPv4 and IPv6 (SLAAC); ipv6=0 leaves it IPv4 only.
 //   #net=fetch&ports=<port,...>
 //                    networking without a server: the guest's HTTP and HTTPS requests are made with
@@ -79,6 +79,11 @@
 //                    /init; http://ca.wasm-vm.internal/ serves it), other TCP and UDP are refused.
 //                    TCP to <ports> (default 80,443,8080,8443) is HTTP or TLS; see fetchnet.js for
 //                    what the browser allows (CORS). Fetch failures are 502s for the guest.
+//   #net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
+//                    networking through the owner's tailnet: the page joins it as an ephemeral node
+//                    (Tailscale's client in tailnet.wasm, loaded only then), the guest reaches its
+//                    machines, and the internet through the exit node if one is picked (also in the
+//                    bar). Without authkey the bar shows Tailscale's login link. See tailnet.js.
 //   #share=opfs[:<dir>]|pick[:new]&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
@@ -150,6 +155,7 @@ import { Terminal } from './vendor/xterm.mjs';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
+import { TailNet } from './tailnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { Display, displayOptions, virglAvailable } from './display.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
@@ -187,7 +193,7 @@ const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
-// The network's end in the page: net.js WispSocket, or fetchnet.js FetchNet.
+// The network's end in the page: net.js WispSocket, fetchnet.js FetchNet, or tailnet.js TailNet.
 let wisp = null;
 // The network's state for the status line and window.vmLive (set by main).
 let net = null;
@@ -223,6 +229,27 @@ function status(text, error = false, holdMs = 0) {
   heldUntil = holdMs ? performance.now() + holdMs : 0;
   statusLine.textContent = `${build} · ${text}`;
   statusLine.classList.toggle('error', error);
+}
+
+// The Tailscale network's controls in the bar (tailnet.js): the link to Tailscale's login page
+// while the node waits for one, and the exit node picker once there are exit nodes.
+function tailnetControls(t) {
+  if (!t) return;
+  const login = document.getElementById('ts-login');
+  login.hidden = !t.loginURL;
+  if (t.loginURL) login.href = t.loginURL;
+  const picker = document.getElementById('exit-node');
+  const nodes = t.exitNodes ?? [];
+  picker.hidden = t.state !== 'Running' || (nodes.length === 0 && !t.exitNodeWanted);
+  const options = [['', 'no exit node', false], ['auto', 'exit node: auto', false],
+    ...nodes.map((n) => [n.name, `exit node: ${n.name}${n.approved ? '' : ' (not approved)'}${n.online ? '' : ' (offline)'}`, !n.approved])];
+  const key = JSON.stringify(options);
+  if (picker.dataset.key !== key) {
+    picker.dataset.key = key;
+    picker.replaceChildren(...options.map(([value, label, disabled]) => Object.assign(document.createElement('option'), { value, textContent: label, disabled })));
+    picker.onchange = () => wisp?.setExitNode?.(picker.value);
+  }
+  if (document.activeElement !== picker) picker.value = t.exitNodeWanted ?? '';
 }
 
 function finish(result) {
@@ -527,6 +554,18 @@ async function main() {
       console.info(`fetch network: ${wisp.caNote}`);
     }
   }
+  // The Tailscale network logs in while the machine boots (tailnet.wasm loads only now).
+  if (network?.mode === 'tailscale' && !replay) {
+    wisp = TailNet.start(network, {
+      deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
+      onStatus: (s) => {
+        tailnetControls(s.tailscale);
+        if (!net) return;
+        net.socket = s;
+        live();
+      },
+    });
+  }
   const share = shareOptions(location.hash);
   if (share?.kind === 'pick') {
     const picked = await pickFolder(document.getElementById('pick'), document.getElementById('pick-again'), { fresh: share.fresh, status });
@@ -814,6 +853,15 @@ async function main() {
         `${f.refused ? `, ${f.refused} refused` : ''}, ${((f.down ?? 0) / 1e6).toFixed(1)} MB in, ${((f.up ?? 0) / 1e6).toFixed(1)} MB out` +
         `${f.failed && f.last_error ? ` · last failure: ${f.last_error.slice(0, 120)}` : ''}`;
     }
+    if (s.protocol === 'tailscale') {
+      const t = s.tailscale ?? {};
+      const c = s.counters ?? {};
+      const state = s.error ?? (t.state === 'Running' ? `${t.self ?? 'running'}, ${t.peers} peer${t.peers === 1 ? '' : 's'}` :
+        t.state === 'NeedsLogin' ? 'log in (link on the right)' : (t.state ?? 'loading').toLowerCase());
+      return ` · net: tailscale ${state}${t.exitNode ? `, exit node ${t.exitNode}` : ''}` +
+        `${s.state === 'open' ? `, ${c.tcp ?? 0} TCP, ${c.udp ?? 0} UDP, ${((c.bytesDown ?? 0) / 1e6).toFixed(1)} MB in, ` +
+          `${((c.bytesUp ?? 0) / 1e6).toFixed(1)} MB out` : ''}${t.error ? ` · ${t.error.slice(0, 160)}` : ''}`;
+    }
     if (s.state !== 'open') return ` · net: ${s.state === 'closed' ? `${s.error}, retrying in ${s.retryMs / 1000} s` : 'connecting'}`;
     const e = net.engine;
     return ` · net: wisp ${s.protocol ? 'v2' : 'v1'}${e ? `, ${e.tcp} TCP, ${e.udp} UDP, ${(e.down / 1e6).toFixed(1)} MB in, ` +
@@ -893,7 +941,7 @@ async function main() {
           document.getElementById('screen').focus();
         }
         // Replaying, the network's messages come from the log.
-        if (network?.mode === 'fetch' && !replay) wisp?.open();
+        if ((network?.mode === 'fetch' || network?.mode === 'tailscale') && !replay) wisp?.open();
         if (network?.mode === 'wisp' && !replay) {
           wisp = new WispSocket(network, {
             deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
@@ -911,7 +959,8 @@ async function main() {
         wisp?.send(data.packets);
         break;
       case 'net-failed':
-        wisp?.restart(network.mode === 'fetch' ? 'the fetch network broke the protocol' : 'the Wisp server broke the protocol');
+        wisp?.restart(network.mode === 'fetch' ? 'the fetch network broke the protocol' : network.mode === 'tailscale' ?
+          'the Tailscale network broke the protocol' : 'the Wisp server broke the protocol');
         break;
       case 'net-credit':
         wisp?.credit?.(data.list);

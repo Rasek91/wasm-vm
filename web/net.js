@@ -10,8 +10,9 @@
 //   subprotocol `wisp-token.<token>` next to `wisp-v2`, which is what a browser can send; a URL
 //   with ?token= works too.
 // - dns: where the guest's DNS requests (to 10.0.2.3) go, default 1.1.1.1:53.
-// Or #net=fetch: no server, HTTP(S) through the page's fetch() (fetchnet.js). Without either the
-// guest has no network card.
+// Or #net=fetch: no server, HTTP(S) through the page's fetch() (fetchnet.js). Or #net=tailscale:
+// the page joins a tailnet, and the guest's traffic goes to its peers and through its exit node
+// (tailnet.js). Without any of them the guest has no network card.
 //
 // Main thread (WispSocket): the WebSocket, reconnecting with a growing delay after it closes; its
 // messages go to vCPU 0's worker as they come, and what the engine sends comes back from it.
@@ -23,6 +24,7 @@
 // control extension keeps each stream within 1 MiB of what the guest took (engine/net/nat.zig).
 
 import { fetchOptions } from './fetchnet.js';
+import { tailnetOptions } from './tailnet.js';
 
 const DATA = 0x02;
 const CLOSE = 0x04;
@@ -31,8 +33,8 @@ const SHUTDOWN = 0xe0;
 const MIN_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
 
-// The page's network options from its URL fragment ({ mode: 'wisp' | 'fetch', ... }), or null
-// without #wisp= or #net=fetch.
+// The page's network options from its URL fragment ({ mode: 'wisp' | 'fetch' | 'tailscale', ... }),
+// or null without #wisp= or #net=.
 export function netOptions(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const fetchNet = fetchOptions(params);
@@ -40,7 +42,9 @@ export function netOptions(hash) {
     if (params.has('wisp')) throw new Error('#net=fetch and #wisp= exclude each other: pick one');
     return fetchNet;
   }
-  if (params.has('net') && params.get('net') !== 'wisp') throw new Error(`#net= is fetch, or wisp (with #wisp=), not ${params.get('net')}`);
+  const tailnet = tailnetOptions(params);
+  if (tailnet) return tailnet;
+  if (params.has('net') && params.get('net') !== 'wisp') throw new Error(`#net= is fetch, tailscale, or wisp (with #wisp=), not ${params.get('net')}`);
   const url = params.get('wisp');
   if (!url) {
     if (params.get('net') === 'wisp') throw new Error('#net=wisp needs #wisp=<url>');

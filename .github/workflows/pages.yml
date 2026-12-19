@@ -39,6 +39,11 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.16.0
+      # tailnet.wasm (#net=tailscale, build/tailnet.sh)
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/tailnet/go.mod
+          cache-dependency-path: src/tailnet/go.sum
       # The Alpine downloads (a package's file name has its version: updates are new files).
       - uses: actions/cache@v4
         with:

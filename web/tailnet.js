@@ -1,0 +1,253 @@
+// The Tailscale network (#net=tailscale): the page itself joins the owner's tailnet as an
+// ephemeral node, with Tailscale's userspace client compiled to wasm (tailnet.wasm, from
+// src/tailnet/, built by build/tailnet.sh; Go, BSD-3 like Tailscale itself). The engine's stack
+// (net.js NetHost on vCPU 0's worker) talks Wisp as it does with a server, and the other end is
+// tailnet.wasm in a worker of its own (tailnet-worker.js): each TCP connection, UDP flow and ping
+// of the guest becomes a connection of Tailscale's netstack, to the tailnet's peers directly
+// (their Tailscale IPs, and the subnets they route) and to the internet through an exit node, if
+// one is picked. The node reaches Tailscale's control server and DERP relays over HTTPS and
+// WebSockets, so no server of the page's own is needed.
+//
+//   #net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
+// - authkey: a Tailscale auth key (made in the tailnet's admin console, best reusable and
+//   ephemeral). It stays in the browser (the fragment never reaches the page's server) and goes
+//   only to Tailscale's control server. Without it, the page shows a link to Tailscale's login
+//   page instead, and the node joins as whoever logs in there.
+// - exitnode: the exit node for the internet: a node's name or Tailscale IP, or `auto` (the first
+//   online one). Opt-in: without it the guest reaches the tailnet only. The page has a picker too.
+//   The node must offer itself (`tailscale set --advertise-exit-node`) and the admin must have
+//   approved it.
+// - hostname: the node's name in the tailnet (default wasm-vm; Tailscale adds -1, -2... if taken).
+// - controlurl: another coordination server (e.g. Headscale), https://.
+// - dns: where the guest's DNS requests (to 10.0.2.3) go, default 100.100.100.100: Tailscale's
+//   own resolver in the page, with MagicDNS names, and the rest through the exit node's resolver
+//   (or the tailnet's DNS settings).
+// - ipv6=0: no IPv6 for the guest. With it, the guest gets IPv6 if the exit node has it.
+// - tsverbose=1: Tailscale's own logs to the console.
+// The node is ephemeral: the tailnet forgets it soon after the page goes away (the page logs it
+// out when it can).
+//
+// This file: the options, TailnetBackend (tailnet.wasm, for the worker and for node tests) and
+// TailNet (the main thread's end, WispSocket's twin).
+
+const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+// How long packets for the engine collect before they go out together.
+const FLUSH_MS = 0;
+
+// The Tailscale network's options from the URL fragment's parameters, or null without
+// #net=tailscale.
+export function tailnetOptions(params) {
+  if (params.get('net') !== 'tailscale') return null;
+  if (params.has('wisp')) throw new Error('#net=tailscale and #wisp= exclude each other: pick one');
+  const authKey = params.get('authkey') ?? '';
+  if (/[\s#&]/.test(authKey)) throw new Error('#authkey= must be a Tailscale auth key (tskey-...)');
+  const hostname = params.get('hostname') ?? 'wasm-vm';
+  if (!/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(hostname)) {
+    throw new Error(`#hostname= must be a host name (letters, digits and '-', up to 63), not ${hostname}`);
+  }
+  const controlURL = params.get('controlurl') ?? '';
+  if (controlURL && !/^https:\/\/[^/\s]+/.test(controlURL)) throw new Error(`#controlurl= must be an https:// URL, not ${controlURL}`);
+  const exitNode = params.get('exitnode') ?? '';
+  if (/\s/.test(exitNode)) throw new Error(`#exitnode= must be a node's name or Tailscale IP, or auto, not ${exitNode}`);
+  const [ip, port = '53'] = (params.get('dns') ?? '100.100.100.100:53').split(':');
+  const m = IPV4.exec(ip);
+  if (!m || m.slice(1).some((o) => Number(o) > 255) || !(Number(port) > 0 && Number(port) < 65536 && Number.isInteger(Number(port)))) {
+    throw new Error(`#dns= must be an IPv4 address and optionally a port, not ${params.get('dns')}`);
+  }
+  const ipv6 = params.get('ipv6') ?? '1';
+  if (ipv6 !== '0' && ipv6 !== '1') throw new Error(`#ipv6= is 1 (the default) or 0, not ${ipv6}`);
+  return { mode: 'tailscale', authKey, hostname, controlURL, exitNode, verbose: params.get('tsverbose') === '1',
+    resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1' };
+}
+
+// tailnet.wasm: `Go` is wasm_exec.js's (the Go toolchain's, next to tailnet.wasm). `send(packets)`
+// gets the Wisp packets for the engine (ArrayBuffers), `onStatus(status)` the node's status
+// (state, loginURL, self, addresses, peers, exitNode, exitNodes, error). `loopback`: no tailnet,
+// test servers inside the wasm instead (node tests).
+export class TailnetBackend {
+  static async start(module, Go, { config, send, onStatus }) {
+    const go = new Go();
+    const instance = await WebAssembly.instantiate(module, go.importObject);
+    go.run(instance).catch?.((e) => console.error(`tailnet: ${e.message}`));
+    const backend = new TailnetBackend(send);
+    const api = globalThis.tailnetStart(config, {
+      send: (bytes) => backend.queue(bytes),
+      status: (json) => onStatus(JSON.parse(json)),
+    });
+    if (typeof api === 'string') throw new Error(`tailnet: ${api}`);
+    backend.api = api;
+    return backend;
+  }
+
+  constructor(send) {
+    this.send = send;
+    this.pending = [];
+    this.timer = null;
+  }
+
+  queue(bytes) {
+    this.pending.push(bytes.buffer);
+    if (this.timer === null) this.timer = setTimeout(() => this.flush(), FLUSH_MS);
+  }
+
+  flush() {
+    this.timer = null;
+    const packets = this.pending;
+    this.pending = [];
+    if (packets.length > 0) this.send(packets);
+  }
+
+  // The engine's "WebSocket" opened: the handshake goes out.
+  open() {
+    this.pending = [];
+    this.api.open();
+  }
+
+  // The engine's connection is gone: every stream with it.
+  reset() {
+    this.api.reset();
+    this.pending = [];
+  }
+
+  // Wisp packets from the engine. Returns an error message if one broke the protocol.
+  input(packets) {
+    for (const p of packets) {
+      const error = this.api.input(new Uint8Array(p));
+      if (error) return error;
+    }
+    return null;
+  }
+
+  setExitNode(name) {
+    this.api.setExitNode(name);
+  }
+
+  login() {
+    this.api.login();
+  }
+
+  logout() {
+    this.api.logout();
+  }
+
+  counters() {
+    return JSON.parse(this.api.counters());
+  }
+}
+
+// The main thread's end: tailnet-worker.js runs TailnetBackend. The same interface as net.js
+// WispSocket: `deliver(message, transfer)` posts to vCPU 0's worker, `onStatus(state)` gets the
+// state ({ state, protocol: 'tailscale', tailscale: the node's status, counters }). The engine's
+// "WebSocket" opens once vCPU 0 is up (`open`) and the node is running, and starts over when the
+// exit node changes (the guest's connections get resets; it finds out about IPv6 again).
+export class TailNet {
+  static start(options, { deliver, onStatus }) {
+    const net = new TailNet(deliver, onStatus);
+    net.worker = new Worker(new URL('./tailnet-worker.js', import.meta.url), { type: 'module' });
+    net.worker.onerror = (e) => net.failed(`the worker failed: ${e.message}`);
+    net.worker.onmessage = ({ data }) => net.message(data);
+    net.worker.postMessage({ type: 'init', config: { authKey: options.authKey, controlURL: options.controlURL, hostname: options.hostname,
+      exitNode: options.exitNode, verbose: options.verbose } });
+    addEventListener('pagehide', () => net.stop());
+    return net;
+  }
+
+  constructor(deliver, onStatus) {
+    Object.assign(this, { deliver, onStatus });
+    this.node = { state: 'loading' };
+    this.engineReady = false;
+    this.connected = false;
+    this.exitNode = '';
+    this.generation = 0;
+    this.error = null;
+    this.counters = {};
+  }
+
+  message(m) {
+    switch (m.type) {
+      case 'packets':
+        // Not those of an earlier connection still on their way.
+        if (!this.connected || m.generation !== this.generation) break;
+        for (const bytes of m.packets) this.deliver({ type: 'net-message', bytes }, [bytes]);
+        break;
+      case 'status':
+        this.node = m.status;
+        this.settle();
+        break;
+      case 'counters':
+        this.counters = m.counters;
+        this.report();
+        break;
+      case 'protocol':
+        this.restart(`the engine broke the protocol (${m.error})`);
+        break;
+      case 'error':
+        this.failed(m.message);
+        break;
+    }
+  }
+
+  failed(message) {
+    this.error = message;
+    console.error(`tailscale: ${message}`);
+    this.report();
+  }
+
+  // Connects the engine once both ends are ready (and a new exit node answers through the tailnet,
+  // or had 15 s to, so the engine's IPv6 check goes through it); starts over on a new exit node;
+  // disconnects if the node stops running.
+  settle() {
+    const running = this.node.state === 'Running';
+    const exitNode = this.node.exitNode ?? '';
+    if (this.connected && (!running || exitNode !== this.exitNode)) this.disconnect();
+    if (!this.connected && running && this.engineReady && !this.node.exitNodePending) {
+      this.exitNode = exitNode;
+      this.connected = true;
+      this.generation++;
+      this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
+      this.worker.postMessage({ type: 'open', generation: this.generation });
+    }
+    this.report();
+  }
+
+  disconnect() {
+    this.connected = false;
+    this.deliver({ type: 'net-close' });
+    this.worker.postMessage({ type: 'reset' });
+  }
+
+  report() {
+    const state = this.error ? 'closed' : this.connected ? 'open' : 'connecting';
+    this.onStatus({ state, protocol: 'tailscale', error: this.error, tailscale: this.node, counters: this.counters });
+  }
+
+  // vCPU 0 is up.
+  open() {
+    this.engineReady = true;
+    this.settle();
+  }
+
+  send(packets) {
+    if (this.connected) this.worker.postMessage({ type: 'input', packets }, packets);
+  }
+
+  // The engine found a protocol error, or the backend did: start over.
+  restart(why) {
+    console.warn(`tailscale: ${why}: starting over`);
+    if (this.connected) this.disconnect();
+    this.settle();
+  }
+
+  setExitNode(name) {
+    this.worker.postMessage({ type: 'exitnode', name });
+  }
+
+  login() {
+    this.worker.postMessage({ type: 'login' });
+  }
+
+  // The page goes away: the node logs out (the tailnet drops it at once).
+  stop() {
+    this.worker?.postMessage({ type: 'logout' });
+  }
+}
