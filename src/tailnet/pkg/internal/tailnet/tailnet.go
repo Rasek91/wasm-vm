@@ -188,7 +188,8 @@ func (node *Node) notified(notification ipn.Notify) {
 		node.status.State = state.String()
 		switch state {
 		case ipn.NeedsLogin:
-			login = node.config.AuthKey == "" && !node.loginStarted
+			// a new node needs a login even with an auth key: Start alone doesn't log in (as tsnet does)
+			login = !node.loginStarted
 			node.loginStarted = node.loginStarted || login
 		case ipn.Running:
 			node.status.LoginURL = ""
@@ -203,7 +204,7 @@ func (node *Node) notified(notification ipn.Notify) {
 	}
 	node.mutex.Unlock()
 	if login {
-		// Tailscale's login page, shown by the page
+		// with an auth key the node registers with it, without one Tailscale's login page comes
 		go func() {
 			if loginErr := node.backend.StartLoginInteractive(context.Background()); loginErr != nil {
 				node.logger.Error("Could not start the interactive login", "error", loginErr)
