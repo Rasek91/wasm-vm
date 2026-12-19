@@ -227,6 +227,14 @@ export class TailNet {
     this.settle();
   }
 
+  // The engine is gone (the machine restarts, or powered off): its connection with it, until the
+  // next one is up (`open`). The node stays logged in.
+  detach() {
+    this.engineReady = false;
+    if (this.connected) this.disconnect();
+    this.report();
+  }
+
   send(packets) {
     if (this.connected) this.worker.postMessage({ type: 'input', packets }, packets);
   }

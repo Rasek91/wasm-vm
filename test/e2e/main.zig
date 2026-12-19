@@ -13,6 +13,9 @@
 //!             `apk fix` find nothing to do
 //!   overlay   a file written and synced, the page reloaded (it asks first: beforeunload,
 //!             answered "leave"): the file is still there (the disk overlay in OPFS)
+//!   reboot    a file written and synced, `reboot`: the machine starts again in the same tab
+//!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
+//!             again; `poweroff`, then the "Power on" button: the same
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
 //!             after it; `?resume=1`: the variable is back, the later file is gone
 //!   share     `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
@@ -47,13 +50,13 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only boot,apk,overlay,snapshot,share,display] [--mem 32|64] [--smp <n>]
+    \\           [--only boot,apk,overlay,reboot,snapshot,share,display] [--mem 32|64] [--smp <n>]
     \\           [--chrome <file>] [--timeout <s>] [--keep]
     \\           [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
     \\
 ;
 
-pub const Scenario = enum { boot, apk, overlay, snapshot, share, display };
+pub const Scenario = enum { boot, apk, overlay, reboot, snapshot, share, display };
 
 const Options = struct {
     wasm_vm: []const u8 = "",
@@ -262,7 +265,7 @@ fn e2e(run: *Run) !void {
     // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init
     // configures none).
     const only = run.options.only;
-    if (run.options.oci == null and (only.contains(.boot) or only.contains(.apk) or only.contains(.overlay) or only.contains(.snapshot))) {
+    if (run.options.oci == null and (only.contains(.boot) or only.contains(.apk) or only.contains(.overlay) or only.contains(.reboot) or only.contains(.snapshot))) {
         run.wisp_port = if (run.options.wisp_port != 0) run.options.wisp_port else try freePort(io);
         const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{run.wisp_port});
         run.wisp = try spawnLogged(run, &.{ run.options.wasm_vm, "wisp", "--token-file", try arena.dupe(u8, run.path(&buffer, "token")), "--port", wisp_port_text }, "wisp.log");
@@ -324,6 +327,7 @@ fn e2e(run: *Run) !void {
                 .boot => boot(&page, arena),
                 .apk => apk(&page, arena),
                 .overlay => overlay(&page, arena),
+                .reboot => reboot(&page, arena),
                 .snapshot => snapshot(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
@@ -736,6 +740,65 @@ fn overlayInOpfs(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     p.run.log("ok: the disk's overlay is in OPFS: {s}", .{overlay_state});
+}
+
+/// `reboot` in the guest: the page starts the machine again in the same tab, the file written
+/// before is there, and the network works; then `poweroff`, and "Power on" boots it once more.
+fn reboot(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .net);
+    const token = try randomName(run, arena, "reboot-");
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-reboot && sync", .{token}) });
+    const boots = try std.fmt.parseInt(u32, try p.evaluate(arena, "String(window.vmBoots)"), 10);
+    try startAgain(p, arena, "reboot", boots + 1);
+    // The stop went by with its PC unsigned (a kernel address: 0xffff...).
+    const stopped = try p.evaluate(arena, "JSON.stringify(window.vmStopped)");
+    if (std.mem.find(u8, stopped, "\"reason\":\"reset\"") == null or std.mem.find(u8, stopped, "\"pc\":\"0xffff") == null) {
+        run.log("FAIL: the stop before the restart: {s}", .{stopped});
+        return error.CheckFailed;
+    }
+    run.log("ok: rebooted in the same tab: {s}", .{stopped});
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-reboot", .expect = &.{token} });
+    _ = try p.check(arena, .{ .command = "wget -qO- http://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 });
+    try startAgain(p, arena, "poweroff", boots + 2);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-reboot", .expect = &.{token} });
+}
+
+/// Types `command` (`reboot`, or `poweroff`, after which the "Power on" button is clicked), then
+/// waits for the machine's start number `boots` (window.vmBoots) at its shell prompt, in the same
+/// page.
+fn startAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u32) !void {
+    const run = p.run;
+    const origin = p.origin;
+    _ = try p.evaluate(arena, "document.querySelector('.xterm-helper-textarea')?.focus(), ''");
+    try p.cdp.typeText(arena, p.session, try std.fmt.allocPrint(arena, "{s}\n", .{command}));
+    if (std.mem.eql(u8, command, "poweroff")) {
+        // Not polled meanwhile: the page's vmResult says the guest stopped, which `poll` takes
+        // for the end of the run.
+        const deadline = run.seconds() + 120;
+        while (true) {
+            const shown = p.cdp.evaluate(arena, p.session, "window.vmResult?.reason === 'poweroff' && !document.getElementById('power-on').hidden ? 'yes' : ''") catch "";
+            if (shown.len > 0) break;
+            if (run.seconds() > deadline) {
+                run.log("FAIL: no \"Power on\" button within 120 s after `poweroff`", .{});
+                return error.Timeout;
+            }
+            try run.io.sleep(.fromMilliseconds(250), .awake);
+        }
+        run.log("ok: powered off: {s}", .{try p.evaluate(arena, "document.getElementById('status').textContent")});
+        _ = try p.evaluate(arena, "document.getElementById('power-on').click(), ''");
+    }
+    const started = try std.fmt.allocPrint(arena, "window.vmBoots === {d} ? 'yes' : ''", .{boots});
+    if (try p.waitEvaluate(arena, started, 120) == null) {
+        run.log("FAIL: the machine didn't start again within 120 s after `{s}`", .{command});
+        return error.Timeout;
+    }
+    if (p.origin != origin) {
+        run.log("FAIL: the page loaded again after `{s}`", .{command});
+        return error.CheckFailed;
+    }
+    const prompt_s = try p.waitFor(.prompt, run.output.items.len, 240);
+    run.log("shell prompt again {d:.1} s into the run, after `{s}`: {s}", .{ prompt_s, command, p.status_text });
 }
 
 /// A snapshot, and ?resume=1: the shell's state is back, the disk is as it was at the snapshot.

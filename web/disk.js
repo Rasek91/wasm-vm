@@ -467,12 +467,13 @@ function hex(bytes) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// A store in memory (?overlay=0, no OPFS, and the tests): files of 64 KiB pages.
+// A store in memory (?overlay=0, no OPFS, and the tests): files of 64 KiB pages. `files`: another
+// MemoryStore's (structured-cloned: the machine restarting in a new worker keeps its disks' writes).
 const PAGE = 65536;
 
 export class MemoryStore {
-  constructor() {
-    this.files = new Map(); // name -> { size, pages: Map<index, Uint8Array> }
+  constructor(files = new Map()) {
+    this.files = files; // name -> { size, pages: Map<index, Uint8Array> }
     this.persistent = false;
     this.flushes = 0;
   }

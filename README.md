@@ -83,6 +83,9 @@ its own; about 2 minutes for all of them here):
   nothing to do.
 - `overlay`: a file written and synced, the page reloaded: the file is still there, the disk's
   overlay in OPFS.
+- `reboot`: a file written and synced, `reboot`: the machine starts again in the same tab, back
+  at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
+  and the "Power on" button: the same.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
   after it; `?resume=1`: the variable is back and the later file gone.
 - `share`: `#share=opfs:<a fresh dir>`: the page puts a file into the OPFS directory, the guest
@@ -976,6 +979,14 @@ retries server errors for 2 minutes, and starts a layer over if its download bre
 errors still fail at once: a 404 is an I/O error in the guest (or the page's error), and so is a
 chunk whose content doesn't match its hash. Check mode and replays stay exact: an outage only
 delays the disk's replies, and they reach the guest at the same instruction counts.
+
+`reboot` in the guest (PSCI SYSTEM_RESET) starts the machine again in the same tab: the same
+image, URL options and devices, with the disks' writes (kept in memory too, with `?overlay=0`) and
+a fresh memory. The terminal keeps what it showed, the display and the shared directory come back,
+and the network starts over (the guest's connections are gone; the fetch and Tailscale networks
+stay up, a Wisp server gets a new connection). `poweroff` stops the machine, and the "Power on"
+button in the bar starts it again the same way. A page that resumed a snapshot boots on a reboot.
+In check mode the run still ends at a reboot or a power off, so it replays.
 
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
 aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's

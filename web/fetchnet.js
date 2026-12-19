@@ -627,11 +627,14 @@ export class FetchNet {
   constructor(deliver, onStatus) {
     Object.assign(this, { deliver, onStatus });
     this.counters = {};
+    this.attached = false;
   }
 
   message(m) {
     switch (m.type) {
       case 'packets':
+        // (Not those for an engine that is gone: `detach`.)
+        if (!this.attached) break;
         for (const bytes of m.packets) this.deliver({ type: 'net-message', bytes }, [bytes]);
         break;
       case 'stats':
@@ -643,6 +646,7 @@ export class FetchNet {
 
   // vCPU 0 is up: the engine's "WebSocket" opens.
   open() {
+    this.attached = true;
     this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
     this.worker.postMessage({ type: 'open' });
     this.onStatus({ state: 'open', protocol: 'fetch', fetch: this.counters });
@@ -661,6 +665,12 @@ export class FetchNet {
     console.warn(`fetch network: ${why}: starting over`);
     this.deliver({ type: 'net-close' });
     this.open();
+  }
+
+  // The engine is gone (the machine restarts, or powered off): what comes for it is dropped until
+  // the next one is up (`open`, which starts the backend over). The CA stays.
+  detach() {
+    this.attached = false;
   }
 
   stop() {

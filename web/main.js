@@ -137,6 +137,14 @@
 // "waiting for network" meanwhile (window.vmLive.netWait). The guest's disk reads wait, they don't
 // get I/O errors. A 404 or a chunk with the wrong hash fails at once.
 //
+// A reboot (the guest's PSCI SYSTEM_RESET) starts the machine again in the page: the same image,
+// options and devices, the disks with their writes (those kept in memory too), a fresh memory, the
+// guest's clock from then; the network's connections start over, the terminal keeps its output (a
+// machine resumed from a snapshot boots this time). A power off (SYSTEM_OFF) stops it, with
+// `vmResult`, and the "Power on" button starts it again the same way. `window.vmBoots` counts the
+// starts, `window.vmStopped` is the last of these stops ({ reason, pc, cpu }). In check mode the
+// run ends at either (so it replays).
+//
 // Snapshots (snapshot.js): the "Snapshot" button (window.vmSnapshot.take()) pauses every vCPU
 // between slices and saves the machine (CPU state, the RAM that isn't zeros, compressed, every
 // device) and the disks' overlay indexes to OPFS: the vCPUs go on once the RAM is copied aside,
@@ -900,29 +908,33 @@ async function main() {
     kinds.gl, kinds.venus);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   // The memory's maximum is what the machine needs (the engine never grows it): Safari reserves
-  // the whole maximum up front, and fails on a phone for the build's 4 or 16 GiB.
-  let memory;
-  try {
-    memory = new WebAssembly.Memory(memoryDescriptor(mem, pages, pages));
-  } catch (e) {
-    if (!(e instanceof RangeError)) throw e;
-    const less = ramMiB > 256 ? 256 : Math.max(16, ramMiB >> 1);
-    throw new Error(`the browser couldn't give the page ${Math.ceil(pages / 16)} MiB of memory (${ramMiB} MiB of guest RAM and the engine's own): ` +
-      `try less RAM, e.g. ?ram=${less} in the URL (${e.message})`);
-  }
+  // the whole maximum up front, and fails on a phone for the build's 4 or 16 GiB. A new one for
+  // every start of the machine (a reboot too: fresh, so the kernel's loader needn't zero the RAM).
+  const newMemory = () => {
+    try {
+      return new WebAssembly.Memory(memoryDescriptor(mem, pages, pages));
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+      const less = ramMiB > 256 ? 256 : Math.max(16, ramMiB >> 1);
+      throw new Error(`the browser couldn't give the page ${Math.ceil(pages / 16)} MiB of memory (${ramMiB} MiB of guest RAM and the engine's own): ` +
+        `try less RAM, e.g. ?ram=${less} in the URL (${e.message})`);
+    }
+  };
+  let memory = newMemory();
   const engineBytes = await fetchRetry(`engine${mem}.wasm`, { patience: BOOT_PATIENCE_MS, read: readProgress((p) => downloading(`engine${mem}.wasm`, p)) });
   const [module, engineHash] = await Promise.all([WebAssembly.compile(engineBytes), sha256(engineBytes).then(hex)]);
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576,
+    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576, kept: [],
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
-  const cpus = Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
+  const freshCpus = () => Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
+  let cpus = freshCpus();
   let uartAt = 0;
   const uartPending = new Map();
   // Check mode: the output's length after each chunk, and the instruction count it was printed at.
@@ -1203,10 +1215,10 @@ async function main() {
   // Ends the run once the output is complete: another vCPU may not have posted what it took
   // before the stopping vCPU's last output yet (give it a second).
   let finishing = false;
-  const settle = (result, deadline = performance.now() + 1000) => {
+  const settle = (result, then = finish, deadline = performance.now() + 1000) => {
     finishing = true;
     if (uartPending.size > 0 && performance.now() < deadline) {
-      setTimeout(() => settle(result, deadline), 10);
+      setTimeout(() => settle(result, then, deadline), 10);
       return;
     }
     // A gap that never filled: show what came after it anyway.
@@ -1214,7 +1226,8 @@ async function main() {
       output += decoder.decode(uartPending.get(at).bytes, { stream: true });
       term.write(uartPending.get(at).bytes);
     }
-    finish({ ...result, output });
+    uartPending.clear();
+    then({ ...result, output });
   };
   const onmessage = ({ data }) => {
     if (finishing && data.type !== 'uart') return;
@@ -1351,9 +1364,12 @@ async function main() {
           status(`${where} · ${summary(data, cpus)}${check ? ' · check passed' : ''}`, !clean);
         }
         live();
+        // A reboot starts the machine again at once, a power off on "Power on" (not in check mode,
+        // whose run ends there, so it replays).
+        const again = !check && (data.reason === 'reset' || data.reason === 'poweroff');
         settle({ reason: data.reason, cpu: data.cpu, pc: `0x${data.pc.toString(16)}`, insns: data.insns, ms: data.ms,
           wallMs: data.wallMs, idleMs: data.idleMs, idles: data.idles, mips: totalMips(cpus), cpus, stats: data.stats,
-          report: data.report, exception: data.exception });
+          report: data.report, exception: data.exception }, again ? (result) => halted(result, data.kept) : finish);
         break;
       }
       case 'error': {
@@ -1369,7 +1385,9 @@ async function main() {
   };
   const spawn = (cpu) => {
     const worker = new Worker('worker.js', { type: 'module' });
-    worker.onmessage = onmessage;
+    // (Not what a worker of the machine before a restart still had on its way.)
+    const boot = boots;
+    worker.onmessage = (e) => boot === boots && onmessage(e);
     worker.onerror = (e) => {
       status(`worker ${cpu}: ${e.message}`, true);
       finish({ error: e.message });
@@ -1380,7 +1398,8 @@ async function main() {
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
-  status(snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
+  const starting = () => (snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
+  status(starting());
   // Resuming: the page's clock goes on from the snapshot's. With ?catchup=1 it then catches up with
   // the time since it was taken (`clockMs`: none if the host's clock is behind the snapshot's) in
   // one jump, at the guest's first quiet moment (worker.js catchUp). Check mode's clock follows the
@@ -1393,6 +1412,83 @@ async function main() {
       new Float64Array(options.clockJump, 0, 3).set([0, clockMs, Infinity]);
     }
   }
+
+  // The guest powered off or reset (worker.js has closed the disks' files and sent the writes it
+  // kept in memory, `kept`): the workers go, the network waits for the next machine (a Wisp
+  // server's connection starts over, the fetch and Tailscale networks stay up), the display lets
+  // go of the memory. A reset starts the machine again at once; after a power off, `vmResult` says
+  // so and "Power on" starts it.
+  let boots = 1;
+  window.vmBoots = boots;
+  const powerOn = document.getElementById('power-on');
+  const halted = (result, kept = []) => {
+    window.vmStopped = { reason: result.reason, pc: result.pc, cpu: result.cpu };
+    for (const w of workers) w.terminate();
+    workers = [];
+    if (network?.mode === 'wisp') {
+      wisp?.stop();
+      wisp = null;
+    } else {
+      wisp?.detach?.();
+    }
+    if (net) net = { socket: network.mode === 'wisp' ? { state: 'connecting' } : net.socket, engine: null };
+    if (display) {
+      display.close();
+      display = null;
+      window.vmDisplay = keyDisplay = null;
+      document.getElementById('screen').replaceWith(Object.assign(document.createElement('canvas'), { id: 'screen' }));
+    }
+    options.kept = kept;
+    if (result.reason === 'reset') {
+      restart().catch((e) => {
+        status(e.message, true);
+        finish({ error: e.message });
+      });
+      return;
+    }
+    window.vmResult = { done: true, ...result };
+    powerOn.hidden = false;
+    powerOn.focus();
+  };
+  powerOn.onclick = () => {
+    powerOn.hidden = true;
+    delete window.vmResult;
+    term.focus();
+    restart().catch((e) => {
+      status(e.message, true);
+      finish({ error: e.message });
+    });
+  };
+  // The machine again from boot: the same image, options and devices, the disks with their writes;
+  // a new memory (the old one goes once nothing holds it: a few tries, for a browser that frees it
+  // late), the guest's clock and RTC from now, never a snapshot.
+  const restart = async () => {
+    boots++;
+    window.vmBoots = boots;
+    memory = options.memory = null;
+    for (let tries = 0; ; tries++) {
+      try {
+        memory = newMemory();
+        break;
+      } catch (e) {
+        if (tries >= 4) throw e;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+    snapshot = null;
+    clockMs = 0;
+    delete options.clockJump;
+    Object.assign(options, { memory, resume: null, timeOrigin: performance.timeOrigin + performance.now() });
+    cpus = freshCpus();
+    uartAt = 0;
+    uartPending.clear();
+    readies = 0;
+    finishing = false;
+    disk = shared = displayEngine = null;
+    document.getElementById('snap').disabled = true;
+    status(`${boots - 1 === 1 ? 'restarted' : `restarted (${boots - 1} times)`} · ${starting()}`);
+    spawn(0);
+  };
   spawn(0);
 }
 
