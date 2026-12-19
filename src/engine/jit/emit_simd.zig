@@ -16,6 +16,7 @@ const emit = @import("emit.zig");
 const emit_fp = @import("emit_fp.zig");
 const ir = @import("../ir/ir.zig");
 const simd = @import("../cpu/a64/simd.zig");
+const crypto = @import("../cpu/a64/crypto.zig");
 const fp = @import("../cpu/fp.zig");
 const state_mod = @import("../cpu/state.zig");
 const State = state_mod.State;
@@ -368,11 +369,17 @@ const Program = struct {
 /// Emits `simd` op `k`: inline wasm where this file or jit/emit_fp.zig knows the instruction,
 /// else a call of the engine's helper.
 pub fn emitOp(f: anytype, k: ir.Ref, o: ir.Simd) void {
+    if (f.fused == k) {
+        // The AESMC or AESIMC that `aesRound` did with the AESE or AESD before it.
+        f.fused = null;
+        return f.noResult(k);
+    }
     // Inline code is larger than a call (up to `max_inline_bytes` an instruction): only in the
     // first half of the module's buffer, so that a region of FP code still fits.
     if (f.w.len + max_inline_bytes < f.w.buf.len / 2) {
         if (simd.isDataProcessing(o.insn)) {
             if (emit_fp.emitInline(f, k, o)) return;
+            if (cryptoInline(f, k, o.insn)) return;
             if (integer(f, k, o)) return;
             if (programOf(o.insn)) |p| return run(f, k, o, &p);
         } else if (simd.isLoadStore(o.insn)) {
@@ -690,6 +697,269 @@ fn polyMulLong(f: anytype, k: ir.Ref, insn: u32) void {
     }
     f.storeV(@as(u5, @truncate(insn)));
     f.noResult(k);
+}
+
+// The Cryptographic Extension's AES instructions and 64-bit PMULL, which AES-GCM runs most.
+
+/// AESE, AESD, AESMC, AESIMC, PMULL and PMULL2 of 64-bit elements. False (nothing emitted)
+/// for others.
+fn cryptoInline(f: anytype, k: ir.Ref, insn: u32) bool {
+    if (insn & 0xfffe_0c00 == 0x4e28_0800) {
+        const opcode: u5 = @truncate(insn >> 12);
+        if (opcode < 0b00100 or opcode > 0b00111) return false;
+        if (opcode <= 0b00101) {
+            if (mixAfter(f.opsOf(), k, insn)) |j| {
+                aesRound(f, k, insn, opcode == 0b00101);
+                f.fused = j;
+                return true;
+            }
+        }
+        aes(f, k, insn, opcode);
+        return true;
+    }
+    if (insn & 0xbfe0_fc00 == 0x0ee0_e000) {
+        polyMul64(f, k, insn);
+        return true;
+    }
+    return false;
+}
+
+/// The op after AESE or AESD op `k` (`insn`, Vd) if it is AESMC or AESIMC (to match) of Vd into
+/// Vd, as AES code pairs them; only `imm` ops may come between.
+fn mixAfter(ops: []const ir.Op, k: ir.Ref, insn: u32) ?ir.Ref {
+    var j: usize = k + 1;
+    while (j < ops.len and ops[j] == .imm) j += 1;
+    if (j >= ops.len or ops[j] != .simd) return null;
+    const d = insn & 0x1f;
+    // AESE pairs with AESMC (opcode 0b00110), AESD with AESIMC (0b00111).
+    const want = (insn & 0xffff_fc00 | 0x2000) | d << 5 | d;
+    return if (ops[j].simd.insn == want) @intCast(j) else null;
+}
+
+/// AESE then AESMC (AESD then AESIMC if `dec`) of Vd: a round of the T-table AES, sixteen
+/// lookups in cpu/a64/crypto.zig's round tables of the bytes of Vd ^ Vn that ShiftRows
+/// (InvShiftRows) brings to each row and column, XORed by columns.
+fn aesRound(f: anytype, k: ir.Ref, insn: u32, dec: bool) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const d: u5 = @truncate(insn);
+    w.local(.local_get, emit.state_local);
+    f.getV(d);
+    f.getV(@as(u5, @truncate(insn >> 5)));
+    op(w, .v128_xor);
+    w.local(.local_set, x);
+    constant(w, 0);
+    const round = f.layout.aes_tables + @offsetOf(crypto.Tables, "round") + 4096 * @as(u64, @intFromBool(dec));
+    for (0..4) |c| {
+        for (0..4) |r| {
+            w.local(.local_get, x);
+            op(w, .i8x16_extract_lane_u);
+            w.byte(@intCast(crypto.shiftedFrom(@intCast(c), @intCast(r), dec)));
+            w.i32Const(2);
+            w.op(.i32_shl);
+            if (f.layout.memory64) w.op(.i64_extend_i32_u);
+            w.mem(.i32_load, 2, round + 1024 * @as(u64, @intCast(r)));
+            if (r != 0) w.op(.i32_xor);
+        }
+        op(w, .i32x4_replace_lane);
+        w.byte(@intCast(c));
+    }
+    f.storeV(d);
+    f.noResult(k);
+}
+
+/// Byte i of a vector rotated within its 32-bit columns: byte i takes byte i + by of its column.
+fn rotateColumns(by: u32) [16]u8 {
+    var lanes: [16]u8 = undefined;
+    for (&lanes, 0..) |*l, i| l.* = @intCast(i / 4 * 4 + (i + by) % 4);
+    return lanes;
+}
+
+/// The AES state is column-major: byte 4c + r is row r of column c (as cpu/a64/crypto.zig).
+fn aes(f: anytype, k: ir.Ref, insn: u32, opcode: u5) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    w.local(.local_get, emit.state_local);
+    switch (opcode) {
+        0b00100, 0b00101 => {
+            // AESE: SubBytes(ShiftRows(Vd ^ Vn)); AESD: the inverses. The byte substitution
+            // commutes with the row shift.
+            const enc = opcode == 0b00100;
+            f.getV(@as(u5, @truncate(insn)));
+            f.getV(@as(u5, @truncate(insn >> 5)));
+            op(w, .v128_xor);
+            w.local(.local_tee, x);
+            w.local(.local_get, x);
+            op(w, .i8x16_shuffle);
+            w.bytes(if (enc) &crypto.shift_rows else &crypto.inv_shift_rows);
+            w.local(.local_set, x);
+            subBytes(f, if (enc) 0 else 1);
+        },
+        0b00110 => {
+            f.getV(@as(u5, @truncate(insn >> 5)));
+            w.local(.local_set, x);
+            mixColumns(f);
+        },
+        else => {
+            // InvMixColumns is MixColumns after a_i ^= 4(a_i ^ a_(i+2)) in every column.
+            const t = f.vlocal(sw);
+            f.getV(@as(u5, @truncate(insn >> 5)));
+            w.local(.local_tee, x);
+            w.local(.local_get, x);
+            w.local(.local_get, x);
+            op(w, .i8x16_shuffle);
+            w.bytes(&rotateColumns(2));
+            op(w, .v128_xor);
+            w.local(.local_set, t);
+            xtime(f, t);
+            w.local(.local_set, t);
+            xtime(f, t);
+            w.local(.local_get, x);
+            op(w, .v128_xor);
+            w.local(.local_set, x);
+            mixColumns(f);
+        },
+    }
+    f.storeV(@as(u5, @truncate(insn)));
+    f.noResult(k);
+}
+
+/// Pushes the bytes of scratch `sx` looked up in S-box `which` (cpu/a64/crypto.zig `tables`):
+/// sixteen scalar loads, put together a 32-bit lane at a time.
+fn subBytes(f: anytype, which: u1) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const table = f.layout.aes_tables + 256 * @as(u64, which);
+    constant(w, 0);
+    for (0..4) |lane| {
+        for (0..4) |j| {
+            w.local(.local_get, x);
+            op(w, .i8x16_extract_lane_u);
+            w.byte(@intCast(4 * lane + j));
+            if (f.layout.memory64) w.op(.i64_extend_i32_u);
+            w.mem(.i32_load8_u, 0, table);
+            if (j != 0) {
+                w.i32Const(8 * @as(u32, @intCast(j)));
+                w.op(.i32_shl);
+                w.op(.i32_or);
+            }
+        }
+        op(w, .i32x4_replace_lane);
+        w.byte(@intCast(lane));
+    }
+}
+
+/// Pushes 2t (in GF(2^8), every byte) of scratch local `t`.
+fn xtime(f: anytype, t: u32) void {
+    const w: *Writer = f.w;
+    w.local(.local_get, t);
+    w.local(.local_get, t);
+    op(w, .i8x16_add);
+    w.local(.local_get, t);
+    constant(w, 0);
+    op(w, .i8x16_lt_s);
+    constant(w, replicate(0x1b, 8));
+    op(w, .v128_and);
+    op(w, .v128_xor);
+}
+
+/// Pushes MixColumns of scratch `sx` (scratch `sy` and `sw` are clobbered):
+/// 2a_i + 3a_(i+1) + a_(i+2) + a_(i+3) = 2t_i + a_(i+1) + t_(i+2) with t_i = a_i + a_(i+1).
+fn mixColumns(f: anytype) void {
+    const w: *Writer = f.w;
+    const x = f.vlocal(sx);
+    const r = f.vlocal(sy);
+    const t = f.vlocal(sw);
+    w.local(.local_get, x);
+    w.local(.local_get, x);
+    w.local(.local_get, x);
+    op(w, .i8x16_shuffle);
+    w.bytes(&rotateColumns(1));
+    w.local(.local_tee, r);
+    op(w, .v128_xor);
+    w.local(.local_set, t);
+    xtime(f, t);
+    w.local(.local_get, r);
+    op(w, .v128_xor);
+    w.local(.local_get, t);
+    w.local(.local_get, t);
+    op(w, .i8x16_shuffle);
+    w.bytes(&rotateColumns(2));
+    op(w, .v128_xor);
+}
+
+/// PMULL, PMULL2 (64 bits): the carry-less product of two 64-bit elements from four of 32 by
+/// 32 bits, two at a time in the i64 lanes. Each 32-bit product comes from integer products
+/// of the operands' bits 4 apart (masks 0x1111_1111 << i): a bit of the product sums at most
+/// 8 terms, so the sum's carries stay below the next bit of the same class, and the class's
+/// bits hold the parity.
+fn polyMul64(f: anytype, k: ir.Ref, insn: u32) void {
+    const w: *Writer = f.w;
+    const q = insn >> 30 & 1 == 1;
+    const p = f.vlocal(0);
+    const m = f.vlocal(1);
+    const xm = 4;
+    const ym = 8;
+    w.local(.local_get, emit.state_local);
+    // The element in the low 64 bits, then its four masked copies.
+    for ([2]u5{ @truncate(insn >> 5), @truncate(insn >> 16) }, [2]u32{ xm, ym }) |reg, base| {
+        f.getV(reg);
+        if (q) {
+            f.getV(reg);
+            op(w, .i8x16_shuffle);
+            w.bytes(&.{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+        }
+        w.local(.local_set, p);
+        for (0..4) |i| {
+            w.local(.local_get, p);
+            constant(w, replicate(@as(u64, 0x1111_1111) << @intCast(i), 32));
+            op(w, .v128_and);
+            w.local(.local_set, f.vlocal(base + @as(u32, @intCast(i))));
+        }
+    }
+    // [a0 b0, a1 b1] (the low and high 64 bits of the product), then [a0 b1, a1 b0].
+    clmul32Pair(f, xm, ym);
+    w.local(.local_set, p);
+    for (0..4) |j| {
+        const l = f.vlocal(ym + @as(u32, @intCast(j)));
+        w.local(.local_get, l);
+        w.local(.local_get, l);
+        op(w, .i8x16_shuffle);
+        w.bytes(&.{ 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15 });
+        w.local(.local_set, l);
+    }
+    clmul32Pair(f, xm, ym);
+    w.local(.local_tee, m);
+    w.local(.local_get, m);
+    w.local(.local_get, m);
+    op(w, .i8x16_shuffle);
+    w.bytes(&.{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
+    op(w, .v128_xor);
+    // The middle product shifted up 32 bits.
+    constant(w, 0);
+    op(w, .i8x16_shuffle);
+    w.bytes(&.{ 16, 17, 18, 19, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19 });
+    w.local(.local_get, p);
+    op(w, .v128_xor);
+    f.storeV(@as(u5, @truncate(insn)));
+    f.noResult(k);
+}
+
+/// Pushes the carry-less products of the low two 32-bit lanes of x and y, in two i64 lanes,
+/// from the masked copies in scratch xm..xm+3 and ym..ym+3.
+fn clmul32Pair(f: anytype, xm: u32, ym: u32) void {
+    const w: *Writer = f.w;
+    for (0..4) |c| {
+        for (0..4) |i| {
+            w.local(.local_get, f.vlocal(xm + @as(u32, @intCast(i))));
+            w.local(.local_get, f.vlocal(ym + @as(u32, @intCast((c + 4 - i) % 4))));
+            op(w, .i64x2_extmul_low_i32x4_u);
+            if (i != 0) op(w, .v128_xor);
+        }
+        constant(w, replicate(@as(u64, 0x1111_1111_1111_1111) << @intCast(c), 64));
+        op(w, .v128_and);
+        if (c != 0) op(w, .v128_xor);
+    }
 }
 
 /// The register part of LD1–LD4 and ST1–ST4 (as a64/simd.zig `structure`): inserting a loaded
@@ -1630,8 +1900,27 @@ test "inlining covers the common vector instructions" {
         _ = try simd.Structure.of(insn);
         try std.testing.expect(inlined(insn));
     }
+    // The AES instructions and 64-bit PMULL are inline too.
+    for ([_]u32{
+        0x4e28_4820, // aese v0.16b, v1.16b
+        0x4e28_5820, // aesd v0.16b, v1.16b
+        0x4e28_6820, // aesmc v0.16b, v1.16b
+        0x4e28_7820, // aesimc v0.16b, v1.16b
+        0x0ee2_e020, // pmull v0.1q, v1.1d, v2.1d
+        0x4ee2_e020, // pmull2 v0.1q, v1.2d, v2.2d
+    }) |insn| {
+        errdefer std.debug.print("0x{x:0>8}\n", .{insn});
+        _ = try simd.classify(insn);
+        try std.testing.expect(inlined(insn));
+    }
     // Not inlined: SQSHL (register).
-    for ([_]u32{0x4ea2_4c20}) |insn| try std.testing.expect(!inlined(insn));
+    for ([_]u32{
+        0x4ea2_4c20, // sqshl v0.4s, v1.4s, v2.4s
+    }) |insn| {
+        errdefer std.debug.print("0x{x:0>8}\n", .{insn});
+        _ = try simd.classify(insn);
+        try std.testing.expect(!inlined(insn));
+    }
 }
 
 /// Whether `emitOp` emits `insn` inline (within `max_inline_bytes`), as valid code.
@@ -1687,6 +1976,10 @@ test "pair, narrowing and replication tables" {
 /// find the V registers it reads (`emit.VRegs`), and for the tests.
 pub const Probe = struct {
     w: *Writer,
+    /// No ops to fuse with (`cryptoInline`): an op on its own reads what the pair would.
+    fused: ?ir.Ref = null,
+    /// A wasm32 module's, no tables (for `subBytes`).
+    layout: emit.Layout = .{ .memory64 = false, .ram = 0, .ram_len = 0, .ram_base = 0, .code_map = 0 },
     /// The V registers read (a bit each).
     reads: u64 = 0,
     /// Whether the helper was called.
@@ -1709,6 +2002,10 @@ pub const Probe = struct {
 
     pub fn vlocal(_: *const Probe, i: u32) u32 {
         return 10 + i;
+    }
+
+    pub fn opsOf(_: *const Probe) []const ir.Op {
+        return &.{};
     }
 
     pub fn condition(t: *Probe, _: ir.Ref, _: ir.Cond) void {

@@ -8,6 +8,8 @@
 //! loop over a buffer, and from FP and AdvSIMD instructions run on edge-case operands with their
 //! FPSR flags (`sweep`), so the same output in every mode also compares the JIT with the
 //! interpreter. `fastPath` checks the JIT's inline FP (and its fallbacks) against fixed values.
+//! `cryptoSweep` checks the AES instructions and 64-bit PMULL (which the JIT inlines) against
+//! their definitions.
 
 const std = @import("std");
 
@@ -47,6 +49,7 @@ export fn main() u32 {
     for (0..estimate_rounds) |round| sum ^= estimates(round);
     for (0..half_rounds) |round| sum ^= halves(round);
     for (0..structure_rounds) |round| sum ^= structures(round);
+    for (0..crypto_rounds) |round| sum ^= cryptoSweep(round);
     setFpcr(0);
     if (failures == 0) {
         print("simd ok ");
@@ -1159,4 +1162,135 @@ fn fastPath() void {
     expect("fadd v0.2d, v0.2d, v0.2d\n cbz x0, 1f\n fadd v0.2d, v0.2d, v0.2d\n 1: fmul v0.2d, v0.2d, v0.2d", in_, .v0, 128, d2(0x4030_0000_0000_0000), 0);
     in_.x0 = 0;
     expect("fadd v0.2d, v0.2d, v0.2d\n cbz x0, 1f\n fadd v0.2d, v0.2d, v0.2d\n 1: fmul v0.2d, v0.2d, v0.2d", in_, .v0, 128, d2(0x4010_0000_0000_0000), 0);
+}
+
+// The Cryptographic Extension. AES and 64-bit PMULL, which the JIT inlines, against the
+// definitions (FIPS 197, the multiplications done bit by bit).
+
+const crypto_rounds = 64;
+
+/// GF(2^8) multiplication modulo x^8 + x^4 + x^3 + x + 1.
+fn gmul(a: u8, b: u8) u8 {
+    var r: u8 = 0;
+    var x = a;
+    var y = b;
+    while (y != 0) : (y >>= 1) {
+        if (y & 1 != 0) r ^= x;
+        x = x << 1 ^ (if (x & 0x80 != 0) @as(u8, 0x1b) else 0);
+    }
+    return r;
+}
+
+const aes_sbox: [256]u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var t: [256]u8 = undefined;
+    for (0..256) |x| {
+        // The inverse by search, then the affine transform.
+        var inv: u8 = 0;
+        for (1..256) |y| {
+            if (gmul(x, y) == 1) inv = y;
+        }
+        var b: u8 = inv;
+        var r: u8 = 0x63;
+        for (0..5) |_| {
+            r ^= b;
+            b = std.math.rotl(u8, b, 1);
+        }
+        t[x] = r;
+    }
+    break :blk t;
+};
+
+const aes_inv_sbox: [256]u8 = blk: {
+    var t: [256]u8 = undefined;
+    for (0..256) |x| t[aes_sbox[x]] = x;
+    break :blk t;
+};
+
+fn aesBytes(x: u128) [16]u8 {
+    return @bitCast(x);
+}
+
+/// AESE, AESD (byte 4c + r of the state is row r, column c).
+fn refAes(state: u128, key: u128, comptime dec: bool) u128 {
+    const b = aesBytes(state ^ key);
+    var r: [16]u8 = undefined;
+    for (0..4) |c| {
+        for (0..4) |row| {
+            const from = if (dec) (c + 4 - row) % 4 else (c + row) % 4;
+            const v = b[4 * from + row];
+            r[4 * c + row] = if (dec) aes_inv_sbox[v] else aes_sbox[v];
+        }
+    }
+    return @bitCast(r);
+}
+
+/// AESMC, AESIMC: every column times the (inverse) MixColumns matrix.
+fn refMix(state: u128, comptime m: [4]u8) u128 {
+    const b = aesBytes(state);
+    var r: [16]u8 = undefined;
+    for (0..4) |c| {
+        for (0..4) |i| {
+            var v: u8 = 0;
+            for (0..4) |j| v ^= gmul(m[j], b[4 * c + (i + j) % 4]);
+            r[4 * c + i] = v;
+        }
+    }
+    return @bitCast(r);
+}
+
+fn refClmul(a: u64, b: u64) u128 {
+    // a shifted left by i, in two halves (no 128-bit shifts: the program has no compiler-rt).
+    var lo: u64 = 0;
+    var hi: u64 = 0;
+    for (0..64) |i| {
+        if (b >> @intCast(i) & 1 == 0) continue;
+        lo ^= a << @intCast(i);
+        if (i != 0) hi ^= a >> @intCast(64 - i);
+    }
+    return @as(u128, hi) << 64 | lo;
+}
+
+fn cryptoSweep(r: usize) u64 {
+    var seed: u64 = 0x9e37_79b9_7f4a_7c15 *% (r + 1);
+    var vals: [3]u128 = undefined;
+    for (&vals) |*v| {
+        for (0..2) |_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            v.* = v.* << 64 | seed;
+        }
+    }
+    // Edge cases first: zeros, ones, and only the top bits.
+    switch (r) {
+        0 => vals = .{ 0, 0, 0 },
+        1 => vals = .{ ~@as(u128, 0), ~@as(u128, 0), ~@as(u128, 0) },
+        2 => vals = .{ 0x8000_0000_0000_0000_8000_0000_0000_0000, 0x8000_0000_0000_0001_8000_0000_0000_0001, 0x8080_8080_8080_8080_8080_8080_8080_8080 },
+        else => {},
+    }
+    const in_: In = .{ .v0 = vals[0], .v1 = vals[1], .v2 = vals[2], .x0 = 0, .nzcv = 0 };
+    const v0 = in_.v0;
+    const v1 = in_.v1;
+    const v2 = in_.v2;
+    const mc = [4]u8{ 2, 3, 1, 1 };
+    const imc = [4]u8{ 14, 11, 13, 9 };
+    check(run("aese v0.16b, v1.16b", &in_).v0, refAes(v0, v1, false));
+    check(run("aesd v0.16b, v1.16b", &in_).v0, refAes(v0, v1, true));
+    check(run("aesmc v0.16b, v1.16b", &in_).v0, refMix(v1, mc));
+    check(run("aesimc v0.16b, v1.16b", &in_).v0, refMix(v1, imc));
+    check(run("aese v0.16b, v0.16b", &in_).v0, refAes(v0, v0, false));
+    check(run("aesmc v0.16b, v0.16b", &in_).v0, refMix(v0, mc));
+    check(run("aesimc v0.16b, v0.16b", &in_).v0, refMix(v0, imc));
+    // AESE then AESMC of the same register, and AESD then AESIMC: the JIT does each pair as one
+    // table-driven round; not when the second one takes another register.
+    check(run("aese v0.16b, v1.16b\n aesmc v0.16b, v0.16b", &in_).v0, refMix(refAes(v0, v1, false), mc));
+    check(run("aesd v0.16b, v1.16b\n aesimc v0.16b, v0.16b", &in_).v0, refMix(refAes(v0, v1, true), imc));
+    check(run("aese v0.16b, v1.16b\n aesmc v0.16b, v2.16b", &in_).v0, refMix(v2, mc));
+    check(run("aesd v0.16b, v0.16b\n aesimc v0.16b, v0.16b", &in_).v0, refMix(refAes(v0, v0, true), imc));
+    check(run("aese v0.16b, v1.16b\n aesmc v0.16b, v0.16b\n aese v0.16b, v2.16b\n aesmc v0.16b, v0.16b\n aese v0.16b, v1.16b", &in_).v0, refAes(refMix(refAes(refMix(refAes(v0, v1, false), mc), v2, false), mc), v1, false));
+    check(run("pmull v0.1q, v1.1d, v2.1d", &in_).v0, refClmul(@truncate(v1), @truncate(v2)));
+    check(run("pmull2 v0.1q, v1.2d, v2.2d", &in_).v0, refClmul(@truncate(v1 >> 64), @truncate(v2 >> 64)));
+    check(run("pmull v0.1q, v0.1d, v0.1d", &in_).v0, refClmul(@truncate(v0), @truncate(v0)));
+    return 0;
 }
