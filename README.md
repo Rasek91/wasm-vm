@@ -818,9 +818,23 @@ from the canvas:
 # http://localhost:8080/?image=/image/#display=1           1024x768
 # http://localhost:8080/?image=/image/#display=1280x800    that mode (64x64 to 2560x1600)
 # http://localhost:8080/?image=/image/#display=auto        the size of the page, following it
+# http://localhost:8080/?image=/image/#display=auto&scale=1   every pixel of a phone's screen
 ```
 Click the canvas to type into it. The pointer is an absolute tablet. "Lock mouse" locks it and
-sends relative moves instead (Esc unlocks), for programs that want a mouse. The guest's kernel needs
+sends relative moves instead (Esc unlocks), for programs that want a mouse.
+`#display=auto` counts in the screen's own pixels: a guest pixel is `scale` of them, by default the
+page's devicePixelRatio rounded (1 on most desktops, 2 or 3 on phones), so about as big as a CSS
+pixel, and the canvas is shown at exactly that size without smoothing, so it's sharp. `&scale=1` to
+`&scale=4` picks it: `scale=1` on a phone gives the guest all of its pixels (more room, smaller
+text, and more for the guest to draw: the mode stays at most 2560x1600).
+On a touch screen the canvas takes the fingers: a tap clicks, a drag holds the left button (move a
+window by its title bar), a long press (half a second) clicks the right button, two fingers moved
+up or down scroll (the content follows them), and two fingers tapped together click the right
+button. When the browser takes a touch away (a cancel), every button is let go. The "Keyboard"
+button in the bar (touch screens only) opens the on-screen keyboard for the display: what it types
+reaches the guest as a US keyboard's keys, the extra keys row (Esc, Tab, Ctrl, Alt, arrows, Paste)
+types into the display while it has the keyboard, and the terminal below makes room until the
+keyboard closes (a tap on the button again, or on the terminal). The guest's kernel needs
 `virtio-gpu`, `virtio_input` and `evdev` (modules in Alpine's linux-virt). The kernel command line
 gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
 ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
@@ -1062,8 +1076,8 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#share=opfs[:<dir>]|pick[:new]&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it the guest has no
   shared directory
-- `#display=1|<width>x<height>|auto&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus`: a
-  display and a keyboard, tablet and mouse (above; `render`: who draws the canvas, `gpu=virgl`: 3D
+- `#display=1|<width>x<height>|auto&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus`: a
+  display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
   too, `gpu=venus`: Vulkan); without
   it the guest has neither
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an

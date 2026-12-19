@@ -3,7 +3,7 @@
 // context that record what they're given. Part of `zig build test`:
 //   node test/node/display.mjs
 import assert from 'node:assert/strict';
-import { Screen, displayOptions, gpuKinds } from '../../web/display.js';
+import { Screen, autoMode, autoScale, displayOptions, gpuKinds, keyEvents } from '../../web/display.js';
 
 // node has no ImageData.
 globalThis.ImageData ??= class {
@@ -75,10 +75,10 @@ function canvasGl() {
 const tests = {
   'options: modes, auto and the renderer'() {
     assert.equal(displayOptions('#foo=1'), null);
-    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, render: 'webgl', gpu: '2d' });
-    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, render: 'main', gpu: '2d' });
-    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, render: 'offscreen', gpu: '2d' });
-    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, render: 'webgl', gpu: 'virgl' });
+    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d' });
+    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, scale: null, render: 'main', gpu: '2d' });
+    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, scale: null, render: 'offscreen', gpu: '2d' });
+    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, scale: null, render: 'webgl', gpu: 'virgl' });
     assert.throws(() => displayOptions('#display=2561x1600'), /2560x1600/);
     assert.throws(() => displayOptions('#display=1&render=gpu'), /render=/);
     assert.equal(displayOptions('#display=1&gpu=venus').gpu, 'venus');
@@ -87,6 +87,34 @@ const tests = {
     assert.deepEqual(gpuKinds('venus'), { gl: false, venus: true });
     assert.deepEqual(gpuKinds('2d'), { gl: false, venus: false });
     assert.throws(() => displayOptions('#display=1&gpu=vulkan'), /gpu=/);
+  },
+
+  'options: auto in the screen\'s pixels, scale='() {
+    assert.equal(displayOptions('#display=auto&scale=1').scale, 1);
+    assert.equal(displayOptions('#display=auto&scale=4').scale, 4);
+    for (const bad of ['0', '5', '1.5', 'x', '']) assert.throws(() => displayOptions(`#display=auto&scale=${bad}`), /scale=/);
+    // The devicePixelRatio rounded by default: a desktop's 1 as before, a phone's 2.625 3.
+    assert.deepEqual([1, 1.25, 1.5, 2, 2.625, 3, 5].map((r) => autoScale(null, r)), [1, 1, 2, 2, 3, 3, 4]);
+    assert.equal(autoScale(1, 3), 1);
+    assert.deepEqual(autoMode(1280, 520, 1, null), { width: 1280, height: 520 });
+    // A Pixel 7's 412 x 565.25 CSS px: 1081.5 x 1483.8 screen px, 3 of them a guest pixel.
+    assert.deepEqual(autoMode(412, 565.25, 2.625, null), { width: 360, height: 494 });
+    assert.deepEqual(autoMode(412, 565.25, 2.625, 2), { width: 536, height: 741 });
+    assert.deepEqual(autoMode(412, 565.25, 2.625, 1), { width: 1080, height: 1483 });
+    // Capped at 2560x1600.
+    assert.deepEqual(autoMode(2000, 1200, 2, 1), { width: 2560, height: 1600 });
+  },
+
+  'keys: characters as a US keyboard types them'() {
+    const [SYN, KEY] = [[0, 0, 0], 1];
+    assert.deepEqual(keyEvents('a'), [[KEY, 30, 1], SYN, [KEY, 30, 0]]);
+    assert.deepEqual(keyEvents('A'), [[KEY, 42, 1], SYN, [KEY, 30, 1], SYN, [KEY, 30, 0], SYN, [KEY, 42, 0]]);
+    assert.deepEqual(keyEvents('|'), [[KEY, 42, 1], SYN, [KEY, 43, 1], SYN, [KEY, 43, 0], SYN, [KEY, 42, 0]]);
+    assert.deepEqual(keyEvents('\n'), [[KEY, 28, 1], SYN, [KEY, 28, 0]]);
+    assert.deepEqual(keyEvents('c', { ctrl: true }), [[KEY, 29, 1], SYN, [KEY, 46, 1], SYN, [KEY, 46, 0], SYN, [KEY, 29, 0]]);
+    assert.deepEqual(keyEvents('up', { alt: true }), [[KEY, 56, 1], SYN, [KEY, 103, 1], SYN, [KEY, 103, 0], SYN, [KEY, 56, 0]]);
+    assert.deepEqual(keyEvents('Backspace'), [[KEY, 14, 1], SYN, [KEY, 14, 0]]);
+    assert.equal(keyEvents('é'), null);
   },
 
   '2D: a new scanout all of it, then the damaged rectangle, counted; off clears'() {
