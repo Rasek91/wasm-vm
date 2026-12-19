@@ -23,7 +23,10 @@ pub const usage =
     \\                      (port:25, port:6660-6669) or a hostname (example.com, *.example.com;
     \\                      with --allow-only); repeatable
     \\  --deny <rule>       deny a CIDR / IP, port or hostname; wins over --allow; repeatable
-    \\  --allow-only        allow only destinations an --allow CIDR or hostname matches
+    \\  --allow-only        allow only destinations the --allow rules match: an --allow CIDR
+    \\                      or hostname, and with --allow port: rules one of those ports
+    \\                      (port rules alone restrict the ports only: --allow port:443
+    \\                      --allow-only is any public address on port 443)
     \\  --origin <origin>   allowed browser Origin (e.g. https://user.github.io); repeatable;
     \\                      default: any
     \\  --max-streams <n>   streams per connection (default: 128)

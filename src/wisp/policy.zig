@@ -15,10 +15,15 @@
 //! 1. a matching deny rule always blocks;
 //! 2. a matching allow CIDR or port rule lifts the default denials for that address or port;
 //! 3. the defaults above.
-//! With `allow_only`, a destination must also match an allow rule: an allow CIDR, or an allow
-//! host rule for the name the client asked for. An allowed hostname doesn't lift the default
-//! address denials: what it resolves to is checked like any address, so a name pointed at a
-//! private address (DNS rebinding) stays blocked.
+//! With `allow_only`, a destination must also match the allow rules, each kind on its own:
+//! - with allow CIDRs or hostnames (or no allow rules at all), its address must match an allow
+//!   CIDR, or the name the client asked for an allow host rule;
+//! - with allow ports, its port must be one of them.
+//! So `port:` rules alone restrict the ports and leave the addresses to the defaults
+//! (`--allow port:443 --allow-only`: any public address, port 443 only), and both kinds together
+//! restrict both. An allowed hostname doesn't lift the default address denials: what it resolves
+//! to is checked like any address, so a name pointed at a private address (DNS rebinding) stays
+//! blocked. Nor does an allowed port lift them.
 //!
 //! The server resolves hostnames itself, checks every resolved address and connects only to
 //! checked addresses.
@@ -159,21 +164,46 @@ pub const default_denied_ports = [_]Ports{.{ .first = 25, .last = 25 }};
 pub const Policy = struct {
     allow: []const Rule = &.{},
     deny: []const Rule = &.{},
-    /// Only destinations an allow rule matches (a CIDR, or a host rule for the requested name).
+    /// Only destinations the allow rules match: the addresses an allow CIDR or host rule
+    /// matches, the ports an allow port rule names (each kind only if there are rules of it;
+    /// see the top of the file).
     allow_only: bool = false,
 
     pub fn allowsPort(p: *const Policy, port: u16) bool {
-        for (p.deny) |rule| if (rule == .ports and rule.ports.contains(port)) return false;
+        if (p.deniesPort(port)) return false;
         for (p.allow) |rule| if (rule == .ports and rule.ports.contains(port)) return true;
+        if (p.restrictsPorts()) return false;
         for (default_denied_ports) |ports| if (ports.contains(port)) return false;
         return true;
     }
 
-    /// Checks a requested hostname before resolving it: deny host rules, and with `allow_only`
-    /// whether an allow host rule matches (see `allowsAddress`).
+    /// Whether a deny rule names `port`.
+    pub fn deniesPort(p: *const Policy, port: u16) bool {
+        for (p.deny) |rule| if (rule == .ports and rule.ports.contains(port)) return true;
+        return false;
+    }
+
+    /// Whether only the ports allow rules name are allowed: `allow_only` with allow port rules.
+    pub fn restrictsPorts(p: *const Policy) bool {
+        return p.allow_only and p.hasAllow(.ports);
+    }
+
+    /// Whether only the addresses allow CIDRs and hostnames match are allowed: `allow_only`,
+    /// unless its allow rules are all port rules.
+    pub fn restrictsAddresses(p: *const Policy) bool {
+        return p.allow_only and (p.hasAllow(.cidr) or p.hasAllow(.host) or !p.hasAllow(.ports));
+    }
+
+    fn hasAllow(p: *const Policy, kind: std.meta.Tag(Rule)) bool {
+        for (p.allow) |rule| if (rule == kind) return true;
+        return false;
+    }
+
+    /// Checks a requested hostname before resolving it: deny host rules, and when the addresses
+    /// are restricted whether an allow host rule matches (see `allowsAddress`).
     pub fn allowsHost(p: *const Policy, hostname: []const u8) bool {
         for (p.deny) |rule| if (rule == .host and rule.host.matches(hostname)) return false;
-        return !p.allow_only or p.hostAllowed(hostname);
+        return !p.restrictsAddresses() or p.hostAllowed(hostname);
     }
 
     /// Whether an allow host rule matches `hostname`.
@@ -184,7 +214,7 @@ pub const Policy = struct {
 
     /// Checks one address a destination resolved to (or the IP literal the client asked for).
     /// `named` is whether the client asked for a hostname an allow host rule matches, which
-    /// matters only with `allow_only`.
+    /// matters only when the addresses are restricted (`allow_only`).
     pub fn allowsAddress(p: *const Policy, address: IpAddress, named: bool) bool {
         const family: IpAddress.Family, const bytes: []const u8 = switch (address) {
             .ip4 => |*a| .{ .ip4, &a.bytes },
@@ -201,7 +231,7 @@ pub const Policy = struct {
         for (p.allow) |rule| if (rule == .cidr and
             (rule.cidr.contains(raw_family, raw) or rule.cidr.contains(family, bytes))) return true;
         for (default_denied) |cidr| if (cidr.contains(family, bytes)) return false;
-        return !p.allow_only or named;
+        return !p.restrictsAddresses() or named;
     }
 };
 
@@ -329,6 +359,57 @@ test "hostnames" {
     // So does a name without allow_only.
     const open: Policy = .{ .allow = &.{try Rule.parse("localhost")} };
     try testing.expect(!open.allowsAddress(ip("127.0.0.1"), open.hostAllowed("localhost")));
+}
+
+test "allow-only with port rules: the ports alone, or the ports and the addresses" {
+    // Web, DNS and ssh to any public address: the ports are restricted, the addresses keep the
+    // defaults (no private ones).
+    const web: Policy = .{
+        .allow_only = true,
+        .allow = &.{ try Rule.parse("port:22"), try Rule.parse("port:53"), try Rule.parse("port:80"), try Rule.parse("port:443") },
+    };
+    try testing.expect(web.restrictsPorts() and !web.restrictsAddresses());
+    for ([_]u16{ 22, 53, 80, 443 }) |port| try testing.expect(web.allowsPort(port));
+    for ([_]u16{ 0, 21, 25, 81, 8080, 6667, 65535 }) |port| try testing.expect(!web.allowsPort(port));
+    try testing.expect(web.allowsHost("example.com"));
+    try testing.expect(web.allowsAddress(ip("1.1.1.1"), false));
+    try testing.expect(web.allowsAddress(ip("2606:4700::1111"), false));
+    for ([_][]const u8{ "127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "::ffff:192.168.0.1" }) |text|
+        try testing.expect(!web.allowsAddress(ip(text), false));
+    // Deny rules still win.
+    const denied: Policy = .{ .allow_only = true, .allow = web.allow, .deny = &.{ try Rule.parse("port:22"), try Rule.parse("evil.example") } };
+    try testing.expect(!denied.allowsPort(22));
+    try testing.expect(denied.allowsPort(443));
+    try testing.expect(!denied.allowsHost("evil.example"));
+    // Without allow-only the same rules only lift port denials and restrict nothing.
+    const open: Policy = .{ .allow = web.allow };
+    try testing.expect(!open.restrictsPorts() and !open.restrictsAddresses());
+    try testing.expect(open.allowsPort(8080));
+    try testing.expect(!open.allowsPort(25));
+    // An allowed port lifts the default denial of port 25.
+    const smtp: Policy = .{ .allow_only = true, .allow = &.{try Rule.parse("port:25")} };
+    try testing.expect(smtp.allowsPort(25));
+    try testing.expect(!smtp.allowsPort(80));
+
+    // Ports and hosts: both restricted.
+    const both: Policy = .{
+        .allow_only = true,
+        .allow = &.{ try Rule.parse("port:443"), try Rule.parse("*.example.com"), try Rule.parse("1.1.1.0/24") },
+    };
+    try testing.expect(both.restrictsPorts() and both.restrictsAddresses());
+    try testing.expect(both.allowsPort(443));
+    try testing.expect(!both.allowsPort(80));
+    try testing.expect(both.allowsHost("www.example.com"));
+    try testing.expect(!both.allowsHost("example.org"));
+    try testing.expect(both.allowsAddress(ip("1.1.1.1"), false));
+    try testing.expect(!both.allowsAddress(ip("8.8.8.8"), false));
+    try testing.expect(both.allowsAddress(ip("8.8.8.8"), true));
+
+    // Allow-only with no allow rules at all allows nothing, as before.
+    const nothing: Policy = .{ .allow_only = true };
+    try testing.expect(nothing.restrictsAddresses() and !nothing.restrictsPorts());
+    try testing.expect(!nothing.allowsHost("example.com"));
+    try testing.expect(!nothing.allowsAddress(ip("1.1.1.1"), false));
 }
 
 test "rule parsing" {
