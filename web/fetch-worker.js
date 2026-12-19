@@ -3,6 +3,7 @@
 // the origin's OPFS (wasm-vm/fetch-ca.bin: its secret key and certificate), made on first use;
 // a Web Lock keeps two tabs from making two.
 import { FetchBackend } from './fetchnet.js';
+import { BOOT_PATIENCE_MS, fetchRetry } from './retry.js';
 
 const CA_FILE = 'fetch-ca.bin';
 const STATS_MS = 500;
@@ -48,9 +49,8 @@ onmessage = async ({ data }) => {
   switch (data.type) {
     case 'init':
       try {
-        const response = await fetch(new URL('./fetchnet.wasm', import.meta.url));
-        if (!response.ok) throw new Error(`fetchnet.wasm: ${response.status} ${response.statusText}`);
-        const module = await WebAssembly.compile(await response.arrayBuffer());
+        const bytes = await fetchRetry(new URL('./fetchnet.wasm', import.meta.url), { what: 'fetchnet.wasm', patience: BOOT_PATIENCE_MS });
+        const module = await WebAssembly.compile(bytes);
         backend = new FetchBackend(module, {
           ports: data.ports,
           upgrade: data.upgrade,

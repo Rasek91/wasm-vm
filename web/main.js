@@ -123,6 +123,12 @@
 // when the guest stops (vCPU 0 stops, or any vCPU fails), `window.vmResult` holds the outcome
 // (for headless tests).
 //
+// A network outage (the browser offline, a broken connection, a server error) doesn't fail the
+// fetches: the disks' chunks, vm.json, the engine and the kernel are tried again until the network
+// is back (retry.js; the files at boot give up after 2 minutes online), and the status line says
+// "waiting for network" meanwhile (window.vmLive.netWait). The guest's disk reads wait, they don't
+// get I/O errors. A 404 or a chunk with the wrong hash fails at once.
+//
 // Snapshots (snapshot.js): the "Snapshot" button (window.vmSnapshot.take()) pauses every vCPU
 // between slices and saves the machine (CPU state, the RAM that isn't zeros, compressed, every
 // device) and the disks' overlay indexes to OPFS: the vCPUs go on once the RAM is copied aside,
@@ -161,6 +167,7 @@ import { Display, displayOptions, virglAvailable } from './display.js';
 import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
+import { BOOT_PATIENCE_MS, fetchRetry, waitText, watch } from './retry.js';
 
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
@@ -343,9 +350,7 @@ const engineHashes = new Map();
 function engineOf(m) {
   if (!engineHashes.has(String(m))) {
     engineHashes.set(String(m), (async () => {
-      const response = await fetch(`engine${m}.wasm`);
-      if (!response.ok) throw new Error(`engine${m}.wasm: ${response.status} ${response.statusText}`);
-      return hex(await sha256(new Uint8Array(await response.arrayBuffer())));
+      return hex(await sha256(new Uint8Array(await fetchRetry(`engine${m}.wasm`, { patience: BOOT_PATIENCE_MS }))));
     })());
   }
   return engineHashes.get(String(m));
@@ -364,12 +369,38 @@ function duration(ms) {
 // The status line; a message with `holdMs` stays that long unless an error comes (the running
 // progress doesn't replace it).
 let heldUntil = 0;
+let errorUntil = 0; // an error stays at least 10 s, also while waiting for the network
 function status(text, error = false, holdMs = 0) {
   if (!error && !holdMs && performance.now() < heldUntil) return;
   heldUntil = holdMs ? performance.now() + holdMs : 0;
+  if (error) errorUntil = performance.now() + 10_000;
   statusLine.textContent = `${build} · ${text}`;
   statusLine.classList.toggle('error', error);
 }
+
+// The fetches waiting for the network (retry.js waiting()): the page's own and vCPU 0's worker's
+// (its disks' chunks). While there are some, the status line says so (every second) instead of
+// the progress (an error still shows for 10 s first), and says when the network is back.
+const netWaits = { page: null, worker: null };
+let netWait = null; // the longest waiting of the two, or null
+let netWaitTimer = null;
+function netWaitChanged(from, wait) {
+  netWaits[from] = wait;
+  const was = netWait;
+  netWait = [netWaits.page, netWaits.worker].filter((w) => w).sort((a, b) => a.since - b.since)[0] ?? null;
+  if (netWait && !netWaitTimer) netWaitTimer = setInterval(showNetWait, 1000);
+  if (!netWait) {
+    clearInterval(netWaitTimer);
+    netWaitTimer = null;
+    if (was && performance.now() >= errorUntil) status(`the network is back, after waiting ${duration(Date.now() - was.since)}`, false, 3000);
+    return;
+  }
+  showNetWait();
+}
+function showNetWait() {
+  if (netWait && performance.now() >= errorUntil) status(waitText(netWait), false, 1500);
+}
+watch((wait) => netWaitChanged('page', wait));
 
 // The Tailscale network's controls in the bar (tailnet.js): the link to Tailscale's login page
 // while the node waits for one, and the exit node picker once there are exit nodes.
@@ -395,6 +426,10 @@ function tailnetControls(t) {
 function finish(result) {
   for (const w of workers) w.terminate();
   workers = [];
+  // (The outcome is what the status line says now.)
+  netWaits.page = netWaits.worker = netWait = null;
+  clearInterval(netWaitTimer);
+  netWaitTimer = null;
   wisp?.stop();
   wisp = null;
   window.vmResult = { done: true, output, ...result };
@@ -404,7 +439,7 @@ function finish(result) {
 const CLEAN_STOPS = ['self_loop', 'poweroff', 'reset'];
 
 async function exists(url) {
-  return (await fetch(url, { method: 'HEAD' })).ok;
+  return fetchRetry(url, { init: { method: 'HEAD' }, anyStatus: true, read: (r) => r.ok, patience: BOOT_PATIENCE_MS });
 }
 
 function mips(insns, ms) {
@@ -470,9 +505,7 @@ async function main() {
     if (url.startsWith('opfs:')) {
       log = await loadStoredLog(url.slice(5));
     } else {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`?replay=${url}: ${response.status} ${response.statusText}`);
-      log = await response.json();
+      log = await fetchRetry(url, { what: `?replay=${url}`, read: (r) => r.json(), patience: BOOT_PATIENCE_MS });
     }
     try {
       replay = decodeLog(log);
@@ -500,9 +533,7 @@ async function main() {
   let spec = null;
   if (imageUrl) {
     const json = absolute(imageUrl.endsWith('.json') ? imageUrl : `${imageUrl.replace(/\/?$/, '/')}vm.json`);
-    const response = await fetch(json);
-    if (!response.ok) throw new Error(`${json}: ${response.status} ${response.statusText}`);
-    imageText = await response.text();
+    imageText = await fetchRetry(json, { read: (r) => r.text(), patience: BOOT_PATIENCE_MS });
     spec = JSON.parse(imageText);
     image = { base: absolute('./', json), disks: [spec.disk, ...(spec.disks ?? [])].filter((d) => d), boot: spec.boot ?? null };
     if (spec.boot === 'disk' && !kernel) {
@@ -607,8 +638,8 @@ async function main() {
   if (params.has('import')) {
     const url = absolute(params.get('import'));
     status(`fetching snapshot ${url}`);
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`?import=${url}: ${response.status} ${response.statusText}`);
+    // (Its body is read as it's imported: a break there fails the import.)
+    const response = await fetchRetry(url, { what: `?import=${url}`, read: (r) => r, patience: BOOT_PATIENCE_MS });
     const m = await importFile(response, url);
     window.vmImported = m;
     resume = m.id;
@@ -726,9 +757,7 @@ async function main() {
     throw new Error(`the browser couldn't give the page ${Math.ceil(pages / 16)} MiB of memory (${ramMiB} MiB of guest RAM and the engine's own): ` +
       `try less RAM, e.g. ?ram=${less} in the URL (${e.message})`);
   }
-  const engineResponse = await fetch(`engine${mem}.wasm`);
-  if (!engineResponse.ok) throw new Error(`engine${mem}.wasm: ${engineResponse.status} ${engineResponse.statusText}`);
-  const engineBytes = new Uint8Array(await engineResponse.arrayBuffer());
+  const engineBytes = new Uint8Array(await fetchRetry(`engine${mem}.wasm`, { patience: BOOT_PATIENCE_MS }));
   const [module, engineHash] = await Promise.all([WebAssembly.compile(engineBytes), sha256(engineBytes).then(hex)]);
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
@@ -796,7 +825,7 @@ async function main() {
   const live = () => {
     const c = cpus[0];
     window.vmLive = { output, insns: c.insns, ms: c.ms, wallMs: c.wallMs, idleMs: c.idleMs, idles: c.idles,
-      mips: totalMips(cpus), cpus, disk, net, share: shared, display: display && { ...display.stats(), engine: displayEngine },
+      mips: totalMips(cpus), cpus, disk, net, netWait, share: shared, display: display && { ...display.stats(), engine: displayEngine },
       warnings, inputs: check ? { logged: inputLog.length, ...inputs } : null, replay: replayState() };
     window.vmReplay = replayState();
   };
@@ -1104,6 +1133,10 @@ async function main() {
         break;
       case 'inputs':
         inputLog.push(...data.entries);
+        break;
+      case 'net-wait':
+        netWaitChanged('worker', data.wait);
+        live();
         break;
       case 'net-send':
         wisp?.send(data.packets);

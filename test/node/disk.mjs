@@ -1,5 +1,7 @@
 // The disk overlay (web/disk.js Overlay, Disk) against a store in memory: reads, writes, flushes,
 // copy on write after a snapshot's freeze, going back to a frozen index, and reopening the store.
+// A network outage (retry.js): the reads wait it out, in check mode with the same completions as
+// without it, a 404 or a wrong hash is an I/O error at once, the browser offline doesn't count.
 // And DiskHost's check mode (`ordered`): completions in the order the requests were taken, each
 // at the boundary it was taken at, the same whatever the fetches' timing. The compaction: free
 // slots reused, slots moved with the snapshots' indexes, the guest writing and a snapshot taken
@@ -8,6 +10,11 @@
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay } from '../../web/disk.js';
+import { BOOT_PATIENCE_MS, fetchRetry, networkBack, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
+
+// The pauses between tries of a failed fetch (retry.js), short here: 2 ms, doubling up to 10.
+timing.firstMs = 2;
+timing.maxMs = 10;
 
 const CHUNK = 4096;
 const N = 8;
@@ -408,6 +415,173 @@ const tests = {
     }
     assert.deepEqual(engine.completed.slice(1).map((c) => [c.id, c.status]), [[2, 0], [3, 1], [4, 0]]);
     assert.match(host.error, /chunk 6/);
+  },
+
+  async 'an outage: the reads wait for the network, no I/O error, and get the right data'() {
+    const engine = new FakeEngine();
+    const d = disk(new MemoryStore());
+    const host = new DiskHost(engine, d, engine.memory, RAM);
+    // Every fetch fails for 60 ms (network errors, a proxy's 502 and 503s), then the network is back.
+    const real = globalThis.fetch;
+    const until = performance.now() + 60;
+    let failures = 0;
+    globalThis.fetch = async (url) => {
+      if (performance.now() >= until) return real(url);
+      failures++;
+      if (failures % 3 === 0) return { ok: false, status: failures % 2 ? 502 : 503, statusText: 'Bad Gateway' };
+      throw new TypeError('Failed to fetch');
+    };
+    const seen = [];
+    const stop = watch((w) => seen.push(w && { what: w.what, count: w.count }));
+    try {
+      engine.submit(0, 0, 512, 0);
+      engine.submit(0, 3 * CHUNK, 1024, 0x1000);
+      engine.submit(1, 4 * CHUNK + 512, 512, 0x2000, new Uint8Array(512).fill(7));
+      host.poll();
+      assert.equal(host.busy, true);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(waiting().count, 3, 'three fetches wait');
+      assert.match(waiting().error, /^chunk \d \(c\d\): /);
+      // The status line: the time first, no hash (a chunk's real one is 32 hex digits).
+      assert.equal(waitText({ ...waiting(), error: 'chunk 7 (0123456789abcdef0123456789abcdef): Failed to fetch', since: Date.now() - 25_000 }),
+        'waiting for network · 25 s · chunk 7: Failed to fetch · 3 fetches, try ' + (waiting().tries + 1));
+      await host.idle();
+    } finally {
+      globalThis.fetch = real;
+      stop();
+    }
+    assert.deepEqual(engine.completed.map((c) => [c.id, c.status, c.data]).sort((a, b) => a[0] - b[0]),
+      [[1, 0, [1, 1, 1, 1]], [2, 0, [4, 4, 4, 4]], [3, 0, [7, 7, 7, 7]]]);
+    assert.equal(host.error, null);
+    assert.ok(d.counters.retries >= 6, `${d.counters.retries} retries`);
+    assert.equal(waiting(), null);
+    assert.ok(seen.length > 3 && seen.at(-1) === null, 'the status line heard of the wait and its end');
+    assert.deepEqual(await read(d, 4 * CHUNK + 512, 2), Uint8Array.of(7, 7));
+  },
+
+  async 'ordered: an outage only delays, the completions are those of a run without one'() {
+    const real = globalThis.fetch;
+    const runs = [];
+    try {
+      for (const outage of [0, 30, 50]) {
+        const until = performance.now() + outage;
+        globalThis.fetch = async (url) => {
+          if (performance.now() < until) throw new TypeError('Failed to fetch');
+          return real(url);
+        };
+        const engine = new FakeEngine();
+        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, { ordered: true });
+        runs.push(await boundaries(host, engine, SCRIPT));
+        assert.equal(host.error, null);
+      }
+    } finally {
+      globalThis.fetch = real;
+    }
+    assert.equal(runs[0].length, 10);
+    assert.ok(runs[0].every((c) => c.status === 0));
+    for (const r of runs.slice(1)) assert.deepEqual(r, runs[0]);
+  },
+
+  async 'a 404 or a chunk with the wrong hash fails at once, fetched once'() {
+    const real = globalThis.fetch;
+    let calls = 0;
+    try {
+      globalThis.fetch = async () => {
+        calls++;
+        return { ok: false, status: 404, statusText: 'Not Found' };
+      };
+      const t0 = performance.now();
+      await assert.rejects(disk(new MemoryStore()).chunk(1), /chunk 1 \(c1\): 404 Not Found/);
+      assert.equal(calls, 1);
+      // The bytes don't hash to the chunk's name (verify: true): an error, not tried again.
+      calls = 0;
+      globalThis.fetch = async (url) => {
+        calls++;
+        return real(url);
+      };
+      const checked = new Disk(spec(), { verify: true });
+      await assert.rejects(checked.chunk(2), /chunk 2: its content hashes to [0-9a-f]+, not c2/);
+      assert.equal(calls, 1);
+      assert.ok(performance.now() - t0 < 50, 'at once');
+    } finally {
+      globalThis.fetch = real;
+    }
+  },
+
+  async 'the direct loader waits out an outage too'() {
+    const real = globalThis.fetch;
+    let failures = 0;
+    globalThis.fetch = async (url) => {
+      if (failures++ < 4) throw new TypeError('Failed to fetch');
+      return real(url);
+    };
+    try {
+      const d = disk(new MemoryStore());
+      const out = new Uint8Array(2);
+      assert.equal(d.readNow(CHUNK, 2, out), false);
+      await d.settle();
+      assert.equal(d.readNow(CHUNK, 2, out), true);
+      assert.deepEqual([...out], [2, 2]);
+    } finally {
+      globalThis.fetch = real;
+    }
+  },
+
+  async 'retry: offline it waits for the network as long as it takes, online it gives up after its patience'() {
+    const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    let onLine = false;
+    Object.defineProperty(globalThis, 'navigator', { get: () => ({ onLine }), configurable: true });
+    try {
+      // Offline for 100 ms, patience 20 ms: it still waits, and goes at once when the browser
+      // says it's online (networkBack: the 'online' event).
+      let tries = 0;
+      const t0 = performance.now();
+      const p = retrying('x', async () => {
+        tries++;
+        if (!onLine) throw new TypeError('Failed to fetch');
+        return 'here';
+      }, { patience: 20 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(waiting().offline, true);
+      onLine = true;
+      networkBack();
+      assert.equal(await p, 'here');
+      assert.ok(performance.now() - t0 >= 95); // (a 100 ms timer can fire a fraction of a millisecond early)
+      assert.ok(tries > 2);
+      // Online, a server that stays down: the last error after the patience.
+      tries = 0;
+      await assert.rejects(retrying('y', async () => {
+        tries++;
+        throw new TypeError('Failed to fetch');
+      }, { patience: 30 }), /Failed to fetch/);
+      assert.ok(tries >= 3 && tries < 20, `${tries} tries`);
+      // A 404 isn't tried again, a 503 is; anyStatus gives the 404 to `read`.
+      let n = 0;
+      const real = globalThis.fetch;
+      globalThis.fetch = async (url) => {
+        n++;
+        if (url === '/gone') return { ok: false, status: 404, statusText: 'Not Found' };
+        return n < 3 ? { ok: false, status: 503, statusText: 'Service Unavailable' } : { ok: true, status: 200, text: async () => 'ok' };
+      };
+      try {
+        await assert.rejects(fetchRetry('/gone', { patience: BOOT_PATIENCE_MS }), /\/gone: 404 Not Found/);
+        assert.equal(n, 1);
+        assert.equal(await fetchRetry('/gone', { anyStatus: true, read: (r) => r.ok }), false);
+        n = 0;
+        assert.equal(await fetchRetry('/up', { read: (r) => r.text() }), 'ok');
+        assert.equal(n, 3);
+        // What `read` throws other than a network error (bad JSON) isn't tried again.
+        n = 10;
+        await assert.rejects(fetchRetry('/up', { read: () => JSON.parse('{') }), SyntaxError);
+        assert.equal(n, 11);
+      } finally {
+        globalThis.fetch = real;
+      }
+    } finally {
+      if (navigator) Object.defineProperty(globalThis, 'navigator', navigator);
+      else delete globalThis.navigator;
+    }
+    assert.equal(waiting(), null);
   },
 
   async 'the direct loader reads the overlay too'() {

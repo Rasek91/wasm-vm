@@ -889,6 +889,21 @@ export reads the overlay. A page closed or crashing during it leaves the disk an
 (chunks are copied and flushed before an index points to them, and a moved chunk's old copy stays
 until every index is rewritten).
 
+The disk's chunks are fetched as the guest reads them, so a network outage no longer turns into
+I/O errors in the guest. A fetch that fails because the network is gone (the browser offline, a
+broken connection, a server error: 408, 425, 429, 500, 502, 503 or 504) is tried again after
+0.5 s, 1 s, 2 s, and then every 4 s. It is tried at once when the browser comes
+back online or another fetch gets through. The guest's read just waits, however long it takes.
+Meanwhile the status line says "waiting for network", with the error and how long it has waited,
+and then "the network is back". The page's own files at boot (`vm.json`, the engine, the kernel
+and initrd, `?replay=` and `?import=`) are retried the same way. They give up after 2 minutes
+while the browser says it's online, because a network error there may really be CORS refusing
+the URL. While the browser is offline they wait. An OCI pull waits while the browser is offline,
+retries server errors for 2 minutes, and starts a layer over if its download breaks off. Real
+errors still fail at once: a 404 is an I/O error in the guest (or the page's error), and so is a
+chunk whose content doesn't match its hash. Check mode and replays stay exact: an outage only
+delays the disk's replies, and they reach the guest at the same instruction counts.
+
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
 aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's
 buffers) and the disks' overlay indexes. The "Snapshot" button (or `window.vmSnapshot.take()`)

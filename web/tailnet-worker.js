@@ -2,6 +2,7 @@
 // userspace node and the Wisp server end, src/tailnet/) between the page and vCPU 0's network
 // stack. Loaded only for #net=tailscale.
 import { TailnetBackend } from './tailnet.js';
+import { BOOT_PATIENCE_MS, fetchRetry } from './retry.js';
 
 const COUNTERS_MS = 500;
 let backend = null;
@@ -14,8 +15,10 @@ onmessage = async ({ data }) => {
       try {
         // The Go toolchain's wasm_exec.js, which defines globalThis.Go.
         await import(new URL('./wasm_exec.js', import.meta.url).href);
-        const response = await fetch(new URL('./tailnet.wasm', import.meta.url));
-        if (!response.ok) throw new Error(`tailnet.wasm: ${response.status} ${response.statusText} (build it with build/tailnet.sh)`);
+        const response = await fetchRetry(new URL('./tailnet.wasm', import.meta.url), { what: 'tailnet.wasm', read: (r) => r,
+          patience: BOOT_PATIENCE_MS }).catch((e) => {
+          throw e.status ? new Error(`${e.message} (build it with build/tailnet.sh)`) : e;
+        });
         const module = await WebAssembly.compileStreaming(response);
         backend = await TailnetBackend.start(module, globalThis.Go, {
           config: data.config,
