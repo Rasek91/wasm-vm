@@ -46,6 +46,8 @@
     #ts-login { font: bold 12px sans-serif; color: #fff; background: #246; padding: 2px 8px; }
     #status { flex: 1; min-width: 0; padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; overflow-wrap: anywhere; }
     #status.error { color: #fff; background: #a00; }
+    /* A download's progress: a bar behind the text */
+    #status.progress { color: #fff; background: linear-gradient(to right, #2d5a34 var(--progress), #222 var(--progress)); }
     /* Stays while the page runs: this tab's disk writes are in memory only (main.js) */
     #badge { flex: none; font: bold 11px sans-serif; color: #fff; background: #b35900; padding: 2px 6px; border-radius: 3px;
       white-space: nowrap; cursor: help; }
@@ -108,7 +110,7 @@
     <button data-key="paste">Paste</button>
   </div>
   <div id="bar">
-    <div id="status">loading</div>
+    <div id="status">loading the page</div>
     <span id="badge" role="status" hidden>writes not saved</span>
     <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>

@@ -112,6 +112,44 @@ export function fetchRetry(url, { what = String(url), init, read = (r) => r.arra
   }, options);
 }
 
+// A `read` for fetchRetry: the response's bytes (a Uint8Array), telling `onProgress({ loaded,
+// total })` how far it got, at most every 100 ms and once at the end (a try again starts over).
+// `total`: `size` if given (the image's vm.json knows its kernel's and initrd's), else the
+// Content-Length, unless the server compressed the response (GitHub Pages gzips most files:
+// Content-Length counts the compressed bytes, the body gives the uncompressed ones); null if unknown.
+export function readProgress(onProgress, size = null) {
+  return async (response) => {
+    const encoding = response.headers.get('content-encoding');
+    const length = Number(response.headers.get('content-length')) || null;
+    let total = size ?? (encoding && encoding !== 'identity' ? null : length);
+    if (!response.body) return new Uint8Array(await response.arrayBuffer());
+    const parts = [];
+    let loaded = 0;
+    let shown = 0;
+    for (const reader = response.body.getReader(); ;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      loaded += value.length;
+      // A cross-origin response hides its encoding: a Content-Length it outgrows was compressed.
+      if (total !== null && loaded > total && size === null) total = null;
+      if (performance.now() - shown >= 100) {
+        shown = performance.now();
+        onProgress({ loaded, total });
+      }
+    }
+    onProgress({ loaded, total: loaded });
+    if (parts.length === 1) return parts[0];
+    const bytes = new Uint8Array(loaded);
+    let at = 0;
+    for (const p of parts) {
+      bytes.set(p, at);
+      at += p.length;
+    }
+    return bytes;
+  };
+}
+
 // The page's own files at boot (vm.json, the engine, the kernel): tried again for up to 2 minutes
 // online (a server down, or a network error that's really CORS refusing a URL, fails after that),
 // for as long as the browser is offline.

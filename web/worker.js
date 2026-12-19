@@ -40,7 +40,7 @@
 // from it goes on in lockstep.
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
-import { BOOT_PATIENCE_MS, fetchRetry, watch } from './retry.js';
+import { BOOT_PATIENCE_MS, fetchRetry, readProgress, watch } from './retry.js';
 import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
@@ -302,7 +302,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes }) {
+  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null }) {
   thisCpu = cpu;
   if (clockJump) {
     catchUp = { f: new Float64Array(clockJump, 0, 3 + nCpus), made: new Int32Array(clockJump, 8 * (3 + nCpus), 1), nCpus };
@@ -341,16 +341,21 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       if (catchUp) catchUp.f[2] = hostNow();
       postMessage({ type: 'resumed', ...r });
     } else if (kernel) {
+      // Both downloaded first, the page showing how far (main.js 'download'), then unpacked.
+      const fetchFile = (url, size) => fetchRetry(url, { patience: BOOT_PATIENCE_MS,
+        read: readProgress((p) => postMessage({ type: 'download', url, ...p }), size) });
+      const kernelBytes = await fetchFile(kernel, sizes?.kernel);
+      let initrdBytes = initrd && (await fetchFile(initrd, sizes?.initrd));
+      postMessage({ type: 'unpacking' });
       const t0 = performance.now();
-      vm.loadKernel(await fetchBytes(kernel));
+      vm.loadKernel(kernelBytes);
       // At the end of the initramfs: what an image of the page's OCI pull runs (/container/), and
       // the fetch network's CA (/wasm-vm/ca.pem), for the image's /init to add to the guest's CA
       // bundle. The CA is in the device tree too (for any guest, also from the disk: below).
-      if (initrd) {
-        let bytes = await fetchBytes(initrd);
-        if (container) bytes = appendCpio(bytes, container);
-        if (fetchCa) bytes = appendCpio(bytes, caCpio(fetchCa));
-        vm.loadInitrd(bytes);
+      if (initrdBytes) {
+        if (container) initrdBytes = appendCpio(initrdBytes, container);
+        if (fetchCa) initrdBytes = appendCpio(initrdBytes, caCpio(fetchCa));
+        vm.loadInitrd(initrdBytes);
       }
       vm.boot(append, rngSeed, fetchCa);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });

@@ -338,8 +338,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var json: Io.Writer.Allocating = try .initCapacity(gpa, 64 << 10);
     defer json.deinit();
     const w = &json.writer;
-    try w.print("{{\"version\":1,\"kernel\":\"kernel\",", .{});
-    if (initrd != null) try w.writeAll("\"initrd\":\"initrd\",");
+    // With their sizes: the page shows how much of them it has downloaded (a server may compress
+    // them, and then its Content-Length isn't their size).
+    try w.print("{{\"version\":1,\"kernel\":\"kernel\",\"kernel_size\":{d},", .{kernel.len});
+    if (initrd) |bytes| try w.print("\"initrd\":\"initrd\",\"initrd_size\":{d},", .{bytes.len});
     try w.print("\"append\":{f},\"ram\":{d},\"disk\":", .{ std.json.fmt(o.append, .{}), o.ram_mib orelse 512 });
     try index.writeJson(w);
     try w.writeAll("}\n");
@@ -599,6 +601,7 @@ test run {
     const parsed = try std.json.parseFromSlice(struct {
         version: u32,
         kernel: []const u8,
+        kernel_size: u64,
         append: []const u8,
         ram: u32,
         disk: struct { size: u64, chunk_size: u32, compression: []const u8, chunks: []const ?[]const u8 },
@@ -606,6 +609,7 @@ test run {
     defer parsed.deinit();
     const v = parsed.value;
     try std.testing.expectEqual(256, v.ram);
+    try std.testing.expectEqual("kernel".len, v.kernel_size);
     try std.testing.expectEqualStrings("console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw", v.append);
     try std.testing.expectEqual(v.disk.size, v.disk.chunks.len * v.disk.chunk_size);
     try std.testing.expect(v.disk.size >= 4 << 20);

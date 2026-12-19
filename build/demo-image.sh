@@ -32,8 +32,11 @@
 # the ones that matter, busybox's links): the apk database (/lib/apk/db/installed, scripts.tar.gz,
 # triggers, /etc/apk/world) records every one of them, from the APKINDEX, their .PKGINFO and their
 # files, so apk in the guest sees them installed. Times are clamped to the newest package's build
-# time: the same index gives the same image, byte for byte, on any machine.
-# Needs: curl, tar (GNU), gzip, awk, sha1sum, sha256sum, base64, od, and zig-out/bin/wasm-vm
+# time: the same index gives the same image, byte for byte, on any machine (with the same zstd).
+# The kernel: linux-virt's vmlinuz-virt is an EFI zboot file, its Image inside compressed with gzip;
+# the image gets that Image compressed with zstd instead, a sixth smaller, the most the page
+# downloads before it boots (the engine unpacks either, src/engine/boot/image.zig).
+# Needs: curl, tar (GNU), gzip, zstd, awk, sha1sum, sha256sum, base64, od, and zig-out/bin/wasm-vm
 # (`zig build`; or $WASM_VM).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -454,8 +457,15 @@ fi
 # newest package's build time (as SOURCE_DATE_EPOCH clamps).
 find "$R" -newermt "@$EPOCH" -print0 | xargs -0r touch -h -d "@$EPOCH"
 
+# The zboot header: the payload's offset and size at 8 and 12, its compression's name at 24.
+kernel=$(mktemp "$WORK/Image.XXXXXX.zst")
+trap 'rm -f "$kernel"' EXIT
+zboot="$R/boot/vmlinuz-virt"
+[ "$(dd if="$zboot" bs=1 skip=24 count=4 status=none)" = gzip ] || { echo "$zboot: not a gzip zboot image" >&2; exit 1; }
+dd if="$zboot" iflag=skip_bytes,count_bytes skip=$(($(od -An -tu4 -j8 -N4 "$zboot"))) count=$(($(od -An -tu4 -j12 -N4 "$zboot"))) status=none |
+  gzip -dc | zstd -q --ultra -22 -T1 -f -o "$kernel"
 rm -rf "$OUT"
-"$WASM_VM" image --rootfs "$R" --kernel "$R/boot/vmlinuz-virt" --modules "$R/lib/modules/$KVER" --out "$OUT" --size "$DISK" ${RAM:+--ram "$RAM"}
+"$WASM_VM" image --rootfs "$R" --kernel "$kernel" --modules "$R/lib/modules/$KVER" --out "$OUT" --size "$DISK" ${RAM:+--ram "$RAM"}
 {
   if [ "$DEMO" = alpine ]; then
     echo "The demo image of wasm-vm (build/demo-image.sh): Alpine Linux $BRANCH for aarch64, kernel $KVER,"
