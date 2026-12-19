@@ -238,9 +238,11 @@ async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
 }
 
 // The disk's overlay: in OPFS unless `persist` is false or that fails (then in memory, with a
-// warning that the page shows for good: `memoryOnly`).
-async function openOverlay(spec, persist) {
+// warning that the page shows for good: `memoryOnly`). `kept`: the files of its overlay in memory
+// before the machine restarted (release), which it goes on with.
+async function openOverlay(spec, persist, kept = null) {
   const n = spec.size / spec.chunk_size;
+  if (kept) return new Overlay(new MemoryStore(kept), spec.chunk_size, n);
   if (persist && !syncAccess()) {
     postMessage({ type: 'warning', memoryOnly: true, message: 'this browser can\'t write OPFS files from a worker: the disk\'s writes are kept in memory only' });
   } else if (persist) {
@@ -302,7 +304,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null }) {
+  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null, kept = [] }) {
   thisCpu = cpu;
   if (clockJump) {
     catchUp = { f: new Float64Array(clockJump, 0, 3 + nCpus), made: new Int32Array(clockJump, 8 * (3 + nCpus), 1), nCpus };
@@ -323,8 +325,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // resuming, minus the catch-up, which the counter gets later).
     vm.setRtc(rtc ?? (timeOrigin - (catchUp?.f[1] ?? 0)) / 1000);
     for (const d of image?.disks ?? []) {
-      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay), load: d.pack ? await packLoader(d) : null,
-        cacheBytes });
+      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay, kept.find((k) => k.id === d.id)?.files),
+        load: d.pack ? await packLoader(d) : null, cacheBytes });
       disk.id = d.id;
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, { ordered: check }));
     }
@@ -468,9 +470,46 @@ function run(vm, clock, now, port, check) {
       run(vm, clock, now, port, check);
     });
   } else {
-    postMessage({ type: 'stopped', reason: stop, pc: vm.pc(), ...progress(), stats: vm.stats(), report: vm.report(),
-      exception: vm.exception() });
+    const stopped = { type: 'stopped', reason: stop, pc: vm.pc(), ...progress(), stats: vm.stats(), report: vm.report(),
+      exception: vm.exception() };
+    // Powered off or reset (not in check mode, whose run ends there): the page may start the
+    // machine again, in new workers, so the disks and the shared directory let go of their files
+    // first; the disks' writes kept in memory go with the message, for the new machine.
+    if (vm.cpu !== 0 || check || (stop !== 'poweroff' && stop !== 'reset')) postMessage(stopped);
+    else {
+      release().then(({ kept, transfer }) => postMessage({ ...stopped, kept }, transfer), (e) => {
+        console.warn(`releasing the disks: ${e.message}`);
+        postMessage(stopped);
+      });
+    }
   }
+}
+
+// vCPU 0's worker, the machine stopped: the disks' writes made durable and their OPFS files closed,
+// and the shared directory's (open files committed, the metadata written). Returns the overlays
+// kept in memory: [{ id, files }] (MemoryStore files), and their pages' buffers (to transfer).
+async function release() {
+  clearTimeout(compactTimer);
+  for (let tries = 0; compacting && tries < 500; tries++) await new Promise((resolve) => setTimeout(resolve, 10));
+  if (share) {
+    while (share.pending) await share.pending;
+    await share.tree.forget();
+    await share.flush();
+    share = null;
+  }
+  const kept = [];
+  const transfer = [];
+  for (const d of disks) {
+    const store = d.disk.overlay.store;
+    d.disk.flush();
+    if (!store.persistent) {
+      kept.push({ id: d.disk.id, files: store.files });
+      for (const f of store.files.values()) for (const page of f.pages.values()) transfer.push(page.buffer);
+    }
+    store.close();
+  }
+  disks = [];
+  return { kept, transfer };
 }
 
 // After a slice of a resumed machine whose clock hasn't caught up yet (`catchUp`): notes whether the

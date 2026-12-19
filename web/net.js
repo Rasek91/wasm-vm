@@ -157,7 +157,11 @@ export class WispSocket {
   stop() {
     this.stopped = true;
     clearTimeout(this.timer);
-    this.ws?.close();
+    // (Quietly: the engine it served is gone, a new one may have its own socket by the time the
+    // close comes.)
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
   }
 }
 

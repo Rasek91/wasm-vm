@@ -603,14 +603,32 @@ export class Display {
     this.gesture = null; // what the fingers do (listenTouch)
     this.typedQueue = []; // batches typed with the on-screen keyboard, sent one every TYPED_MS
     this.typedAt = 0;
+    this.closed = new AbortController(); // (`close`)
     area.hidden = false;
     this.listen();
-    new ResizeObserver(() => this.fit()).observe(area);
+    this.observer = new ResizeObserver(() => this.fit());
+    this.observer.observe(area);
     const frame = () => {
+      if (this.closed.signal.aborted) return;
       this.frame();
       requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
+  }
+
+  // The machine is gone (it starts again with a new memory: main.js): the worker, the frame loop
+  // and the page's listeners stop. The canvas is spent (its control went to the worker): the next
+  // Display gets a new one.
+  close() {
+    this.closed.abort();
+    this.worker?.terminate();
+    this.observer.disconnect();
+    clearTimeout(this.resizeTimer);
+    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
+    this.cursorCanvas.hidden = true;
+    this.input?.remove();
+    this.area.classList.remove('typing');
+    this.keyboardButton?.classList.remove('on');
   }
 
   // The mode that fills the display area (#display=auto, `options` from displayOptions).
@@ -837,7 +855,7 @@ export class Display {
       this.locked = document.pointerLockElement === c;
       if (this.lockButton) this.lockButton.hidden = this.locked;
       this.placeCursor();
-    });
+    }, { signal: this.closed.signal });
     this.listenKeyboard();
   }
 

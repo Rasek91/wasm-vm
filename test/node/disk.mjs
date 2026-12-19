@@ -303,6 +303,17 @@ const tests = {
     assert.equal(store.flushes, 1);
   },
 
+  async 'a store in memory goes on in another worker: its files structured-cloned (a reboot)'() {
+    const store = new MemoryStore();
+    const d = disk(store);
+    await write(d, 2 * CHUNK + 5, Uint8Array.of(77, 78));
+    d.flush();
+    const files = structuredClone(store.files, { transfer: [...store.files.values()].flatMap((f) => [...f.pages.values()].map((p) => p.buffer)) });
+    const again = disk(new MemoryStore(files));
+    assert.ok(again.overlay.reopened);
+    assert.deepEqual([...(await read(again, 2 * CHUNK + 4, 4))], [3, 77, 78, 3]);
+  },
+
   async 'the writes are there after reopening the store, a damaged index is refused'() {
     const store = new MemoryStore();
     const d = disk(store);

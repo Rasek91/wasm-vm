@@ -360,12 +360,13 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       return vm.vm_uart_input(n) >>> 0;
     },
 
-    pc: () => vm.vm_pc(cpu),
+    // (u64 exports come as signed BigInts: unsigned, so a kernel address prints as 0xffff...)
+    pc: () => BigInt.asUintN(64, vm.vm_pc(cpu)),
     insns: () => Number(vm.vm_insns(cpu)),
 
     // The exception state (main.zig vm_debug), as hex strings.
     exception() {
-      const hex = (i) => `0x${vm.vm_debug(cpu, i).toString(16)}`;
+      const hex = (i) => `0x${BigInt.asUintN(64, vm.vm_debug(cpu, i)).toString(16)}`;
       return { pstate: hex(0), elr: hex(1), esr: hex(2), far: hex(3) };
     },
 

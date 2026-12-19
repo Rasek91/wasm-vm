@@ -268,6 +268,24 @@ test('TailNet: the engine connects once vCPU 0 and the node are ready, again on 
   assert.equal(reported.at(-1).error, 'tailnet.wasm: 404 Not Found');
 });
 
+test('TailNet: the engine gone (a reboot) disconnects it, the next one connects again', () => {
+  const { net, delivered, posted } = tailNet();
+  net.open();
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  assert.deepEqual(posted, [{ type: 'open', generation: 1 }]);
+  net.detach();
+  assert.equal(delivered.at(-1).type, 'net-close');
+  assert.equal(posted.at(-1).type, 'reset');
+  // Not before the new engine is up, whatever the node says meanwhile.
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  assert.equal(posted.at(-1).type, 'reset');
+  net.send([new ArrayBuffer(5)]);
+  assert.equal(posted.at(-1).type, 'reset');
+  net.open();
+  assert.deepEqual(delivered.at(-1), { type: 'net-open', protocol: 'wisp-v2' });
+  assert.deepEqual(posted.at(-1), { type: 'open', generation: 2 });
+});
+
 test('options', () => {
   const p = (s) => new URLSearchParams(s);
   assert.equal(tailnetOptions(p('net=fetch')), null);
