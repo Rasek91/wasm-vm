@@ -104,12 +104,15 @@
 //                    &proxy=<url prefix> (and &proxyhosts=, as for #net=fetch): the registry's
 //                    URLs through a CORS proxy (`wasm-vm cors-proxy --registry`) for registries that
 //                    send no CORS headers (Docker Hub, ghcr.io, ...); the reference names the real one.
-//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus]
+//   #display=1|<width>x<height>|auto[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus]
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
-//                    or the size of the page's display area; drawn by a worker of its own with WebGL
+//                    or the size of the page's display area in the screen's pixels, `scale` of them
+//                    a guest pixel, by default the devicePixelRatio rounded; drawn by a worker of its own with WebGL
 //                    2, or with a 2D context there, or on the main thread), and a virtio-input
-//                    keyboard, tablet and mouse fed from the canvas's keyboard and pointer events (the
-//                    "Lock mouse" button locks the pointer: relative moves), see display.js. The kernel command line gets
+//                    keyboard, tablet and mouse fed from the canvas's keyboard, pointer and touch events (the
+//                    "Lock mouse" button locks the pointer: relative moves; touch screens: a drag holds
+//                    the left button, a long press clicks right, two fingers scroll, "Keyboard"
+//                    opens the on-screen keyboard for it), see display.js. The kernel command line gets
 //                    console=tty0 first (unless it names a tty console already): kernel messages go to
 //                    the display too, while ttyAMA0 stays the console (/dev/console). Without it the
 //                    guest has no display and no input devices. &gpu=virgl: 3D too (Mesa's virgl in
@@ -238,6 +241,9 @@ function leaveFor(url) {
 let wisp = null;
 // The network's state for the status line and window.vmLive (set by main).
 let net = null;
+// The display (display.js Display), once the guest has one: the extra keys go to it while it has
+// the keyboard.
+let keyDisplay = null;
 
 // The terminal fills its box (as xterm.js's fit addon does it: whole cells, room for the
 // scrollbar), again whenever the box changes size: the window, a phone turned, an on-screen
@@ -369,7 +375,7 @@ async function askPersist() {
 let persisted = askPersist();
 
 // The extra keys (touch screens, index.html): Esc, Tab, arrows and a few characters, typed into the
-// terminal as if from its keyboard; Ctrl and Alt apply to the next key, from the row or the
+// terminal as if from its keyboard (into the display while it has the keyboard: display.js); Ctrl and Alt apply to the next key, from the row or the
 // on-screen keyboard (a second tap keeps them on until a third). Taps on the row leave the focus
 // (and so the on-screen keyboard) where it is.
 const modifiers = { ctrl: 0, alt: 0 }; // 0 off, 1 the next key, 2 until tapped again
@@ -413,6 +419,8 @@ async function extraKey(key) {
     showModifiers();
     return;
   }
+  // While the display has the keyboard (its canvas, or its on-screen keyboard), the keys go there.
+  const toDisplay = keyDisplay?.hasKeyboard() ? keyDisplay : null;
   if (key === 'paste') {
     let text = null;
     try {
@@ -420,7 +428,12 @@ async function extraKey(key) {
     } catch {
       text = prompt('Paste the text to type into the terminal here');
     }
-    if (text) typeFromRow(() => term.paste(text));
+    if (text && toDisplay) toDisplay.typeText(text);
+    else if (text) typeFromRow(() => term.paste(text));
+    return;
+  }
+  if (toDisplay) {
+    toDisplay.typeKey(key, takeModifiers());
     return;
   }
   const mods = takeModifiers();
@@ -790,7 +803,7 @@ async function main() {
 
   const screen = displayOptions(location.hash);
   const displayArea = document.getElementById('display');
-  if (screen?.auto) Object.assign(screen, Display.fitMode(displayArea));
+  if (screen?.auto) Object.assign(screen, Display.fitMode(displayArea, screen));
   const gpuWarnings = [];
   const kinds = gpuKinds(screen?.gpu ?? '2d');
   if (kinds.gl || kinds.venus) {
@@ -1230,11 +1243,12 @@ async function main() {
         if (data.display) {
           display = new Display({ memory, address: data.display.address, area: displayArea,
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
-            lockButton: document.getElementById('lock'), devices: data.display.devices, options: screen,
+            lockButton: document.getElementById('lock'), keyboardButton: document.getElementById('keyboard'),
+            modifiers: takeModifiers, devices: data.display.devices, options: screen,
             post: (message) => workers[0]?.postMessage(message),
             virgl: data.display.virgl && { ...data.display.virgl, ram: enginePages * 65536, ramBytes: ramPages * 65536,
               window: (enginePages + ramPages) * 65536, windowBytes: windowPages * 65536 } });
-          window.vmDisplay = display;
+          window.vmDisplay = keyDisplay = display;
           document.getElementById('screen').focus();
         }
         // Replaying, the network's messages come from the log.

@@ -4,9 +4,13 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto[&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus]
+//   #display=1|<width>x<height>|auto[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus]
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
-//   display area, and again whenever the window is resized (the guest's driver picks it up).
+//   display area, and again whenever the window is resized (the guest's driver picks it up). auto
+//   counts in the screen's own pixels: a guest pixel is `scale` of them (default: the page's
+//   devicePixelRatio rounded, so about a CSS pixel, as big as before but sharp; scale=1: every
+//   pixel of a phone's screen, more room and smaller text), and the canvas is shown at exactly
+//   that, without smoothing.
 // - render: who puts the frames on the canvas (Screen). webgl (the default): a worker of its own
 //   (display-worker.js, the canvas handed to it as an OffscreenCanvas) uploads the damaged
 //   rectangle straight from the shared memory into a WebGL 2 texture (texSubImage2D) and draws it;
@@ -34,6 +38,14 @@
 // wheel go to vCPU 0's worker as batches of evdev events; the "lock mouse" button locks the pointer
 // to the canvas, and moves are relative then. A resize goes there too, and a reconnect a while
 // later in case the guest didn't let go of the display a resize unplugged (gpu.zig).
+// Touch screens (pointer events of type touch): one finger is the pointer: a tap clicks, a drag
+// holds the left button (moves a window by its title), a long press clicks the right button; two
+// fingers scroll (the wheel), or tapped together click the right button. A cancelled touch (the
+// browser took it) lets go of every button. The "Keyboard" button (touch screens only) focuses a
+// hidden text field, which opens the on-screen keyboard: what it types goes to the guest's keyboard
+// as a US keyboard's keys (with Shift where needed), and the page's extra keys (Esc, Tab, Ctrl,
+// Alt, arrows: main.js) go to the display while it has the keyboard. While the on-screen keyboard
+// is open the terminal below is hidden and an auto display keeps its mode (the canvas shrinks).
 // vCPU 0's worker (DisplayHost): attaches the devices and hands the batches to the engine.
 
 const DEFAULT_WIDTH = 1024;
@@ -47,6 +59,18 @@ const RESIZE_MS = 300;
 // How long after a resize the display is plugged in again if the guest hasn't let go of it.
 const RECONNECT_MS = 10_000;
 const CAPTURE_WAIT_MS = 250; // gpu=virgl: how long a capture waits for the guest's next frame
+const MAX_SCALE = 4; // #display=auto&scale=: screen pixels a guest pixel at most
+// Touch: how far (CSS px) a finger may move and still tap or long-press, how long a long press is,
+// how far two fingers move for a wheel step, and how quickly two fingers lift to click right.
+const TAP_SLOP = 10;
+const LONG_PRESS_MS = 500;
+const SCROLL_STEP = 20;
+const TWO_TAP_MS = 400;
+// Keys typed with the on-screen keyboard (and the extra keys) go one every TYPED_MS (a fast
+// typist's pace): each reader of the guest's keyboard (/dev/input/event*: Weston's libinput) has a
+// buffer of 64 events, which a burst (a pasted text, a word from the keyboard's suggestions)
+// overflows while it's busy, and the guest loses keys.
+const TYPED_MS = 40;
 const RENDERS = ['webgl', 'offscreen', 'main'];
 const GPUS = ['2d', 'virgl', 'venus', 'virgl,venus'];
 
@@ -64,6 +88,8 @@ const ABS_X = 0;
 const ABS_Y = 1;
 // PointerEvent.button: left, middle, right, back, forward.
 const BUTTONS = [0x110, 0x112, 0x111, 0x113, 0x114];
+const BTN_LEFT = 0x110;
+const BTN_RIGHT = 0x111;
 
 // KeyboardEvent.code to evdev key codes (the layout is the guest's).
 const KEYS = {
@@ -84,6 +110,44 @@ const KEYS = {
   MetaRight: 126, ContextMenu: 127, F13: 183, F14: 184, F15: 185, F16: 186, F17: 187, F18: 188, F19: 189,
   F20: 190, F21: 191, F22: 192, F23: 193, F24: 194,
 };
+const SHIFT = KEYS.ShiftLeft;
+const CTRL = KEYS.ControlLeft;
+const ALT = KEYS.AltLeft;
+
+// Characters to a US keyboard's keys: [code, with Shift].
+const CHARS = { ' ': [KEYS.Space, false], '\n': [KEYS.Enter, false], '\r': [KEYS.Enter, false], '\t': [KEYS.Tab, false] };
+for (let i = 0; i < 26; i++) {
+  const code = KEYS[`Key${String.fromCharCode(65 + i)}`];
+  CHARS[String.fromCharCode(97 + i)] = [code, false];
+  CHARS[String.fromCharCode(65 + i)] = [code, true];
+}
+for (const [plain, shifted, name] of [['1', '!', 'Digit1'], ['2', '@', 'Digit2'], ['3', '#', 'Digit3'], ['4', '$', 'Digit4'],
+  ['5', '%', 'Digit5'], ['6', '^', 'Digit6'], ['7', '&', 'Digit7'], ['8', '*', 'Digit8'], ['9', '(', 'Digit9'],
+  ['0', ')', 'Digit0'], ['-', '_', 'Minus'], ['=', '+', 'Equal'], ['[', '{', 'BracketLeft'], [']', '}', 'BracketRight'],
+  ['\\', '|', 'Backslash'], [';', ':', 'Semicolon'], ["'", '"', 'Quote'], ['`', '~', 'Backquote'], [',', '<', 'Comma'],
+  ['.', '>', 'Period'], ['/', '?', 'Slash']]) {
+  CHARS[plain] = [KEYS[name], false];
+  CHARS[shifted] = [KEYS[name], true];
+}
+// KeyboardEvent.key to a code where the event has no code (on-screen keyboards), and the page's
+// extra keys (main.js).
+const NAMED = { Enter: KEYS.Enter, Backspace: KEYS.Backspace, Tab: KEYS.Tab, Escape: KEYS.Escape, Delete: KEYS.Delete,
+  ArrowUp: KEYS.ArrowUp, ArrowDown: KEYS.ArrowDown, ArrowLeft: KEYS.ArrowLeft, ArrowRight: KEYS.ArrowRight, Home: KEYS.Home,
+  End: KEYS.End, PageUp: KEYS.PageUp, PageDown: KEYS.PageDown, esc: KEYS.Escape, tab: KEYS.Tab, up: KEYS.ArrowUp,
+  down: KEYS.ArrowDown, left: KEYS.ArrowLeft, right: KEYS.ArrowRight };
+
+// The keyboard's events for character or named key `key` with `ctrl` and `alt` (and Shift where
+// the character needs it), with a SYN after each, or null for one a US keyboard doesn't have.
+export function keyEvents(key, { ctrl = false, alt = false } = {}) {
+  const [code, shift] = NAMED[key] !== undefined ? [NAMED[key], false] : CHARS[key] ?? [];
+  if (code === undefined) return null;
+  const mods = [ctrl && CTRL, alt && ALT, shift && SHIFT].filter(Boolean);
+  const events = [];
+  for (const m of mods) events.push([EV_KEY, m, 1], SYN);
+  events.push([EV_KEY, code, 1], SYN, [EV_KEY, code, 0]);
+  for (const m of mods.reverse()) events.push(SYN, [EV_KEY, m, 0]);
+  return events;
+}
 
 // gpu.zig Display, as u32 indexes (and the cursor image's byte offset).
 const LOCK = 0;
@@ -118,15 +182,20 @@ export function displayOptions(hash) {
   let gpu = params.get('gpu') ?? '2d';
   if (gpu === 'venus,virgl') gpu = 'virgl,venus';
   if (!GPUS.includes(gpu)) throw new Error(`gpu= must be ${GPUS.join(', ')}, not ${gpu}`);
-  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, render, gpu };
-  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, render, gpu };
+  const scaleText = params.get('scale');
+  const scale = scaleText === null ? null : Number(scaleText);
+  if (scale !== null && !(Number.isInteger(scale) && scale >= 1 && scale <= MAX_SCALE)) {
+    throw new Error(`scale= must be 1 to ${MAX_SCALE} (screen pixels a guest pixel), not ${scaleText}`);
+  }
+  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, scale, render, gpu };
+  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, scale, render, gpu };
   const m = /^(\d+)x(\d+)$/.exec(display);
   const width = Number(m?.[1]);
   const height = Number(m?.[2]);
   if (!m || !validMode(width, height)) {
     throw new Error(`#display= must be 1, auto or <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}), not ${display}`);
   }
-  return { width, height, auto: false, render, gpu };
+  return { width, height, auto: false, scale, render, gpu };
 }
 
 // What gpu= asks for: OpenGL (virgl), Vulkan (venus).
@@ -451,12 +520,34 @@ function modeFor(width, height) {
   return { width: clamp(width, MAX_WIDTH) & ~7, height: clamp(height, MAX_HEIGHT) };
 }
 
+// #display=auto: screen pixels a guest pixel (`scale`, else the devicePixelRatio `ratio` rounded).
+export function autoScale(scale, ratio) {
+  return scale ?? Math.max(1, Math.min(MAX_SCALE, Math.round(ratio)));
+}
+
+// #display=auto: the mode that fills a `width` x `height` (CSS px) area at devicePixelRatio
+// `ratio`, `scale` screen pixels a guest pixel.
+export function autoMode(width, height, ratio, scale) {
+  const k = autoScale(scale, ratio);
+  return modeFor((width * ratio) / k, (height * ratio) / k);
+}
+
+// The size of `element`'s box in CSS px, fractions too.
+function boxOf(element) {
+  const r = element.getBoundingClientRect();
+  return { width: r.width, height: r.height };
+}
+
 // Main thread: shows the display at `address` (vm.js attachGpu) of `memory` on `canvas` (with
 // `cursorCanvas` for the cursor, inside `area`), and sends input to vCPU 0's worker with
 // `post(message)`; `devices` are the input devices' indexes ({ keyboard, tablet, mouse }).
+// `keyboardButton` opens the on-screen keyboard for the display; `modifiers()` takes the Ctrl and
+// Alt the page's extra keys armed for the next key ({ ctrl, alt }; main.js).
 export class Display {
-  constructor({ memory, address, area, canvas, cursorCanvas, lockButton, devices, options, post, virgl = null }) {
-    Object.assign(this, { memory, area, canvas, cursorCanvas, lockButton, devices, options, post, virgl });
+  constructor({ memory, address, area, canvas, cursorCanvas, lockButton, keyboardButton = null, modifiers = null, devices,
+    options, post, virgl = null }) {
+    Object.assign(this, { memory, area, canvas, cursorCanvas, lockButton, keyboardButton, modifiers, devices, options, post,
+      virgl });
     this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.i32 = new Int32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.cursorBytes = new Uint8Array(memory.buffer, address + CURSOR_IMAGE, CURSOR * CURSOR * 4);
@@ -470,7 +561,8 @@ export class Display {
     this.cursor = { visible: false, x: 0, y: 0, hotX: 0, hotY: 0 };
     // Counters: frames put on the canvas and pixels taken (by the Screen: [frames, pixels], in shared
     // memory when it's in a worker), input, and frames in the last second.
-    this.counters = { inputBatches: 0, keys: 0, fps: 0 };
+    this.counters = { inputBatches: 0, keys: 0, fps: 0, taps: 0, drags: 0, longPresses: 0, scrolls: 0, twoFingerTaps: 0,
+      cancels: 0, typed: 0, untyped: 0 };
     this.second = { at: performance.now(), frames: 0 };
     this.render = pickRender(options.render ?? 'webgl', canvas);
     if (this.render === 'main') {
@@ -507,6 +599,10 @@ export class Display {
     this.pending = null; // the pointer's position not yet sent ([x, y] on the tablet's scale)
     this.wheel = 0;
     this.locked = false;
+    this.touches = new Map(); // pointerId: { x, y } (client px) of the fingers on the canvas
+    this.gesture = null; // what the fingers do (listenTouch)
+    this.typedQueue = []; // batches typed with the on-screen keyboard, sent one every TYPED_MS
+    this.typedAt = 0;
     area.hidden = false;
     this.listen();
     new ResizeObserver(() => this.fit()).observe(area);
@@ -517,10 +613,11 @@ export class Display {
     requestAnimationFrame(frame);
   }
 
-  // The mode that fills the display area (#display=auto).
-  static fitMode(area) {
+  // The mode that fills the display area (#display=auto, `options` from displayOptions).
+  static fitMode(area, options = {}) {
     area.hidden = false;
-    return modeFor(area.clientWidth, area.clientHeight);
+    const { width, height } = boxOf(area);
+    return autoMode(width, height, globalThis.devicePixelRatio || 1, options.scale ?? null);
   }
 
   // Asks the guest for a new mode; false if it's out of range. If the guest doesn't let go of the
@@ -558,6 +655,10 @@ export class Display {
 
   frame() {
     this.sendPointer();
+    if (this.typedQueue.length && performance.now() - this.typedAt >= TYPED_MS) {
+      this.typedAt = performance.now();
+      this.send(this.devices.keyboard, this.typedQueue.shift());
+    }
     const now = performance.now();
     if (now - this.second.at >= 1000) {
       this.counters.fps = Math.round((1000 * (this.counts[0] - this.second.frames)) / (now - this.second.at));
@@ -592,18 +693,28 @@ export class Display {
     this.placeCursor();
   }
 
-  // Scales the canvas to the display area (never up), keeping its aspect.
+  // Scales the canvas to the display area (never up), keeping its aspect. An auto display is shown
+  // at exactly its scale (`scale` screen pixels a guest pixel), unsmoothed when that's 2 or more.
   fit() {
     const { width: w, height: h } = this.size;
     if (!w || !h) return;
-    this.scale = Math.min(this.area.clientWidth / w, this.area.clientHeight / h, 1);
+    const area = boxOf(this.area);
+    const ratio = globalThis.devicePixelRatio || 1;
+    const k = autoScale(this.options.scale ?? null, ratio);
+    const exact = this.options.auto ? k / ratio : 1;
+    const fits = this.options.auto && area.width >= w * exact - 0.01 && area.height >= h * exact - 0.01;
+    this.scale = fits ? exact : Math.min(area.width / w, area.height / h, exact);
     this.canvas.style.width = `${w * this.scale}px`;
     this.canvas.style.height = `${h * this.scale}px`;
+    this.canvas.style.imageRendering = this.options.auto && k >= 2 && this.scale === exact ? 'pixelated' : '';
     this.placeCursor();
     if (this.options.auto) {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = setTimeout(() => {
-        const m = modeFor(this.area.clientWidth, this.area.clientHeight);
+        // Not while the on-screen keyboard covers part of the page: it's back to this size soon.
+        if (this.typing()) return;
+        const { width, height } = boxOf(this.area);
+        const m = autoMode(width, height, globalThis.devicePixelRatio || 1, this.options.scale ?? null);
         if (m.width !== this.u32[MODE_WIDTH] || m.height !== this.u32[MODE_HEIGHT]) this.resize(m.width, m.height);
       }, RESIZE_MS);
     }
@@ -654,6 +765,8 @@ export class Display {
   listen() {
     const c = this.canvas;
     c.tabIndex = 0;
+    // Touch: no panning, zooming, selecting or callouts over the canvas (listenTouch has the fingers).
+    Object.assign(c.style, { touchAction: 'none', userSelect: 'none', webkitUserSelect: 'none', webkitTouchCallout: 'none' });
     const key = (e, down) => {
       const code = KEYS[e.code];
       if (code === undefined) return;
@@ -673,7 +786,9 @@ export class Display {
       this.pressed.clear();
     });
     c.addEventListener('pointermove', (e) => {
-      if (this.locked) {
+      if (e.pointerType === 'touch') {
+        this.touchMove(e);
+      } else if (this.locked) {
         const r = this.relative ?? { dx: 0, dy: 0 };
         this.relative = { dx: r.dx + e.movementX, dy: r.dy + e.movementY };
       } else {
@@ -698,8 +813,9 @@ export class Display {
         this.send(this.devices.tablet, [[EV_ABS, ABS_X, x], [EV_ABS, ABS_Y, y], [EV_KEY, code, down ? 1 : 0]]);
       }
     };
-    c.addEventListener('pointerdown', (e) => button(e, true));
-    c.addEventListener('pointerup', (e) => button(e, false));
+    c.addEventListener('pointerdown', (e) => (e.pointerType === 'touch' ? this.touchDown(e) : button(e, true)));
+    c.addEventListener('pointerup', (e) => (e.pointerType === 'touch' ? this.touchUp(e) : button(e, false)));
+    c.addEventListener('pointercancel', () => this.cancel());
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -722,13 +838,247 @@ export class Display {
       if (this.lockButton) this.lockButton.hidden = this.locked;
       this.placeCursor();
     });
+    this.listenKeyboard();
+  }
+
+  // Touch. A finger down moves the pointer there; then lifted soon it clicks (left), moved it holds
+  // the left button from where it went down (a drag), held still for LONG_PRESS_MS it clicks right.
+  // A second finger down before the first did anything makes it two-finger: their middle moving
+  // turns the wheel (the content follows the fingers, as a page scrolls on a phone), and both lifted
+  // within TWO_TAP_MS without moving click right. Further fingers do nothing.
+  touchDown(e) {
+    e.preventDefault();
+    // The canvas takes the keys (the extra keys go to the display then), unless the on-screen
+    // keyboard is typing for it.
+    if (!this.typing()) this.canvas.focus({ preventScroll: true });
+    this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const g = this.gesture;
+    if (this.touches.size === 1) {
+      clearTimeout(g?.timer);
+      this.pending = this.position(e);
+      this.sendPointer();
+      this.gesture = { mode: 'pending', id: e.pointerId, x0: e.clientX, y0: e.clientY,
+        timer: setTimeout(() => this.longPress(), LONG_PRESS_MS) };
+    } else if (this.touches.size === 2 && g?.mode === 'pending') {
+      clearTimeout(g.timer);
+      Object.assign(g, { mode: 'two', at: performance.now(), mid: this.middle(), dx: 0, dy: 0, tx: 0, ty: 0, moved: false });
+    }
+  }
+
+  touchMove(e) {
+    const t = this.touches.get(e.pointerId);
+    const g = this.gesture;
+    if (!t || !g) return;
+    t.x = e.clientX;
+    t.y = e.clientY;
+    if (g.mode === 'two') {
+      const mid = this.middle();
+      const [dx, dy] = [mid.x - g.mid.x, mid.y - g.mid.y];
+      g.mid = mid;
+      g.dx += dx;
+      g.dy += dy;
+      g.tx += Math.abs(dx);
+      g.ty += Math.abs(dy);
+      if (Math.max(g.tx, g.ty) > TAP_SLOP) g.moved = true;
+      // The way the fingers mostly went, a step per SCROLL_STEP px: down turns the wheel up (the
+      // content follows the fingers), right turns it left.
+      const events = [];
+      if (g.ty >= g.tx) {
+        const steps = Math.trunc(g.dy / SCROLL_STEP);
+        g.dy -= steps * SCROLL_STEP;
+        g.dx = 0;
+        if (steps) events.push([EV_REL, REL_WHEEL, steps]);
+      } else {
+        const steps = Math.trunc(g.dx / SCROLL_STEP);
+        g.dx -= steps * SCROLL_STEP;
+        g.dy = 0;
+        if (steps) events.push([EV_REL, REL_HWHEEL, -steps]);
+      }
+      if (events.length) {
+        this.counters.scrolls++;
+        this.sendPointer();
+        this.send(this.devices.tablet, events);
+      }
+      return;
+    }
+    if (e.pointerId !== g.id) return;
+    if (g.mode === 'pending' && Math.hypot(e.clientX - g.x0, e.clientY - g.y0) > TAP_SLOP) {
+      clearTimeout(g.timer);
+      g.mode = 'drag';
+      this.counters.drags++;
+      // The left button where the finger went down (the pointer is there), then the moves.
+      this.press(BTN_LEFT, true);
+    }
+    if (g.mode === 'drag' || g.mode === 'menu') this.pending = this.position(e);
+  }
+
+  touchUp(e) {
+    if (!this.touches.delete(e.pointerId)) return;
+    e.preventDefault();
+    const g = this.gesture;
+    if (g?.mode === 'pending' && e.pointerId === g.id) {
+      clearTimeout(g.timer);
+      this.counters.taps++;
+      this.press(BTN_LEFT, true);
+      this.press(BTN_LEFT, false);
+      g.mode = 'done';
+    } else if (g?.mode === 'drag' && e.pointerId === g.id) {
+      this.pending = this.position(e);
+      this.press(BTN_LEFT, false);
+      g.mode = 'done';
+    } else if (g?.mode === 'two') {
+      if (!g.moved && performance.now() - g.at < TWO_TAP_MS) {
+        this.counters.twoFingerTaps++;
+        this.press(BTN_RIGHT, true);
+        this.press(BTN_RIGHT, false);
+      }
+      g.mode = 'done';
+    } else if (g?.mode === 'menu' && e.pointerId === g.id) {
+      g.mode = 'done';
+    }
+    if (this.touches.size === 0) this.gesture = null;
+  }
+
+  longPress() {
+    const g = this.gesture;
+    if (g?.mode !== 'pending') return;
+    g.mode = 'menu';
+    this.counters.longPresses++;
+    this.press(BTN_RIGHT, true);
+    this.press(BTN_RIGHT, false);
+  }
+
+  // The middle of the first two fingers.
+  middle() {
+    const [a, b] = this.touches.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }
+
+  // A touch's button on the tablet, where the pointer is.
+  press(code, down) {
+    if (down) this.buttons.add(code);
+    else if (!this.buttons.delete(code)) return;
+    this.sendPointer();
+    this.send(this.devices.tablet, [[EV_KEY, code, down ? 1 : 0]]);
+  }
+
+  // The browser took a pointer (a touch it pans or zooms, a pointer it lost): every finger and
+  // button is let go, so the guest has none held.
+  cancel() {
+    this.counters.cancels++;
+    clearTimeout(this.gesture?.timer);
+    this.gesture = null;
+    this.touches.clear();
+    this.sendPointer();
+    for (const code of this.buttons) this.send(this.locked ? this.devices.mouse : this.devices.tablet, [[EV_KEY, code, 0]]);
+    this.buttons.clear();
+  }
+
+  // The on-screen keyboard: the keyboard button focuses a hidden text field (a canvas can't open
+  // the keyboard). Text typed into it goes to the guest as a US keyboard's keys: what changed in
+  // the field (an IME's composition too: Backspaces for what it took back), then the field is
+  // emptied. Keys that come with a code and type no text (Enter, Backspace on an empty field,
+  // arrows, a hardware keyboard's Ctrl+C) go as those keys, held as long as they're held.
+  listenKeyboard() {
+    const b = this.keyboardButton;
+    if (!b) return;
+    const input = (this.input = document.createElement('textarea'));
+    for (const [name, value] of [['autocapitalize', 'off'], ['autocomplete', 'off'], ['autocorrect', 'off'],
+      ['spellcheck', 'false'], ['aria-label', 'Keyboard for the display'], ['tabindex', '-1']]) input.setAttribute(name, value);
+    // (16 px: iOS zooms into a smaller text field it focuses)
+    Object.assign(input.style, { position: 'absolute', left: '0', top: '0', width: '1px', height: '1px', padding: '0',
+      border: '0', opacity: '0', resize: 'none', fontSize: '16px', pointerEvents: 'none', caretColor: 'transparent' });
+    this.area.append(input);
+    this.inputPressed = new Set();
+    let last = '';
+    const changed = (composing) => {
+      const now = input.value;
+      let same = 0;
+      while (same < last.length && same < now.length && last[same] === now[same]) same++;
+      for (let i = same; i < last.length; i++) this.typeKey('Backspace');
+      this.typeText(now.slice(same));
+      last = now;
+      if (!composing) {
+        input.value = '';
+        last = '';
+      }
+    };
+    input.addEventListener('input', (e) => changed(e.isComposing));
+    input.addEventListener('compositionend', () => changed(false));
+    const key = (e, down) => {
+      if (e.isComposing || e.keyCode === 229 || e.key === 'Shift') return;
+      // Text without Ctrl, Alt or Meta comes as input.
+      if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) return;
+      const code = KEYS[e.code] ?? NAMED[e.key];
+      if (code === undefined) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (down) this.inputPressed.add(code);
+      else if (!this.inputPressed.delete(code)) return;
+      this.counters.keys++;
+      this.typedQueue.push([[EV_KEY, code, down ? 1 : 0]]);
+    };
+    input.addEventListener('keydown', (e) => key(e, true));
+    input.addEventListener('keyup', (e) => key(e, false));
+    const show = (on) => {
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', String(on));
+      this.area.classList.toggle('typing', on);
+    };
+    input.addEventListener('focus', () => show(true));
+    input.addEventListener('blur', () => {
+      show(false);
+      for (const code of this.inputPressed) this.typedQueue.push([[EV_KEY, code, 0]]);
+      this.inputPressed.clear();
+      input.value = '';
+      last = '';
+    });
+    // A tap on the button leaves the focus where it is (so it can close the keyboard too).
+    for (const type of ['pointerdown', 'mousedown']) b.addEventListener(type, (e) => e.preventDefault());
+    b.onclick = () => (this.typing() ? input.blur() : input.focus({ preventScroll: true }));
+    b.hidden = false;
+  }
+
+  // Whether the on-screen keyboard types for the display.
+  typing() {
+    return !!this.input && document.activeElement === this.input;
+  }
+
+  // Whether the display has the keyboard (its canvas or the on-screen keyboard's field): the page's
+  // extra keys go here then (main.js).
+  hasKeyboard() {
+    return document.activeElement === this.canvas || this.typing();
+  }
+
+  // Types `text` as a US keyboard's keys, each character with the modifiers the extra keys armed;
+  // characters such a keyboard doesn't have are left out (counted in `untyped`).
+  typeText(text) {
+    for (const ch of text) {
+      const events = keyEvents(ch, this.modifiers?.() ?? {});
+      if (!events) {
+        this.counters.untyped++;
+        continue;
+      }
+      this.counters.typed++;
+      this.typedQueue.push(events);
+    }
+  }
+
+  // Types character or named key `key` (Enter, Backspace, an extra key's esc, tab, up, down, left,
+  // right) with `mods` ({ ctrl, alt }).
+  typeKey(key, mods = {}) {
+    const events = keyEvents(key, mods);
+    if (!events) return;
+    this.counters.typed++;
+    this.typedQueue.push(events);
   }
 
   stats() {
     const u = this.u32;
     return { ...this.counters, frames: this.counts[0], pixels: this.counts[1], render: this.render, enabled: this.enabled,
       width: this.size.width, height: this.size.height, mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES],
-      cursor: this.cursor, locked: this.locked, ...(this.virgl ? { virgl: this.virglStats ?? null } : {}),
+      cursor: this.cursor, locked: this.locked, scale: this.scale, pixelated: this.canvas.style.imageRendering === 'pixelated',
+      typing: this.typing(), ...(this.virgl ? { virgl: this.virglStats ?? null } : {}),
       ...(this.virgl?.venus ? { venus: this.venusStats ?? null } : {}) };
   }
 }

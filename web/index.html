@@ -34,6 +34,13 @@
     #screen { outline: none; }
     #cursor { position: absolute; pointer-events: none; }
     #lock { position: absolute; top: 4px; right: 4px; font: 12px sans-serif; opacity: 0.7; }
+    /* Touch screens: the display's on-screen keyboard (display.js), no pointer lock; while it types
+       for the display the terminal makes room */
+    #keyboard { display: none; }
+    @media (any-pointer: coarse) { #keyboard { display: block; } }
+    @media (pointer: coarse) { #lock { display: none; } }
+    #bar #keyboard.on { color: #fff; background: #2a6db0; }
+    #display.typing ~ #terminal { display: none; }
     #bar { display: flex; align-items: center; gap: 4px; padding-right: 4px; background: #222; }
     #bar button, #bar select { font: 11px sans-serif; padding: 1px 6px; }
     #ts-login { font: bold 12px sans-serif; color: #fff; background: #246; padding: 2px 8px; }
@@ -63,7 +70,7 @@
         padding-block: 0; margin-block: 2px; }
       #status.full { display: block; -webkit-line-clamp: none; }
       #menu { display: block; flex: none; }
-      #bar #menu { font: 14px sans-serif; padding: 4px 10px; }
+      #bar #menu, #bar #keyboard { font: 14px sans-serif; padding: 4px 10px; }
       #exit-node { max-width: 30vw; }
       #actions { display: none; position: absolute; top: 100%; right: 0; z-index: 10; flex-direction: column; gap: 4px; padding: 6px;
         background: #333; border: 1px solid #555; }
@@ -105,6 +112,7 @@
     <span id="badge" role="status" hidden>writes not saved</span>
     <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
+    <button id="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
     <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
     <div id="actions">
     <button id="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
