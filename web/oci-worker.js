@@ -38,6 +38,7 @@
 // host, as the browser does). Credentials never go to a proxy over plain http but on this machine.
 import { isLocal, proxied } from './fetchnet.js';
 import { opfsDirectory, opfsRemove } from './opfs.js';
+import { BOOT_PATIENCE_MS, HttpError, RETRY_STATUSES, fetchRetry, offline, retrying, waitText, watch } from './retry.js';
 
 const ROOT = 'wasm-vm/oci';
 const PROGRESS_MS = 200;
@@ -105,9 +106,8 @@ const imports = {
 
 async function load() {
   if (w) return;
-  const response = await fetch(new URL('./ocipull.wasm', import.meta.url));
-  if (!response.ok) throw new Error(`ocipull.wasm: ${response.status} ${response.statusText}`);
-  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
+  const bytes = await fetchRetry(new URL('./ocipull.wasm', import.meta.url), { what: 'ocipull.wasm', patience: BOOT_PATIENCE_MS });
+  const { instance } = await WebAssembly.instantiate(bytes, imports);
   w = instance.exports;
   memory = w.memory;
 }
@@ -323,12 +323,30 @@ class Puller {
     const via = this.proxy ? proxied(this.proxy, url) : null;
     if (via) return this.sendProxied(url, via, headers);
     try {
-      return await fetch(url, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
+      return await this.waiting(url, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
     } catch (e) {
       const origin = new URL(url).origin;
       throw new Error(`${this.name}: the browser can't fetch ${url} (${e.message}): ${origin} doesn't allow CORS (no ` +
         'Access-Control-Allow-Origin for this page), or it can\'t be reached. The page can only pull from registries that send CORS ' +
         'headers: build the image with wasm-vm image --oci on the host and boot it with ?image=, or pull through a CORS proxy');
+    }
+  }
+
+  // fetch(url, init) through retry.js: while the browser is offline it waits for the network (a
+  // network error online is most likely CORS: it fails at once), and a server error (5xx, 429) is
+  // tried again for up to 2 minutes, then its response is the answer. `shown`: the URL to name.
+  async waiting(url, init, shown = url) {
+    let last = null;
+    try {
+      return await retrying(`${this.name}: ${new URL(shown).host}`, async () => {
+        const response = await fetch(url, init);
+        if (!RETRY_STATUSES.has(response.status)) return response;
+        last = response;
+        throw new HttpError(new URL(shown).host, response);
+      }, { patience: BOOT_PATIENCE_MS, retryIf: (e) => e instanceof HttpError || offline() });
+    } catch (e) {
+      if (e instanceof HttpError && last) return last;
+      throw e;
     }
   }
 
@@ -342,7 +360,7 @@ class Puller {
     }
     let response;
     try {
-      response = await fetch(via, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
+      response = await this.waiting(via, { headers, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' }, url);
     } catch (e) {
       throw new Error(`${this.name}: the browser can't fetch ${url} through the CORS proxy (#proxy=${this.proxy.host}): ${e.message}. ` +
         'The proxy may not be running, or not allow this page (wasm-vm cors-proxy --origin), or not be reachable');
@@ -510,8 +528,14 @@ class Puller {
     return { name, digest: manifest.digest, cached: false, disk: JSON.parse(diskText), run, meta };
   }
 
-  // Layer `i` into blobs/<hex>, through <hex>.part, its digest checked as it comes.
-  async download(blobs, layer, i, n, before, total) {
+  // Layer `i` into blobs/<hex>, through <hex>.part, its digest checked as it comes. A download
+  // that breaks off (a network error reading the body) starts over, once the network is back.
+  download(blobs, layer, i, n, before, total) {
+    return retrying(`${this.name}: layer ${i + 1}`, () => this.downloadOnce(blobs, layer, i, n, before, total),
+      { patience: BOOT_PATIENCE_MS, retryIf: (e) => e instanceof TypeError });
+  }
+
+  async downloadOnce(blobs, layer, i, n, before, total) {
     const name = layer.digest.slice(7);
     const response = await this.fetch(layer.url, `layer ${i + 1} (${layer.digest})`);
     const part = await blobs.getFileHandle(`${name}.part`, { create: true });
@@ -582,6 +606,7 @@ onmessage = async ({ data }) => {
     return;
   }
   const progress = (text) => postMessage({ type: 'progress', text });
+  const stop = watch((wait) => wait && progress(waitText(wait)));
   const t0 = performance.now();
   try {
     const puller = new Puller(data, progress);
@@ -593,5 +618,7 @@ onmessage = async ({ data }) => {
       ms: performance.now() - t0 }, [cpio.buffer]);
   } catch (e) {
     postMessage({ type: 'failed', message: e.message });
+  } finally {
+    stop();
   }
 };

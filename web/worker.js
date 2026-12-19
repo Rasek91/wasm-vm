@@ -40,6 +40,7 @@
 // from it goes on in lockstep.
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
+import { BOOT_PATIENCE_MS, fetchRetry, watch } from './retry.js';
 import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
@@ -141,10 +142,11 @@ function deliver(data) {
 }
 
 async function fetchBytes(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${url}: ${response.status} ${response.statusText}`);
-  return new Uint8Array(await response.arrayBuffer());
+  return new Uint8Array(await fetchRetry(url, { patience: BOOT_PATIENCE_MS }));
 }
+
+// The fetches waiting for the network (the disks' chunks, the kernel), for the status line.
+watch((wait) => postMessage({ type: 'net-wait', wait }));
 
 // vCPU 0's worker owns the disks, if there are any: a DiskHost each.
 let disks = [];

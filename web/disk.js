@@ -8,9 +8,14 @@
 // A null chunk is all zeros and isn't stored; the others are at `chunks/<hash>` next to vm.json,
 // where <hash> is the start of the SHA-256 of the chunk's (uncompressed) bytes, checked on arrival.
 // Or they come from `load(i)` (the page's OCI pull keeps its disks' chunks in OPFS: worker.js).
+// A fetch that fails for a reason that can pass (the network gone, a server error) is tried again
+// until it gets through (retry.js): the guest's request waits meanwhile, it doesn't get an I/O
+// error. A 404, or a chunk whose hash isn't its name, is an I/O error at once.
 //
 // Reads look at the overlay first, then the cache, then fetch. A write puts the whole chunk into the
 // overlay first (fetching it unless the write covers it all), so the overlay holds whole chunks.
+
+import { fetchRetry } from './retry.js';
 
 const SECTOR = 512;
 const CACHE_BYTES = 1 << 30; // fetched chunks kept in memory (the oldest go first beyond this)
@@ -530,7 +535,8 @@ export class Disk {
     this.fetching = new Map(); // chunk index -> Promise<Uint8Array>
     this.overlay = overlay ?? new Overlay(new MemoryStore(), chunkSize, chunks.length);
     this.zero = new Uint8Array(chunkSize);
-    this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0, flushes: 0 };
+    this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0, flushes: 0,
+      retries: 0 };
   }
 
   get sectors() {
@@ -567,9 +573,8 @@ export class Disk {
     if (this.load) {
       raw = await this.load(i);
     } else {
-      const response = await fetch(`${this.base}chunks/${hash}`);
-      if (!response.ok) throw new Error(`chunk ${i} (${hash}): ${response.status} ${response.statusText}`);
-      raw = await response.arrayBuffer();
+      // A network outage waits (retry.js), a 404 fails at once; the hash below isn't tried again.
+      raw = await fetchRetry(`${this.base}chunks/${hash}`, { what: `chunk ${i} (${hash})`, onRetry: () => this.counters.retries++ });
     }
     let bytes = new Uint8Array(raw);
     if (this.compression === 'deflate-raw') {
@@ -864,7 +869,8 @@ export class DiskHost {
   }
 
   // Carries out batch[i...] in order, completing each; a promise if one has to wait (for a chunk
-  // evicted from the cache meanwhile, or fetched again after a failure).
+  // evicted from the cache meanwhile, or fetched again after a failure: a 404's I/O error comes in
+  // its place, an outage only takes longer).
   execFrom(batch, i) {
     for (; i < batch.length; i++) {
       const r = batch[i];
