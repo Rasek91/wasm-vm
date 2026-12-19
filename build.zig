@@ -205,7 +205,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // The bare programs on the installed wasm32 engine in node: interpreter, JIT and check mode.
-    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine, the fetch network and the OCI pull, in node");
+    const node_step = b.step("test-node", "Run the bare programs on the wasm32 engine, the fetch and Tailscale networks and the OCI pull, in node");
     const node = b.addSystemCommand(&.{ "node", "test/node/bare.mjs", b.install_path });
     node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&node.step);
@@ -213,6 +213,11 @@ pub fn build(b: *std.Build) void {
     const fetch_node = b.addSystemCommand(&.{ "node", "test/node/fetch.mjs", b.install_path });
     fetch_node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&fetch_node.step);
+    // The Tailscale network's end in the page (tailnet.wasm from build/tailnet.sh, which needs Go;
+    // skipped without it unless TAILNET_REQUIRED is set) on its loopback network, in node.
+    const tailnet_node = b.addSystemCommand(&.{ "node", "test/node/tailnet.mjs", b.install_path });
+    tailnet_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&tailnet_node.step);
     // The page's OCI pull (ocipull.wasm) against a registry in node, its disk checked against the
     // host tool's.
     const oci_node = b.addSystemCommand(&.{ "node", "test/node/oci.mjs", b.install_path });
