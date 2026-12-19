@@ -14,7 +14,8 @@
 //
 // Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (snapshot.js DISKS) unless the
 // page says not to or OPFS is busy (another tab has the disk), then in memory. The overlays are
-// compacted (Overlay.compact) a moment after the start and whenever a snapshot is deleted (in any
+// compacted (Overlay.compact) a moment after the start, a moment after the guest's discards took
+// chunks out of their slots, and whenever a snapshot is deleted (in any
 // tab: snapshot.js removeSnapshot says so on a BroadcastChannel), in steps between slices. Snapshots: the page
 // pauses every worker between slices ('pause', each answers 'paused'), has vCPU 0's save the machine
 // ('snapshot': snapshot.js saveSnapshot, its data copied aside and compressed by a pool of workers
@@ -171,6 +172,7 @@ let disks = [];
 // export was reading them (or it failed).
 const COMPACT_START_MS = 2000;
 const COMPACT_DELETED_MS = 300;
+const COMPACT_CLEARED_MS = 3000; // after the guest's discards took chunks out of their slots (the last one)
 const COMPACT_RETRY_MS = 10_000;
 let compactTimer = null;
 let compacting = false;
@@ -344,6 +346,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay, kept.find((k) => k.id === d.id)?.files),
         load: d.pack ? await packLoader(d) : null, cacheBytes });
       disk.id = d.id;
+      disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, { ordered: check }));
     }
     // The network card goes into the slot after the disks.

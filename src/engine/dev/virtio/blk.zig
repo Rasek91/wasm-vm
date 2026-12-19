@@ -1,11 +1,13 @@
 //! virtio-blk (virtio 1.x, 5.2) on the virtio-mmio transport: one request queue, 512-byte
-//! sectors, reads, writes, flushes and GET_ID.
+//! sectors, reads, writes, flushes, discards, write zeroes and GET_ID.
 //!
 //! The disk's contents live outside the engine (web/disk.js fetches chunks lazily and keeps the
 //! writes), so the device only parses requests and completes them:
 //! - When the driver notifies the queue, the device takes every available chain and turns it
 //!   into a `Request`: kind, sector, and the RAM pieces of its data. GET_ID and malformed
-//!   requests are answered at once; reads, writes and flushes wait in `pending`.
+//!   requests are answered at once; the others wait in `pending`. A discard or write zeroes has
+//!   one range (max_discard_seg and max_write_zeroes_seg are 1): its sector and length go into the
+//!   request's own, and it has no data pieces. The host makes the range read as zeros either way.
 //! - The host takes them (`take`, vCPU 0's worker), moves the data between guest RAM and the disk
 //!   itself, and then calls `complete`, which tells the machine about the RAM it wrote, writes the
 //!   status, returns the chain on the used ring and interrupts the driver.
@@ -39,12 +41,24 @@ pub const f_seg_max: u64 = 1 << 2;
 pub const f_ro: u64 = 1 << 5;
 pub const f_blk_size: u64 = 1 << 6;
 pub const f_flush: u64 = 1 << 9;
+pub const f_discard: u64 = 1 << 13;
+pub const f_write_zeroes: u64 = 1 << 14;
+
+/// The most sectors one discard or write zeroes may cover (its length in bytes fits a u32).
+pub const max_zero_sectors = 1 << 22;
+/// What a discard's range should be aligned to, in sectors: the disk's chunks (128 KiB, web/disk.js),
+/// which are then dropped whole.
+pub const discard_alignment = 256;
 
 /// Request types.
 pub const t_in = 0;
 pub const t_out = 1;
 pub const t_flush = 4;
 pub const t_get_id = 8;
+pub const t_discard = 11;
+pub const t_write_zeroes = 13;
+/// A write zeroes' flag: the device may unmap the range (it does either way).
+const zeroes_unmap = 1;
 
 /// Status values.
 pub const s_ok = 0;
@@ -59,7 +73,8 @@ pub const Request = extern struct {
     id: u32,
     kind: u32,
     sector: u64,
-    /// Data bytes (a multiple of the sector size).
+    /// Data bytes (a multiple of the sector size); a discard's or write zeroes' range, in bytes from
+    /// `sector` on.
     len: u32,
     n_pieces: u32,
     pieces: [seg_max]Piece,
@@ -123,7 +138,7 @@ pub const Blk = struct {
             .ctx = b,
             .device_id = device_id,
             .features = mmio.f_version_1 | mmio.f_indirect_desc | f_size_max | f_seg_max | f_blk_size | f_flush |
-                if (b.read_only) f_ro else 0,
+                if (b.read_only) f_ro else f_discard | f_write_zeroes,
             .n_queues = 1,
             .queue_max = queue_max,
             .config = config,
@@ -274,12 +289,19 @@ pub const Blk = struct {
 
     fn config(ctx: *anyopaque, offset: u32) u8 {
         const b: *Blk = @ptrCast(@alignCast(ctx));
-        // struct virtio_blk_config: capacity, size_max, seg_max, geometry, blk_size, topology.
-        var c: [0x24]u8 = @splat(0);
+        // struct virtio_blk_config: capacity, size_max, seg_max, geometry, blk_size, topology,
+        // writeback, num_queues, then the discard's and the write zeroes' limits.
+        var c: [0x3c]u8 = @splat(0);
         std.mem.writeInt(u64, c[0x00..0x08], b.sectors, .little);
         std.mem.writeInt(u32, c[0x08..0x0c], size_max, .little);
         std.mem.writeInt(u32, c[0x0c..0x10], seg_max, .little);
         std.mem.writeInt(u32, c[0x14..0x18], sector_size, .little);
+        std.mem.writeInt(u32, c[0x24..0x28], max_zero_sectors, .little); // max_discard_sectors
+        std.mem.writeInt(u32, c[0x28..0x2c], 1, .little); // max_discard_seg
+        std.mem.writeInt(u32, c[0x2c..0x30], discard_alignment, .little);
+        std.mem.writeInt(u32, c[0x30..0x34], max_zero_sectors, .little); // max_write_zeroes_sectors
+        std.mem.writeInt(u32, c[0x34..0x38], 1, .little); // max_write_zeroes_seg
+        c[0x38] = 1; // write_zeroes_may_unmap
         return if (offset < c.len) c[offset] else 0;
     }
 
@@ -361,6 +383,27 @@ pub const Blk = struct {
                 r.len = @intCast(len);
             },
             t_flush => {},
+            t_discard, t_write_zeroes => {
+                if (b.read_only) return b.answer(q, head, status, s_unsupp, 0);
+                // One struct virtio_blk_discard_write_zeroes: sector, num_sectors, flags.
+                if (readable != 16 + 16) return b.answer(q, head, status, s_unsupp, 0);
+                var range: [16]u8 = undefined;
+                var range_pieces: [16]Piece = undefined;
+                const rp = Queue.slice(mem, chain, false, 16, 16, &range_pieces) orelse return b.answer(q, head, status, s_ioerr, 0);
+                at = 0;
+                for (rp) |p| {
+                    @memcpy(range[at..][0..p.len], mem.ram[@intCast(p.offset)..][0..p.len]);
+                    at += p.len;
+                }
+                const first = std.mem.readInt(u64, range[0..8], .little);
+                const n = std.mem.readInt(u32, range[8..12], .little);
+                const flags = std.mem.readInt(u32, range[12..16], .little);
+                const allowed: u32 = if (kind == t_write_zeroes) zeroes_unmap else 0;
+                if (flags & ~allowed != 0 or n > max_zero_sectors) return b.answer(q, head, status, s_unsupp, 0);
+                if (first > b.sectors or n > b.sectors - first) return b.answer(q, head, status, s_ioerr, 0);
+                r.sector = first;
+                r.len = n * sector_size;
+            },
             t_get_id => {
                 var pieces: [seg_max]Piece = undefined;
                 const n = @min(writable - 1, id_len);
@@ -441,7 +484,8 @@ const TestDevice = struct {
         d.ram.desc(desc, i, header, 16, queue.test_flags.next, i + 1);
         for (data) |b| {
             i += 1;
-            const flags: u16 = if (kind == t_out) queue.test_flags.next else queue.test_flags.next | queue.test_flags.write;
+            const readable = kind == t_out or kind == t_discard or kind == t_write_zeroes;
+            const flags: u16 = if (readable) queue.test_flags.next else queue.test_flags.next | queue.test_flags.write;
             d.ram.desc(desc, i, base + b[0], b[1], flags, i + 1);
         }
         i += 1;
@@ -532,6 +576,56 @@ test "Blk answers GET_ID and bad requests itself" {
     try std.testing.expect(b.transport.backend.features & f_ro != 0);
     d.submit(0, t_out, 0, &.{.{ 0x9000, 512 }});
     try std.testing.expectEqual(s_ioerr, d.status(0));
+}
+
+test "Blk hands discards and write zeroes to the host with their range" {
+    const d = try TestDevice.create();
+    defer std.testing.allocator.destroy(d);
+    const b = &d.blk;
+    try std.testing.expect(b.transport.backend.features & (f_discard | f_write_zeroes) == f_discard | f_write_zeroes);
+    const m = d.ram.memory();
+    const range = TestDevice.base + 0x9000;
+
+    // A discard of sectors 256..767, a write zeroes (may unmap) of 1..2.
+    _ = m.write(u64, range, 256);
+    _ = m.write(u32, range + 8, 512);
+    _ = m.write(u32, range + 12, 0);
+    d.submit(0, t_discard, 0, &.{.{ 0x9000, 16 }});
+    _ = m.write(u64, range + 16, 1);
+    _ = m.write(u32, range + 24, 2);
+    _ = m.write(u32, range + 28, zeroes_unmap);
+    d.submit(4, t_write_zeroes, 0, &.{.{ 0x9010, 16 }});
+    const dr = b.take().?;
+    try std.testing.expectEqual(t_discard, dr.kind);
+    try std.testing.expectEqual(256, dr.sector);
+    try std.testing.expectEqual(512 * sector_size, dr.len);
+    try std.testing.expectEqual(0, dr.n_pieces);
+    const wz = b.take().?;
+    try std.testing.expectEqual(t_write_zeroes, wz.kind);
+    try std.testing.expectEqual(1, wz.sector);
+    try std.testing.expectEqual(2 * sector_size, wz.len);
+    b.complete(dr.id, s_ok);
+    try std.testing.expectEqual([2]u32{ 0, 1 }, d.usedEntry(0));
+
+    // Past the end, a discard with the unmap flag, two ranges: answered at once.
+    _ = m.write(u64, range, 2000);
+    _ = m.write(u32, range + 8, 100);
+    d.submit(8, t_discard, 0, &.{.{ 0x9000, 16 }});
+    try std.testing.expectEqual(s_ioerr, d.status(8));
+    _ = m.write(u64, range, 0);
+    _ = m.write(u32, range + 12, zeroes_unmap);
+    d.submit(8, t_discard, 0, &.{.{ 0x9000, 16 }});
+    try std.testing.expectEqual(s_unsupp, d.status(8));
+    d.submit(8, t_write_zeroes, 0, &.{.{ 0x9000, 32 }});
+    try std.testing.expectEqual(s_unsupp, d.status(8));
+    try std.testing.expectEqual(0, b.waiting());
+
+    // The limits in the config space; a read-only disk offers neither.
+    try std.testing.expectEqual(1, Blk.config(b, 0x28));
+    try std.testing.expectEqual(discard_alignment & 0xff, Blk.config(b, 0x2c));
+    try std.testing.expectEqual(1, Blk.config(b, 0x38));
+    b.attach(2048, true);
+    try std.testing.expectEqual(0, b.transport.backend.features & (f_discard | f_write_zeroes));
 }
 
 test "Blk ignores completions from before a reset, and mirrors" {
