@@ -1,0 +1,13 @@
+#!/bin/sh
+# wasm-vm-wisp-start <wasm-vm> <its arguments...>: starts the Wisp server with a --deny for every
+# network this machine is on (wasm-vm-local-nets), on top of its own options: the LAN's public
+# IPv6 prefix, for one, which the server's default denials don't cover. The health check restarts
+# the service when these change (a new prefix from the router).
+set -eu
+bin=$1
+shift
+for net in $(/usr/local/sbin/wasm-vm-local-nets); do
+  set -- "$@" --deny "$net"
+done
+echo "denied, the networks this machine is on: $(/usr/local/sbin/wasm-vm-local-nets | tr '\n' ' ')"
+exec "$bin" "$@"

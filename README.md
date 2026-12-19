@@ -1132,8 +1132,15 @@ What `setup.sh` installs:
   (`WISP_ARGS`): the pages (`--origin`), at most 16 browsers at once (`--max-conns`), 128 streams
   each, 8 MiB/s each way per browser (`--rate`), no SMTP (`--deny port:25`), and web, DNS and ssh
   only (`--allow port:22 --allow port:53 --allow port:80 --allow port:443 --allow-only`). Private,
-  loopback, link-local and CGNAT addresses stay refused, so the guests reach neither the LAN, the
-  router, the Pi itself nor the tailnet. After a change: `sudo systemctl restart wasm-vm-wisp`.
+  loopback, link-local and CGNAT addresses stay refused, and the service adds a `--deny` for every
+  network the Pi is on (`wasm-vm-wisp-start`, `wasm-vm-local-nets`: the LAN's IPv6 prefix is
+  public, so the default denials don't cover it; the health timer restarts the service when the
+  router hands out a new one). So the guests reach neither the LAN, the router, the Pi itself nor
+  the tailnet, over IPv4 or IPv6. `WISP_ADDR=0.0.0.0` listens on IPv4 only, not on the Pi's
+  public IPv6 address. After a change: `sudo systemctl restart wasm-vm-wisp`.
+  If the Pi gets an IPv6 address and route from the router but IPv6 doesn't reach the internet
+  (`curl -6 https://one.one.one.one` times out), add `--deny ::/0`: the guests then stay on IPv4 at
+  once, instead of waiting for IPv6 connects that time out.
 - `wasm-vm-wisp.service`: `Restart=always`, a user of its own made up at each start
   (`DynamicUser`), no capabilities, `NoNewPrivileges`, a read-only system (`ProtectSystem=strict`),
   no home directories, private `/tmp` and `/dev`, no kernel or cgroup settings, at most 256 MB.
@@ -1150,7 +1157,10 @@ What `setup.sh` installs:
   `--rollback` goes back to the previous one.
 - With Tailscale logged in: IP forwarding, `tailscale set --advertise-exit-node`, and
   `wasm-vm-exit-node-guard.service`, which drops what the exit node's clients send to private,
-  link-local and CGNAT addresses beyond the tailnet (Tailscale would forward it into the LAN).
+  link-local and CGNAT addresses and to the networks the Pi is on (Tailscale would forward it into
+  the LAN). IPv6 forwarding is on globally (`all.forwarding`) while the interfaces stay hosts
+  (their own `forwarding` 0), so dhcpcd and the kernel keep taking the router's advertisements
+  and the Pi keeps its own IPv6 route.
   Funnel, Tailscale SSH and the tailnet's other settings stay as they are.
 - Logs go to the journal; cap it so the SD card isn't worn out (`SystemMaxUse=64M` in
   `/etc/systemd/journald.conf.d/`). The token is never logged.

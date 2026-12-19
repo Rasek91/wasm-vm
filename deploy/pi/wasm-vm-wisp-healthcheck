@@ -9,6 +9,22 @@ systemctl is-enabled --quiet wasm-vm-wisp.service || exit 0
 # Not while it is (re)starting.
 state=$(systemctl show -p ActiveState --value wasm-vm-wisp.service)
 [ "$state" = active ] || { echo "wasm-vm-wisp.service is $state: not checked"; exit 0; }
+# A network this machine is on that the running server doesn't deny yet (the router handed out a
+# new IPv6 prefix): restart it (wasm-vm-wisp-start denies them all), and renew the exit node's.
+pid=$(systemctl show -p MainPID --value wasm-vm-wisp.service)
+if [ "${pid:-0}" != 0 ] && [ -r "/proc/$pid/cmdline" ]; then
+  denied=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk 'next_is { print; next_is = 0; next } $0 == "--deny" { next_is = 1 }')
+  new=
+  for net in $(/usr/local/sbin/wasm-vm-local-nets); do
+    printf '%s\n' "$denied" | grep -qxF "$net" || new="$new $net"
+  done
+  if [ -n "$new" ]; then
+    echo "networks this machine is on that the server doesn't deny yet:$new: restarting wasm-vm-wisp.service"
+    systemctl is-active --quiet wasm-vm-exit-node-guard.service && /usr/local/sbin/wasm-vm-exit-node-guard add
+    systemctl restart wasm-vm-wisp.service
+    exit 0
+  fi
+fi
 for try in 1 2 3; do
   curl -fsS -o /dev/null --max-time 5 "$url" && exit 0
   sleep 5

@@ -1,0 +1,19 @@
+#!/bin/sh
+# wasm-vm-local-nets [--no-tailscale]: the networks this machine is on (its main routing table's
+# routes other than the default ones, both families), one CIDR per line. At home the IPv6 prefix
+# of the LAN is public, so the Wisp server's default denials (private and other non-public
+# ranges) don't keep the guests from the LAN's hosts, the router or this machine by their IPv6
+# addresses: wasm-vm-wisp-start denies these too, and wasm-vm-exit-node-guard drops forwarding
+# into them (--no-tailscale: without the tailnet's own routes).
+set -eu
+skip=
+[ "${1:-}" = --no-tailscale ] && skip=tailscale0
+for family in -4 -6; do
+  ip -o "$family" route show table main 2>/dev/null
+done | awk -v skip="$skip" '
+  $1 == "default" || $1 ~ /^(unreachable|prohibit|blackhole|throw|local|broadcast|multicast)$/ { next }
+  { dev = ""; for (i = 2; i < NF; i++) if ($i == "dev") dev = $(i + 1) }
+  dev == "lo" || (skip != "" && dev == skip) { next }
+  $1 ~ /^(fe80|ff[0-9a-f][0-9a-f]):/ { next }
+  { net = $1; if (net !~ /\//) net = net (net ~ /:/ ? "/128" : "/32"); print net }
+' | sort -u
