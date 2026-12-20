@@ -1474,8 +1474,9 @@ pub const Machine = struct {
     /// blocks at `pc` minus where the block is in the region's frame (`Call.delta`), and enters a
     /// block on another of its pages only if that page is mapped there too (`Call.mask`), as an
     /// executable page for the current EL. The jump cache entry keeps the answer until TLB
-    /// maintenance drops it, or changes the mask. So does the link to it, which JIT code takes
-    /// to go on there without the dispatcher (ir/block_cache.zig).
+    /// maintenance drops it, or could change the mask (by VA in the entry's half of the VAs, or
+    /// of everything: `BlockCache.mask_epochs`). So does the link to it, which JIT code takes to
+    /// go on there without the dispatcher (ir/block_cache.zig).
     fn regionCall(m: *Machine, cpu: Vcpu, pc: u64, found: BlockCache.Found) ?Jit.Call {
         const cache = cpu.cache;
         const s = cpu.state;
@@ -1483,7 +1484,7 @@ pub const Machine = struct {
         const id = cache.regionOf(e) orelse return null;
         const r = &cache.regions[id];
         const j = found.jump;
-        if (j.region != e.region or j.region_serial != e.region_serial or (r.n_pages > 1 and j.mask_epoch != cache.mask_epoch)) {
+        if (j.region != e.region or j.region_serial != e.region_serial or (r.n_pages > 1 and !cache.maskCurrent(j))) {
             const k = r.pageOf(e.ppage()).?;
             const delta = ((pc >> block_cache.page_shift) -% r.vpages[k]) << block_cache.page_shift;
             var mask: u8 = @as(u8, 1) << @intCast(k);
