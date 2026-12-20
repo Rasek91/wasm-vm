@@ -15,7 +15,7 @@ const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
   'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links', 'tlbiBroadcasts', 'tlbiWaited',
-  'tlbiSkipped']; // main.zig vm_stat
+  'tlbiSkipped', 'rehomed']; // main.zig vm_stat
 const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'framesOut', 'bytesIn', 'bytesOut', 'dropped',
   'tcpOpened', 'udpOpened', 'up', 'down', 'held', 'icmp', 'icmpOpened', 'extensions']; // main.zig vm_net_stat
 const WISP_STATES = ['none', 'handshake', 'ready'];
@@ -26,7 +26,8 @@ const GPU_STATS = ['commands', 'errors', 'transfers', 'transferBytes', 'flushes'
 const INPUT_STATS = ['events', 'delivered', 'dropped', 'waiting', 'status']; // main.zig vm_input_stat
 const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kind
 
-// The engine's part of the memory: its data, stack and code maps and the snapshot buffer (40 MiB), per vCPU its state,
+// The engine's part of the memory: its data (with check mode's reference machine and its block cache), stack and code
+// maps and the snapshot buffer (44 MiB), per vCPU its state,
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
 // (main.zig net_heap_bytes, 24 MiB), with a shared directory its 9P server (main.zig
 // share_heap_bytes, 8 MiB), with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB), and
@@ -34,7 +35,7 @@ const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kin
 // vm_init, vm_net_attach, vm_p9_attach, vm_gpu_attach and vm_gpu_virgl fail if they outgrow this.
 // With gpu=venus the device's host-visible window takes VENUS_WINDOW_PAGES after the RAM (virgl.zig),
 // and the code map 16 KiB more of the engine's part.
-const ENGINE_BASE_PAGES = 640;
+const ENGINE_BASE_PAGES = 704;
 const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
 const ENGINE_SHARE_PAGES = 128;

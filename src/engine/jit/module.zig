@@ -109,6 +109,7 @@ pub const Jit = struct {
             // see it.
             cache.regions[l.region].used = true;
             cache.entries[l.block].used = true;
+            cache.entries[l.block].entered = true;
             exit = jit.function(l.region)(state, l.entry, l.delta, l.mask);
         }
         jit.stats.calls += calls;

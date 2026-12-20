@@ -1504,6 +1504,7 @@ pub const Machine = struct {
             cache.setJumpRegion(j, e, delta, mask, global, sysreg.asid(s));
         }
         r.used = true;
+        e.entered = true;
         cache.setLinkAsid(sysreg.asid(s));
         cache.fillLink(pc, j.ctx, j.global, e, id, e.region_entry, j.delta, j.mask);
         return .{ .region = id, .entry = e.region_entry, .delta = j.delta, .mask = j.mask };

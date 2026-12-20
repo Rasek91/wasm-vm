@@ -1124,7 +1124,8 @@ export fn vm_debug(cpu: u32, index: u32) u64 {
 /// 5 slow exits, 6 block cache resets, 7 invalidations by code writes, 8 TLB maintenance
 /// (jump cache flushes), 9 blocks dropped, 10 evictions, 11 regions evicted, 12 jump cache
 /// misses, 13 region calls, 14 region calls through a link (without the dispatcher), 15 TLBI
-/// ...IS broadcast, 16 other vCPUs they waited for, 17 and didn't (cpu/smp.zig `mustWait`).
+/// ...IS broadcast, 16 other vCPUs they waited for, 17 and didn't (cpu/smp.zig `mustWait`), 18
+/// evicted blocks translated again that went straight back to their region.
 export fn vm_stat(cpu: u32, index: u32) u64 {
     const c = instance.cpus[cpu];
     const s = c.jit.stats;
@@ -1148,6 +1149,7 @@ export fn vm_stat(cpu: u32, index: u32) u64 {
         15 => mb.broadcasts,
         16 => mb.waited,
         17 => mb.skipped,
+        18 => c.cache.counters.rehomed,
         else => 0,
     };
 }
