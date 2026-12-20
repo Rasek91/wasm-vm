@@ -155,7 +155,9 @@ chunks the guest writes (`DISK_MIB=<MiB> build/demo-image.sh` builds another siz
 `#wisp=`, or under `#net=fetch` a CORS proxy: the page can't read Alpine's
 mirrors by itself (they send no CORS headers), so `wasm-vm cors-proxy` relays them
 (`#net=fetch&proxy=http://127.0.0.1:8082/`, below). With `#display=1` fbcon shows on the canvas and root is logged in
-on tty1 there too (OpenRC's hwdrivers loads the modules of the devices the page gives the guest).
+on tty1 there too (the image's wasmvm-boot service loads the modules of the devices the page gives
+the guest). Its OpenRC starts only what the VM needs: /dev, /sys, the drivers, the clock as the
+kernel set it from the RTC, the hostname, syslog and networking (eth0 when there is a network card).
 
 The first visit downloads about 16 MB before the shell prompt (GitHub Pages gzips what it serves):
 the engine, the kernel (8.6 MB: linux-virt's Image compressed with zstd, instead of the 10.4 MB
