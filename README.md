@@ -207,6 +207,14 @@ waiting (a paste, typing ahead), which it would read with the answer; then at th
 In another image busybox's `resize` sets it once. Ctrl+Shift+C copies the terminal's selection
 and Ctrl+Shift+V pastes, as in other terminals (Ctrl-C is still the guest's ^C).
 
+More terminals: "+ Terminal" in the tab strip above the terminal opens another one, a shell on the
+guest's `hvc0` (then `hvc1`), and the tabs switch between them and the console. They are the ports
+of a virtio-console device the page gives every Linux guest (not in check mode); the demos run a
+getty on each that logs root in when the page opens the terminal (`/usr/local/sbin/hvc-getty`), so
+a terminal nobody opened costs the guest nothing. The console stays `ttyAMA0` (the PL011, the
+kernel's messages). Output is faster there: the guest hands the device a whole write at a time,
+where the PL011 takes one byte per register write. The extra keys type into the terminal shown.
+
 On a phone (narrow, or short in landscape) the bar is at the top, its status in at most two lines
 (a tap shows all of it) and its buttons in a menu. A touch screen gets a row of the keys phone
 keyboards lack: Esc, Tab, Ctrl and Alt (for the next key, from the row or the keyboard; tapped

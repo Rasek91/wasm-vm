@@ -329,13 +329,24 @@ cat > "$R/etc/inittab" <<'EOT'
 ::wait:/sbin/openrc default
 ttyAMA0::respawn:/sbin/getty -L -n -l /usr/local/sbin/autologin 0 ttyAMA0 xterm-256color
 tty1::respawn:/sbin/getty -n -l /usr/local/sbin/autologin 38400 tty1 linux
+hvc0::respawn:/usr/local/sbin/hvc-getty hvc0
+hvc1::respawn:/usr/local/sbin/hvc-getty hvc1
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/sbin/openrc shutdown
 EOT
 mkdir -p "$R/usr/local/sbin"
 printf '#!/bin/sh\nexec /bin/login -f root\n' > "$R/usr/local/sbin/autologin"
-chmod 755 "$R/usr/local/sbin/autologin"
-for t in ttyAMA0 tty1; do grep -qx $t "$R/etc/securetty" 2>/dev/null || echo $t >> "$R/etc/securetty"; done
+# The page's extra terminals ("+ Terminal": virtio-console's ports, hvc0 and hvc1): a getty on each
+# that logs root in at the first Enter (-w; the page types one when it opens the terminal), so
+# nothing runs for a terminal nobody opened. A machine without them (check mode, other hosts) gets
+# no getty there: a sleep instead of one failing every second.
+cat > "$R/usr/local/sbin/hvc-getty" <<'EOT'
+#!/bin/sh
+[ -e "/sys/class/tty/$1" ] && stty -F "/dev/$1" >/dev/null 2>&1 || exec sleep 2147483647
+exec /sbin/getty -w -L -n -l /usr/local/sbin/autologin 0 "$1" xterm-256color
+EOT
+chmod 755 "$R/usr/local/sbin/autologin" "$R/usr/local/sbin/hvc-getty"
+for t in ttyAMA0 tty1 hvc0 hvc1; do grep -qx $t "$R/etc/securetty" 2>/dev/null || echo $t >> "$R/etc/securetty"; done
 sed -i 's/^root:[^:]*:/root::/' "$R/etc/shadow"
 # root's shell is bash (it asks the terminal for its size before each command: winsize.sh, below).
 sed -i '/^root:/s|:/bin/sh$|:/bin/bash|' "$R/etc/passwd"

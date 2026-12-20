@@ -298,6 +298,22 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
 
     inputStats: (index) => Object.fromEntries(INPUT_STATS.map((name, i) => [name, Number(vm.vm_input_stat(index, i))])),
 
+    // Gives the machine its extra terminals (virtio-console in the next virtio-mmio slot, before
+    // boot; not in check mode): ports 0 and 1, the guest's hvc0 and hvc1.
+    attachConsole: () => expect('vm_console_attach', vm.vm_console_attach()),
+    // What the guest wrote to extra terminal `port` since the last take (copied out).
+    consoleTake(port) {
+      const len = vm.vm_console_take(port) >>> 0;
+      return len === 0 ? null : new Uint8Array(memory.buffer, vm.vm_console_buffer() >>> 0, len).slice();
+    },
+    // Hands typed bytes to extra terminal `port`; returns how many it took (the rest has to be
+    // offered again once the guest has read some).
+    consoleInput(port, bytes) {
+      const n = Math.min(bytes.length, vm.vm_console_capacity() >>> 0);
+      new Uint8Array(memory.buffer, vm.vm_console_buffer() >>> 0, n).set(bytes.subarray(0, n));
+      return vm.vm_console_input(port, n) >>> 0;
+    },
+
     // Saves the machine (no vCPU may run meanwhile) with the image id `imageId` (32 bytes) and the
     // page's clock `nowMs`. Returns { status, head, extents }: on 'ok', `head` is the snapshot's
     // header and sections (a view of the engine's buffer, valid until the next snapshot call) and

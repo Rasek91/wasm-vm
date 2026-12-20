@@ -36,6 +36,7 @@ const virtio_net = @import("dev/virtio/net.zig");
 const gpu = @import("dev/virtio/gpu.zig");
 const virgl = @import("dev/virtio/virgl.zig");
 const input = @import("dev/virtio/input.zig");
+const console = @import("dev/virtio/console.zig");
 const p9 = @import("dev/virtio/p9.zig");
 const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
@@ -569,6 +570,25 @@ pub const Vm = struct {
         vm.cpus[0].slot.state.timer.idled = 0;
         c.state.timer.idled = 0;
         return sent;
+    }
+
+    /// Gives the machine its extra terminals (virtio-console, before `boot`). Never in check mode:
+    /// false there, and if it has them already.
+    pub fn attachConsole(vm: *Vm) bool {
+        if (vm.check != null) return false;
+        return vm.machine.attachConsole();
+    }
+
+    /// Takes what the guest wrote to terminal `port` into `out`; returns how many bytes.
+    pub fn consoleTake(vm: *Vm, port: u32, out: []u8) usize {
+        if (!vm.machine.has_console) return 0;
+        return locked(&vm.machine, console.Console.take, .{ &vm.machine.console, port, out });
+    }
+
+    /// Hands what the host typed to terminal `port`; returns how many bytes it took.
+    pub fn consoleInput(vm: *Vm, port: u32, bytes: []const u8) usize {
+        if (!vm.machine.has_console) return 0;
+        return locked(&vm.machine, console.Console.receive, .{ &vm.machine.console, port, bytes });
     }
 
     pub const SnapshotError = snap.Error || error{ Diverged, Busy };
@@ -1650,6 +1670,35 @@ export fn vm_set_rtc(epoch_seconds: f64) void {
     if (instance.check) |c| c.machine.rtc.epoch_ms = epoch_ms;
 }
 
+/// Gives the machine its extra terminals: virtio-console in the next virtio-mmio slot (before
+/// `vm_boot`; not in check mode). 0 on success, else `Status.no_slot`.
+export fn vm_console_attach() u32 {
+    return if (instance.attachConsole()) 0 else @intFromEnum(Status.no_slot);
+}
+
+/// The extra terminals' bytes on their way between JS and the engine (`vm_console_take`,
+/// `vm_console_input`): vCPU 0's worker only.
+var console_buffer: [console.out_capacity]u8 = undefined;
+
+export fn vm_console_buffer() u32 {
+    return address(&console_buffer);
+}
+
+export fn vm_console_capacity() u32 {
+    return console_buffer.len;
+}
+
+/// Takes what the guest wrote to extra terminal `port` (up to the buffer's size) into the buffer;
+/// returns how many bytes.
+export fn vm_console_take(port: u32) u32 {
+    return @intCast(instance.consoleTake(port, &console_buffer));
+}
+
+/// Hands the first `len` bytes of the buffer to extra terminal `port`; returns how many it took.
+export fn vm_console_input(port: u32, len: u32) u32 {
+    return @intCast(instance.consoleInput(port, console_buffer[0..@min(len, console_buffer.len)]));
+}
+
 /// Where JS puts terminal input for `vm_uart_input`.
 var input_buffer: [Pl011.rx_capacity]u8 = undefined;
 
@@ -1726,6 +1775,7 @@ test {
     _ = gpu;
     _ = @import("dev/virtio/virgl.zig");
     _ = input;
+    _ = console;
     _ = @import("dev/virtio/p9.zig");
     _ = @import("dev/virtio/p9_test.zig");
     _ = @import("net/ring.zig");

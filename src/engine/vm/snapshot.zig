@@ -39,6 +39,7 @@ const net = @import("../dev/virtio/net.zig");
 const p9 = @import("../dev/virtio/p9.zig");
 const gpu = @import("../dev/virtio/gpu.zig");
 const input = @import("../dev/virtio/input.zig");
+const console = @import("../dev/virtio/console.zig");
 
 pub const magic = "wvm-snap".*;
 /// Bumped when the format changes in a way `layout` doesn't see.
@@ -114,7 +115,7 @@ pub const Reader = struct {
 };
 
 /// What sits in a virtio-mmio slot.
-pub const SlotKind = enum(u8) { none, blk, net, p9, gpu, keyboard, tablet, mouse };
+pub const SlotKind = enum(u8) { none, blk, net, p9, gpu, keyboard, tablet, mouse, console };
 
 pub const Slot = extern struct {
     kind: SlotKind = .none,
@@ -171,6 +172,7 @@ pub const Config = extern struct {
             } };
             i += 1;
         }
+        if (m.has_console) c.slots[i] = .{ .kind = .console };
         return c;
     }
 
@@ -246,12 +248,13 @@ pub const Extent = extern struct {
 /// Everything the snapshot holds as raw bytes, by type, field offset and size: a build where any
 /// of them differ can't load the snapshots of this one.
 pub const layout: u64 = fingerprint(.{
-    State,        state.FastTlb, timer.Timer, smp.Power,
-    gic.Gic,      Pl011,         Pl031,       mmio.Transport.Regs,
-    queue.Queue,  blk.Request,   blk.Blk,     net.Net,
-    p9.P9,        p9.Server,     p9.Request,  gpu.Gpu,
-    gpu.Resource, gpu.Display,   gpu.Scanout, gpu.Cursor,
-    input.Input,  input.Event,   Config,      Slot,
+    State,           state.FastTlb, timer.Timer, smp.Power,
+    gic.Gic,         Pl011,         Pl031,       mmio.Transport.Regs,
+    queue.Queue,     blk.Request,   blk.Blk,     net.Net,
+    p9.P9,           p9.Server,     p9.Request,  gpu.Gpu,
+    gpu.Resource,    gpu.Display,   gpu.Scanout, gpu.Cursor,
+    input.Input,     input.Event,   Config,      Slot,
+    console.Control, console.Stats,
 });
 
 fn fingerprint(comptime types: anytype) u64 {
@@ -392,6 +395,11 @@ pub fn save(m: *Machine, parts: Parts, engine: u32, image: [32]u8, now_ms: f64, 
     for (m.inputs[0..m.n_inputs]) |*d| {
         s = try w.begin("inpt");
         try d.save(&w);
+        w.finish(s);
+    }
+    if (m.has_console) {
+        s = try w.begin("cons");
+        try m.console.save(&w);
         w.finish(s);
     }
     // The page lists: the RAM's pages that aren't zeros, the pool's units in use. Found in the
@@ -566,6 +574,11 @@ pub fn load(m: *Machine, parts: Parts, engine: u32, image: [32]u8, bytes: []cons
     for (m.inputs[0..m.n_inputs]) |*d| {
         sec = try r.section("inpt");
         try d.load(&sec);
+        try sec.done();
+    }
+    if (m.has_console) {
+        sec = try r.section("cons");
+        try m.console.load(&sec);
         try sec.done();
     }
     sec = try r.section("ram ");
