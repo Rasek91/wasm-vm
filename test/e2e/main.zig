@@ -28,6 +28,10 @@
 //!             (9p, /root/share) and writes one, which the page then lists and reads
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it
+//!   smp8      the most vCPUs, 8 (?smp=8, whatever --smp says), on each engine (?mem=32, then
+//!             ?mem=64): the prompt, `nproc` and the online CPUs, CPU 7 offline and back, then 8
+//!             shell loops at once, one pinned to each CPU (a cgroup's cpuset): every loop ends on
+//!             its CPU, every CPU's time in /proc/stat and every vCPU worker's instruction count grows
 //! A failure exits 1, after the guest's output, the page's status line and the servers' and the
 //! browser's logs.
 //!
@@ -66,7 +70,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display,smp8] [--record <file> [--record-display]]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
     \\           [--chrome <file>] [--timeout <s>] [--keep]
@@ -74,7 +78,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display };
+pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display, smp8 };
 
 const Options = struct {
     wasm_vm: []const u8 = "",
@@ -371,6 +375,7 @@ fn e2e(run: *Run) !void {
                 .snapshot => snapshot(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
+                .smp8 => smp8(&page, arena),
             };
             if (result) {
                 run.log("ok: scenario {t} in {d:.1} s", .{ scenario, run.seconds() - t0 });
@@ -391,8 +396,8 @@ fn e2e(run: *Run) !void {
 }
 
 /// What a page was opened for: the network (#wisp=), a shared directory, a display, a resumed
-/// snapshot, an OCI image.
-const Kind = enum { net, share, display, resumed, oci, plain };
+/// snapshot, an OCI image, 8 vCPUs.
+const Kind = enum { net, share, display, resumed, oci, plain, smp8 };
 
 /// A command for the guest's shell and what its output must (and must not) have.
 const Check = struct {
@@ -439,7 +444,7 @@ const Page = struct {
             .share => try std.fmt.allocPrint(arena, "#share=opfs:{s}", .{run.share_dir}),
             .display => "#display=1",
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
-            .plain => "",
+            .plain, .smp8 => "",
         };
         return std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}&fresh=1{s}{s}", .{ run.page_url, sep, run.options.mem, run.options.smp, extra, hash });
     }
@@ -1122,6 +1127,51 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: the canvas redrew: {d} -> {d} pixels lit; display {s}", .{
         before.lit, after.lit, try p.evaluate(arena, "JSON.stringify((({ frames, fps, flushes, width, height }) => ({ frames, fps, flushes, width, height }))(window.vmDisplay.stats()))"),
     });
+}
+
+/// The most vCPUs (`smp.max_cpus`) on each engine: an SMP workload on all of them.
+fn smp8(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    const sep: []const u8 = if (std.mem.findScalar(u8, run.page_url, '?') != null) "&" else "?";
+    for ([_][]const u8{ "32", "64" }) |mem| {
+        try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp=8&fresh=1", .{ run.page_url, sep, mem }));
+        try p.prompt();
+        p.kind = .smp8;
+        if (std.mem.find(u8, p.status_text, "smp=8") == null) {
+            run.log("FAIL: the status line doesn't say smp=8: {s}", .{p.status_text});
+            return error.CheckFailed;
+        }
+        _ = try p.check(arena, .{ .command = "echo cpus=$(nproc) online=$(cat /sys/devices/system/cpu/online)", .expect = &.{"cpus=8 online=0-7"} });
+        const before = try p.evaluate(arena, "JSON.stringify(window.vmLive.cpus.map((c) => c?.insns ?? 0))");
+        // A CPU taken offline and back (PSCI CPU_OFF and CPU_ON).
+        _ = try p.check(arena, .{
+            .command = "echo 0 > /sys/devices/system/cpu/cpu7/online; echo off=$(cat /sys/devices/system/cpu/online); echo 1 > /sys/devices/system/cpu/cpu7/online; echo on=$(cat /sys/devices/system/cpu/online)",
+            .expect = &.{ "off=0-6", "on=0-7" },
+        });
+        // A loop pinned to each CPU (a cgroup's cpuset: busybox has no taskset), all at once, each
+        // telling the CPU it ended on; each CPU's user + system ticks before and after.
+        _ = try p.check(arena, .{
+            .command = "mkdir -p /tmp/cg && (mountpoint -q /tmp/cg || mount -t cgroup2 none /tmp/cg) && echo +cpuset > /tmp/cg/cgroup.subtree_control && " ++
+                "for k in 0 1 2 3 4 5 6 7; do mkdir -p /tmp/cg/p$k && echo $k > /tmp/cg/p$k/cpuset.cpus; done; grep '^cpu[0-9]' /proc/stat > /tmp/s0; " ++
+                "(for k in 0 1 2 3 4 5 6 7; do sh -c 'echo $$ > /tmp/cg/p$1/cgroup.procs; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop-$1-$i-cpu$(cut -d\" \" -f39 /proc/self/stat)' sh $k & done; wait); " ++
+                "grep '^cpu[0-9]' /proc/stat | awk 'NR==FNR {t[$1]=$2+$4; next} $2+$4>t[$1] {n++} END {print \"busy=\" n}' /tmp/s0 -",
+            .expect = &.{ "loop-0-20000-cpu0", "loop-1-20000-cpu1", "loop-2-20000-cpu2", "loop-3-20000-cpu3", "loop-4-20000-cpu4", "loop-5-20000-cpu5", "loop-6-20000-cpu6", "loop-7-20000-cpu7", "busy=8" },
+            .timeout_s = 300,
+            .show = true,
+        });
+        const after = try p.evaluate(arena, "JSON.stringify(window.vmLive.cpus.map((c) => c?.insns ?? 0))");
+        const a = std.json.parseFromSliceLeaky([]const u64, arena, before, .{}) catch return error.BadAnswer;
+        const b = std.json.parseFromSliceLeaky([]const u64, arena, after, .{}) catch return error.BadAnswer;
+        if (a.len != 8 or b.len != 8) {
+            run.log("FAIL: the page has {d} vCPUs, not 8", .{b.len});
+            return error.CheckFailed;
+        }
+        for (a, b, 0..) |x, y, k| if (y <= x) {
+            run.log("FAIL: vCPU {d} ran no instructions during the loops ({d} before, {d} after)", .{ k, x, y });
+            return error.CheckFailed;
+        };
+        run.log("ok: engine{s} with 8 vCPUs, instructions per vCPU during the loops: {s} -> {s}", .{ mem, before, after });
+    }
 }
 
 /// Types `text` on the display's canvas, a key at a time as a US keyboard has them (with Shift

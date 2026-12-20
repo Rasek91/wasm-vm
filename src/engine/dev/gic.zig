@@ -261,6 +261,11 @@ pub const Gic = struct {
         if (id < spi_base) g.cpus[cpu].active &= ~bit else g.spi_active[id / 32] &= ~bit;
     }
 
+    /// A bit per CPU there is (all 8 bits with 8 CPUs: wider than a u8 shift takes).
+    fn cpuMask(g: *const Gic) u8 {
+        return @truncate((@as(u16, 1) << @intCast(g.n_cpus)) - 1);
+    }
+
     /// GICD_SGIR.
     fn sendSgi(g: *Gic, from: u32, value: u32) void {
         const id = value & 0xf;
@@ -405,7 +410,7 @@ pub const Gic = struct {
             },
             0x800...0xbff => {
                 const id = o - 0x800;
-                if (id >= spi_base and id < lines) g.target[id] = v & ((@as(u8, 1) << @intCast(g.n_cpus)) -% 1);
+                if (id >= spi_base and id < lines) g.target[id] = v & g.cpuMask();
             },
             0xf10...0xf1f => g.cpus[cpu].sgi_sources[o - 0xf10] &= ~v,
             0xf20...0xf2f => g.cpus[cpu].sgi_sources[o - 0xf20] |= v,
@@ -566,4 +571,34 @@ test "priorities, preemption, SGIs and PPIs" {
     try std.testing.expectEqual(1 << 8, g.distRead(0, 0x304, .b32));
     g.cpuWrite(0, 0x1000, .b32, 40);
     try std.testing.expectEqual(0, g.distRead(0, 0x304, .b32));
+}
+
+test "8 CPUs: SPI targets and SGIs reach every CPU" {
+    var irqs: [max_cpus]u32 = @splat(0);
+    var g: Gic = .{ .n_cpus = max_cpus };
+    for (0..max_cpus) |c| {
+        g.attach(@intCast(c), &irqs[c]);
+        g.cpuWrite(@intCast(c), 0x00, .b32, 1);
+        g.cpuWrite(@intCast(c), 0x04, .b32, 0xf0);
+    }
+    g.distWrite(0, 0x000, .b32, 1);
+    try std.testing.expectEqual(3 | 7 << 5, g.distRead(0, 0x004, .b32)); // 128 lines, 8 CPUs
+
+    // SPI 40 at CPU 7 (a byte write as Linux's irq affinity does), then at all 8.
+    g.distWrite(0, 0x828, .b8, 0x80);
+    try std.testing.expectEqual(0x80, g.distRead(0, 0x828, .b8));
+    g.distWrite(0, 0x104, .b32, 1 << 8);
+    g.distWrite(0, 0x204, .b32, 1 << 8);
+    try std.testing.expectEqual(1, irqs[7]);
+    try std.testing.expectEqual(0, irqs[0]);
+    g.distWrite(0, 0x828, .b8, 0xff);
+    try std.testing.expectEqual(0xff, g.distRead(0, 0x828, .b8));
+    for (irqs) |irq| try std.testing.expectEqual(1, irq);
+    g.distWrite(0, 0x284, .b32, 1 << 8);
+
+    // An SGI from CPU 7 to all the others (target list filter 1).
+    g.distWrite(7, 0xf00, .b32, 1 << 24 | 5);
+    for (irqs[0..7]) |irq| try std.testing.expectEqual(1, irq);
+    try std.testing.expectEqual(0, irqs[7]);
+    try std.testing.expectEqual(5 | 7 << 10, g.cpuRead(3, 0x0c, .b32));
 }
