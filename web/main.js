@@ -68,6 +68,7 @@
 //   ?catchup=0       resuming: the guest's clock goes on from the snapshot's time (it lags by the
 //                    time the snapshot sat) instead of catching up with it (the default, below; never
 //                    in check mode).
+//   ?background=run  the vCPUs keep running while the page is hidden (by default they pause, below)
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
@@ -186,6 +187,17 @@
 // says whether the browser keeps that storage for good (navigator.storage.persist(), asked for at
 // the start: window.vmStorage.persisted(), .persist() asks again).
 //
+// Out of sight (another tab, a minimized window, a phone's home screen) the vCPUs pause between
+// slices, so a hidden page costs no CPU, and go on when it's shown again (?background=run keeps
+// them running). Back in sight the guest's clock goes on from where it paused and catches up with
+// the time it was hidden as after a resume (in steps at its quiet moments, the rest after 10 s in
+// one), as if the guest had slept, so `date` is right again and the timers that came due fire. A
+// browser may discard a hidden tab (phones do) and load it again when it's shown: a page hidden
+// for AUTO_SNAPSHOT_MS takes an automatic snapshot first (if it can have snapshots: a disk in
+// OPFS, no 3D renderer, not check mode), which a page loaded again in the same tab resumes
+// instead of booting, its clock caught up (sessionStorage names it). The snapshot is deleted once
+// the vCPUs go on, as the disks move on from it then.
+//
 // Not losing the machine: leaving the page while it runs (closing the tab, reloading, another
 // URL) asks first; "Fullscreen" locks the keyboard where the browser can, so Esc and Ctrl-W reach
 // the guest (window.vmFullscreen); manifest.webmanifest makes the page an installable app, and
@@ -233,6 +245,20 @@ const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
 const overlay = params.has('overlay') ? params.get('overlay') !== '0' : !check;
 const rtc = !params.has('rtc') ? (check ? CHECK_RTC : null) : params.get('rtc') === 'now' ? null : Number(params.get('rtc'));
 let resume = params.get('resume');
+// A page hidden long enough to take an automatic snapshot that is loaded again in the same tab
+// before its vCPUs went on (the browser discarded it): it resumes that snapshot (its clock catches
+// up as any resume's does).
+const AUTO_SNAPSHOT_KEY = 'wasm-vm-auto-snapshot';
+const AUTO_SNAPSHOT_MS = 5000;
+const autoResumed = (() => {
+  try {
+    const a = JSON.parse(sessionStorage.getItem(AUTO_SNAPSHOT_KEY));
+    return a?.href === location.href && !check ? a.id : null;
+  } catch {
+    return null;
+  }
+})();
+if (autoResumed) resume = autoResumed;
 const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 let build = buildName();
 const statusLine = document.getElementById('status');
@@ -1023,6 +1049,7 @@ async function main() {
       uartPending.delete(uartAt);
       const from = output.length;
       output += decoder.decode(next.bytes, { stream: true });
+      if (window.vmLive) window.vmLive.output = output;
       term.write(next.bytes);
       if (check) {
         marks.ends.push(output.length);
@@ -1067,7 +1094,7 @@ async function main() {
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
   const snapshots = { busy: false, paused: null, done: null };
   let clockMs = 0; // resuming: how long ago the snapshot was taken (the guest's clock catches up, unless ?catchup=0)
-  const takeSnapshot = async () => {
+  const takeSnapshot = async (extra = {}) => {
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
     if (readies < nCpus) throw new Error('the machine is still starting');
     if (snapshots.busy) throw new Error('a snapshot is being taken');
@@ -1093,7 +1120,7 @@ async function main() {
       // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
       // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare, search: location.search,
-        engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}),
+        engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...extra,
         devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
         const done = await new Promise((resolve, reject) => {
@@ -1182,7 +1209,7 @@ async function main() {
     for (const m of list) {
       const row = table.insertRow();
       row.insertCell().textContent = new Date(m.created).toLocaleString();
-      row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}`;
+      row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}${m.auto ? ' automatic' : ''}`;
       row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}${m.check ? ' check' : ''}`;
       const go = document.createElement('button');
       go.textContent = 'Resume';
@@ -1250,6 +1277,76 @@ async function main() {
   const flush = () => workers[0]?.postMessage({ type: 'flush' });
   addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
+  // Out of sight the vCPUs pause (unless ?background=run), and after AUTO_SNAPSHOT_MS the machine
+  // is saved in case the browser discards the tab (`autoSnapshot`: the snapshot's id, while it is
+  // the machine's state; sessionStorage names it for the page loaded again).
+  const background = params.get('background') === 'run';
+  let hiddenPaused = false;
+  let autoTimer = null;
+  let autoSnapshot = autoResumed;
+  const dropAutoSnapshot = () => {
+    // (The snapshot this page resumes: not while it's being read.)
+    if (autoSnapshot && autoSnapshot === autoResumed && !window.vmResumed) return;
+    const id = autoSnapshot;
+    autoSnapshot = null;
+    try {
+      sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+    } catch {}
+    if (id) removeSnapshot(id).catch((e) => console.warn(`deleting the automatic snapshot ${id}: ${e.message}`));
+  };
+  const saveForDiscard = async () => {
+    autoTimer = null;
+    if (!hiddenPaused || autoSnapshot || check || finishing || readies < nCpus || (screen && screen.gpu !== '2d')) return;
+    try {
+      const m = await takeSnapshot({ auto: true });
+      if (!hiddenPaused) {
+        // Shown again meanwhile: the machine went on from it.
+        removeSnapshot(m.id).catch(() => {});
+        return;
+      }
+      autoSnapshot = m.id;
+      sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: m.id, href: location.href }));
+      console.info(`hidden: automatic snapshot ${m.id} (${mb(m.bytes)} MB in ${Math.round(m.ms)} ms), resumed if the browser discards the tab`);
+    } catch (e) {
+      console.info(`hidden: no automatic snapshot (${e.message})`);
+    }
+  };
+  // Back in sight, the guest's clock goes on from where it paused (`hiddenAt`: when it did, if the
+  // vCPUs had started), and then catches up with the time it was hidden in steps, at its quiet
+  // moments, as after a resume (worker.js catchUp; the steps made, times 2, odd while a worker makes
+  // one: so is this). Check mode's clock follows the instructions.
+  let hiddenAt = null;
+  const holdClock = (ms) => {
+    const jump = options.clockJump;
+    if (!jump || !(ms > 0)) return;
+    const f = new Float64Array(jump, 0, 3);
+    const steps = new Int32Array(jump, 8 * (3 + nCpus), 1);
+    let made;
+    do made = Atomics.load(steps, 0) & ~1; while (Atomics.compareExchange(steps, 0, made, made + 1) !== made);
+    f[0] -= ms;
+    f[2] = performance.timeOrigin + performance.now();
+    Atomics.store(steps, 0, made + 2);
+  };
+  const followVisibility = () => {
+    const hide = document.visibilityState === 'hidden' && !background;
+    if (hide === hiddenPaused || finishing) return;
+    hiddenPaused = hide;
+    if (hide) {
+      hiddenAt = readies === nCpus ? performance.now() : null;
+      window.vmHidden = { paused: true, at: Date.now() };
+    } else {
+      // pausedMs: how long the vCPUs were paused; caughtUp: once the guest's clock caught up, how
+      // long after this (afterMs) and its last step (lastMs).
+      const pausedMs = hiddenAt === null ? 0 : performance.now() - hiddenAt;
+      holdClock(pausedMs);
+      window.vmHidden = { paused: false, at: Date.now(), pausedMs, caughtUp: null };
+    }
+    for (const w of workers) w.postMessage({ type: hide ? 'pause' : 'resume', reason: 'hidden' });
+    clearTimeout(autoTimer);
+    autoTimer = hide ? setTimeout(saveForDiscard, AUTO_SNAPSHOT_MS) : null;
+    if (!hide) dropAutoSnapshot();
+  };
+  document.addEventListener('visibilitychange', followVisibility);
   const replayStatus = () => {
     if (!replayOutput || replayOutput.recorded === null) return '';
     return replayOutput.complete ? `, the recorded output (${replayOutput.recorded.length.toLocaleString()} characters) all the same` :
@@ -1320,18 +1417,25 @@ async function main() {
         break;
       case 'resumed':
         // behindMs: how far the guest's clock is behind now (what it hasn't caught up yet).
-        window.vmResumed = { id: snapshot.id, ...data, clockMs, catchUp, caughtUp: null,
+        window.vmResumed = { id: snapshot.id, ...data, clockMs, catchUp, caughtUp: null, auto: !!autoResumed,
           get behindMs() {
             return options.clockJump ? Math.max(clockMs - new Float64Array(options.clockJump, 0, 1)[0], 0) : clockMs;
           } };
-        status(`resumed snapshot ${snapshot.id} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
+        status(`${autoResumed ? 'the browser discarded the hidden tab: ' : ''}resumed snapshot ${snapshot.id} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
           `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''}` +
           `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
+        // The automatic snapshot it came from: still the machine's state while hidden, else gone.
+        if (autoResumed && hiddenPaused) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
+        else if (autoResumed) dropAutoSnapshot();
         break;
-      case 'caught-up':
-        window.vmResumed.caughtUp = { ms: data.ms, afterMs: data.afterMs, steps: data.steps, lastMs: data.lastMs };
+      case 'caught-up': {
+        // (After a resume or a hidden pause, or both.)
+        const caught = { ms: data.ms, afterMs: data.afterMs, steps: data.steps, lastMs: data.lastMs };
+        if (window.vmResumed?.catchUp && clockMs > 0 && !window.vmResumed.caughtUp) window.vmResumed.caughtUp = caught;
+        if (window.vmHidden && !window.vmHidden.paused && !window.vmHidden.caughtUp) window.vmHidden.caughtUp = { afterMs: data.afterMs, lastMs: data.lastMs };
         break;
+      }
       case 'warning':
         warnings.push(data.message);
         console.warn(data.message);
@@ -1339,7 +1443,7 @@ async function main() {
         if (data.memoryOnly) notSaved(data.message, 'Another tab of this image may have its disk: close it and reload this one to keep the writes.');
         break;
       case 'paused':
-        snapshots.paused?.(data.cpu);
+        if (data.reason === 'snapshot') snapshots.paused?.(data.cpu);
         break;
       case 'snapshot-saved':
         snapshots.done?.saved();
@@ -1466,6 +1570,7 @@ async function main() {
     };
     workers.push(worker);
     worker.postMessage({ ...options, cpu });
+    if (hiddenPaused) worker.postMessage({ type: 'pause', reason: 'hidden' });
   };
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
@@ -1474,17 +1579,19 @@ async function main() {
   status(starting());
   // Resuming: the page's clock goes on from the snapshot's. Unless ?catchup=0, it then catches up
   // with the time since it was taken (`clockMs`: none if the host's clock is behind the snapshot's)
-  // in steps, at the guest's quiet moments (worker.js catchUp). Check mode's clock follows the
-  // instructions.
+  // in steps, at the guest's quiet moments (worker.js catchUp; the clock behind by `behind` ms).
+  // So does the time the page was hidden (holdClock). Check mode's clock follows the instructions.
+  const newClockJump = (behind) => {
+    // Float64s 0-2 and one per vCPU, then Int32s: the steps made and one per vCPU.
+    const jump = new SharedArrayBuffer(8 * (3 + nCpus) + 4 * (1 + nCpus));
+    new Float64Array(jump, 0, 3).set([0, behind, Infinity]);
+    return jump;
+  };
   if (snapshot) {
     options.timeOrigin = performance.timeOrigin + performance.now() - snapshot.nowMs;
     if (!check) clockMs = Math.max(options.timeOrigin - (snapshot.clockOrigin ?? options.timeOrigin), 0);
-    if (catchUp && clockMs > 0) {
-      // Float64s 0-2 and one per vCPU, then Int32s: the steps made and one per vCPU.
-      options.clockJump = new SharedArrayBuffer(8 * (3 + nCpus) + 4 * (1 + nCpus));
-      new Float64Array(options.clockJump, 0, 3).set([0, clockMs, Infinity]);
-    }
   }
+  if (!check) options.clockJump = newClockJump(catchUp ? clockMs : 0);
 
   // The guest powered off or reset (worker.js has closed the disks' files and sent the writes it
   // kept in memory, `kept`): the workers go, the network waits for the next machine (a Wisp
@@ -1550,7 +1657,7 @@ async function main() {
     }
     snapshot = null;
     clockMs = 0;
-    delete options.clockJump;
+    if (!check) options.clockJump = newClockJump(0);
     Object.assign(options, { memory, resume: null, timeOrigin: performance.timeOrigin + performance.now() });
     cpus = freshCpus();
     uartAt = 0;
@@ -1562,7 +1669,10 @@ async function main() {
     status(`${boots - 1 === 1 ? 'restarted' : `restarted (${boots - 1} times)`} · ${starting()}`);
     spawn(0);
   };
+  // (Named again once it's resumed while hidden: a page that fails to resume it boots next time.)
+  if (autoResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
   spawn(0);
+  followVisibility();
 }
 
 // The page's web app manifest, for this page's URL: installed (Install app, Add to Home Screen) it

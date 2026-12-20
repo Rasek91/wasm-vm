@@ -930,7 +930,11 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
   page falls back to `offscreen`, without OffscreenCanvas to `main`. `window.vmDisplay.capture()`
   reads the canvas back (a Promise of an ImageData, for tests). A full-screen 2560x1600 update
   reaches the canvas at the browser's refresh rate (60 frames/s) as long as the guest draws that
-  fast.
+  fast. Only what really changed counts: the engine compares the pixels a transfer brings with
+  the ones it had, so a guest that flushes its whole screen for a blinking cursor (Linux's fbcon
+  does) costs the page the cursor's pixels. While the guest changes nothing, nothing runs on the
+  page's side (no animation frames: the page waits for the engine to wake it). The demo images'
+  console cursor doesn't blink, so an idle guest doesn't redraw at all.
 - The guest's hardware cursor (a KMS client's cursor plane) is drawn above the canvas, where the
   guest puts it.
 - A resize while the guest shows something (`#display=auto` and the window, or
@@ -1083,6 +1087,20 @@ and `?ram` default to the snapshot's, and the engine says what doesn't match. Af
 - In check mode (`?check=1`) the clock follows the instructions, as always there: it doesn't catch
   up, so a resumed run and its replays stay the same.
 
+A hidden page (another tab in front, a minimized window, a phone's home screen) pauses its vCPUs,
+so an idle or busy guest costs no CPU there, and they go on when it's shown again. Back in sight
+the guest's clock goes on from where it paused and then catches up with the time it was hidden
+the way a resumed snapshot's does: in steps of at most 30 s while the guest is idle, the rest in
+one step after 10 s, as if the guest had slept. So `date` is right again and the timers that came
+due fire, without systemd's watchdogs or the kernel's hung-task check seeing one long stall
+(`?catchup=0` doesn't change this; it is about snapshots). `?background=run` keeps the vCPUs
+running while hidden (a build or a server that should go on). Phones (and Chrome under memory
+pressure) discard background tabs and load them again when they're shown: so a page that stays
+hidden for 5 s takes an automatic snapshot (if it can: a disk in OPFS, no 3D renderer, not check
+mode). A page loaded again in that tab before its vCPUs ran again resumes it instead of booting
+(its clock catches up as any resume's does) and the status line says so. The snapshot is deleted once the vCPUs go on, since the disk moves on from it then: an older state is
+never resumed over newer disk writes. The Snapshots list marks it "automatic" while it's there.
+
 Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
 snapshot taken in check mode (and only those; a normal page resumes only normal ones). The
 snapshot is taken once the host owes the guest no disk or shared directory replies, after
@@ -1219,6 +1237,7 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   from it
 - `?catchup=0`: resuming, the guest's clock continues from the snapshot's time instead of catching
   up with the time the snapshot sat (above; check mode never catches up)
+- `?background=run`: the vCPUs keep running while the page is hidden (by default they pause, above)
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
