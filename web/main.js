@@ -20,6 +20,9 @@
 //                    at most a quarter of it, device.js, except in check mode)
 //   ?cache=<MiB>     the disks' chunk cache in memory (default 16 to 256, by the device's memory:
 //                    device.js); window.vmDevice: { gb, ram, cache } as the page chose them
+//   ?prefetch=0      no prefetch of the image's boot set (its boot-chunks.json: the chunks the boot
+//                    reads, fetched 8 at a time once the kernel and initrd are in; never in check
+//                    mode); window.vmBootChunks() gives what this run read so far, as that file has it
 //   ?smp=<n>         vCPUs, 1 to 8 (default: the host's cores, at most 4, 2 on a phone; 1 in check
 //                    mode and for ?bare=), each on a worker of its own
 //   ?mem=32|64       the engine build (default 32)
@@ -251,6 +254,8 @@ let ramMiB = Number(params.get('ram') ?? DEFAULT_RAM_MIB);
 let nCpus = Number(params.get('smp') ?? (check ? 1 : defaultCpus()));
 const seed = params.has('seed') ? Number(params.get('seed')) : check ? 0 : null;
 const overlay = params.has('overlay') ? params.get('overlay') !== '0' : !check;
+// The boot set's prefetch (worker.js warmBoot): only timing, but check mode stays as it was.
+const prefetch = params.get('prefetch') !== '0' && !check;
 const rtc = !params.has('rtc') ? (check ? CHECK_RTC : null) : params.get('rtc') === 'now' ? null : Number(params.get('rtc'));
 let resume = params.get('resume');
 // A page hidden long enough to take an automatic snapshot that is loaded again in the same tab
@@ -1055,7 +1060,7 @@ async function main() {
   if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576, kept: [],
+    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
@@ -1125,6 +1130,14 @@ async function main() {
       warnings, inputs: check ? { logged: inputLog.length, ...inputs } : null, replay: replayState() };
     window.vmReplay = replayState();
   };
+
+  // The chunks of the disk the guest read so far, in order: boot-chunks.json's text (build/site.sh
+  // records it at the prompt), or 'null' without a disk.
+  const bootChunks = [];
+  window.vmBootChunks = () => new Promise((resolve) => {
+    bootChunks.push(resolve);
+    workers[0].postMessage({ type: 'boot-chunks' });
+  });
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
   const snapshots = { busy: false, paused: null, done: null };
@@ -1488,6 +1501,9 @@ async function main() {
         break;
       case 'snapshot-failed':
         snapshots.done?.reject(new Error(data.message));
+        break;
+      case 'boot-chunks':
+        for (const resolve of bootChunks.splice(0)) resolve(JSON.stringify(data.set));
         break;
       case 'ready':
         readies++;

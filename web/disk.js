@@ -27,11 +27,22 @@
 // its fetches brought even if they were evicted meanwhile, so a cache smaller than what's in
 // flight costs fetches, never progress. The direct loader runs its load again until every chunk
 // it read is here, so the cache keeps everything while it runs (`hold`).
+//
+// The boot set: the disk notes the image's chunks the guest reads (and the ones its writes need),
+// each the first time, in that order (`touched`, up to RECORD_MAX), which `bootSet` gives as the
+// image's boot-chunks.json: { chunks: [[index, hash], ...] } (the site build records it from a boot
+// to the prompt: build/site.sh). `warm(list)` fetches such a list's chunks ahead of the guest,
+// WARM_PARALLEL at a time, through `chunk` like any read (so the guest's read of one on its way
+// waits for that fetch, and one that arrived is in the cache), at most half the cache's bytes; an
+// entry whose hash isn't the chunk's now (a list of an older image) is skipped, so a stale list
+// costs at most its own download and a missing one nothing.
 
 import { fetchRetry } from './retry.js';
 
 const SECTOR = 512;
 const DEFAULT_CACHE_BYTES = 64 << 20;
+const RECORD_MAX = 8192; // the chunks `touched` notes, at most (1 GiB of 128 KiB chunks)
+const WARM_PARALLEL = 8; // `warm`'s fetches at a time
 
 // The overlay: the disk's written chunks in a store of two files, 'index' and 'data'. The data file
 // holds chunk-sized slots (slot k at k * chunkSize); the index is a 64-byte header and then, for
@@ -607,6 +618,60 @@ export class Disk {
     this.zero = new Uint8Array(chunkSize);
     this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0, flushes: 0,
       retries: 0, evictions: 0 };
+    this.seen = new Uint8Array(chunks.length); // the image's chunks the guest needed (1), in `touched`
+    this.touched = [];
+    this.warming = null; // `warm`'s counters, once it started
+  }
+
+  // Notes the image's chunks first...last that the guest needs (`skip(i)`: not those), the first
+  // time each (the boot set).
+  touch(first, last, skip = () => false) {
+    for (let i = first; i <= last && this.touched.length < RECORD_MAX; i++) {
+      if (this.seen[i] || this.chunks[i] === null || this.overlay.has(i) || skip(i)) continue;
+      this.seen[i] = 1;
+      this.touched.push(i);
+    }
+  }
+
+  // The chunks the guest needed so far, in order, as boot-chunks.json has them.
+  bootSet() {
+    return { chunks: this.touched.map((i) => [i, this.chunks[i]]) };
+  }
+
+  // Fetches the chunks of `list` (boot-chunks.json's `chunks`: [index, hash] each) that aren't here,
+  // WARM_PARALLEL at a time, in order, up to half the cache's bytes; resolves when they're in (a
+  // failed one is the guest's read's business). Its counters: `warming`.
+  async warm(list) {
+    const w = (this.warming = { listed: list.length, stale: 0, here: 0, fetched: 0, failed: 0, ms: 0, done: false });
+    const t0 = performance.now();
+    const todo = [];
+    for (const entry of list) {
+      const [i, hash] = Array.isArray(entry) ? entry : [];
+      if (!(Number.isInteger(i) && i >= 0 && i < this.chunks.length && this.chunks[i] === hash && hash !== null)) w.stale++;
+      else if (this.here(i) || this.fetching.has(i)) w.here++;
+      else todo.push(i);
+    }
+    const most = this.cacheBytes / 2;
+    let next = 0;
+    const lane = async () => {
+      while (next < todo.length && w.fetched * this.chunkSize < most) {
+        const i = todo[next++];
+        if (this.here(i) || this.fetching.has(i)) {
+          w.here++;
+          continue;
+        }
+        try {
+          await this.chunk(i);
+          w.fetched++;
+        } catch {
+          w.failed++;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: WARM_PARALLEL }, lane));
+    w.ms = performance.now() - t0;
+    w.done = true;
+    return w;
   }
 
   get sectors() {
@@ -703,6 +768,7 @@ export class Disk {
     if (len === 0) return true;
     if (pos < 0 || pos + len > this.size) return false;
     const { first, last } = this.span(pos, len);
+    this.touch(first, last);
     let all = true;
     for (let i = first; i <= last; i++) {
       if (this.here(i)) continue;
@@ -746,6 +812,7 @@ export class Disk {
     this.counters.readBytes += total;
     if (total === 0) return null;
     const { first, last } = this.span(pos, total);
+    this.touch(first, last);
     let some = false;
     for (let i = first; i <= last && !some; i++) some = !this.here(i);
     if (!some) {
@@ -792,6 +859,7 @@ export class Disk {
     if (total === 0) return null;
     const { first, last } = this.span(pos, total);
     const skip = (i) => this.covered(i, pos, total);
+    this.touch(first, last, skip);
     let some = false;
     for (let i = first; i <= last && !some; i++) some = !this.overlay.has(i) && !skip(i) && !this.peek(i);
     if (!some) {
@@ -883,7 +951,8 @@ export class Disk {
   }
 
   stats() {
-    return { ...this.counters, cachedBytes: this.cached, cacheBytes: this.cacheBytes, overlay: this.overlay.stats(), fetching: this.fetching.size };
+    return { ...this.counters, cachedBytes: this.cached, cacheBytes: this.cacheBytes, overlay: this.overlay.stats(), fetching: this.fetching.size,
+      touched: this.touched.length, warm: this.warming && { ...this.warming } };
   }
 }
 
@@ -911,6 +980,11 @@ export class DiskHost {
   constructor(vm, disk, memory, ramAddress, { ordered = false } = {}) {
     Object.assign(this, { vm, disk, memory, ramAddress, ordered });
     this.inFlight = 0;
+    // How long the guest has had a request waiting for the disk (at least one in flight), in all,
+    // and how many times it began to wait.
+    this.waitMs = 0;
+    this.waits = 0;
+    this.since = 0;
     this.error = null;
     this.waiters = [];
     this.batches = Promise.resolve(); // ordered: the batches, one after the other
@@ -969,15 +1043,26 @@ export class DiskHost {
       return this.fail(r.id, e);
     }
     if (!pending) return this.vm.completeDisk(this.index, r.id, S_OK);
-    this.inFlight++;
+    this.more(1);
     pending.then(() => this.done(r.id, S_OK), (e) => this.done(r.id, S_IOERR, e));
+  }
+
+  // `n` more requests in flight.
+  more(n) {
+    if (this.inFlight === 0 && n > 0) {
+      this.since = performance.now();
+      this.waits++;
+    }
+    this.inFlight += n;
   }
 
   done(id, status, error) {
     this.inFlight--;
     if (error) this.fail(id, error);
     else this.vm.completeDisk(this.index, id, status);
-    if (!this.busy) for (const w of this.waiters.splice(0)) w();
+    if (this.busy) return;
+    this.waitMs += performance.now() - this.since;
+    for (const w of this.waiters.splice(0)) w();
   }
 
   // Ordered: fetches what the batch needs, then carries its requests out and completes them in
@@ -985,7 +1070,13 @@ export class DiskHost {
   runBatch(batch) {
     const fetches = batch.flatMap((r) => (r.kind === T_FLUSH ? [] : this.disk.prefetch(r.pos, r.len, r.kind !== T_IN)));
     const first = this.inFlight === 0 && fetches.length === 0;
-    this.inFlight += batch.length;
+    if (first) {
+      // Every chunk here: it completes at once, no wait.
+      this.since = performance.now();
+      this.inFlight += batch.length;
+    } else {
+      this.more(batch.length);
+    }
     if (first) {
       const p = this.execFrom(batch, 0);
       if (p) this.batches = p;
@@ -1023,6 +1114,7 @@ export class DiskHost {
   }
 
   stats() {
-    return { ...this.disk.stats(), inFlight: this.inFlight, error: this.error };
+    const waitMs = this.waitMs + (this.busy ? performance.now() - this.since : 0);
+    return { ...this.disk.stats(), inFlight: this.inFlight, waitMs, waits: this.waits, error: this.error };
   }
 }
