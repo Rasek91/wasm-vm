@@ -139,6 +139,9 @@ onmessage = ({ data }) => {
       for (const d of disks) d.disk.flush();
       share?.flush();
       return;
+    case 'boot-chunks':
+      postMessage({ type: 'boot-chunks', set: disks[0]?.disk.bootSet() ?? null });
+      return;
   }
   if (data.type === 'input' || data.type?.startsWith('net-') || data.type?.startsWith('display-')) {
     if (inputs) inputs.add(data);
@@ -261,6 +264,21 @@ async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
     fetches: s.fetches, fetchedBytes: s.fetchedBytes });
 }
 
+// Fetches the chunks of the image's boot set (`boot-chunks.json` next to vm.json, recorded by the
+// site build from a boot to the prompt: disk.js `warm`) ahead of the guest's reads. Without one, or
+// with a broken one, nothing happens: the guest reads as it would anyway.
+async function warmBoot(disk, base) {
+  let list;
+  try {
+    const response = await fetch(`${base}boot-chunks.json`);
+    if (!response.ok) return;
+    list = (await response.json())?.chunks;
+  } catch {
+    return;
+  }
+  if (Array.isArray(list)) await disk.warm(list);
+}
+
 // The disk's overlay: in OPFS unless `persist` is false or that fails (then in memory, with a
 // warning that the page shows for good: `memoryOnly`). `kept`: the files of its overlay in memory
 // before the machine restarted (release), which it goes on with.
@@ -328,7 +346,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null, kept = [] }) {
+  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null, kept = [], prefetch = false }) {
   thisCpu = cpu;
   if (clockJump) {
     clockShared = { f: new Float64Array(clockJump, 0, 3 + nCpus), steps: new Int32Array(clockJump, 8 * (3 + nCpus), 1 + nCpus), nCpus };
@@ -387,6 +405,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       }
       vm.boot(append, rngSeed, fetchCa);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
+      // The kernel and initrd are in: the chunks the boot will read, ahead of it.
+      if (prefetch && image?.base && disks.length > 0 && !disks[0].disk.load) warmBoot(disks[0].disk, image.base);
     } else if (image?.boot === 'disk') {
       await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed, fetchCa });
     } else {

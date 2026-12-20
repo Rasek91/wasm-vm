@@ -1,8 +1,8 @@
 name: pages
 
 # The static site: build/site.sh builds the page, both engines, its service worker, the Alpine
-# demo image, the desktop demo (desktop/) and the static OCI registry (registry/, the demo OCI
-# image) into zig-out/site, `zig build e2e` boots it in headless Chrome (every scenario: from a
+# demo image, the desktop demo (desktop/), their boot sets (boot-chunks.json, from a boot of each
+# in headless Chrome) and the static OCI registry (registry/, the demo OCI image) into zig-out/site, `zig build e2e` boots it in headless Chrome (every scenario: from a
 # plain static server through the service worker, engine32, also with #oci= from its registry and
 # the desktop demo's boot, apk and display, and from `wasm-vm serve`, engine64 with 2 vCPUs), and
 # the site is
@@ -53,9 +53,11 @@ jobs:
             ~/.cache/wasm-vm/desktop/release
             ~/.cache/wasm-vm/desktop/apk
           key: demo-${{ hashFiles('build/demo-image.sh') }}
+      # (It records each demo's boot set, boot-chunks.json, from a boot in the runner's Chrome.)
       - run: build/site.sh zig-out/site
         env:
           OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          CHROME_FLAGS: --no-sandbox
       # The runner's Chrome; it has no sandbox to use there.
       # The desktop demo: without a GPU here, so 2D (its 3D is tested by hand: README.md, the demo).
       - name: e2e from a static server (the service worker), engine32, also #oci= from its registry and the desktop demo

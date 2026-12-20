@@ -27,7 +27,13 @@
 //! A failure exits 1, after the guest's output, the page's status line and the servers' and the
 //! browser's logs.
 //!
+//! `--record <file>` runs no scenario: it boots the page without a network (with `#display=1`
+//! too for `--record-display`) and writes the image's boot set at the shell prompt to <file>
+//! (`window.vmBootChunks()`: the chunks the boot read, in order, as the page's prefetch wants
+//! its boot-chunks.json; build/site.sh records the demos' with it).
+//!
 //!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--only <list>]
+//!       [--record <file> [--record-display]]
 //!       [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
 //!       [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
@@ -52,7 +58,8 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only boot,apk,overlay,reboot,snapshot,share,display] [--mem 32|64] [--smp <n>]
+    \\           [--only boot,apk,overlay,reboot,snapshot,share,display] [--record <file> [--record-display]]
+    \\           [--mem 32|64] [--smp <n>]
     \\           [--chrome <file>] [--timeout <s>] [--keep]
     \\           [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
     \\
@@ -68,6 +75,8 @@ const Options = struct {
     oci: ?[]const u8 = null,
     only: std.EnumSet(Scenario) = .initFull(),
     only_given: bool = false,
+    record: ?[]const u8 = null,
+    record_display: bool = false,
     mem: []const u8 = "32",
     smp: u8 = 1,
     chrome: ?[]const u8 = null,
@@ -87,6 +96,10 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.keep = true;
             continue;
         }
+        if (std.mem.eql(u8, flag, "--record-display")) {
+            o.record_display = true;
+            continue;
+        }
         i += 1;
         if (i == args.len) return error.InvalidArgs;
         const value = args[i];
@@ -100,6 +113,8 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.url = value;
         } else if (std.mem.eql(u8, flag, "--oci")) {
             o.oci = value;
+        } else if (std.mem.eql(u8, flag, "--record")) {
+            o.record = value;
         } else if (std.mem.eql(u8, flag, "--only")) {
             o.only = .initEmpty();
             o.only_given = true;
@@ -127,6 +142,12 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     if (o.wasm_vm.len == 0) return error.InvalidArgs;
     // An OCI image has its own checks, and no network.
     if (o.oci != null and o.only_given) return error.InvalidArgs;
+    // A recording runs no scenario (and needs no network).
+    if (o.record != null) {
+        if (o.oci != null or o.only_given) return error.InvalidArgs;
+        o.only = .initEmpty();
+    }
+    if (o.record_display and o.record == null) return error.InvalidArgs;
     return o;
 }
 
@@ -317,6 +338,8 @@ fn e2e(run: *Run) !void {
     defer page.stop_reason.deinit(gpa);
     if (run.options.oci != null) {
         try ociBoot(&page, arena);
+    } else if (run.options.record) |file| {
+        try record(&page, arena, file);
     } else {
         // Every scenario asked for, even after one failed (on a fresh page then).
         var failed: usize = 0;
@@ -354,7 +377,7 @@ fn e2e(run: *Run) !void {
 
 /// What a page was opened for: the network (#wisp=), a shared directory, a display, a resumed
 /// snapshot, an OCI image.
-const Kind = enum { net, share, display, resumed, oci };
+const Kind = enum { net, share, display, resumed, oci, plain };
 
 /// A command for the guest's shell and what its output must (and must not) have.
 const Check = struct {
@@ -400,6 +423,7 @@ const Page = struct {
             .share => try std.fmt.allocPrint(arena, "#share=opfs:{s}", .{run.share_dir}),
             .display => "#display=1",
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
+            .plain => "",
         };
         return std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}{s}{s}", .{ run.page_url, sep, run.options.mem, run.options.smp, extra, hash });
     }
@@ -462,6 +486,14 @@ const Page = struct {
             p.status_text,
             if (p.service_worker) " by the service worker" else " by the server's headers",
         });
+        // How long the guest waited for the disk, and what the boot set's prefetch did.
+        var arena_state: std.heap.ArenaAllocator = .init(p.run.gpa);
+        defer arena_state.deinit();
+        const disk = p.cdp.evaluate(arena_state.allocator(), p.session,
+            \\(() => { const d = window.vmLive?.disk; return d ? `the guest waited ${(d.waitMs / 1000).toFixed(2)} s for the disk (${d.waits} times), ` +
+            \\  `${d.fetches} chunks fetched, ${d.touched} read; prefetch: ${d.warm ? JSON.stringify({ ...d.warm, ms: Math.round(d.warm.ms) }) : 'none'}` : 'no disk'; })()
+        ) catch "?";
+        p.run.log("disk: {s}", .{disk});
     }
 
     /// Polls the page until the guest's output after `from` shows a shell prompt (or, for
@@ -658,6 +690,24 @@ fn ociBoot(p: *Page, arena: std.mem.Allocator) !void {
     p.run.log("oci: {s}", .{pulled});
     _ = try p.check(arena, .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" } });
     _ = try p.check(arena, .{ .command = "cat /etc/os-release", .expect = &.{"NAME="} });
+}
+
+/// `--record`: the boot set at the prompt (the page's default devices, no network), to `file`.
+fn record(p: *Page, arena: std.mem.Allocator, file: []const u8) !void {
+    const run = p.run;
+    try p.open(arena, if (run.options.record_display) .display else .plain);
+    const set = try p.evaluate(arena, "window.vmBootChunks()");
+    const Set = struct { chunks: []const struct { u32, []const u8 } };
+    const parsed = std.json.parseFromSliceLeaky(Set, arena, set, .{}) catch {
+        run.log("FAIL: the page's boot set isn't one: {s}", .{set[0..@min(set.len, 200)]});
+        return error.BadAnswer;
+    };
+    if (parsed.chunks.len == 0) {
+        run.log("FAIL: the boot read no chunk of the disk", .{});
+        return error.BadAnswer;
+    }
+    try Io.Dir.cwd().writeFile(run.io, .{ .sub_path = file, .data = try std.fmt.allocPrint(arena, "{s}\n", .{set}) });
+    run.log("recorded the boot set: {d} chunks, to {s}", .{ parsed.chunks.len, file });
 }
 
 fn boot(p: *Page, arena: std.mem.Allocator) !void {
@@ -1181,6 +1231,11 @@ test parseArgs {
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--only", "boot,nope" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--only", "" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--oci", "a", "--only", "boot" }));
+    const rec = try parseArgs(&.{ "--wasm-vm", "w", "--record", "f.json", "--record-display" });
+    try std.testing.expectEqualStrings("f.json", rec.record.?);
+    try std.testing.expect(rec.record_display and rec.only.count() == 0);
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record", "f", "--only", "boot" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record-display" }));
 }
 
 test usKey {

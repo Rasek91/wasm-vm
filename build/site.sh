@@ -13,6 +13,16 @@
 #   bare/                  the bare test programs (?bare=bare/hello.elf)
 #   registry/              a static OCI registry with the demo OCI image (build/demo-oci.sh, its
 #                          layout in zig-out/oci/alpine): #oci=<the site's URL>registry/alpine:3.24
+#   image/boot-chunks.json, desktop/boot-chunks.json   each demo's boot set: the disk chunks its
+#                          boot reads up to the shell prompt, in order, which the page fetches 8 at
+#                          a time once the kernel and initrd are in (web/disk.js `warm`). Recorded
+#                          from a boot of the image just built, in headless Chrome (`zig build e2e
+#                          -- --record`: the demo with the page's defaults, the desktop with
+#                          #display=1), so the list follows the image. Without Chrome (or with
+#                          RECORD_BOOT=0) there is none, and the page reads the disk as the guest
+#                          asks; a list of an older image only costs its own download (an entry
+#                          whose chunk changed is skipped). More flags for that e2e (e.g. its
+#                          ports) in RECORD_FLAGS.
 # and checks GitHub Pages' limits: every file under 100 MB, the whole site under 1 GB.
 #   build/site.sh [out dir (default zig-out/site)] [work dir (default: build/demo-image.sh's)]
 # (the desktop's work dir: <work dir>-desktop, by default build/demo-image.sh's for DEMO=desktop)
@@ -32,6 +42,24 @@ build/demo-image.sh "$OUT/image" ${2:+"$2"}
 DEMO=desktop build/demo-image.sh "$OUT/desktop" ${2:+"$2-desktop"}
 build/demo-oci.sh zig-out/oci/alpine ${2:+"$2"}
 build/static-registry.sh zig-out/oci/alpine alpine "$OUT/registry"
+
+# The boot sets, if there is a browser to boot the demos in (as `zig build e2e` finds one).
+browser=${CHROME:-}
+for name in google-chrome google-chrome-stable chromium chromium-browser chrome; do
+  [ -n "$browser" ] && break
+  browser=$(command -v "$name" || true)
+done
+if [ "${RECORD_BOOT:-1}" = 0 ]; then
+  echo "boot sets: not recorded (RECORD_BOOT=0)"
+elif [ -z "$browser" ]; then
+  echo "boot sets: not recorded, no Chrome or Chromium (\$CHROME): the page reads the disks as the guest asks" >&2
+else
+  for d in image desktop; do
+    # shellcheck disable=SC2086
+    zig build e2e ${ZIG_BUILD_FLAGS:-} -De2e-root="$OUT" -De2e-image="$OUT/$d" -- --record "$OUT/$d/boot-chunks.json" \
+      $([ "$d" = desktop ] && echo --record-display) ${RECORD_FLAGS:-}
+  done
+fi
 
 max_file=$((100 * 1000 * 1000))
 max_site=$((1000 * 1000 * 1000))

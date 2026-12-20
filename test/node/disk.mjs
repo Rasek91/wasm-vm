@@ -8,7 +8,9 @@
 // slots reused, slots moved with the snapshots' indexes, the guest writing and a snapshot taken
 // meanwhile, a crash at every write it makes, 10 snapshot/resume/delete cycles of 50 MB. The chunk
 // cache: within its bound, the chunk used longest ago evicted first, requests bigger than it, the
-// direct loader's hold, and the RAM and cache device.js scales to the device.
+// direct loader's hold, and the RAM and cache device.js scales to the device. The boot set: the
+// chunks the guest needs noted in order, `warm` fetching a list of them ahead (a stale entry
+// skipped, at most half the cache), the guest's reads then served from it, and the guest's wait.
 // Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
@@ -932,6 +934,94 @@ Object.assign(tests, {
     assert.equal(dest[3 * CHUNK], 4);
     d.hold(false);
     assert.ok(d.cached <= CHUNK);
+  },
+
+  async 'the boot set: the image chunks the guest needs, each once, in order (not zeros, written ones, covered writes)'() {
+    const d = disk(new MemoryStore());
+    await read(d, 3 * CHUNK, 10);
+    await read(d, 0, 2 * CHUNK); // 0 and 1
+    await read(d, 3 * CHUNK + 100, 10); // 3 again
+    await read(d, 5 * CHUNK, 10); // the zero chunk
+    await write(d, 6 * CHUNK, new Uint8Array(CHUNK)); // covers 6: not needed
+    await write(d, 7 * CHUNK, new Uint8Array(10)); // 7 needed for the rest of it
+    await read(d, 6 * CHUNK, 2 * CHUNK); // in the overlay now
+    const dest = new Uint8Array(10);
+    d.readNow(2 * CHUNK, 10, dest);
+    await d.settle();
+    assert.deepEqual(d.bootSet(), { chunks: [[3, 'c3'], [0, 'c0'], [1, 'c1'], [7, 'c7'], [2, 'c2']] });
+    assert.equal(d.stats().touched, 5);
+  },
+
+  async 'warm: the list fetched ahead, at most 8 at a time, stale entries skipped, the reads then fetch nothing'() {
+    const d = disk(new MemoryStore());
+    fetches = 0;
+    let inFlight = 0;
+    let most = 0;
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      most = Math.max(most, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inFlight--;
+      return real(url);
+    };
+    try {
+      await read(d, 4 * CHUNK, 1);
+      fetches = 0;
+      // 4 is here, 5 is zero (stale: no hash), 2's hash is another one's, 9 isn't a chunk.
+      const w = await d.warm([[0, 'c0'], [1, 'c1'], [2, 'cX'], [3, 'c3'], [4, 'c4'], [5, null], [6, 'c6'], [7, 'c7'], [9, 'c9'], 'x']);
+      assert.deepEqual({ ...w, ms: 0 }, { listed: 10, stale: 4, here: 1, fetched: 5, failed: 0, ms: 0, done: true });
+      assert.equal(fetches, 5);
+      assert.ok(most <= 8);
+      fetches = 0;
+      assert.equal((await read(d, 0, 2 * CHUNK))[CHUNK], 2);
+      await read(d, 6 * CHUNK, 2 * CHUNK);
+      assert.equal(fetches, 0);
+      await read(d, 2 * CHUNK, 1); // the stale entry's chunk: fetched by the read
+      assert.equal(fetches, 1);
+    } finally {
+      globalThis.fetch = real;
+    }
+  },
+
+  async 'warm: a read of a chunk on its way waits for that fetch; at most half the cache; a 404 is skipped'() {
+    const d = new Disk(spec(), { verify: false, cacheBytes: 4 * CHUNK });
+    fetches = 0;
+    delay = () => 5;
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url) => (/c1$/.test(url) ? { ok: false, status: 404, statusText: 'Not Found' } : real(url));
+    try {
+      const warming = d.warm([[0, 'c0'], [1, 'c1'], [2, 'c2'], [3, 'c3'], [4, 'c4'], [6, 'c6'], [7, 'c7']]);
+      assert.equal((await read(d, 0, 1))[0], 1);
+      const w = await warming;
+      // Half of 4 chunks: it stops after 2 fetched (the 404 doesn't count, 8 lanes overshoot by
+      // what was already on its way).
+      assert.equal(w.failed, 1);
+      assert.ok(w.fetched >= 2 && w.fetched + w.failed + w.here <= 7, JSON.stringify(w));
+      assert.equal(d.stats().warm.done, true);
+    } finally {
+      globalThis.fetch = real;
+      delay = () => 0;
+    }
+  },
+
+  async 'the guest\'s disk wait: the time a request was in flight, not counting reads served at once'() {
+    const engine = new FakeEngine();
+    const d = disk(new MemoryStore());
+    const host = new DiskHost(engine, d, engine.memory, RAM);
+    delay = () => 20;
+    try {
+      engine.submit(0, 0, 512, 0);
+      engine.submit(0, CHUNK, 512, 0x1000);
+      host.poll();
+      await host.idle();
+      engine.submit(0, 0, 512, 0); // here: no wait
+      host.poll();
+    } finally {
+      delay = () => 0;
+    }
+    const s = host.stats();
+    assert.equal(s.waits, 1);
+    assert.ok(s.waitMs >= 15 && s.waitMs < 1000, String(s.waitMs));
   },
 
   async 'RAM and chunk cache scaled to the device'() {

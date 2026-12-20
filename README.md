@@ -47,7 +47,10 @@ It downloads Alpine Linux for aarch64 from the Alpine mirror (build/demo-image.s
 it (`desktop/`, below: `DEMO=desktop build/demo-image.sh`, kept in `~/.cache/wasm-vm/desktop`),
 builds the demo OCI image (build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64
 image, `alpine:3.24`, as an OCI image layout in zig-out/oci/alpine) and puts it into the site's
-static OCI registry, `registry/` (build/static-registry.sh, below), and checks GitHub Pages'
+static OCI registry, `registry/` (build/static-registry.sh, below), records each demo's boot set
+(`image/boot-chunks.json`, `desktop/boot-chunks.json`: the disk chunks its boot reads up to the
+shell prompt, in order, from a boot of the image just built in headless Chrome, `zig build e2e --
+--record`; skipped without Chrome or with `RECORD_BOOT=0`), and checks GitHub Pages'
 limits: every file under 100 MB and the site under 1 GB (it is about 253 MB, 3900 files: the demo
 64 MB, the desktop demo 178 MB). The demo images are reproducible: the same APKINDEX (the
 branch's packages at the time) gives the same image, byte for byte, on any machine (times are
@@ -165,7 +168,11 @@ the engine, the kernel (8.6 MB: linux-virt's Image compressed with zstd, instead
 of its zboot file's gzip), the initrd, and the disk chunks the boot reads (about 6 MB). The status
 line shows each download with how much of how much has arrived and a bar behind it
 ("downloading kernel: 3.4 of 8.6 MB (39%)"), then the disk's "N MB fetched" while it boots; a visit
-within 10 minutes takes them from the browser's cache, a later one only checks them.
+within 10 minutes takes them from the browser's cache, a later one only checks them. Once the kernel
+and initrd are in, the page fetches the chunks the boot will read (the image's `boot-chunks.json`,
+recorded by the site build from a boot to the prompt) 8 at a time, ahead of the guest, so the boot
+hardly waits for the disk; a list from an older image skips the chunks that changed, and an image
+without one boots as before.
 
 The desktop demo (`?image=desktop/`, opt-in: the default stays the small one) adds a graphical
 session and 3D to it, for the display below: Alpine Linux v3.25 with Weston, Mesa with its virgl
@@ -1189,6 +1196,9 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:
   `navigator.deviceMemory`, an iPhone or iPad counting as 2 GB and a phone as 4 GB at most, so
   512 MiB there for the desktop demo; not in check mode)
+- `?prefetch=0`: no prefetch of the image's boot set (`boot-chunks.json`; never in check mode, which
+  stays exact); `window.vmBootChunks()` gives the chunks this run read so far, as that file has
+  them, and `window.vmLive.disk.waitMs` how long the guest waited for the disk
 - `?cache=<MiB>`: the disk chunks kept in memory (default 32 MiB per GB of the device's memory, 16
   to 256 MiB; the one used longest ago goes first, a chunk fetched again mostly comes from the HTTP
   cache, and the guest's writes are never evicted)
