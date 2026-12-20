@@ -375,9 +375,8 @@ server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`), then try
   wget -qO- https://example.com     curl -I https://alpinelinux.org     apk update
 
 EOT
-# Networking: virtio_net at boot, eth0 on DHCP (busybox udhcpc through ifupdown-ng). hwdrivers
-# loads the modules of the devices there are (#display=: virtio-gpu, virtio-input, evdev).
-echo virtio_net > "$R/etc/modules"
+# Networking: eth0 on DHCP (busybox udhcpc through ifupdown-ng), when the machine has a network
+# card (#wisp=, #net=): without one, networking brings up lo alone (no failing eth0).
 cat > "$R/etc/network/interfaces" <<'EOT'
 auto lo
 iface lo inet loopback
@@ -385,7 +384,43 @@ iface lo inet loopback
 auto eth0
 iface eth0 inet dhcp
 EOT
-for s in sysinit:devfs sysinit:dmesg sysinit:hwdrivers boot:modules boot:hostname boot:bootmisc boot:syslog boot:networking; do
+printf '%s\n' '# eth0 only when the machine has it (the page'"'"'s network card: #wisp=, #net=).' \
+  '[ -e /sys/class/net/eth0 ] || cfgfile=/etc/network/interfaces.lo' > "$R/etc/conf.d/networking"
+printf 'auto lo\niface lo inet loopback\n' > "$R/etc/network/interfaces.lo"
+# A lean boot: every OpenRC service costs the emulated CPU a few tenths of a second, so the
+# runlevels have only what the VM needs. wasmvm-boot does in one service what devfs's neighbours
+# did in several: /sys (sysfs mounted debugfs, tracefs, pstore, bpf and more too), the console's log
+# level (dmesg), the login records (bootmisc) and the drivers of the devices there are, as hwdrivers
+# loads them (virtio_net with a network card; #display=: virtio-gpu, fbcon, virtio-input, evdev;
+# 9p with a shared folder), without hwdrivers' busybox mdev (devtmpfs has the device nodes). Left
+# out: modules (/etc/modules), bootmisc's /tmp cleaning and hwclock (the kernel set the clock from
+# the RTC already: osclock is the clock). OpenRC's dependency cache (savecache) stays off: a tab
+# closed during the boot leaves it empty on the disk, and the next boot then starts no service.
+cat > "$R/etc/init.d/wasmvm-boot" <<'EOT'
+#!/sbin/openrc-run
+description="wasm-vm's boot: /sys, the console's log level, the login records and the drivers of the devices there are"
+
+depend() {
+	after devfs
+	keyword -docker -lxc -podman -prefix -systemd-nspawn -vserver -wsl
+}
+
+start() {
+	mountinfo -q /sys || mount -n -t sysfs -o noexec,nosuid,nodev sysfs /sys
+	dmesg -n 1
+	: > /run/utmp && chgrp utmp /run/utmp && chmod 0664 /run/utmp
+	[ -e /var/log/wtmp ] || { : > /var/log/wtmp && chgrp utmp /var/log/wtmp && chmod 0664 /var/log/wtmp; }
+	ebegin "Loading hardware drivers"
+	# Twice, as hwdrivers does: the first drivers add devices (virtio-gpu's fb0, the input devices).
+	for i in 1 2; do
+		find /sys/devices -name modalias -type f -print0 2>/dev/null | xargs -0 sort -u | xargs modprobe -b -a 2>/dev/null
+	done
+	[ -e /dev/fb0 ] && ! [ -e /sys/module/fbcon ] && modprobe -b -q fbcon
+	eend 0
+}
+EOT
+chmod 755 "$R/etc/init.d/wasmvm-boot"
+for s in sysinit:devfs sysinit:wasmvm-boot boot:osclock boot:hostname boot:syslog boot:networking; do
   lvl=${s%%:*}; svc=${s#*:}
   mkdir -p "$R/etc/runlevels/$lvl" && ln -sf "/etc/init.d/$svc" "$R/etc/runlevels/$lvl/$svc"
 done
