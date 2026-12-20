@@ -66,6 +66,10 @@ const STEPS_MS = 10_000;
 // Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
 let input = new Uint8Array(0);
 let feed = () => {};
+// vCPU 0's worker: the extra terminals (virtio-console's ports, the guest's hvc0 and hvc1; not in
+// check mode or for a bare program), and per port the input waiting for the guest to take it.
+const CONSOLE_PORTS = 2; // engine/dev/virtio/console.zig n_ports
+let consoles = null;
 // vCPU 0's worker's network, shared directory and display, if the page has them.
 let net = null;
 let share = null;
@@ -144,6 +148,11 @@ onmessage = ({ data }) => {
     case 'boot-chunks':
       postMessage({ type: 'boot-chunks', set: disks[0]?.disk.bootSet() ?? null });
       return;
+    case 'console-input':
+      if (!consoles?.[data.port]) return;
+      consoles[data.port] = joinBytes(consoles[data.port], data.bytes);
+      feedConsoles();
+      return;
   }
   if (data.type === 'input' || data.type?.startsWith('net-') || data.type?.startsWith('display-')) {
     if (inputs) inputs.add(data);
@@ -161,11 +170,31 @@ function deliver(data) {
   } else if (data.type.startsWith('display-')) {
     display?.handle(data);
   } else {
-    const joined = new Uint8Array(input.length + data.bytes.length);
-    joined.set(input);
-    joined.set(data.bytes, input.length);
-    input = joined;
+    input = joinBytes(input, data.bytes);
     feed();
+  }
+}
+
+function joinBytes(a, b) {
+  const joined = new Uint8Array(a.length + b.length);
+  joined.set(a);
+  joined.set(b, a.length);
+  return joined;
+}
+
+// Offers the extra terminals' pending input to the guest (when it arrives and after every slice).
+function feedConsoles() {
+  if (!consoles || !machine) return;
+  for (let p = 0; p < consoles.length; p++) {
+    if (consoles[p].length > 0) consoles[p] = consoles[p].subarray(machine.vm.consoleInput(p, consoles[p]));
+  }
+}
+
+// What the guest wrote to the extra terminals since the last slice, to the page.
+function drainConsoles(vm) {
+  if (!consoles) return;
+  for (let p = 0; p < consoles.length; p++) {
+    for (let bytes; (bytes = vm.consoleTake(p)) !== null;) postMessage({ type: 'console', port: p, bytes }, [bytes.buffer]);
   }
 }
 
@@ -384,6 +413,11 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // The display and its input devices after that.
     if (screen) display = new DisplayHost(vm, screen);
     if (display?.virgl) gpu = display;
+    // The extra terminals after them all (for a Linux guest, not in check mode).
+    if (!check && !bare) {
+      vm.attachConsole();
+      consoles = Array.from({ length: CONSOLE_PORTS }, () => new Uint8Array(0));
+    }
     machine = { vm, memory, imageId, now, check };
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
@@ -425,7 +459,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       new BroadcastChannel((await snapshots()).CHANNEL).onmessage = ({ data }) => data?.type === 'removed' && compactSoon(COMPACT_DELETED_MS);
     }
   }
-  postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices, virgl: display.virgl } });
+  postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
+    consoles: consoles?.length ?? 0 });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
   clock.insns0 = vm.insns();
@@ -478,6 +513,8 @@ function run(vm, clock, now, port, check) {
       stop = vm.run(BUDGET, now());
       drainUart(vm);
       feed();
+      drainConsoles(vm);
+      feedConsoles();
       disk?.poll();
       net?.poll();
       share?.poll();

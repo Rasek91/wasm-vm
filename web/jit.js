@@ -16,10 +16,11 @@ export class Jit {
   constructor(memory, mem) {
     this.memory = memory;
     this.is64 = mem === '64';
-    // wasm64 engines call through a table64, whose sizes are BigInts.
+    // Starts with room for the engine's own functions (its element segment, 65 entries now) and
+    // grows for the regions. wasm64 engines call through a table64, whose sizes are BigInts.
     this.table = this.is64
-      ? new WebAssembly.Table({ element: 'anyfunc', address: 'i64', initial: 64n })
-      : new WebAssembly.Table({ element: 'anyfunc', initial: 64 });
+      ? new WebAssembly.Table({ element: 'anyfunc', address: 'i64', initial: 256n })
+      : new WebAssembly.Table({ element: 'anyfunc', initial: 256 });
     this.base = 0;
     this.modules = 0;
     this.failed = 0;

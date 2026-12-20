@@ -228,6 +228,7 @@
 // is picked up on the next load online: all its files at once, never mixed with the old version's
 // (window.vmOffline for the tests: .state(), .make(), .list(), .remove(name), .seen(), .removeSeen(), .shell()).
 import { Terminal } from './vendor/xterm.mjs';
+import { Terminals, clipboardKeys, fitXterm } from './terms.js';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
@@ -294,22 +295,12 @@ const statusLine = document.getElementById('status');
 // size (CSI 8 ; rows ; cols t), which is how the demo's shell learns it (below).
 // On a phone (a screen under 600 CSS px on its short side) a smaller font: about 46 columns in portrait.
 const phone = Math.min(window.screen.width, window.screen.height) < 600;
-const term = new Terminal({ convertEol: true, windowOptions: { getWinSizeChars: true }, ...(phone ? { fontSize: 13 } : {}) });
+const termOptions = { windowOptions: { getWinSizeChars: true }, ...(phone ? { fontSize: 13 } : {}) };
+const term = new Terminal({ convertEol: true, ...termOptions });
 const termBox = document.getElementById('terminal');
 term.open(termBox);
-// Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes, as in other terminals; Ctrl+C is still
-// ^C. Copying through the clipboard API (or, without it, the copy event xterm.js answers with the
-// selection); pasting is the browser's own paste event (Ctrl+Shift+V is paste as plain text),
-// which xterm.js types in, without a clipboard permission prompt.
-term.attachCustomKeyEventHandler((e) => {
-  if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || (e.code !== 'KeyC' && e.code !== 'KeyV')) return true;
-  if (e.type === 'keydown' && e.code === 'KeyC') {
-    e.preventDefault(); // (not DevTools' inspector)
-    const text = term.getSelection();
-    if (text) navigator.clipboard?.writeText(text).catch(() => document.execCommand('copy')) ?? document.execCommand('copy');
-  }
-  return false;
-});
+// Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes (terms.js clipboardKeys).
+clipboardKeys(term);
 term.focus();
 fitTerminal();
 window.vmTerminal = term; // (for the tests: its cols and rows)
@@ -348,19 +339,7 @@ let keyDisplay = null;
 // terminal for it before each command (build/demo-image.sh, /etc/profile.d/winsize.sh; busybox's
 // `resize` does it once, in any image).
 function fitTerminal() {
-  const cell = term._core?._renderService?.dimensions?.css?.cell;
-  if (!cell?.width || !cell?.height) return;
-  const box = getComputedStyle(termBox);
-  const scrollbar = term.options.scrollback === 0 ? 0 : (term.options.overviewRuler?.width || 14);
-  const cols = Math.max(2, Math.floor((parseFloat(box.width) - scrollbar) / cell.width));
-  const rows = Math.max(1, Math.floor(parseFloat(box.height) / cell.height));
-  if (!(cols > 0 && rows > 0) || (cols === term.cols && rows === term.rows)) return;
-  term.resize(cols, rows);
-  // xterm.js brings its scroll area to the new size only in the next frame, and its scrollToBottom()
-  // scrolls by lines from where the scroll area is: before that it can stop lines above the bottom,
-  // the prompt hidden. So after that frame, to the bottom line itself (scrollToBottom(true)).
-  term.scrollToBottom();
-  requestAnimationFrame(() => requestAnimationFrame(() => term._core.scrollToBottom(true)));
+  fitXterm(term, termBox);
 }
 let fitFrame = 0;
 new ResizeObserver(() => {
@@ -448,7 +427,7 @@ if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
     status(window.vmFullscreen.keyboardLock === 'locked' ? 'fullscreen: Esc and keys like Ctrl-W go to the guest; hold Esc to leave' :
       'fullscreen: Esc leaves it (this browser keeps Esc and Ctrl-W for itself)', false, 5000);
     // Typing goes on where it was (not on a touch screen: the on-screen keyboard would open).
-    if (!matchMedia('(pointer: coarse)').matches) (document.getElementById('display').hidden ? term : document.getElementById('screen')).focus();
+    if (!matchMedia('(pointer: coarse)').matches) (document.getElementById('display').hidden ? activeTerm() : document.getElementById('screen')).focus();
   };
   document.addEventListener('fullscreenchange', fullscreenChanged);
   document.addEventListener('webkitfullscreenchange', fullscreenChanged);
@@ -513,6 +492,11 @@ const applyModifiers = (text) => {
   if (fromRow || !(modifiers.ctrl || modifiers.alt) || text.length === 0 || text.startsWith('\x1b')) return text;
   return modified(text[0], takeModifiers()) + text.slice(1);
 };
+// The extra terminals (terms.js): a tab strip above the terminal while the machine has them; the
+// extra keys type into the terminal shown.
+const terms = new Terminals({ main: term, mainBox: termBox, strip: document.getElementById('tabs'), options: termOptions,
+  typed: applyModifiers });
+const activeTerm = () => terms.active();
 const ARROWS = { up: 'A', down: 'B', right: 'C', left: 'D' };
 async function extraKey(key) {
   if (key === 'ctrl' || key === 'alt') {
@@ -530,7 +514,7 @@ async function extraKey(key) {
       text = prompt('Paste the text to type into the terminal here');
     }
     if (text && toDisplay) toDisplay.typeText(text);
-    else if (text) typeFromRow(() => term.paste(text));
+    else if (text) typeFromRow(() => activeTerm().paste(text));
     return;
   }
   if (toDisplay) {
@@ -542,12 +526,12 @@ async function extraKey(key) {
     // Modified arrows as xterm sends them (CSI 1;<1 + Alt 2 + Ctrl 4> A), plain ones in the cursor
     // key mode the program set (application mode: SS3 A).
     const m = 1 + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
-    const seq = m > 1 ? `\x1b[1;${m}${ARROWS[key]}` : `${term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b['}${ARROWS[key]}`;
-    typeFromRow(() => term.input(seq));
+    const seq = m > 1 ? `\x1b[1;${m}${ARROWS[key]}` : `${activeTerm().modes.applicationCursorKeysMode ? '\x1bO' : '\x1b['}${ARROWS[key]}`;
+    typeFromRow(() => activeTerm().input(seq));
     return;
   }
   const text = key === 'esc' ? '\x1b' : key === 'tab' ? '\t' : key;
-  typeFromRow(() => term.input(key.length === 1 ? modified(text, mods) : mods.alt ? `\x1b${text}` : text));
+  typeFromRow(() => activeTerm().input(key.length === 1 ? modified(text, mods) : mods.alt ? `\x1b${text}` : text));
 }
 function typeFromRow(type) {
   fromRow = true;
@@ -1552,6 +1536,9 @@ async function main() {
       case 'uart':
         uart(data.bytes, data.at, data.insns);
         break;
+      case 'console':
+        terms.output(data.port, data.bytes);
+        break;
       case 'download':
         downloading(data.url, data);
         break;
@@ -1616,6 +1603,7 @@ async function main() {
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
+        terms.ready(data.consoles ?? 0, (message) => workers[0]?.postMessage(message));
         if (data.display) {
           display = new Display({ memory, address: data.display.address, area: displayArea,
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
@@ -1808,7 +1796,7 @@ async function main() {
   powerOn.onclick = () => {
     powerOn.hidden = true;
     delete window.vmResult;
-    term.focus();
+    activeTerm().focus();
     restart().catch((e) => {
       status(e.message, true);
       finish({ error: e.message });
@@ -2085,7 +2073,7 @@ async function replayFile(file) {
 let running = null;
 settingsPanel(document.getElementById('settings'), document.getElementById('settings-button'), {
   current: () => running,
-  onClose: () => term.focus(),
+  onClose: () => activeTerm().focus(),
 });
 if (remembered) console.info(`settings: the ones last applied for this image (Settings, Reset to defaults forgets them): ${location.href}`);
 

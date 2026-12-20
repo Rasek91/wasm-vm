@@ -55,6 +55,7 @@ const gpu = @import("../dev/virtio/gpu.zig");
 const Gpu = gpu.Gpu;
 const input = @import("../dev/virtio/input.zig");
 const Input = input.Input;
+const Console = @import("../dev/virtio/console.zig").Console;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
 const Vmgenid = @import("../dev/vmgenid.zig").Vmgenid;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
@@ -69,7 +70,7 @@ pub const pl031_base: u64 = 0x0901_0000;
 pub const vmgenid_base: u64 = 0x0902_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
 /// take them in the order they are attached (`attachDisk`, `attachNet`, `attachShare`, `attachGpu`,
-/// `attachInput`).
+/// `attachInput`, `attachConsole`).
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
@@ -84,7 +85,7 @@ pub const max_disks = 4;
 /// Input devices at most (virtio-input: keyboard, tablet, mouse).
 pub const max_inputs = 3;
 /// virtio-mmio slots in use at most.
-pub const max_virtio = 8;
+pub const max_virtio = 12;
 /// The devices that are always there: the GIC's two parts, the PL011, the PL031 and the VM
 /// generation ID.
 const fixed_devices = 5;
@@ -450,6 +451,9 @@ pub const Machine = struct {
     /// virtio-input, as input devices are attached (`attachInput`): `n_inputs` of them.
     inputs: [max_inputs]Input,
     n_inputs: u32,
+    /// virtio-console (the page's extra terminals), once attached (`attachConsole`).
+    console: Console,
+    has_console: bool,
     /// virtio-mmio slots 0 to `n_slots` - 1 hold devices.
     n_slots: u32,
     devices: [fixed_devices + max_virtio]Device,
@@ -522,6 +526,9 @@ pub const Machine = struct {
         m.has_gpu = false;
         for (&m.inputs) |*i| i.init(m.bus.dma(), &m.gic, 0, .keyboard);
         m.n_inputs = 0;
+        m.console.init(m.bus.dma(), &m.gic, 0);
+        m.console.on_output = .{ .ctx = m, .f = wakeIo };
+        m.has_console = false;
         m.n_slots = 0;
         m.bus.devices = m.devices[0..fixed_devices];
         m.psci = false;
@@ -557,6 +564,7 @@ pub const Machine = struct {
         if (m.has_p9) m.p9.reset();
         if (m.has_gpu) m.gpu.reset();
         for (m.inputs[0..m.n_inputs]) |*i| i.reset();
+        if (m.has_console) m.console.reset();
     }
 
     /// Gives the machine another disk of `sectors` 512-byte sectors: virtio-blk in the next
@@ -634,6 +642,19 @@ pub const Machine = struct {
         return index;
     }
 
+    /// Gives the machine its extra terminals: virtio-console in the next virtio-mmio slot. What the
+    /// guest writes to them, and the host types, goes through `Console.take` and `Console.receive`.
+    /// False if it has one already, or no slot is left.
+    pub fn attachConsole(m: *Machine) bool {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.has_console or m.n_slots == max_virtio) return false;
+        m.console.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(m.console.device(m.slotBase()));
+        m.has_console = true;
+        return true;
+    }
+
     fn slotBase(m: *const Machine) u64 {
         return virtio_base + virtio_mmio.size * @as(u64, m.n_slots);
     }
@@ -656,8 +677,8 @@ pub const Machine = struct {
         return s.timer.base;
     }
 
-    /// A disk has a request for the host, the network card frames, or the shared directory a
-    /// request: vCPU 0's worker handles them, so wake it.
+    /// A disk has a request for the host, the network card frames, the shared directory a
+    /// request, or the extra terminals output: vCPU 0's worker handles them, so wake it.
     fn wakeIo(ctx: *anyopaque) void {
         const m: *Machine = @ptrCast(@alignCast(ctx));
         m.cpus[0].kick(smp.event_io, true);
