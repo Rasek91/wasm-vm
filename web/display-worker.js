@@ -1,12 +1,14 @@
 // The display's own worker (display.js, #display=...&render=webgl|offscreen): puts the guest's
 // frames on the page's canvas, handed over as an OffscreenCanvas, so the page's main thread does
-// no copying or uploading. Every animation frame of this worker the Screen takes the damage from
-// the shared memory and draws it (WebGL 2: texSubImage2D of the damaged rectangle straight from
-// the memory; else a 2D context). It only reads the memory.
+// no copying or uploading. On the animation frame after the guest changed the display the Screen
+// takes the damage from the shared memory and draws it (WebGL 2: texSubImage2D of the damaged
+// rectangle straight from the memory; else a 2D context); in between it waits on the display's
+// serial, without animation frames. It only reads the memory.
 //
 // With gpu=virgl the 3D renderer (virgl.js) runs here too, with the Screen's WebGL context: on
 // every animation frame it puts the guest's next flipped frame on the canvas (vsync()), and a
-// guest that flips faster than that waits for it, so it flips at the canvas's rate.
+// guest that flips faster than that waits for it, so it flips at the canvas's rate (it runs on
+// every animation frame then).
 //
 // With gpu=venus the Vulkan renderer (venus.js, imported only then) runs here too, with WebGPU:
 // virgl.js's Renderer takes the ring and hands it what is venus's.
@@ -19,7 +21,7 @@
 // data } or null }); { type: 'virgl-dump', id } answers { type: 'virgl-dump', id, dump } with the
 // renderer's last programs (TGSI and GLSL) for debugging, or null without the renderer.
 
-import { Screen } from './display.js';
+import { Screen, serialChanged } from './display.js';
 import { Renderer } from './virgl.js';
 
 let screen = null;
@@ -71,7 +73,9 @@ onmessage = async ({ data }) => {
   const frame = () => {
     screen.frame();
     renderer?.vsync();
-    nextFrame(frame);
+    const changed = renderer ? null : serialChanged(screen.i32, screen.serial);
+    if (changed) changed.then(() => nextFrame(frame));
+    else nextFrame(frame);
   };
   nextFrame(frame);
 };

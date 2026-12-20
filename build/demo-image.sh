@@ -320,9 +320,12 @@ for r in $REPOS; do
 done
 KVER=$(basename "$(ls -d "$R"/lib/modules/[0-9]*)")
 
+# The display's console cursor doesn't blink (it stays shown): a blink is a redraw five times a
+# second, all the guest does while it's idle.
 cat > "$R/etc/inittab" <<'EOT'
 ::sysinit:/sbin/openrc sysinit
 ::sysinit:/sbin/openrc boot
+::sysinit:/bin/sh -c 'echo 0 > /sys/class/graphics/fbcon/cursor_blink' 2>/dev/null
 ::wait:/sbin/openrc default
 ttyAMA0::respawn:/sbin/getty -L -n -l /usr/local/sbin/autologin 0 ttyAMA0 xterm-256color
 tty1::respawn:/sbin/getty -n -l /usr/local/sbin/autologin 38400 tty1 linux

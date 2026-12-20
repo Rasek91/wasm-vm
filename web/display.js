@@ -30,9 +30,11 @@
 //   snapshots.
 // Without #display= the guest has no display and no input devices, and nothing changes.
 //
-// Every animation frame the Screen looks at what the engine shares in the memory (gpu.zig
-// Display): when the serial changed, it takes the damaged rectangle under the display's spinlock
-// and puts those rows (already RGBA) of the resource's pixels on the canvas. It only reads the
+// On the animation frame after the engine changed what it shares in the memory (gpu.zig Display:
+// its serial goes up, and the engine wakes whoever waits on it), the Screen takes the damaged
+// rectangle under the display's spinlock and puts those rows (already RGBA) of the resource's
+// pixels on the canvas. While nothing changes nothing runs: no animation frames, only a wait on
+// the serial (Atomics.waitAsync; without it, every animation frame looks). It only reads the
 // memory: nothing goes back to the guest. Main thread (Display): the guest's cursor is a second
 // canvas on top. Keys (KeyboardEvent.code mapped to evdev codes), pointer moves, buttons and the
 // wheel go to vCPU 0's worker as batches of evdev events; the "lock mouse" button locks the pointer
@@ -170,6 +172,14 @@ const MODE_HEIGHT = 19;
 const FLUSHES = 20;
 const VIRGL = 21; // the scanout shows a 3D resource: the renderer (virgl.js) puts it on the canvas
 const CURSOR_IMAGE = 128;
+
+// Resolves once the display's serial (`i32`: the display's words) is no longer `serial`: at once
+// if it already isn't, else when the engine changes it. Null without Atomics.waitAsync.
+export function serialChanged(i32, serial) {
+  if (typeof Atomics.waitAsync !== 'function') return null;
+  const w = Atomics.waitAsync(i32, SERIAL, serial);
+  return w.async ? w.value : Promise.resolve();
+}
 
 // The page's display from its URL fragment, or null without #display=. `auto` takes its size from
 // the page later (Display.fitMode).
@@ -608,12 +618,36 @@ export class Display {
     this.listen();
     this.observer = new ResizeObserver(() => this.fit());
     this.observer.observe(area);
-    const frame = () => {
+    // An animation frame only when there is something to do: the guest changed the display, the
+    // pointer moved, keys typed on the on-screen keyboard wait.
+    this.scheduled = false;
+    this.watching = false;
+    this.schedule();
+  }
+
+  // frame() on the next animation frame (once however often it's asked for), then watch().
+  schedule() {
+    if (this.scheduled || this.closed.signal.aborted) return;
+    this.scheduled = true;
+    requestAnimationFrame(() => {
+      this.scheduled = false;
       if (this.closed.signal.aborted) return;
       this.frame();
-      requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
+      this.watch();
+    });
+  }
+
+  // Waits for the guest's next change to the display, then schedule(); without
+  // Atomics.waitAsync, every animation frame.
+  watch() {
+    if (this.watching) return;
+    const changed = serialChanged(this.i32, this.serial);
+    if (!changed) return this.schedule();
+    this.watching = true;
+    changed.then(() => {
+      this.watching = false;
+      this.schedule();
+    });
   }
 
   // The machine is gone (it starts again with a new memory: main.js): the worker, the frame loop
@@ -621,6 +655,7 @@ export class Display {
   // Display gets a new one.
   close() {
     this.closed.abort();
+    Atomics.notify(this.i32, SERIAL); // (watch() lets go of the memory)
     this.worker?.terminate();
     this.observer.disconnect();
     clearTimeout(this.resizeTimer);
@@ -671,17 +706,28 @@ export class Display {
     });
   }
 
+  // A batch of keys from the on-screen keyboard, for frame() to send.
+  typed(events) {
+    this.typedQueue.push(events);
+    this.schedule();
+  }
+
+  // Frames in the last second (counters.fps), about once a second.
+  countFps() {
+    const now = performance.now();
+    if (now - this.second.at < 1000) return;
+    this.counters.fps = Math.round((1000 * (this.counts[0] - this.second.frames)) / (now - this.second.at));
+    this.second = { at: now, frames: this.counts[0] };
+  }
+
   frame() {
     this.sendPointer();
     if (this.typedQueue.length && performance.now() - this.typedAt >= TYPED_MS) {
       this.typedAt = performance.now();
       this.send(this.devices.keyboard, this.typedQueue.shift());
     }
-    const now = performance.now();
-    if (now - this.second.at >= 1000) {
-      this.counters.fps = Math.round((1000 * (this.counts[0] - this.second.frames)) / (now - this.second.at));
-      this.second = { at: now, frames: this.counts[0] };
-    }
+    if (this.typedQueue.length) this.schedule();
+    this.countFps();
     this.screen?.frame();
     const serial = Atomics.load(this.i32, SERIAL);
     if (serial === this.serial) return;
@@ -812,6 +858,7 @@ export class Display {
       } else {
         this.pending = this.position(e);
       }
+      this.schedule();
     });
     const button = (e, down) => {
       const code = BUTTONS[e.button];
@@ -1034,7 +1081,7 @@ export class Display {
       if (down) this.inputPressed.add(code);
       else if (!this.inputPressed.delete(code)) return;
       this.counters.keys++;
-      this.typedQueue.push([[EV_KEY, code, down ? 1 : 0]]);
+      this.typed([[EV_KEY, code, down ? 1 : 0]]);
     };
     input.addEventListener('keydown', (e) => key(e, true));
     input.addEventListener('keyup', (e) => key(e, false));
@@ -1046,7 +1093,7 @@ export class Display {
     input.addEventListener('focus', () => show(true));
     input.addEventListener('blur', () => {
       show(false);
-      for (const code of this.inputPressed) this.typedQueue.push([[EV_KEY, code, 0]]);
+      for (const code of this.inputPressed) this.typed([[EV_KEY, code, 0]]);
       this.inputPressed.clear();
       input.value = '';
       last = '';
@@ -1078,7 +1125,7 @@ export class Display {
         continue;
       }
       this.counters.typed++;
-      this.typedQueue.push(events);
+      this.typed(events);
     }
   }
 
@@ -1088,11 +1135,12 @@ export class Display {
     const events = keyEvents(key, mods);
     if (!events) return;
     this.counters.typed++;
-    this.typedQueue.push(events);
+    this.typed(events);
   }
 
   stats() {
     const u = this.u32;
+    this.countFps();
     return { ...this.counters, frames: this.counts[0], pixels: this.counts[1], render: this.render, enabled: this.enabled,
       width: this.size.width, height: this.size.height, mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES],
       cursor: this.cursor, locked: this.locked, scale: this.scale, pixelated: this.canvas.style.imageRendering === 'pixelated',

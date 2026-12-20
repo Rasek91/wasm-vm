@@ -33,6 +33,7 @@ const queue = @import("queue.zig");
 const mmio = @import("mmio.zig");
 const snapshot = @import("../../vm/snapshot.zig");
 const virgl = @import("virgl.zig");
+const smp = @import("../../cpu/smp.zig");
 const Queue = queue.Queue;
 
 pub const device_id = 16;
@@ -168,6 +169,42 @@ pub const Rect = struct {
     }
 };
 
+/// A rectangle by its corners, x1 == 0 when empty: what transfers changed in a resource.
+const Area = struct {
+    x0: u32 = 0,
+    y0: u32 = 0,
+    x1: u32 = 0,
+    y1: u32 = 0,
+
+    /// All of a resource.
+    fn of(r: *const Resource) Area {
+        return .{ .x1 = r.width, .y1 = r.height };
+    }
+
+    fn add(a: *Area, x0: u32, y0: u32, x1: u32, y1: u32) void {
+        if (a.x1 == 0) {
+            a.* = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
+            return;
+        }
+        a.* = .{ .x0 = @min(a.x0, x0), .y0 = @min(a.y0, y0), .x1 = @max(a.x1, x1), .y1 = @max(a.y1, y1) };
+    }
+
+    /// What of `r` it covers (empty: w == 0).
+    fn clip(a: Area, r: Rect) Rect {
+        const x0 = @max(a.x0, r.x);
+        const y0 = @max(a.y0, r.y);
+        const x1: u32 = @intCast(@min(a.x1, @as(u64, r.x) + r.w));
+        const y1: u32 = @intCast(@min(a.y1, @as(u64, r.y) + r.h));
+        if (a.x1 == 0 or x0 >= x1 or y0 >= y1) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+    }
+
+    /// Whether it lies inside `r`.
+    fn within(a: Area, r: Rect) bool {
+        return a.x1 == 0 or (a.x0 >= r.x and a.y0 >= r.y and a.x1 <= @as(u64, r.x) + r.w and a.y1 <= @as(u64, r.y) + r.h);
+    }
+};
+
 pub const Scanout = struct {
     /// 0: off.
     resource: u32 = 0,
@@ -234,8 +271,10 @@ pub const Display = extern struct {
         @atomicStore(u32, &d.lock, 0, .release);
     }
 
+    /// Wakes the page's display, which waits on `serial` while nothing changes.
     fn changed(d: *Display) void {
         _ = @atomicRmw(u32, &d.serial, .Add, 1, .release);
+        smp.notify(&d.serial);
     }
 };
 
@@ -283,6 +322,10 @@ pub const Gpu = struct {
     /// it read when it's done, which would lose it): raised again after the clear.
     rearm: bool = false,
     stats: Stats = .{},
+    /// What transfers changed in each resource's pixels (by slot) since a flush covered it: a
+    /// flush damages only that, so a guest that flushes all of its screen for a blinking cursor
+    /// costs the page a few pixels. Not in snapshots: all of each resource after a load.
+    changed: [max_resources]Area = @splat(.{}),
     /// The 3D side, if the page renders it (`attachVirgl`; never in check mode).
     virgl: ?*virgl.Virgl = null,
 
@@ -382,6 +425,7 @@ pub const Gpu = struct {
             @field(g, f) = try r.value(@TypeOf(@field(g, f)));
         }
         if (g.units != units) return error.Corrupt;
+        for (&g.resources, &g.changed) |*res, *changed| changed.* = Area.of(res);
         for (g.resources) |res| {
             if (res.id == 0) continue;
             if (@as(u64, res.pixels) + res.pixel_units > units or @as(u64, res.entries) + res.entry_units > units) return error.Corrupt;
@@ -448,6 +492,10 @@ pub const Gpu = struct {
         g.events |= event_display;
         g.transport.configChanged();
         return true;
+    }
+
+    fn slotOf(g: *const Gpu, r: *const Resource) usize {
+        return (@intFromPtr(r) - @intFromPtr(&g.resources[0])) / @sizeOf(Resource);
     }
 
     pub fn find(g: *Gpu, id: u32) ?*Resource {
@@ -699,6 +747,7 @@ pub const Gpu = struct {
             .pixel_units = @intCast(std.math.divCeil(u64, bytes, unit) catch unreachable),
         };
         if (g.pool(first, bytes)) |p| @memset(p, 0);
+        g.changed[g.slotOf(slot)] = Area.of(slot);
         return Resp.ok_nodata;
     }
 
@@ -874,7 +923,9 @@ pub const Gpu = struct {
         }
         const r = g.find(id) orelse return Resp.err_invalid_resource_id;
         if (!rect.inside(r.width, r.height)) return Resp.err_invalid_parameter;
-        if (g.scanout.resource == id) g.damage(rect);
+        const changed = &g.changed[g.slotOf(r)];
+        if (g.scanout.resource == id) g.damage(changed.clip(rect));
+        if (changed.within(rect)) changed.* = .{};
         return Resp.ok_nodata;
     }
 
@@ -894,6 +945,7 @@ pub const Gpu = struct {
     }
 
     /// Adds `rect` (resource pixels) to the display's damage, as far as the scanout shows it.
+    /// An empty `rect` (nothing changed) only counts the flush.
     fn damage(g: *Gpu, rect: Rect) void {
         g.stats.flushes += 1;
         const h = g.host orelse return;
@@ -938,17 +990,33 @@ pub const Gpu = struct {
 
     /// Copies `rect` of resource `r` from its backing into its pixels, converted to RGBA: row y of
     /// the rectangle starts at `offset` + y * stride of the backing (as Linux and QEMU count). What
-    /// lies beyond the backing stays as it was.
+    /// lies beyond the backing stays as it was. Notes the pixels that changed (`changed`), a piece
+    /// of a row at a time.
     pub fn transfer(g: *Gpu, r: *const Resource, rect: Rect, offset: u64) void {
         const table = g.entries(r) orelse return;
         const pixels = g.pool(r.pixels, r.stride() * r.height).?;
         var backing: Backing = .{ .entries = table, .ram = g.transport.mem.ram };
-        const row_len = @as(usize, rect.w) * 4;
+        const changed = &g.changed[g.slotOf(r)];
+        const piece = 1024;
+        var buf: [piece]u32 = undefined;
         for (0..rect.h) |y| {
-            const at: usize = @intCast((rect.y + y) * r.stride() + @as(u64, rect.x) * 4);
-            const row = pixels[at..][0..row_len];
-            backing.copy(offset + y * r.stride(), row);
-            convert(r.format, @alignCast(std.mem.bytesAsSlice(u32, row)));
+            const row_at = (rect.y + y) * r.stride();
+            var x: u32 = 0;
+            while (x < rect.w) : (x += piece) {
+                const n: usize = @min(piece, rect.w - x);
+                const at: usize = @intCast(row_at + @as(u64, rect.x + x) * 4);
+                const old: []u32 = @alignCast(std.mem.bytesAsSlice(u32, pixels[at..][0 .. n * 4]));
+                const new = buf[0..n];
+                @memcpy(new, old);
+                backing.copy(offset + y * r.stride() + @as(u64, x) * 4, std.mem.sliceAsBytes(new));
+                convert(r.format, new);
+                const first = std.mem.indexOfDiff(u32, old, new) orelse continue;
+                var last = n;
+                while (old[last - 1] == new[last - 1]) last -= 1;
+                @memcpy(old[first..last], new[first..last]);
+                const x0 = rect.x + x;
+                changed.add(x0 + @as(u32, @intCast(first)), @intCast(rect.y + y), x0 + @as(u32, @intCast(last)), @intCast(rect.y + y + 1));
+            }
         }
     }
 
@@ -1672,6 +1740,27 @@ test "Gpu: display info, resources, backing, transfers, scanout and damage" {
     try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 0, 3, 2, 1 }));
     try std.testing.expectEqual(.{ 0, 0, 2, 1 }, .{ display.dirty_x0, display.dirty_y0, display.dirty_x1, display.dirty_y1 });
     try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.set_scanout, &.{ 0, 0, 4, 3, 0, 1 }));
+    // A flush damages only what transfers changed since: a transfer of the same pixels none, one
+    // pixel that pixel, however much the guest flushes.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, 0, 0, 1 }));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 0, 4, 3, 1 }));
+    display.dirty_x1 = 0;
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, 0, 0, 1 }));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 0, 4, 3, 1 }));
+    try std.testing.expectEqual(0, display.dirty_x1);
+    @memcpy(ram.bytes[B + 0x1000 + 4 - TestDriver.base ..][0..4], &testPixel(0x7f));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, 0, 0, 1 }));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 0, 4, 3, 1 }));
+    try std.testing.expectEqual(.{ 2, 1, 3, 2 }, .{ display.dirty_x0, display.dirty_y0, display.dirty_x1, display.dirty_y1 });
+    // A row wider than the transfer's pieces: only the pixel that changed is noted.
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_create_2d, &.{ 4, fmt, 1100, 1 }));
+    try std.testing.expectEqual(Resp.ok_nodata, d.attach(4, &.{.{ B + 0x4000, 4400 }}));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 1100, 1, 0, 0, 4 }));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_flush, &.{ 0, 0, 1100, 1, 4 }));
+    @memcpy(ram.bytes[B + 0x4000 + 1050 * 4 - TestDriver.base ..][0..4], &testPixel(9));
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 1100, 1, 0, 0, 4 }));
+    try std.testing.expectEqual(Area{ .x0 = 1050, .y0 = 0, .x1 = 1051, .y1 = 1 }, g.changed[g.slotOf(g.find(4).?)]);
+    try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.resource_unref, &.{4}));
 
     // A fence goes back with the reply.
     var fenced: [hdr_len + 20]u8 = @splat(0);
