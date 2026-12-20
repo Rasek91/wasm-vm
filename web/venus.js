@@ -57,6 +57,7 @@ const MAX_LAYERS = 256;
 const STATS_MS = 1000;
 const POLL_MS = 1; // a busy ring is looked at this often
 const MIN_IDLE_MS = 5; // a ring that had nothing for this long (at least) goes idle
+const IDLE_LOOK_MS = [1, 2, 4, 8, 16, 32]; // an idle ring still looks at its tail after these, then every last one
 
 const GENERATE_REPLY = 1; // VK_COMMAND_GENERATE_REPLY_BIT_EXT
 const RING_IDLE = 1; // VK_RING_STATUS_IDLE_BIT_MESA
@@ -212,7 +213,8 @@ export class Venus {
     this.resources = new Map(); // blobs by resource id
     this.memoryBytes = 0;
     this.stats = { contexts: 0, commands: 0, ringCommands: 0, submits: 0, queueSubmits: 0, draws: 0, uploads: 0, uploadBytes: 0,
-      readbacks: 0, readbackBytes: 0, pipelines: 0, shaders: 0, shaderErrors: 0, fatal: 0, errors: 0, lastErrors: [] };
+      readbacks: 0, readbackBytes: 0, pipelines: 0, shaders: 0, shaderErrors: 0, fatal: 0, errors: 0, lastErrors: [],
+      notifies: 0, idleFound: 0 };
     this.statsAt = 0;
     this.limits = deviceLimits(adapter?.limits ?? null);
     this.name = `wasm-vm WebGPU${adapter?.info?.description ? ` (${adapter.info.description})` : ''}`;
@@ -259,6 +261,14 @@ export class Venus {
     }
     return { ...this.stats, lastErrors: [...this.stats.lastErrors], contexts: this.contexts.size, rings, objects,
       blobs: this.resources.size, memoryBytes: this.memoryBytes, webgpu: !!this.gpu, device: this.name };
+  }
+
+  // The rings, their replies and what waits (for a guest that seems stuck: Display.virglDump).
+  dump() {
+    return { stats: this.statsNow(), contexts: [...this.contexts.values()].map((c) => ({ id: c.id, fatal: c.fatal,
+      ringWaiters: c.ringWaiters.map((w) => ({ ring: w.ring.id, seqno: w.seqno })), executing: !!c.executing,
+      reply: c.reply && { offset: c.reply.offset, size: c.reply.size, pos: c.reply.pos },
+      rings: [...c.rings.values()].map((r) => r.dump()) })) };
   }
 
   // The window's bytes [offset, offset + size).
@@ -460,6 +470,13 @@ class VenusRing {
     if (this.monitor && this.running) this.setStatus(RING_ALIVE, true);
   }
 
+  dump() {
+    return { id: this.id, head: this.word(this.head), tail: this.word(this.tail), status: this.word(this.status), cur: this.cur,
+      size: this.size, running: this.running, idle: this.wake !== null, executing: !!this.executing, busy: this.busy ?? null,
+      virtqueueSeqno: this.virtqueueSeqno, waiters: this.waiters.map((w) => w.seqno),
+      reply: this.reply && { offset: this.reply.offset, size: this.reply.size, pos: this.reply.pos } };
+  }
+
   notify() {
     const wake = this.wake;
     this.wake = null;
@@ -483,12 +500,29 @@ class VenusRing {
           await sleep(POLL_MS);
           continue;
         }
+        // Idle. The guest notifies (vkNotifyRingMESA) when it writes into a ring that says it's
+        // idle, but not again within 1 ms of its last notification by its own clock (Mesa's
+        // vn_ring_submit_internal; virglrenderer's ring goes idle 1 ms after its last commands at
+        // the earliest, so it always gets one). This goes idle after 5 ms of the host's clock,
+        // and the guest's moves with the instructions it runs between its syncs with the host's:
+        // on a loaded host the vCPU may run little for a while, and its 1 ms is many of this
+        // side's. Then the guest wrote into this idle ring without a notification and waited for
+        // its reply forever (#178). So an idle ring also looks at its tail now and then.
         this.setStatus(RING_IDLE, true);
-        if (this.word(this.tail) === this.cur) {
-          await new Promise((resolve) => {
-            this.wake = resolve;
+        let look = 0;
+        let notified = false;
+        while (this.running && !this.ctx.fatal && this.word(this.tail) === this.cur) {
+          const ms = IDLE_LOOK_MS[Math.min(look++, IDLE_LOOK_MS.length - 1)];
+          notified = await new Promise((resolve) => {
+            this.wake = () => resolve(true);
+            sleep(ms).then(() => resolve(false));
           });
+          this.wake = null;
+          if (notified) break;
         }
+        // Commands found by looking, before a notification came (late, or never: then the guest
+        // would have waited forever).
+        if (!notified && look > 0 && this.running && this.word(this.tail) !== this.cur) this.ctx.venus.stats.idleFound++;
         this.setStatus(RING_IDLE, false);
         last = performance.now();
         continue;
@@ -575,7 +609,11 @@ class Context {
       if (d !== this) this.venus.stats.ringCommands++;
       try {
         const r = dispatch(this, cmd, d);
-        if (r instanceof Promise) await r;
+        if (r instanceof Promise) {
+          d.busy = cmd.name;
+          await r;
+          d.busy = null;
+        }
         if (cmd.flags & GENERATE_REPLY) this.writeReply(d, cmd);
       } catch (e) {
         if (e instanceof Fatal || e instanceof VenusError) this.setFatal(`${cmd.name}: ${e.message}`);
@@ -732,7 +770,10 @@ H.vkDestroyRingMESA = (ctx, a) => {
   ctx.ring(a.ring).stop();
   ctx.rings.delete(a.ring);
 };
-H.vkNotifyRingMESA = (ctx, a) => ctx.ring(a.ring).notify();
+H.vkNotifyRingMESA = (ctx, a) => {
+  ctx.venus.stats.notifies++;
+  ctx.ring(a.ring).notify();
+};
 H.vkWriteRingExtraMESA = (ctx, a) => {
   const r = ctx.ring(a.ring);
   check(a.offset % 4 === 0 && a.offset + 4 <= r.extraSize, 'outside the ring\'s extra');
