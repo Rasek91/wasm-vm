@@ -19,8 +19,8 @@
 //!
 //! Storage: fixed size, without an allocator. Blocks and their ops are appended to arrays, and
 //! dropped blocks stay there (dead) until the arrays are full. Then the blocks that were not
-//! dispatched since the last time go and the rest is compacted (`evict`), or everything goes
-//! if that would free too little (`reset`). Entries stay valid until the next `builder`,
+//! dispatched since the last time go and the rest is compacted (`evict`), or all blocks go if
+//! that would free too little (`dropBlocks`). Entries stay valid until the next `builder`,
 //! `reset` or invalidation, so callers must not keep them across translations; `generation`
 //! changes whenever blocks are dropped.
 //!
@@ -36,6 +36,13 @@
 //! clock). A block can be part of several regions (a region copies the code of the blocks it
 //! grows into) but points at one, so a region also lists the physical pages of its blocks'
 //! code, and dropping a page drops every region with code on it.
+//!
+//! Regions outlive their blocks: evictions drop blocks (most blocks a region runs are never
+//! dispatched, so they look unused) but leave the regions. An evicted block that points at a
+//! live region and was entered there (`Entry.entered`) leaves a note of it (`Home`, by physical
+//! address and context), so when the block is translated again it points at the region again
+//! at once, instead of being interpreted up to the JIT's threshold and compiled into a new
+//! region. Only writes to the code and the region clock drop regions.
 //!
 //! Links: JIT code goes from one region straight on to the next through a direct-mapped table
 //! of VA → region entry (`Link`), which the dispatcher fills whenever it enters a region
@@ -75,8 +82,10 @@ pub const Translations = union(enum) {
 pub const BlockCache = struct {
     pub const max_blocks = 65535;
     pub const max_ops = 1024 * 1024;
-    /// Region ids are table slots (jit/module.zig), so this also bounds the JIT's table use.
-    pub const max_regions = 4096;
+    /// Region ids are table slots (jit/module.zig), so this also bounds the JIT's table use
+    /// (and the browser's memory for their code: about 60 KB a region). gcc's compiler keeps
+    /// about 8192 busy; at 4096 the clock took ids from regions that were still running.
+    pub const max_regions = 8192;
     /// A region spans at most this many guest pages (`Jump.mask` has a bit per page).
     pub const max_region_pages = 4;
     pub const jump_len = 16384;
@@ -95,6 +104,9 @@ pub const BlockCache = struct {
     const bucket_shift = 21;
     /// Buckets of the counting filter of the pages regions have code on.
     const filter_len = 1 << 16;
+    /// Direct-mapped notes of evicted blocks' regions (`Home`). A power of two.
+    pub const homes_len = 1 << 17;
+    const home_shift: u6 = 64 - @ctz(@as(u64, homes_len));
     const filter_shift: u6 = 64 - @ctz(@as(u64, filter_len));
 
     pub const Entry = struct {
@@ -119,6 +131,8 @@ pub const BlockCache = struct {
         /// Dispatched again since it was translated or since the last eviction (blocks that ran
         /// once, like most of the boot code, go first).
         used: bool = false,
+        /// A region was entered at this block, by the dispatcher or a link (`keepHome`).
+        entered: bool = false,
         /// The jump cache slot of the block the interpreter went on to last time (`findJumpIn`):
         /// [1] after a conditional branch that went to its `zero` target, else [0].
         successor: [2]u32 = .{ 0, 0 },
@@ -176,6 +190,16 @@ pub const BlockCache = struct {
         const invalid: u64 = 1;
     };
 
+    /// Where an evicted block runs: entry `entry` of region `region` (id + 1, 0 = none) with
+    /// serial `serial` (the region is gone if it changed). `key` is the block's physical address
+    /// and context (`homeKey`).
+    pub const Home = struct {
+        key: u64 = 0,
+        serial: u32 = 0,
+        region: u16 = 0,
+        entry: u16 = 0,
+    };
+
     /// A block found by VA: its entry and its jump cache entry.
     pub const Found = struct { entry: *Entry, jump: *Jump };
 
@@ -221,6 +245,7 @@ pub const BlockCache = struct {
     /// pages without region code don't scan the regions.
     filter: [filter_len]u8,
     jumps: [jump_len]Jump,
+    homes: [homes_len]Home,
     links: Links,
     /// Change whenever links of the EL may have become wrong (`dropLinks`); never 0.
     link_epochs: [2]u32,
@@ -259,7 +284,8 @@ pub const BlockCache = struct {
 
     /// What happened to the blocks (for vm_stat). The owner zeroes them.
     pub const Counters = struct {
-        /// Everything dropped: the storage was full and eviction would have freed too little.
+        /// All blocks dropped (or everything, regions too, for a reset of the vCPU or all code):
+        /// the storage was full and eviction would have freed too little.
         resets: u64 = 0,
         /// The storage was full: the blocks not dispatched since the last time were dropped.
         evictions: u64 = 0,
@@ -271,6 +297,9 @@ pub const BlockCache = struct {
         dropped: u64 = 0,
         /// Regions that gave up their id because all were taken.
         region_evictions: u64 = 0,
+        /// Blocks translated again that went straight back to the region they ran in before
+        /// they were evicted (`Home`).
+        rehomed: u64 = 0,
         /// Lookups that missed the jump cache.
         jump_misses: u64 = 0,
     };
@@ -281,6 +310,8 @@ pub const BlockCache = struct {
         @memset(&c.page_keys, 0);
         @memset(&c.filter, 0);
         @memset(&c.jumps, .{});
+        // Region ids and serials start again.
+        @memset(&c.homes, .{});
         c.epochs = @splat(@splat(1));
         c.asid_epochs = @splat(1);
         c.mask_epoch = 1;
@@ -331,7 +362,41 @@ pub const BlockCache = struct {
         c.n_blocks += 1;
         c.n_ops += @intCast(b.len);
         c.link(index);
-        return &c.entries[index];
+        const e = &c.entries[index];
+        // Evicted while its region lived on: it runs there again (a block's translation is a
+        // function of its code and context, and writes to the code dropped the region).
+        const key = homeKey(pa, ctx);
+        const h = &c.homes[homeSlot(key)];
+        if (h.region != 0 and h.key == key) {
+            const r = &c.regions[h.region - 1];
+            if (r.live and r.serial == h.serial) {
+                e.region = h.region;
+                e.region_entry = h.entry;
+                e.region_serial = h.serial;
+                c.counters.rehomed +%= 1;
+            }
+        }
+        return e;
+    }
+
+    /// Notes the region block `e` runs in before the block is dropped, if the dispatcher
+    /// entered the region there (the blocks a region only grew into would push those out).
+    fn keepHome(c: *BlockCache, e: *Entry) void {
+        if (e.region == 0 or !e.entered) return;
+        const r = &c.regions[e.region - 1];
+        if (!r.live or r.serial != e.region_serial) return;
+        const key = homeKey(e.pa, e.ctx);
+        c.homes[homeSlot(key)] = .{ .key = key, .region = e.region, .entry = e.region_entry, .serial = e.region_serial };
+    }
+
+    /// A block's physical address and context in one word: code is in RAM, which ends below
+    /// 2^44 (`pageSlot`), so the instruction index fits in 42 bits; never 0.
+    fn homeKey(pa: u64, ctx: u16) u64 {
+        return pa >> 2 | @as(u64, ctx) << 48;
+    }
+
+    fn homeSlot(key: u64) usize {
+        return @intCast((key *% 0x9e37_79b9_7f4a_7c15) >> home_shift);
     }
 
     /// Puts entry `index` into the map and on its page's list.
@@ -394,7 +459,7 @@ pub const BlockCache = struct {
     }
 
     /// Drops the blocks that were not dispatched since the last eviction and compacts the rest,
-    /// or drops everything if that would free less than a quarter.
+    /// or drops all blocks if that would free less than a quarter. Regions stay.
     pub fn evict(c: *BlockCache) void {
         var kept: usize = 0;
         var kept_ops: usize = 0;
@@ -408,14 +473,18 @@ pub const BlockCache = struct {
         }
         if (4 * kept > 3 * max_blocks or 4 * kept_ops > 3 * max_ops) {
             c.counters.dropped +%= live;
-            return c.reset();
+            return c.dropBlocks();
         }
         // Blocks only move down, in order, and so do their ops.
         var n: u32 = 0;
         var at: usize = 0;
         for (0..c.n_blocks) |i| {
             const e = c.entries[i];
-            if (!e.live or !e.used) continue;
+            if (!e.live) continue;
+            if (!e.used) {
+                c.keepHome(&c.entries[i]);
+                continue;
+            }
             const len = e.block.ops.len;
             const from = (@intFromPtr(e.block.ops.ptr) - @intFromPtr(&c.ops)) / @sizeOf(ir.Op);
             std.mem.copyForwards(ir.Op, c.ops[at..][0..len], c.ops[from..][0..len]);
@@ -435,6 +504,23 @@ pub const BlockCache = struct {
         c.dropLinks(.{ true, true });
         c.generation +%= 1;
         c.counters.evictions +%= 1;
+    }
+
+    /// Drops every block, and leaves the regions (with notes of where their blocks were).
+    fn dropBlocks(c: *BlockCache) void {
+        for (c.entries[0..c.n_blocks]) |*e| if (e.live) c.keepHome(e);
+        @memset(&c.map, 0);
+        @memset(&c.page_keys, 0);
+        @memset(&c.jumps, .{});
+        c.epochs = @splat(@splat(1));
+        c.asid_epochs = @splat(1);
+        c.mask_epoch = 1;
+        c.n_blocks = 0;
+        c.n_ops = 0;
+        // Links name blocks by index.
+        c.dropLinks(.{ true, true });
+        c.generation +%= 1;
+        c.counters.resets +%= 1;
     }
 
     fn slot(pa: u64, ctx: u16) usize {
@@ -825,6 +911,63 @@ test "evict keeps the blocks dispatched since the last eviction" {
     try std.testing.expectEqual(null, c.lookup(0x4000_0004, 0));
     try std.testing.expectEqual(null, c.lookup(0x4000_1008, 0));
     try std.testing.expect(c.lookup(0x5000_0000, 0) != null);
+}
+
+test "regions outlive evictions: a block translated again goes back to its region" {
+    const c = try std.testing.allocator.create(BlockCache);
+    defer std.testing.allocator.destroy(c);
+    c.reset();
+    c.counters = .{};
+
+    // Region r runs the blocks at a (entry 3), b and g (it only grew into g); region q the one
+    // at d, on page 0x41000, which the guest writes later.
+    const a = 0x4000_0100;
+    const b = 0x4000_0200;
+    const g = 0x4000_0300;
+    const d = 0x4100_0000;
+    const r = c.allocRegion();
+    c.commitRegion(r, &.{0x40000}, &.{0x40000});
+    const q = c.allocRegion();
+    c.commitRegion(q, &.{0x41000}, &.{0x41000});
+    for ([_]u64{ a, b, g, d }, [_]u16{ r, r, r, q }, [_]u16{ 3, 0, 4, 1 }) |pa, id, entry| {
+        const e = addBlock(c, pa, 0);
+        e.region = id + 1;
+        e.region_entry = entry;
+        e.region_serial = c.regions[id].serial;
+        e.used = false;
+        e.entered = pa != g;
+    }
+    // b ran since; filling the cache evicts a, g and d.
+    _ = c.lookup(b, 0);
+    for (4..BlockCache.max_blocks) |i| _ = addBlock(c, 0x5000_0000 + 4 * i, 0);
+    _ = addBlock(c, 0x6000_0000, 0);
+    try std.testing.expectEqual(1, c.counters.evictions);
+    try std.testing.expectEqual(null, c.lookup(a, 0));
+    try std.testing.expectEqual(r, c.regionOf(c.lookup(b, 0).?));
+    // Translated again, a runs in r at once; d doesn't, its region is gone.
+    c.invalidatePage(0x41000);
+    const again = addBlock(c, a, 0);
+    try std.testing.expectEqual(r, c.regionOf(again));
+    try std.testing.expectEqual(3, again.region_entry);
+    try std.testing.expectEqual(null, c.regionOf(addBlock(c, d, 0)));
+    // Nor g: a region was never entered there.
+    try std.testing.expectEqual(null, c.regionOf(addBlock(c, g, 0)));
+    // Not in another context.
+    try std.testing.expectEqual(null, c.regionOf(addBlock(c, a, 1)));
+    try std.testing.expectEqual(1, c.counters.rehomed);
+
+    // All blocks used: the next builder drops all blocks, and the regions stay.
+    while (c.hasRoom()) _ = addBlock(c, 0x7000_0000 + 4 * @as(u64, c.n_blocks), 0);
+    for (c.entries[0..c.n_blocks]) |*e| e.used = true;
+    c.lookup(b, 0).?.entered = true;
+    _ = addBlock(c, 0x6000_0004, 0);
+    try std.testing.expectEqual(1, c.counters.resets);
+    try std.testing.expectEqual(null, c.lookup(a, 0));
+    try std.testing.expectEqual(r, c.regionOf(addBlock(c, a, 0)));
+    try std.testing.expectEqual(r, c.regionOf(addBlock(c, b, 0)));
+    // A reset drops the regions and their notes.
+    c.reset();
+    try std.testing.expectEqual(null, c.regionOf(addBlock(c, a, 0)));
 }
 
 test "invalidatePage drops the page's blocks and the regions with code there" {
