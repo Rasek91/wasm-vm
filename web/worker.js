@@ -66,9 +66,12 @@ const STEPS_MS = 10_000;
 // Terminal input (vCPU 0's worker only) waits here until the PL011 takes it.
 let input = new Uint8Array(0);
 let feed = () => {};
-// vCPU 0's worker: the extra terminals (virtio-console's ports, the guest's hvc0 and hvc1; not in
-// check mode or for a bare program), and per port the input waiting for the guest to take it.
-const CONSOLE_PORTS = 2; // engine/dev/virtio/console.zig n_ports
+// vCPU 0's worker: the extra terminals (virtio-console's ports, the guest's hvc0 and hvc1) and the
+// clipboard's port (the desktop's Weston module: web/clipboard.js), not in check mode or for a
+// bare program, and per port the input waiting for the guest to take it.
+const CONSOLE_PORTS = 3; // engine/dev/virtio/console.zig n_ports
+const TERMINAL_PORTS = 2; // n_consoles
+const CLIPBOARD_PORT = 2; // clipboard_port
 let consoles = null;
 // vCPU 0's worker's network, shared directory and display, if the page has them.
 let net = null;
@@ -460,7 +463,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     }
   }
   postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
-    consoles: consoles?.length ?? 0 });
+    consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
   clock.insns0 = vm.insns();

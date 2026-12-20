@@ -834,6 +834,9 @@ export class Display {
     const key = (e, down) => {
       const code = KEYS[e.code];
       if (code === undefined) return;
+      // Ctrl+Shift+V with the guest's clipboard module there: left to the browser, whose paste
+      // event (below) brings the host's text (clipboard.js), then the guest gets the keys.
+      if (pastes(e)) return;
       e.preventDefault();
       // The guest repeats held keys itself.
       if (e.repeat) return;
@@ -842,8 +845,10 @@ export class Display {
       this.counters.keys++;
       this.send(this.devices.keyboard, [[EV_KEY, code, down ? 1 : 0]]);
     };
+    const pastes = (e) => e.code === 'KeyV' && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && !!this.clipboard?.isReady;
     c.addEventListener('keydown', (e) => key(e, true));
     c.addEventListener('keyup', (e) => key(e, false));
+    c.addEventListener('paste', (e) => this.pasted(e));
     // Keys and buttons held when the canvas loses the focus are let go.
     c.addEventListener('blur', () => {
       for (const code of this.pressed) this.send(this.devices.keyboard, [[EV_KEY, code, 0]]);
@@ -1069,6 +1074,9 @@ export class Display {
       }
     };
     input.addEventListener('input', (e) => changed(e.isComposing));
+    // Pasted into the on-screen keyboard (its long-press menu): through the guest's clipboard when
+    // its module is there (any text), else typed as keys.
+    input.addEventListener('paste', (e) => this.pasted(e));
     input.addEventListener('compositionend', () => changed(false));
     const key = (e, down) => {
       if (e.isComposing || e.keyCode === 229 || e.key === 'Shift') return;
@@ -1102,6 +1110,24 @@ export class Display {
     for (const type of ['pointerdown', 'mousedown']) b.addEventListener(type, (e) => e.preventDefault());
     b.onclick = () => (this.typing() ? input.blur() : input.focus({ preventScroll: true }));
     b.hidden = false;
+  }
+
+  // A paste on the display (Ctrl+Shift+V, the on-screen keyboard's menu): the text becomes the
+  // guest's selection and the guest gets Ctrl+Shift+V (clipboard.js), when its module is there.
+  pasted(e) {
+    const text = e.clipboardData?.getData('text/plain');
+    if (!text || !this.clipboard?.send(text, true)) return;
+    e.preventDefault();
+  }
+
+  // Ctrl+Shift+V for the guest (weston-terminal's paste), with the modifiers not held already.
+  pasteKeys() {
+    const held = new Set([...this.pressed, ...(this.inputPressed ?? [])]);
+    const mods = [[KEYS.ControlLeft, KEYS.ControlRight], [KEYS.ShiftLeft, KEYS.ShiftRight]]
+      .filter(([l, r]) => !held.has(l) && !held.has(r)).map(([l]) => l);
+    // (After the keys typed before it, as one batch: frame())
+    this.typed([...mods.map((m) => [EV_KEY, m, 1]), [EV_KEY, KEYS.KeyV, 1], [EV_KEY, KEYS.KeyV, 0], ...mods.reverse().map((m) => [EV_KEY, m, 0])]);
+    this.counters.keys++;
   }
 
   // Whether the on-screen keyboard types for the display.
