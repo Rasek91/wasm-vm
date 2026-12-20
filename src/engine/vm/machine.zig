@@ -1711,12 +1711,12 @@ pub const Machine = struct {
         const fast = sctlr & (sysreg.sctlr_m | sysreg.sctlr_a) == sysreg.sctlr_m and (map.global or va >> 55 & 1 == 0);
         if (fast and !map.device() and m.bus.isRam(map.pa)) {
             const page = va & ~@as(u64, page_size - 1);
-            s.fast_tlb.el[el][FastTlb.index(va)] = .{
+            s.fast_tlb.fill(el, va, .{
                 .read = if (map.readable) page else FastTlb.invalid,
                 .write = if (map.writable) page else FastTlb.invalid,
                 .addend = (map.pa - ram_base) -% page,
                 .span = ~((@as(u64, 1) << map.shift) - 1),
-            };
+            });
         }
         return .{ .ok = map.pa | va % page_size };
     }

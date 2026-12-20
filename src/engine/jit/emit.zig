@@ -2181,11 +2181,16 @@ const Fn = struct {
         const va = l_scratch;
         const el: u64 = if (unpriv) 0 else f.regime.el;
         const table = state_fast_tlb + el * @sizeOf([FastTlb.entries]FastTlb.Entry);
-        // The entry's address: state + table + index * 32.
+        // The entry's address: state + table + index * 32 (the index: cpu/state.zig
+        // `FastTlb.index`).
         f.push(addr);
         w.local(.local_tee, va);
         w.i64Const(12);
         w.op(.i64_shr_u);
+        w.local(.local_get, va);
+        w.i64Const(FastTlb.index_fold);
+        w.op(.i64_shr_u);
+        w.op(.i64_xor);
         w.i64Const(FastTlb.entries - 1);
         w.op(.i64_and);
         w.i64Const(@ctz(@as(u64, @sizeOf(FastTlb.Entry))));
