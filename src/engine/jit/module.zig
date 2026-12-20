@@ -124,11 +124,12 @@ pub const Jit = struct {
     }
 
     /// Counts an interpreted execution of `e`, which just ran at `pc`, and compiles a region
-    /// from it once it is hot.
+    /// from it once it is hot: after `threshold` runs, or with more than one vCPU after
+    /// `Warm.min_local` runs if another vCPU compiled a region from it (`Warm`).
     pub fn hit(jit: *Jit, m: *machine.Machine, cpu: machine.Vcpu, e: *BlockCache.Entry, pc: u64) void {
         if (e.no_jit or cpu.cache.regionOf(e) != null) return;
         e.hits += 1;
-        if (e.hits >= jit.threshold) jit.compile(m, cpu, e, pc);
+        if (e.hits >= jit.threshold or (e.hits >= Warm.min_local and m.n_cpus > 1 and warm.has(e.pa, e.ctx))) jit.compile(m, cpu, e, pc);
     }
 
     fn compile(jit: *Jit, m: *machine.Machine, cpu: machine.Vcpu, entry: *BlockCache.Entry, pc: u64) void {
@@ -155,6 +156,7 @@ pub const Jit = struct {
             return;
         }
         cache.commitRegion(id, region.pages[0..region.n_pages], region.vpages[0..region.n_pages]);
+        if (m.n_cpus > 1) warm.put(entry.pa, entry.ctx);
         if (m.exact) {
             var insns: u64 = 0;
             for (region.entries[0..region.n]) |e| insns += e.block.insns;
@@ -243,6 +245,42 @@ pub const Jit = struct {
         return w.written();
     }
 };
+
+/// The blocks the vCPUs compiled regions from, by physical address and context, so a vCPU
+/// compiles the code another one already found hot after a few runs of its own instead of
+/// `Jit.threshold` (at smp=4 every vCPU would warm up the kernel separately). It then builds the
+/// same region from it, mostly, and V8 compiles the same module bytes once for all workers. A
+/// direct-mapped table of key tags in the shared memory (an engine static): a slot another
+/// block took only costs a vCPU the full warm-up of that block, and a tag that matches by
+/// chance an early compile. Check mode has one vCPU and doesn't use it.
+const Warm = struct {
+    const len = 1 << 15;
+    const shift: u6 = 64 - @ctz(@as(u64, len));
+    /// The runs on this vCPU before a block another vCPU compiled is compiled here too.
+    const min_local = 4;
+
+    slots: [len]u32 = @splat(0),
+
+    fn hash(pa: u64, ctx: u16) u64 {
+        return (pa >> 2 | @as(u64, ctx) << 48) *% 0x9e37_79b9_7f4a_7c15;
+    }
+
+    fn tag(h: u64) u32 {
+        return @as(u32, @truncate(h >> 16)) | 1;
+    }
+
+    fn put(w: *Warm, pa: u64, ctx: u16) void {
+        const h = hash(pa, ctx);
+        @atomicStore(u32, &w.slots[@intCast(h >> shift)], tag(h), .unordered);
+    }
+
+    fn has(w: *Warm, pa: u64, ctx: u16) bool {
+        const h = hash(pa, ctx);
+        return @atomicLoad(u32, &w.slots[@intCast(h >> shift)], .unordered) == tag(h);
+    }
+};
+
+var warm: Warm = .{};
 
 /// The blocks of a region being collected, at the VAs they have in the region's frame.
 const Region = struct {
