@@ -74,6 +74,7 @@
 //   ?background=run  the vCPUs keep running while the page is hidden (by default they pause, below)
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
+//   ?fresh=1         boots instead of resuming the image's prebuilt boot snapshot (below)
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
 //   #wisp=<url>&token=<token>&dns=<ip[:port]>&ipv6=0
@@ -178,6 +179,19 @@
 //   - the disks go back to the snapshot (the writes since are discarded);
 //   - check mode's snapshots also have the disks' writes (in memory there); a resumed run's input
 //     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
+// The guest's kernel reseeds its RNG after every resume (but check mode's): the VM generation ID
+// (dev/vmgenid.zig) changes, so machines resumed from one snapshot draw different random numbers.
+//
+// The prebuilt boot snapshot (build/site.sh: <image>/boot-snapshot.json and .snapshot, the demo
+// booted to its prompt in headless Chrome, exported): a visit with the image's defaults resumes it
+// instead of booting, its clock caught up at once. That is: no ?resume=, ?import=, ?replay=,
+// ?check=1 or ?fresh=1, no URL option but ?image=, ?cache=, ?background=, ?prefetch= and ?mem=,
+// ?smp=, ?ram= as the snapshot's, nothing after the #, a device with that RAM (device.js) and as
+// many cores as its vCPUs, and nothing of the visitor's own for the image yet: no snapshot, no disk
+// writes (it would undo them). Any other visit boots, and so does one whose download or import fails.
+// The terminal (and window.vmLive.output) shows the boot's last output, the status line says it
+// resumed the prebuilt snapshot, and "Boot fresh" (?fresh=1) boots instead (`window.vmPrebuilt`
+// says what became of it).
 //
 // Settings (settings.js): the "Settings" button's panel sets the image, RAM, vCPUs, display, GPU,
 // keyboard layout, network and shared directory by going to the URL with those options (shown, to bookmark or share).
@@ -223,7 +237,7 @@ import { ShareFiles, filesPanel } from './sharefiles.js';
 import { opfsDirectory } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
-import { diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
+import { DISKS, diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
@@ -246,6 +260,7 @@ const params = new URLSearchParams(location.search);
 let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
+const fresh = params.get('fresh') === '1';
 // Resuming: the guest's clock catches up with the time the snapshot sat (not in check mode).
 const catchUp = params.get('catchup') !== '0' && !check;
 const threshold = Number(params.get('threshold') ?? (check ? 1 : params.has('bare') ? 512 : 1024));
@@ -654,6 +669,60 @@ function finish(result) {
 // vm/machine.zig `selfLoop`; with IRQs on and a timer armed it's a wait, `idle`).
 const CLEAN_STOPS = ['self_loop', 'poweroff', 'reset'];
 
+// The image's prebuilt boot snapshot, imported (its meta.json, with `prebuilt`: its JSON), if this
+// visit takes it (main.js's notes above: the settings, nothing of the visitor's own for the image);
+// else null. Throws if the download or the import fails.
+// `window.vmPrebuilt.state` says what became of it: none (the image has none), not taken (`why`),
+// failed, resumed.
+async function prebuiltSnapshot(image, imageHex, diskIds, imageRam) {
+  const json = new URL('boot-snapshot.json', image.base).href;
+  // (Past the service worker: not kept in its caches, and streamed.)
+  const response = await fetch(json, { cache: 'no-store' }).catch(() => null);
+  if (!response?.ok) {
+    window.vmPrebuilt = { state: 'none' };
+    return null;
+  }
+  const j = await response.json();
+  const notTaken = (why) => {
+    window.vmPrebuilt = { state: 'not taken', why };
+    console.info(`prebuilt boot snapshot: not taken: ${why}`);
+    return null;
+  };
+  const want = (name, value, fallback) => (params.has(name) ? params.get(name) === String(value) : fallback);
+  if (!want('mem', j.mem, true)) return notTaken(`?mem=${params.get('mem')}, the snapshot's is ${j.mem}`);
+  if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
+  if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
+  if ((await listSnapshots(imageHex)).length > 0) return notTaken('this browser has snapshots of the image');
+  for (const id of diskIds) {
+    try {
+      const dir = await opfsDirectory(`${DISKS}/${id}`, false);
+      const data = await (await dir.getFileHandle('data')).getFile();
+      if (data.size > 0) return notTaken('this browser has disk writes of the image');
+    } catch (e) {
+      // (None: fine. Open in another tab, or anything else: not ours to judge, so a boot.)
+      if (e?.name !== 'NotFoundError' && e?.name !== 'TypeError') return notTaken(`its disk writes: ${e?.message ?? e}`);
+    }
+  }
+  if (j.engine !== (await engineOf(j.mem))) return notTaken('it is of another engine build');
+  const url = new URL(j.file, image.base).href;
+  const file = await fetch(url, { cache: 'no-store' });
+  if (!file.ok) throw new Error(`${url}: HTTP ${file.status}`);
+  // The download's progress on the status line, as the import reads it.
+  let loaded = 0;
+  const total = j.bytes ?? (Number(file.headers.get('content-length')) || null);
+  const body = file.body.pipeThrough(new TransformStream({
+    transform(piece, out) {
+      loaded += piece.length;
+      downloading(url, { loaded, total });
+      out.enqueue(piece);
+    },
+  }));
+  const t0 = performance.now();
+  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, engineOf, name: 'prebuilt boot snapshot' });
+  console.info(`prebuilt boot snapshot: ${m.id}, ${mb(loaded)} MB downloaded and imported in ${Math.round(performance.now() - t0)} ms`);
+  return { ...m, prebuilt: { ...j, id: m.id, downloaded: loaded, importMs: performance.now() - t0 } };
+}
+
 async function exists(url) {
   return fetchRetry(url, { init: { method: 'HEAD' }, anyStatus: true, read: (r) => r.ok, patience: BOOT_PATIENCE_MS });
 }
@@ -905,6 +974,28 @@ async function main() {
     search.delete('import');
     search.set('resume', m.id);
     history.replaceState(null, '', `${location.pathname}?${search}${location.hash}`);
+  }
+  // The prebuilt boot snapshot, on a visit with the image's defaults (above). `bootFresh`: this
+  // page booting instead.
+  let prebuilt = null;
+  const bootFresh = () => {
+    const search = new URLSearchParams(location.search);
+    search.set('fresh', '1');
+    leaveFor(`${location.pathname}?${search}${location.hash}`);
+  };
+  const prebuiltWanted = !resume && !check && !fresh && !bare && !oci && imageUrl && image && !location.hash.slice(1) &&
+    [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k));
+  if (prebuiltWanted) {
+    try {
+      prebuilt = await prebuiltSnapshot(image, imageHex, diskIds, ramMiB);
+    } catch (e) {
+      window.vmPrebuilt = { state: 'failed', error: e.message };
+      console.warn(`prebuilt boot snapshot: ${e.message}`);
+      status(`prebuilt boot snapshot: ${e.message}; booting instead`, true, 5000);
+    }
+    if (prebuilt) resume = prebuilt.id;
+  } else {
+    window.vmPrebuilt = { state: 'not wanted' };
   }
   linkManifest(imageUrl ?? (oci ? `#oci=${oci.ref}` : null));
   // The default RAM scaled to the device (a snapshot's own RAM below goes first); check mode's
@@ -1482,10 +1573,11 @@ async function main() {
           get behindMs() {
             return options.clockJump ? Math.max(clockMs - new Float64Array(options.clockJump, 0, 1)[0], 0) : clockMs;
           } };
-        status(`${autoResumed ? 'the browser discarded the hidden tab: ' : ''}resumed snapshot ${snapshot.id} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
+        status(`${autoResumed ? 'the browser discarded the hidden tab: ' : ''}${prebuilt ? 'resumed the prebuilt boot snapshot, no boot ("Boot fresh" boots)' : `resumed snapshot ${snapshot.id}`} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
           `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''}` +
           `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
+        if (prebuilt) window.vmPrebuilt = { state: 'resumed', ...prebuilt.prebuilt, output: undefined };
         // The automatic snapshot it came from: still the machine's state while hidden, else gone.
         if (autoResumed && hiddenPaused) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
         else if (autoResumed) dropAutoSnapshot();
@@ -1613,6 +1705,13 @@ async function main() {
         break;
       }
       case 'error': {
+        // The prebuilt boot snapshot didn't resume: a boot instead.
+        if (prebuilt && !window.vmResumed) {
+          console.warn(`prebuilt boot snapshot: vCPU ${data.cpu}: ${data.message}; booting instead`);
+          window.vmPrebuilt = { state: 'failed', error: data.message };
+          bootFresh();
+          break;
+        }
         // A replay that went wrong: how far its output was the same.
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
@@ -1656,6 +1755,18 @@ async function main() {
     if (!check) clockMs = Math.max(options.timeOrigin - (snapshot.clockOrigin ?? options.timeOrigin), 0);
   }
   if (!check) options.clockJump = newClockJump(catchUp ? clockMs : 0);
+  // The prebuilt boot snapshot: its clock catches up in one step, at once (the demo's guest has no
+  // watchdogs that a jump of days would upset), the terminal shows what the boot printed last, and
+  // "Boot fresh" boots instead.
+  if (prebuilt) {
+    options.quickCatchUp = true;
+    // (In the output too, as the guest printed it: a page or a test waiting for the prompt sees it.)
+    output = (prebuilt.prebuilt.output ?? '').replace(/\x1b\[[0-9;?]*[tnc]/g, '');
+    term.write(output);
+    const button = document.getElementById('fresh');
+    button.hidden = false;
+    button.onclick = bootFresh;
+  }
 
   // The guest powered off or reset (worker.js has closed the disks' files and sent the writes it
   // kept in memory, `kept`): the workers go, the network waits for the next machine (a Wisp

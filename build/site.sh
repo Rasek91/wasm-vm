@@ -23,6 +23,14 @@
 #                          asks; a list of an older image only costs its own download (an entry
 #                          whose chunk changed is skipped). More flags for that e2e (e.g. its
 #                          ports) in RECORD_FLAGS.
+#   image/boot-snapshot.snapshot, image/boot-snapshot.json   the demo's prebuilt boot snapshot: the
+#                          image booted to its shell prompt in headless Chrome (`zig build e2e --
+#                          --boot-snapshot`: the page's defaults, no network, 2 vCPUs, the image's
+#                          512 MiB), snapshotted and exported, and what the page needs to resume it
+#                          (its settings, engine build, size, the boot's last output). A visit with
+#                          the defaults resumes it instead of booting (web/main.js). Made with the
+#                          boot sets (and RECORD_FLAGS), by this build's engines, so every deploy has
+#                          its own; BOOT_SNAPSHOT=0 makes none (the page boots then).
 # and checks GitHub Pages' limits: every file under 100 MB, the whole site under 1 GB.
 #   build/site.sh [out dir (default zig-out/site)] [work dir (default: build/demo-image.sh's)]
 # (the desktop's work dir: <work dir>-desktop, by default build/demo-image.sh's for DEMO=desktop)
@@ -50,15 +58,23 @@ for name in google-chrome google-chrome-stable chromium chromium-browser chrome;
   browser=$(command -v "$name" || true)
 done
 if [ "${RECORD_BOOT:-1}" = 0 ]; then
-  echo "boot sets: not recorded (RECORD_BOOT=0)"
+  echo "boot sets and boot snapshot: not made (RECORD_BOOT=0)"
 elif [ -z "$browser" ]; then
-  echo "boot sets: not recorded, no Chrome or Chromium (\$CHROME): the page reads the disks as the guest asks" >&2
+  echo "boot sets and boot snapshot: not made, no Chrome or Chromium (\$CHROME): the page reads the disks as the guest asks, and boots" >&2
 else
   for d in image desktop; do
     # shellcheck disable=SC2086
     zig build e2e ${ZIG_BUILD_FLAGS:-} -De2e-root="$OUT" -De2e-image="$OUT/$d" -- --record "$OUT/$d/boot-chunks.json" \
       $([ "$d" = desktop ] && echo --record-display) ${RECORD_FLAGS:-}
   done
+  # The demo's prebuilt boot snapshot (not the desktop's: its 3D renderer can't be snapshotted, and
+  # its page has #display= anyway).
+  if [ "${BOOT_SNAPSHOT:-1}" = 0 ]; then
+    echo "boot snapshot: not made (BOOT_SNAPSHOT=0)"
+  else
+    # shellcheck disable=SC2086
+    zig build e2e ${ZIG_BUILD_FLAGS:-} -De2e-root="$OUT" -De2e-image="$OUT/image" -- --boot-snapshot "$OUT/image" --smp 2 ${RECORD_FLAGS:-}
+  fi
 fi
 
 max_file=$((100 * 1000 * 1000))

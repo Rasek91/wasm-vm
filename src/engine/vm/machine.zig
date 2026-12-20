@@ -56,6 +56,7 @@ const Gpu = gpu.Gpu;
 const input = @import("../dev/virtio/input.zig");
 const Input = input.Input;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
+const Vmgenid = @import("../dev/vmgenid.zig").Vmgenid;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const virtio_queue = @import("../dev/virtio/queue.zig");
 const Trace = @import("trace.zig").Trace;
@@ -65,6 +66,7 @@ pub const gic_dist_base: u64 = 0x0800_0000;
 pub const gic_cpu_base: u64 = 0x0801_0000;
 pub const pl011_base: u64 = 0x0900_0000;
 pub const pl031_base: u64 = 0x0901_0000;
+pub const vmgenid_base: u64 = 0x0902_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
 /// take them in the order they are attached (`attachDisk`, `attachNet`, `attachShare`, `attachGpu`,
 /// `attachInput`).
@@ -74,6 +76,8 @@ pub const ram_base: u64 = 0x4000_0000;
 pub const pl011_irq = gic.spi_base + 1;
 /// The PL031's interrupt (SPI 2, as on QEMU's virt board): its alarm.
 pub const pl031_irq = gic.spi_base + 2;
+/// The VM generation ID's interrupt (SPI 3, edge-triggered): it changed (a resume).
+pub const vmgenid_irq = gic.spi_base + 3;
 pub const virtio_irq = gic.spi_base + 16;
 /// Disks at most (virtio-blk).
 pub const max_disks = 4;
@@ -81,8 +85,9 @@ pub const max_disks = 4;
 pub const max_inputs = 3;
 /// virtio-mmio slots in use at most.
 pub const max_virtio = 8;
-/// The devices that are always there: the GIC's two parts, the PL011 and the PL031.
-const fixed_devices = 4;
+/// The devices that are always there: the GIC's two parts, the PL011, the PL031 and the VM
+/// generation ID.
+const fixed_devices = 5;
 
 /// A memory-mapped device. `offset` is relative to `base`; `cpu` is the index of the vCPU that
 /// accesses it (for banked registers).
@@ -429,6 +434,7 @@ pub const Machine = struct {
     gic: Gic,
     uart: Pl011,
     rtc: Pl031,
+    vmgenid: Vmgenid,
     /// virtio-blk, as disks are attached (`attachDisk`): `n_disks` of them.
     blks: [max_disks]Blk,
     n_disks: u32,
@@ -493,11 +499,13 @@ pub const Machine = struct {
         m.code = .{ .pages = code_pages, .cpus = m.cpus[0..n_cpus] };
         m.bus = .{ .ram = ram, .devices = &.{}, .code = &m.code };
         m.rtc = .{ .counter = .{ .ctx = m, .f = rtcCounter }, .gic = &m.gic, .irq = pl031_irq };
+        m.vmgenid = .{ .gic = &m.gic, .irq = vmgenid_irq };
         m.devices[0..fixed_devices].* = .{
             .{ .base = gic_dist_base, .size = gic.dist_size, .ctx = &m.gic, .read = distRead, .write = distWrite },
             .{ .base = gic_cpu_base, .size = gic.cpu_size, .ctx = &m.gic, .read = cpuRead, .write = cpuWrite },
             m.uart.device(pl011_base),
             m.rtc.device(pl031_base),
+            m.vmgenid.device(vmgenid_base),
         };
         for (&m.blks) |*b| {
             b.init(m.bus.dma(), &m.gic, 0);
@@ -676,6 +684,7 @@ pub const Machine = struct {
         m.rtc.epoch_ms = other.rtc.epoch_ms;
         m.rtc.offset = other.rtc.offset;
         m.rtc.regs = other.rtc.regs;
+        m.vmgenid.id = other.vmgenid.id;
         for (&m.blks, &other.blks) |*b, *o| b.copyFrom(o);
         m.n_disks = other.n_disks;
         m.net.copyFrom(&other.net);

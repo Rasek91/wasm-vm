@@ -337,6 +337,13 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // The snapshot's data is in place: the machine can run.
     snapshotLoaded: () => vm.vm_snapshot_loaded(),
 
+    // After a resume: a new VM generation ID (16 bytes), which the guest's kernel reseeds its RNG
+    // from (dev/vmgenid.zig).
+    renewGeneration(id) {
+      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, 16).set(id);
+      vm.vm_renew_generation();
+    },
+
     // The real-time clock: the epoch time (seconds, with a fraction) when the counter was zero.
     setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),
 

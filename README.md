@@ -50,7 +50,9 @@ image, `alpine:3.24`, as an OCI image layout in zig-out/oci/alpine) and puts it 
 static OCI registry, `registry/` (build/static-registry.sh, below), records each demo's boot set
 (`image/boot-chunks.json`, `desktop/boot-chunks.json`: the disk chunks its boot reads up to the
 shell prompt, in order, from a boot of the image just built in headless Chrome, `zig build e2e --
---record`; skipped without Chrome or with `RECORD_BOOT=0`), and checks GitHub Pages'
+--record`; skipped without Chrome or with `RECORD_BOOT=0`), makes the demo's prebuilt boot snapshot
+(`image/boot-snapshot.snapshot` and `.json`, below: `zig build e2e -- --boot-snapshot`, 2 vCPUs;
+skipped with them, or with `BOOT_SNAPSHOT=0`), and checks GitHub Pages'
 limits: every file under 100 MB and the site under 1 GB (it is about 253 MB, 3900 files: the demo
 64 MB, the desktop demo 178 MB). The demo images are reproducible: the same APKINDEX (the
 branch's packages at the time) gives the same image, byte for byte, on any machine (times are
@@ -78,7 +80,12 @@ build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (
 a fresh token and the default egress policy, launches headless Chrome on a fresh profile and drives
 it over the DevTools protocol (test/e2e, on the WebSocket client in src/websocket/client.zig)
 through these scenarios (`-- --only <list>` runs some of them; each also runs alone, on a page of
-its own; about 2 minutes for all of them here):
+its own; about 2 minutes for all of them here; every page but `prebuilt`'s has `?fresh=1`, so it
+boots):
+- `prebuilt` (first, on the fresh profile): the page with no options resumes the image's prebuilt
+  boot snapshot (skipped where the image has none), the guest's clock is the host's, the kernel saw
+  the VM generation ID's interrupt once, and a second visit (after `#reset`) reads other bytes from
+  `/dev/urandom` than the first.
 - `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`.
 - `apk`: `apk update`, every package of `/etc/apk/world` installed (`apk info -e`), `apk add less`
   installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` (also with
@@ -111,6 +118,10 @@ browser's logs.
   by something else, e.g.
   `python3 -m http.server -d zig-out/site 8000` and `--url http://127.0.0.1:8000/`: without the
   COOP/COEP headers the page is isolated by its service worker, `sw.js` (it says which).
+- `--boot-snapshot <dir>` runs no scenario: it boots the page (`?fresh=1`, with `--mem` and
+  `--smp`, no network) to the shell prompt, takes a snapshot and writes its export and what the
+  page needs to resume it by default to `<dir>/boot-snapshot.snapshot` and `.json` (build/site.sh,
+  above). `--record <file>` likewise writes the boot set.
 - `--oci <ref>` boots an OCI image (`#oci=<ref>`, no network) instead of the scenarios and checks
   `uname -a` and `/etc/os-release`, e.g. from the site's own registry:
   `--url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24`.
@@ -1166,6 +1177,42 @@ site of that commit and the other way round). A page
 of `?kernel=` URLs (instead of an image) names its image by those URLs, so its exports only import
 on the same URLs.
 
+Every resume gives the guest a new VM generation ID (a `microsoft,vmgenid` device in the device
+tree, which Linux 6.10 and later read; the demos' kernels have it built in): the kernel reseeds its
+random number generator from it at once, so two machines resumed from one snapshot (two visits,
+two tabs, two browsers) draw different random numbers, keys and UUIDs from then on. Check mode
+doesn't change it, so its runs replay. (`/proc/sys/kernel/random/boot_id` is made once per boot,
+so it stays the snapshot's; `head -c16 /dev/urandom | od` differs.)
+
+The prebuilt boot snapshot: the site's demo comes with one, so a first visit gets a shell about
+half a second after a 15 MB download instead of booting (about 15 s after a 16 MB download, here).
+build/site.sh boots the demo just built in headless Chrome to its prompt, takes a snapshot and
+exports it as `image/boot-snapshot.snapshot`, with `image/boot-snapshot.json` (its settings, the
+engine build, its size and the boot's last lines of output); every deploy makes its own, with its
+engines (a snapshot only resumes on the build that took it). The page resumes it (imported as any
+`?import=`, named "prebuilt boot snapshot" in "Snapshots") when the visit uses the image's
+defaults and the browser has nothing of its own for the image yet:
+- no URL options but `?image=` (and `?mem=32`, `?smp=2`, `?ram=512`, the snapshot's, or `?cache=`,
+  `?background=`, `?prefetch=`), nothing after the `#` (no network, shared folder of its own,
+  display, ...), not check mode, no `?resume=`, `?import=` or `?replay=`;
+- a device with the RAM and cores for it: the snapshot has 2 vCPUs and the image's 512 MiB, which
+  is the default RAM on a device of 2 GB or more and needs 2 cores (device.js). A resume takes the
+  snapshot's vCPUs, so a PC with 4 or more cores gets 2 there instead of its default 4 (the boot is
+  what more vCPUs speed up most). One snapshot for every device keeps the site and the CI run
+  small: one at 4 vCPUs too would be another 15 MB and boot;
+- no snapshot and no disk writes of the image in this browser: resuming would put the disk back to
+  the boot's and drop them. So the first visit resumes it, a later one boots its disk as it is
+  then (as it did before), and "Reset disk" makes the next visit a first one again.
+
+Anything else boots, and so does a visit whose download, import or resume fails (it boots with
+`?fresh=1`). Before the snapshot the site build drops the guest's page cache and zeroes its free
+memory (19 MB down to 15: what the guest reads again comes from the disk as it reads it). The
+terminal shows the boot's last lines (the motd and the prompt), the status line
+says "resumed the prebuilt boot snapshot", and the guest's clock catches up with the time since
+the site was built in one step, at once (the demo has no watchdogs that the jump would upset): so
+`date` is right at the prompt. "Boot fresh" in the bar (`?fresh=1`) boots instead.
+`window.vmPrebuilt` says what became of it (`state`: none, not taken with `why`, failed, resumed).
+
 Or run a bare test program:
 ```sh
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
@@ -1265,6 +1312,7 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   up with the time the snapshot sat (above; check mode never catches up)
 - `?background=run`: the vCPUs keep running while the page is hidden (by default they pause, above)
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
+- `?fresh=1`: boot, instead of resuming the image's prebuilt boot snapshot (above)
 - `#reset`: discard the image's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)

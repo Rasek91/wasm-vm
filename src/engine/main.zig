@@ -285,7 +285,19 @@ pub const Vm = struct {
         }, ram[0..image.dtb_max]);
         vm.machine.psci = true;
         vm.ram_fresh = false;
+        // The VM generation ID from the seed: check mode's is the same every run.
+        var id: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(seed, &id, .{});
+        vm.machine.vmgenid.id = id[0..16].*;
         vm.reset(machine.ram_base + kernel.entry, machine.ram_base);
+    }
+
+    /// A new VM generation ID (dev/vmgenid.zig), after a resume: the guest's kernel reseeds its
+    /// RNG from it, so machines resumed from one snapshot differ.
+    pub fn renewGeneration(vm: *Vm, id: [16]u8) void {
+        vm.machine.bus.lock.acquire();
+        defer vm.machine.bus.lock.release();
+        vm.machine.vmgenid.renew(id);
     }
 
     pub fn vcpu(vm: *Vm, cpu: u32) machine.Vcpu {
@@ -1615,6 +1627,12 @@ export fn vm_snapshot_loaded() void {
     instance.restored();
 }
 
+/// After a resume (`vm_snapshot_loaded`): a new VM generation ID, the 16 bytes at `vm_boot_buffer`,
+/// and its interrupt.
+export fn vm_renew_generation() void {
+    instance.renewGeneration(boot_buffer[0..16].*);
+}
+
 export fn vm_snapshot_text() u32 {
     return address(&snapshot_text);
 }
@@ -1700,6 +1718,7 @@ test {
     _ = @import("cpu/a64/tests_simd.zig");
     _ = @import("dev/pl011.zig");
     _ = @import("dev/pl031.zig");
+    _ = @import("dev/vmgenid.zig");
     _ = @import("dev/virtio/queue.zig");
     _ = @import("dev/virtio/mmio.zig");
     _ = blk;

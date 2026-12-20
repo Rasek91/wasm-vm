@@ -4,7 +4,11 @@
 //! egress policy), launches Chrome (or Chromium) on a fresh profile, and drives it over the
 //! DevTools protocol (cdp.zig, on src/websocket/client.zig) through these scenarios, in this order
 //! (`--only` picks some; each runs alone too, on a page of its own when the one before isn't
-//! what it needs):
+//! what it needs; every page but prebuilt's boots, with ?fresh=1):
+//!   prebuilt  first, on the fresh profile: the page with no options resumes the image's prebuilt
+//!             boot snapshot (image/boot-snapshot.json, from `--boot-snapshot`), the guest's clock
+//!             is the host's, and a second visit (after #reset) reads other random bytes from
+//!             /dev/urandom than the first (the VM generation ID). Skipped where the image has none.
 //!   boot      the page with `#wisp=`: the shell prompt, `uname -a`, http:// and https://example.com
 //!             with `wget` in the guest
 //!   apk       the demo's apk database: `apk update`, every package of /etc/apk/world installed
@@ -30,10 +34,14 @@
 //! `--record <file>` runs no scenario: it boots the page without a network (with `#display=1`
 //! too for `--record-display`) and writes the image's boot set at the shell prompt to <file>
 //! (`window.vmBootChunks()`: the chunks the boot read, in order, as the page's prefetch wants
-//! its boot-chunks.json; build/site.sh records the demos' with it).
+//! its boot-chunks.json; build/site.sh records the demos' with it). `--boot-snapshot <dir>` runs
+//! none either: it boots the page (?fresh=1, ?smp= and ?mem= as given, no network) to the shell
+//! prompt, takes a snapshot and writes its export to <dir>/boot-snapshot.snapshot, and
+//! <dir>/boot-snapshot.json with what the page needs to resume it by default: its ?mem=, ?smp=,
+//! ?ram=, engine build, size and the boot's last output (build/site.sh makes the demos' with it).
 //!
 //!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--only <list>]
-//!       [--record <file> [--record-display]]
+//!       [--record <file> [--record-display]] [--boot-snapshot <dir>]
 //!       [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
 //!       [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
@@ -58,14 +66,15 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only boot,apk,overlay,reboot,snapshot,share,display] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display] [--record <file> [--record-display]]
+    \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
     \\           [--chrome <file>] [--timeout <s>] [--keep]
     \\           [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
     \\
 ;
 
-pub const Scenario = enum { boot, apk, overlay, reboot, snapshot, share, display };
+pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display };
 
 const Options = struct {
     wasm_vm: []const u8 = "",
@@ -77,6 +86,7 @@ const Options = struct {
     only_given: bool = false,
     record: ?[]const u8 = null,
     record_display: bool = false,
+    boot_snapshot: ?[]const u8 = null,
     mem: []const u8 = "32",
     smp: u8 = 1,
     chrome: ?[]const u8 = null,
@@ -115,6 +125,8 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.oci = value;
         } else if (std.mem.eql(u8, flag, "--record")) {
             o.record = value;
+        } else if (std.mem.eql(u8, flag, "--boot-snapshot")) {
+            o.boot_snapshot = value;
         } else if (std.mem.eql(u8, flag, "--only")) {
             o.only = .initEmpty();
             o.only_given = true;
@@ -143,8 +155,8 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     // An OCI image has its own checks, and no network.
     if (o.oci != null and o.only_given) return error.InvalidArgs;
     // A recording runs no scenario (and needs no network).
-    if (o.record != null) {
-        if (o.oci != null or o.only_given) return error.InvalidArgs;
+    if (o.record != null or o.boot_snapshot != null) {
+        if (o.oci != null or o.only_given or (o.record != null and o.boot_snapshot != null)) return error.InvalidArgs;
         o.only = .initEmpty();
     }
     if (o.record_display and o.record == null) return error.InvalidArgs;
@@ -340,6 +352,8 @@ fn e2e(run: *Run) !void {
         try ociBoot(&page, arena);
     } else if (run.options.record) |file| {
         try record(&page, arena, file);
+    } else if (run.options.boot_snapshot) |dir_path| {
+        try bootSnapshot(&page, arena, dir_path);
     } else {
         // Every scenario asked for, even after one failed (on a fresh page then).
         var failed: usize = 0;
@@ -349,6 +363,7 @@ fn e2e(run: *Run) !void {
             const t0 = run.seconds();
             run.log("== {t}", .{scenario});
             const result = switch (scenario) {
+                .prebuilt => prebuilt(&page, arena),
                 .boot => boot(&page, arena),
                 .apk => apk(&page, arena),
                 .overlay => overlay(&page, arena),
@@ -414,7 +429,8 @@ const Page = struct {
 
     const Until = enum { prompt, marker, resumed };
 
-    /// The page's URL for `kind`, with `extra` (`&name=value...`) after mem= and smp=.
+    /// The page's URL for `kind`, with `extra` (`&name=value...`) after mem= and smp=; it boots
+    /// (fresh=1: not the prebuilt boot snapshot).
     fn url(p: *Page, arena: std.mem.Allocator, kind: Kind, extra: []const u8) ![]const u8 {
         const run = p.run;
         const sep: []const u8 = if (std.mem.findScalar(u8, run.page_url, '?') != null) "&" else "?";
@@ -425,7 +441,7 @@ const Page = struct {
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
             .plain => "",
         };
-        return std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}{s}{s}", .{ run.page_url, sep, run.options.mem, run.options.smp, extra, hash });
+        return std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}&fresh=1{s}{s}", .{ run.page_url, sep, run.options.mem, run.options.smp, extra, hash });
     }
 
     /// Opens `target` in the tab; the output starts over.
@@ -710,6 +726,127 @@ fn record(p: *Page, arena: std.mem.Allocator, file: []const u8) !void {
     run.log("recorded the boot set: {d} chunks, to {s}", .{ parsed.chunks.len, file });
 }
 
+/// `--boot-snapshot`: the page booted to its shell prompt (no network), a snapshot of it exported
+/// to `dir`/boot-snapshot.snapshot, and `dir`/boot-snapshot.json (the page's web/main.js
+/// prebuiltSnapshot reads it).
+fn bootSnapshot(p: *Page, arena: std.mem.Allocator, dir_path: []const u8) !void {
+    const run = p.run;
+    try p.open(arena, .plain);
+    // (What the boot started settles first: the overlay's compaction, the services.)
+    try run.io.sleep(.fromSeconds(5), .awake);
+    // What the terminal showed last (from a line's start, without the shell's size queries, which
+    // the page's terminal would answer into the guest's input): before the command below.
+    const output = try p.evaluate(arena,
+        \\(() => { let o = (window.vmLive?.output ?? '').slice(-2000); const nl = o.indexOf('\n'); if (nl >= 0) o = o.slice(nl + 1);
+        \\  return o.replace(/\x1b\[[0-9;?]*[tnc]/g, ''); })()
+    );
+    // The page cache out of the RAM (the snapshot is smaller; what the guest reads again comes
+    // from the disk, fetched as it reads it), and the command out of the shell's history.
+    _ = try p.check(arena, .{ .command = "sync; echo 3 > /proc/sys/vm/drop_caches; free -m; dd if=/dev/zero of=/dev/null bs=$(awk '/MemFree/ { print int($2 / 1024) - 48 }' /proc/meminfo)M count=1; history -c; free -m", .show = true, .timeout_s = 120 });
+    try run.io.sleep(.fromSeconds(1), .awake);
+    const taken = try p.evaluate(arena,
+        \\window.vmSnapshot.take().then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, mem: String(m.mem), smp: m.smp, ram: m.ram, engine: m.engine }))
+    );
+    const Taken = struct { id: []const u8, bytes: u64, mem: []const u8, smp: u32, ram: u32, engine: []const u8 };
+    const meta = std.json.parseFromSliceLeaky(Taken, arena, taken, .{ .ignore_unknown_fields = true }) catch {
+        run.log("FAIL: the snapshot's meta isn't one: {s}", .{taken});
+        return error.BadAnswer;
+    };
+    run.log("snapshot {s}: {d} bytes, mem={s} smp={d} ram={d}", .{ meta.id, meta.bytes, meta.mem, meta.smp, meta.ram });
+    // The export, from the page in base64 pieces.
+    const size_text = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\window.vmSnapshot.exportBlob('{s}').then((b) => {{ window.e2eExport = b; return String(b.size); }})
+    , .{meta.id}));
+    const size = std.fmt.parseInt(usize, size_text, 10) catch return error.BadAnswer;
+    const bytes = try arena.alloc(u8, size);
+    const piece = 4 << 20;
+    var at: usize = 0;
+    while (at < size) : (at += piece) {
+        const b64 = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+            \\(async () => {{ const b = new Uint8Array(await window.e2eExport.slice({d}, {d}).arrayBuffer()); let s = '';
+            \\  for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768)); return btoa(s); }})()
+        , .{ at, at + piece }));
+        const n = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.BadAnswer;
+        if (n != @min(piece, size - at)) return error.BadAnswer;
+        std.base64.standard.Decoder.decode(bytes[at..][0..n], b64) catch return error.BadAnswer;
+    }
+    const file = "boot-snapshot.snapshot";
+    const json = try std.json.Stringify.valueAlloc(arena, .{
+        .file = file,
+        .bytes = size,
+        .mem = meta.mem,
+        .smp = meta.smp,
+        .ram = meta.ram,
+        .engine = meta.engine,
+        .output = output,
+    }, .{});
+    var buffer: [4096]u8 = undefined;
+    const cwd = Io.Dir.cwd();
+    try cwd.writeFile(run.io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "{s}/{s}", .{ dir_path, file }), .data = bytes });
+    try cwd.writeFile(run.io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "{s}/boot-snapshot.json", .{dir_path}), .data = try std.fmt.allocPrint(arena, "{s}\n", .{json}) });
+    run.log("boot snapshot: {d} bytes, to {s}/{s} and boot-snapshot.json", .{ size, dir_path, file });
+}
+
+/// The page with no options on the fresh profile resumes the image's prebuilt boot snapshot (if it
+/// has one), its clock is the host's, and a second visit's guest has other random numbers.
+fn prebuilt(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    var urandom: [2][]const u8 = undefined;
+    for (0..2) |visit| {
+        const t0 = run.seconds();
+        // The second visit: #reset discards the first's snapshot and disk writes, so it's a first visit again.
+        try p.navigate(arena, if (visit == 0) run.page_url else try std.fmt.allocPrint(arena, "{s}#reset", .{run.page_url}));
+        const state = try p.waitEvaluate(arena, "window.vmPrebuilt ? JSON.stringify({ ...window.vmPrebuilt, output: undefined }) : ''", 120) orelse {
+            run.log("FAIL: the page didn't say whether it resumes a prebuilt boot snapshot", .{});
+            return error.CheckFailed;
+        };
+        if (std.mem.find(u8, state, "\"state\":\"none\"") != null) {
+            run.log("skipped: the image has no prebuilt boot snapshot ({s})", .{state});
+            p.kind = null;
+            return;
+        }
+        if (std.mem.find(u8, state, "\"state\":\"resumed\"") == null) {
+            run.log("FAIL: the fresh profile didn't take the prebuilt boot snapshot: {s}", .{state});
+            return error.CheckFailed;
+        }
+        const resumed_s = try p.waitFor(.resumed, 0, 120);
+        p.kind = .plain;
+        run.log("visit {d}: resumed the prebuilt boot snapshot {d:.1} s after the navigation: {s}; {s}", .{
+            visit + 1, resumed_s - t0, state, try p.evaluate(arena, "JSON.stringify(window.vmResumed)"),
+        });
+        const text = try p.check(arena, .{ .command = "echo rnd=$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \\n')", .expect = &.{"rnd="} });
+        const at = std.mem.find(u8, text, "rnd=").? + 4;
+        urandom[visit] = std.mem.trim(u8, text[at..][0..@min(32, text.len - at)], " \r\n");
+        run.log("ok: prompt {d:.1} s after the navigation; /dev/urandom: {s}", .{ run.seconds() - t0, urandom[visit] });
+        try guestClock(p, arena);
+        // The kernel saw the VM generation ID change once: the resume's interrupt.
+        _ = try p.check(arena, .{ .command = "awk -v n=$(nproc) '/vmgenid/ { s = 0; for (i = 2; i <= n + 1; i++) s += $i; print \"vmgenid-irqs=\" s, $NF, $(NF - 1) }' /proc/interrupts", .expect = &.{"vmgenid-irqs=1 vmgenid Edge"} });
+    }
+    if (std.mem.eql(u8, urandom[0], urandom[1])) {
+        run.log("FAIL: both visits read the same bytes from /dev/urandom: {s}", .{urandom[0]});
+        return error.CheckFailed;
+    }
+    run.log("ok: the two visits' guests read different random bytes", .{});
+    // The next scenarios start from no snapshots (their ?resume=1 is their own).
+    _ = try p.evaluate(arena, "window.vmSnapshot.list().then((l) => Promise.all(l.map((m) => window.vmSnapshot.remove(m.id)))).then(() => '')");
+}
+
+/// The guest's `date` against the host's clock: within 3 s.
+fn guestClock(p: *Page, arena: std.mem.Allocator) !void {
+    const text = try p.check(arena, .{ .command = "echo guest-time=$(date +%s)", .expect = &.{"guest-time="} });
+    const host = try std.fmt.parseFloat(f64, try p.evaluate(arena, "String(Date.now() / 1000)"));
+    const at = std.mem.find(u8, text, "guest-time=").? + "guest-time=".len;
+    var end = at;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    const guest: f64 = @floatFromInt(std.fmt.parseInt(u64, text[at..end], 10) catch 0);
+    // (`date +%s` truncates: up to a second behind, and the command takes a moment.)
+    if (@abs(guest - host) > 3) {
+        p.run.log("FAIL: the guest's clock is {d:.1} s off the host's after the resume", .{guest - host});
+        return error.CheckFailed;
+    }
+    p.run.log("ok: the guest's clock is {d:.1} s off the host's after the resume", .{guest - host});
+}
+
 fn boot(p: *Page, arena: std.mem.Allocator) !void {
     try p.open(arena, .net);
     _ = try p.check(arena, .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" } });
@@ -877,18 +1014,7 @@ fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     };
     p.run.log("ok: the guest's clock caught up: {s}", .{caught_up});
-    const text = try p.check(arena, .{ .command = "echo guest-time=$(date +%s)", .expect = &.{"guest-time="} });
-    const host = try std.fmt.parseFloat(f64, try p.evaluate(arena, "String(Date.now() / 1000)"));
-    const at = std.mem.find(u8, text, "guest-time=").? + "guest-time=".len;
-    var end = at;
-    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
-    const guest: f64 = @floatFromInt(std.fmt.parseInt(u64, text[at..end], 10) catch 0);
-    // (`date +%s` truncates: up to a second behind, and the command takes a moment.)
-    if (@abs(guest - host) > 3) {
-        p.run.log("FAIL: the guest's clock is {d:.1} s off the host's after the resume", .{guest - host});
-        return error.CheckFailed;
-    }
-    p.run.log("ok: the guest's clock is {d:.1} s off the host's after the resume", .{guest - host});
+    try guestClock(p, arena);
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An
@@ -1236,6 +1362,11 @@ test parseArgs {
     try std.testing.expect(rec.record_display and rec.only.count() == 0);
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record", "f", "--only", "boot" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record-display" }));
+    const snap = try parseArgs(&.{ "--wasm-vm", "w", "--boot-snapshot", "d", "--smp", "2" });
+    try std.testing.expectEqualStrings("d", snap.boot_snapshot.?);
+    try std.testing.expect(snap.smp == 2 and snap.only.count() == 0);
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--boot-snapshot", "d", "--only", "boot" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--boot-snapshot", "d", "--record", "f" }));
 }
 
 test usKey {
