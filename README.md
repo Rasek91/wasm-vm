@@ -193,7 +193,8 @@ on-screen keyboard). A serial console has no way to tell the guest that size, so
 sequence `CSI 18 t`, which the page's xterm.js answers, then `stty rows <n> cols <n>` when it
 changed): `stty size`, `vi`, `top` and `less` see the page's size. Not while the shell has input
 waiting (a paste, typing ahead), which it would read with the answer; then at the next command.
-In another image busybox's `resize` sets it once.
+In another image busybox's `resize` sets it once. Ctrl+Shift+C copies the terminal's selection
+and Ctrl+Shift+V pastes, as in other terminals (Ctrl-C is still the guest's ^C).
 
 On a phone (narrow, or short in landscape) the bar is at the top, its status in at most two lines
 (a tap shows all of it) and its buttons in a menu. A touch screen gets a row of the keys phone

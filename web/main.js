@@ -282,6 +282,19 @@ const phone = Math.min(window.screen.width, window.screen.height) < 600;
 const term = new Terminal({ convertEol: true, windowOptions: { getWinSizeChars: true }, ...(phone ? { fontSize: 13 } : {}) });
 const termBox = document.getElementById('terminal');
 term.open(termBox);
+// Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes, as in other terminals; Ctrl+C is still
+// ^C. Copying through the clipboard API (or, without it, the copy event xterm.js answers with the
+// selection); pasting is the browser's own paste event (Ctrl+Shift+V is paste as plain text),
+// which xterm.js types in, without a clipboard permission prompt.
+term.attachCustomKeyEventHandler((e) => {
+  if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || (e.code !== 'KeyC' && e.code !== 'KeyV')) return true;
+  if (e.type === 'keydown' && e.code === 'KeyC') {
+    e.preventDefault(); // (not DevTools' inspector)
+    const text = term.getSelection();
+    if (text) navigator.clipboard?.writeText(text).catch(() => document.execCommand('copy')) ?? document.execCommand('copy');
+  }
+  return false;
+});
 term.focus();
 fitTerminal();
 window.vmTerminal = term; // (for the tests: its cols and rows)
