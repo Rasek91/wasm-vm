@@ -339,22 +339,27 @@ sed -i '/^root:/s|:/bin/sh$|:/bin/bash|' "$R/etc/passwd"
 # The terminal's size on the serial console, which can't carry it: before each command (PS0) the
 # shell asks the terminal (the page's xterm.js answers CSI 18 t with CSI 8;rows;cols t) and sets it
 # with stty when it changed, so programs see the page's size, after it changed too. Not while input
-# is waiting (a paste, typing ahead): it would be read with the answer. A terminal that doesn't
-# answer within 2 s isn't asked again in that shell.
+# is waiting (a paste, typing ahead): it would be read with the answer. read writes the question
+# itself (-p), after it turned the echo off, so an answer that comes at once isn't echoed. On
+# wasm-vm (the device tree's model) the console is the page, which always answers: the shell
+# waits for it however slow the page is (a busy tab, check mode), so no answer comes late, into a
+# command's input or onto the prompt. Elsewhere a terminal that doesn't answer within 2 s isn't
+# asked again in that shell.
 mkdir -p "$R/etc/profile.d"
 cat > "$R/etc/profile.d/winsize.sh" <<'EOT'
 if [ -n "$BASH_VERSION" ] && [[ $- == *i* ]]; then
   case $(tty 2>/dev/null) in
   /dev/ttyAMA* | /dev/ttyS* | /dev/hvc*)
+    __winsize_t=(-t 2)
+    { read -r -d '' __winsize_m; [[ $__winsize_m == wasm-vm* ]] && __winsize_t=(); } 2>/dev/null </proc/device-tree/model
     __winsize() {
       local reply
       [ -z "${__winsize_off-}" ] || return
       {
         read -t 0 && return
-        printf '\e[18t'
         # (A terminal that doesn't answer: not asked again.)
-        IFS= read -rs -d t -t 2 reply || { __winsize_off=1; return; }
-      } </dev/tty >/dev/tty
+        IFS= read -rs -d t "${__winsize_t[@]}" -p $'\e[18t' reply || { __winsize_off=1; return; }
+      } </dev/tty >/dev/tty 2>/dev/tty
       [[ $reply =~ \[8\;([0-9]+)\;([0-9]+)$ ]] || return
       [ "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" = "${__winsize_set-}" ] && return
       stty rows "${BASH_REMATCH[1]}" cols "${BASH_REMATCH[2]}" </dev/tty

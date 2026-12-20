@@ -288,7 +288,11 @@ function fitTerminal() {
   const rows = Math.max(1, Math.floor(parseFloat(box.height) / cell.height));
   if (!(cols > 0 && rows > 0) || (cols === term.cols && rows === term.rows)) return;
   term.resize(cols, rows);
+  // xterm.js brings its scroll area to the new size only in the next frame, and its scrollToBottom()
+  // scrolls by lines from where the scroll area is: before that it can stop lines above the bottom,
+  // the prompt hidden. So after that frame, to the bottom line itself (scrollToBottom(true)).
   term.scrollToBottom();
+  requestAnimationFrame(() => requestAnimationFrame(() => term._core.scrollToBottom(true)));
 }
 let fitFrame = 0;
 new ResizeObserver(() => {
