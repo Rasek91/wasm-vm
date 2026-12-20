@@ -78,7 +78,7 @@
         padding-block: 0; margin-block: 2px; }
       #status.full { display: block; -webkit-line-clamp: none; }
       #menu { display: block; flex: none; }
-      #bar #menu, #bar #keyboard { font: 14px sans-serif; padding: 4px 10px; }
+      #bar #menu, #bar #keyboard, #bar #clipboard-button { font: 14px sans-serif; padding: 4px 10px; }
       #bar #power-on { flex: none; font: bold 14px sans-serif; padding: 4px 10px; }
       #exit-node { max-width: 30vw; }
       #actions { display: none; position: absolute; top: 100%; right: 0; z-index: 10; flex-direction: column; gap: 4px; padding: 6px;
@@ -111,6 +111,18 @@
       #settings label, #settings fieldset label { grid-template-columns: 1fr; gap: 2px; }
       #settings fieldset { padding-left: 1em; }
     }
+    /* The clipboard shared with the guest's desktop (clipboard.js); lit while it holds text the
+       page couldn't put on this device's clipboard */
+    #bar #clipboard-button.new { color: #fff; background: #2a6db0; }
+    #clipboard { width: min(34em, 94vw); max-height: 90dvh; box-sizing: border-box; padding: 12px; overflow: auto; font: 14px sans-serif;
+      color: #ddd; background: #2a2a2a; border: 1px solid #666; }
+    #clipboard::backdrop { background: rgb(0 0 0 / 50%); }
+    #clipboard h2 { margin: 0 0 8px; font-size: 16px; }
+    #clipboard label { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 0; }
+    #clipboard textarea { box-sizing: border-box; width: 100%; height: 5.5em; font: 16px monospace; resize: vertical; }
+    #clipboard .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    #clipboard .row button { font: 15px sans-serif; padding: 6px 14px; }
+    #clipboard .note { min-height: 1.2em; margin-top: 6px; color: #aaa; font-size: 13px; }
     #picker { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 8px; }
     #picker button { padding: 12px 20px; font: 16px sans-serif; }
   </style>
@@ -149,6 +161,7 @@
     <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
     <button id="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
+    <button id="clipboard-button" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
     <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
     <div id="actions">
     <button id="settings-button" title="The image, RAM, CPUs, display, GPU, keyboard layout, network and shared folder: the page starts again with them">Settings</button>
@@ -237,6 +250,19 @@
         <button name="cancel" type="button">Cancel</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="clipboard" aria-labelledby="clipboard-title">
+    <h2 id="clipboard-title">Clipboard</h2>
+    <label>Copied in the guest <textarea name="from-guest" readonly placeholder="Nothing copied in the guest yet (Ctrl+Shift+C in weston-terminal)"></textarea></label>
+    <div class="row"><button name="copy" type="button">Copy to this device</button></div>
+    <label>To the guest <textarea name="to-guest" placeholder="Text to paste in the guest" spellcheck="false" autocapitalize="off"></textarea></label>
+    <div class="row">
+      <button name="read" type="button" title="This device's clipboard into the field">Paste from this device</button>
+      <button name="paste" type="button" title="The text becomes the guest's clipboard and is pasted where the guest's focus is (Ctrl+Shift+V)">Paste in guest</button>
+      <button name="set" type="button" title="The text becomes the guest's clipboard, to paste there yourself">Set guest clipboard</button>
+      <button name="close" type="button">Close</button>
+    </div>
+    <div class="note" role="status"></div>
   </dialog>
   <div id="picker">
     <button id="pick-again" hidden></button>

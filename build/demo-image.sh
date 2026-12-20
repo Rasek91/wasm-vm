@@ -10,7 +10,10 @@
 # Alpine v3.24's Mesa is built without virgl (`virtio_gpu: driver missing`), v3.25's has it;
 # glmark2 is only in edge/testing, so it comes from there, as `glmark2@testing` (a tagged
 # repository in /etc/apk/repositories), and is left out, with a warning, if edge has moved on to
-# libraries v3.25 doesn't have. Its work dir defaults to .../wasm-vm/desktop.
+# libraries v3.25 doesn't have. Its work dir defaults to .../wasm-vm/desktop. Weston loads
+# wasmvm-clipboard.so (build/wasmvm-clipboard.c, compiled here with `zig cc` against the headers of
+# the branch's weston-dev, wayland-dev, pixman-dev and libxkbcommon-dev, which the image doesn't
+# get), which shares the clipboard with the page.
 # The disk: a 2 GiB filesystem (the desktop's: 4 GiB), room for `apk add build-base python3 git`
 # (the desktop's: for Firefox); DISK_MIB=<MiB> sets another size. Its free space costs nothing to
 # download (all-zero chunks aren't stored, the free inodes are zeros too) nor to keep (the page's
@@ -37,7 +40,7 @@
 # the image gets that Image compressed with zstd instead, a sixth smaller, the most the page
 # downloads before it boots (the engine unpacks either, src/engine/boot/image.zig).
 # Needs: curl, tar (GNU), gzip, zstd, awk, sha1sum, sha256sum, base64, od, and zig-out/bin/wasm-vm
-# (`zig build`; or $WASM_VM).
+# (`zig build`; or $WASM_VM); the desktop also zig ($ZIG).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$(realpath -m "$1")
@@ -56,6 +59,7 @@ case $DEMO in
     MINIROOTFS=alpine-minirootfs-3.24.0-aarch64.tar.gz
     REPOS="main=$BRANCH/main"
     OPTIONAL=
+    BUILD_PACKAGES=
     RAM=
     DISK=2048
     ;;
@@ -69,6 +73,8 @@ case $DEMO in
       weston-clients font-dejavu xkeyboard-config libdisplay-info-tools mesa-dri-gallium mesa-egl mesa-gles
       mesa-gbm mesa-gl mesa-utils kmscube mesa-vulkan-virtio vulkan-loader vulkan-tools"
     OPTIONAL="glmark2@testing"
+    # Only their headers, for wasmvm-clipboard.so: not installed.
+    BUILD_PACKAGES="weston-dev wayland-dev pixman-dev libxkbcommon-dev"
     RAM=1024
     DISK=4096
     ;;
@@ -194,6 +200,23 @@ while IFS=$'\t' read -r repo apk _; do
   fi
   mv "$WORK/apk/$apk.part" "$WORK/apk/$apk"
 done < "$WORK/packages.txt"
+# The packages only built with (BUILD_PACKAGES), in the same format, from the same repositories.
+: > "$WORK/build-packages.txt"
+for b in $BUILD_PACKAGES; do
+  found=
+  for r in $REPOS; do
+    v=$(awk -v p="$b" 'BEGIN { RS = ""; FS = "\n" } { pkg = ""; ver = ""; lic = ""
+        for (i = 1; i <= NF; i++) { f = substr($i, 1, 2); if (f == "P:") pkg = substr($i, 3); else if (f == "V:") ver = substr($i, 3); else if (f == "L:") lic = substr($i, 3) }
+        if (pkg == p) { print ver "\t" lic; exit } }' "$WORK/index/${r%%=*}/APKINDEX")
+    if [ -n "$v" ]; then printf '%s\t%s-%s.apk\t%s\n' "${r%%=*}" "$b" "${v%%$'\t'*}" "${v#*$'\t'}" >> "$WORK/build-packages.txt"; found=1; break; fi
+  done
+  [ -n "$found" ] || { echo "nothing provides $b (to build wasmvm-clipboard.so)" >&2; exit 1; }
+done
+while IFS=$'\t' read -r repo apk _; do
+  [ -s "$WORK/apk/$apk" ] && continue
+  curl -fsSL --retry 3 -o "$WORK/apk/$apk.part" "$MIRROR/${REPO_PATH[$repo]}/aarch64/$apk"
+  mv "$WORK/apk/$apk.part" "$WORK/apk/$apk"
+done < "$WORK/build-packages.txt"
 
 # The root filesystem: the minirootfs (its packages' scripts have run: busybox's links), then
 # every package on top, the kernel too (/boot, /lib/modules).
@@ -545,8 +568,10 @@ if ! grep -q '^keymap_layout' "$conf"; then
     END { if (!done) { print "[keyboard]"; print layout; if (variant) print variant } }' "$conf" > $XDG_RUNTIME_DIR/weston.ini
   set -- --config=$XDG_RUNTIME_DIR/weston.ini "$@"
 fi
+# wasmvm-clipboard.so shares the clipboard with the page (its Clipboard button, Ctrl+Shift+V on the
+# display): the selection's text, both ways.
 seatd-launch -- weston --backend=drm --renderer="$renderer" --shell=desktop --socket=wayland-1 \
-  --log=/tmp/weston${WESTON_LOG_SUFFIX:-}.log "$@" >/dev/null 2>&1 &
+  --log=/tmp/weston${WESTON_LOG_SUFFIX:-}.log --modules=/usr/local/lib/weston/wasmvm-clipboard.so "$@" >/dev/null 2>&1 &
 echo "Weston ($renderer renderer) is starting on the display; its log: /tmp/weston${WESTON_LOG_SUFFIX:-}.log"
 EOT
   cat > "$R/usr/local/bin/weston-gl.sh" <<'EOT'
@@ -557,6 +582,19 @@ WESTON_RENDERER=gl WESTON_LOG_SUFFIX=-gl exec /usr/local/bin/weston.sh "$@"
 EOT
   chmod 755 "$R/usr/local/bin/weston.sh" "$R/usr/local/bin/weston-gl.sh"
   printf 'export XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY=wayland-1\n' > "$R/etc/profile.d/wayland.sh"
+  # The clipboard module (build/wasmvm-clipboard.c), against the headers of BUILD_PACKAGES (in a
+  # directory of their own) and resolved in Weston's process: no libc of its own to need.
+  S=$WORK/build-sysroot
+  rm -rf "$S" && mkdir -p "$S"
+  while IFS=$'\t' read -r _ apk _; do
+    tar -xzf "$WORK/apk/$apk" -C "$S" --warning=no-unknown-keyword usr/include
+  done < "$WORK/build-packages.txt"
+  I=$S/usr/include
+  "${ZIG:-zig}" cc -target aarch64-linux-musl -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
+    -I"$(echo "$I"/libweston-*)" -I"$I/pixman-1" -I"$I" -o "$S/wasmvm-clipboard.o" "$REPO/build/wasmvm-clipboard.c"
+  mkdir -p "$R/usr/local/lib/weston"
+  "${ZIG:-zig}" cc -target aarch64-linux-musl -shared -nostdlib -s -o "$R/usr/local/lib/weston/wasmvm-clipboard.so" "$S/wasmvm-clipboard.o"
+  chmod 755 "$R/usr/local/lib/weston/wasmvm-clipboard.so"
 fi
 
 # The same files with the same times give the same image: everything the build touched gets the
@@ -597,6 +635,13 @@ rm -rf "$OUT"
   while IFS=$'\t' read -r repo apk lic; do
     echo "$(sha256sum "$WORK/apk/$apk" | cut -d' ' -f1)  $(label "$repo")/aarch64/$apk  $lic"
   done < "$WORK/packages.txt"
+  if [ -s "$WORK/build-packages.txt" ]; then
+    echo
+    echo "Only their headers, to build /usr/local/lib/weston/wasmvm-clipboard.so (build/wasmvm-clipboard.c):"
+    while IFS=$'\t' read -r repo apk lic; do
+      echo "$(sha256sum "$WORK/apk/$apk" | cut -d' ' -f1)  $(label "$repo")/aarch64/$apk  $lic"
+    done < "$WORK/build-packages.txt"
+  fi
 } > "$OUT/SOURCES.txt"
 for r in $REPOS; do
   name=${r%%=*}

@@ -16,8 +16,8 @@ const snapshot = @import("../../vm/snapshot.zig");
 
 /// The MMIO size of one slot (as on QEMU's virt board).
 pub const size = 0x200;
-/// Queues of a device at most (virtio-console's two ports and its control pair: 6).
-pub const max_queues = 6;
+/// Queues of a device at most (virtio-console's three ports and its control pair: 8).
+pub const max_queues = 8;
 
 /// Feature bits every device offers.
 pub const f_version_1: u64 = 1 << 32;

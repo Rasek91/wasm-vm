@@ -955,6 +955,17 @@ keyboard closes (a tap on the button again, or on the terminal). The guest's ker
 gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
 ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
 started by seatd-launch (the pixman renderer by default; with `&gpu=virgl`, below, its GL renderer).
+The desktop demo's Weston shares its clipboard (text) with the page once it runs: a "Clipboard"
+button appears in the bar. Text copied in the guest (Ctrl+Shift+C in weston-terminal) goes onto
+this device's clipboard; where the browser doesn't let the page write it (another browser, the
+page not focused), the button lights up and its panel has the text with "Copy to this device".
+Ctrl+Shift+V on the display pastes this device's clipboard into the guest: the text becomes
+Weston's selection, then the guest gets Ctrl+Shift+V (weston-terminal's paste). On a phone the
+extra keys' Paste does the same while the display has the keyboard, and the panel takes text to
+"Paste in guest" or just "Set guest clipboard". It works through a third virtio-console port,
+`org.wasm-vm.clipboard` (`/dev/vport*p2`), and a small Weston module in the image
+(`build/wasmvm-clipboard.c`, `/usr/local/lib/weston/wasmvm-clipboard.so`, loaded by `weston.sh`),
+because Weston has no data-control protocol for a client such as `wl-copy` to use; up to 1 MiB.
 The site's desktop demo (The demo, above) has all of this ready, 3D too:
 ```sh
 # https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl   the live site

@@ -1,6 +1,9 @@
 //! virtio-console (virtio 1.x, 5.3) on the virtio-mmio transport, with several ports
 //! (VIRTIO_CONSOLE_F_MULTIPORT): the page's extra terminals. Ports 0 and 1 are consoles, which
 //! Linux makes hvc0 and hvc1 (a getty on each in the demo images: the page's "New terminal").
+//! Port 2 is a plain port named org.wasm-vm.clipboard (VIRTIO_CONSOLE_PORT_NAME): Linux makes it
+//! /dev/vportNp2 (with udev also /dev/virtio-ports/org.wasm-vm.clipboard), which the desktop
+//! image's Weston module uses to share the clipboard with the page (build/wasmvm-clipboard.c).
 //! The PL011 stays the main console (ttyAMA0).
 //!
 //! Each port has a pair of queues: the receive queue, where the driver posts buffers for what the
@@ -8,7 +11,8 @@
 //! queues 0 and 1, the control pair queues 2 and 3, port p's from 2 + 2p on. Over the control
 //! queues the driver says it's ready (DEVICE_READY), the device adds the ports (PORT_ADD), the
 //! driver says each is set up (PORT_READY), and the device makes it a console (CONSOLE_PORT) and
-//! says the host has it open (PORT_OPEN).
+//! says the host has it open (PORT_OPEN); the plain port gets its name (PORT_NAME) instead of
+//! being made a console. The driver says when a program opens or closes a plain port (PORT_OPEN).
 //!
 //! Output: when the driver notifies a transmit queue, its chains are copied into the port's
 //! output buffer at once and given back (Linux waits for that, spinning), as long as they fit;
@@ -18,6 +22,11 @@
 //! worker drains it while it would otherwise sleep. Input: the host hands bytes to `receive`;
 //! what the driver has no buffers for yet waits in the port's input buffer until it posts some
 //! (a notification of the receive queue). All with the bus's device lock held.
+//!
+//! The plain port differs: Linux waits for an interrupt for its written chains (a program's
+//! write() doesn't spin), so they go back with one, and Linux throws away what arrives while no
+//! program has it open, so its input waits in the device until one has (`receive` takes nothing
+//! before that).
 //!
 //! Not in check mode: the machine has no console there (main.zig `Vm.attachConsole`).
 
@@ -31,8 +40,13 @@ const Queue = queue.Queue;
 
 pub const device_id = 3;
 pub const queue_max = 64;
-/// The ports: hvc0 and hvc1.
-pub const n_ports = 2;
+/// The ports: hvc0 and hvc1 (consoles), then the clipboard's plain port.
+pub const n_ports = 3;
+/// The ports that are consoles: 0 up to this.
+pub const n_consoles = 2;
+/// The plain port's name (PORT_NAME), the guest's /dev/virtio-ports/<name>.
+pub const clipboard_port = 2;
+pub const clipboard_name = "org.wasm-vm.clipboard";
 pub const n_queues = 2 + 2 * n_ports;
 /// What the guest wrote that the host hasn't taken yet, per port, at most.
 pub const out_capacity = 64 << 10;
@@ -201,10 +215,12 @@ pub const Console = struct {
     }
 
     /// Queues what the host typed for port `port` and delivers what the driver has buffers for.
-    /// Returns how many bytes it took (the rest must wait until the guest read some).
+    /// Returns how many bytes it took (the rest must wait until the guest read some; for the plain
+    /// port, until a program has it open).
     pub fn receive(c: *Console, port: u32, bytes: []const u8) usize {
         if (port >= n_ports or !c.transport.driverOk()) return 0;
         const p = &c.ports[port];
+        if (port >= n_consoles and !p.open) return 0;
         const n = @min(bytes.len, in_capacity - p.in_len);
         for (bytes[0..n]) |b| {
             p.in[(p.in_head + p.in_len) % in_capacity] = b;
@@ -218,6 +234,7 @@ pub const Console = struct {
     fn deliverInput(c: *Console, port: u32) void {
         const t = &c.transport;
         const p = &c.ports[port];
+        if (port >= n_consoles and !p.open) return;
         const q = t.queueOf(queueOf(port, 0)) orelse return;
         while (p.in_len > 0) {
             const head = q.pop(&t.mem) orelse return;
@@ -282,10 +299,13 @@ pub const Console = struct {
             q.put(&t.mem, head, 0);
             done = true;
         }
-        // No interrupt: a console port's output comes only from hvc's put_chars, which spins until
+        // No interrupt for a console: its output comes only from hvc's put_chars, which spins until
         // the chain is back (Linux's __send_to_port), and Linux refuses to open a console port as
-        // a character device. Each interrupt cost the guest about as much as the write itself.
-        if (done) q.publish(&t.mem);
+        // a character device. Each interrupt cost the guest about as much as the write itself. The
+        // plain port's writer waits for the interrupt.
+        if (done) {
+            if (port >= n_consoles) t.publish(q) else q.publish(&t.mem);
+        }
         if (was_empty and p.out_len > 0) if (c.on_output) |h| h.f(h.ctx);
     }
 
@@ -308,15 +328,19 @@ pub const Console = struct {
                 t.complete(q, head, 0);
                 continue;
             };
-            const ps = Queue.slice(&t.mem, chain, true, 0, @sizeOf(Control), &pieces) orelse {
-                t.complete(q, head, 0);
-                continue;
-            };
             const m = c.ctrl[c.ctrl_head];
-            var bytes: [@sizeOf(Control)]u8 = undefined;
+            // PORT_NAME: the name follows the message (without a NUL).
+            const name: []const u8 = if (m.event == Event.port_name) clipboard_name else "";
+            var bytes: [@sizeOf(Control) + clipboard_name.len]u8 = undefined;
             std.mem.writeInt(u32, bytes[0..4], m.id, .little);
             std.mem.writeInt(u16, bytes[4..6], m.event, .little);
             std.mem.writeInt(u16, bytes[6..8], m.value, .little);
+            @memcpy(bytes[@sizeOf(Control)..][0..name.len], name);
+            const len: u32 = @intCast(@sizeOf(Control) + name.len);
+            const ps = Queue.slice(&t.mem, chain, true, 0, len, &pieces) orelse {
+                t.complete(q, head, 0);
+                continue;
+            };
             var at: usize = 0;
             for (ps) |piece| {
                 @memcpy(t.mem.ram[@intCast(piece.offset)..][0..piece.len], bytes[at..][0..piece.len]);
@@ -325,7 +349,7 @@ pub const Console = struct {
             }
             c.ctrl_head = (c.ctrl_head + 1) % ctrl_capacity;
             c.ctrl_len -= 1;
-            t.complete(q, head, @sizeOf(Control));
+            t.complete(q, head, len);
         }
     }
 
@@ -354,11 +378,20 @@ pub const Console = struct {
                 },
                 Event.port_ready => if (id < n_ports and value == 1) {
                     c.ports[id].ready = true;
-                    c.control(id, Event.console_port, 1);
+                    c.control(id, if (id < n_consoles) Event.console_port else Event.port_name, 1);
                     c.control(id, Event.port_open, 1);
                 },
                 Event.port_open => if (id < n_ports) {
-                    c.ports[id].open = value == 1;
+                    const p = &c.ports[id];
+                    p.open = value == 1;
+                    // What waited for a program to open the plain port goes now; what's left when
+                    // it closes is dropped (Linux drops it too), so the next one starts afresh.
+                    if (id >= n_consoles) {
+                        if (p.open) c.deliverInput(id) else {
+                            p.in_head = 0;
+                            p.in_len = 0;
+                        }
+                    }
                 },
                 else => {},
             }
@@ -405,6 +438,8 @@ test "Console: queues of the ports" {
     try std.testing.expectEqual(null, portOf(2));
     try std.testing.expectEqual(null, portOf(3));
     try std.testing.expectEqual(1, portOf(5).?.port);
+    try std.testing.expectEqual(2, portOf(7).?.port);
+    try std.testing.expectEqual(6, queueOf(clipboard_port, 0));
     try std.testing.expect(portOf(5).?.out);
     try std.testing.expect(!portOf(0).?.out);
     try std.testing.expect(n_queues <= mmio.max_queues);
@@ -437,10 +472,10 @@ test "Console: the control handshake, output, input" {
     try std.testing.expectEqual(device_id, dev.read(dev.ctx, 0, 0x008, .b32));
     try std.testing.expectEqual(n_ports, dev.read(dev.ctx, 0, 0x104, .b32));
     const m = ram.memory();
-    // The driver posts 4 control buffers, then says it's ready: both ports are added.
-    for (0..4) |k| {
+    // The driver posts 8 control buffers, then says it's ready: the three ports are added.
+    for (0..8) |k| {
         const n: u16 = @intCast(k);
-        ram.desc(t.regs.queues[ctrl_in].desc, n, base + 0x8000 + 16 * @as(u64, n), 16, queue.test_flags.write, 0);
+        ram.desc(t.regs.queues[ctrl_in].desc, n, base + 0x8000 + 64 * @as(u64, n), 64, queue.test_flags.write, 0);
         ram.offer(&t.regs.queues[ctrl_in], n);
     }
     const send = struct {
@@ -455,19 +490,57 @@ test "Console: the control handshake, output, input" {
         }
     }.f;
     send(ram, dev, &t.regs.queues[ctrl_out], 0, .{ .id = 0xffff_ffff, .event = Event.device_ready, .value = 1 });
-    try std.testing.expectEqual(2, m.read(u16, t.regs.queues[ctrl_in].device + 2));
-    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, Event.port_add, 0, 1, 0 }, ram.bytes[0x8010..0x8018]);
-    // Port 1 ready: it's made a console and opened (2 messages, the 4th waits for a buffer).
+    try std.testing.expectEqual(3, m.read(u16, t.regs.queues[ctrl_in].device + 2));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, Event.port_add, 0, 1, 0 }, ram.bytes[0x8040..0x8048]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, Event.port_add, 0, 1, 0 }, ram.bytes[0x8080..0x8088]);
+    // Port 1 ready: it's made a console and opened.
     send(ram, dev, &t.regs.queues[ctrl_out], 1, .{ .id = 1, .event = Event.port_ready, .value = 1 });
     try std.testing.expect(c.ports[1].ready);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, Event.console_port, 0, 1, 0 }, ram.bytes[0x8020..0x8028]);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, Event.port_open, 0, 1, 0 }, ram.bytes[0x8030..0x8038]);
-    send(ram, dev, &t.regs.queues[ctrl_out], 2, .{ .id = 0, .event = Event.port_ready, .value = 1 });
-    try std.testing.expectEqual(2, c.ctrl_len);
-    ram.desc(t.regs.queues[ctrl_in].desc, 4, base + 0x8040, 16, queue.test_flags.write, 0);
-    ram.offer(&t.regs.queues[ctrl_in], 4);
-    dev.write(dev.ctx, 0, 0x050, .b32, ctrl_in);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, Event.console_port, 0, 1, 0 }, ram.bytes[0x80c0..0x80c8]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, Event.port_open, 0, 1, 0 }, ram.bytes[0x8100..0x8108]);
+    // Port 2 ready: it gets its name (after the message, the length says how long), and is opened.
+    send(ram, dev, &t.regs.queues[ctrl_out], 2, .{ .id = 2, .event = Event.port_ready, .value = 1 });
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, Event.port_name, 0, 1, 0 }, ram.bytes[0x8140..0x8148]);
+    try std.testing.expectEqualStrings(clipboard_name, ram.bytes[0x8148..][0..clipboard_name.len]);
+    try std.testing.expectEqual(@as(?u32, 8 + clipboard_name.len), m.read(u32, t.regs.queues[ctrl_in].device + 4 + 8 * 5 + 4));
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, Event.port_open, 0, 1, 0 }, ram.bytes[0x8180..0x8188]);
+    // Port 0 ready: the 2nd message waits for a buffer.
+    send(ram, dev, &t.regs.queues[ctrl_out], 3, .{ .id = 0, .event = Event.port_ready, .value = 1 });
     try std.testing.expectEqual(1, c.ctrl_len);
+    ram.desc(t.regs.queues[ctrl_in].desc, 0, base + 0x8000, 64, queue.test_flags.write, 0);
+    ram.offer(&t.regs.queues[ctrl_in], 0);
+    dev.write(dev.ctx, 0, 0x050, .b32, ctrl_in);
+    try std.testing.expectEqual(0, c.ctrl_len);
+
+    // The plain port: no input before a program opens it, then it's delivered with an interrupt.
+    const crx = &t.regs.queues[queueOf(clipboard_port, 0)];
+    ram.desc(crx.desc, 0, base + 0xc000, 16, queue.test_flags.write, 0);
+    ram.offer(crx, 0);
+    try std.testing.expectEqual(0, c.receive(clipboard_port, "S aGk=\n"));
+    send(ram, dev, &t.regs.queues[ctrl_out], 4, .{ .id = clipboard_port, .event = Event.port_open, .value = 1 });
+    t.regs.interrupt_status = 0;
+    try std.testing.expectEqual(7, c.receive(clipboard_port, "S aGk=\n"));
+    try std.testing.expectEqualStrings("S aGk=\n", ram.bytes[0xc000..0xc007]);
+    try std.testing.expect(t.regs.interrupt_status != 0);
+    // Its output goes back with an interrupt (a console's without).
+    const ctx_ = &t.regs.queues[queueOf(clipboard_port, 1)];
+    @memcpy(ram.bytes[0xc100..][0..2], "R\n");
+    ram.desc(ctx_.desc, 0, base + 0xc100, 2, 0, 0);
+    ram.offer(ctx_, 0);
+    t.regs.interrupt_status = 0;
+    dev.write(dev.ctx, 0, 0x050, .b32, queueOf(clipboard_port, 1));
+    try std.testing.expect(t.regs.interrupt_status != 0);
+    var line: [4]u8 = undefined;
+    try std.testing.expectEqual(2, c.take(clipboard_port, &line));
+    try std.testing.expectEqualStrings("R\n", line[0..2]);
+    // Closed: what waited is dropped, and nothing more is taken.
+    c.ports[clipboard_port].in_len = 3;
+    send(ram, dev, &t.regs.queues[ctrl_out], 5, .{ .id = clipboard_port, .event = Event.port_open, .value = 0 });
+    try std.testing.expectEqual(0, c.ports[clipboard_port].in_len);
+    try std.testing.expectEqual(0, c.receive(clipboard_port, "x"));
+    try std.testing.expectEqual(1, woken);
+    woken = 0;
+    c.stats = .{};
 
     // Output on port 1: copied at once, the chain given back, vCPU 0 woken once.
     const tx = &t.regs.queues[queueOf(1, 1)];

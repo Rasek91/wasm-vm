@@ -229,6 +229,7 @@
 // (window.vmOffline for the tests: .state(), .make(), .list(), .remove(name), .seen(), .removeSeen(), .shell()).
 import { Terminal } from './vendor/xterm.mjs';
 import { Terminals, clipboardKeys, fitXterm } from './terms.js';
+import { GuestClipboard } from './clipboard.js';
 import { layout, memoryDescriptor } from './vm.js';
 import { netOptions, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
@@ -497,6 +498,11 @@ const applyModifiers = (text) => {
 const terms = new Terminals({ main: term, mainBox: termBox, strip: document.getElementById('tabs'), options: termOptions,
   typed: applyModifiers });
 const activeTerm = () => terms.active();
+// The clipboard shared with the desktop image's Weston (clipboard.js): the Clipboard button, a
+// paste on the display.
+const guestClipboard = new GuestClipboard({ button: document.getElementById('clipboard-button'),
+  dialog: document.getElementById('clipboard'), display: () => keyDisplay, status: (text, error) => status(text, error, error ? 0 : 5000) });
+let clipboardPort = null;
 const ARROWS = { up: 'A', down: 'B', right: 'C', left: 'D' };
 async function extraKey(key) {
   if (key === 'ctrl' || key === 'alt') {
@@ -513,6 +519,8 @@ async function extraKey(key) {
     } catch {
       text = prompt('Paste the text to type into the terminal here');
     }
+    // (Through the guest's clipboard where its module is there: any text, pasted at once.)
+    if (text && toDisplay && guestClipboard.send(text, true)) return;
     if (text && toDisplay) toDisplay.typeText(text);
     else if (text) typeFromRow(() => activeTerm().paste(text));
     return;
@@ -1537,7 +1545,8 @@ async function main() {
         uart(data.bytes, data.at, data.insns);
         break;
       case 'console':
-        terms.output(data.port, data.bytes);
+        if (data.port === clipboardPort) guestClipboard.output(data.bytes);
+        else terms.output(data.port, data.bytes);
         break;
       case 'download':
         downloading(data.url, data);
@@ -1604,6 +1613,8 @@ async function main() {
         if (data.cpu !== 0) break;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
         terms.ready(data.consoles ?? 0, (message) => workers[0]?.postMessage(message));
+        clipboardPort = data.clipboard ?? null;
+        guestClipboard.ready(clipboardPort, (message) => workers[0]?.postMessage(message));
         if (data.display) {
           display = new Display({ memory, address: data.display.address, area: displayArea,
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
@@ -1613,6 +1624,7 @@ async function main() {
             virgl: data.display.virgl && { ...data.display.virgl, ram: enginePages * 65536, ramBytes: ramPages * 65536,
               window: (enginePages + ramPages) * 65536, windowBytes: windowPages * 65536 } });
           window.vmDisplay = keyDisplay = display;
+          display.clipboard = guestClipboard;
           document.getElementById('screen').focus();
         }
         // Replaying, the network's messages come from the log.
@@ -1775,6 +1787,8 @@ async function main() {
       wisp?.detach?.();
     }
     if (net) net = { socket: network.mode === 'wisp' ? { state: 'connecting' } : net.socket, engine: null };
+    guestClipboard.stop();
+    clipboardPort = null;
     if (display) {
       display.close();
       display = null;
