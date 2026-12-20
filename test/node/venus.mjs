@@ -234,6 +234,39 @@ test('venus: a context, its shared memory mapped, a ring, replies on the context
   }
 });
 
+test('venus: an idle ring runs what the guest wrote into it without a notification (#178)', async () => {
+  // Mesa doesn't notify an idle ring again within 1 ms of its last notification (its clock): the
+  // ring must still find the commands.
+  const t = setup();
+  try {
+    await venusContext(t);
+    const w = new Int32Array(t.bytes.buffer, WINDOW_AT, 16);
+    const state = { tail: 0 };
+    await ringWrite(t, state, encodeCommand('vkSetReplyCommandStreamMESA', { pStream: { resourceId: SHMEM.id, offset: SHMEM.ringReply, size: 4096 } }));
+    for (let i = 0; i < 2; i++) {
+      const end = Date.now() + 30_000;
+      while (!(Atomics.load(w, 2) & 1) && Date.now() < end) await sleep(1);
+      assert.ok(Atomics.load(w, 2) & 1, 'the ring went idle');
+      const bytes = encodeCommand('vkCreateInstance', { pCreateInfo: { pApplicationInfo: null }, pAllocator: null, pInstance: 300 + i }, GENERATE_REPLY);
+      for (let k = 0; k < bytes.length; k++) t.window[SHMEM.buffer + ((state.tail + k) & (SHMEM.bufferSize - 1))] = bytes[k];
+      state.tail = (state.tail + bytes.length) >>> 0;
+      Atomics.store(w, 1, state.tail | 0);
+      // (A second time after the ring was idle a while: it still looks.)
+      if (i === 1) await sleep(200);
+      while ((Atomics.load(w, 0) >>> 0) !== state.tail && Date.now() < end) await sleep(1);
+      assert.equal(Atomics.load(w, 0) >>> 0, state.tail, 'the ring ran the command');
+      assert.equal(readU32(t, SHMEM.ringReply), C.vkCreateInstance.id);
+      assert.equal(readU32(t, SHMEM.ringReply + 4), 0);
+      assert.equal(t.venus.stats.idleFound, i + 1);
+      await ringWrite(t, state, encodeCommand('vkSeekReplyCommandStreamMESA', { position: 0 }));
+    }
+    assert.equal(t.venus.stats.notifies > 0, true);
+    assert.ok(t.guard());
+  } finally {
+    t.venus.close();
+  }
+});
+
 test('venus: blobs are copied into the window on map and out on unmap; memory blobs share their memory', async () => {
   const t = setup();
   try {

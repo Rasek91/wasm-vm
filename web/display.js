@@ -696,7 +696,9 @@ export class Display {
     });
   }
 
-  // gpu=virgl: the renderer's last programs (their TGSI and GLSL) and failures, for debugging: a Promise.
+  // gpu=virgl or venus: the renderer's last programs (their TGSI and GLSL) and failures, where its
+  // ring is, and venus.js's rings, replies and waits (a guest's Vulkan that seems stuck), for
+  // debugging: a Promise.
   virglDump() {
     if (this.screen) return Promise.resolve(null);
     const id = (this.captureId = (this.captureId ?? 0) + 1);

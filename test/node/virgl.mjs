@@ -97,7 +97,11 @@ function setup({ gl = mockGl() } = {}) {
       Atomics.waitAsync = saved;
     }
   };
-  const run = () => quietly(() => r.loop());
+  // (Until the ring is empty: a slow machine's slice may be up before.)
+  const run = () => quietly(() => {
+    do r.loop();
+    while (u32[1] !== u32[0] && !r.flip && !r.pending);
+  });
   const vsync = () => quietly(() => r.vsync());
   const ram = new Uint8Array(memory.buffer, RAM, RAM_BYTES);
   return { memory, u32, push, run, vsync, r, gl, screen, ram, posted, wake: new Int32Array(memory.buffer, WAKE, 1) };
@@ -428,6 +432,34 @@ IMM[0] FLT32 {0x7fc00000, 0x80000000, 0x3dcccccd, 0x00000001}
     assert.equal(t.screen.presents.length, 1);
     t.vsync();
     assert.equal(t.screen.presents.length, 2);
+  },
+
+  async 'ring: entries left when a slice is up are taken without the device writing again'() {
+    // A slow worker (a loaded host): every entry takes longer than a slice, so each take() stops
+    // after one. The entries after it must still be taken, though the device writes nothing more:
+    // a guest waiting for one of their replies would wait forever.
+    const t = setup();
+    let last = 0;
+    for (let i = 0; i < 6; i++) last = t.push(OP.ctxCreate, [20 + i]);
+    const saved = performance.now;
+    let clock = 0;
+    performance.now = () => (clock += 50);
+    try {
+      t.r.loop();
+      assert.ok(t.u32[1] < t.u32[0], 'the slice was up before the ring was empty');
+      for (let i = 0; i < 50 && t.u32[1] !== t.u32[0]; i++) await new Promise((r) => setTimeout(r, 5));
+    } finally {
+      performance.now = saved;
+    }
+    assert.equal(t.u32[1], t.u32[0]);
+    assert.equal(t.u32[2], last);
+    for (let i = 0; i < 6; i++) assert.ok(t.r.contexts.has(20 + i));
+    // Then it waits for the device: one wait, woken by its next entry.
+    assert.equal(t.r.waiting, t.u32[0]);
+    const more = t.push(OP.ctxCreate, [30]);
+    Atomics.notify(new Int32Array(t.memory.buffer, RING, 1), 0);
+    for (let i = 0; i < 50 && t.u32[2] !== more; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(t.u32[2], more);
   },
 
   'no WebGL: a second flush is still done on the next frame'() {

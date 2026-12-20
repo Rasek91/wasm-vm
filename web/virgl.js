@@ -727,6 +727,8 @@ export class Renderer {
     this.flipTimer = 0;
     this.pending = null; // the Promise of the venus.js entry the ring waits for
     this.venus = null; // gpu=venus: venus.js's Venus, which takes its contexts' entries
+    this.waiting = null; // the write position the loop waits to change (idle())
+    this.queuedLoop = false; // a loop() is queued (again())
     this.staging = new ArrayBuffer(1 << 20);
     this.stats = { entries: 0, submits: 0, draws: 0, clears: 0, blits: 0, uploads: 0, readbacks: 0, presents: 0,
       programs: 0, shaderErrors: 0, errors: 0, lastErrors: [], skipped: 0 };
@@ -788,7 +790,7 @@ export class Renderer {
   // animation frame (vsync() goes on then), and else waits for more.
   loop() {
     if (this.flip || this.pending) return;
-    const { any, write } = this.take();
+    const { any } = this.take();
     if (any) {
       if (this.screen && this.gl) this.screen.touched = true;
       this.wakeVcpu();
@@ -803,13 +805,42 @@ export class Renderer {
       this.flipTimer = setTimeout(() => this.vsync(), FLIP_WAIT_MS);
       return;
     }
-    if (any && Atomics.load(this.i32, R_WRITE) !== write) {
-      setTimeout(() => this.loop(), 0);
+    this.idle();
+  }
+
+  // What the loop does next: if the ring still has entries (the slice was up, or the device wrote
+  // more meanwhile), it goes on after the worker's other work; else it waits for the device to
+  // write more. Not by the write position take() saw: entries left behind when a slice was up
+  // would wait for the device's next entry, which a guest waiting for one of their replies (a
+  // mapped blob, a venus command stream) doesn't write. One wait at a time: the loop is entered
+  // from several places (a venus entry done, vsync()).
+  idle() {
+    const write = Atomics.load(this.i32, R_WRITE);
+    if (this.u32[R_READ] !== write >>> 0) {
+      this.again();
       return;
     }
+    // A wait already there wakes on the device's next write (or has: it waited on an older position).
+    if (this.waiting !== null) return;
     const w = Atomics.waitAsync(this.i32, R_WRITE, write);
-    if (w.async) w.value.then(() => this.loop());
-    else setTimeout(() => this.loop(), 0);
+    if (!w.async) {
+      this.again();
+      return;
+    }
+    this.waiting = write;
+    w.value.then(() => {
+      this.waiting = null;
+      this.loop();
+    });
+  }
+
+  again() {
+    if (this.queuedLoop) return;
+    this.queuedLoop = true;
+    setTimeout(() => {
+      this.queuedLoop = false;
+      this.loop();
+    }, 0);
   }
 
   // Takes the ring's entries until it's empty, a slice is up, a flush waits for the next animation
@@ -924,7 +955,16 @@ export class Renderer {
     this.commandCounts.forEach((n, i) => {
       if (n) commands[`${i >> 4}.${i & 15}`] = n;
     });
-    return { recent: this.recent ?? [], failures: this.failures ?? [], draw, commands, stats: this.statsNow() };
+    return { recent: this.recent ?? [], failures: this.failures ?? [], draw, commands, stats: this.statsNow(), ring: this.ringState(),
+      venus: this.venus?.dump() ?? null };
+  }
+
+  // Where the ring is (for a guest that seems stuck): the device's write position, how far this
+  // took and finished it, and what holds it back.
+  ringState() {
+    return { write: Atomics.load(this.u32, R_WRITE), read: Atomics.load(this.u32, R_READ), done: Atomics.load(this.u32, R_DONE),
+      seq: Atomics.load(this.u32, 3), pending: !!this.pending, flip: !!this.flip, queued: !!this.queued, waiting: this.waiting,
+      wake: Atomics.load(this.wake, 0) };
   }
 
   statsNow() {

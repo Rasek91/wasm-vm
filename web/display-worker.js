@@ -19,7 +19,8 @@
 // stats } every second, and venus.js { type: 'venus', stats });
 // { type: 'capture', id } reads the canvas back ({ type: 'captured', id, image: { width, height,
 // data } or null }); { type: 'virgl-dump', id } answers { type: 'virgl-dump', id, dump } with the
-// renderer's last programs (TGSI and GLSL) for debugging, or null without the renderer.
+// renderer's last programs (TGSI and GLSL), where its ring is and (gpu=venus) venus.js's rings,
+// replies and waits, for debugging, or null without the renderer.
 
 import { Screen, serialChanged } from './display.js';
 import { Renderer } from './virgl.js';
