@@ -76,10 +76,21 @@ pub const excl_none = std.math.maxInt(u64);
 /// plain RAM that the EL may read (write), and where is it". They aren't ASID-tagged: they hold
 /// upper half (TTBR1) pages only if their mapping is global, so a new ASID or TTBR0 only drops
 /// the lower half.
+///
+/// 4096 entries per EL, and an index with higher VA bits folded in (`index`): with 1024 entries
+/// indexed by the low bits of the page number, most of the kernel's misses in fork and exec
+/// were pages that had pushed each other out, and every miss costs JIT code a slow exit.
+/// Dropping entries scans no more of the tables than it has to, so the size costs little
+/// there: `flushLower` (every address space switch) only goes over the entries filled in the
+/// lower half since the last time (`lower`), and `flushVa` only over those that can hold a
+/// page of a mapping of the largest size filled in that half (`shift`), a single entry for
+/// 4 KiB pages.
 pub const FastTlb = extern struct {
-    pub const entries = 1024;
+    pub const entries = 4096;
     /// Tags never match a page address (whose low 12 bits are 0).
     pub const invalid: u64 = 1;
+    /// The most lower-half fills `lower` lists; more and `flushLower` scans everything.
+    pub const max_lower = 512;
 
     pub const Entry = extern struct {
         /// The VA page (address with the low 12 bits clear) if the EL may read it, else `invalid`.
@@ -100,27 +111,67 @@ pub const FastTlb = extern struct {
 
     /// By the EL whose permissions apply (LDTR/STTR at EL1 use EL0's).
     el: [2][entries]Entry = @splat(@splat(.{})),
+    /// The entries filled with a lower half page since `flushLower` (EL * `entries` + index),
+    /// the first `n_lower` of them; `n_lower` > `max_lower` if there were more.
+    lower: [max_lower]u16 = undefined,
+    n_lower: u32 = 0,
+    /// log2 of the largest mapping a page was filled from, per VA half (0 lower, 1 upper),
+    /// since that half was last dropped: 12 (or less) if all were 4 KiB pages.
+    shift: [2]u8 = .{ 0, 0 },
 
+    /// The index of `va`'s entry: the VA page number, with the bits from `index_fold` up
+    /// folded in. The low bits alone made pages 16 MiB apart share an entry, and the kernel uses
+    /// such pages together: its image and the linear map's alias of it, or two slabs, so they
+    /// pushed each other out on every access (in up to a third of the kernel's accesses that
+    /// left JIT code, depending on where KASLR put things). The pages of a mapping of up to
+    /// 2^`index_fold` bytes keep an aligned run of indices (`flushVa`).
     pub fn index(va: u64) usize {
-        return @intCast(va >> 12 & (entries - 1));
+        return @intCast((va >> 12 ^ va >> index_fold) & (entries - 1));
+    }
+
+    pub const index_fold = 24;
+
+    /// Fills the entry of `va`'s page for `el` (all fills come here: `lower` and `shift` must
+    /// know of them).
+    pub fn fill(t: *FastTlb, el: u1, va: u64, entry: Entry) void {
+        const i = index(va);
+        t.el[el][i] = entry;
+        const half: usize = @intCast(va >> 55 & 1);
+        const shift: u8 = @intCast(64 - @clz(~entry.span));
+        t.shift[half] = @max(t.shift[half], shift);
+        if (half != 0) return;
+        if (t.n_lower < max_lower) t.lower[t.n_lower] = @intCast(@as(usize, el) * entries + i);
+        t.n_lower +|= 1;
     }
 
     pub fn flush(t: *FastTlb) void {
         t.el = @splat(@splat(.{}));
+        t.n_lower = 0;
+        t.shift = .{ 0, 0 };
     }
 
     /// Drops the lower half (TTBR0) pages.
     pub fn flushLower(t: *FastTlb) void {
-        for (&t.el) |*table| for (table) |*e| {
-            const page = e.page() orelse continue;
-            if (page >> 55 & 1 == 0) e.* = .{};
-        };
+        if (t.n_lower <= max_lower) {
+            for (t.lower[0..t.n_lower]) |k| dropLower(&t.el[k / entries][k % entries]);
+        } else for (&t.el) |*table| for (table) |*e| dropLower(e);
+        t.n_lower = 0;
+        t.shift[0] = 0;
+    }
+
+    fn dropLower(e: *Entry) void {
+        const page = e.page() orelse return;
+        if (page >> 55 & 1 == 0) e.* = .{};
     }
 
     /// Drops the pages of the mapping that contains `va` (sign-extended from bit 55), whatever
-    /// their top byte (tagged addresses).
+    /// their top byte (tagged addresses). A page of a mapping of 2^`shift` bytes is in one of
+    /// the entries of that aligned run of pages.
     pub fn flushVa(t: *FastTlb, va: u64) void {
-        for (&t.el) |*table| for (table) |*e| {
+        const shift = @max(t.shift[@intCast(va >> 55 & 1)], 12);
+        const n: usize = if (shift - 12 >= @ctz(@as(usize, entries))) entries else @as(usize, 1) << @intCast(shift - 12);
+        const first = index(va) & ~(n - 1);
+        for (&t.el) |*table| for (table[first..][0..n]) |*e| {
             const page = e.page() orelse continue;
             if ((page ^ va) & e.span & 0x00ff_ffff_ffff_ffff == 0) e.* = .{};
         };
@@ -181,8 +232,8 @@ const reset_regs = blk: {
 };
 
 /// vCPU states are placed this far apart: the stage 1 spike measured a 30% slowdown with
-/// 8 KiB, which went away with 16 KiB. The fast TLB takes 64 KiB of each.
-pub const stride = 128 << 10;
+/// 8 KiB, which went away with 16 KiB. The fast TLB takes 257 KiB of each.
+pub const stride = 512 << 10;
 
 /// One vCPU's state padded to `stride`. Use arrays of these, aligned to `stride`.
 pub const Slot = extern union {
@@ -196,21 +247,51 @@ comptime {
 }
 
 test FastTlb {
-    var t: FastTlb = .{};
+    const t = try std.testing.allocator.create(FastTlb);
+    defer std.testing.allocator.destroy(t);
+    t.* = .{};
     const user: u64 = 0x40_0000;
     const kernel: u64 = 0xffff_0000_4020_0000;
-    t.el[0][FastTlb.index(user)] = .{ .read = user, .write = user, .span = ~@as(u64, 0xfff) };
-    t.el[0][FastTlb.index(user + 0x1000)] = .{ .read = user + 0x1000, .span = ~@as(u64, 0xfff) };
+    t.fill(0, user, .{ .read = user, .write = user, .span = ~@as(u64, 0xfff) });
+    t.fill(0, user + 0x1000, .{ .read = user + 0x1000, .span = ~@as(u64, 0xfff) });
     // A page of a 2 MiB block.
-    t.el[1][FastTlb.index(kernel + 0x5000)] = .{ .read = kernel + 0x5000, .span = ~@as(u64, 0x1f_ffff) };
+    t.fill(1, kernel + 0x5000, .{ .read = kernel + 0x5000, .span = ~@as(u64, 0x1f_ffff) });
+    try std.testing.expectEqual(.{ 12, 21 }, .{ t.shift[0], t.shift[1] });
     t.flushVa(user + 0x1234);
     try std.testing.expectEqual(FastTlb.invalid, t.el[0][FastTlb.index(user + 0x1000)].read);
     try std.testing.expectEqual(user, t.el[0][FastTlb.index(user)].read);
     // TLBI of another page of the block drops it.
     t.flushVa(kernel + 0x10_0000);
     try std.testing.expectEqual(FastTlb.invalid, t.el[1][FastTlb.index(kernel + 0x5000)].read);
-    t.el[1][FastTlb.index(kernel)] = .{ .read = kernel, .span = ~@as(u64, 0xfff) };
+    t.fill(1, kernel, .{ .read = kernel, .span = ~@as(u64, 0xfff) });
+    // EL1's lower half entries go too (an access at EL1 to a user page), the upper half's stay.
+    t.fill(1, user + 0x7000, .{ .read = user + 0x7000, .span = ~@as(u64, 0xfff) });
     t.flushLower();
     try std.testing.expectEqual(FastTlb.invalid, t.el[0][FastTlb.index(user)].write);
+    try std.testing.expectEqual(FastTlb.invalid, t.el[1][FastTlb.index(user + 0x7000)].read);
     try std.testing.expectEqual(kernel, t.el[1][FastTlb.index(kernel)].read);
+
+    // A lower-half entry that an upper-half page took over stays; more fills than `lower`
+    // holds: everything is scanned.
+    t.fill(0, user, .{ .read = user, .span = ~@as(u64, 0xfff) });
+    t.fill(0, kernel, .{ .read = kernel, .span = ~@as(u64, 0xfff) });
+    for (0..FastTlb.max_lower + 1) |k| {
+        const va = 0x1080_0000 + k * 0x1000;
+        t.fill(0, va, .{ .read = va, .span = ~@as(u64, 0xfff) });
+    }
+    t.flushLower();
+    for (&t.el) |*table| for (table) |*e| {
+        if (e.read != FastTlb.invalid) try std.testing.expect(e.read >> 55 & 1 != 0);
+    };
+    try std.testing.expectEqual(kernel, t.el[0][FastTlb.index(kernel)].read);
+    try std.testing.expectEqual(0, t.n_lower);
+
+    // A lower-half page of a 2 MiB block: TLBI by any VA of it reaches its entry.
+    t.fill(0, 0x60_3000, .{ .read = 0x60_3000, .span = ~@as(u64, 0x1f_ffff) });
+    t.flushVa(0x7f_f000);
+    try std.testing.expectEqual(FastTlb.invalid, t.el[0][FastTlb.index(0x60_3000)].read);
+    // A 1 GiB one: any entry.
+    t.fill(0, 0x4123_4000, .{ .read = 0x4123_4000, .span = ~@as(u64, 0x3fff_ffff) });
+    t.flushVa(0x4000_0000);
+    try std.testing.expectEqual(FastTlb.invalid, t.el[0][FastTlb.index(0x4123_4000)].read);
 }

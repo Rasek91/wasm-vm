@@ -69,6 +69,9 @@ pub const Tlb = struct {
     set: [sets][ways]Entry = @splat(@splat(.{})),
     /// The way each set replaces next.
     victim: [sets]u8 = @splat(0),
+    /// log2 of the largest mapping inserted per VA half (0 lower, 1 upper) since `flushAll`:
+    /// TLBI by VA looks only at the sets that can hold a page of such a mapping (`flushVa`).
+    shift: [2]u6 = .{ 12, 12 },
 
     fn setOf(va: u64) usize {
         return @intCast(va >> 12 & (sets - 1));
@@ -97,6 +100,8 @@ pub const Tlb = struct {
     /// Adds an entry, in an empty way if there is one, else round robin.
     pub fn insert(t: *Tlb, entry: Entry) void {
         const i = setOf(entry.va);
+        const half: usize = @intCast(entry.va >> 55 & 1);
+        t.shift[half] = @max(t.shift[half], entry.shift);
         for (&t.set[i]) |*e| if (e.va == Entry.invalid) {
             e.* = entry;
             return;
@@ -119,9 +124,14 @@ pub const Tlb = struct {
     }
 
     /// TLBI VAE1/VALE1 (`asid` set: global entries and those of the ASID) and VAAE1/VAALE1
-    /// (`asid` null: any ASID), for the mapping that contains `va` (normalized).
+    /// (`asid` null: any ASID), for the mapping that contains `va` (normalized). The pages of
+    /// a mapping of 2^`shift` bytes are in the sets of that aligned run of pages: one set for
+    /// 4 KiB pages.
     pub fn flushVa(t: *Tlb, va: u64, asid: ?u16) void {
-        for (&t.set) |*s| for (s) |*e| {
+        const shift = t.shift[@intCast(va >> 55 & 1)];
+        const n: usize = if (shift - 12 >= @ctz(@as(usize, sets))) sets else @as(usize, 1) << @intCast(shift - 12);
+        const first = setOf(va) & ~(n - 1);
+        for (t.set[first..][0..n]) |*s| for (s) |*e| {
             if (!e.covers(va)) continue;
             if (asid) |a| if (!e.global and e.asid != a) continue;
             e.va = Entry.invalid;
@@ -156,6 +166,17 @@ test Tlb {
     t.flushVa(0x20_0000, null);
     try std.testing.expectEqual(null, t.lookup(0x20_3000, 3));
     try std.testing.expect(t.lookup(0x40_0000, 2) != null);
+
+    // Only the sets of the largest mapping of a half are looked at: a 4 KiB page of the upper
+    // half leaves the lower half's 2 MiB block alone, and the other way round.
+    try std.testing.expectEqual(.{ 21, 12 }, .{ t.shift[0], t.shift[1] });
+    t.insert(.{ .va = 0x20_5000, .pa = 0x4020_5000, .asid = 2, .shift = 21 });
+    t.flushVa(normalize(0xffff_0000_0020_5000), null);
+    try std.testing.expect(t.lookup(0x20_5000, 2) != null);
+    t.insert(.{ .va = normalize(0xffff_0000_0020_5000), .global = true, .shift = 30 });
+    t.flushVa(normalize(0xffff_0000_3fff_f000), null);
+    try std.testing.expectEqual(null, t.lookup(normalize(0xffff_0000_0020_5000), 0));
+    try std.testing.expect(t.lookup(0x20_5000, 2) != null);
 
     // Replacement: a fifth page in a set evicts the oldest.
     for (0..5) |i| t.insert(.{ .va = 0x100_0000 + i * Tlb.sets * 4096, .global = true });
