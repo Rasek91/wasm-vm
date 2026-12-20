@@ -31,7 +31,8 @@
 //! those VAs plus the distance it is entered at (`Jump.delta`). Its blocks lie on up to
 //! `max_region_pages` pages, and the region only branches to a block on another page if that
 //! page is mapped at the same distance too (`Jump.mask`, checked when the jump cache entry is
-//! made, and again after TLB maintenance). Region ids are table slots: dropped regions' ids
+//! made, and again after TLB maintenance that could change a translation of its VA half:
+//! `mask_epochs`). Region ids are table slots: dropped regions' ids
 //! are reused, and when all are taken, one that hasn't run for a while gives up its id (a
 //! clock). A block can be part of several regions (a region copies the code of the blocks it
 //! grows into) but points at one, so a region also lists the physical pages of its blocks'
@@ -179,7 +180,7 @@ pub const BlockCache = struct {
         region: u16 = 0,
         region_serial: u32 = 0,
         delta: u64 = 0,
-        /// `BlockCache.mask_epoch` when `mask` was worked out.
+        /// `BlockCache.mask_epochs` of its VA half when `mask` was worked out.
         mask_epoch: u32 = 0,
         /// Which epoch of its class it has (`BlockCache.epoch_buckets`).
         bucket: u16 = 0,
@@ -266,9 +267,14 @@ pub const BlockCache = struct {
     /// The epochs of the non-global jump cache entries by ASID (its low 8 bits: TLBI by ASID
     /// drops those of the ASIDs that share them too).
     asid_epochs: [256]u32,
-    /// Changes with all TLB maintenance: the jump cache entries' region masks (which pages of
-    /// the region are mapped) are from before if theirs differs.
-    mask_epoch: u32,
+    /// Change with the TLB maintenance that could change a translation of the lower and the
+    /// upper VA half (TLBI by VA there, and of everything): the region masks (which pages of the
+    /// region are mapped) of the jump cache entries in that half are from before if theirs
+    /// differs (`maskCurrent`). Regions don't span the halves. TLBI by ASID needs no change: it
+    /// drops the non-global entries of the ASID anyway (`asid_epochs`), and the mask of a
+    /// global entry is of global translations only (`setJumpRegion`). So TLB maintenance of
+    /// user VAs leaves the kernel's masks.
+    mask_epochs: [2]u32,
     /// Scratch space for interpreting a block.
     values: ir.Values,
     n_blocks: u32,
@@ -314,7 +320,7 @@ pub const BlockCache = struct {
         @memset(&c.homes, .{});
         c.epochs = @splat(@splat(1));
         c.asid_epochs = @splat(1);
-        c.mask_epoch = 1;
+        c.mask_epochs = @splat(1);
         c.resetLinks();
         c.setLinkAsid(0);
         c.low_global = false;
@@ -514,7 +520,7 @@ pub const BlockCache = struct {
         @memset(&c.jumps, .{});
         c.epochs = @splat(@splat(1));
         c.asid_epochs = @splat(1);
-        c.mask_epoch = 1;
+        c.mask_epochs = @splat(1);
         c.n_blocks = 0;
         c.n_ops = 0;
         // Links name blocks by index.
@@ -607,7 +613,7 @@ pub const BlockCache = struct {
     pub fn setJumpRegion(c: *BlockCache, j: *Jump, e: *const Entry, delta: u64, mask: u8, global: bool, asid: u16) void {
         j.region = e.region;
         j.region_serial = e.region_serial;
-        j.mask_epoch = c.mask_epoch;
+        j.mask_epoch = c.mask_epochs[@intCast(j.va >> 55 & 1)];
         j.delta = delta;
         j.mask = mask;
         if (j.global and !global) {
@@ -616,6 +622,12 @@ pub const BlockCache = struct {
             j.epoch = c.epochs[jumpClass(false, j.va)][j.bucket];
             j.asid_epoch = c.asid_epochs[@as(u8, @truncate(asid))];
         }
+    }
+
+    /// The region mask of jump cache entry `j` (`setJumpRegion`) is still what the translations
+    /// give: no TLB maintenance that could change them came since.
+    pub fn maskCurrent(c: *const BlockCache, j: *const Jump) bool {
+        return j.mask_epoch == c.mask_epochs[@intCast(j.va >> 55 & 1)];
     }
 
     /// TLB maintenance: drops the jump cache entries whose translations it may invalidate.
@@ -629,8 +641,11 @@ pub const BlockCache = struct {
                 c.nextEpoch(&epochs[epoch_buckets]);
             },
         }
-        c.mask_epoch +%= 1;
-        if (c.mask_epoch == 0) c.dropJumps();
+        switch (what) {
+            .all => for (&c.mask_epochs) |*epoch| c.nextEpoch(epoch),
+            .asid => {},
+            .va => |x| c.nextEpoch(&c.mask_epochs[@intCast(x.va >> 55 & 1)]),
+        }
         // EL1's links are global: by ASID doesn't reach them, by VA only in their half. EL0's
         // of one ASID go alone, unless global ones could go too.
         switch (what) {
@@ -669,7 +684,7 @@ pub const BlockCache = struct {
         @memset(&c.jumps, .{});
         c.epochs = @splat(@splat(1));
         c.asid_epochs = @splat(1);
-        c.mask_epoch = 1;
+        c.mask_epochs = @splat(1);
     }
 
     // Regions.
@@ -1102,6 +1117,25 @@ test "jump cache: by VA, ASID and context; TLB maintenance by class" {
     try std.testing.expectEqual(null, c.findJump(0xffff_0000_4012_3000, 3, 5));
     c.flushJumps(.{ .asid = 4 });
     try std.testing.expectEqual(null, c.findJump(0xffff_0000_4012_3000, 3, 4));
+
+    // Region masks: TLBI by VA makes those of its half stale, TLBI of everything all of them,
+    // TLBI by ASID none (it drops the ASID's own entries).
+    const k = c.fillJump(0xffff_0000_4012_3000, 3, 0, true, 12, kernel).jump;
+    c.setJumpRegion(k, kernel, 0, 3, true, 0);
+    const u = c.fillJump(0x40_0000, 1, 1, false, 12, shared).jump;
+    c.setJumpRegion(u, shared, 0, 3, false, 1);
+    try std.testing.expect(c.maskCurrent(k) and c.maskCurrent(u));
+    c.flushJumps(.{ .asid = 1 });
+    try std.testing.expect(c.maskCurrent(k) and c.maskCurrent(u));
+    try std.testing.expectEqual(null, c.findJump(0x40_0000, 1, 1));
+    c.flushJumps(.{ .va = .{ .va = 0x7000_0000, .asid = 2 } });
+    try std.testing.expect(c.maskCurrent(k) and !c.maskCurrent(u));
+    c.setJumpRegion(u, shared, 0, 3, false, 1);
+    c.flushJumps(.{ .va = .{ .va = 0xffff_0000_7000_0000, .asid = null } });
+    try std.testing.expect(!c.maskCurrent(k) and c.maskCurrent(u));
+    c.setJumpRegion(k, kernel, 0, 3, true, 0);
+    c.flushJumps(.all);
+    try std.testing.expect(!c.maskCurrent(k) and !c.maskCurrent(u));
 }
 
 test "findJumpIn: findJump in the slot it would look at" {
