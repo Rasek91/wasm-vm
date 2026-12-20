@@ -113,6 +113,8 @@ let thisCpu = -1;
 // `catchUp` also what this worker saw, null while the clock is caught up.
 let clockShared = null;
 let catchUp = null;
+// The prebuilt boot snapshot's resume (main.js): its catch-up is one step, at the first quiet moment.
+let quickCatchUp = false;
 const hostNow = () => performance.timeOrigin + performance.now();
 // vCPU 0's worker in check mode: the inputs from outside, delivered at the start of a slice.
 let inputs = null;
@@ -346,8 +348,9 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
-  replay = null, fetchCa = null, container = null, clockJump = null, cacheBytes, sizes = null, kept = [], prefetch = false }) {
+  replay = null, fetchCa = null, container = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
   thisCpu = cpu;
+  quickCatchUp = quick;
   if (clockJump) {
     clockShared = { f: new Float64Array(clockJump, 0, 3 + nCpus), steps: new Int32Array(clockJump, 8 * (3 + nCpus), 1 + nCpus), nCpus };
     if (clockShared.f[0] < clockShared.f[1]) catchUp = { ...clockShared, seen: 0 };
@@ -384,6 +387,9 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     machine = { vm, memory, imageId, now, check };
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
+      // Two machines resumed from one snapshot draw different random numbers (not in check mode,
+      // which replays).
+      if (!check) vm.renewGeneration(crypto.getRandomValues(new Uint8Array(16)));
       if (clockShared) clockShared.f[2] = hostNow();
       postMessage({ type: 'resumed', ...r });
     } else if (kernel) {
@@ -575,6 +581,7 @@ function catchUpWhenQuiet(vm, idleMs) {
   const { f, steps, nCpus, seen } = catchUp;
   if (f[0] >= f[1]) {
     catchUp = null;
+    quickCatchUp = false;
     return;
   }
   const t = hostNow();
@@ -593,11 +600,12 @@ function catchUpWhenQuiet(vm, idleMs) {
   if (Atomics.compareExchange(steps, 0, made, made + 1) !== made) return;
   // (A hair past the timer: the counter is in whole ticks.)
   const from = f[0];
-  f[0] = next < QUIET_MS ? Math.min(from + next + 0.001, f[1]) : t - f[2] < STEPS_MS ? Math.min(from + STEP_MS, f[1]) : f[1];
+  f[0] = next < QUIET_MS ? Math.min(from + next + 0.001, f[1]) : t - f[2] < STEPS_MS && !quickCatchUp ? Math.min(from + STEP_MS, f[1]) : f[1];
   Atomics.store(steps, 0, made + 2);
   for (let c = 0; c < nCpus; c++) vm.kick(c);
   if (f[0] >= f[1]) {
     catchUp = null;
+    quickCatchUp = false;
     postMessage({ type: 'caught-up', ms: f[1], afterMs: t - f[2], steps: made / 2 + 1, lastMs: f[1] - from });
   }
 }

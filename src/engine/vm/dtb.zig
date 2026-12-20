@@ -10,6 +10,7 @@ const machine = @import("machine.zig");
 const gic = @import("../dev/gic.zig");
 const Pl011 = @import("../dev/pl011.zig").Pl011;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
+const Vmgenid = @import("../dev/vmgenid.zig").Vmgenid;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
 const psci = @import("../dev/psci.zig");
 
@@ -193,6 +194,7 @@ pub const stdout_path = std.fmt.comptimePrint("/pl011@{x}", .{machine.pl011_base
 const spi = 0;
 const ppi = 1;
 const level_high = 4;
+const edge_rising = 1;
 
 /// The `kaslr-seed` for an RNG seed: never 0 (to the kernel that means no seed).
 fn kaslrSeed(seed: []const u8) u64 {
@@ -294,6 +296,13 @@ pub fn generate(b: *Builder, board: Board, out: []u8) Error![]u8 {
     b.propCells("interrupts", &.{ spi, machine.pl031_irq - gic.spi_base, level_high });
     b.propCells("clocks", &.{clock_phandle});
     b.propStrings("clock-names", &.{"apb_pclk"});
+    b.end();
+
+    // The VM generation ID (dev/vmgenid.zig): its interrupt is an edge.
+    b.begin(std.fmt.bufPrint(&name, "vmgenid@{x}", .{machine.vmgenid_base}) catch unreachable);
+    b.propStrings("compatible", &.{"microsoft,vmgenid"});
+    b.propCells("reg", &.{ hi(machine.vmgenid_base), lo(machine.vmgenid_base), 0, Vmgenid.size });
+    b.propCells("interrupts", &.{ spi, machine.vmgenid_irq - gic.spi_base, edge_rising });
     b.end();
 
     // Linux probes the slots in the order of the nodes: slot 0 first, so the first disk is vda.
@@ -467,6 +476,8 @@ test generate {
     try std.testing.expectEqualStrings("uartclk\x00apb_pclk\x00", try p(dtb, "/pl011@9000000", "clock-names"));
     try std.testing.expectEqualStrings("arm,pl031\x00arm,primecell\x00", try p(dtb, "/pl031@9010000", "compatible"));
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4 }, cellsOf(try p(dtb, "/pl031@9010000", "interrupts"))[0..3]);
+    try std.testing.expectEqualStrings("microsoft,vmgenid\x00", try p(dtb, "/vmgenid@9020000", "compatible"));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 1 }, cellsOf(try p(dtb, "/vmgenid@9020000", "interrupts"))[0..3]);
     try std.testing.expectEqual(24_000_000, cellsOf(try p(dtb, "/apb-pclk", "clock-frequency"))[0]);
 
     // Four CPUs, no initrd or seed.
