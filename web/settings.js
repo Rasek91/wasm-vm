@@ -1,11 +1,14 @@
-// The "Settings" panel: the image, RAM, vCPUs, display, GPU, keyboard layout, desktop, network and
-// shared directory, as a form that builds the page's own URL options (main.js's list: ?image=,
-// ?ram=, ?smp=, #display=, &gpu=, &kbd=, &desktop=, #net=, #wisp=, #share=) and goes to that URL.
+// The settings, as the page's own URL options (main.js's list): the console's "Settings" panel
+// (the image, RAM, vCPUs, engine, JIT, display, GPU, keyboard layout, desktop, network and shared
+// directory, as a form that builds ?image=, ?ram=, ?smp=, ?mem=, ?jit=, #display=, &gpu=, &kbd=,
+// &desktop=, #net=, #wisp=, #share= and goes to that URL), and the start page's (landing.js:
+// all of them, and ?check=, ?background=, ?prefetch=, ?catchup=, ?fresh=, ?resume=, #reset too).
 // An image with a display of its own (vm.json's "display": the desktop demo) gets it by default,
 // written into the URL; its "Off" is #display=0. The URL stays the configuration: it can
 // be bookmarked or shared, and options in it win.
 //
-// Remembered (localStorage, this browser only): the settings last applied, per image, and the Wisp
+// Remembered (localStorage, this browser only): the settings last applied, per image (not check mode
+// nor the one-shot ones: fresh, resume, reset), and the Wisp
 // server's URL and token, the CORS proxy and the Tailscale host name and exit node. A visit to the
 // page without any of these options (only ?image=, or nothing) gets that image's remembered ones
 // put into its URL before it starts ("Reset to defaults" forgets them). A Tailscale auth key is
@@ -18,15 +21,15 @@ import { LAYOUT_NAMES, validKbd } from './keymap.js';
 const STORE = 'wasm-vm-settings';
 export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
 // The site's images (build/site.sh): the default is image/.
-const IMAGES = [
+export const IMAGES = [
   { value: '', label: 'Demo: Alpine Linux, console (small)' },
   { value: 'desktop/', label: 'Desktop: Alpine with Weston, OpenGL and Vulkan' },
 ];
-const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072];
+export const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072];
 const MAX_RAM = 3072;
 // Phones: more than this rarely fits (the browser's memory for a tab); the page says so if it doesn't.
-const PHONE_RAM = 1024;
-const MAX_CPUS = 8;
+export const PHONE_RAM = 1024;
+export const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['image', 'ram', 'smp'];
 const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
@@ -34,9 +37,12 @@ const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', '
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // One-shot search options: not carried into another configuration.
 const ONE_SHOT = ['resume', 'import', 'replay'];
+// Search options set only when the settings have them (the console's panel has the first two, the
+// start page all): name -> the value that is the default (not written).
+const EXTRA = { mem: '32', jit: '1', check: '0', background: '', prefetch: '1', catchup: '1', fresh: '0', resume: '' };
 
 // A phone: a screen under 600 CSS px on its short side (as main.js).
-const phone = () => Math.min(window.screen.width, window.screen.height) < 600;
+export const phone = () => Math.min(window.screen.width, window.screen.height) < 600;
 
 // The default vCPU count: the host's cores, at most 4 (2 on a phone), for a kernel's boot.
 export function defaultCpus() {
@@ -44,7 +50,7 @@ export function defaultCpus() {
   return Math.max(1, Math.min(cores, phone() ? 2 : 4));
 }
 
-function load() {
+export function load() {
   try {
     return JSON.parse(localStorage.getItem(STORE)) ?? {};
   } catch {
@@ -60,7 +66,7 @@ function save(stored) {
   }
 }
 
-const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
+export const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
 
 // The settings in a URL (a Location or URL).
 export function settingsOf(url) {
@@ -87,6 +93,9 @@ export function settingsOf(url) {
     // (Without #share= the page shares OPFS's share: main.js; #share=off is none.)
     share: share === 'off' ? 'none' : share?.startsWith('pick') ? 'pick' : 'opfs',
     shareDir: share?.startsWith('opfs:') ? share.slice(5) : '',
+    // (The extra search options as their URL has them, '' for the default.)
+    ...Object.fromEntries(Object.entries(EXTRA).map(([k, def]) => [k, search.has(k) && search.get(k) !== def ? search.get(k) : ''])),
+    reset: hash.has('reset'),
   };
 }
 
@@ -104,6 +113,13 @@ export function problem(s) {
     if (/\s/.test(s.exitnode)) return 'the exit node: a name, a Tailscale IP or auto';
   }
   if (s.share === 'opfs' && /[#&]/.test(s.shareDir)) return 'the folder name has # or &';
+  if (s.mem && !['32', '64'].includes(s.mem)) return 'the engine is engine32 or engine64';
+  const gpu3d = !!s.display && s.display !== '0' && s.gpu && s.gpu !== '2d';
+  if (s.check === '1') {
+    if (s.smp && s.smp !== '1') return 'check mode runs one vCPU: CPUs must be 1';
+    if (gpu3d) return 'check mode has no 3D renderer (the host\'s GPU isn\'t deterministic): 3D must be none';
+  }
+  if (s.resume && gpu3d) return 'a snapshot resumes without the 3D renderer: 3D must be none';
   return '';
 }
 
@@ -146,9 +162,15 @@ export function settingsUrl(s, from = location) {
   if (s.share === 'none') hash.set('share', 'off');
   else if (s.share === 'opfs' && s.shareDir) hash.set('share', `opfs:${s.shareDir}`);
   else if (s.share === 'pick') hash.set('share', 'pick');
+  for (const [k, def] of Object.entries(EXTRA)) {
+    if (!(k in s)) continue;
+    search.delete(k);
+    if (s[k] && s[k] !== def) search.set(k, s[k]);
+  }
+  if (s.reset) hash.set('reset', '');
   // (URLSearchParams encodes ':' and '/' too: the page reads them either way, but a URL to read and
   // share is nicer without.)
-  const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',');
+  const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',').replace(/(^|&)reset=(?=&|$)/, '$1reset');
   const q = tidy(search);
   const h = tidy(hash);
   return `${from.origin}${from.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`;
@@ -162,7 +184,7 @@ export function applyRemembered() {
   const stored = load();
   const remembered = stored.images?.[imageKey(search.get('image'))];
   if (!remembered) return false;
-  const s = { ...settingsOf(location), ...remembered, image: imageKey(search.get('image')) };
+  const s = { ...settingsOf(location), ...remembered, image: imageKey(search.get('image')), check: '', fresh: '', resume: '', reset: false };
   if (s.net === 'wisp') Object.assign(s, { wisp: stored.wisp?.url ?? '', token: stored.wisp?.token ?? '' });
   if (s.net === 'fetch') s.proxy = stored.proxy ?? '';
   if (s.net === 'tailscale') Object.assign(s, { hostname: stored.tailscale?.hostname ?? '', exitnode: stored.tailscale?.exitnode ?? '' });
@@ -173,11 +195,15 @@ export function applyRemembered() {
   return true;
 }
 
-function remember(s) {
+export function remember(s) {
   const stored = load();
   stored.images ??= {};
+  const old = stored.images[s.image] ?? {};
   const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir } = s;
   stored.images[s.image] = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir };
+  // (The start page's too, kept when the console's panel doesn't set them; check mode and the
+  // one-shot ones aren't remembered.)
+  for (const k of ['mem', 'jit', 'background', 'prefetch', 'catchup']) stored.images[s.image][k] = k in s ? s[k] : old[k] ?? '';
   if (s.net === 'wisp') stored.wisp = { url: s.wisp, token: s.token };
   if (s.net === 'fetch') stored.proxy = s.proxy;
   if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
@@ -195,7 +221,7 @@ function go(url) {
   }
 }
 
-const virglLikely = () => {
+export const virglLikely = () => {
   try {
     return typeof OffscreenCanvas !== 'undefined' && !!new OffscreenCanvas(1, 1).getContext('webgl2');
   } catch {
@@ -203,7 +229,7 @@ const virglLikely = () => {
   }
 };
 
-// The panel: `dialog` is index.html's #settings, opened by `button`. `current` gives what the
+// The panel: `dialog` is console.html's #settings, opened by `button`. `current` gives what the
 // running page resolved ({ ram, smp } or null), `onClose` runs when it closes.
 export function settingsPanel(dialog, button, { current = () => null, onClose = () => {} } = {}) {
   const form = dialog.querySelector('form');
@@ -221,6 +247,8 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     image: $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
     ram: $('ram').value,
     smp: $('smp').value,
+    mem: $('mem').value,
+    jit: $('jit').value,
     display: $('display').value,
     scale: $('scale').value,
     gpu: $('gpu').value,
@@ -308,6 +336,8 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);
     fill($('smp'), smpItems);
     $('smp').value = s.smp;
+    $('mem').value = s.mem === '64' ? '64' : '';
+    $('jit').value = s.jit === '0' ? '0' : '';
     displayChoices(null, s.display);
     $('scale').value = ['1', '2', '3', '4'].includes(s.scale) ? s.scale : '';
     $('gpu').value = ['2d', 'virgl', 'venus', 'virgl,venus'].includes(s.gpu) ? s.gpu : s.gpu === 'venus,virgl' ? 'virgl,venus' : '2d';

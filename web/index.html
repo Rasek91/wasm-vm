@@ -1,299 +1,207 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-  <title>wasm-vm</title>
-  <!-- Installable (Add to Home Screen, Install app): standalone, without the browser's bar. main.js
-       links this page's own URL's version (its image and devices) instead. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wasm-vm: a Linux machine in your browser</title>
+  <script>
+    // The start page. A URL with options (an old link, a bookmark, a shared configuration:
+    // ?image=desktop/#display=1, ?resume=1, #wisp=...) goes straight to the console with them, before
+    // anything of this page loads.
+    if (location.search.length > 1 || location.hash.length > 1) location.replace(`console.html${location.search}${location.hash}`);
+    // The theme before anything is drawn (ui.js; dark unless light was picked).
+    try { if (localStorage.getItem('wasm-vm-theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}
+  </script>
+  <meta name="description" content="An aarch64 Linux machine in the browser: pick a machine and its settings, then start its console">
   <link rel="manifest" href="manifest.webmanifest">
-  <meta name="theme-color" content="#222222">
+  <meta name="theme-color" content="#0a0d13">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-180.png">
-  <link rel="stylesheet" href="vendor/xterm.css">
-  <!-- Cross-origin isolation where the server sends no COOP/COEP (GitHub Pages), and offline use:
-       the service worker sw.js, which main.js starts. -->
-  <style>
-    html, body { height: 100%; margin: 0; background: #000; }
-    /* --vvh: the visual viewport's height while an on-screen keyboard covers part of the page where
-       the browser doesn't resize the page for it (iOS; main.js) */
-    body { height: var(--vvh, 100%); }
-    [hidden] { display: none !important; }
-    body { display: flex; flex-direction: column; }
-    #terminal, .terminal.extra { flex: 1; min-height: 0; min-width: 0; padding: 4px; overflow: hidden; }
-    /* The extra terminals' tabs (terms.js) */
-    #tabs { display: flex; flex: none; gap: 2px; padding: 2px 4px 0; overflow-x: auto; background: #181818; }
-    #tabs button { flex: none; font: 12px sans-serif; padding: 2px 10px; color: #bbb; background: #2a2a2a; border: 1px solid #444;
-      border-bottom: none; border-radius: 4px 4px 0 0; touch-action: manipulation; }
-    #tabs button.on { color: #fff; background: #000; border-color: #666; }
-    #tabs button[data-new] { color: #9cf; }
-    /* (16 px or more: iOS zooms into a smaller text field it focuses) */
-    .xterm .xterm-helper-textarea { font-size: 16px; }
-    #display { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-    #display:not([hidden]) ~ #terminal, #display:not([hidden]) ~ .terminal.extra { flex: none; height: 30vh; overflow: hidden; }
-    #screen { outline: none; }
-    #cursor { position: absolute; pointer-events: none; }
-    #lock { position: absolute; top: 4px; right: 4px; font: 12px sans-serif; opacity: 0.7; }
-    /* Touch screens: the display's on-screen keyboard (display.js), no pointer lock; while it types
-       for the display the terminal makes room */
-    #keyboard { display: none; }
-    @media (any-pointer: coarse) { #keyboard { display: block; } }
-    @media (pointer: coarse) { #lock { display: none; } }
-    #bar #keyboard.on { color: #fff; background: #2a6db0; }
-    #display.typing ~ #terminal, #display.typing ~ .terminal.extra, #display.typing ~ #tabs { display: none; }
-    #bar { display: flex; align-items: center; gap: 4px; padding-right: 4px; background: #222; }
-    #bar button, #bar select { font: 11px sans-serif; padding: 1px 6px; }
-    #bar #power-on { font: bold 12px sans-serif; padding: 2px 10px; color: #fff; background: #2a6db0; border: 1px solid #6af; }
-    #ts-login { flex: none; font: bold 12px sans-serif; color: #fff; background: #2a6db0; padding: 3px 10px; border-radius: 3px; text-decoration: none; }
-    /* The network's state in a word or two (main.js netBadge): a tap shows all of it */
-    #bar #net-state { flex: none; max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: bold 11px sans-serif;
-      color: #fff; background: #444; border: 1px solid #666; border-radius: 3px; padding: 2px 6px; }
-    #bar #net-state.ok { background: #2d5a34; border-color: #4a8; }
-    #bar #net-state.warn { background: #8a5a00; border-color: #da4; }
-    #bar #net-state.error { background: #a00; border-color: #f66; }
-    /* Tailscale's login, while the node waits for one (main.js tailnetControls) */
-    #ts-card { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); z-index: 20; width: min(26em, 90vw); box-sizing: border-box;
-      display: flex; flex-direction: column; gap: 10px; padding: 14px; font: 14px sans-serif; color: #ddd; background: #2a2a2a;
-      border: 1px solid #6af; border-radius: 6px; box-shadow: 0 4px 24px rgb(0 0 0 / 60%); }
-    #ts-card h2 { margin: 0; font-size: 16px; }
-    #ts-card p { margin: 0; }
-    #ts-card .row { display: flex; flex-wrap: wrap; gap: 8px; }
-    #ts-card a { font: bold 15px sans-serif; color: #fff; background: #2a6db0; padding: 8px 16px; border-radius: 4px; text-decoration: none; }
-    #ts-card button { font: 15px sans-serif; padding: 8px 14px; }
-    #status { flex: 1; min-width: 0; padding: 2px 8px; font: 12px monospace; color: #ccc; background: #222; overflow-wrap: anywhere; }
-    #status.error { color: #fff; background: #a00; }
-    /* A download's progress: a bar behind the text */
-    #status.progress { color: #fff; background: linear-gradient(to right, #2d5a34 var(--progress), #222 var(--progress)); }
-    /* Stays while the page runs: this tab's disk writes are in memory only (main.js) */
-    #badge { flex: none; font: bold 11px sans-serif; color: #fff; background: #b35900; padding: 2px 6px; border-radius: 3px;
-      white-space: nowrap; cursor: help; }
-    #snapshots, #storage, #files { position: absolute; right: 4px; bottom: 24px; max-height: 50vh; overflow: auto; padding: 6px; font: 12px monospace;
-      color: #ddd; background: #333; border: 1px solid #555; }
-    #snapshots table, #storage table, #files table { border-collapse: collapse; }
-    #snapshots td, #storage td, #files td { padding: 2px 6px; white-space: nowrap; }
-    #files td:first-child { white-space: normal; overflow-wrap: anywhere; }
-    #files .tools { margin: 4px 0; }
-    /* The extra keys a phone's keyboard lacks, on touch screens only */
-    #keys { display: none; gap: 3px; padding: 3px; background: #181818; }
-    #keys button { flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 2px; font: 13px sans-serif; color: #eee;
-      background: #3a3a3a; border: 1px solid #555; border-radius: 4px; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
-    #keys button.on { background: #2a6db0; border-color: #6af; }
-    #keys button.locked { background: #b05a2a; border-color: #fa6; }
-    @media (pointer: coarse) { #keys { display: flex; } }
-    #menu { display: none; }
-    #actions { display: contents; }
-    /* Phones (narrow, or short in landscape): the bar on top with the status in at most 2 lines (a
-       tap shows all of it) and the buttons in a menu */
-    @media (max-width: 760px), (max-height: 500px) {
-      #bar { order: -1; position: relative; flex: none; }
-      #status { font-size: 11px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
-        padding-block: 0; margin-block: 2px; }
-      #status.full { display: block; -webkit-line-clamp: none; }
-      #menu { display: block; flex: none; }
-      #bar #menu, #bar #keyboard, #bar #clipboard-button { font: 14px sans-serif; padding: 4px 10px; }
-      #bar #power-on { flex: none; font: bold 14px sans-serif; padding: 4px 10px; }
-      #exit-node { max-width: 30vw; }
-      #actions { display: none; position: absolute; top: 100%; right: 0; z-index: 10; flex-direction: column; gap: 4px; padding: 6px;
-        background: #333; border: 1px solid #555; }
-      #bar.open #actions { display: flex; }
-      #bar #actions button { font: 15px sans-serif; padding: 8px 14px; text-align: left; }
-      #snapshots, #storage, #files { position: fixed; top: calc(var(--bar-h, 32px) + 4px); bottom: auto; left: 4px; right: 4px; max-height: 60vh; }
-      #display:not([hidden]) ~ #terminal, #display:not([hidden]) ~ .terminal.extra { height: 30%; }
-      #tabs button { font-size: 14px; padding: 4px 12px; }
-      #files button { font-size: 14px; padding: 6px 10px; }
-    }
-    #auth { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px;
-      padding: 12px; font: 13px sans-serif; color: #ddd; background: #333; border: 1px solid #555; }
-    #settings { width: min(34em, 94vw); max-height: 90dvh; box-sizing: border-box; padding: 12px; overflow: auto; font: 14px sans-serif;
-      color: #ddd; background: #2a2a2a; border: 1px solid #666; }
-    #settings::backdrop { background: rgb(0 0 0 / 50%); }
-    #settings h2 { margin: 0 0 8px; font-size: 16px; }
-    #settings label { display: grid; grid-template-columns: 7em 1fr; align-items: center; gap: 6px; margin: 6px 0; }
-    #settings fieldset { margin: 4px 0; padding: 0 0 0 7.4em; border: 0; }
-    #settings fieldset label { grid-template-columns: 7em 1fr; }
-    /* (16 px: iOS zooms into a smaller field it focuses) */
-    #settings select, #settings input, #settings textarea { min-width: 0; font: 16px sans-serif; box-sizing: border-box; width: 100%; }
-    #settings textarea { height: 4.5em; font: 13px monospace; resize: vertical; }
-    #settings-image-url { grid-column: 2; }
-    #settings .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-    #settings .row button { font: 15px sans-serif; padding: 6px 14px; }
-    #settings-problem { color: #f88; }
-    #settings-note, #settings-running { color: #aaa; font-size: 13px; }
-    @media (max-width: 500px) {
-      #settings label, #settings fieldset label { grid-template-columns: 1fr; gap: 2px; }
-      #settings fieldset { padding-left: 1em; }
-    }
-    /* The clipboard shared with the guest's desktop (clipboard.js); lit while it holds text the
-       page couldn't put on this device's clipboard */
-    #bar #clipboard-button.new { color: #fff; background: #2a6db0; }
-    #clipboard { width: min(34em, 94vw); max-height: 90dvh; box-sizing: border-box; padding: 12px; overflow: auto; font: 14px sans-serif;
-      color: #ddd; background: #2a2a2a; border: 1px solid #666; }
-    #clipboard::backdrop { background: rgb(0 0 0 / 50%); }
-    #clipboard h2 { margin: 0 0 8px; font-size: 16px; }
-    #clipboard label { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 0; }
-    #clipboard textarea { box-sizing: border-box; width: 100%; height: 5.5em; font: 16px monospace; resize: vertical; }
-    #clipboard .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-    #clipboard .row button { font: 15px sans-serif; padding: 6px 14px; }
-    #clipboard .note { min-height: 1.2em; margin-top: 6px; color: #aaa; font-size: 13px; }
-    #picker { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 8px; }
-    #picker button { padding: 12px 20px; font: 16px sans-serif; }
-  </style>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="landing.css">
 </head>
 <body>
-  <div id="display" hidden>
-    <canvas id="screen"></canvas>
-    <canvas id="cursor" width="64" height="64" hidden></canvas>
-    <button id="lock" hidden>Lock mouse</button>
-  </div>
-  <div id="tabs" role="tablist" hidden>
-    <button data-tab="0" class="on" title="The guest's console (ttyAMA0)">Console</button>
-    <button data-new title="New terminal: a shell on another of the guest's terminals (hvc0, hvc1)">+ Terminal</button>
-  </div>
-  <div id="terminal"></div>
-  <div id="keys">
-    <button data-key="esc">Esc</button>
-    <button data-key="tab">Tab</button>
-    <button data-key="ctrl" title="Ctrl for the next key (tap twice: until tapped again)">Ctrl</button>
-    <button data-key="alt" title="Alt for the next key (tap twice: until tapped again)">Alt</button>
-    <button data-key="left" aria-label="Left">&larr;</button>
-    <button data-key="down" aria-label="Down">&darr;</button>
-    <button data-key="up" aria-label="Up">&uarr;</button>
-    <button data-key="right" aria-label="Right">&rarr;</button>
-    <button data-key="|">|</button>
-    <button data-key="~">~</button>
-    <button data-key="/">/</button>
-    <button data-key="-">-</button>
-    <button data-key="paste">Paste</button>
-  </div>
-  <div id="bar">
-    <div id="status">loading the page</div>
-    <span id="badge" role="status" hidden>writes not saved</span>
-    <button id="net-state" hidden title="The network's state: tap for all of it (and the event log in window.vmLog())"></button>
-    <button id="fresh" hidden title="This machine resumed the site's prebuilt boot snapshot: boot it from the start instead (?fresh=1)">Boot fresh</button>
-    <button id="power-on" hidden title="The guest powered off: start the machine again (the disks keep their writes)">Power on</button>
-    <a id="ts-login" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
-    <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
-    <button id="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
-    <button id="clipboard-button" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
-    <button id="menu" aria-expanded="false" aria-controls="actions">Menu</button>
-    <div id="actions">
-    <button id="settings-button" title="The image, RAM, CPUs, display, GPU, keyboard layout, network and shared folder: the page starts again with them">Settings</button>
-    <button id="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
-    <button id="files-button" title="The shared folder (/root/share in the demo): add files to it from this device (or drop them on the page), download its files">Files</button>
-    <button id="snap" disabled title="Save the running machine (pauses it briefly)">Snapshot</button>
-    <button id="snaps" title="List this image's snapshots, to resume, export or delete">Snapshots</button>
-    <button id="import" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
-    <input id="import-file" type="file" hidden>
-    <button id="save-log" hidden title="Save check mode's input log (and the output so far) as a file, to replay this run with Replay log">Save log</button>
-    <button id="load-log" title="Replay a saved input log: the page starts again in check mode and the run replays it, comparing the output with the recording">Replay log</button>
-    <input id="log-file" type="file" accept=".json,application/json" hidden>
-    <button id="reset" title="Discard this image's disk writes and snapshots, and start over">Reset disk</button>
-    <button id="offline" hidden title="Download the whole image into this browser's storage, so it boots without a network (Storage lists it, to remove)">Make available offline</button>
-    <button id="storage-button" title="What the page keeps in the browser's storage: pulled OCI images, disk writes, snapshots">Storage</button>
-    </div>
-  </div>
-  <div id="ts-card" role="dialog" aria-labelledby="ts-card-title" hidden>
-    <h2 id="ts-card-title">Join your tailnet</h2>
-    <p>The guest's network goes through your Tailscale tailnet: log in on Tailscale's page (it opens in a new tab), then come back here. The network comes up by itself once you have logged in.</p>
-    <div class="row"><a id="ts-card-login" target="_blank" rel="noopener">Log in to Tailscale</a> <button type="button" id="ts-card-later">Later</button></div>
-    <p id="ts-card-note" style="color: #aaa; font-size: 12px">The link stays in the bar. An auth key (#authkey= or Settings) logs in without this page.</p>
-  </div>
-  <div id="snapshots" hidden></div>
-  <div id="storage" hidden></div>
-  <div id="files" hidden></div>
-  <input id="files-pick" type="file" multiple hidden>
-  <form id="auth" hidden>
-    <div id="auth-what"></div>
-    <input id="auth-user" autocomplete="username" placeholder="user name" spellcheck="false">
-    <input id="auth-secret" type="password" autocomplete="off" placeholder="token or password">
-    <div><button type="submit">Pull</button> <button type="button" id="auth-cancel">Without</button></div>
-  </form>
-  <dialog id="settings" aria-labelledby="settings-title">
-    <form method="dialog">
-      <h2 id="settings-title">Settings</h2>
-      <div id="settings-running"></div>
-      <label>Image <select name="image"></select></label>
-      <label id="settings-image-url" hidden><span></span><input name="image-url" placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off"></label>
-      <label>RAM <select name="ram"></select></label>
-      <label>CPUs <select name="smp"></select></label>
-      <label>Display <select name="display"></select></label>
-      <fieldset id="settings-scale" hidden>
-        <label>Scale <select name="scale">
-          <option value="">Default (the screen's pixel ratio)</option>
-          <option value="1">1: every screen pixel (small text)</option>
-          <option value="2">2</option>
-          <option value="3">3</option>
-          <option value="4">4</option>
-        </select></label>
-      </fieldset>
-      <label>3D <select name="gpu">
-        <option value="2d">None (2D)</option>
-        <option value="virgl">OpenGL (virgl; WebGL 2)</option>
-        <option value="venus">Vulkan (venus; WebGPU)</option>
-        <option value="virgl,venus">OpenGL and Vulkan</option>
-      </select></label>
-      <label>Keyboard <select name="kbd" title="The guest's keyboard layout on the display (the console and Weston)"></select></label>
-      <label title="Whether an image with a desktop (the desktop image) starts it at boot (#desktop=)">Desktop <select name="desktop">
-        <option value="">Starts by itself (Weston and a terminal)</option>
-        <option value="0">Not at boot (weston.sh starts it)</option>
-      </select></label>
-      <label>Network <select name="net">
-        <option value="none">None</option>
-        <option value="fetch">Web only, no server (HTTP and HTTPS)</option>
-        <option value="wisp">Wisp server (everything)</option>
-        <option value="tailscale">Tailscale (your tailnet)</option>
-      </select></label>
-      <fieldset id="settings-fetch" hidden>
-        <label>CORS proxy <input name="proxy" placeholder="optional: http://127.0.0.1:8082/" spellcheck="false" autocapitalize="off"></label>
-      </fieldset>
-      <fieldset id="settings-wisp" hidden>
-        <label>Server <input name="wisp" placeholder="wss://host/ or ws://127.0.0.1:8081/" spellcheck="false" autocapitalize="off"></label>
-        <label>Token <input name="token" type="password" autocomplete="off" placeholder="the server's token, if it has one" spellcheck="false"></label>
-      </fieldset>
-      <fieldset id="settings-tailscale" hidden>
-        <label>Auth key <input name="authkey" type="password" autocomplete="off" placeholder="optional: tskey-auth-... (else a login link)" spellcheck="false"></label>
-        <label>Exit node <input name="exitnode" placeholder="optional: a machine's name, or auto" spellcheck="false" autocapitalize="off"></label>
-        <label>Host name <input name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></label>
-      </fieldset>
-      <label>Shared folder <select name="share">
-        <option value="opfs">In the browser's storage (OPFS; /root/share in the demo)</option>
-        <option value="none">None</option>
-        <option value="pick">A folder on this device</option>
-      </select></label>
-      <fieldset id="settings-opfs" hidden>
-        <label>Folder <input name="share-dir" placeholder="share" spellcheck="false" autocapitalize="off"></label>
-      </fieldset>
-      <div id="settings-problem" role="alert"></div>
-      <div id="settings-note"></div>
-      <label>URL <textarea id="settings-url" readonly></textarea></label>
-      <div class="row">
-        <button name="apply" value="apply" type="submit">Apply (starts again)</button>
-        <button name="copy" type="button">Copy</button>
-        <button name="defaults" type="button" title="Forget the settings remembered for this image">Reset to defaults</button>
-        <button name="cancel" type="button">Cancel</button>
+  <div class="glow" aria-hidden="true"></div>
+  <header class="top">
+    <a class="brand" href="./"><img src="icon.svg" alt="" width="26" height="26"><span>wasm-vm</span></a>
+    <div class="grow"></div>
+    <button id="theme" class="btn ghost" data-icon="sun" type="button">Light theme</button>
+  </header>
+  <main class="wrap">
+    <section class="hero">
+      <div class="hero-text">
+        <p class="eyebrow">aarch64 · WebAssembly · in this tab</p>
+        <h1>A Linux machine in your browser</h1>
+        <p class="lead">An ARM64 machine emulated in WebAssembly, booting Alpine Linux: a console, more terminals, a desktop with
+          OpenGL and Vulkan, a network and a shared folder. Pick a machine, change anything, then start its console. It all runs on
+          this device.</p>
+        <div class="hero-actions">
+          <button id="start-top" class="btn primary big" data-icon="power" type="button">Start</button>
+          <span id="start-top-what" class="muted"></span>
+        </div>
+        <p id="serve-note" class="notice" hidden></p>
       </div>
-    </form>
-  </dialog>
-  <dialog id="clipboard" aria-labelledby="clipboard-title">
-    <h2 id="clipboard-title">Clipboard</h2>
-    <label>Copied in the guest <textarea name="from-guest" readonly placeholder="Nothing copied in the guest yet (Ctrl+Shift+C in weston-terminal)"></textarea></label>
-    <div class="row"><button name="copy" type="button">Copy to this device</button></div>
-    <label>To the guest <textarea name="to-guest" placeholder="Text to paste in the guest" spellcheck="false" autocapitalize="off"></textarea></label>
-    <div class="row">
-      <button name="read" type="button" title="This device's clipboard into the field">Paste from this device</button>
-      <button name="paste" type="button" title="The text becomes the guest's clipboard and is pasted where the guest's focus is (Ctrl+Shift+V)">Paste in guest</button>
-      <button name="set" type="button" title="The text becomes the guest's clipboard, to paste there yourself">Set guest clipboard</button>
-      <button name="close" type="button">Close</button>
-    </div>
-    <div class="note" role="status"></div>
-  </dialog>
-  <div id="picker">
-    <button id="pick-again" hidden></button>
-    <button id="pick" hidden>Pick the folder to share</button>
+      <div class="hero-art" aria-hidden="true">
+        <div class="art-bar"><i></i><i></i><i></i><span>Console</span><b>on</b></div>
+        <pre><span class="dim">Welcome to Alpine Linux</span>
+<span class="dim">wasm-vm: 4 vCPUs, engine32, in this tab</span>
+
+localhost login: root
+<span class="p">localhost:~#</span> uname -m
+aarch64
+<span class="p">localhost:~#</span> nproc
+4
+<span class="p">localhost:~#</span> <span class="cur"> </span></pre>
+      </div>
+      <div id="last" class="card last" hidden>
+        <div class="card-head"><span class="kicker" data-icon="clock">Last machine</span><span id="last-when" class="muted"></span></div>
+        <div id="last-summary" class="last-summary"></div>
+        <div id="last-url" class="mono small muted"></div>
+        <div class="row">
+          <button id="last-start" class="btn primary" data-icon="play" type="button">Start it again</button>
+          <button id="last-edit" class="btn" data-icon="settings" type="button">Change its settings</button>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="presets-title">
+      <h2 id="presets-title" class="section-title">Quick start</h2>
+      <div id="presets" class="presets"></div>
+    </section>
+
+    <section class="config" aria-labelledby="setup-title">
+      <form id="setup" class="setup" autocomplete="off">
+        <h2 id="setup-title" class="section-title">Settings <span class="muted small">remembered for each image in this browser</span></h2>
+
+        <fieldset class="card">
+          <legend data-icon="cpu">Machine</legend>
+          <div class="field">
+            <label for="f-image">Image</label>
+            <select id="f-image" name="image"></select>
+            <input id="f-image-url" name="image-url" hidden placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off">
+          </div>
+          <div class="field-row">
+            <div class="field"><label for="f-ram">RAM</label><select id="f-ram" name="ram"></select></div>
+            <div class="field"><label for="f-smp">CPUs</label><select id="f-smp" name="smp"></select></div>
+          </div>
+          <div class="field">
+            <span class="label">Engine</span>
+            <div class="choices" role="radiogroup" aria-label="Engine">
+              <label class="choice"><input type="radio" name="mem" value=""><span><b>engine32</b><small>wasm32: 4 GiB of memory at most, the default</small></span></label>
+              <label class="choice"><input type="radio" name="mem" value="64"><span><b>engine64</b><small>Memory64: up to 16 GiB (?mem=64)</small></span></label>
+            </div>
+          </div>
+          <label class="switch"><input type="checkbox" name="jit"><span class="track"></span><span><b>JIT</b><small>Compiles the guest's code to wasm; off runs the interpreter only (slow, ?jit=0)</small></span></label>
+        </fieldset>
+
+        <fieldset class="card">
+          <legend data-icon="screen">Display</legend>
+          <div class="field-row">
+            <div class="field"><label for="f-display">Screen</label><select id="f-display" name="display"></select></div>
+            <div class="field" id="f-scale-box" hidden><label for="f-scale">Scale</label><select id="f-scale" name="scale">
+              <option value="">The screen's pixel ratio</option><option value="1">1: every screen pixel</option><option value="2">2</option><option value="3">3</option><option value="4">4</option>
+            </select></div>
+          </div>
+          <div class="field">
+            <span class="label">3D</span>
+            <div class="choices four" role="radiogroup" aria-label="3D">
+              <label class="choice"><input type="radio" name="gpu" value="2d"><span><b>None</b><small>2D</small></span></label>
+              <label class="choice"><input type="radio" name="gpu" value="virgl"><span><b>OpenGL</b><small>virgl, WebGL 2</small></span></label>
+              <label class="choice"><input type="radio" name="gpu" value="venus"><span><b>Vulkan</b><small>venus, WebGPU</small></span></label>
+              <label class="choice"><input type="radio" name="gpu" value="virgl,venus"><span><b>Both</b><small>OpenGL and Vulkan</small></span></label>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label for="f-kbd">Keyboard layout</label><select id="f-kbd" name="kbd"></select></div>
+            <div class="field"><label for="f-desktop">Desktop at boot</label><select id="f-desktop" name="desktop">
+              <option value="">Starts by itself (Weston and a terminal)</option>
+              <option value="0">Not at boot (weston.sh starts it)</option>
+            </select></div>
+          </div>
+        </fieldset>
+
+        <fieldset class="card">
+          <legend data-icon="globe">Network</legend>
+          <div class="choices four" role="radiogroup" aria-label="Network">
+            <label class="choice"><input type="radio" name="net" value="none"><span><b>None</b><small>no network card</small></span></label>
+            <label class="choice"><input type="radio" name="net" value="fetch"><span><b>Web only</b><small>HTTP(S), no server</small></span></label>
+            <label class="choice"><input type="radio" name="net" value="wisp"><span><b>Wisp server</b><small>everything</small></span></label>
+            <label class="choice"><input type="radio" name="net" value="tailscale"><span><b>Tailscale</b><small>your tailnet</small></span></label>
+          </div>
+          <div id="net-fetch" class="sub" hidden>
+            <div class="field"><label for="f-proxy">CORS proxy <span class="muted">optional</span></label><input id="f-proxy" name="proxy" placeholder="http://127.0.0.1:8082/" spellcheck="false" autocapitalize="off"></div>
+          </div>
+          <div id="net-wisp" class="sub" hidden>
+            <div class="field"><label for="f-wisp">Server</label><input id="f-wisp" name="wisp" placeholder="wss://host/ or ws://127.0.0.1:8081/" spellcheck="false" autocapitalize="off"></div>
+            <div class="field"><label for="f-token">Token</label><input id="f-token" name="token" type="password" placeholder="the server's token, if it has one" spellcheck="false"></div>
+          </div>
+          <div id="net-tailscale" class="sub" hidden>
+            <div class="field"><label for="f-authkey">Auth key <span class="muted">optional: without one the console shows Tailscale's login</span></label><input id="f-authkey" name="authkey" type="password" placeholder="tskey-auth-..." spellcheck="false"></div>
+            <div class="field-row">
+              <div class="field"><label for="f-exitnode">Exit node <span class="muted">optional</span></label><input id="f-exitnode" name="exitnode" placeholder="a machine's name, or auto" spellcheck="false" autocapitalize="off"></div>
+              <div class="field"><label for="f-hostname">Host name</label><input id="f-hostname" name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></div>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset class="card">
+          <legend data-icon="folder">Storage</legend>
+          <div class="field-row">
+            <div class="field"><label for="f-share">Shared folder</label><select id="f-share" name="share">
+              <option value="opfs">In the browser's storage (/root/share)</option>
+              <option value="none">None</option>
+              <option value="pick">A folder on this device</option>
+            </select></div>
+            <div class="field" id="f-share-dir-box"><label for="f-share-dir">Folder name</label><input id="f-share-dir" name="share-dir" placeholder="share" spellcheck="false" autocapitalize="off"></div>
+          </div>
+          <label class="switch danger"><input type="checkbox" name="reset"><span class="track"></span><span><b>Reset disk</b><small>Discard this image's disk writes and snapshots before it starts (#reset)</small></span></label>
+        </fieldset>
+
+        <fieldset class="card">
+          <legend data-icon="layers">Boot</legend>
+          <div class="choices stack" role="radiogroup" aria-label="Boot">
+            <label class="choice"><input type="radio" name="boot" value=""><span><b>Start</b><small id="boot-normal-note">Boots, or resumes the site's prebuilt boot snapshot where the settings allow it (fastest)</small></span></label>
+            <label class="choice"><input type="radio" name="boot" value="fresh"><span><b>Boot fresh</b><small>Always boots from the kernel (?fresh=1)</small></span></label>
+            <label class="choice"><input type="radio" name="boot" value="resume"><span><b>Resume a snapshot</b><small id="boot-resume-note">This image's snapshots in this browser</small></span></label>
+          </div>
+          <div id="snapshots" class="snapshots" hidden></div>
+        </fieldset>
+
+        <fieldset class="card">
+          <legend data-icon="settings">Advanced</legend>
+          <label class="switch"><input type="checkbox" name="background"><span class="track"></span><span><b>Run in the background</b><small>The vCPUs keep running while the tab is hidden, e.g. for a build (?background=run)</small></span></label>
+          <label class="switch"><input type="checkbox" name="prefetch"><span class="track"></span><span><b>Prefetch the boot</b><small>Fetches the disk chunks the boot reads ahead of the guest (off: ?prefetch=0)</small></span></label>
+          <label class="switch"><input type="checkbox" name="catchup"><span class="track"></span><span><b>Clock catch-up</b><small>After a resume the guest's clock catches up with the time the snapshot sat (off: ?catchup=0)</small></span></label>
+          <label class="switch"><input type="checkbox" name="check"><span class="track"></span><span><b>Check mode</b><small>A reference interpreter in lockstep, one vCPU, the run replays exactly (?check=1)</small></span></label>
+        </fieldset>
+      </form>
+
+      <aside class="summary" aria-labelledby="summary-title">
+        <div class="card sticky">
+          <h2 id="summary-title" class="summary-title">Your machine</h2>
+          <dl id="summary"></dl>
+          <div id="problem" class="problem" role="alert" hidden></div>
+          <ul id="notes" class="notes"></ul>
+          <label class="url-label" for="url">Console link <span class="muted">bookmark or share it</span></label>
+          <textarea id="url" readonly rows="3"></textarea>
+          <div class="row">
+            <button id="copy" class="btn" data-icon="copy" type="button">Copy link</button>
+            <button id="defaults" class="btn ghost" data-icon="undo" type="button" title="Forget the settings remembered for this image">Defaults</button>
+          </div>
+          <button id="start" class="btn primary big wide" data-icon="power" type="button">Start</button>
+          <p class="fine">Tokens and keys stay in this browser and in the link's fragment, which is never sent to a server. A Tailscale auth key
+            stays in this tab only.</p>
+        </div>
+      </aside>
+    </section>
+  </main>
+  <div class="dock">
+    <div id="dock-what" class="dock-what"></div>
+    <button id="start-dock" class="btn primary big" data-icon="power" type="button">Start</button>
   </div>
-  <script type="module" src="main.js"></script>
+  <script type="module" src="landing.js"></script>
 </body>
 </html>

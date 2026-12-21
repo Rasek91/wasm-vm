@@ -774,6 +774,8 @@ export class Display {
     const { width: w, height: h } = this.size;
     if (!w || !h) return;
     const area = boxOf(this.area);
+    // (A closed view, console.html's Screen tab: nothing to fit, and an auto display keeps its mode.)
+    if (!(area.width > 1 && area.height > 1)) return;
     const ratio = globalThis.devicePixelRatio || 1;
     const k = autoScale(this.options.scale ?? null, ratio);
     const exact = this.options.auto ? k / ratio : 1;
@@ -789,6 +791,7 @@ export class Display {
         // Not while the on-screen keyboard covers part of the page: it's back to this size soon.
         if (this.typing()) return;
         const { width, height } = boxOf(this.area);
+        if (!(width > 1 && height > 1)) return;
         const m = autoMode(width, height, globalThis.devicePixelRatio || 1, this.options.scale ?? null);
         if (m.width !== this.u32[MODE_WIDTH] || m.height !== this.u32[MODE_HEIGHT]) this.resize(m.width, m.height);
       }, RESIZE_MS);

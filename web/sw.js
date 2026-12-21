@@ -1,4 +1,4 @@
-// The page's service worker (registered by main.js, offline.js): cross-origin isolation where the
+// The page's service worker (registered by main.js, offline.js, landing.js): cross-origin isolation where the
 // server sends no COOP/COEP headers (GitHub Pages), and offline use.
 //
 // Isolation: every response it gives the page gets Cross-Origin-Opener-Policy: same-origin,
@@ -7,7 +7,7 @@
 // every browser: credentialless isn't in Safari.
 //
 // Offline (Cache Storage, all of it under names that start with wasm-vm-):
-//   - wasm-vm-shell-<version>: the page's own files (index.html, the scripts, the engines, vendor/,
+//   - wasm-vm-shell-<version>: the page's own files (index.html, console.html, the scripts, the engines, vendor/,
 //     the icons), all of one version of the site. build/site.sh writes the BUILD line below: the
 //     version and every file's SHA-256 (null: not kept, tailnet.wasm, which needs the network
 //     anyway). A new version installs a new worker, which downloads all of them (checking each
@@ -42,6 +42,7 @@ const scope = new URL(self.registration.scope);
 // URL (no query) -> SHA-256 hex, or null for a file that isn't kept.
 const shellFiles = new Map(Object.entries(BUILD.files).map(([path, hash]) => [new URL(path, scope).href, hash]));
 const indexUrl = new URL('index.html', scope).href;
+const consoleUrl = new URL('console.html', scope).href;
 
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -114,8 +115,10 @@ async function respond(event) {
   const url = new URL(r.url);
   if (url.origin !== scope.origin || (r.method !== 'GET' && r.method !== 'HEAD') || !url.href.startsWith(scope.href)) return fetch(r);
   const path = url.origin + url.pathname;
-  // The page itself: the site's directory or its index.html, whatever the query.
+  // The pages themselves, whatever the query: the start page (the site's directory or its
+  // index.html) and the console (console.html).
   if (r.mode === 'navigate' && (path === scope.href || path === indexUrl)) return shell(r, indexUrl);
+  if (r.mode === 'navigate' && path === consoleUrl) return shell(r, consoleUrl);
   if (shellFiles.has(path) && !url.search) return shell(r, path);
   if (/\/chunks\/[0-9a-f]+$/.test(url.pathname) && !url.search && r.method === 'GET') return chunk(event, url.href);
   return file(event);

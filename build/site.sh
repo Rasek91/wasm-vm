@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the static site (GitHub Pages, or any static host) into <out dir>:
-#   index.html, *.js, vendor/, engine32.wasm, engine64.wasm, fetchnet.wasm, ocipull.wasm   the page (zig-out/web)
+#   index.html, console.html, *.js, *.css, vendor/, engine32.wasm, engine64.wasm, fetchnet.wasm, ocipull.wasm   the page (zig-out/web)
 #   tailnet.wasm, wasm_exec.js, tailnet-licenses.txt   #net=tailscale's end in the page (build/tailnet.sh;
 #                          needs Go), loaded only by pages that use it
 #   sw.js                  the service worker: cross-origin isolation without COOP/COEP headers, and

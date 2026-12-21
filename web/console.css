@@ -1,0 +1,252 @@
+/* The console page (console.html): the header with the power controls and the tools, the status
+   line, the views' tabs (terms.js), the screen and the terminals, the event log (ui.js), the
+   extra keys row on touch screens. Compact (a narrow window, or a phone in landscape): the power
+   controls and the tools in menus. A phone (narrow): the status under the header, the buttons as
+   icons, the event log as a sheet over the views. */
+html, body { height: 100%; overflow: hidden; }
+/* --vvh: the visual viewport's height while an on-screen keyboard covers part of the page where
+   the browser doesn't resize the page for it (iOS; main.js) */
+body { height: var(--vvh, 100%); display: flex; flex-direction: column; background: var(--bg); overscroll-behavior: none; }
+.grow { flex: 1; min-width: 0; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.note { color: var(--muted); font-size: 13px; }
+
+/* The header */
+#bar { position: relative; z-index: 20; flex: none; display: flex; align-items: center; gap: 6px; min-height: 48px; padding: 6px 10px;
+  background: linear-gradient(180deg, var(--surface), var(--bg-2)); border-bottom: 1px solid var(--border); }
+.brand { display: inline-flex; align-items: center; gap: 8px; padding: 4px 8px 4px 4px; margin-right: 4px; color: var(--text);
+  font: 700 15px/1 var(--font); letter-spacing: 0.2px; text-decoration: none; border-radius: var(--radius-sm); }
+.brand:hover { background: var(--surface-2); }
+.brand img { display: block; border-radius: 5px; }
+#power { position: relative; display: flex; align-items: center; gap: 6px; }
+#power-button { cursor: pointer; font-size: 12px; }
+#power-actions { display: flex; align-items: center; gap: 6px; }
+body[data-power="on"] #power-button { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+body[data-power="off"] #power-button, body[data-power="failed"] #power-button { color: var(--err); background: var(--err-soft); border-color: color-mix(in srgb, var(--err) 35%, transparent); }
+body[data-power="starting"] #power-button, body[data-power="stopping"] #power-button, body[data-power="rebooting"] #power-button { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+#bar > .btn, #actions .btn { min-height: 32px; }
+#actions { display: flex; align-items: center; gap: 2px; padding-left: 6px; margin-left: 2px; border-left: 1px solid var(--border); }
+/* The tools as icons (their names in the tooltips; the labels stay the buttons' text) */
+#actions .btn { width: 34px; padding: 0; gap: 0; font-size: 0; background: transparent; border-color: transparent; }
+#actions .btn:hover { background: var(--surface-2); border-color: var(--border); }
+#actions .btn::before { width: 17px; height: 17px; }
+#menu { display: none; }
+#log-button { position: relative; }
+#log-button .count { min-width: 18px; height: 18px; padding: 0 5px; font: 700 11px/18px var(--font); text-align: center; color: #fff;
+  background: var(--err); border-radius: 999px; }
+#log-button[aria-expanded="true"], #keyboard.on, #keyboard[aria-pressed="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); background: var(--accent-soft); }
+#clipboard-button.new { color: var(--accent-text); background: var(--accent); border-color: transparent; }
+/* The network's state in a word or two (main.js netBadge: its class is error, warn, ok or none) */
+#net-state { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 34vw; height: 26px; padding: 0 10px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 12px/26px var(--font); color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; cursor: pointer; }
+#net-state::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+#net-state.ok { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+#net-state.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+#net-state.error { color: var(--err); background: var(--err-soft); border-color: color-mix(in srgb, var(--err) 35%, transparent); }
+#badge { cursor: help; }
+#exit-node { width: auto; max-width: 220px; min-height: 30px; padding-top: 3px; padding-bottom: 3px; font-size: 12px; }
+
+/* The status line: chips, then the page's message (a click shows all of it) */
+#statusbar { order: 10; flex: none; display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 3px 10px;
+  background: var(--bg-2); border-top: 1px solid var(--border); font-size: 12px; }
+#chips { flex: none; display: flex; gap: 5px; }
+.chip { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; font: 600 11px/20px var(--mono); color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; white-space: nowrap; }
+.chip b { color: var(--text); font-weight: 600; }
+.chip[data-icon]::before { width: 12px; height: 12px; }
+#status { flex: 1; min-width: 0; padding: 1px 8px; font: 12px/18px var(--mono); color: var(--muted); border-radius: 6px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+#status.full { white-space: normal; overflow-wrap: anywhere; }
+#status.error { color: #fff; background: color-mix(in srgb, var(--err) 85%, #000); }
+/* A download's progress: a bar behind the text */
+#status.progress { color: var(--text); background: linear-gradient(to right, var(--ok-soft) var(--progress), transparent var(--progress)); }
+
+/* The views' tabs (terms.js) */
+#tabs { position: relative; z-index: 15; flex: none; display: flex; align-items: center; gap: 4px; height: 36px; padding: 0 8px 0 6px;
+  background: var(--bg-2); border-bottom: 1px solid var(--border); }
+.tabs-scroll { display: flex; align-items: stretch; gap: 3px; min-width: 0; height: 100%; padding-top: 4px; overflow-x: auto; scrollbar-width: none; }
+.tabs-scroll::-webkit-scrollbar { display: none; }
+.tab { flex: none; display: flex; align-items: center; height: 100%; color: var(--muted); background: transparent;
+  border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; }
+.tab:hover { background: var(--surface); color: var(--text); }
+.tab:has(> [aria-selected="true"]) { color: var(--text); background: var(--surface); border-color: var(--border); box-shadow: 0 -2px 0 var(--accent) inset; }
+.tab.shown:not(:has(> [aria-selected="true"])) { color: var(--text); }
+.tab > [role="tab"] { display: inline-flex; align-items: center; gap: 7px; height: 100%; padding: 0 4px 0 12px; font: 500 13px/1 var(--font);
+  color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation; }
+.tab > [role="tab"]::before { width: 14px; height: 14px; opacity: 0.85; }
+.tab > .x { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin: 0 5px 0 2px; padding: 0;
+  color: var(--faint); background: none; border: 0; border-radius: 5px; cursor: pointer; touch-action: manipulation; }
+.tab > .x::before { width: 12px; height: 12px; }
+.tab > .x:hover { color: var(--text); background: var(--surface-3); }
+#tabs .add { width: 30px; min-height: 28px; color: var(--muted); }
+#tab-menu { top: 34px; left: 8px; }
+#split[aria-pressed="true"] { color: var(--accent); }
+
+/* The views */
+#work { flex: 1; min-height: 0; display: flex; }
+#panes { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--term-bg); }
+/* (The page's own box model in the terminals and the screen, which xterm.js's fit and display.js measure.) */
+.term, .term *, .term *::before, .term *::after, #display, #display canvas { box-sizing: content-box; }
+.term { flex: 1; min-height: 0; min-width: 0; padding: 4px; overflow: hidden; background: var(--term-bg); }
+#display { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #000; }
+#display.closed { display: none; }
+#panes.split > #display { border-bottom: 1px solid var(--border); }
+#panes.split > .term { flex: none; height: 30%; }
+#screen { outline: none; }
+#cursor { position: absolute; pointer-events: none; }
+#lock { position: absolute; top: 8px; right: 8px; opacity: 0.85; }
+/* (16 px or more: iOS zooms into a smaller text field it focuses) */
+.xterm .xterm-helper-textarea { font-size: 16px; }
+/* Touch screens: the display's on-screen keyboard (display.js), no pointer lock; while it types
+   for the display the terminal and the tabs make room */
+#keyboard { display: none; }
+@media (any-pointer: coarse) { #keyboard:not([hidden]) { display: inline-flex; } }
+@media (pointer: coarse) { #lock { display: none; } }
+#panes:has(> #display.typing) > .term, body:has(#display.typing) #tabs { display: none; }
+#empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--bg); }
+.empty-card { max-width: 440px; padding: 22px 24px; text-align: center; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; box-shadow: var(--shadow); }
+.empty-card h2 { margin: 0 0 6px; font-size: 17px; }
+.empty-card p { margin: 0 0 14px; color: var(--muted); }
+.empty-card .row { justify-content: center; }
+
+/* The event log (ui.js) */
+#log-panel { flex: none; width: min(420px, 38vw); display: flex; flex-direction: column; min-height: 0; background: var(--surface);
+  border-left: 1px solid var(--border); }
+.log-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.log-head h2 { flex: 1; margin: 0; font-size: 14px; }
+.seg { display: inline-flex; padding: 2px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; }
+.seg button { min-height: 24px; padding: 0 9px; font: 500 12px/1 var(--font); color: var(--muted); background: none; border: 0; border-radius: 6px; cursor: pointer; }
+.seg button.on { color: var(--text); background: var(--surface-3); }
+#log-list { flex: 1; min-height: 0; margin: 0; padding: 6px 0; overflow: auto; list-style: none; font: 12px/1.45 var(--mono); user-select: text; }
+#log-list li { display: grid; grid-template-columns: auto auto 1fr; gap: 0 8px; padding: 4px 12px; border-left: 3px solid transparent; }
+#log-list li:hover { background: var(--surface-2); }
+#log-list time { color: var(--faint); }
+#log-list .src { color: var(--accent); font-weight: 600; }
+#log-list .txt { color: var(--text); overflow-wrap: anywhere; }
+#log-list li.warn { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn-soft) 50%, transparent); }
+#log-list li.warn .src { color: var(--warn); }
+#log-list li.error { border-left-color: var(--err); background: color-mix(in srgb, var(--err-soft) 60%, transparent); }
+#log-list li.error .src, #log-list li.error .txt { color: var(--err); }
+#log-list[data-filter="warn"] li.info, #log-list[data-filter="error"] li:not(.error) { display: none; }
+.log-empty { padding: 18px; color: var(--faint); text-align: center; }
+
+/* Notices (ui.js toast): an error of the network, a power action */
+#toasts { position: fixed; z-index: 45; top: calc(var(--bar-h, 48px) + 8px); right: 10px; display: flex; flex-direction: column; gap: 8px;
+  width: min(380px, calc(100vw - 20px)); pointer-events: none; }
+/* (Beside the event log, not over its buttons.) */
+body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px); }
+.toast { pointer-events: auto; display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 10px 12px; font-size: 13px;
+  background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius);
+  box-shadow: var(--shadow); animation: toast-in 0.18s ease-out; }
+.toast.error { border-left-color: var(--err); }
+.toast.warn { border-left-color: var(--warn); }
+.toast.ok { border-left-color: var(--ok); }
+.toast b { display: block; margin-bottom: 2px; }
+.toast .acts { display: flex; flex-direction: column; gap: 4px; }
+.toast .btn { min-height: 26px; padding: 0 8px; font-size: 12px; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } }
+
+/* The extra keys a phone's keyboard lacks, on touch screens only */
+#keys { display: none; flex: none; gap: 4px; padding: 4px; background: var(--bg-2); border-top: 1px solid var(--border); }
+#keys button { flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 2px; font: 500 14px var(--font); color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+#keys button:active { background: var(--surface-3); }
+#keys button.on { color: #fff; background: var(--accent); border-color: transparent; }
+#keys button.locked { color: #fff; background: #c26a2c; border-color: transparent; }
+@media (pointer: coarse) { #keys { display: flex; } }
+
+/* Panels: snapshots, storage, files (main.js, sharefiles.js), the registry's credentials (oci.js) */
+.panel { position: fixed; z-index: 30; top: calc(var(--bar-h, 48px) + 8px); right: 10px; width: min(680px, calc(100vw - 20px)); max-height: 62vh;
+  overflow: auto; padding: 12px 14px; font: 12px/1.5 var(--mono); color: var(--text); background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow); }
+.panel table { width: 100%; border-collapse: collapse; margin: 4px 0; }
+.panel td { padding: 6px 8px; white-space: nowrap; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.panel tr:last-child td { border-bottom: 0; }
+#files td:first-child { white-space: normal; overflow-wrap: anywhere; }
+#files .tools { margin: 4px 0 8px; }
+.panel button { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; margin: 2px 0; font: 500 12px/1 var(--font);
+  color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.panel button:hover { background: var(--surface-3); }
+.panel button:disabled { opacity: 0.5; }
+.panel > div { margin: 3px 0; }
+#auth { display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100vw - 20px)); top: 30%; left: 50%; right: auto; transform: translate(-50%, -50%); font-family: var(--font); }
+/* Tailscale's login, while the node waits for one (main.js tailnetControls) */
+#ts-card { position: fixed; top: 34%; left: 50%; transform: translate(-50%, -50%); z-index: 40; width: min(28em, 92vw);
+  display: flex; flex-direction: column; gap: 12px; padding: 20px; color: var(--text); background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: 14px; box-shadow: var(--shadow); }
+#ts-card h2 { margin: 0; font-size: 18px; }
+#ts-card p { margin: 0; }
+#picker { position: fixed; z-index: 30; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 10px; }
+
+/* The settings and the clipboard dialogs */
+#settings label { display: grid; grid-template-columns: 7.5em 1fr; align-items: center; gap: 8px; margin: 7px 0; color: var(--muted); font-size: 13px; }
+#settings fieldset { margin: 4px 0; padding: 0 0 0 8em; border: 0; }
+#settings fieldset label { grid-template-columns: 7em 1fr; }
+#settings textarea { height: 4.5em; }
+#settings-image-url { grid-column: 2; }
+#settings .row { margin-top: 12px; }
+#settings-problem { color: var(--err); }
+#settings-note, #settings-running { color: var(--muted); font-size: 13px; }
+.restart-note { margin: 0 0 10px; padding: 8px 10px; font-size: 13px; color: var(--muted); background: var(--accent-soft); border-radius: var(--radius-sm); }
+#clipboard label { display: flex; flex-direction: column; gap: 4px; margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+#clipboard textarea { height: 5.5em; font-size: 15px; }
+#clipboard .row { margin-top: 8px; }
+#clipboard .note { min-height: 1.2em; margin-top: 8px; }
+@media (max-width: 500px) {
+  #settings label, #settings fieldset label { grid-template-columns: 1fr; gap: 3px; }
+  #settings fieldset { padding-left: 1em; }
+}
+
+/* Narrow windows: the power controls' labels go first */
+@media (max-width: 1240px) {
+  #power-actions .btn { width: 34px; padding: 0; gap: 0; font-size: 0; }
+  #power-actions .btn::before { width: 17px; height: 17px; }
+}
+/* Compact (a narrow window, a phone in landscape): the power controls and the tools in menus */
+@media (max-width: 960px), (max-height: 500px) {
+  #menu { display: inline-flex; }
+  #power-actions, #actions { display: none; position: absolute; top: calc(100% + 6px); z-index: 40; flex-direction: column; align-items: stretch;
+    gap: 2px; min-width: 230px; max-height: calc(var(--vvh, 100dvh) - var(--bar-h, 48px) - 16px); overflow: auto; padding: 6px; margin: 0;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+  #power-actions { left: 0; }
+  #actions { right: 8px; top: calc(100% + 2px); }
+  #power.open #power-actions, #bar.open #actions { display: flex; }
+  #power-actions .btn, #actions .btn { justify-content: flex-start; width: 100%; min-height: 40px; padding: 0 12px; gap: 10px; font-size: 15px;
+    background: transparent; border-color: transparent; }
+  #power-actions .btn:hover, #actions .btn:hover { background: var(--surface-2); }
+  #power-actions .btn::before, #actions .btn::before { width: 18px; height: 18px; }
+}
+/* Phones: the status under the header (at most 2 lines; a tap shows all of it), the header's
+   buttons as icons, the event log as a sheet */
+@media (max-width: 760px), (max-height: 500px) {
+  #bar { gap: 4px; min-height: 44px; padding: 4px 6px; }
+  .brand span { display: none; }
+  .brand { padding: 4px; margin-right: 0; }
+  #bar > .btn:not(#ts-login), #bar > #menu { width: 36px; min-height: 34px; padding: 0; gap: 0; font-size: 0; }
+  #bar > .btn::before { width: 18px; height: 18px; }
+  #log-button .count { position: absolute; top: -4px; right: -4px; }
+  #net-state { max-width: 40vw; }
+  #ts-login { min-height: 32px; padding: 0 10px; font-size: 13px; }
+  #exit-node { max-width: 30vw; }
+  #statusbar { order: 0; min-height: 0; padding: 2px 6px; border-top: 0; border-bottom: 1px solid var(--border); }
+  #chips { display: none; }
+  #status { font-size: 11px; line-height: 15px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal;
+    overflow-wrap: anywhere; padding-block: 0; margin-block: 1px; min-height: 30px; }
+  /* (Two lines always: a status that goes from one line to two and back would resize the terminal under the guest.) */
+  #status.full { display: block; -webkit-line-clamp: none; }
+  #tabs { height: 38px; padding: 0 4px; }
+  .tab > [role="tab"] { font-size: 14px; padding-left: 10px; }
+  .tab > .x { width: 28px; height: 28px; margin-right: 2px; }
+  #tab-menu { top: 36px; }
+  #tab-menu .btn { min-height: 42px; font-size: 15px; }
+  body:has(#log-panel:not([hidden])) #toasts { right: 10px; }
+  /* (The bar's menus over the log's sheet.) */
+  #bar { z-index: 36; }
+  #log-panel { position: fixed; z-index: 35; left: 0; right: 0; bottom: 0; width: auto; height: min(55vh, calc(var(--vvh, 100dvh) - var(--bar-h, 44px)));
+    border-left: 0; border-top: 1px solid var(--border); border-radius: 14px 14px 0 0; box-shadow: var(--shadow); }
+  .panel { top: calc(var(--bar-h, 44px) + 4px); left: 6px; right: 6px; width: auto; max-height: 60vh; }
+  .panel button { min-height: 34px; font-size: 14px; padding: 0 12px; }
+  #toasts { right: 6px; width: calc(100vw - 12px); }
+}
