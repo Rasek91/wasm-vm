@@ -852,6 +852,13 @@ fn boot(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.check(arena, .{ .command = "uname -a", .expect = &.{ "Linux wasm-vm", "aarch64" } });
     _ = try p.check(arena, .{ .command = "wget -qO- http://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 });
     _ = try p.check(arena, .{ .command = "wget -qO- https://example.com", .expect = &.{"Example Domain"}, .timeout_s = 90 });
+    // The page says so too: the bar's network state, and the connection in its event log.
+    const said = "document.getElementById('net-state').textContent === 'net: wisp' && " ++
+        "window.vmLog().some((e) => e.source === 'wisp' && /^connected to /.test(e.text)) ? 'yes' : ''";
+    if (try p.waitEvaluate(arena, said, 30) == null) {
+        p.run.log("FAIL: the bar or the event log doesn't show the Wisp connection: {s}", .{try p.evaluate(arena, "JSON.stringify({ bar: document.getElementById('net-state').textContent, log: window.vmLog?.() })")});
+        return error.CheckFailed;
+    }
 }
 
 /// The demo's apk database: what build/demo-image.sh installed is what apk sees installed.

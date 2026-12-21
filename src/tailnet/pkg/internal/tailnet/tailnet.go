@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tailscale.com/control/controlclient"
+	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal"
@@ -41,6 +42,21 @@ const (
 	// how long the exit node gets to answer a ping before it is used anyway
 	exitNodeCheckTimeout = 15 * time.Second
 )
+
+// health warnings that say nothing about the page's node: updates, logging, the OS's networking
+// (a page has no UDP nor IP forwarding of its own), the start
+var ignoredWarnings = []string{
+	"update-available",
+	"security-update-available",
+	"is-using-unstable-version",
+	"local-log-config-error",
+	"apply-disk-config",
+	"test-warnable",
+	"warming-up",
+	"ip-forwarding-off",
+	"no-udp4-bind",
+	"tls-cert-pending",
+}
 
 // Start joins the tailnet as an ephemeral node (it goes away soon after the page does), the way
 // Tailscale's browser client (cmd/tsconnect) does: userspace networking (gVisor's netstack) and
@@ -204,6 +220,9 @@ func (node *Node) notified(notification ipn.Notify) {
 	if notification.ErrMessage != nil {
 		node.status.Error = *notification.ErrMessage
 	}
+	if notification.Health != nil {
+		node.status.Warnings = Warnings(notification.Health)
+	}
 	node.mutex.Unlock()
 	if login {
 		// with an auth key the node registers with it, without one Tailscale's login page comes
@@ -363,6 +382,26 @@ func (node *Node) checkExitNode(id tailcfg.StableNodeID, address netip.Addr) {
 	node.exitNodeChecking = false
 	node.mutex.Unlock()
 	node.refresh()
+}
+
+// Warnings lists Tailscale's health warnings that matter in the page, by code.
+func Warnings(state *health.State) (warnings []Warning) {
+	for code, unhealthy := range state.Warnings {
+		if slices.Contains(ignoredWarnings, string(code)) {
+			continue
+		}
+		warnings = append(warnings, Warning{
+			Code:                string(code),
+			Title:               unhealthy.Title,
+			Text:                unhealthy.Text,
+			Severity:            string(unhealthy.Severity),
+			ImpactsConnectivity: unhealthy.ImpactsConnectivity,
+		})
+	}
+	slices.SortFunc(warnings, func(a, b Warning) int {
+		return cmp.Compare(a.Code, b.Code)
+	})
+	return
 }
 
 // ShortName is a node's name without the tailnet's domain.

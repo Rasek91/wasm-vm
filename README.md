@@ -86,7 +86,8 @@ boots):
   boot snapshot (skipped where the image has none), the guest's clock is the host's, the kernel saw
   the VM generation ID's interrupt once, and a second visit (after `#reset`) reads other bytes from
   `/dev/urandom` than the first.
-- `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`.
+- `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`,
+  and the bar and the page's event log say the page is connected to the Wisp server.
 - `apk`: `apk update`, every package of `/etc/apk/world` installed (`apk info -e`), `apk add less`
   installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` (also with
   `--check-permissions`, owners and modes, on the disk: `/bin/bbsuid`'s 4111) and `apk fix` find
@@ -510,7 +511,23 @@ the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection a
 guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go to `&dns=<ip[:port]>`
 (default 1.1.1.1:53) through the server. The fragment stays in the browser (it isn't sent to the
 page's server). The page reconnects when the WebSocket closes (the guest's connections are reset);
-the status line and the console say how it's going. No inbound connections. The server decides
+the status line and the console say how it's going. No inbound connections.
+
+What went wrong is on the page: the bar has the network's state in a word or two (green while
+connected, red on an error; a tap shows the whole message on the status line), a new error shows
+on the status line for 10 s, and every connect, disconnect, refusal and reconnect attempt is in
+the page's event log (`window.vmLog()`, also the console), with the token masked. A browser doesn't
+tell a page why a server refused its WebSocket, so after a failed attempt the page asks: a plain
+`GET` of the same URL with the token as `?token=`, which `wasm-vm wisp` answers as it would the
+upgrade (401 for a missing or wrong token, 403 for an origin `--origin` doesn't allow, else 426),
+readable by any page (`Access-Control-Allow-Origin: *` on its refusals). So the page says "the
+server wants a token (401)", "the server refused the token (401)", "the server doesn't allow this
+page's origin (403): start it with --origin <the page's origin>", "no Wisp endpoint at <path>
+(404)", or, with no answer at all, "can't reach the Wisp server at <host:port> (not running? a
+wrong address or port? a firewall?)"; another Wisp server's refusal is "refused the WebSocket
+without saying why". A connection that closes mid-run says so ("the connection closed (1006)"), and
+"reconnected after N failed attempts" once it's back. The event log keeps a failure that repeats
+once for each new reason and then now and then (attempts 2, 4, 8...). The server decides
 where the guest may go (`wasm-vm wisp` alone lists its options: by default no private or loopback
 addresses). The card hands the guest TCP data in segments of up to 64 KiB (as from a card with
 receive offloads: one frame and one interrupt instead of ~45).
@@ -819,8 +836,21 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
   reusable, ephemeral, and with a tag whose access rules allow what the guest needs). Like the rest
   of the fragment it stays in the browser: the page's server never sees it, it goes only to
   Tailscale's coordination server, and nothing stores it (but the browser's history keeps the URL).
-  Without a key the bar shows "Log in to Tailscale", a link to Tailscale's login page: the node
-  joins as whoever logs in there. The status line says how it's going (`net: tailscale ...`).
+  Without a key a card in the middle of the page (and a button in the bar, which stays) says "Log
+  in to Tailscale": it opens Tailscale's login page in a new tab, and once you have logged in
+  there the node joins the tailnet as whoever logged in, and the guest's network comes up by
+  itself (the page needn't be reloaded; a hidden tab pauses the machine, not the node). "Later"
+  closes the card. The status line says how it's going (`net: tailscale: ...`), the bar has the
+  state in a word or two (a tap shows all of it), and the page's event log (`window.vmLog()`) has
+  every step: the login, the guest's network connected or disconnected, the exit node.
+- What went wrong, on the page (the bar in red, the status line for 10 s, the event log): an auth
+  key that the coordination server refused ("the auth key was refused (invalid key: ...)":
+  expired, revoked, a one-off key used already, or mistyped), a coordination server the page can't
+  reach (with Tailscale's last login error), the relay servers (DERP) unreachable (Tailscale's own
+  health warning), an exit node that no machine by that name offers, that the admin hasn't
+  approved, or none online for `auto` (the guest then reaches the tailnet only), a device the
+  admin must approve first, and tailnet.wasm failing to load or start. Tailscale's other health
+  warnings that bear on the connection are on the status line too.
 - The node is ephemeral: the tailnet forgets it soon after the page is gone (the page logs it out
   when it closes, which removes it at once). Its name is `&hostname=` (default `wasm-vm`; Tailscale
   adds `-1`, `-2`... when the name is taken). `&controlurl=<https://...>` uses another coordination

@@ -24,6 +24,7 @@
 // control extension keeps each stream within 1 MiB of what the guest took (engine/net/nat.zig).
 
 import { fetchOptions } from './fetchnet.js';
+import { logEvent } from './log.js';
 import { tailnetOptions } from './tailnet.js';
 
 const DATA = 0x02;
@@ -32,6 +33,48 @@ const CLOSE = 0x04;
 const SHUTDOWN = 0xe0;
 const MIN_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
+// How long the check of why the WebSocket failed may take.
+const DIAGNOSE_MS = 10_000;
+
+// A Wisp URL for messages: a token in its query masked.
+export function shownUrl(url) {
+  return url.replace(/([?&]token=)[^&#]*/g, '$1...');
+}
+
+// Why a WebSocket to a Wisp server failed before it opened (a browser doesn't tell a page the
+// HTTP status of a refused handshake): a plain GET of the same URL, with the token as `?token=`.
+// `wasm-vm wisp` answers it as it would the upgrade (401 for a missing or wrong token, 403 for an
+// origin it doesn't allow, else 426) and lets any page read the answer; another server's answer the
+// page may not read, and no answer at all is a server it can't reach. `fetchImpl`: for tests.
+// Returns { kind: 'token' | 'origin' | 'path' | 'refused' | 'unreachable' | 'accepts', text }.
+export async function diagnoseWisp(url, token, { origin = globalThis.location?.origin, fetchImpl = fetch } = {}) {
+  const target = new URL(url.replace(/^ws/, 'http'));
+  if (token) target.searchParams.set('token', token);
+  const options = { cache: 'no-store', credentials: 'omit', redirect: 'manual', signal: AbortSignal.timeout?.(DIAGNOSE_MS) };
+  let response;
+  try {
+    response = await fetchImpl(target, options);
+  } catch {
+    try {
+      await fetchImpl(target, { ...options, mode: 'no-cors' });
+      return { kind: 'refused', text: 'the server answered but refused the WebSocket without saying why (a wrong or missing token, or an origin it doesn\'t allow?)' };
+    } catch {
+      return { kind: 'unreachable', text: `can't reach the Wisp server at ${target.host} (not running? a wrong address or port? a firewall?` +
+        `${/^wss:/.test(url) ? ' a certificate this browser doesn\'t trust?' : ''})` };
+    }
+  }
+  switch (response.status) {
+    case 401:
+      return token ? { kind: 'token', text: 'the server refused the token (401): &token= is wrong' } :
+        { kind: 'token', text: 'the server wants a token (401): add &token=<the token> to the URL\'s #wisp= (or in Settings)' };
+    case 403:
+      return { kind: 'origin', text: `the server doesn't allow this page's origin (403): start it with --origin ${origin}` };
+    case 404:
+      return { kind: 'path', text: `the server has no Wisp endpoint at ${target.pathname} (404): check the URL's path (wasm-vm wisp --path)` };
+    default:
+      return { kind: 'accepts', text: `the server accepts this page and token (${response.status}), but the WebSocket failed` };
+  }
+}
 
 // The page's network options from its URL fragment ({ mode: 'wisp' | 'fetch' | 'tailscale', ... }),
 // or null without #wisp= or #net=.
@@ -64,8 +107,8 @@ export function netOptions(hash) {
 // The WebSocket on the main thread. `deliver(message)` posts to vCPU 0's worker; `onStatus(state)`
 // gets { state: 'connecting' | 'open' | 'closed', protocol, error, retryMs, ... } on every change.
 export class WispSocket {
-  constructor({ url, token }, { deliver, onStatus }) {
-    Object.assign(this, { url, token, deliver, onStatus });
+  constructor({ url, token }, { deliver, onStatus, diagnose = diagnoseWisp }) {
+    Object.assign(this, { url, token, deliver, onStatus, diagnose });
     this.ws = null;
     this.open = false;
     this.failures = 0;
@@ -73,6 +116,12 @@ export class WispSocket {
     this.v2 = false;
     this.stopped = false;
     this.counters = { opened: 0, messagesIn: 0, messagesOut: 0, bytesIn: 0, bytesOut: 0 };
+    // What the page says about it: the last failure's reason (logged when it changes), and
+    // whether it was open before the failures began.
+    this.reason = null;
+    this.wasOpen = false;
+    this.diagnosis = null;
+    logEvent('wisp', 'info', `connecting to ${shownUrl(url)}`);
     this.connect();
   }
 
@@ -96,13 +145,17 @@ export class WispSocket {
     }
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
-    this.status({ state: 'connecting' });
+    this.status({ state: 'connecting', error: this.reason });
     ws.onopen = () => {
+      const failures = this.failures;
       this.failures = 0;
       if (ws.protocol === 'wisp-v2') this.v2 = true;
       this.open = true;
       this.counters.opened++;
-      console.info(`wisp: connected to ${this.url} (${ws.protocol || 'no subprotocol: wisp v1'})`);
+      this.reason = this.diagnosis = null;
+      logEvent('wisp', 'info', `${this.wasOpen ? 'reconnected' : 'connected'} to ${shownUrl(this.url)} (${ws.protocol || 'no subprotocol: wisp v1'})` +
+        `${failures ? ` after ${failures} failed attempt${failures === 1 ? '' : 's'}` : ''}`);
+      this.wasOpen = true;
       this.status({ state: 'open', protocol: ws.protocol });
       this.deliver({ type: 'net-open', protocol: ws.protocol });
     };
@@ -112,25 +165,46 @@ export class WispSocket {
       this.counters.bytesIn += data.byteLength;
       this.deliver({ type: 'net-message', bytes: data }, [data]);
     };
-    ws.onerror = () => console.warn(`wisp: WebSocket error on ${this.url}`);
     ws.onclose = (e) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      const wasOpen = this.open;
       if (this.open) {
         this.open = false;
         this.deliver({ type: 'net-close' });
       }
-      this.closed(e);
+      this.closed(e, wasOpen);
     };
   }
 
-  closed({ code, reason }) {
+  // `wasOpen`: the connection was up (it closed mid-run), else the attempt failed: why, the page
+  // finds out (diagnoseWisp) while it waits to try again.
+  closed({ code, reason }, wasOpen = false) {
     this.failures++;
     if (this.stopped) return;
     const retryMs = Math.min(MIN_RETRY_MS * 2 ** Math.min(this.failures - 1, 5), MAX_RETRY_MS);
-    const error = `closed (${code}${reason ? `: ${reason}` : ''})`;
-    console.warn(`wisp: ${this.url} ${error}, reconnecting in ${retryMs / 1000} s`);
-    this.status({ state: 'closed', error, retryMs });
+    const how = `${code}${reason ? `: ${reason}` : ''}`;
+    if (wasOpen) {
+      this.reason = `the connection closed (${how})`;
+      logEvent('wisp', 'warn', `the connection to ${shownUrl(this.url)} closed (${how}): reconnecting in ${retryMs / 1000} s`);
+      this.status({ state: 'closed', error: this.reason, retryMs });
+    } else {
+      this.status({ state: 'closed', error: this.diagnosis?.text ?? `closed (${how})`, retryMs });
+      // (A WebSocket that the page may not open at all, e.g. ws:// from a page on https://, says so itself.)
+      const failure = this.failures;
+      const done = code === 0 ? Promise.resolve({ kind: 'blocked', text: `the browser won't open it: ${reason}` }) : this.diagnose(this.url, this.token);
+      done.then((d) => {
+        if (this.stopped || this.failures !== failure || this.open) return;
+        this.diagnosis = d;
+        const text = `${d.text}; trying again in ${retryMs / 1000} s (attempt ${failure})`;
+        // Each new reason, then now and then (attempts 2, 4, 8...) while it stays.
+        if (d.text !== this.reason || (failure & (failure - 1)) === 0) {
+          logEvent('wisp', d.kind === 'accepts' ? 'warn' : 'error', `${shownUrl(this.url)}: ${text}`);
+        }
+        this.reason = d.text;
+        this.status({ state: 'closed', error: d.text, kind: d.kind, retryMs });
+      });
+    }
     this.timer = setTimeout(() => this.connect(), retryMs);
   }
 
@@ -150,7 +224,7 @@ export class WispSocket {
 
   // The engine found the server breaking the protocol: start over with a new connection.
   restart(why) {
-    console.warn(`wisp: ${why}: reconnecting`);
+    logEvent('wisp', 'warn', `${why}: reconnecting`);
     this.ws?.close(4000, why);
   }
 

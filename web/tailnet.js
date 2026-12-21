@@ -30,6 +30,8 @@
 // This file: the options, TailnetBackend (tailnet.wasm, for the worker and for node tests) and
 // TailNet (the main thread's end, WispSocket's twin).
 
+import { logEvent } from './log.js';
+
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 // How long packets for the engine collect before they go out together.
 const FLUSH_MS = 0;
@@ -59,6 +61,73 @@ export function tailnetOptions(params) {
   if (ipv6 !== '0' && ipv6 !== '1') throw new Error(`#ipv6= is 1 (the default) or 0, not ${ipv6}`);
   return { mode: 'tailscale', authKey, hostname, controlURL, exitNode, verbose: params.get('tsverbose') === '1',
     resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1' };
+}
+
+// Tailscale's warnings about its relay servers (DERP).
+const DERP_WARNINGS = ['no-derp-home', 'no-derp-connection', 'derp-timed-out', 'derp-region-error'];
+
+// What the page says about the Tailscale network, from TailNet's state (`s`: { state, error,
+// tailscale: the node's status }): { level: 'info' | 'warn' | 'error', kind, text, short (for the
+// bar), key (what the event log logs again only when it changes) }. Kinds: failed (tailnet.wasm),
+// key (the auth key refused), control (the coordination server unreachable), login (waits for
+// one on Tailscale's page), approve (the admin must approve the device), exitnode (not found, not
+// approved, offline), derp (the relays unreachable), problem (another error), running (the guest's
+// network is up), starting.
+export function tailnetSummary({ authKey = '', controlURL = '' } = {}, s = {}) {
+  const t = s.tailscale ?? {};
+  const say = (level, kind, short, text, key = `${kind} ${text}`) => ({ level, kind, short, text, key });
+  if (s.error) {
+    const memory = /memory|RangeError/i.test(s.error) ? ': the browser hasn\'t the memory for it next to the machine (try less RAM in Settings)' : '';
+    return say('error', 'failed', 'Tailscale failed', `Tailscale's client (tailnet.wasm) failed: ${s.error}${memory}`);
+  }
+  const warnings = t.warnings ?? [];
+  const lastLogin = /last login error was: ([^]*)$/.exec(warnings.find((w) => w.code === 'login-state')?.text ?? '')?.[1]?.trim();
+  const error = t.error ?? '';
+  if (/invalid key|unable to validate|key (has )?expired|not valid|revoked/i.test(error) || (authKey && /invalid key|expired/i.test(lastLogin ?? ''))) {
+    return say('error', 'key', 'Tailscale: key refused', `the auth key was refused (${error || lastLogin}): expired, revoked, a one-off key used already, ` +
+      'or mistyped? Make a new one in the admin console (Settings > Keys), or leave it out to log in on Tailscale\'s page instead');
+  }
+  if (lastLogin && t.state !== 'Running') {
+    const host = controlURL ? new URL(controlURL).host : 'controlplane.tailscale.com';
+    return say('error', 'control', 'Tailscale: no control server', `can't reach Tailscale's coordination server (${host}): ${lastLogin}`);
+  }
+  if (t.state === 'NeedsLogin' && t.loginURL) {
+    return say('info', 'login', 'Tailscale: log in', '"Log in to Tailscale" opens Tailscale\'s login page in a new tab: once you have logged in there, ' +
+      'the guest\'s network comes up here by itself', 'login');
+  }
+  if (t.state === 'NeedsMachineAuth') {
+    return say('warn', 'approve', 'Tailscale: approve', 'the tailnet\'s admin must approve this device first (admin console, Machines)');
+  }
+  if (/^exit node/.test(error) || /: exit node /.test(error)) {
+    if (/waiting for it/.test(error)) return say('info', 'starting', 'net: tailscale…', error, 'exitnode-wait');
+    const at = error.lastIndexOf('exit node "');
+    const what = at >= 0 ? error.slice(at) : error;
+    const hint = /not approved/.test(error) ? ': approve its exit routes in the admin console (the machine\'s "Edit route settings"), or pick another' :
+      /no online/.test(error) ? ': no exit node of the tailnet is online and approved' :
+        ': no machine of the tailnet by that name offers itself as an exit node (tailscale set --advertise-exit-node); the picker lists those that do';
+    return say('error', 'exitnode', 'Tailscale: exit node?', `${what}${hint}; until then the guest reaches the tailnet only`);
+  }
+  const derp = warnings.find((w) => DERP_WARNINGS.includes(w.code));
+  if (derp) {
+    const bad = derp.code === 'no-derp-home' || derp.code === 'no-derp-connection';
+    return say(bad ? 'error' : 'warn', 'derp', 'Tailscale: no relays', `can't reach Tailscale's relay servers (DERP), which carry the page's traffic: ` +
+      `${derp.title}${derp.text ? `: ${derp.text}` : ''}`);
+  }
+  if (error) return say('error', 'problem', 'Tailscale: error', error);
+  const other = warnings.find((w) => w.impactsConnectivity || w.severity === 'high');
+  if (t.state === 'Running') {
+    const where = `${t.self ?? 'the node'}${t.exitNode ? `, exit node ${t.exitNode}` : ''}`;
+    if (s.state === 'open') {
+      return say(other ? 'warn' : 'info', 'running', 'net: tailscale', `joined the tailnet as ${where}, ${t.peers} peer${t.peers === 1 ? '' : 's'}` +
+        `${other ? ` · ${other.title}: ${other.text}` : ''}`, `running ${where}`);
+    }
+    return say('info', 'starting', 'net: tailscale…', `joined the tailnet as ${where}${t.exitNodePending ? ', waiting for the exit node to answer' : ''}`,
+      `starting ${where}`);
+  }
+  if (other) return say('warn', 'problem', 'Tailscale: warning', `${other.title}: ${other.text}`);
+  const state = (t.state ?? 'loading').replace(/^NoState$/, 'starting').toLowerCase();
+  return say('info', 'starting', 'net: tailscale…', authKey ? `logging in with the auth key (${state})` : `asking Tailscale for a login page (${state})`,
+    'starting');
 }
 
 // tailnet.wasm: `Go` is wasm_exec.js's (the Go toolchain's, next to tailnet.wasm). `send(packets)`
@@ -144,6 +213,9 @@ export class TailnetBackend {
 export class TailNet {
   static start(options, { deliver, onStatus }) {
     const net = new TailNet(deliver, onStatus);
+    net.options = options;
+    logEvent('tailscale', 'info', `starting Tailscale's client${options.authKey ? ', with an auth key' : ', without an auth key (a login on Tailscale\'s page)'}` +
+      `${options.controlURL ? `, coordination server ${options.controlURL}` : ''}${options.exitNode ? `, exit node ${options.exitNode}` : ''}`);
     net.worker = new Worker(new URL('./tailnet-worker.js', import.meta.url), { type: 'module' });
     net.worker.onerror = (e) => net.failed(`the worker failed: ${e.message}`);
     net.worker.onmessage = ({ data }) => net.message(data);
@@ -162,6 +234,9 @@ export class TailNet {
     this.generation = 0;
     this.error = null;
     this.counters = {};
+    this.options = {};
+    // What the event log said last (tailnetSummary's key).
+    this.logged = null;
   }
 
   message(m) {
@@ -190,7 +265,6 @@ export class TailNet {
 
   failed(message) {
     this.error = message;
-    console.error(`tailscale: ${message}`);
     this.report();
   }
 
@@ -207,11 +281,14 @@ export class TailNet {
       this.generation++;
       this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
       this.worker.postMessage({ type: 'open', generation: this.generation });
+      logEvent('tailscale', 'info', `the guest's network is connected${exitNode ? `, through exit node ${exitNode}` : ', to the tailnet only (no exit node)'}`);
     }
     this.report();
   }
 
   disconnect() {
+    logEvent('tailscale', this.node.state === 'Running' ? 'info' : 'warn', `the guest's network is disconnected` +
+      `${this.node.state !== 'Running' ? ` (the node is ${(this.node.state ?? 'gone').toLowerCase()})` : ''}`);
     this.connected = false;
     this.deliver({ type: 'net-close' });
     this.worker.postMessage({ type: 'reset' });
@@ -219,7 +296,13 @@ export class TailNet {
 
   report() {
     const state = this.error ? 'closed' : this.connected ? 'open' : 'connecting';
-    this.onStatus({ state, protocol: 'tailscale', error: this.error, tailscale: this.node, counters: this.counters });
+    const s = { state, protocol: 'tailscale', error: this.error, tailscale: this.node, counters: this.counters };
+    s.summary = tailnetSummary(this.options, s);
+    if (s.summary.key !== this.logged) {
+      this.logged = s.summary.key;
+      logEvent('tailscale', s.summary.level, s.summary.text);
+    }
+    this.onStatus(s);
   }
 
   // vCPU 0 is up.
@@ -242,12 +325,13 @@ export class TailNet {
 
   // The engine found a protocol error, or the backend did: start over.
   restart(why) {
-    console.warn(`tailscale: ${why}: starting over`);
+    logEvent('tailscale', 'warn', `${why}: starting over`);
     if (this.connected) this.disconnect();
     this.settle();
   }
 
   setExitNode(name) {
+    logEvent('tailscale', 'info', name ? `exit node ${name} picked` : 'no exit node picked: the guest reaches the tailnet only');
     this.worker.postMessage({ type: 'exitnode', name });
   }
 

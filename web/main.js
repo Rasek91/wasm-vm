@@ -231,7 +231,8 @@ import { Terminal } from './vendor/xterm.mjs';
 import { Terminals, clipboardKeys, fitXterm } from './terms.js';
 import { GuestClipboard } from './clipboard.js';
 import { layout, memoryDescriptor } from './vm.js';
-import { netOptions, WispSocket } from './net.js';
+import { logEvent } from './log.js';
+import { netOptions, shownUrl, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { pickFolder, shareOptions } from './share.js';
@@ -624,13 +625,73 @@ function showNetWait() {
 }
 watch((wait) => netWaitChanged('page', wait));
 
+// What the page says about a Wisp server's connection (net.js WispSocket's state), as
+// tailnet.js tailnetSummary does for Tailscale: { level, kind, short, text, key }.
+function wispSummary(s) {
+  const say = (level, kind, short, text) => ({ level, kind, short, text, key: `${kind} ${text}` });
+  if (s.state === 'open') return say('info', 'open', 'net: wisp', `connected to the Wisp server ${shownUrl(s.url)}`);
+  const short = { token: 'net: token refused', origin: 'net: origin refused', path: 'net: wrong path', unreachable: 'net: server unreachable',
+    refused: 'net: refused', blocked: 'net: blocked', accepts: 'net: reconnecting' }[s.kind];
+  if (!s.error) return say('info', 'connecting', 'net: connecting…', `connecting to the Wisp server ${shownUrl(s.url)}`);
+  const level = s.kind === 'accepts' || (!s.kind && /^the connection closed/.test(s.error)) ? 'warn' : 'error';
+  return say(level, s.kind ?? 'closed', short ?? (level === 'warn' ? 'net: reconnecting' : 'net: no server'),
+    `Wisp server ${shownUrl(s.url)}: ${s.error}${s.state === 'closed' && s.retryMs ? `, trying again in ${s.retryMs / 1000} s` : ', trying again'}`);
+}
+
+// The network's state in the bar (#net-state: a word or two, coloured; a tap shows all of it on
+// the status line), and on the status line for 10 s when a new error comes. `summary`: from
+// wispSummary or tailnet.js tailnetSummary.
+let netShown = null;
+function netBadge(summary) {
+  const badge = document.getElementById('net-state');
+  if (!summary) {
+    badge.hidden = true;
+    return;
+  }
+  badge.hidden = false;
+  badge.textContent = summary.short;
+  badge.title = summary.text;
+  badge.className = summary.level === 'error' ? 'error' : summary.level === 'warn' ? 'warn' : summary.kind === 'open' || summary.kind === 'running' ? 'ok' : '';
+  badge.onclick = () => {
+    status(`net: ${badge.title}`, badge.className === 'error', 10_000);
+    statusLine.classList.add('full');
+  };
+  if (summary.key !== netShown && summary.level === 'error') status(`net: ${summary.text}`, true, 10_000);
+  netShown = summary.key;
+}
+
 // The Tailscale network's controls in the bar (tailnet.js): the link to Tailscale's login page
-// while the node waits for one, and the exit node picker once there are exit nodes.
-function tailnetControls(t) {
+// while the node waits for one (and once a card in the middle that says what to do), and the exit
+// node picker once there are exit nodes.
+let tsCardDismissed = false;
+let tsLoginShown = false;
+function tailnetControls(s) {
+  const t = s?.tailscale;
   if (!t) return;
   const login = document.getElementById('ts-login');
   login.hidden = !t.loginURL;
   if (t.loginURL) login.href = t.loginURL;
+  const card = document.getElementById('ts-card');
+  const cardLink = document.getElementById('ts-card-login');
+  card.hidden = !t.loginURL || tsCardDismissed;
+  if (t.loginURL) {
+    cardLink.href = t.loginURL;
+    tsLoginShown = true;
+  }
+  cardLink.onclick = () => {
+    logEvent('tailscale', 'info', 'opened Tailscale\'s login page in a new tab: waiting for the login');
+    tsCardDismissed = true;
+    card.hidden = true;
+  };
+  login.onclick = () => logEvent('tailscale', 'info', 'opened Tailscale\'s login page in a new tab: waiting for the login');
+  document.getElementById('ts-card-later').onclick = () => {
+    tsCardDismissed = true;
+    card.hidden = true;
+  };
+  if (tsLoginShown && t.state === 'Running') {
+    tsLoginShown = false;
+    status(`tailscale: logged in, as ${t.self ?? 'this page'}: the guest's network comes up`, false, 8000);
+  }
   const picker = document.getElementById('exit-node');
   const nodes = t.exitNodes ?? [];
   picker.hidden = t.state !== 'Running' || (nodes.length === 0 && !t.exitNodeWanted);
@@ -1096,7 +1157,8 @@ async function main() {
     wisp = TailNet.start(network, {
       deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
       onStatus: (s) => {
-        tailnetControls(s.tailscale);
+        tailnetControls(s);
+        netBadge(s.summary);
         if (!net) return;
         net.socket = s;
         live();
@@ -1508,15 +1570,12 @@ async function main() {
         `${f.failed && f.last_error ? ` · last failure: ${f.last_error.slice(0, 120)}` : ''}`;
     }
     if (s.protocol === 'tailscale') {
-      const t = s.tailscale ?? {};
       const c = s.counters ?? {};
-      const state = s.error ?? (t.state === 'Running' ? `${t.self ?? 'running'}, ${t.peers} peer${t.peers === 1 ? '' : 's'}` :
-        t.state === 'NeedsLogin' ? 'log in (link on the right)' : (t.state ?? 'loading').toLowerCase());
-      return ` · net: tailscale ${state}${t.exitNode ? `, exit node ${t.exitNode}` : ''}` +
+      return ` · net: tailscale: ${(s.summary?.text ?? '').slice(0, 240)}` +
         `${s.state === 'open' ? `, ${c.tcp ?? 0} TCP, ${c.udp ?? 0} UDP, ${((c.bytesDown ?? 0) / 1e6).toFixed(1)} MB in, ` +
-          `${((c.bytesUp ?? 0) / 1e6).toFixed(1)} MB out` : ''}${t.error ? ` · ${t.error.slice(0, 160)}` : ''}`;
+          `${((c.bytesUp ?? 0) / 1e6).toFixed(1)} MB out` : ''}`;
     }
-    if (s.state !== 'open') return ` · net: ${s.state === 'closed' ? `${s.error}, retrying in ${s.retryMs / 1000} s` : 'connecting'}`;
+    if (s.state !== 'open') return ` · net: ${wispSummary(s).text}`;
     const e = net.engine;
     return ` · net: wisp ${s.protocol ? 'v2' : 'v1'}${e ? `, ${e.tcp} TCP, ${e.udp} UDP, ${(e.down / 1e6).toFixed(1)} MB in, ` +
       `${(e.up / 1e6).toFixed(1)} MB out` : ''}`;
@@ -1556,12 +1615,14 @@ async function main() {
         break;
       case 'booting':
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);
+        logEvent('boot', 'info', `booting ${kernel}`);
         break;
       case 'loaded':
         // The direct loader found and loaded the boot entry.
         window.vmLoaded = data;
         status(`booting ${data.what}: ${data.cmdline} (loaded in ${Math.round(data.ms)} ms, ` +
           `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
+        logEvent('boot', 'info', `booting ${data.what}`);
         break;
       case 'resumed':
         // behindMs: how far the guest's clock is behind now (what it hasn't caught up yet).
@@ -1573,6 +1634,7 @@ async function main() {
           `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''}` +
           `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
+        logEvent('boot', 'info', `${autoResumed ? 'the browser discarded the hidden tab: ' : ''}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
         if (prebuilt) window.vmPrebuilt = { state: 'resumed', ...prebuilt.prebuilt, output: undefined };
         // The automatic snapshot it came from: still the machine's state while hidden, else gone.
         if (autoResumed && hiddenPaused) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
@@ -1608,7 +1670,10 @@ async function main() {
         break;
       case 'ready':
         readies++;
-        if (readies === nCpus) document.getElementById('snap').disabled = false;
+        if (readies === nCpus) {
+          document.getElementById('snap').disabled = false;
+          logEvent('boot', 'info', `the machine runs (${nCpus} vCPU${nCpus === 1 ? '' : 's'})`);
+        }
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
@@ -1634,6 +1699,7 @@ async function main() {
             deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
             onStatus: (s) => {
               net.socket = s;
+              netBadge(wispSummary(s));
               live();
             },
           });
@@ -1695,6 +1761,7 @@ async function main() {
         } else {
           status(`${where} · ${summary(data, cpus)}${check ? ' · check passed' : ''}`, !clean);
         }
+        logEvent('boot', clean ? 'info' : 'error', data.reason === 'divergence' ? `divergence: ${data.report}` : `the machine stopped: ${where}`);
         live();
         // A reboot starts the machine again at once, a power off on "Power on" (not in check mode,
         // whose run ends there, so it replays).
@@ -1716,6 +1783,7 @@ async function main() {
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
         status(`vCPU ${data.cpu}: ${data.message}${same}`, true);
+        logEvent('boot', 'error', `vCPU ${data.cpu}: ${data.message}`);
         live();
         finish({ error: `${data.message}${same}` });
         break;
@@ -1729,6 +1797,7 @@ async function main() {
     worker.onmessage = (e) => boot === boots && onmessage(e);
     worker.onerror = (e) => {
       status(`worker ${cpu}: ${e.message}`, true);
+      logEvent('boot', 'error', `worker ${cpu}: ${e.message}`);
       finish({ error: e.message });
     };
     workers.push(worker);
@@ -1740,6 +1809,7 @@ async function main() {
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
   const starting = () => (snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
   status(starting());
+  logEvent('boot', 'info', `${build}: ${starting()}${network ? `, network ${network.mode}` : ''}`);
   // Resuming: the page's clock goes on from the snapshot's. Unless ?catchup=0, it then catches up
   // with the time since it was taken (`clockMs`: none if the host's clock is behind the snapshot's)
   // in steps, at the guest's quiet moments (worker.js catchUp; the clock behind by `behind` ms).
@@ -1844,6 +1914,7 @@ async function main() {
     disk = shared = displayEngine = null;
     document.getElementById('snap').disabled = true;
     status(`${boots - 1 === 1 ? 'restarted' : `restarted (${boots - 1} times)`} · ${starting()}`);
+    logEvent('boot', 'info', `the machine restarted${boots - 1 === 1 ? '' : ` (${boots - 1} times)`}`);
     spawn(0);
   };
   // (Named again once it's resumed while hidden: a page that fails to resume it boots next time.)
@@ -2112,5 +2183,6 @@ main().catch((e) => {
     return;
   }
   status(e.message, true);
+  logEvent('boot', 'error', e.message);
   finish({ error: e.message });
 });

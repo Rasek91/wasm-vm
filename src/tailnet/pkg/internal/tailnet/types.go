@@ -44,6 +44,20 @@ type Status struct {
 	ExitNodePending bool       `json:"exitNodePending,omitzero"`
 	ExitNodes       []ExitNode `json:"exitNodes,omitzero"`
 	Error           string     `json:"error,omitzero"`
+	// Tailscale's health warnings that matter in the page (the coordination server, the relays, the
+	// login, the exit node), by code
+	Warnings []Warning `json:"warnings,omitzero"`
+}
+
+// Warning is one of Tailscale's health warnings.
+type Warning struct {
+	// e.g. login-state, no-derp-home, derp-region-error, not-in-map-poll
+	Code  string `json:"code"`
+	Title string `json:"title"`
+	Text  string `json:"text"`
+	// low, medium, high
+	Severity            string `json:"severity"`
+	ImpactsConnectivity bool   `json:"impactsConnectivity,omitzero"`
 }
 
 // ExitNode is a peer that offers itself as an exit node.
