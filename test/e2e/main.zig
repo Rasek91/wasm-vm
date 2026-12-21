@@ -27,7 +27,12 @@
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
-//!             reach tty1's shell (a command there writes to the serial console) and redraw it
+//!             reach tty1's shell (a command there writes to the serial console) and redraw it.
+//!             On an image with a desktop (the desktop demo's /etc/init.d/desktop): the desktop
+//!             comes up by itself instead (window.vmDesktop: Weston's clipboard module said so), a
+//!             weston-terminal runs, and keys typed on the canvas reach its shell; then the page
+//!             with `#desktop=0` alone (the image's own display, vm.json's "display"): no Weston,
+//!             and tty1 as above
 //!   smp8      the most vCPUs, 8 (?smp=8, whatever --smp says), on each engine (?mem=32, then
 //!             ?mem=64): the prompt, `nproc` and the online CPUs, CPU 7 offline and back, then 8
 //!             shell loops at once, one pinned to each CPU (a cgroup's cpuset): every loop ends on
@@ -36,7 +41,8 @@
 //! browser's logs.
 //!
 //! `--record <file>` runs no scenario: it boots the page without a network (with `#display=1`
-//! too for `--record-display`) and writes the image's boot set at the shell prompt to <file>
+//! too for `--record-display`) and writes the image's boot set at the shell prompt (with a
+//! desktop that starts by itself: once it's up, with its weston-terminal) to <file>
 //! (`window.vmBootChunks()`: the chunks the boot read, in order, as the page's prefetch wants
 //! its boot-chunks.json; build/site.sh records the demos' with it). `--boot-snapshot <dir>` runs
 //! none either: it boots the page (?fresh=1, ?smp= and ?mem= as given, no network) to the shell
@@ -397,7 +403,7 @@ fn e2e(run: *Run) !void {
 
 /// What a page was opened for: the network (#wisp=), a shared directory, a display, a resumed
 /// snapshot, an OCI image, 8 vCPUs.
-const Kind = enum { net, share, display, resumed, oci, plain, smp8 };
+const Kind = enum { net, share, display, desktop_off, resumed, oci, plain, smp8 };
 
 /// A command for the guest's shell and what its output must (and must not) have.
 const Check = struct {
@@ -428,6 +434,8 @@ const Page = struct {
     stop_reason: std.ArrayList(u8) = .empty,
     /// Commands typed so far: each one's marker has its number.
     commands: usize = 0,
+    /// When the page last reached its shell prompt after loading (run.seconds()).
+    prompt_at: f64 = 0,
     /// How much of the page's output (a JavaScript string: UTF-16 code units, not the bytes of
     /// `run.output`) has been read.
     read: usize = 0,
@@ -443,6 +451,8 @@ const Page = struct {
             .net, .resumed => try std.fmt.allocPrint(arena, "#wisp=ws://127.0.0.1:{d}/&token={s}", .{ run.wisp_port, run.token }),
             .share => try std.fmt.allocPrint(arena, "#share=opfs:{s}", .{run.share_dir}),
             .display => "#display=1",
+            // (The image's own display, vm.json's "display", without its desktop.)
+            .desktop_off => "#desktop=0",
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
             .plain, .smp8 => "",
         };
@@ -502,6 +512,7 @@ const Page = struct {
     /// Waits for the shell prompt of a page that boots.
     fn prompt(p: *Page) !void {
         const prompt_s = try p.waitFor(.prompt, 0, 240);
+        p.prompt_at = prompt_s;
         p.run.log("shell prompt after {d:.1} s, {s} (isolated{s})", .{
             prompt_s,
             p.status_text,
@@ -717,6 +728,11 @@ fn ociBoot(p: *Page, arena: std.mem.Allocator) !void {
 fn record(p: *Page, arena: std.mem.Allocator, file: []const u8) !void {
     const run = p.run;
     try p.open(arena, if (run.options.record_display) .display else .plain);
+    // A desktop that starts by itself: what it reads too, up to its terminal.
+    if (run.options.record_display and try hasDesktop(p, arena)) {
+        _ = try desktopUp(p, arena);
+        try run.io.sleep(.fromSeconds(5), .awake);
+    }
     const set = try p.evaluate(arena, "window.vmBootChunks()");
     const Set = struct { chunks: []const struct { u32, []const u8 } };
     const parsed = std.json.parseFromSliceLeaky(Set, arena, set, .{}) catch {
@@ -1068,15 +1084,16 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
 }
 
 /// The canvas (as the page reads it back, web/display.js `capture`): its size, the pixels that
-/// aren't (nearly) black, and a hash; "" without a display or while it's off.
+/// aren't (nearly) black, the percentage of those in its top 40 rows, and a hash; "" without a
+/// display or while it's off.
 const canvas_js =
     \\(async () => { if (!window.vmDisplay) return ''; const img = await window.vmDisplay.capture(); if (!img) return '';
-    \\  const d = img.data; let lit = 0, hash = 0;
-    \\  for (let i = 0; i < d.length; i += 4) { if (d[i] + d[i + 1] + d[i + 2] > 60) lit++;
+    \\  const d = img.data, band = 40 * img.width * 4; let lit = 0, top = 0, hash = 0;
+    \\  for (let i = 0; i < d.length; i += 4) { if (d[i] + d[i + 1] + d[i + 2] > 60) { lit++; if (i < band) top++; }
     \\    hash = (Math.imul(hash, 31) + (d[i] << 16 | d[i + 1] << 8 | d[i + 2])) | 0; }
-    \\  return JSON.stringify({ width: img.width, height: img.height, lit, hash }); })()
+    \\  return JSON.stringify({ width: img.width, height: img.height, lit, top: Math.round(100 * top / (band / 4)), hash }); })()
 ;
-const Canvas = struct { width: u32, height: u32, lit: u32, hash: i32 };
+const Canvas = struct { width: u32, height: u32, lit: u32, top: u32, hash: i32 };
 
 fn canvasNow(p: *Page, arena: std.mem.Allocator) !?Canvas {
     const text = try p.evaluate(arena, canvas_js);
@@ -1105,13 +1122,126 @@ fn waitCanvas(p: *Page, arena: std.mem.Allocator, lit: u32, other: ?i32, timeout
     }
 }
 
-/// `#display=1`: fbcon on the canvas, and the keyboard into tty1.
+/// `#display=1`: fbcon on the canvas, and the keyboard into tty1; on an image with a desktop, the
+/// desktop by itself, then `#desktop=0`: tty1 as before.
 fn display(p: *Page, arena: std.mem.Allocator) !void {
     const run = p.run;
     try p.open(arena, .display);
     _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", "1024,768" } });
     const shown = try waitCanvas(p, arena, 1000, null, 60);
-    run.log("ok: the canvas shows the console: {d}x{d}, {d} pixels lit", .{ shown.width, shown.height, shown.lit });
+    run.log("ok: the canvas shows something: {d}x{d}, {d} pixels lit", .{ shown.width, shown.height, shown.lit });
+    if (!try hasDesktop(p, arena)) return displayConsole(p, arena);
+
+    const before = try desktopUp(p, arena);
+    const from = run.output.items.len;
+    const t0 = run.seconds();
+    _ = try p.evaluate(arena, "document.getElementById('screen').focus(), ''");
+    // Typed again (after a Ctrl+U that drops what a first try left on the line) if it didn't come
+    // back: output that comes late still counts.
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        if (tries > 0) {
+            run.log("no wt-42 yet, {d:.1} s after the first key: typing it again", .{run.seconds() - t0});
+            try ctrlOnCanvas(p, arena, 'u');
+        }
+        try typeOnCanvas(p, arena, "echo wt-$((6*7)) > /dev/ttyAMA0\n");
+        if (try outputWithin(p, arena, from, "wt-42", 20)) break;
+        if (tries == 2) {
+            run.log("FAIL: no \"wt-42\" from the guest, typed 3 times in {d:.1} s", .{run.seconds() - t0});
+            _ = p.check(arena, .{ .command = "pgrep -l weston; cat /tmp/desktop.log /tmp/weston-terminal.log; tail -20 /tmp/weston.log", .show = true }) catch {};
+            return error.Timeout;
+        }
+    }
+    run.log("ok: keys typed on the canvas reached weston-terminal's shell: wt-42 on the serial console {d:.1} s after the first key", .{run.seconds() - t0});
+    // The typed command and the next prompt add to the terminal's text (more than the panel's
+    // clock changes it); a slow display shows it a while later.
+    const deadline = run.seconds() + 30;
+    var after = before;
+    while (after.lit < before.lit + 300) {
+        if (run.seconds() > deadline) {
+            run.log("FAIL: the terminal's text didn't add to the canvas within 30 s: {d} -> {d} pixels lit", .{ before.lit, after.lit });
+            return error.CheckFailed;
+        }
+        try run.io.sleep(.fromMilliseconds(500), .awake);
+        after = (try canvasNow(p, arena)) orelse return error.BadAnswer;
+    }
+    run.log("ok: the desktop redrew: {d} -> {d} pixels lit", .{ before.lit, after.lit });
+
+    // #desktop=0: the image's display still, without the desktop.
+    try p.open(arena, .desktop_off);
+    _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", "1024,768" } });
+    _ = try p.check(arena, .{ .command = "grep -o 'wasmvm.desktop=0' /proc/cmdline; pgrep -x weston || echo no-weston", .expect = &.{ "wasmvm.desktop=0", "no-weston" } });
+    if (!std.mem.eql(u8, try p.evaluate(arena, "String(!!window.vmDesktop?.up)"), "false")) {
+        run.log("FAIL: #desktop=0: the page says the desktop is up", .{});
+        return error.CheckFailed;
+    }
+    const console = try waitCanvas(p, arena, 1000, null, 60);
+    run.log("ok: #desktop=0: no Weston, the canvas shows the console: {d}x{d}, {d} pixels lit", .{ console.width, console.height, console.lit });
+    try displayConsole(p, arena);
+}
+
+/// Whether the image has a desktop that starts by itself (the desktop demo's service).
+fn hasDesktop(p: *Page, arena: std.mem.Allocator) !bool {
+    const text, _ = try p.command(arena, "[ -e /etc/init.d/desktop ] && echo desktop-$((6*7))", 60);
+    const has = std.mem.find(u8, text, "desktop-42") != null;
+    p.run.log("the image has {s}desktop that starts by itself", .{if (has) "a " else "no "});
+    return has;
+}
+
+/// Waits for the desktop that starts by itself: the page says it's up (its clipboard module said
+/// so), and weston-terminal's window is on it. Returns the canvas then.
+fn desktopUp(p: *Page, arena: std.mem.Allocator) !Canvas {
+    const run = p.run;
+    const ms = try p.waitEvaluate(arena, "window.vmDesktop?.up ? String(window.vmDesktop.ms) : ''", 300) orelse {
+        run.log("FAIL: the desktop didn't come up within 300 s (window.vmDesktop: {s})", .{try p.evaluate(arena, "JSON.stringify(window.vmDesktop ?? null)")});
+        _ = p.check(arena, .{ .command = "cat /tmp/desktop.log; tail -20 /tmp/weston.log", .show = true }) catch {};
+        return error.Timeout;
+    };
+    run.log("ok: the desktop came up by itself, {s} ms after the machine started", .{ms});
+    // Weston is up before its terminal's window is: the keys go to that window once it's mapped
+    // (it has the keyboard then), so wait for weston-terminal's shell and for its maximized window
+    // on the canvas, twice in a row: Weston's panel and the window's title bar light the top rows
+    // (the console's text lights a third of them at most), and the rest is mostly the terminal's
+    // black (the desktop's background alone lights all of it).
+    const deadline = run.seconds() + 120;
+    var dark: u32 = 0;
+    var shell = false;
+    while (true) {
+        if (!shell) {
+            const text, _ = try p.command(arena, "t=$(pgrep -x weston-terminal) && pgrep -P $t >/dev/null && echo terminal-$((6*7))", 30);
+            shell = std.mem.find(u8, text, "terminal-42") != null;
+        }
+        const now = (try canvasNow(p, arena)) orelse return error.BadAnswer;
+        dark = if (shell and now.top >= 90 and now.lit * 2 < now.width * now.height) dark + 1 else 0;
+        if (dark == 2) {
+            run.log("ok: weston-terminal's window is on the desktop ({d} pixels lit, {d}% of the top rows), {d:.1} s after the shell prompt", .{ now.lit, now.top, run.seconds() - p.prompt_at });
+            return now;
+        }
+        if (run.seconds() > deadline) {
+            run.log("FAIL: no weston-terminal window within 120 s of the desktop (its shell: {}, {d} pixels lit, {d}% of the top rows)", .{ shell, now.lit, now.top });
+            _ = p.check(arena, .{ .command = "pgrep -l weston; cat /tmp/desktop.log /tmp/weston-terminal.log; tail -20 /tmp/weston.log", .show = true }) catch {};
+            return error.Timeout;
+        }
+        try run.io.sleep(.fromSeconds(1), .awake);
+    }
+}
+
+/// Whether `text` is in the guest's output from `from` on within `timeout_s` seconds.
+fn outputWithin(p: *Page, arena: std.mem.Allocator, from: usize, text: []const u8, timeout_s: u32) !bool {
+    const run = p.run;
+    const deadline = run.seconds() + @as(f64, @floatFromInt(timeout_s));
+    while (true) {
+        try p.pollOnce(arena);
+        if (p.stopped) return error.PageStopped;
+        if (std.mem.find(u8, run.output.items[@min(from, run.output.items.len)..], text) != null) return true;
+        if (run.seconds() > deadline) return false;
+        try run.io.sleep(.fromMilliseconds(200), .awake);
+    }
+}
+
+/// The console on the display: tty1's shell takes keys typed on the canvas.
+fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
     // tty1's shell (root is logged in there too) at its prompt, before anything is typed.
     const deadline = run.seconds() + 90;
     while (true) {
@@ -1182,7 +1312,9 @@ fn smp8(p: *Page, arena: std.mem.Allocator) !void {
 }
 
 /// Types `text` on the display's canvas, a key at a time as a US keyboard has them (with Shift
-/// where needed): what display.js turns into the virtio keyboard's events.
+/// where needed): what display.js turns into the virtio keyboard's events. 20 ms between the
+/// events, as a fast typist's: Weston loses keys that come all at once (a burst of hundreds of
+/// events within a few milliseconds, which no keyboard sends), tty1 doesn't.
 fn typeOnCanvas(p: *Page, arena: std.mem.Allocator, text: []const u8) !void {
     for (text, 0..) |ch, i| {
         const key = usKey(ch) orelse return error.NoSuchKey;
@@ -1195,9 +1327,24 @@ fn typeOnCanvas(p: *Page, arena: std.mem.Allocator, text: []const u8) !void {
         const modifiers: u32 = if (key.shift) 8 else 0;
         if (key.shift) _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "rawKeyDown", .key = "Shift", .code = "ShiftLeft", .windowsVirtualKeyCode = 16, .modifiers = 8 });
         _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "rawKeyDown", .key = name, .code = code, .modifiers = modifiers });
+        try p.run.io.sleep(.fromMilliseconds(20), .awake);
         _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "keyUp", .key = name, .code = code, .modifiers = modifiers });
+        try p.run.io.sleep(.fromMilliseconds(20), .awake);
         if (key.shift) _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "keyUp", .key = "Shift", .code = "ShiftLeft", .windowsVirtualKeyCode = 16 });
     }
+}
+
+/// Ctrl + a letter, typed on the canvas like typeOnCanvas's keys.
+fn ctrlOnCanvas(p: *Page, arena: std.mem.Allocator, letter: u8) !void {
+    const code = try std.fmt.allocPrint(arena, "Key{c}", .{std.ascii.toUpper(letter)});
+    _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "rawKeyDown", .key = "Control", .code = "ControlLeft", .windowsVirtualKeyCode = 17, .modifiers = 2 });
+    try p.run.io.sleep(.fromMilliseconds(20), .awake);
+    _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "rawKeyDown", .key = @as([]const u8, &[_]u8{letter}), .code = code, .modifiers = 2 });
+    try p.run.io.sleep(.fromMilliseconds(20), .awake);
+    _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "keyUp", .key = @as([]const u8, &[_]u8{letter}), .code = code, .modifiers = 2 });
+    try p.run.io.sleep(.fromMilliseconds(20), .awake);
+    _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = "keyUp", .key = "Control", .code = "ControlLeft", .windowsVirtualKeyCode = 17 });
+    try p.run.io.sleep(.fromMilliseconds(20), .awake);
 }
 
 const Key = struct {

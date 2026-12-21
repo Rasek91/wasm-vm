@@ -75,10 +75,10 @@ function canvasGl() {
 const tests = {
   'options: modes, auto and the renderer'() {
     assert.equal(displayOptions('#foo=1'), null);
-    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d', kbd: null });
-    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, scale: null, render: 'main', gpu: '2d', kbd: null });
-    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, scale: null, render: 'offscreen', gpu: '2d', kbd: null });
-    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, scale: null, render: 'webgl', gpu: 'virgl', kbd: null });
+    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, scale: null, render: 'main', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, scale: null, render: 'offscreen', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, scale: null, render: 'webgl', gpu: 'virgl', kbd: null, desktop: '1' });
     assert.throws(() => displayOptions('#display=2561x1600'), /2560x1600/);
     assert.throws(() => displayOptions('#display=1&render=gpu'), /render=/);
     assert.equal(displayOptions('#display=1&gpu=venus').gpu, 'venus');
@@ -87,6 +87,21 @@ const tests = {
     assert.deepEqual(gpuKinds('venus'), { gl: false, venus: true });
     assert.deepEqual(gpuKinds('2d'), { gl: false, venus: false });
     assert.throws(() => displayOptions('#display=1&gpu=vulkan'), /gpu=/);
+  },
+
+  'options: the image\'s display by default, #display=0, desktop='() {
+    // An image whose vm.json has "display" (the desktop demo's 1): on without #display=.
+    assert.equal(displayOptions('', null), null);
+    assert.deepEqual(displayOptions('', '1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d', kbd: null, desktop: '1' });
+    assert.equal(displayOptions('#wisp=ws://h/&token=t', 'auto').auto, true);
+    assert.deepEqual([displayOptions('', '800x600').width, displayOptions('', '800x600').height], [800, 600]);
+    // The URL's wins, and 0 is none.
+    assert.equal(displayOptions('#display=auto', '1').auto, true);
+    assert.equal(displayOptions('#display=0', '1'), null);
+    assert.equal(displayOptions('#display=0'), null);
+    assert.equal(displayOptions('#display=1&desktop=0').desktop, '0');
+    assert.equal(displayOptions('#desktop=0', '1').desktop, '0');
+    assert.throws(() => displayOptions('#display=1&desktop=yes'), /desktop=/);
   },
 
   'options: auto in the screen\'s pixels, scale='() {
