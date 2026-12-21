@@ -83,6 +83,32 @@ pub const Upgrade = struct {
         return u;
     }
 
+    /// The fields `parse` reads of any request, without checking it is an upgrade (`key` empty):
+    /// the origin, the subprotocols and the authorization of a plain GET.
+    pub fn fields(request: *const http.Server.Request) Upgrade {
+        const target = request.head.target;
+        const q = std.mem.findScalar(u8, target, '?');
+        var u: Upgrade = .{
+            .path = target[0 .. q orelse target.len],
+            .query = if (q) |i| target[i + 1 ..] else "",
+            .key = "",
+            .origin = null,
+            .protocols = null,
+            .authorization = null,
+        };
+        var it = request.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
+                u.origin = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-protocol")) {
+                u.protocols = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                u.authorization = h.value;
+            }
+        }
+        return u;
+    }
+
     /// The value of the query parameter `name` (not percent-decoded), if present.
     pub fn queryParam(u: *const Upgrade, name: []const u8) ?[]const u8 {
         var it = std.mem.splitScalar(u8, u.query, '&');

@@ -1,10 +1,12 @@
 // The guest network's worker end (web/net.js NetHost): a held packet is offered again only once its
 // connection has room for it, and the packets of its stream after it wait their turn. The main
-// thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting. Part of
+// thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting, and what it says
+// (diagnoseWisp, the event log) when the server refuses or is away. Part of
 // `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
-import { NetHost, WispSocket } from '../../web/net.js';
+import { logEntries } from '../../web/log.js';
+import { diagnoseWisp, NetHost, shownUrl, WispSocket } from '../../web/net.js';
 
 // A Wisp DATA packet for stream `id`.
 function data(id, payload) {
@@ -85,7 +87,8 @@ const tests = {
       await new Promise((r) => realTimeout(r, 0));
     };
     try {
-      const w = new WispSocket({ url: 'ws://s/', token: 't0123456789abcdef' }, { deliver: () => {}, onStatus: () => {} });
+      const w = new WispSocket({ url: 'ws://s/', token: 't0123456789abcdef' }, { deliver: () => {}, onStatus: () => {},
+        diagnose: async () => ({ kind: 'unreachable', text: 'away' }) });
       for (let i = 0; i < 4; i++) await step();
       // A server that never answers: v2, v2, then v1 (token in the URL) every other time.
       assert.deepEqual(opened.slice(0, 5), ['v2 ws://s/', 'v2 ws://s/', 'v1 ws://s/?token=t0123456789abcdef', 'v2 ws://s/', 'v1 ws://s/?token=t0123456789abcdef']);
@@ -108,6 +111,86 @@ const tests = {
     }
   },
 };
+
+Object.assign(tests, {
+  async 'why a WebSocket failed: the plain GET of the same URL, with the token'() {
+    const seen = [];
+    const answer = (status) => async (url, options) => {
+      seen.push(`${options.mode ?? 'cors'} ${url}`);
+      return { status };
+    };
+    const at = { origin: 'https://page.example' };
+    assert.equal((await diagnoseWisp('ws://h:1/w/', 'tok0123456789abcd', { ...at, fetchImpl: answer(401) })).kind, 'token');
+    assert.deepEqual(seen, ['cors http://h:1/w/?token=tok0123456789abcd']);
+    assert.match((await diagnoseWisp('wss://h/', null, { ...at, fetchImpl: answer(401) })).text, /wants a token/);
+    assert.match((await diagnoseWisp('wss://h/', 'x'.repeat(16), { ...at, fetchImpl: answer(401) })).text, /refused the token/);
+    const origin = await diagnoseWisp('wss://h/', null, { ...at, fetchImpl: answer(403) });
+    assert.equal(origin.kind, 'origin');
+    assert.match(origin.text, /--origin https:\/\/page\.example/);
+    assert.equal((await diagnoseWisp('wss://h/x', null, { ...at, fetchImpl: answer(404) })).kind, 'path');
+    assert.equal((await diagnoseWisp('wss://h/', null, { ...at, fetchImpl: answer(426) })).kind, 'accepts');
+    // Another server (its answer unreadable: the CORS fetch fails, the no-cors one doesn't), and none.
+    const corsFails = async (url, options) => {
+      if (options.mode !== 'no-cors') throw new TypeError('Failed to fetch');
+      return { status: 0 };
+    };
+    assert.equal((await diagnoseWisp('wss://h/', null, { ...at, fetchImpl: corsFails })).kind, 'refused');
+    const away = await diagnoseWisp('wss://h:9/', null, { ...at, fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
+    assert.equal(away.kind, 'unreachable');
+    assert.match(away.text, /can't reach the Wisp server at h:9 .*certificate/);
+    assert.equal(shownUrl('wss://h/?a=1&token=secret&b=2'), 'wss://h/?a=1&token=...&b=2');
+  },
+
+  async 'a refusal: on the status and in the event log, once per reason, the token never'() {
+    class FakeSocket {
+      constructor() {
+        queueMicrotask(() => this.onclose({ code: 1006 }));
+      }
+    }
+    const realSocket = globalThis.WebSocket;
+    const realTimeout = globalThis.setTimeout;
+    globalThis.WebSocket = FakeSocket;
+    const pending = [];
+    globalThis.setTimeout = (f) => pending.push(f);
+    const flush = () => new Promise((r) => realTimeout(r, 0));
+    const statuses = [];
+    let kind = 'token';
+    try {
+      const before = logEntries().length;
+      const w = new WispSocket({ url: 'ws://s/?token=secret0123456789', token: null }, { deliver: () => {}, onStatus: (s) => statuses.push(s),
+        diagnose: async () => (kind === 'token' ? { kind, text: 'the server refused the token (401): &token= is wrong' } : { kind, text: 'can\'t reach it' }) });
+      for (let i = 0; i < 3; i++) {
+        await flush();
+        await flush();
+        pending.shift()?.();
+      }
+      kind = 'unreachable';
+      for (let i = 0; i < 2; i++) {
+        await flush();
+        await flush();
+        pending.shift()?.();
+      }
+      await flush();
+      await flush();
+      w.stopped = true;
+      const logged = logEntries().slice(before).filter((e) => e.source === 'wisp');
+      // Connecting, then attempt 1 (token), 2 (again: a power of two), not 3; then the new reason (4).
+      assert.deepEqual(logged.map((e) => `${e.level} ${e.text.replace(/;.*/, '')}`), [
+        'info connecting to ws://s/?token=...',
+        'error ws://s/?token=...: the server refused the token (401): &token= is wrong',
+        'error ws://s/?token=...: the server refused the token (401): &token= is wrong',
+        'error ws://s/?token=...: can\'t reach it',
+      ]);
+      assert.ok(logged.every((e) => !e.text.includes('secret0123456789')));
+      assert.ok(statuses.some((s) => s.state === 'closed' && s.kind === 'token' && /refused the token/.test(s.error)));
+      // While it tries again the last reason stays on the status.
+      assert.ok(statuses.some((s) => s.state === 'connecting' && /refused the token/.test(s.error ?? '')));
+    } finally {
+      globalThis.WebSocket = realSocket;
+      globalThis.setTimeout = realTimeout;
+    }
+  },
+});
 
 let failed = 0;
 for (const [name, test] of Object.entries(tests)) {

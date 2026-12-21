@@ -4,14 +4,16 @@
 // Wisp handshake and its extensions, TCP with both half-closes, HTTP, UDP, ping over IPv4 and IPv6,
 // refused and unreachable destinations, a protocol error, a new connection after a reset; and
 // TailNet's connection to the engine (it opens once vCPU 0 and the node are both ready, starts over
-// on a new exit node, drops the packets of an earlier connection), and the options.
+// on a new exit node, drops the packets of an earlier connection), what the page says about each
+// state and failure (tailnetSummary, the event log), and the options.
 //   node test/node/tailnet.mjs <zig-out>
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { netOptions } from '../../web/net.js';
-import { TailNet, TailnetBackend, tailnetOptions } from '../../web/tailnet.js';
+import { logEntries } from '../../web/log.js';
+import { TailNet, TailnetBackend, tailnetOptions, tailnetSummary } from '../../web/tailnet.js';
 
 const out = process.argv[2] ?? 'zig-out';
 const enc = new TextEncoder();
@@ -284,6 +286,56 @@ test('TailNet: the engine gone (a reboot) disconnects it, the next one connects 
   net.open();
   assert.deepEqual(delivered.at(-1), { type: 'net-open', protocol: 'wisp-v2' });
   assert.deepEqual(posted.at(-1), { type: 'open', generation: 2 });
+});
+
+test('what the page says: each failure, the login, running', () => {
+  const kind = (options, s) => tailnetSummary(options, s);
+  const key = { authKey: 'tskey-auth-x' };
+  let r = kind({}, { error: 'tailnet.wasm: 404 Not Found' });
+  assert.equal(r.kind, 'failed');
+  assert.equal(r.level, 'error');
+  assert.match(kind({}, { error: 'RangeError: WebAssembly.Memory(): could not allocate memory' }).text, /hasn't the memory/);
+  r = kind(key, { tailscale: { state: 'NeedsLogin', error: 'invalid key: API key does not exist' } });
+  assert.deepEqual([r.kind, r.level, r.short], ['key', 'error', 'Tailscale: key refused']);
+  assert.match(r.text, /^the auth key was refused \(invalid key: API key does not exist\): expired, revoked, a one-off key used already/);
+  const loggedOut = (error) => ({ code: 'login-state', title: 'Logged out', text: `You are logged out. The last login error was: ${error}`, severity: 'medium' });
+  r = kind({ controlURL: 'https://hs.example' }, { tailscale: { state: 'NeedsLogin', warnings: [loggedOut('fetch control key: Failed to fetch')] } });
+  assert.equal(r.kind, 'control');
+  assert.match(r.text, /^can't reach Tailscale's coordination server \(hs\.example\): fetch control key: Failed to fetch$/);
+  assert.match(kind({}, { tailscale: { state: 'NeedsLogin', warnings: [loggedOut('x')] } }).text, /\(controlplane\.tailscale\.com\)/);
+  r = kind({}, { tailscale: { state: 'NeedsLogin', loginURL: 'https://login.tailscale.com/a/1' } });
+  assert.deepEqual([r.kind, r.level, r.short], ['login', 'info', 'Tailscale: log in']);
+  assert.equal(kind({}, { tailscale: { state: 'NeedsLogin' } }).kind, 'starting');
+  assert.match(kind(key, { tailscale: { state: 'NoState' } }).text, /^logging in with the auth key \(starting\)$/);
+  assert.equal(kind(key, { tailscale: { state: 'NeedsMachineAuth' } }).kind, 'approve');
+  r = kind(key, { tailscale: { state: 'Running', error: 'no such exit node: exit node "nope": no such peer that offers it' } });
+  assert.deepEqual([r.kind, r.level], ['exitnode', 'error']);
+  assert.match(r.text, /^exit node "nope": no such peer that offers it: no machine of the tailnet by that name/);
+  assert.match(kind(key, { tailscale: { state: 'Running', error: 'no such exit node: exit node "pi" is not approved in the tailnet\'s admin console' } }).text,
+    /approve its exit routes/);
+  assert.equal(kind(key, { tailscale: { state: 'Running', error: 'exit node "pi": waiting for it' } }).level, 'info');
+  r = kind(key, { state: 'open', tailscale: { state: 'Running', self: 'vm', peers: 2,
+    warnings: [{ code: 'no-derp-home', title: 'No home relay server', text: 'none', severity: 'medium' }] } });
+  assert.deepEqual([r.kind, r.level], ['derp', 'error']);
+  r = kind(key, { state: 'open', tailscale: { state: 'Running', self: 'vm', peers: 2, exitNode: 'pi' } });
+  assert.deepEqual([r.kind, r.level, r.short], ['running', 'info', 'net: tailscale']);
+  assert.equal(r.text, 'joined the tailnet as vm, exit node pi, 2 peers');
+  // The peers come and go: the same entry for the event log.
+  assert.equal(r.key, kind(key, { state: 'open', tailscale: { state: 'Running', self: 'vm', peers: 5, exitNode: 'pi' } }).key);
+  assert.equal(kind(key, { state: 'connecting', tailscale: { state: 'Running', self: 'vm', peers: 2, exitNodePending: true } }).kind, 'starting');
+});
+
+test('TailNet: the event log gets each new state once, the status the summary', () => {
+  const { net, reported } = tailNet();
+  const before = logEntries().length;
+  net.options = { authKey: 'tskey-auth-secret' };
+  net.message({ type: 'status', status: { state: 'NeedsLogin', error: 'invalid key: API key does not exist' } });
+  net.message({ type: 'status', status: { state: 'NeedsLogin', error: 'invalid key: API key does not exist' } });
+  net.message({ type: 'counters', counters: { tcp: 1 } });
+  assert.equal(reported.at(-1).summary.kind, 'key');
+  const logged = logEntries().slice(before).filter((e) => e.source === 'tailscale');
+  assert.deepEqual(logged.map((e) => e.level), ['error']);
+  assert.ok(logged.every((e) => !e.text.includes('tskey-auth-secret')));
 });
 
 test('options', () => {

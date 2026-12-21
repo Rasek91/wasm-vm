@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Rasek91/wasm-vm/src/tailnet/pkg/internal/tailnet"
+	"tailscale.com/health"
 	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
@@ -235,5 +236,29 @@ func TestExitNodesNegative(state *testing.T) {
 	}
 	if err := tailnet.Route(nil, "", netip.MustParseAddr("100.100.1.2")); !errors.Is(err, tailnet.ErrNotRunning) {
 		state.Errorf("tailnet.Route(nil) return value was not %v instead: %v", tailnet.ErrNotRunning, err)
+	}
+}
+
+// Test if tailnet.Warnings returns with the expected output: the warnings that matter in the page,
+// by code, without those about updates and the OS's networking.
+func TestWarningsPositive(state *testing.T) {
+	healthState := &health.State{Warnings: map[health.WarnableCode]health.UnhealthyState{
+		"update-available":  {Title: "Update available", Severity: health.SeverityLow},
+		"no-udp4-bind":      {Title: "NAT traversal setup failure", Severity: health.SeverityMedium},
+		"no-derp-home":      {Title: "No home relay server", Text: "no relay", Severity: health.SeverityMedium, ImpactsConnectivity: true},
+		"login-state":       {Title: "Logged out", Text: "You are logged out. The last login error was: dial failed", Severity: health.SeverityMedium},
+		"derp-region-error": {Title: "Relay server error", Text: "region 4", Severity: health.SeverityLow},
+	}}
+	expected := []tailnet.Warning{
+		{Code: "derp-region-error", Title: "Relay server error", Text: "region 4", Severity: "low", ImpactsConnectivity: false},
+		{Code: "login-state", Title: "Logged out", Text: "You are logged out. The last login error was: dial failed", Severity: "medium", ImpactsConnectivity: false},
+		{Code: "no-derp-home", Title: "No home relay server", Text: "no relay", Severity: "medium", ImpactsConnectivity: true},
+	}
+	warnings := tailnet.Warnings(healthState)
+	if !reflect.DeepEqual(warnings, expected) {
+		state.Errorf("Test of tailnet.Warnings failed, got %+v, expected %+v", warnings, expected)
+	}
+	if warnings = tailnet.Warnings(&health.State{Warnings: nil}); warnings != nil {
+		state.Errorf("Test of tailnet.Warnings failed, got %+v for no warnings", warnings)
 	}
 }

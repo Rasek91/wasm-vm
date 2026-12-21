@@ -214,22 +214,64 @@ test "http: health check, paths and tokens" {
         try testing.expectEqual(case[2], status);
     }
 
-    // Health check and a plain GET.
-    const address: net.IpAddress = .{ .ip4 = .loopback(f.port()) };
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "/healthz", "HTTP/1.1 200 OK" },
-        .{ "/wisp/", "HTTP/1.1 426 Upgrade Required" },
+    // Health check and plain GETs (a page asking why its WebSocket failed): the token is checked
+    // as for an upgrade, then 426; every refusal readable by any page.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "/healthz", "HTTP/1.1 200 OK", false },
+        .{ "/wisp/", "HTTP/1.1 401 Unauthorized", true },
+        .{ "/wisp/?token=wrong", "HTTP/1.1 401 Unauthorized", true },
+        .{ "/wisp/?token=" ++ token, "HTTP/1.1 426 Upgrade Required", true },
+        .{ "/other/", "HTTP/1.1 404 Not Found", true },
     }) |case| {
-        const stream = try address.connect(io, .{ .mode = .stream });
-        defer stream.close(io);
-        var buffer: [512]u8 = undefined;
-        var w = stream.writer(io, &buffer);
-        try w.interface.print("GET {s} HTTP/1.1\r\nHost: x\r\n\r\n", .{case[0]});
-        try w.interface.flush();
-        var rb: [512]u8 = undefined;
-        var r = stream.reader(io, &rb);
-        try testing.expectEqualStrings(case[1], std.mem.trimEnd(u8, try r.interface.takeDelimiterInclusive('\n'), "\r\n"));
+        try expectPlainGet(io, f.port(), case[0], "", case[1], case[2]);
     }
+}
+
+/// A plain GET of `target` (`headers`: more of them) answers `status_line`, with
+/// `Access-Control-Allow-Origin: *` if `cors`.
+fn expectPlainGet(io: Io, port: u16, target: []const u8, headers: []const u8, status_line: []const u8, cors: bool) !void {
+    const address: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var buffer: [512]u8 = undefined;
+    var w = stream.writer(io, &buffer);
+    try w.interface.print("GET {s} HTTP/1.1\r\nHost: x\r\n{s}\r\n", .{ target, headers });
+    try w.interface.flush();
+    var rb: [512]u8 = undefined;
+    var r = stream.reader(io, &rb);
+    try testing.expectEqualStrings(status_line, std.mem.trimEnd(u8, try r.interface.takeDelimiterInclusive('\n'), "\r\n"));
+    var allowed = false;
+    while (true) {
+        const line = try r.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line, "\r\n"), "access-control-allow-origin: *")) allowed = true;
+    }
+    try testing.expectEqual(cors, allowed);
+}
+
+test "http: the origin allowlist, for upgrades and plain GETs" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = token, .path = "/", .origins = &.{"https://ok.example"} });
+    defer f.stop();
+
+    const cases = [_]struct { []const u8, u16 }{
+        .{ "Origin: https://evil.example\r\nSec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n", 403 },
+        .{ "Origin: https://OK.example\r\nSec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n", 101 },
+        // (The origin first: a page it doesn't allow learns nothing about the token.)
+        .{ "Origin: https://evil.example\r\n", 403 },
+    };
+    for (cases) |case| {
+        var c: Client = undefined;
+        const status = try c.connect(io, f.port(), "/", case[0]);
+        c.close();
+        try testing.expectEqual(case[1], status);
+    }
+    try expectPlainGet(io, f.port(), "/?token=" ++ token, "Origin: https://evil.example\r\n", "HTTP/1.1 403 Forbidden", true);
+    try expectPlainGet(io, f.port(), "/?token=nope", "Origin: https://ok.example\r\n", "HTTP/1.1 401 Unauthorized", true);
+    try expectPlainGet(io, f.port(), "/?token=" ++ token, "Origin: https://ok.example\r\n", "HTTP/1.1 426 Upgrade Required", true);
 }
 
 test "v1: tcp streams, flow control, close reasons" {

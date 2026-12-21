@@ -4,7 +4,10 @@
 //! One connection:
 //! 1. HTTP: `GET /healthz` answers 200; anything but a WebSocket upgrade on the configured path
 //!    is refused (404/426/400), then the Origin allowlist (403) and the token (401) are checked
-//!    before upgrading. Nothing is allocated for a connection before that but its buffers.
+//!    before upgrading. A plain GET of the path gets the same checks before its 426, and every
+//!    refusal has `Access-Control-Allow-Origin: *`: a browser doesn't tell a page why its
+//!    WebSocket was refused, so the page asks that way (web/net.js diagnoseWisp). Nothing is
+//!    allocated for a connection before that but its buffers.
 //! 2. Wisp v2 when the client sent `Sec-WebSocket-Protocol` (INFO handshake: UDP and stream
 //!    confirmation extensions, and wasm-vm's half-close, ICMP echo, ICMP errors and downlink
 //!    flow control ones, see frame.zig), else v1; then the CONTINUE on stream 0 with the
@@ -227,6 +230,11 @@ pub const Server = struct {
         }
         if (!std.mem.eql(u8, path, s.config.path)) return s.refuse(request, id, peer, .not_found, "unknown path", null);
         const upgrade = ws.Upgrade.parse(request) catch |err| {
+            if (err == error.NotUpgrade and request.head.method == .GET) {
+                const plain = ws.Upgrade.fields(request);
+                if (!s.originAllowed(plain.origin)) return s.refuse(request, id, peer, .forbidden, "origin not allowed (plain GET)", null);
+                if (!s.authorized(&plain)) return s.refuse(request, id, peer, .unauthorized, "missing or wrong token (plain GET)", null);
+            }
             const version: ?http.Header = if (err == error.UnsupportedVersion) .{ .name = "sec-websocket-version", .value = "13" } else null;
             return s.refuse(request, id, peer, ws.status(err), @errorName(err), version);
         };
@@ -264,11 +272,12 @@ pub const Server = struct {
         log.info("conn {d} {f}: {d} {s}", .{ id, peer, @intFromEnum(status), why });
         var text_buffer: [64]u8 = undefined;
         const text = std.fmt.bufPrint(&text_buffer, "{d} {s}\n", .{ @intFromEnum(status), status.phrase() orelse "" }) catch unreachable;
-        var headers: [2]http.Header = .{ .{ .name = "content-type", .value = "text/plain" }, undefined };
-        var n: usize = 1;
+        // (Any page may read why: it learns no more than a WebSocket's own failure tells it.)
+        var headers: [3]http.Header = .{ .{ .name = "content-type", .value = "text/plain" }, .{ .name = "access-control-allow-origin", .value = "*" }, undefined };
+        var n: usize = 2;
         if (extra) |h| {
-            headers[1] = h;
-            n = 2;
+            headers[2] = h;
+            n = 3;
         }
         try request.respond(text, .{ .status = status, .keep_alive = false, .extra_headers = headers[0..n] });
         return null;
