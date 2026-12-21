@@ -236,6 +236,10 @@
         <option value="virgl,venus">OpenGL and Vulkan</option>
       </select></label>
       <label>Keyboard <select name="kbd" title="The guest's keyboard layout on the display (the console and Weston)"></select></label>
+      <label title="Whether an image with a desktop (the desktop image) starts it at boot (#desktop=)">Desktop <select name="desktop">
+        <option value="">Starts by itself (Weston and a terminal)</option>
+        <option value="0">Not at boot (weston.sh starts it)</option>
+      </select></label>
       <label>Network <select name="net">
         <option value="none">None</option>
         <option value="fetch">Web only, no server (HTTP and HTTPS)</option>

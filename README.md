@@ -104,7 +104,9 @@ boots):
   the page lists and reads that.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
-  redraws the canvas.
+  redraws the canvas. On the desktop demo the desktop comes up by itself instead (the page's
+  `window.vmDesktop`), its weston-terminal's window covers the screen and a command typed on the
+  canvas reaches its shell (typed again after a Ctrl+U if it didn't come back); then `#desktop=0` alone (the image's own display): no Weston, tty1 as above.
 
 It waits for what it checks (the prompt, a marker after each command, the page's state), with
 no fixed sleeps, and exits 1 on a failure, with the guest's output and the servers' and the
@@ -189,15 +191,30 @@ without one boots as before.
 The desktop demo (`?image=desktop/`, opt-in: the default stays the small one) adds a graphical
 session and 3D to it, for the display below: Alpine Linux v3.25 with Weston, Mesa with its virgl
 driver, `eglinfo`, kmscube and glmark2-es2-wayland, and 1 GiB of RAM. On the live site:
-https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl (3D needs WebGL 2; without
-it `#display=1` alone, 2D). Its motd says what to try: `eglinfo -B -p gbm` (`virgl (wasm-vm WebGL
-2)`), `kmscube`, `weston-gl.sh` (Weston with the GL renderer; `weston.sh` with pixman) and then
-`glmark2-es2-wayland` (from the console or a weston-terminal). With `&gpu=venus` (WebGPU) it has
-Vulkan too: `vulkaninfo --summary`, and `vkcube --wsi wayland` on `weston.sh`'s desktop. The image is 179 MB (chunks
-compressed), but like any image it is fetched as the guest reads it: about 18 MB to the shell prompt,
-then about 70 MB more the first time a program loads Mesa (its Gallium library and LLVM). Its disk
-is a 4 GiB filesystem with 3.5 GiB free: `apk add firefox` (370 MiB) fits, and Firefox runs under
-Weston (`weston.sh`, then `firefox` from a weston-terminal or the console).
+https://rasek91.github.io/wasm-vm/?image=desktop/ (2D), or
+https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl with 3D (it needs WebGL 2).
+It boots straight into its desktop: the image has a display by default (its `vm.json` says
+`"display": "1"`, so `?image=desktop/` alone is `#display=1`; `#display=0` turns it off), and
+with a display Weston starts by itself at boot, root's, with a maximized weston-terminal open
+(more from the panel's icon), next to the console's login: the serial console in the terminal below
+logs root in as before, and "+ Terminal" opens more shells. With `&gpu=virgl` the desktop uses
+Weston's GL renderer (3D clients such as `glmark2-es2-wayland` then render with virgl), else the
+pixman renderer. `#desktop=0` (e.g. `?image=desktop/#display=1&desktop=0`) keeps it off: the
+display shows the kernel's console (tty1), and `weston.sh` (pixman) or `weston-gl.sh` (GL) on the
+console start Weston by hand, as before. In the guest, `rc-service desktop stop` stops the
+desktop (e.g. for `kmscube`, which wants the display to itself) and `rc-service desktop start`
+starts it again; its logs are /tmp/desktop.log, /tmp/weston.log (weston-gl.log with the GL renderer)
+and /tmp/weston-terminal.log. The
+page says when the desktop is up (the status line; `window.vmDesktop`, a `vm-desktop` event:
+Weston's clipboard module, below, said hello). Its motd says what to try: `eglinfo -B -p gbm`
+(`virgl (wasm-vm WebGL 2)`) and `glmark2-es2-wayland`, from the console or a weston-terminal.
+With `&gpu=venus` (WebGPU) it has Vulkan too: `vulkaninfo --summary`, and `vkcube --wsi wayland`
+on the (pixman) desktop. The image is 179 MB (chunks compressed), but like any image it is fetched
+as the guest reads it: about 18 MB to the shell prompt and the desktop (its boot set has the
+desktop's chunks too), then about 70 MB more the first time a program loads Mesa (its Gallium
+library and LLVM: at boot with `&gpu=virgl`, for Weston's GL renderer). Its disk is a 4 GiB
+filesystem with 3.5 GiB free: `apk add firefox` (370 MiB) fits, and Firefox runs on the desktop
+(`firefox` from the weston-terminal or the console).
 
 The terminal fills the page's terminal area and follows its size (the window, a phone turned, an
 on-screen keyboard). A serial console has no way to tell the guest that size, so the demos' shell
@@ -302,7 +319,8 @@ zig-out/bin/wasm-vm image --rootfs rootfs/ --kernel vmlinuz-virt \
 zig-out/bin/wasm-vm serve --image img/
 ```
 (`--size`/`--free` set the filesystem's size, `--raw` also writes it as a plain file, e.g. for
-`e2fsck`; `wasm-vm image` alone lists the options.) Files are owned by root on the disk and keep
+`e2fsck`, `--display 1|auto|<width>x<height>` gives the image a display by default, as if the URL
+had `#display=` (the desktop demo's: 1); `wasm-vm image` alone lists the options.) Files are owned by root on the disk and keep
 their modes, also those that you, their owner, may not read (busybox-suid's `/bin/bbsuid` is
 4111): `wasm-vm image` reads such a file through a moment of `u+r`, then gives it its mode back.
 
@@ -983,8 +1001,9 @@ types into the display while it has the keyboard, and the terminal below makes r
 keyboard closes (a tap on the button again, or on the terminal). The guest's kernel needs
 `virtio-gpu`, `virtio_input` and `evdev` (modules in Alpine's linux-virt). The kernel command line
 gets `console=tty0` first, so its messages and fbcon's text console (tty1) show on the canvas.
-ttyAMA0 stays the console in the terminal. Weston runs with its drm backend and the pixman renderer,
-started by seatd-launch (the pixman renderer by default; with `&gpu=virgl`, below, its GL renderer).
+ttyAMA0 stays the console in the terminal. On the desktop demo Weston takes the display at boot
+(above; not with `&desktop=0`): its drm backend, started by seatd-launch, the pixman renderer by
+default (with `&gpu=virgl`, below, its GL renderer), and a weston-terminal.
 The desktop demo's Weston shares its clipboard (text) with the page once it runs: a "Clipboard"
 button appears in the bar. Text copied in the guest (Ctrl+Shift+C in weston-terminal) goes onto
 this device's clipboard; where the browser doesn't let the page write it (another browser, the
@@ -1343,10 +1362,12 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `#share=opfs[:<dir>]|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
   the OPFS directory `share` (not in check mode), `off`: no shared directory
-- `#display=1|<width>x<height>|auto&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>`: a
+- `#display=1|<width>x<height>|auto|0&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>&desktop=0|1`: a
   display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
-  too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout); without
-  it the guest has neither
+  too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout, `desktop=0`: an image with a
+  desktop, the desktop demo, doesn't start it at boot; default 1, it does); without
+  it the guest has neither, unless the image has a display of its own (its `vm.json`'s `"display"`:
+  the desktop demo's), which `#display=0` turns off
 - `#oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>[:<token>]&proxy=<url prefix>&proxyhosts=<hosts>`: an
   OCI image the page pulls from a registry that allows CORS (above; or a static one under a path,
   e.g. the site's `#oci=https://rasek91.github.io/wasm-vm/registry/alpine:3.24`), on the kernel and

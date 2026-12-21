@@ -6,7 +6,11 @@
 # DEMO=desktop builds the desktop demo instead, the site's desktop/ (opt-in, next to the demo):
 # Alpine Linux v3.25 with Weston (drm backend, desktop shell, weston-terminal), Mesa with its virgl
 # driver for #display=...&gpu=virgl (eglinfo, kmscube, glmark2-es2-wayland), its venus (Vulkan)
-# driver for #display=...&gpu=venus (vulkaninfo, vkcube) and fonts, 1 GiB of RAM; /usr/local/bin/weston-gl.sh starts Weston with its GL renderer, weston.sh with pixman.
+# driver for #display=...&gpu=venus (vulkaninfo, vkcube) and fonts, 1 GiB of RAM, the page's display
+# on by default (vm.json "display"). With a display it boots into the desktop: /etc/init.d/desktop
+# starts Weston with a maximized weston-terminal (root's), next to the console's login, unless the
+# kernel command line has wasmvm.desktop=0 (the page's #desktop=0); /usr/local/bin/weston.sh starts
+# Weston by hand (the pixman renderer), weston-gl.sh with its GL renderer.
 # Alpine v3.24's Mesa is built without virgl (`virtio_gpu: driver missing`), v3.25's has it;
 # glmark2 is only in edge/testing, so it comes from there, as `glmark2@testing` (a tagged
 # repository in /etc/apk/repositories), and is left out, with a warning, if edge has moved on to
@@ -61,6 +65,7 @@ case $DEMO in
     OPTIONAL=
     BUILD_PACKAGES=
     RAM=
+    VM_DISPLAY=
     DISK=2048
     ;;
   desktop)
@@ -76,6 +81,8 @@ case $DEMO in
     # Only their headers, for wasmvm-clipboard.so: not installed.
     BUILD_PACKAGES="weston-dev wayland-dev pixman-dev libxkbcommon-dev"
     RAM=1024
+    # The page shows its display by default (vm.json "display": #display=1 without one in the URL).
+    VM_DISPLAY=1
     DISK=4096
     ;;
   *) echo "DEMO=$DEMO: alpine (the default) or desktop" >&2; exit 2 ;;
@@ -511,21 +518,22 @@ chmod 755 "$R/etc/init.d/share"
 ln -sf /etc/init.d/share "$R/etc/runlevels/default/share"
 grep -qx /bin/bash "$R/etc/shells" || echo /bin/bash >> "$R/etc/shells"
 
-# The desktop: Weston (started by hand: weston-gl.sh, weston.sh) with udevd for libinput and
-# seatd-launch for the seat, its clients' environment in every login shell, and Mesa.
+# The desktop: Weston (at boot: /etc/init.d/desktop; by hand: weston.sh, weston-gl.sh) with udevd
+# for libinput and seatd-launch for the seat, its clients' environment in every login shell, and Mesa.
 if [ "$DEMO" = desktop ]; then
   cat > "$R/etc/motd" <<'EOT'
 Alpine Linux with Weston and Mesa on wasm-vm: an aarch64 VM in your browser tab
 (https://github.com/Rasek91/wasm-vm). Disk writes stay in this browser (OPFS); "Reset disk" starts
-over. With #display=1&gpu=virgl in the URL the guest has 3D: Mesa's virgl driver, drawn with the
-page's WebGL 2 (OpenGL ES 3.0, OpenGL 3.1). Then try
+over. The desktop starts by itself on the display: Weston with a weston-terminal (the panel's icon
+opens more); rc-service desktop stop|start stops and starts it, #desktop=0 in the URL keeps it off
+(weston.sh then starts it by hand, weston-gl.sh with the GL renderer). With &gpu=virgl in the URL
+the guest has 3D: Mesa's virgl driver, drawn with the page's WebGL 2 (OpenGL ES 3.0, OpenGL 3.1),
+and the desktop uses Weston's GL renderer. Then try, here or in a weston-terminal:
   eglinfo -B -p gbm     the renderer: virgl (wasm-vm WebGL 2)
-  kmscube               a spinning cube on the display (Ctrl-C stops it)
-  weston-gl.sh          Weston's desktop on the display, with its GL renderer; then, here or in a
-  glmark2-es2-wayland   weston-terminal (the panel's icon), GL clients such as glmark2
-weston.sh starts Weston with the pixman renderer (no 3D: #display=1 alone). With &gpu=venus (or
-&gpu=virgl,venus) it has Vulkan 1.1 too, drawn with the page's WebGPU: vulkaninfo --summary, and
-on weston.sh's desktop: vkcube --wsi wayland. Networking needs a
+  glmark2-es2-wayland   GL clients on the desktop
+  kmscube               a spinning cube on the display (without the desktop: rc-service desktop stop)
+With &gpu=venus (or &gpu=virgl,venus) it has Vulkan 1.1 too, drawn with the page's WebGPU:
+vulkaninfo --summary, and on the (pixman) desktop: vkcube --wsi wayland. Networking needs a
 Wisp server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`). Files dropped on the
 page (or added with Files) are in /root/share, and the page's Files downloads the files there.
 
@@ -549,30 +557,54 @@ EOT
 # Starts Weston on the display (#display=): drm backend, desktop shell, the pixman renderer
 # (weston-gl.sh: the GL renderer, 3D with #display=...&gpu=virgl), udevd for libinput. Its log:
 # /tmp/weston.log. Clients: XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY=wayland-1 (/etc/profile.d/wayland.sh).
+# WESTON_TERMINAL=1: a maximized weston-terminal once it's up (Weston's [autolaunch]);
+# WESTON_FOREGROUND=1: Weston runs in the foreground (the desktop service, /etc/init.d/desktop,
+# starts it so). By hand it starts in the background through start-stop-daemon, not the shell's
+# `&`: a script's background job ignores Ctrl-C (SIGINT), and Weston's clients, the terminals,
+# their shells and what they run, would too.
 renderer=${WESTON_RENDERER:-pixman}
+if pgrep -x weston >/dev/null; then
+  echo "Weston runs on the display already (the desktop started at boot): rc-service desktop stop stops it"
+  exit 0
+fi
 pgrep udevd >/dev/null || udevd --daemon
 udevadm trigger --action=add && udevadm settle
 # The font cache, once (a few seconds here; it stays on the disk).
 [ -e /var/cache/fontconfig/.done ] || { fc-cache -f >/dev/null 2>&1; mkdir -p /var/cache/fontconfig; touch /var/cache/fontconfig/.done; }
 export XDG_RUNTIME_DIR=/tmp/xdg
 mkdir -p -m 0700 $XDG_RUNTIME_DIR
-# The display's keyboard layout (#display=...&kbd=: wasmvm.kbd=<layout>[-<variant>]) in [keyboard]
-# of a copy of weston.ini (the user's, else /etc/xdg's), unless it has a keymap_layout of its own.
+# (/tmp outlives a boot here: the socket of a Weston before is gone with it.)
+rm -f $XDG_RUNTIME_DIR/wayland-1 $XDG_RUNTIME_DIR/wayland-1.lock
+# A copy of weston.ini (the user's, else /etc/xdg's) with the display's keyboard layout
+# (#display=...&kbd=: wasmvm.kbd=<layout>[-<variant>]) in [keyboard], unless it has a keymap_layout
+# of its own, and with WESTON_TERMINAL=1 the terminal as [autolaunch], unless it has one.
 kbd=$(/usr/local/bin/wasmvm-kbd)
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/weston.ini
 [ -e "$conf" ] || conf=/etc/xdg/weston/weston.ini
+layout=; variant=
 if ! grep -q '^keymap_layout' "$conf"; then
-  variant=; case $kbd in *-*) variant="keymap_variant=${kbd#*-}" ;; esac
-  awk -v layout="keymap_layout=${kbd%%-*}" -v variant="$variant" '
-    { print } /^\[keyboard\]/ { print layout; if (variant) print variant; done = 1 }
-    END { if (!done) { print "[keyboard]"; print layout; if (variant) print variant } }' "$conf" > $XDG_RUNTIME_DIR/weston.ini
-  set -- --config=$XDG_RUNTIME_DIR/weston.ini "$@"
+  layout="keymap_layout=${kbd%%-*}"
+  case $kbd in *-*) variant="keymap_variant=${kbd#*-}" ;; esac
 fi
+terminal=
+[ "${WESTON_TERMINAL:-0}" = 1 ] && ! grep -q '^\[autolaunch\]' "$conf" && terminal=/usr/local/bin/wasmvm-terminal
+awk -v layout="$layout" -v variant="$variant" -v terminal="$terminal" '
+  { print } /^\[keyboard\]/ && layout { print layout; if (variant) print variant; done = 1 }
+  END { if (layout && !done) { print "[keyboard]"; print layout; if (variant) print variant }
+        if (terminal) { print "[autolaunch]"; print "path=" terminal } }' "$conf" > $XDG_RUNTIME_DIR/weston.ini
+set -- --config=$XDG_RUNTIME_DIR/weston.ini "$@"
 # wasmvm-clipboard.so shares the clipboard with the page (its Clipboard button, Ctrl+Shift+V on the
 # display): the selection's text, both ways.
-seatd-launch -- weston --backend=drm --renderer="$renderer" --shell=desktop --socket=wayland-1 \
-  --log=/tmp/weston${WESTON_LOG_SUFFIX:-}.log --modules=/usr/local/lib/weston/wasmvm-clipboard.so "$@" >/dev/null 2>&1 &
+set -- --backend=drm --renderer="$renderer" --shell=desktop --socket=wayland-1 \
+  --log=/tmp/weston${WESTON_LOG_SUFFIX:-}.log --modules=/usr/local/lib/weston/wasmvm-clipboard.so "$@"
+[ "${WESTON_FOREGROUND:-0}" = 1 ] && exec seatd-launch -- weston "$@"
+start-stop-daemon --start --background --exec /usr/bin/seatd-launch -- -- weston "$@"
 echo "Weston ($renderer renderer) is starting on the display; its log: /tmp/weston${WESTON_LOG_SUFFIX:-}.log"
+EOT
+  cat > "$R/usr/local/bin/wasmvm-terminal" <<'EOT'
+#!/bin/sh
+# The desktop's first terminal (weston.sh's WESTON_TERMINAL=1: Weston's [autolaunch] runs it).
+exec weston-terminal --maximized >/tmp/weston-terminal.log 2>&1
 EOT
   cat > "$R/usr/local/bin/weston-gl.sh" <<'EOT'
 #!/bin/sh
@@ -580,7 +612,65 @@ EOT
 # driver; without it Mesa falls back to llvmpipe (slow): weston.sh (pixman) is the better choice then.
 WESTON_RENDERER=gl WESTON_LOG_SUFFIX=-gl exec /usr/local/bin/weston.sh "$@"
 EOT
-  chmod 755 "$R/usr/local/bin/weston.sh" "$R/usr/local/bin/weston-gl.sh"
+  # The desktop at boot: Weston with a weston-terminal, root's (as its login on the console has
+  # them), in the background next to the console's login. With a display only (/dev/dri/card0, which
+  # wasmvm-boot's drivers make); the kernel command line's wasmvm.desktop= (the page's #desktop=)
+  # picks: 0 not at boot, gl Weston's GL renderer (the page asks for it with &gpu=virgl), pixman
+  # (the default) the pixman renderer.
+  cat > "$R/usr/local/bin/wasmvm-desktop" <<'EOT'
+#!/bin/bash
+# Weston's desktop with a weston-terminal (/etc/init.d/desktop runs it): $1 the renderer (pixman, gl).
+# (bash: /etc/profile.d has bash's files too.)
+cd /root || exit 1
+export HOME=/root USER=root LOGNAME=root SHELL=/bin/bash
+. /etc/profile
+i=0
+while ! [ -e /dev/dri/card0 ]; do
+  i=$((i + 1)); [ $i -gt 50 ] && { echo "no /dev/dri/card0: no display for the desktop"; exit 1; }
+  sleep 0.1
+done
+[ "$1" = gl ] && export WESTON_RENDERER=gl WESTON_LOG_SUFFIX=-gl
+WESTON_TERMINAL=1 WESTON_FOREGROUND=1 exec /usr/local/bin/weston.sh
+EOT
+  cat > "$R/etc/init.d/desktop" <<'EOT'
+#!/sbin/openrc-run
+description="Weston's desktop on the display with a weston-terminal (wasmvm.desktop=0: not at boot)"
+pidfile=/run/desktop.pid
+
+depend() {
+	keyword -docker -lxc -podman -prefix -systemd-nspawn -vserver -wsl
+}
+
+start() {
+	mode=pixman
+	for a in $(cat /proc/cmdline); do
+		case $a in wasmvm.desktop=*) mode=${a#wasmvm.desktop=} ;; esac
+	done
+	if [ "$mode" = 0 ]; then
+		einfo "The desktop isn't started at boot (wasmvm.desktop=0): weston.sh starts it"
+		return 0
+	fi
+	# (No display, no desktop: nothing to do.)
+	[ -e /sys/class/drm/card0 ] || return 0
+	ebegin "Starting the desktop on the display (Weston, $mode renderer)"
+	start-stop-daemon --start --background --make-pidfile --pidfile "$pidfile" \
+		--stdout /tmp/desktop.log --stderr /tmp/desktop.log --exec /usr/local/bin/wasmvm-desktop -- "$mode"
+	eend $?
+}
+
+stop() {
+	ebegin "Stopping the desktop"
+	pkill -x weston-terminal
+	pkill -x weston
+	i=0
+	while pgrep -x weston >/dev/null && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+	rm -f "$pidfile"
+	eend 0
+}
+EOT
+  chmod 755 "$R/usr/local/bin/weston.sh" "$R/usr/local/bin/weston-gl.sh" "$R/usr/local/bin/wasmvm-desktop" \
+    "$R/usr/local/bin/wasmvm-terminal" "$R/etc/init.d/desktop"
+  ln -sf /etc/init.d/desktop "$R/etc/runlevels/default/desktop"
   printf 'export XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY=wayland-1\n' > "$R/etc/profile.d/wayland.sh"
   # The clipboard module (build/wasmvm-clipboard.c), against the headers of BUILD_PACKAGES (in a
   # directory of their own) and resolved in Weston's process: no libc of its own to need.
@@ -609,7 +699,7 @@ zboot="$R/boot/vmlinuz-virt"
 dd if="$zboot" iflag=skip_bytes,count_bytes skip=$(($(od -An -tu4 -j8 -N4 "$zboot"))) count=$(($(od -An -tu4 -j12 -N4 "$zboot"))) status=none |
   gzip -dc | zstd -q --ultra -22 -T1 -f -o "$kernel"
 rm -rf "$OUT"
-"$WASM_VM" image --rootfs "$R" --kernel "$kernel" --modules "$R/lib/modules/$KVER" --out "$OUT" --size "$DISK" ${RAM:+--ram "$RAM"}
+"$WASM_VM" image --rootfs "$R" --kernel "$kernel" --modules "$R/lib/modules/$KVER" --out "$OUT" --size "$DISK" ${RAM:+--ram "$RAM"} ${VM_DISPLAY:+--display "$VM_DISPLAY"}
 {
   if [ "$DEMO" = alpine ]; then
     echo "The demo image of wasm-vm (build/demo-image.sh): Alpine Linux $BRANCH for aarch64, kernel $KVER,"

@@ -1,6 +1,8 @@
-// The "Settings" panel: the image, RAM, vCPUs, display, GPU, keyboard layout, network and shared
-// directory, as a form that builds the page's own URL options (main.js's list: ?image=, ?ram=,
-// ?smp=, #display=, &gpu=, &kbd=, #net=, #wisp=, #share=) and goes to that URL. The URL stays the configuration: it can
+// The "Settings" panel: the image, RAM, vCPUs, display, GPU, keyboard layout, desktop, network and
+// shared directory, as a form that builds the page's own URL options (main.js's list: ?image=,
+// ?ram=, ?smp=, #display=, &gpu=, &kbd=, &desktop=, #net=, #wisp=, #share=) and goes to that URL.
+// An image with a display of its own (vm.json's "display": the desktop demo) gets it by default,
+// written into the URL; its "Off" is #display=0. The URL stays the configuration: it can
 // be bookmarked or shared, and options in it win.
 //
 // Remembered (localStorage, this browser only): the settings last applied, per image, and the Wisp
@@ -27,7 +29,7 @@ const PHONE_RAM = 1024;
 const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['image', 'ram', 'smp'];
-const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
+const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // One-shot search options: not carried into another configuration.
@@ -74,6 +76,7 @@ export function settingsOf(url) {
     scale: hash.get('scale') ?? '',
     gpu: hash.get('gpu') ?? '2d',
     kbd: hash.get('kbd') ?? '',
+    desktop: hash.get('desktop') === '0' ? '0' : '',
     net,
     wisp: hash.get('wisp') ?? '',
     token: hash.get('token') ?? '',
@@ -117,11 +120,15 @@ export function settingsUrl(s, from = location) {
   if (s.image) search.set('image', s.image);
   if (s.ram) search.set('ram', s.ram);
   if (s.smp) search.set('smp', s.smp);
-  if (s.display) {
+  if (s.display === '0') {
+    hash.set('display', '0');
+    hash.delete('render');
+  } else if (s.display) {
     hash.set('display', s.display);
     if (s.display === 'auto' && s.scale) hash.set('scale', s.scale);
     if (s.gpu && s.gpu !== '2d') hash.set('gpu', s.gpu);
     if (s.kbd) hash.set('kbd', s.kbd);
+    if (s.desktop === '0') hash.set('desktop', '0');
   } else {
     hash.delete('render');
   }
@@ -169,8 +176,8 @@ export function applyRemembered() {
 function remember(s) {
   const stored = load();
   stored.images ??= {};
-  const { ram, smp, display, scale, gpu, kbd, net, share, shareDir } = s;
-  stored.images[s.image] = { ram, smp, display, scale, gpu, kbd, net, share, shareDir };
+  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir } = s;
+  stored.images[s.image] = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir };
   if (s.net === 'wisp') stored.wisp = { url: s.wisp, token: s.token };
   if (s.net === 'fetch') stored.proxy = s.proxy;
   if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
@@ -218,6 +225,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     scale: $('scale').value,
     gpu: $('gpu').value,
     kbd: $('kbd').value,
+    desktop: $('desktop').value,
     net: $('net').value,
     wisp: $('wisp').value.trim(),
     token: $('token').value.trim(),
@@ -229,21 +237,26 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     shareDir: $('share-dir').value.trim(),
   });
 
-  // The image's own RAM size, for "the image's default" (its vm.json).
-  const ramDefault = async (image) => {
+  // The image's own RAM size, for "the image's default", and its display (its vm.json): null if
+  // it isn't there.
+  const imageSpec = async (image) => {
     if (!imageDefaults.has(image)) {
       const dir = image || 'image/';
       const json = dir.endsWith('.json') ? dir : `${dir.replace(/\/?$/, '/')}vm.json`;
-      imageDefaults.set(image, fetch(new URL(json, location.href)).then((r) => (r.ok ? r.json() : null)).then((j) => j && defaultRam(j.ram ?? 256)).catch(() => null));
+      imageDefaults.set(image, fetch(new URL(json, location.href)).then((r) => (r.ok ? r.json() : null))
+        .then((j) => j && { ram: defaultRam(j.ram ?? 256), display: typeof j.display === 'string' ? j.display : null }).catch(() => null));
     }
     return imageDefaults.get(image);
   };
+  const ramDefault = async (image) => (await imageSpec(image))?.ram ?? null;
 
   const update = () => {
     const s = read();
     dialog.querySelector('#settings-image-url').hidden = $('image').value !== 'other';
-    $('gpu').disabled = !s.display;
-    $('kbd').disabled = !s.display;
+    const on = !!s.display && s.display !== '0';
+    $('gpu').disabled = !on;
+    $('kbd').disabled = !on;
+    $('desktop').disabled = !on;
     dialog.querySelector('#settings-scale').hidden = s.display !== 'auto';
     for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs']]) {
       dialog.querySelector(`#settings-${name}`).hidden = !on;
@@ -262,9 +275,23 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     note.textContent = hints.join('; ');
   };
 
-  // The image's RAM choices: its default first.
-  const ramChoices = async (image, value) => {
-    const def = await ramDefault(image);
+  // The display's choices: an image with a display of its own has it on by default (in the URL),
+  // and its Off is 0.
+  const displayChoices = (own, value) => {
+    const items = [[own ? '0' : '', 'Off: the terminal only'], ['1', 'On, 1024x768'], ['auto', 'On, the size of the page']];
+    if (own && !['1', 'auto'].includes(own)) items.push([own, `On, ${own}`]);
+    if (value === '' && own) value = own;
+    else if (value === '0' && !own) value = '';
+    if (value && !items.some(([v]) => v === value)) items.push([value, `On, ${value}`]);
+    fill($('display'), items);
+    $('display').value = value;
+  };
+
+  // The image's RAM choices: its default first; and its display's.
+  const ramChoices = async (image, value, display = $('display').value) => {
+    const spec = await imageSpec(image);
+    displayChoices(spec?.display ?? null, display);
+    const def = spec?.ram ?? null;
     const items = [['', `The image's default${def ? ` (${def} MiB)` : ''}`]];
     for (const r of RAM_CHOICES) items.push([String(r), `${r} MiB${phone() && r > PHONE_RAM ? ' (may not fit on a phone)' : ''}`]);
     if (value && !RAM_CHOICES.includes(Number(value))) items.push([value, `${value} MiB`]);
@@ -281,16 +308,14 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);
     fill($('smp'), smpItems);
     $('smp').value = s.smp;
-    const displayItems = [['', 'Off: the terminal only'], ['1', 'On, 1024x768'], ['auto', 'On, the size of the page']];
-    if (s.display && !['1', 'auto'].includes(s.display)) displayItems.push([s.display, `On, ${s.display}`]);
-    fill($('display'), displayItems);
-    $('display').value = s.display;
+    displayChoices(null, s.display);
     $('scale').value = ['1', '2', '3', '4'].includes(s.scale) ? s.scale : '';
     $('gpu').value = ['2d', 'virgl', 'venus', 'virgl,venus'].includes(s.gpu) ? s.gpu : s.gpu === 'venus,virgl' ? 'virgl,venus' : '2d';
     const kbdItems = [['', 'Automatic (this computer\'s, else US)'], ...Object.entries(LAYOUT_NAMES).map(([k, name]) => [k, `${name} (${k})`])];
     if (s.kbd && !LAYOUT_NAMES[s.kbd]) kbdItems.push([s.kbd, s.kbd]);
     fill($('kbd'), kbdItems);
     $('kbd').value = s.kbd;
+    $('desktop').value = s.desktop === '0' ? '0' : '';
     $('net').value = s.net;
     $('wisp').value = s.wisp;
     $('token').value = s.token;
@@ -300,7 +325,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     $('authkey').value = s.authkey || sessionStorage.getItem(AUTHKEY_SESSION) || '';
     $('share').value = s.share;
     $('share-dir').value = s.shareDir;
-    ramChoices(s.image, s.ram);
+    ramChoices(s.image, s.ram, s.display);
   };
 
   // Empty fields of the network from what's remembered.
@@ -332,7 +357,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const image = read().image;
     const mine = load().images?.[image];
     if (mine) show(withRemembered({ ...read(), ...mine, image }));
-    else ramChoices(image, '');
+    else ramChoices(image, '', '');
   });
   form.elements.copy.onclick = async () => {
     out.select();

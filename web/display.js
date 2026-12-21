@@ -4,7 +4,9 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>]
+//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>][&desktop=0|1]
+// or, without #display=, from the image (its vm.json's "display", `wasm-vm image --display`: the
+// desktop demo's is 1); #display=0 is none even then.
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
 //   display area, and again whenever the window is resized (the guest's driver picks it up). auto
 //   counts in the screen's own pixels: a guest pixel is `scale` of them (default: the page's
@@ -32,7 +34,12 @@
 //   default: the page's keyboard's, where Chrome tells it (main.js), else us. Keys go to the guest
 //   as the physical keys they are (KeyboardEvent.code), and the guest's console and Weston map them
 //   with this layout (the kernel command line's wasmvm.kbd=), so its characters are the layout's.
-// Without #display= the guest has no display and no input devices, and nothing changes.
+// - desktop: whether an image with a desktop starts it at boot (main.js puts wasmvm.desktop= on
+//   the kernel command line: the desktop demo's /etc/init.d/desktop reads it). 1 (the default):
+//   Weston with a weston-terminal comes up by itself, with Weston's GL renderer when gpu=virgl
+//   gives OpenGL; 0: not (the console as before: weston.sh starts it by hand).
+// Without #display= (and no display from the image) the guest has no display and no input
+// devices, and nothing changes.
 //
 // On the animation frame after the engine changed what it shares in the memory (gpu.zig Display:
 // its serial goes up, and the engine wakes whoever waits on it), the Screen takes the damaged
@@ -181,10 +188,12 @@ export function serialChanged(i32, serial) {
 
 // The page's display from its URL fragment, or null without #display=. `auto` takes its size from
 // the page later (Display.fitMode).
-export function displayOptions(hash) {
+export function displayOptions(hash, imageDefault = null) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
-  const display = params.get('display');
-  if (display === null) return null;
+  const display = params.get('display') ?? imageDefault;
+  if (display === null || display === '0') return null;
+  const desktop = params.get('desktop') ?? '1';
+  if (desktop !== '0' && desktop !== '1') throw new Error(`desktop= must be 0 or 1, not ${desktop}`);
   const render = params.get('render') ?? 'webgl';
   if (!RENDERS.includes(render)) throw new Error(`render= must be ${RENDERS.join(', ')}, not ${render}`);
   let gpu = params.get('gpu') ?? '2d';
@@ -197,15 +206,15 @@ export function displayOptions(hash) {
   if (scale !== null && !(Number.isInteger(scale) && scale >= 1 && scale <= MAX_SCALE)) {
     throw new Error(`scale= must be 1 to ${MAX_SCALE} (screen pixels a guest pixel), not ${scaleText}`);
   }
-  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, scale, render, gpu, kbd };
-  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, scale, render, gpu, kbd };
+  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, scale, render, gpu, kbd, desktop };
+  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, scale, render, gpu, kbd, desktop };
   const m = /^(\d+)x(\d+)$/.exec(display);
   const width = Number(m?.[1]);
   const height = Number(m?.[2]);
   if (!m || !validMode(width, height)) {
-    throw new Error(`#display= must be 1, auto or <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}), not ${display}`);
+    throw new Error(`#display= must be 1, auto, <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}) or 0, not ${display}`);
   }
-  return { width, height, auto: false, scale, render, gpu, kbd };
+  return { width, height, auto: false, scale, render, gpu, kbd, desktop };
 }
 
 // What gpu= asks for: OpenGL (virgl), Vulkan (venus).

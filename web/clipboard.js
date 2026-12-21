@@ -14,8 +14,9 @@
 //   keyboard. The Clipboard panel: a text field to paste into (or "Paste from this device"), then
 //   "Paste in guest" (the same) or "Set guest clipboard" (the selection only).
 //
-// The button shows once the guest's module said it's there (Weston started: weston.sh), so a
-// terminal-only machine never shows it.
+// The button shows once the guest's module said it's there (Weston started: the desktop service
+// at boot, or weston.sh), so a terminal-only machine never shows it; `onReady()` runs then (main.js:
+// the desktop is up).
 //
 // window.vmClipboard for the tests: .ready, .guest (the last text from the guest), .copied (it's
 // on this device's clipboard), .send(text, paste), .acks (selections the guest set).
@@ -31,9 +32,9 @@ const fromBase64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 export class GuestClipboard {
   // `button`: the bar's Clipboard button; `dialog`: its panel; `display()`: the display, if any;
-  // `status(text)`: the status line.
-  constructor({ button, dialog, display, status }) {
-    Object.assign(this, { button, dialog, display, status });
+  // `status(text)`: the status line; `onReady()`: the guest's module said it's there (once a boot).
+  constructor({ button, dialog, display, status, onReady = () => {} }) {
+    Object.assign(this, { button, dialog, display, status, onReady });
     this.encoder = new TextEncoder();
     this.decoder = new TextDecoder();
     this.port = null;
@@ -114,8 +115,10 @@ export class GuestClipboard {
 
   message(line) {
     if (line === 'R') {
+      const first = !this.isReady;
       this.isReady = true;
       this.button.hidden = false;
+      if (first) this.onReady();
     } else if (line === 'A') {
       this.acks++;
       if (this.pasteOnAck > 0) {

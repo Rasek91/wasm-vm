@@ -36,7 +36,7 @@ pub const usage =
     \\usage: wasm-vm image --rootfs <dir|disk image> --kernel <file> --out <dir>
     \\                     [--modules <dir> | --initrd <file>] [--load <module,...>]
     \\                     [--append <cmdline>] [--size <MiB> | --free <MiB>] [--ram <MiB>]
-    \\                     [--chunk-size <KiB>] [--raw <file>]
+    \\                     [--display 1|auto|<width>x<height>] [--chunk-size <KiB>] [--raw <file>]
     \\       wasm-vm image --disk <raw or qcow2 image> --out <dir> [--append <args>]
     \\                     [--cidata <dir>] [--ram <MiB>] [--chunk-size <KiB>] [--raw <file>]
     \\       wasm-vm image --oci <ref> | --oci-layout <dir> | --docker-archive <file.tar>
@@ -55,6 +55,8 @@ pub const usage =
     \\  --size        the filesystem's size (default: what the files need plus --free)
     \\  --free        free space on the filesystem (default: 256)
     \\  --ram         guest RAM (default: 512, or 1024 with --disk)
+    \\  --display     the page's display by default for this image (vm.json's "display", as
+    \\                #display= has it; #display=0 turns it off): for an image with a desktop
     \\  --chunk-size  chunk size (default: 128)
     \\  --raw         also write the disk as a raw (sparse) file, for e2fsck
     \\ Full disks (the page's direct loader boots the kernel its boot config names):
@@ -97,6 +99,8 @@ pub const Options = struct {
     free_mib: u64 = 256,
     /// Default: 512, or 1024 with --disk (a distribution with systemd).
     ram_mib: ?u32 = null,
+    /// The page's #display= by default (vm.json "display"): 1, auto or <width>x<height>.
+    display: ?[]const u8 = null,
     chunk_kib: u32 = 128,
     raw: ?[]const u8 = null,
     oci: ?[]const u8 = null,
@@ -179,6 +183,9 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.free_mib = try number(u64, value, 0);
         } else if (eql(flag, "--ram")) {
             o.ram_mib = try number(u32, value, 16);
+        } else if (eql(flag, "--display")) {
+            if (!validDisplay(value)) return error.InvalidArgs;
+            o.display = value;
         } else if (eql(flag, "--chunk-size")) {
             o.chunk_kib = try number(u32, value, 4);
             if (!std.math.isPowerOfTwo(o.chunk_kib) or o.chunk_kib > 16 << 10) return error.InvalidArgs;
@@ -212,6 +219,7 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
         @intFromBool(o.oci_layout != null) + @intFromBool(o.docker_archive != null) + @intFromBool(o.disk != null);
     if (sources != 1 or o.out.len == 0) return error.InvalidArgs;
     if (o.disk != null) {
+        if (o.display != null) return error.InvalidArgs;
         // The kernel, initrd and command line come from the disk.
         if (o.kernel.len > 0 or o.modules != null or o.initrd != null or o.size_mib != null) return error.InvalidArgs;
         // Under emulation udev is slow: systemd's default 45 s for a device (the disk's
@@ -224,6 +232,15 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     if (!o.isOci() and (o.tag != null or o.shell or o.entrypoint != null or o.cmd != null)) return error.InvalidArgs;
     if (o.shell and o.entrypoint != null) return error.InvalidArgs;
     return o;
+}
+
+/// A display mode as the page's #display= takes it: 1, auto or <width>x<height> (digits).
+fn validDisplay(text: []const u8) bool {
+    if (std.mem.eql(u8, text, "1") or std.mem.eql(u8, text, "auto")) return true;
+    const x = std.mem.findScalar(u8, text, 'x') orelse return false;
+    _ = number(u16, text[0..x], 1) catch return false;
+    _ = number(u16, text[x + 1 ..], 1) catch return false;
+    return true;
 }
 
 fn number(comptime T: type, text: []const u8, min: T) error{InvalidArgs}!T {
@@ -342,7 +359,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     // them, and then its Content-Length isn't their size).
     try w.print("{{\"version\":1,\"kernel\":\"kernel\",\"kernel_size\":{d},", .{kernel.len});
     if (initrd) |bytes| try w.print("\"initrd\":\"initrd\",\"initrd_size\":{d},", .{bytes.len});
-    try w.print("\"append\":{f},\"ram\":{d},\"disk\":", .{ std.json.fmt(o.append, .{}), o.ram_mib orelse 512 });
+    try w.print("\"append\":{f},\"ram\":{d},", .{ std.json.fmt(o.append, .{}), o.ram_mib orelse 512 });
+    if (o.display) |mode| try w.print("\"display\":{f},", .{std.json.fmt(mode, .{})});
+    try w.writeAll("\"disk\":");
     try index.writeJson(w);
     try w.writeAll("}\n");
     try out.writeFile(io, .{ .sub_path = "vm.json", .data = json.written() });
@@ -566,6 +585,14 @@ test parseArgs {
     try std.testing.expectEqual(300, o.size_mib.?);
     try std.testing.expectEqual(64, o.chunk_kib);
     try std.testing.expectEqual(null, o.ram_mib);
+    try std.testing.expectEqual(null, o.display);
+    const d = try parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--display", "1280x800" });
+    try std.testing.expectEqualStrings("1280x800", d.display.?);
+    try std.testing.expectEqualStrings("auto", (try parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--display", "auto" })).display.?);
+    for ([_][:0]const u8{ "0", "x", "1280x", "on", "1280x800x2" }) |bad| {
+        try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--display", bad }));
+    }
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--disk", "d", "--out", "o", "--display", "1" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--chunk-size", "96" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--modules", "m", "--initrd", "i" }));
 }
@@ -591,7 +618,7 @@ test run {
     defer gpa.free(kernel);
     const out = try path(base, "out");
     defer gpa.free(out);
-    const o = try parseArgs(&.{ "--rootfs", root, "--kernel", kernel, "--out", out, "--free", "4", "--ram", "256" });
+    const o = try parseArgs(&.{ "--rootfs", root, "--kernel", kernel, "--out", out, "--free", "4", "--ram", "256", "--display", "1" });
     var log_buffer: [1024]u8 = undefined;
     var log: Io.Writer = .fixed(&log_buffer);
     try run(gpa, io, o, &log);
@@ -604,11 +631,13 @@ test run {
         kernel_size: u64,
         append: []const u8,
         ram: u32,
+        display: []const u8,
         disk: struct { size: u64, chunk_size: u32, compression: []const u8, chunks: []const ?[]const u8 },
     }, gpa, json, .{});
     defer parsed.deinit();
     const v = parsed.value;
     try std.testing.expectEqual(256, v.ram);
+    try std.testing.expectEqualStrings("1", v.display);
     try std.testing.expectEqual("kernel".len, v.kernel_size);
     try std.testing.expectEqualStrings("console=ttyAMA0 root=/dev/vda rootfstype=ext4 rw", v.append);
     try std.testing.expectEqual(v.disk.size, v.disk.chunks.len * v.disk.chunk_size);
