@@ -66,7 +66,7 @@ export function takeAuth() {
   return colon >= 0 ? { user: value.slice(0, colon), secret: value.slice(colon + 1) } : { user: value, secret: null };
 }
 
-// Asks for the user name and token for `name`'s registry (index.html's form): { user, secret },
+// Asks for the user name and token for `name`'s registry (console.html's form): { user, secret },
 // or null if cancelled.
 export function askAuth(name, user = '') {
   const form = document.getElementById('auth');

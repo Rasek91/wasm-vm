@@ -56,7 +56,8 @@
 //!       [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
 //!   --image    an image for `wasm-vm serve --image` (default: none, the page boots the root's image/)
-//!   --url      the page at this URL instead (e.g. a plain static server): no `wasm-vm serve`
+//!   --url      the page at this URL instead (e.g. a plain static server): no `wasm-vm serve`;
+//!              the site's directory (or its index.html, the start page) is its console.html
 //!   --oci      boot this OCI image (`#oci=<ref>`, e.g. the site's own static registry) instead,
 //!              with no network: `uname -a` and /etc/os-release are checked (no other scenario)
 //!   --only     the scenarios to run, comma-separated (default: all of them)
@@ -190,7 +191,8 @@ const Run = struct {
     /// The guest's output so far, and the page's last status line.
     output: std.ArrayList(u8) = .empty,
     status: std.ArrayList(u8) = .empty,
-    /// The page (without ?), the Wisp server's port and token, the shared directory's name.
+    /// The page (the console, console.html; without ?), the Wisp server's port and token, the
+    /// shared directory's name.
     page_url: []const u8 = "",
     wisp_port: u16 = 0,
     token: []const u8 = "",
@@ -272,6 +274,32 @@ fn watch(run: *Run) void {
     std.process.exit(1);
 }
 
+/// The console of the site at `url`: a directory's (its path ends in `/`) or index.html's (the start
+/// page, which sends a URL with options there too) is its console.html; any other page is itself.
+fn consoleUrl(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
+    const end = std.mem.findAny(u8, url, "?#") orelse url.len;
+    const path = url[0..end];
+    const scheme = (std.mem.find(u8, path, "://") orelse return url) + 3;
+    if (std.mem.findScalarPos(u8, path, scheme, '/') == null) return std.fmt.allocPrint(arena, "{s}/console.html{s}", .{ path, url[end..] });
+    if (std.mem.endsWith(u8, path, "/")) return std.fmt.allocPrint(arena, "{s}console.html{s}", .{ path, url[end..] });
+    if (std.mem.endsWith(u8, path, "/index.html")) return std.fmt.allocPrint(arena, "{s}console.html{s}", .{ path[0 .. path.len - "index.html".len], url[end..] });
+    return url;
+}
+
+test consoleUrl {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "http://127.0.0.1:8940/", "http://127.0.0.1:8940/console.html" },
+        .{ "http://127.0.0.1:8940", "http://127.0.0.1:8940/console.html" },
+        .{ "http://127.0.0.1:8940/?image=desktop/", "http://127.0.0.1:8940/console.html?image=desktop/" },
+        .{ "https://x.github.io/wasm-vm/index.html#wisp=ws://a/", "https://x.github.io/wasm-vm/console.html#wisp=ws://a/" },
+        .{ "http://h/console.html?image=/image/", "http://h/console.html?image=/image/" },
+        .{ "http://h/other.html", "http://h/other.html" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try consoleUrl(arena, case[0]));
+}
+
 /// A fresh random name: `<prefix>` and 16 hex digits.
 fn randomName(run: *Run, arena: std.mem.Allocator, prefix: []const u8) ![]const u8 {
     var bytes: [8]u8 = undefined;
@@ -295,7 +323,7 @@ fn e2e(run: *Run) !void {
     run.share_dir = try randomName(run, arena, "e2e-");
 
     if (run.options.url) |url| {
-        run.page_url = url;
+        run.page_url = try consoleUrl(arena, url);
     } else {
         const port = if (run.options.serve_port != 0) run.options.serve_port else try freePort(io);
         const port_text = try std.fmt.allocPrint(arena, "{d}", .{port});
@@ -304,7 +332,7 @@ fn e2e(run: *Run) !void {
         if (run.options.image) |image| try argv.appendSlice(arena, &.{ "--image", image });
         run.serve = try spawnLogged(run, argv.items, "serve.log");
         try waitListening(run, port, "wasm-vm serve");
-        run.page_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}", .{ port, if (run.options.image != null) "?image=/image/" else "" });
+        run.page_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/console.html{s}", .{ port, if (run.options.image != null) "?image=/image/" else "" });
         run.log("wasm-vm serve: {s} on port {d}{s}{s}", .{ run.options.root, port, if (run.options.image != null) ", image " else "", run.options.image orelse "" });
     }
     // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init

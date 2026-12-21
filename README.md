@@ -17,7 +17,7 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
 ```
 - `zig-out/bin/wasm-vm`: the command line tool, a static Linux binary (x86_64; another with e.g.
   `-Dtarget=aarch64-linux-musl`). `zig build cli` builds only this.
-- `zig-out/web/`: the page (`index.html`, its scripts, `vendor/`, the service worker `sw.js`),
+- `zig-out/web/`: the page (`index.html`, the start page; `console.html`, the console; their scripts and styles, `vendor/`, the service worker `sw.js`),
   `fetchnet.wasm` (the fetch network's end in the page, below), `ocipull.wasm` (the page's OCI
   pull, below) and the two engine builds:
   `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
@@ -150,14 +150,51 @@ deletes them once that is turned on. (Deploy, below.)
 
 ## Usage
 ### The demo
-The site (`build/site.sh`, or GitHub Pages once deployed, see Deploy) boots the demo when its URL
-names nothing else: Alpine Linux v3.24 (busybox, OpenRC, bash, curl, ssh) with root logged in on
-the console.
+The site (`build/site.sh`, or GitHub Pages once deployed, see Deploy) opens with its start page
+(`index.html`): every setting of the machine before it starts, then "Start" opens its console
+(`console.html`), which boots the demo when its URL names nothing else: Alpine Linux v3.24 (busybox,
+OpenRC, bash, curl, ssh) with root logged in on the console.
 ```sh
 build/site.sh && zig-out/bin/wasm-vm serve --root zig-out/site          # http://localhost:8080/
 openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
 # http://localhost:8080/#wisp=ws://127.0.0.1:8081/&token=<the token>    with a network
 ```
+The start page has presets (the terminal, the desktop, the desktop with OpenGL, a build box:
+engine64, 4 CPUs and 2 GiB running while hidden, check mode), each to start at once or to change
+first, and the settings in groups: the machine (the image: the demo, the desktop demo or another
+image's URL; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display
+(off or on, its size, its 3D, the keyboard layout, the desktop at boot), the network (none, the
+web only, a Wisp server's URL and token, Tailscale with an auth key or its login, exit node and host
+name), storage (the shared folder, Reset disk), how it starts (as usual, which is the prebuilt boot
+snapshot where it applies, the page says whether; boot fresh; resume one of the image's snapshots
+in this browser, listed with their engine, vCPUs, RAM and devices, to resume or delete) and the
+advanced ones (running in the background, the boot's prefetch, the clock's catch-up, check mode).
+It shows the console's URL for them, to copy, bookmark or share, and what the choice means (a
+fast start or not, and why; a phone's RAM; a browser without WebGPU). The settings are remembered
+per image in the browser; the machine started last is offered again at the top ("Start it again",
+the URL without one-shot options and secrets). The page's URL with any option (`/?image=desktop/`,
+`/#wisp=...`, old links and bookmarks) goes straight to the console with them, so links keep
+working; the console's brand and its Settings' "Start page" go back to the start page with the
+console's settings. A Wisp token stays in the URL's fragment (`#`, never sent to a server) and the
+browser's storage; a Tailscale auth key stays in the tab (sessionStorage), never in the URL.
+
+The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
+header has the machine's power state (starting, running, stopping, rebooting, off) and its power
+controls: "Power off" and "Reboot" ask the guest (the page runs `poweroff` or `reboot` in a shell
+of its own on a terminal port nobody opened, else on the console at a prompt, and the guest shuts
+down cleanly), "Reset" restarts the machine at once and "Force off" turns it off at once (both as a
+PSCI reset or power off would: the disks keep what was written, nothing is lost but what the
+guest hadn't written yet; they ask first), and "Power on" starts it again, all in the same tab.
+The bar at the bottom shows the engine, vCPUs, RAM, MIPS, the disk's downloads, the time since the
+start and the status line; the network's badge is in the header. "Log" opens the event log: the
+boot's milestones, power, snapshots and the network's connects, disconnects and errors (a Wisp
+server's refused token or origin, an unreachable server, Tailscale's refused key, ...), with a
+filter, Copy and Save; an error also shows a notice and a count on the button. The console, the
+screen and the extra terminals are tabs, each closable (its ×, or Delete on the focused tab) and
+opened again from "+" (a closed terminal's shell goes on); with every tab closed the page says so
+and offers them. The other tools (Settings, Fullscreen, Files, Snapshot, Snapshots, Export,
+Import, logs, offline, Storage, Reset disk) are icons in the header (a menu on a phone), and the
+light or dark theme is a button there and on the start page (dark by default, remembered).
 Its disk writes stay in the browser ("Reset disk" starts over). With a network,
 `wget -qO- https://example.com` works in the guest, and so does apk: the image is built as apk
 would install its packages (build/demo-image.sh writes the apk database from the packages
@@ -225,16 +262,19 @@ waiting (a paste, typing ahead), which it would read with the answer; then at th
 In another image busybox's `resize` sets it once. Ctrl+Shift+C copies the terminal's selection
 and Ctrl+Shift+V pastes, as in other terminals (Ctrl-C is still the guest's ^C).
 
-More terminals: "+ Terminal" in the tab strip above the terminal opens another one, a shell on the
-guest's `hvc0` (then `hvc1`), and the tabs switch between them and the console. They are the ports
+More terminals: "+" in the tab strip above the terminal, then "New terminal", opens another one, a
+shell on the guest's `hvc0` (then `hvc1`), and the tabs switch between them, the console and the
+screen (a display's; split: the screen above a terminal, the split button turns that off). Each
+tab closes and opens again (from "+"); the arrow keys move between focused tabs. They are the ports
 of a virtio-console device the page gives every Linux guest (not in check mode); the demos run a
 getty on each that logs root in when the page opens the terminal (`/usr/local/sbin/hvc-getty`), so
 a terminal nobody opened costs the guest nothing. The console stays `ttyAMA0` (the PL011, the
 kernel's messages). Output is faster there: the guest hands the device a whole write at a time,
 where the PL011 takes one byte per register write. The extra keys type into the terminal shown.
 
-On a phone (narrow, or short in landscape) the bar is at the top, its status in at most two lines
-(a tap shows all of it) and its buttons in a menu. A touch screen gets a row of the keys phone
+On a phone (narrow, or short in landscape) the header has the power state (a tap: the power
+controls), the event log and a menu with the other buttons, and the status line is under it in at
+most two lines (a tap shows all of it); the event log opens as a sheet from the bottom. A touch screen gets a row of the keys phone
 keyboards lack: Esc, Tab, Ctrl and Alt (for the next key, from the row or the keyboard; tapped
 twice, until tapped again), the arrows, `|`, `~`, `/`, `-` and Paste (the clipboard, or a box to
 paste into). With the keyboard open the page shrinks to what it leaves free, so the prompt stays in
@@ -280,8 +320,9 @@ The machine is hard to lose by mistake:
   changed) shows "Update offline copy": the chunks it shares with the old one are copied, not
   downloaded.
 
-The "Settings" button (in the bar, or under Menu on a phone) sets these options without editing
-the URL: the image (the demo, the desktop demo or another image's URL), RAM, CPUs, the display
+The "Settings" button (in the header, or under Menu on a phone) sets these options without editing
+the URL (the start page has them all, below): the image (the demo, the desktop demo or another
+image's URL), RAM, CPUs, the engine (`?mem=64`), the JIT (`?jit=0`), the display
 (off, 1024x768 or the page's size, with its `&scale=`), its 3D (OpenGL, Vulkan, both) and its
 keyboard layout (`&kbd=`: automatic, or one of the layouts the page knows), the network (none, `#net=fetch`
 with an optional CORS proxy, a Wisp server's URL and token, or Tailscale with an optional auth key,
@@ -1142,7 +1183,8 @@ image, URL options and devices, with the disks' writes (kept in memory too, with
 a fresh memory. The terminal keeps what it showed, the display and the shared directory come back,
 and the network starts over (the guest's connections are gone; the fetch and Tailscale networks
 stay up, a Wisp server gets a new connection). `poweroff` stops the machine, and the "Power on"
-button in the bar starts it again the same way. A page that resumed a snapshot boots on a reboot.
+button in the header starts it again the same way. The header's Reboot and Power off do the same
+from the page (above), Reset and Force off without the guest. A page that resumed a snapshot boots on a reboot.
 In check mode the run still ends at a reboot or a power off, so it replays.
 
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
@@ -1299,7 +1341,10 @@ nothing can interrupt it: IRQs masked, or no timer armed. With IRQs unmasked and
 vCPU sleeps until the timer or another interrupt, without using the host's CPU meanwhile.
 
 ### URL options
-The page runs what its URL says, else the server's `image/` (`serve --image`, or the site's demo),
+These are the console's (`console.html`); the site's own URL with any of them (`/?...`, `/#...`)
+goes to the console with them, the plain one is the start page (which goes to the console at once
+on a `wasm-vm serve --kernel` or `--bare`, which has no image). The console runs what its URL says,
+else the server's `image/` (`serve --image`, or the site's demo),
 else `kernel` (`serve --kernel`), else `bare.elf` (`serve --bare`). Options after `?` are sent to
 the page's server; the ones after `#` (the token among them) stay in the browser.
 

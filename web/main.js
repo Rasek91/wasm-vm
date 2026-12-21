@@ -1,5 +1,13 @@
 // The page: xterm.js on the main thread, the engine in one Worker per vCPU on a shared
-// WebAssembly.Memory.
+// WebAssembly.Memory. It is the console (console.html); the site's index.html is the start page
+// (landing.js), which sends a URL with any option here at once, so old links keep working.
+//
+// The console (console.html, console.css; ui.js, terms.js): the header has the power state and
+// controls (Power on, Power off and Reboot through the guest, Reset and Force off at once:
+// window.vmPower, window.vmPowerControls, a vm-power event), the network's badge and the tools; the
+// console, the screen and the extra terminals are closable tabs (window.vmTerminals); the event
+// log (log.js's entries) is a panel (window.vmEventLog); the bottom bar has the machine's figures
+// and the status line; a light or dark theme.
 //
 // URL options:
 //   ?kernel=<url>    an arm64 Linux kernel to boot: Image, Image.gz or EFI zboot (vmlinuz); the
@@ -203,8 +211,9 @@
 // resumed the prebuilt snapshot, and "Boot fresh" (?fresh=1) boots instead (`window.vmPrebuilt`
 // says what became of it).
 //
-// Settings (settings.js): the "Settings" button's panel sets the image, RAM, vCPUs, display, GPU,
-// keyboard layout, network and shared directory by going to the URL with those options (shown, to bookmark or share).
+// Settings (settings.js): the "Settings" button's panel sets the image, RAM, vCPUs, engine, JIT,
+// display, GPU, keyboard layout, network and shared directory by going to the URL with those
+// options (shown, to bookmark or share); its "Start page" link has all of them (landing.js).
 // It remembers them per image: a visit without these options gets the last ones applied.
 //
 // Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
@@ -256,6 +265,7 @@ import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, settingsPanel } from './settings.js';
+import { dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -307,7 +317,7 @@ const statusLine = document.getElementById('status');
 // size (CSI 8 ; rows ; cols t), which is how the demo's shell learns it (below).
 // On a phone (a screen under 600 CSS px on its short side) a smaller font: about 46 columns in portrait.
 const phone = Math.min(window.screen.width, window.screen.height) < 600;
-const termOptions = { windowOptions: { getWinSizeChars: true }, ...(phone ? { fontSize: 13 } : {}) };
+const termOptions = { windowOptions: { getWinSizeChars: true }, theme: terminalTheme(), ...(phone ? { fontSize: 13 } : {}) };
 const term = new Terminal({ convertEol: true, ...termOptions });
 const termBox = document.getElementById('terminal');
 term.open(termBox);
@@ -373,7 +383,7 @@ if (viewport) {
   viewport.addEventListener('scroll', followViewport);
 }
 
-// Phones: the bar's buttons in a menu (index.html), the status in full on a tap.
+// Phones and narrow windows: the bar's buttons in a menu (console.html), the status in full on a tap.
 const bar = document.getElementById('bar');
 const menu = document.getElementById('menu');
 const openMenu = (open) => {
@@ -389,7 +399,91 @@ document.addEventListener('click', (e) => !bar.contains(e.target) && openMenu(fa
 statusLine.onclick = () => statusLine.classList.toggle('full');
 new ResizeObserver(() => document.documentElement.style.setProperty('--bar-h', `${bar.offsetHeight}px`)).observe(bar);
 
-// The badge that stays (index.html): this tab's disk writes are kept in memory only, gone with the
+// The power state in the header (console.html), and which power controls it offers: starting (the
+// machine boots or resumes), on, stopping and rebooting (the guest was asked, or a hard reset is
+// under way), off (the guest powered off, or Force off: Power on starts it again), failed (an
+// error stopped it) and ended (check mode's run, a bare program: done). window.vmPower is the
+// state ({ state, at }), and window gets a `vm-power` event at each change. The controls are wired
+// in main (they need the machine); a narrow window has them in a menu under the state.
+const POWER_TEXT = { starting: 'Starting', on: 'Running', stopping: 'Powering off', rebooting: 'Rebooting', off: 'Powered off',
+  failed: 'Stopped: error', ended: 'Stopped' };
+const powerBox = document.getElementById('power');
+const powerButton = document.getElementById('power-button');
+let powerState = null;
+function setPower(state) {
+  if (state === powerState) return;
+  powerState = state;
+  document.body.dataset.power = state;
+  document.getElementById('power-state').textContent = POWER_TEXT[state];
+  powerButton.classList.toggle('busy', ['starting', 'stopping', 'rebooting'].includes(state));
+  const running = ['starting', 'on', 'stopping', 'rebooting'].includes(state);
+  document.getElementById('power-on').hidden = running;
+  document.getElementById('power-on').title = running || state === 'off' ? 'The guest powered off: start the machine again (the disks keep their writes)' :
+    'The machine stopped: start it again (the page loads again)';
+  for (const id of ['power-off', 'power-reboot', 'power-reset', 'power-force']) document.getElementById(id).hidden = !running;
+  document.getElementById('power-off').disabled = state !== 'on';
+  document.getElementById('power-reboot').disabled = state !== 'on';
+  document.getElementById('power-reset').disabled = state === 'starting' && workers.length === 0;
+  document.getElementById('power-force').disabled = state === 'starting' && workers.length === 0;
+  window.vmPower = { state, at: Date.now() };
+  window.dispatchEvent(new CustomEvent('vm-power', { detail: window.vmPower }));
+}
+setPower('starting');
+// (Until main has the machine: a page that failed before loads again.)
+document.getElementById('power-on').onclick = () => leaveFor(null);
+const openPower = (open) => {
+  powerBox.classList.toggle('open', open);
+  powerButton.setAttribute('aria-expanded', String(open));
+};
+powerButton.onclick = (e) => {
+  e.stopPropagation();
+  openPower(!powerBox.classList.contains('open'));
+};
+document.getElementById('power-actions').addEventListener('click', () => openPower(false));
+dismissable(powerBox, [], () => openPower(false));
+
+// The event log (ui.js, from log.js's entries) beside the views, and the panels that close with a
+// click elsewhere.
+eventLog({ panel: document.getElementById('log-panel'), list: document.getElementById('log-list'), empty: document.getElementById('log-empty'),
+  button: document.getElementById('log-button'), copy: document.getElementById('log-copy'), save: document.getElementById('log-save'),
+  close: document.getElementById('log-close'), onToggle: () => requestAnimationFrame(fitTerminal) });
+for (const [panel, button] of [['snapshots', 'snaps'], ['storage', 'storage-button'], ['files', 'files-button']]) {
+  dismissable(document.getElementById(panel), [document.getElementById(button)]);
+}
+
+// The start page (index.html), from the brand or the Settings panel's link: it opens with this
+// machine's settings (the URL, handed over in this tab's sessionStorage, which the start page
+// reads once: a Wisp token in it stays in the tab).
+const SETUP_KEY = 'wasm-vm-setup';
+for (const id of ['home', 'settings-start-page']) {
+  document.getElementById(id).addEventListener('click', () => {
+    try {
+      sessionStorage.setItem(SETUP_KEY, location.href);
+    } catch {}
+  });
+}
+
+// The last machine started in this browser, for the start page's "Start again": this URL without
+// the one-shot options (?resume=, ?import=, ?replay=, ?fresh=, #reset) and the secrets (the Wisp
+// token, a Tailscale auth key, a registry's credentials), which the start page puts back from what
+// it remembers.
+const LAST_KEY = 'wasm-vm-last';
+function rememberLast(summary) {
+  try {
+    const url = new URL(location.href);
+    for (const k of ['resume', 'import', 'replay', 'fresh']) url.searchParams.delete(k);
+    const hash = new URLSearchParams(url.hash.slice(1));
+    for (const k of ['token', 'authkey', 'auth', 'reset']) hash.delete(k);
+    const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',');
+    const q = tidy(url.searchParams);
+    const h = tidy(hash);
+    localStorage.setItem(LAST_KEY, JSON.stringify({ href: `${url.origin}${url.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`, at: Date.now(), summary }));
+  } catch {
+    // (storage off: nothing remembered)
+  }
+}
+
+// The badge that stays (console.html): this tab's disk writes are kept in memory only, gone with the
 // page (another tab of the image has its disks, or ?overlay=0). A tap says why in the status line.
 const badge = document.getElementById('badge');
 function notSaved(why, remedy) {
@@ -466,7 +560,7 @@ async function askPersist() {
 }
 let persisted = askPersist();
 
-// The extra keys (touch screens, index.html): Esc, Tab, arrows and a few characters, typed into the
+// The extra keys (touch screens, console.html): Esc, Tab, arrows and a few characters, typed into the
 // terminal as if from its keyboard (into the display while it has the keyboard: display.js); Ctrl and Alt apply to the next key, from the row or the
 // on-screen keyboard (a second tap keeps them on until a third). Taps on the row leave the focus
 // (and so the on-screen keyboard) where it is.
@@ -507,7 +601,13 @@ const applyModifiers = (text) => {
 // The extra terminals (terms.js): a tab strip above the terminal while the machine has them; the
 // extra keys type into the terminal shown.
 const terms = new Terminals({ main: term, mainBox: termBox, strip: document.getElementById('tabs'), options: termOptions,
-  typed: applyModifiers });
+  typed: applyModifiers, panes: document.getElementById('panes'), area: document.getElementById('display'), empty: document.getElementById('empty') });
+// The theme (ui.js): the terminals' colours follow it.
+onTheme(() => {
+  termOptions.theme = terminalTheme();
+  for (const t of terms.tabs) t.term.options.theme = terminalTheme();
+});
+themeButton(document.getElementById('theme'));
 const activeTerm = () => terms.active();
 // The clipboard shared with the desktop image's Weston (clipboard.js): the Clipboard button, a
 // paste on the display. Its module's first word in a boot is also the sign that the desktop is up:
@@ -676,6 +776,7 @@ function netBadge(summary) {
   badge.onclick = () => {
     status(`net: ${badge.title}`, badge.className === 'error', 10_000);
     statusLine.classList.add('full');
+    window.vmEventLog?.open();
   };
   if (summary.key !== netShown && summary.level === 'error') status(`net: ${summary.text}`, true, 10_000);
   netShown = summary.key;
@@ -737,6 +838,7 @@ function finish(result) {
   wisp?.stop();
   wisp = null;
   window.vmResult = { done: true, output, ...result };
+  setPower(result.error ? 'failed' : 'ended');
 }
 
 // Stops that end a run the way the guest meant to (self_loop: a `b .` that nothing can interrupt,
@@ -1013,7 +1115,13 @@ async function main() {
     return `${location.pathname}?${search}${location.hash}`;
   };
   const importAndResume = (blob, name) =>
-    importFile(blob, name).then((m) => leaveFor(resumeHere(m.id)), (e) => status(`import: ${e.message}`, true));
+    importFile(blob, name).then((m) => {
+      logEvent('snapshot', 'info', `imported snapshot ${m.id} from ${name}: resuming it`);
+      leaveFor(resumeHere(m.id));
+    }, (e) => {
+      status(`import: ${e.message}`, true);
+      logEvent('snapshot', 'error', `import ${name}: ${e.message}`);
+    });
   // Files dropped on the page go into the shared directory (sharefiles.js), but for one snapshot
   // export (.snapshot), imported, or one input log, replayed; without a shared directory one file
   // is either.
@@ -1115,6 +1223,8 @@ async function main() {
   // whose runs stay as they were.)
   const screen = displayOptions(location.hash, oci || check ? null : spec?.display ?? null);
   const displayArea = document.getElementById('display');
+  // (Its tab, above the terminal: before an auto display measures its area.)
+  if (screen) terms.setScreen(true);
   if (screen?.auto) Object.assign(screen, Display.fitMode(displayArea, screen));
   const gpuWarnings = [];
   const kinds = gpuKinds(screen?.gpu ?? '2d');
@@ -1461,14 +1571,17 @@ async function main() {
         try {
           const d = await download(m.id, handle);
           status(`exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB in ${Math.round(d.ms)} ms`);
+          logEvent('snapshot', 'info', `exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB`);
         } catch (e) {
           status(`exporting snapshot ${m.id}: ${e.message}`, true);
+          logEvent('snapshot', 'error', `exporting snapshot ${m.id}: ${e.message}`);
         }
       };
       const del = document.createElement('button');
       del.textContent = 'Delete';
       del.onclick = async () => {
-        await removeSnapshot(m.id).catch((e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
+        await removeSnapshot(m.id).then(() => logEvent('snapshot', 'info', `deleted snapshot ${m.id}`),
+          (e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
         showSnapshots();
       };
       row.insertCell().append(go, ' ', out, ' ', del);
@@ -1502,9 +1615,12 @@ async function main() {
     try {
       const m = await takeSnapshot();
       status(`snapshot ${m.id}: ${mb(m.bytes)} MB (${mb(m.rawBytes)} MB uncompressed) in ${Math.round(m.ms)} ms`);
+      logEvent('snapshot', 'info', `snapshot ${m.id} taken: ${mb(m.bytes)} MB in ${Math.round(m.ms)} ms (the machine paused ${Math.round(m.pausedMs)} ms)`);
+      toast('ok', 'Snapshot taken', `${m.id}, ${mb(m.bytes)} MB: Snapshots lists it, to resume or export`);
       if (!panel.hidden) showSnapshots();
     } catch (e) {
       status(`snapshot: ${e.message}`, true);
+      logEvent('snapshot', 'error', `snapshot: ${e.message}`);
     }
   };
   // The disks' writes made durable when the page goes away or out of sight.
@@ -1540,6 +1656,7 @@ async function main() {
       }
       autoSnapshot = m.id;
       sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: m.id, href: location.href }));
+      logEvent('snapshot', 'info', `hidden: automatic snapshot ${m.id}, resumed if the browser discards the tab`);
       console.info(`hidden: automatic snapshot ${m.id} (${mb(m.bytes)} MB in ${Math.round(m.ms)} ms), resumed if the browser discards the tab`);
     } catch (e) {
       console.info(`hidden: no automatic snapshot (${e.message})`);
@@ -1701,6 +1818,8 @@ async function main() {
         if (readies === nCpus) {
           document.getElementById('snap').disabled = false;
           logEvent('boot', 'info', `the machine runs (${nCpus} vCPU${nCpus === 1 ? '' : 's'})`);
+          setPower('on');
+          if (boots === 1) rememberLast(`${build}, ${ramMiB} MiB${network ? `, network ${network.mode}` : ''}${screen ? ', display' : ''}`);
         }
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
@@ -1897,6 +2016,7 @@ async function main() {
     }
     options.kept = kept;
     if (result.reason === 'reset') {
+      setPower('rebooting');
       restart().catch((e) => {
         status(e.message, true);
         finish({ error: e.message });
@@ -1904,18 +2024,118 @@ async function main() {
       return;
     }
     window.vmResult = { done: true, ...result };
+    setPower('off');
+    logEvent('power', 'info', 'the machine is off: Power on starts it again');
     powerOn.hidden = false;
     powerOn.focus();
   };
   powerOn.onclick = () => {
+    // (A machine an error stopped, or check mode's ended run: the page again.)
+    if (powerState === 'failed' || powerState === 'ended') {
+      leaveFor(null);
+      return;
+    }
     powerOn.hidden = true;
     delete window.vmResult;
+    logEvent('power', 'info', 'Power on');
     activeTerm().focus();
     restart().catch((e) => {
       status(e.message, true);
       finish({ error: e.message });
     });
   };
+  // The power controls (console.html's header). Power off and Reboot ask the guest, as a power
+  // button would: the page runs its `poweroff` or `reboot` in a shell of its own on a terminal port
+  // nobody opened (the demos' getty logs root in there, hvc-getty), else on the console if it shows
+  // a shell prompt; the guest then shuts down and powers off (Power on starts it again) or restarts
+  // in this tab. A guest that doesn't within 90 s is said so (Force off and Reset still work).
+  // Reset and Force off are the machine's own: vCPU 0 stops at once (worker.js `halt`) as at a
+  // PSCI SYSTEM_RESET or SYSTEM_OFF, the disks' writes made durable, and the machine starts again,
+  // or is off. Check mode's run ends at any of them (so it replays).
+  const unescaped = (t) => t.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').replace(/\x1b[()][0-9A-Za-z]/g, '');
+  const atPrompt = (t) => /[#$] $/.test(unescaped(t.slice(-400)));
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Runs `command` in the guest; returns where (a terminal's name), or null if there's no shell.
+  const guestCommand = async (command) => {
+    const port = terms.freePort();
+    if (port !== null) {
+      const text = () => terms.texts[port] ?? '';
+      // The demos' shell asks its terminal for its size (CSI 18 t) after the login and before each
+      // command, and waits for the answer, which no xterm.js gives on this port: the page does,
+      // while it waits for the prompt and for 10 s after the command.
+      const received = () => terms.received[port] ?? 0;
+      let answered = -1;
+      const answer = () => {
+        if (text().endsWith('\x1b[18t') && answered !== received()) {
+          answered = received();
+          terms.send(port, '\x1b[8;24;80t');
+        }
+      };
+      const from = received();
+      for (let tries = 0; tries < 8 && workers.length > 0; tries++) {
+        terms.send(port, '\r');
+        for (let t = 0; t < 25; t++) {
+          await wait(100);
+          answer();
+          if (received() === from || !atPrompt(text())) continue;
+          terms.send(port, `\x15${command}\r`);
+          (async () => {
+            for (let i = 0; i < 100 && workers.length > 0; i++) {
+              await wait(100);
+              answer();
+            }
+          })();
+          return `hvc${port}`;
+        }
+      }
+    }
+    if (atPrompt(output) && workers.length > 0) {
+      workers[0].postMessage({ type: 'input', bytes: encoder.encode(`\x15${command}\r`) });
+      return 'the console (ttyAMA0)';
+    }
+    return null;
+  };
+  const askGuest = async (command) => {
+    if (workers.length === 0 || powerState !== 'on') return;
+    const name = command === 'poweroff' ? 'Power off' : 'Reboot';
+    const pending = command === 'poweroff' ? 'stopping' : 'rebooting';
+    setPower(pending);
+    logEvent('power', 'info', `${name}: asking the guest to ${command === 'poweroff' ? 'shut down and power off' : 'restart'}`);
+    const boot = boots;
+    const where = await guestCommand(command);
+    if (boots !== boot || powerState !== pending) return;
+    if (!where) {
+      setPower('on');
+      const why = `${name}: the page has no shell in the guest to run ${command} in (no free terminal, and the console shows no prompt): ` +
+        `run ${command} in the guest, or use ${command === 'poweroff' ? 'Force off' : 'Reset'}`;
+      logEvent('power', 'warn', why);
+      status(why, true, 10_000);
+      toast('warn', name, why);
+      return;
+    }
+    logEvent('power', 'info', `${name}: ${command} runs in the guest, on ${where}`);
+    status(`${name}: ${command} runs in the guest (on ${where})`, false, 5000);
+    setTimeout(() => {
+      if (boots !== boot || powerState !== pending) return;
+      setPower('on');
+      const why = `${name}: the guest didn't ${command === 'poweroff' ? 'power off' : 'restart'} within 90 s: ${command === 'poweroff' ? 'Force off' : 'Reset'} does it at once`;
+      logEvent('power', 'warn', why);
+      toast('warn', name, why);
+    }, 90_000);
+  };
+  const halt = (reason) => {
+    if (workers.length === 0 || finishing) return;
+    const what = reason === 'reset' ? 'Reset: a hard reset' : 'Force off: off at once';
+    if (!confirm(`${what}? The guest doesn't shut down first: what it hasn't written to its disk is lost (the disks keep what was written).`)) return;
+    logEvent('power', 'warn', `${what}, from the console`);
+    setPower(reason === 'reset' ? 'rebooting' : 'stopping');
+    workers[0].postMessage({ type: 'halt', reason });
+  };
+  document.getElementById('power-off').onclick = () => askGuest('poweroff');
+  document.getElementById('power-reboot').onclick = () => askGuest('reboot');
+  document.getElementById('power-reset').onclick = () => halt('reset');
+  document.getElementById('power-force').onclick = () => halt('poweroff');
+  window.vmPowerControls = { poweroff: () => askGuest('poweroff'), reboot: () => askGuest('reboot'), reset: () => halt('reset'), forceOff: () => halt('poweroff') };
   // The machine again from boot: the same image, options and devices, the disks with their writes;
   // a new memory (the old one goes once nothing holds it: a few tries, for a browser that frees it
   // late), the guest's clock and RTC from now, never a snapshot.
@@ -1943,12 +2163,27 @@ async function main() {
     finishing = false;
     disk = shared = displayEngine = null;
     document.getElementById('snap').disabled = true;
+    setPower('starting');
     status(`${boots - 1 === 1 ? 'restarted' : `restarted (${boots - 1} times)`} · ${starting()}`);
     logEvent('boot', 'info', `the machine restarted${boots - 1 === 1 ? '' : ` (${boots - 1} times)`}`);
     spawn(0);
   };
   // (Named again once it's resumed while hidden: a page that fails to resume it boots next time.)
   if (autoResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+  // What runs, for the status line's chips and the tests.
+  window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare, network: network?.mode ?? null,
+    display: screen ? `${screen.width}x${screen.height}` : null, gpu: screen?.gpu ?? null };
+  statusChips(document.getElementById('chips'), () => {
+    const l = window.vmLive;
+    const c = l?.cpus?.[0];
+    const chips = [['cpu', `engine${mem}${jit ? '' : ' · no JIT'}${check ? ' · check' : ''}`, null, `The engine build (?mem=${mem})${jit ? ', with the JIT' : ', the interpreter only (?jit=0)'}`],
+      [null, `vCPU${nCpus === 1 ? '' : 's'}`, String(nCpus), 'vCPUs, one worker each (?smp=)'],
+      [null, 'MiB', String(ramMiB), 'The guest\'s RAM (?ram=)']];
+    if (l && powerState === 'on') chips.push(['bolt', 'MIPS', (l.mips ?? 0).toLocaleString(), 'Millions of guest instructions a second, all vCPUs']);
+    if (l?.disk) chips.push(['storage', 'MB', mb(l.disk.fetchedBytes ?? 0), 'The disk: what was fetched so far']);
+    if (c && powerState === 'on') chips.push(['clock', '', duration(c.wallMs), 'How long this machine has run']);
+    return chips;
+  });
   spawn(0);
   followVisibility();
 }
@@ -1969,7 +2204,9 @@ async function linkManifest(what) {
     const manifestUrl = new URL(link.getAttribute('href'), location.href);
     const manifest = await (await fetch(manifestUrl)).json();
     const absolute = (url) => new URL(url, manifestUrl).href;
-    const start = `${location.pathname}${search ? `?${search}` : ''}`;
+    // (The site's own URL with the options, which the start page sends here: the same app as
+    // before the start page, whose id this is.)
+    const start = `${location.pathname.replace(/console\.html$/, '')}${search ? `?${search}` : ''}`;
     Object.assign(manifest, {
       id: absolute(start),
       start_url: absolute(`${start}${hash ? `#${hash}` : ''}`),

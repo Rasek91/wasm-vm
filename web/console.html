@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>wasm-vm console</title>
+  <!-- The theme before anything is drawn (ui.js; dark unless light was picked) -->
+  <script>try { if (localStorage.getItem('wasm-vm-theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
+  <!-- Isolated (main.js: its service worker's reloads, a few at most): the count starts again at once,
+       before the scripts load, so a reload by hand meanwhile isn't counted as one of them -->
+  <script>try { if (crossOriginIsolated) sessionStorage.removeItem('swReloads'); } catch {}</script>
+  <!-- Installable (Add to Home Screen, Install app): standalone, without the browser's bar. main.js
+       links this page's own URL's version (its image and devices) instead. -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#0a0d13">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="console.css">
+  <!-- Cross-origin isolation where the server sends no COOP/COEP (GitHub Pages), and offline use:
+       the service worker sw.js, which main.js starts. -->
+</head>
+<body data-power="starting">
+  <!-- The header: the start page, the machine's power state and controls, the network, the tools
+       (in a menu on a phone). -->
+  <header id="bar">
+    <a id="home" class="brand" href="./" title="The start page: every setting (engine, CPUs, RAM, display, network...), presets and this image's snapshots">
+      <img src="icon.svg" alt="" width="22" height="22"><span>wasm-vm</span>
+    </a>
+    <div id="power" role="group" aria-label="Power">
+      <button id="power-button" class="pill busy" aria-haspopup="true" aria-expanded="false" aria-controls="power-actions"
+        title="The machine's power state: tap for the power controls"><span class="dot"></span><span id="power-state">Starting</span></button>
+      <div id="power-actions">
+        <button id="power-on" class="btn ok" data-icon="play" hidden title="The guest powered off: start the machine again (the disks keep their writes)">Power on</button>
+        <button id="power-off" class="btn" data-icon="power" title="Power off: the guest shuts down by itself (its poweroff, as a power button would ask it), then Power on starts it again">Power off</button>
+        <button id="power-reboot" class="btn" data-icon="reboot" title="Reboot: the guest restarts by itself (its reboot); the machine starts again in this tab">Reboot</button>
+        <button id="power-reset" class="btn danger" data-icon="zap" title="Reset: a hard reset, at once, as the reset button of a computer (the disks keep what was written)">Reset</button>
+        <button id="power-force" class="btn danger" data-icon="stop" title="Force off: off at once, as holding the power button (the disks keep what was written); Power on starts it again">Force off</button>
+      </div>
+    </div>
+    <div class="grow"></div>
+    <!-- Stays while the page runs: this tab's disk writes are in memory only (main.js) -->
+    <span id="badge" class="pill warn" role="status" hidden>writes not saved</span>
+    <button id="net-state" hidden title="The network's state: tap for all of it (and the event log)"></button>
+    <button id="fresh" class="btn" data-icon="rocket" hidden title="This machine resumed the site's prebuilt boot snapshot: boot it from the start instead (?fresh=1)">Boot fresh</button>
+    <a id="ts-login" class="btn primary" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
+    <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
+    <button id="keyboard" class="btn" data-icon="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
+    <button id="clipboard-button" class="btn" data-icon="clipboard" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
+    <button id="log-button" class="btn" data-icon="log" aria-expanded="false" aria-controls="log-panel" title="The event log: the boot, power, snapshots, the network's connects, disconnects and errors">Log<span class="count" hidden></span></button>
+    <button id="menu" class="btn" data-icon="menu" aria-expanded="false" aria-controls="actions">Menu</button>
+    <div id="actions">
+      <button id="settings-button" class="btn" data-icon="settings" title="Settings: the image, RAM, CPUs, engine, display, GPU, keyboard layout, network and shared folder: the machine starts again with them">Settings</button>
+      <button id="fullscreen" class="btn" data-icon="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
+      <button id="files-button" class="btn" data-icon="folder" title="The shared folder (/root/share in the demo): add files to it from this device (or drop them on the page), download its files">Files</button>
+      <button id="snap" class="btn" data-icon="camera" disabled title="Snapshot: save the running machine (pauses it briefly)">Snapshot</button>
+      <button id="snaps" class="btn" data-icon="layers" title="Snapshots: this image's snapshots, to resume, export or delete">Snapshots</button>
+      <button id="import" class="btn" data-icon="upload" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
+      <input id="import-file" type="file" hidden>
+      <button id="save-log" class="btn" data-icon="save" hidden title="Save check mode's input log (and the output so far) as a file, to replay this run with Replay log">Save log</button>
+      <button id="load-log" class="btn" data-icon="file" title="Replay a saved input log: the page starts again in check mode and the run replays it, comparing the output with the recording">Replay log</button>
+      <input id="log-file" type="file" accept=".json,application/json" hidden>
+      <button id="offline" class="btn" data-icon="offline" hidden title="Download the whole image into this browser's storage, so it boots without a network (Storage lists it, to remove)">Make available offline</button>
+      <button id="storage-button" class="btn" data-icon="storage" title="What the page keeps in the browser's storage: pulled OCI images, disk writes, snapshots">Storage</button>
+      <button id="reset" class="btn" data-icon="undo" title="Reset disk: discard this image's disk writes and snapshots, and start over">Reset disk</button>
+      <button id="theme" class="btn" data-icon="sun" title="The light or the dark theme">Light theme</button>
+    </div>
+  </header>
+  <!-- The status line: the machine's facts (chips) and what the page says (#status) -->
+  <div id="statusbar">
+    <div id="chips" aria-label="The machine"></div>
+    <div id="status" title="What the page says (a tap shows all of it)">loading the page</div>
+  </div>
+  <!-- The views: the screen, the console and the extra terminals (terms.js), each closable, and
+       a + menu to open a terminal or a closed view again -->
+  <nav id="tabs" aria-label="Views">
+    <div class="tabs-scroll" role="tablist" aria-label="Views">
+      <div class="tab" data-view="screen" hidden>
+        <button role="tab" data-tab="screen" data-icon="screen" aria-selected="false" tabindex="-1" title="The display (virtio-gpu): the guest's screen">Screen</button>
+        <button class="x" data-icon="x" tabindex="-1" aria-label="Close Screen" title="Close Screen (the + menu opens it again)"></button>
+      </div>
+      <div class="tab" data-view="0">
+        <button role="tab" data-tab="0" data-icon="terminal" class="on" aria-selected="true" tabindex="0" title="The guest's console (ttyAMA0)">Console</button>
+        <button class="x" data-icon="x" tabindex="-1" aria-label="Close Console" title="Close Console (the + menu opens it again)"></button>
+      </div>
+    </div>
+    <button data-new class="btn ghost icon add" data-icon="plus" aria-haspopup="menu" aria-expanded="false" aria-controls="tab-menu"
+      title="New terminal: a shell on another of the guest's terminals (hvc0, hvc1), or a closed view again"><span class="label">+ Terminal</span></button>
+    <div id="tab-menu" class="menu" role="menu" hidden></div>
+    <div class="grow"></div>
+    <button id="split" class="btn ghost icon" data-icon="split" hidden aria-pressed="true" title="The screen above the terminal, or one view at a time"><span class="label">Split</span></button>
+  </nav>
+  <div id="work">
+    <main id="panes">
+      <div id="display" hidden>
+        <canvas id="screen"></canvas>
+        <canvas id="cursor" width="64" height="64" hidden></canvas>
+        <button id="lock" class="btn" hidden>Lock mouse</button>
+      </div>
+      <div id="terminal" class="term"></div>
+      <div id="empty" hidden>
+        <div class="empty-card">
+          <h2>Every view is closed</h2>
+          <p>The machine still runs. Open the console, the screen or a terminal again from the <b>+</b> menu, or here:</p>
+          <div class="row" id="empty-actions"></div>
+        </div>
+      </div>
+    </main>
+    <!-- The event log (log.js): BMC-style, newest last -->
+    <aside id="log-panel" hidden aria-label="Event log">
+      <div class="log-head">
+        <h2>Event log</h2>
+        <div class="seg" role="group" aria-label="Show">
+          <button data-filter="all" class="on" aria-pressed="true">All</button>
+          <button data-filter="warn" aria-pressed="false">Warnings</button>
+          <button data-filter="error" aria-pressed="false">Errors</button>
+        </div>
+        <button id="log-copy" class="btn icon" data-icon="copy" title="Copy the log as text"><span class="label">Copy</span></button>
+        <button id="log-save" class="btn icon" data-icon="download" title="Save the log as a text file"><span class="label">Save</span></button>
+        <button id="log-close" class="btn icon ghost" data-icon="x" title="Close the log"><span class="label">Close</span></button>
+      </div>
+      <ol id="log-list" aria-live="polite"></ol>
+      <div id="log-empty" class="log-empty">Nothing yet.</div>
+    </aside>
+  </div>
+  <!-- The extra keys a phone's keyboard lacks, on touch screens only -->
+  <div id="keys">
+    <button data-key="esc">Esc</button>
+    <button data-key="tab">Tab</button>
+    <button data-key="ctrl" title="Ctrl for the next key (tap twice: until tapped again)">Ctrl</button>
+    <button data-key="alt" title="Alt for the next key (tap twice: until tapped again)">Alt</button>
+    <button data-key="left" aria-label="Left">&larr;</button>
+    <button data-key="down" aria-label="Down">&darr;</button>
+    <button data-key="up" aria-label="Up">&uarr;</button>
+    <button data-key="right" aria-label="Right">&rarr;</button>
+    <button data-key="|">|</button>
+    <button data-key="~">~</button>
+    <button data-key="/">/</button>
+    <button data-key="-">-</button>
+    <button data-key="paste">Paste</button>
+  </div>
+  <div id="toasts" aria-live="assertive"></div>
+  <div id="ts-card" role="dialog" aria-labelledby="ts-card-title" hidden>
+    <h2 id="ts-card-title">Join your tailnet</h2>
+    <p>The guest's network goes through your Tailscale tailnet: log in on Tailscale's page (it opens in a new tab), then come back here. The network comes up by itself once you have logged in.</p>
+    <div class="row"><a id="ts-card-login" class="btn primary big" target="_blank" rel="noopener">Log in to Tailscale</a> <button type="button" class="btn big" id="ts-card-later">Later</button></div>
+    <p id="ts-card-note" class="note">The link stays in the bar. An auth key (#authkey=, or the start page) logs in without this page.</p>
+  </div>
+  <div id="snapshots" class="panel" hidden></div>
+  <div id="storage" class="panel" hidden></div>
+  <div id="files" class="panel" hidden></div>
+  <input id="files-pick" type="file" multiple hidden>
+  <form id="auth" class="panel" hidden>
+    <div id="auth-what"></div>
+    <input id="auth-user" autocomplete="username" placeholder="user name" spellcheck="false">
+    <input id="auth-secret" type="password" autocomplete="off" placeholder="token or password">
+    <div class="row"><button type="submit" class="btn primary">Pull</button> <button type="button" class="btn" id="auth-cancel">Without</button></div>
+  </form>
+  <dialog id="settings" class="sheet" aria-labelledby="settings-title">
+    <form method="dialog">
+      <h2 id="settings-title">Settings</h2>
+      <p class="restart-note">These take effect when the machine starts again: <b>Apply</b> starts it again with them (the disks keep their writes). Snapshots, check mode and the rest are on the <a id="settings-start-page" href="./">start page</a>.</p>
+      <div id="settings-running"></div>
+      <label>Image <select name="image"></select></label>
+      <label id="settings-image-url" hidden><span></span><input name="image-url" placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off"></label>
+      <label>RAM <select name="ram"></select></label>
+      <label>CPUs <select name="smp"></select></label>
+      <label title="The engine build: engine32 (wasm32, 4 GiB of memory at most) or engine64 (Memory64, 16 GiB) (?mem=)">Engine <select name="mem">
+        <option value="">engine32 (default)</option>
+        <option value="64">engine64 (Memory64)</option>
+      </select></label>
+      <label title="The wasm JIT (?jit=0 runs everything on the interpreter)">JIT <select name="jit">
+        <option value="">On (default)</option>
+        <option value="0">Off: the interpreter only (slow)</option>
+      </select></label>
+      <label>Display <select name="display"></select></label>
+      <fieldset id="settings-scale" hidden>
+        <label>Scale <select name="scale">
+          <option value="">Default (the screen's pixel ratio)</option>
+          <option value="1">1: every screen pixel (small text)</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+        </select></label>
+      </fieldset>
+      <label>3D <select name="gpu">
+        <option value="2d">None (2D)</option>
+        <option value="virgl">OpenGL (virgl; WebGL 2)</option>
+        <option value="venus">Vulkan (venus; WebGPU)</option>
+        <option value="virgl,venus">OpenGL and Vulkan</option>
+      </select></label>
+      <label>Keyboard <select name="kbd" title="The guest's keyboard layout on the display (the console and Weston)"></select></label>
+      <label title="Whether an image with a desktop (the desktop image) starts it at boot (#desktop=)">Desktop <select name="desktop">
+        <option value="">Starts by itself (Weston and a terminal)</option>
+        <option value="0">Not at boot (weston.sh starts it)</option>
+      </select></label>
+      <label>Network <select name="net">
+        <option value="none">None</option>
+        <option value="fetch">Web only, no server (HTTP and HTTPS)</option>
+        <option value="wisp">Wisp server (everything)</option>
+        <option value="tailscale">Tailscale (your tailnet)</option>
+      </select></label>
+      <fieldset id="settings-fetch" hidden>
+        <label>CORS proxy <input name="proxy" placeholder="optional: http://127.0.0.1:8082/" spellcheck="false" autocapitalize="off"></label>
+      </fieldset>
+      <fieldset id="settings-wisp" hidden>
+        <label>Server <input name="wisp" placeholder="wss://host/ or ws://127.0.0.1:8081/" spellcheck="false" autocapitalize="off"></label>
+        <label>Token <input name="token" type="password" autocomplete="off" placeholder="the server's token, if it has one" spellcheck="false"></label>
+      </fieldset>
+      <fieldset id="settings-tailscale" hidden>
+        <label>Auth key <input name="authkey" type="password" autocomplete="off" placeholder="optional: tskey-auth-... (else a login link)" spellcheck="false"></label>
+        <label>Exit node <input name="exitnode" placeholder="optional: a machine's name, or auto" spellcheck="false" autocapitalize="off"></label>
+        <label>Host name <input name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></label>
+      </fieldset>
+      <label>Shared folder <select name="share">
+        <option value="opfs">In the browser's storage (OPFS; /root/share in the demo)</option>
+        <option value="none">None</option>
+        <option value="pick">A folder on this device</option>
+      </select></label>
+      <fieldset id="settings-opfs" hidden>
+        <label>Folder <input name="share-dir" placeholder="share" spellcheck="false" autocapitalize="off"></label>
+      </fieldset>
+      <div id="settings-problem" role="alert"></div>
+      <div id="settings-note"></div>
+      <label>URL <textarea id="settings-url" readonly></textarea></label>
+      <div class="row">
+        <button name="apply" value="apply" type="submit" class="btn primary" data-icon="reboot">Apply (starts again)</button>
+        <button name="copy" type="button" class="btn" data-icon="copy">Copy</button>
+        <button name="defaults" type="button" class="btn" title="Forget the settings remembered for this image">Reset to defaults</button>
+        <button name="cancel" type="button" class="btn ghost">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="clipboard" class="sheet" aria-labelledby="clipboard-title">
+    <div class="body">
+      <h2 id="clipboard-title">Clipboard</h2>
+      <label>Copied in the guest <textarea name="from-guest" readonly placeholder="Nothing copied in the guest yet (Ctrl+Shift+C in weston-terminal)"></textarea></label>
+      <div class="row"><button name="copy" type="button" class="btn" data-icon="copy">Copy to this device</button></div>
+      <label>To the guest <textarea name="to-guest" placeholder="Text to paste in the guest" spellcheck="false" autocapitalize="off"></textarea></label>
+      <div class="row">
+        <button name="read" type="button" class="btn" title="This device's clipboard into the field">Paste from this device</button>
+        <button name="paste" type="button" class="btn primary" title="The text becomes the guest's clipboard and is pasted where the guest's focus is (Ctrl+Shift+V)">Paste in guest</button>
+        <button name="set" type="button" class="btn" title="The text becomes the guest's clipboard, to paste there yourself">Set guest clipboard</button>
+        <button name="close" type="button" class="btn ghost">Close</button>
+      </div>
+      <div class="note" role="status"></div>
+    </div>
+  </dialog>
+  <div id="picker">
+    <button id="pick-again" class="btn big" hidden></button>
+    <button id="pick" class="btn primary big" hidden>Pick the folder to share</button>
+  </div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

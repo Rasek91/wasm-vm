@@ -125,6 +125,10 @@ let quickCatchUp = false;
 const hostNow = () => performance.timeOrigin + performance.now();
 // vCPU 0's worker in check mode: the inputs from outside, delivered at the start of a slice.
 let inputs = null;
+// The page's power controls (console.html: Reset, Force off): vCPU 0 stops at the end of its slice
+// as if the guest had asked the PSCI for that ('reset' or 'poweroff'), so the page starts the
+// machine again or waits for Power on, the disks' writes made durable first.
+let halting = null;
 
 onmessage = ({ data }) => {
   switch (data.type) {
@@ -150,6 +154,10 @@ onmessage = ({ data }) => {
       return;
     case 'boot-chunks':
       postMessage({ type: 'boot-chunks', set: disks[0]?.disk.bootSet() ?? null });
+      return;
+    case 'halt':
+      halting = data.reason === 'reset' ? 'reset' : 'poweroff';
+      machine?.vm.kick(thisCpu);
       return;
     case 'console-input':
       if (!consoles?.[data.port]) return;
@@ -502,7 +510,7 @@ function run(vm, clock, now, port, check) {
   const deadline = start + (disk?.busy ? DISK_SLICE_MS : SLICE_MS);
   let stop = null;
   let failed = null;
-  if (!owed) {
+  if (!owed && !halting) {
     do {
       if (inputs) {
         try {
@@ -523,7 +531,11 @@ function run(vm, clock, now, port, check) {
       share?.poll();
       gpu?.poll();
       if (check) owed = hostOwed();
-    } while (stop === 'budget' && !owed && performance.now() < deadline);
+    } while (stop === 'budget' && !owed && !halting && performance.now() < deadline);
+  }
+  if (halting && !failed) {
+    stop = halting;
+    owed = null;
   }
   const end = performance.now();
   clock.ms += end - start;
@@ -572,7 +584,7 @@ function run(vm, clock, now, port, check) {
     });
   } else {
     const stopped = { type: 'stopped', reason: stop, pc: vm.pc(), ...progress(), stats: vm.stats(), report: vm.report(),
-      exception: vm.exception() };
+      exception: vm.exception(), requested: halting !== null };
     // Powered off or reset (not in check mode, whose run ends there): the page may start the
     // machine again, in new workers, so the disks and the shared directory let go of their files
     // first; the disks' writes kept in memory go with the message, for the new machine.
