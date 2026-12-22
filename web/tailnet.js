@@ -8,11 +8,13 @@
 // one is picked. The node reaches Tailscale's control server and DERP relays over HTTPS and
 // WebSockets, so no server of the page's own is needed.
 //
-//   #net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
-// - authkey: a Tailscale auth key (made in the tailnet's admin console, best reusable and
-//   ephemeral). It stays in the browser (the fragment never reaches the page's server) and goes
-//   only to Tailscale's control server. Without it, the page shows a link to Tailscale's login
-//   page instead, and the node joins as whoever logs in there.
+//   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
+// - The auth key (a Tailscale auth key, made in the tailnet's admin console, best reusable and
+//   ephemeral) is never in a URL: the start page and Settings keep it in this tab's
+//   sessionStorage (an old link's &authkey= is moved there at once, secrets.js; read
+//   from the fragment only if the tab couldn't keep it). It goes only to Tailscale's control
+//   server, inside its encrypted control protocol (no URL, no log). Without it, the page shows a
+//   link to Tailscale's login page instead, and the node joins as whoever logs in there.
 // - exitnode: the exit node for the internet: a node's name or Tailscale IP, or `auto` (the first
 //   online one). Opt-in: without it the guest reaches the tailnet only. The page has a picker too.
 //   The node must offer itself (`tailscale set --advertise-exit-node`) and the admin must have

@@ -201,8 +201,13 @@ test "http: health check, paths and tokens" {
     const cases = [_]struct { []const u8, []const u8, u16 }{
         .{ "/wisp/", "", 401 },
         .{ "/wisp/?token=wrong", "", 401 },
-        .{ "/wisp/?token=" ++ token, "Sec-WebSocket-Protocol: wisp-v2\r\n", 101 },
+        // (A token in the URL is refused, even the right one, even with the right one in a header.)
+        .{ "/wisp/?token=" ++ token, "Sec-WebSocket-Protocol: wisp-v2\r\n", 401 },
+        .{ "/wisp/?a=1&TOKEN=" ++ token, "Sec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n", 401 },
+        .{ "/wisp/?token=" ++ token, "Authorization: Bearer " ++ token ++ "\r\n", 401 },
         .{ "/wisp/", "Authorization: Bearer " ++ token ++ "\r\n", 101 },
+        .{ "/wisp/", "Authorization: Bearer nope\r\n", 401 },
+        .{ "/wisp/?x=1", "Authorization: bearer " ++ token ++ "\r\n", 101 },
         .{ "/wisp/", "Sec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n", 101 },
         .{ "/wisp/", "Sec-WebSocket-Protocol: wisp-v2, wisp-token.nope\r\n", 401 },
         .{ "/other/?token=" ++ token, "", 404 },
@@ -216,37 +221,99 @@ test "http: health check, paths and tokens" {
 
     // Health check and plain GETs (a page asking why its WebSocket failed): the token is checked
     // as for an upgrade, then 426; every refusal readable by any page.
-    for ([_]struct { []const u8, []const u8, bool }{
-        .{ "/healthz", "HTTP/1.1 200 OK", false },
-        .{ "/wisp/", "HTTP/1.1 401 Unauthorized", true },
-        .{ "/wisp/?token=wrong", "HTTP/1.1 401 Unauthorized", true },
-        .{ "/wisp/?token=" ++ token, "HTTP/1.1 426 Upgrade Required", true },
-        .{ "/other/", "HTTP/1.1 404 Not Found", true },
+    for ([_]struct { []const u8, []const u8, []const u8, bool }{
+        .{ "/healthz", "", "HTTP/1.1 200 OK", false },
+        .{ "/wisp/", "", "HTTP/1.1 401 Unauthorized", true },
+        .{ "/wisp/", "Authorization: Bearer wrong\r\n", "HTTP/1.1 401 Unauthorized", true },
+        .{ "/wisp/", "Authorization: Bearer " ++ token ++ "\r\n", "HTTP/1.1 426 Upgrade Required", true },
+        .{ "/wisp/?token=wrong", "", "HTTP/1.1 401 Unauthorized", true },
+        .{ "/wisp/?token=" ++ token, "", "HTTP/1.1 401 Unauthorized", true },
+        .{ "/other/", "", "HTTP/1.1 404 Not Found", true },
     }) |case| {
-        try expectPlainGet(io, f.port(), case[0], "", case[1], case[2]);
+        _ = try expectRequest(io, f.port(), "GET", case[0], case[1], case[2], case[3], null);
     }
+    // A token in the URL: why, in the answer.
+    var answer: [1024]u8 = undefined;
+    const body = try expectRequest(io, f.port(), "GET", "/wisp/?token=" ++ token, "", "HTTP/1.1 401 Unauthorized", true, &answer);
+    try testing.expect(std.mem.indexOf(u8, body, "doesn't take a token in the URL") != null);
+    try testing.expect(std.mem.indexOf(u8, body, token) == null);
 }
 
-/// A plain GET of `target` (`headers`: more of them) answers `status_line`, with
-/// `Access-Control-Allow-Origin: *` if `cors`.
-fn expectPlainGet(io: Io, port: u16, target: []const u8, headers: []const u8, status_line: []const u8, cors: bool) !void {
+/// A request (`method`, `target`, `headers`: more of them) answers `status_line`, with
+/// `Access-Control-Allow-Origin: *` if `cors`. With `body`, returns the answer's body read into it.
+fn expectRequest(
+    io: Io,
+    port: u16,
+    method: []const u8,
+    target: []const u8,
+    headers: []const u8,
+    status_line: []const u8,
+    cors: bool,
+    body: ?[]u8,
+) ![]const u8 {
+    var seen: [8][]const u8 = undefined;
+    var head: [1024]u8 = undefined;
+    const got = try requestHead(io, port, method, target, headers, status_line, &head, &seen, body);
+    var allowed = false;
+    for (got.headers) |line| {
+        if (std.ascii.eqlIgnoreCase(line, "access-control-allow-origin: *")) allowed = true;
+    }
+    try testing.expectEqual(cors, allowed);
+    return got.body;
+}
+
+const Answer = struct { headers: []const []const u8, body: []const u8 };
+
+/// Sends a request and checks the status line; the answer's header lines (up to `seen.len`,
+/// copied into `head`) and its body (into `body`, if given: up to its length or the end).
+fn requestHead(
+    io: Io,
+    port: u16,
+    method: []const u8,
+    target: []const u8,
+    headers: []const u8,
+    status_line: []const u8,
+    head: []u8,
+    seen: [][]const u8,
+    body: ?[]u8,
+) !Answer {
     const address: net.IpAddress = .{ .ip4 = .loopback(port) };
     const stream = try address.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     var buffer: [512]u8 = undefined;
     var w = stream.writer(io, &buffer);
-    try w.interface.print("GET {s} HTTP/1.1\r\nHost: x\r\n{s}\r\n", .{ target, headers });
+    try w.interface.print("{s} {s} HTTP/1.1\r\nHost: x\r\n{s}\r\n", .{ method, target, headers });
     try w.interface.flush();
-    var rb: [512]u8 = undefined;
+    var rb: [1024]u8 = undefined;
     var r = stream.reader(io, &rb);
     try testing.expectEqualStrings(status_line, std.mem.trimEnd(u8, try r.interface.takeDelimiterInclusive('\n'), "\r\n"));
-    var allowed = false;
+    var n: usize = 0;
+    var used: usize = 0;
     while (true) {
-        const line = try r.interface.takeDelimiterInclusive('\n');
-        if (std.mem.eql(u8, line, "\r\n")) break;
-        if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line, "\r\n"), "access-control-allow-origin: *")) allowed = true;
+        const line = std.mem.trimEnd(u8, try r.interface.takeDelimiterInclusive('\n'), "\r\n");
+        if (line.len == 0) break;
+        if (n < seen.len and used + line.len <= head.len) {
+            @memcpy(head[used..][0..line.len], line);
+            seen[n] = head[used..][0..line.len];
+            used += line.len;
+            n += 1;
+        }
     }
-    try testing.expectEqual(cors, allowed);
+    var got: usize = 0;
+    if (body) |b| {
+        while (got < b.len) {
+            const k = r.interface.readSliceShort(b[got..]) catch break;
+            if (k == 0) break;
+            got += k;
+        }
+    }
+    return .{ .headers = seen[0..n], .body = if (body) |b| b[0..got] else "" };
+}
+
+/// Whether the answer has the header line `line` (any case).
+fn hasHeader(answer: Answer, line: []const u8) bool {
+    for (answer.headers) |h| if (std.ascii.eqlIgnoreCase(h, line)) return true;
+    return false;
 }
 
 test "http: the origin allowlist, for upgrades and plain GETs" {
@@ -269,9 +336,27 @@ test "http: the origin allowlist, for upgrades and plain GETs" {
         c.close();
         try testing.expectEqual(case[1], status);
     }
-    try expectPlainGet(io, f.port(), "/?token=" ++ token, "Origin: https://evil.example\r\n", "HTTP/1.1 403 Forbidden", true);
-    try expectPlainGet(io, f.port(), "/?token=nope", "Origin: https://ok.example\r\n", "HTTP/1.1 401 Unauthorized", true);
-    try expectPlainGet(io, f.port(), "/?token=" ++ token, "Origin: https://ok.example\r\n", "HTTP/1.1 426 Upgrade Required", true);
+    const bearer = "Authorization: Bearer " ++ token ++ "\r\n";
+    _ = try expectRequest(io, f.port(), "GET", "/", "Origin: https://evil.example\r\n" ++ bearer, "HTTP/1.1 403 Forbidden", true, null);
+    _ = try expectRequest(io, f.port(), "GET", "/", "Origin: https://evil.example\r\n", "HTTP/1.1 403 Forbidden", true, null);
+    _ = try expectRequest(io, f.port(), "GET", "/", "Origin: https://ok.example\r\n", "HTTP/1.1 401 Unauthorized", true, null);
+    _ = try expectRequest(io, f.port(), "GET", "/", "Origin: https://ok.example\r\nAuthorization: Bearer nope\r\n", "HTTP/1.1 401 Unauthorized", true, null);
+    _ = try expectRequest(io, f.port(), "GET", "/", "Origin: https://ok.example\r\n" ++ bearer, "HTTP/1.1 426 Upgrade Required", true, null);
+
+    // The preflight of the page's GET with its token as Authorization: allowed for an allowed
+    // origin (and Chrome's Private Network Access), refused without CORS headers for another.
+    var head: [1024]u8 = undefined;
+    var seen: [8][]const u8 = undefined;
+    const ask = "Access-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n";
+    const ok = try requestHead(io, f.port(), "OPTIONS", "/", "Origin: https://ok.example\r\n" ++ ask ++ "Access-Control-Request-Private-Network: true\r\n", "HTTP/1.1 204 No Content", &head, &seen, null);
+    try testing.expect(hasHeader(ok, "access-control-allow-origin: *"));
+    try testing.expect(hasHeader(ok, "access-control-allow-headers: authorization"));
+    try testing.expect(hasHeader(ok, "access-control-allow-methods: GET"));
+    try testing.expect(hasHeader(ok, "access-control-allow-private-network: true"));
+    const evil = try requestHead(io, f.port(), "OPTIONS", "/", "Origin: https://evil.example\r\n" ++ ask, "HTTP/1.1 403 Forbidden", &head, &seen, null);
+    try testing.expect(!hasHeader(evil, "access-control-allow-origin: *"));
+    try testing.expect(!hasHeader(evil, "access-control-allow-headers: authorization"));
+    _ = try requestHead(io, f.port(), "OPTIONS", "/other/", "Origin: https://ok.example\r\n" ++ ask, "HTTP/1.1 404 Not Found", &head, &seen, null);
 }
 
 test "v1: tcp streams, flow control, close reasons" {

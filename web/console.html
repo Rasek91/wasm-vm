@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>wasm-vm console</title>
+  <!-- An old link's secrets (a Wisp token, a Tailscale auth key) out of the address bar first -->
+  <script src="secrets.js"></script>
   <!-- The theme before anything is drawn (ui.js; dark unless light was picked) -->
   <script>try { if (localStorage.getItem('wasm-vm-theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
   <!-- Isolated (main.js: its service worker's reloads, a few at most): the count starts again at once,
@@ -47,7 +49,7 @@
     <span id="badge" class="pill warn" role="status" hidden>writes not saved</span>
     <button id="net-state" hidden title="The network's state: tap for all of it (and the event log)"></button>
     <button id="fresh" class="btn" data-icon="rocket" hidden title="This machine resumed the site's prebuilt boot snapshot: boot it from the start instead (?fresh=1)">Boot fresh</button>
-    <a id="ts-login" class="btn primary" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without #authkey=)">Log in to Tailscale</a>
+    <a id="ts-login" class="btn primary" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without an auth key)">Log in to Tailscale</a>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
     <button id="keyboard" class="btn" data-icon="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
     <button id="clipboard-button" class="btn" data-icon="clipboard" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
@@ -148,7 +150,7 @@
     <h2 id="ts-card-title">Join your tailnet</h2>
     <p>The guest's network goes through your Tailscale tailnet: log in on Tailscale's page (it opens in a new tab), then come back here. The network comes up by itself once you have logged in.</p>
     <div class="row"><a id="ts-card-login" class="btn primary big" target="_blank" rel="noopener">Log in to Tailscale</a> <button type="button" class="btn big" id="ts-card-later">Later</button></div>
-    <p id="ts-card-note" class="note">The link stays in the bar. An auth key (#authkey=, or the start page) logs in without this page.</p>
+    <p id="ts-card-note" class="note">The link stays in the bar. An auth key (on the start page, or in Settings) logs in without this page.</p>
   </div>
   <div id="snapshots" class="panel" hidden></div>
   <div id="storage" class="panel" hidden></div>

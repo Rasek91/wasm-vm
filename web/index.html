@@ -136,7 +136,7 @@ aarch64
           </div>
           <div id="net-wisp" class="sub" hidden>
             <div class="field"><label for="f-wisp">Server</label><input id="f-wisp" name="wisp" placeholder="wss://host/ or ws://127.0.0.1:8081/" spellcheck="false" autocapitalize="off"></div>
-            <div class="field"><label for="f-token">Token</label><input id="f-token" name="token" type="password" placeholder="the server's token, if it has one" spellcheck="false"></div>
+            <div class="field"><label for="f-token">Token <span class="muted">kept in this browser, never in the link</span></label><input id="f-token" name="token" type="password" placeholder="the server's token, if it has one" spellcheck="false"></div>
           </div>
           <div id="net-tailscale" class="sub" hidden>
             <div class="field"><label for="f-authkey">Auth key <span class="muted">optional: without one the console shows Tailscale's login</span></label><input id="f-authkey" name="authkey" type="password" placeholder="tskey-auth-..." spellcheck="false"></div>
@@ -192,8 +192,9 @@ aarch64
             <button id="defaults" class="btn ghost" data-icon="undo" type="button" title="Forget the settings remembered for this image">Defaults</button>
           </div>
           <button id="start" class="btn primary big wide" data-icon="power" type="button">Start</button>
-          <p class="fine">Tokens and keys stay in this browser and in the link's fragment, which is never sent to a server. A Tailscale auth key
-            stays in this tab only.</p>
+          <p class="fine">Tokens and keys are never in a link or a URL: Start hands them to the console in this tab. A Wisp token is
+            remembered in this browser too, for its server only, and goes to that server only, in the WebSocket's handshake; a Tailscale
+            auth key stays in this tab only.</p>
         </div>
       </aside>
     </section>

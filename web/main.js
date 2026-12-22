@@ -85,10 +85,11 @@
 //   ?fresh=1         boots instead of resuming the image's prebuilt boot snapshot (below)
 //   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
-//   #wisp=<url>&token=<token>&dns=<ip[:port]>&ipv6=0
+//   #wisp=<url>&dns=<ip[:port]>&ipv6=0
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
-//                    <url> (`wasm-vm wisp`), see net.js. In the fragment, so the token never reaches
-//                    the page's server. Without it (or #net=) the guest has no network card.
+//                    <url> (`wasm-vm wisp`), see net.js. Its token is never in the URL: the start
+//                    page and Settings keep it in this browser (an old link's &token= is moved
+//                    there at once, secrets.js). Without it (or #net=) the guest has no network card.
 //                    The guest gets IPv4 and IPv6 (SLAAC); ipv6=0 leaves it IPv4 only.
 //   #net=fetch&ports=<port,...>
 //                    networking without a server: the guest's HTTP and HTTPS requests are made with
@@ -97,11 +98,13 @@
 //                    /init; http://ca.wasm-vm.internal/ serves it), other TCP and UDP are refused.
 //                    TCP to <ports> (default 80,443,8080,8443) is HTTP or TLS; see fetchnet.js for
 //                    what the browser allows (CORS). Fetch failures are 502s for the guest.
-//   #net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
+//   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
 //                    networking through the owner's tailnet: the page joins it as an ephemeral node
 //                    (Tailscale's client in tailnet.wasm, loaded only then), the guest reaches its
 //                    machines, and the internet through the exit node if one is picked (also in the
-//                    bar). Without authkey the bar shows Tailscale's login link. See tailnet.js.
+//                    bar). The auth key: the start page or Settings keep it in this tab (an old
+//                    link's &authkey= is moved there at once, secrets.js); without one the bar
+//                    shows Tailscale's login link. See tailnet.js.
 //   #share=opfs[:<dir>]|pick[:new]|off&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share) or a folder picked after a click on the
@@ -276,6 +279,9 @@ const MAX_PAGES = { 32: 65536, 64: 262144 };
 const STATUS_MS = 250;
 // Check mode's real-time clock at boot: 2026-01-01T00:00:00Z.
 const CHECK_RTC = 1767225600;
+
+// (Secrets are out of the address bar already: secrets.js, which console.html runs first, moved an
+// old link's Wisp token and Tailscale auth key into this tab's sessionStorage.)
 
 // A visit without settings in its URL: the ones last applied with "Settings" for its image.
 const remembered = applyRemembered();
@@ -2191,14 +2197,16 @@ async function main() {
 // The page's web app manifest, for this page's URL: installed (Install app, Add to Home Screen) it
 // starts the same image with the same devices, not the default demo. manifest.webmanifest has the
 // rest (standalone, the icons); this one replaces it as a data: URL. One-shot parts of the URL stay
-// out (?import=, ?replay=, ?resume=<id>, #reset), and so does a Tailscale auth key (the app's page
-// shows Tailscale's login link instead). `what`: the image, for the app's name.
+// out (?import=, ?replay=, ?resume=<id>, #reset), and so do the secrets (never in the URL anyway:
+// secrets.js): a Tailscale auth key (the app's page shows Tailscale's login link instead) and a
+// Wisp token (the app's page has the one this browser remembers for the server). `what`: the
+// image, for the app's name.
 async function linkManifest(what) {
   const link = document.querySelector('link[rel="manifest"]');
   // The parts of a query or fragment, as written, without those `drop` names.
   const keep = (text, drop) => text.split('&').filter((p) => p && !drop(p.split('=')[0], p)).join('&');
   const search = keep(location.search.slice(1), (k, p) => ['import', 'replay'].includes(k) || (k === 'resume' && p !== 'resume=1'));
-  const hash = keep(location.hash.slice(1), (k) => ['reset', 'auth', 'authkey'].includes(k));
+  const hash = keep(location.hash.slice(1), (k) => ['reset', 'auth', 'authkey', 'token'].includes(k));
   if (!link || (!search && !hash)) return;
   try {
     const manifestUrl = new URL(link.getAttribute('href'), location.href);

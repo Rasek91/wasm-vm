@@ -419,8 +419,8 @@ echo '/dev/vda / ext4 rw,noatime 0 1' > "$R/etc/fstab"
 echo wasm-vm > "$R/etc/hostname"
 cat > "$R/etc/motd" <<'EOT'
 Alpine Linux on wasm-vm: an aarch64 VM in your browser tab (https://github.com/Rasek91/wasm-vm).
-Disk writes stay in this browser (OPFS); "Reset disk" starts over. Networking needs a Wisp
-server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`), then try
+Disk writes stay in this browser (OPFS); "Reset disk" starts over. Networking: a Wisp server
+(`wasm-vm wisp`) or Tailscale, on the start page's Network or in Settings, then try
   wget -qO- https://example.com     curl -I https://alpinelinux.org     apk update
 Files dropped on the page (or added with Files) are in /root/share; files copied there can be
 downloaded with the page's Files.
@@ -533,8 +533,8 @@ and the desktop uses Weston's GL renderer. Then try, here or in a weston-termina
   glmark2-es2-wayland   GL clients on the desktop
   kmscube               a spinning cube on the display (without the desktop: rc-service desktop stop)
 With &gpu=venus (or &gpu=virgl,venus) it has Vulkan 1.1 too, drawn with the page's WebGPU:
-vulkaninfo --summary, and on the (pixman) desktop: vkcube --wsi wayland. Networking needs a
-Wisp server: #wisp=wss://<host>/&token=<token> in the URL (`wasm-vm wisp`). Files dropped on the
+vulkaninfo --summary, and on the (pixman) desktop: vkcube --wsi wayland. Networking: a Wisp
+server (`wasm-vm wisp`) or Tailscale, on the start page's Network or in Settings. Files dropped on the
 page (or added with Files) are in /root/share, and the page's Files downloads the files there.
 
 EOT

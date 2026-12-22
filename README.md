@@ -157,7 +157,7 @@ OpenRC, bash, curl, ssh) with root logged in on the console.
 ```sh
 build/site.sh && zig-out/bin/wasm-vm serve --root zig-out/site          # http://localhost:8080/
 openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
-# http://localhost:8080/#wisp=ws://127.0.0.1:8081/&token=<the token>    with a network
+# http://localhost:8080/: Network: Wisp, ws://127.0.0.1:8081/ and the token    with a network
 ```
 The start page has presets (the terminal, the desktop, the desktop with OpenGL, a build box:
 engine64, 4 CPUs and 2 GiB running while hidden, check mode), each to start at once or to change
@@ -175,8 +175,11 @@ per image in the browser; the machine started last is offered again at the top (
 the URL without one-shot options and secrets). The page's URL with any option (`/?image=desktop/`,
 `/#wisp=...`, old links and bookmarks) goes straight to the console with them, so links keep
 working; the console's brand and its Settings' "Start page" go back to the start page with the
-console's settings. A Wisp token stays in the URL's fragment (`#`, never sent to a server) and the
-browser's storage; a Tailscale auth key stays in the tab (sessionStorage), never in the URL.
+console's settings. No secret is ever in a URL: a Wisp token stays in the browser's storage (the
+tab's sessionStorage, and with the remembered settings), for its server only, and goes to the
+server only in the WebSocket's handshake; a Tailscale auth key stays in the tab (sessionStorage).
+An old link's `&token=` or `&authkey=` still works: the console moves it into the tab's storage
+and out of the address bar at once.
 
 The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
 header has the machine's power state (starting, running, stopping, rebooting, off) and its power
@@ -332,8 +335,9 @@ device). It shows what runs now and the URL for the settings it shows, to copy, 
 configuration: options in it win. The page remembers the settings last applied for each image in
 the browser (localStorage, with the Wisp server's URL and token, the CORS proxy and the Tailscale
 host name and exit node): a visit without any of these options (the page's plain URL, or only
-`?image=`) starts with them, and "Reset to defaults" forgets them. A Tailscale auth key typed there
-is neither stored nor put into the URL (unlike `#authkey=`): it stays in that tab only
+`?image=`) starts with them, and "Reset to defaults" forgets them. The Wisp token isn't put into
+the URL: the console takes it from the tab or the remembered settings, for the same server's URL.
+A Tailscale auth key typed there is neither stored nor put into the URL: it stays in that tab only
 (sessionStorage), for its reloads. Without a network the status line says `no network`. The
 number of CPUs defaults to the device's cores up to 4 (2 on a phone), one per worker; `?smp=1`
 runs one.
@@ -557,34 +561,43 @@ zig-out/bin/wasm-vm image --disk Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2 
 
 Give the guest a network: `wasm-vm wisp` is a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
 server (TCP and UDP over one WebSocket), and the page connects to it when its URL has
-`#wisp=<url>&token=<token>`:
+`#wisp=<url>`, with the server's token from the start page or Settings (Network: Wisp):
 ```sh
 openssl rand -hex 32 > token
 zig-out/bin/wasm-vm wisp --token-file token     # ws://127.0.0.1:8081/
 zig-out/bin/wasm-vm serve --image img/
-# http://localhost:8080/?image=/image/#wisp=ws://127.0.0.1:8081/&token=<the token>
+# http://localhost:8080/?image=/image/: Network: Wisp, ws://127.0.0.1:8081/ and the token
 ```
+The token is never in a URL: the browser keeps it (the tab's sessionStorage, and the remembered
+settings' localStorage), for that server's URL only, and sends it as the WebSocket subprotocol
+`wisp-token.<token>`. A link of the older kind, `#wisp=<url>&token=<token>`, still works: the
+console moves the token into the tab's storage and out of the address bar at once (and so with a
+`?token=` in the Wisp URL); links the page makes (Settings' and the start page's, the installed
+app's, "Start it again") never have it.
 The guest gets a virtio-net card, and the engine is its network: a user-space TCP/IP stack and NAT
 like QEMU's `-netdev user`. A DHCP server gives the guest 10.0.2.15/24, the gateway 10.0.2.2 and
 the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection and UDP flow of the
 guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go to `&dns=<ip[:port]>`
-(default 1.1.1.1:53) through the server. The fragment stays in the browser (it isn't sent to the
-page's server). The page reconnects when the WebSocket closes (the guest's connections are reset);
+(default 1.1.1.1:53) through the server. The page reconnects when the WebSocket closes (the guest's connections are reset);
 the status line and the console say how it's going. No inbound connections.
 
 What went wrong is on the page: the bar has the network's state in a word or two (green while
 connected, red on an error; a tap shows the whole message on the status line), a new error shows
 on the status line for 10 s, and every connect, disconnect, refusal and reconnect attempt is in
-the page's event log (`window.vmLog()`, also the console), with the token masked. A browser doesn't
+the page's event log (`window.vmLog()`, also the console), never with the token. A browser doesn't
 tell a page why a server refused its WebSocket, so after a failed attempt the page asks: a plain
-`GET` of the same URL with the token as `?token=`, which `wasm-vm wisp` answers as it would the
+`GET` of the same URL, without the token, and if that's a 401 again with the token as
+`Authorization: Bearer <token>` (never in the URL), which `wasm-vm wisp` answers as it would the
 upgrade (401 for a missing or wrong token, 403 for an origin `--origin` doesn't allow, else 426),
-readable by any page (`Access-Control-Allow-Origin: *` on its refusals). So the page says "the
+readable by any page (`Access-Control-Allow-Origin: *` on its refusals; the header's CORS
+preflight, `OPTIONS`, it allows for the origins it allows). So the page says "the
 server wants a token (401)", "the server refused the token (401)", "the server doesn't allow this
 page's origin (403): start it with --origin <the page's origin>", "no Wisp endpoint at <path>
 (404)", or, with no answer at all, "can't reach the Wisp server at <host:port> (not running? a
 wrong address or port? a firewall?)"; another Wisp server's refusal is "refused the WebSocket
-without saying why". A connection that closes mid-run says so ("the connection closed (1006)"), and
+without saying why". A `wasm-vm wisp` from before the preflight (older than this page) can't be
+asked about the token: with a token the page says "the server wants a token (401) and couldn't be
+asked about this one: a wrong token, or a wasm-vm wisp older than this page". A connection that closes mid-run says so ("the connection closed (1006)"), and
 "reconnected after N failed attempts" once it's back. The event log keeps a failure that repeats
 once for each new reason and then now and then (attempts 2, 4, 8...). The server decides
 where the guest may go (`wasm-vm wisp` alone lists its options: by default no private or loopback
@@ -967,7 +980,7 @@ folder with it (read and write permission; Chrome and Edge only). The page remem
 (its handle in IndexedDB): the next time it boots with it at once if the browser still allows it,
 else it offers "Share <folder> again" (one click to allow it) next to "Pick another folder";
 `pick:new` shows only the picker. `&tag=<tag>` changes the mount tag (default `share`); it can be
-combined with `#wisp=` (`#wisp=...&token=...&share=opfs`). The guest's kernel needs `9p` and
+combined with `#wisp=` (`#wisp=...&share=opfs`). The guest's kernel needs `9p` and
 `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself).
 
 Modes, owners, times, symbolic links, FIFOs, device nodes, hard links and extended attributes are
@@ -1346,7 +1359,8 @@ goes to the console with them, the plain one is the start page (which goes to th
 on a `wasm-vm serve --kernel` or `--bare`, which has no image). The console runs what its URL says,
 else the server's `image/` (`serve --image`, or the site's demo),
 else `kernel` (`serve --kernel`), else `bare.elf` (`serve --bare`). Options after `?` are sent to
-the page's server; the ones after `#` (the token among them) stay in the browser.
+the page's server; the ones after `#` stay in the browser. No secret goes into either (see
+`#wisp=` and `#net=tailscale`).
 
 - `?kernel=<url>`, `?initrd=<url>`, `?append=<command line>` (default
   `console=ttyAMA0 earlycon`), or `?bare=<url>`: what to run instead of what `serve` provides
@@ -1392,8 +1406,10 @@ the page's server; the ones after `#` (the token among them) stay in the browser
 - `?seed=<n>`: the RNG seed the kernel gets (default: random; 0 in check mode)
 - `?rtc=<seconds>|now`: the RTC's time at boot, to the millisecond (default: now; 2026-01-01 in
   check mode)
-- `#wisp=<ws:// or wss:// url>&token=<token>&dns=<ip[:port]>&ipv6=0`: the guest's network through
-  a Wisp server (above, with `wasm-vm wisp`'s half-close, ping and traceroute); without it (or
+- `#wisp=<ws:// or wss:// url>&dns=<ip[:port]>&ipv6=0`: the guest's network through
+  a Wisp server (above, with `wasm-vm wisp`'s half-close, ping and traceroute; its token from the
+  start page or Settings, or an old link's `&token=`, which the console takes out of the address
+  bar at once); without it (or
   `#net=fetch` or `#net=tailscale`) the guest has no network card. IPv4 and, if the server reaches
   it, IPv6; `ipv6=0` keeps the guest IPv4 only
 - `#net=fetch&ports=<port,...>&proxy=<url prefix>&proxyhosts=<host,...>`: the guest's network
@@ -1401,9 +1417,11 @@ the page's server; the ones after `#` (the token among them) stay in the browser
   WebSocketStream or WebSocket); `ports` are the TCP ports that take HTTP or TLS (default
   80,443,8080,8443); `proxy` a CORS proxy for the URLs of all hosts or of `proxyhosts` (e.g.
   `wasm-vm cors-proxy`, above)
-- `#net=tailscale&authkey=<key>&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&dns=<ip[:port]>&ipv6=0&tsverbose=1`:
+- `#net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&dns=<ip[:port]>&ipv6=0&tsverbose=1`:
   the guest's network through the page's own node in your tailnet (above): its machines, and the
-  internet through the exit node; without `authkey` the page shows Tailscale's login link
+  internet through the exit node; the auth key from the start page or Settings (the tab keeps it;
+  an old link's `&authkey=` is taken out of the address bar at once), without one the page shows
+  Tailscale's login link
 - `#share=opfs[:<dir>]|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
   the OPFS directory `share` (not in check mode), `off`: no shared directory
@@ -1446,7 +1464,7 @@ main only when the repository is set up for it; until then the deploy job is ski
    `gh workflow run pages.yml --ref main`), or push to main.
 
 The site is then at `https://<owner>.github.io/wasm-vm/` and boots the demo;
-`#wisp=wss://<your wisp server>/&token=<token>` gives it a network. Pages can't send the COOP/COEP
+`#wisp=wss://<your wisp server>/` (with its token on the start page) gives it a network. Pages can't send the COOP/COEP
 headers that make the page cross-origin isolated (needed for the shared memory of the vCPUs):
 the page's service worker (`web/sw.js`) adds them, so the first visit reloads once. It sends
 `Cross-Origin-Embedder-Policy: require-corp` in every browser (`credentialless` isn't in Safari).
@@ -1526,7 +1544,11 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
 ```
 - The token is required (16 to 256 characters of `A-Z a-z 0-9 . _ ~ -`, e.g.
   `openssl rand -hex 32`). The page sends it as a `wisp-token.<token>` WebSocket subprotocol (other
-  clients may use `?token=` or `Authorization: Bearer`); a wrong one gets HTTP 401.
+  clients may use `Authorization: Bearer <token>`); a wrong one gets HTTP 401. Never in the URL: a
+  request with `?token=` is refused (401, saying why), whatever the token, and the server logs no
+  request's query. To check a server and its token:
+  `curl -i -H "Authorization: Bearer $(cat token)" http://127.0.0.1:8080/` answers
+  `426 Upgrade Required` (the token is right; 401 if not, 403 with an `Origin` it doesn't allow).
 - The egress policy keeps the server from being an open proxy: by default every public address is
   allowed, while private, loopback, link-local, CGNAT, multicast and other non-public ranges (IPv4
   and IPv6, also when a hostname resolves to them) and port 25 are blocked. `--allow`, `--deny`
@@ -1550,7 +1572,7 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
   (traceroute -I and pings' errors need the ping sockets, UDP traceroute nothing), and so do TCP's
   (`tcp icmp errors on`: TCP sockets' `IP_TTL` and error queues).
 - It speaks plain ws://. A page on https (Pages) can only open wss://, so it needs TLS in front of it,
-  which the platforms below provide: the page's URL then has `#wisp=wss://<host>/&token=<token>`.
+  which the platforms below provide: the page's URL then has `#wisp=wss://<host>/`.
   The exception is your own machine: the site on Pages may open `ws://127.0.0.1:8080/` (e.g. the
   container above), after Chrome has asked you whether the site may reach your local network.
 - Check the platform's terms first: some don't allow running a general-purpose proxy.
@@ -1601,7 +1623,7 @@ What `setup.sh` installs:
   manifest and blob checked against its sha256 digest; the previous one stays as `wasm-vm.prev`.
   `/var/lib/wasm-vm-wisp/installed.json` says which digest is installed.
 - `/etc/wasm-vm-wisp/token`: a new random token (64 hex digits), root's only, never printed. The
-  page's link needs it: `sudo cat /etc/wasm-vm-wisp/token`. The service gets a copy from systemd
+  page needs it (its start page's Wisp token): `sudo cat /etc/wasm-vm-wisp/token`. The service gets a copy from systemd
   (`LoadCredential`), so the server itself can't read the file.
 - `/etc/wasm-vm-wisp/wisp.env`: the image to follow (`WISP_IMAGE`) and the server's options
   (`WISP_ARGS`): the pages (`--origin`), at most 16 browsers at once (`--max-conns`), 128 streams
@@ -1642,7 +1664,8 @@ What `setup.sh` installs:
 
 The page reaches the server at `ws://<pi-lan-ip>:8080/`:
 - From a page on `http://localhost` or `http://127.0.0.1` (`wasm-vm serve`):
-  `http://127.0.0.1:8080/#wisp=ws://<pi-lan-ip>:8080/&token=<token>`. Chrome's local network access
+  `http://127.0.0.1:8080/#wisp=ws://<pi-lan-ip>:8080/`, with the token on the start page (or in
+  Settings). Chrome's local network access
   checks (formerly Private Network Access) don't get in the way: they ask only when a page goes to
   a more private address than its own, and the loopback page is already the most private.
 - From an https page (the site on Pages): it can't open `ws://` to a LAN address (mixed content).

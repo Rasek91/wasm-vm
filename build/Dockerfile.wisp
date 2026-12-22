@@ -3,7 +3,7 @@
 #   docker build -f build/Dockerfile.wisp -t wasm-vm-wisp .
 #   openssl rand -hex 32 > token
 #   docker run --rm -p 8080:8080 -e WISP_TOKEN="$(cat token)" wasm-vm-wisp
-#   # the page: #wisp=ws://127.0.0.1:8080/&token=<the token>
+#   # the page: #wisp=ws://127.0.0.1:8080/, the token on its start page (never in a URL)
 #
 # The token comes from the WISP_TOKEN environment variable (a platform's secret). Arguments after
 # the image name replace that default, e.g. a token file mounted as a secret:
