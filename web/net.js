@@ -28,6 +28,7 @@
 // control extension keeps each stream within 1 MiB of what the guest took (engine/net/nat.zig).
 
 import { fetchOptions } from './fetchnet.js';
+import { lnaState, lnaTarget, lnaText, mixedContent } from './lna.js';
 import { logEvent } from './log.js';
 import { tailnetOptions } from './tailnet.js';
 
@@ -105,9 +106,13 @@ export function keepWispToken(url, token, session = globalThis.sessionStorage) {
 // upgrade (401 for a missing or wrong token, 403 for an origin it doesn't allow, else 426), lets
 // any page read the answer, and answers the second's CORS preflight for the origins it allows (one
 // from before that can't: the token's check fails, and the page says so); another server's answer
-// the page may not read, and no answer at all is a server it can't reach. `fetchImpl`: for tests.
-// Returns { kind: 'token' | 'origin' | 'path' | 'refused' | 'unreachable' | 'accepts', text }.
-export async function diagnoseWisp(url, token, { origin = globalThis.location?.origin, fetchImpl = fetch } = {}) {
+// the page may not read, and no answer at all is a server it can't reach, or one that Chrome's
+// Local Network Access keeps this page from (lna.js: a page on the web and a server on this device
+// or the local network; the permission's state tells them apart, once Chrome has blocked it).
+// `page`, `fetchImpl`, `permissions`: for tests.
+// Returns { kind: 'token' | 'origin' | 'path' | 'refused' | 'unreachable' | 'lna' | 'accepts', text }.
+export async function diagnoseWisp(url, token, { origin = globalThis.location?.origin, page = globalThis.location?.href, fetchImpl = fetch,
+  permissions = globalThis.navigator?.permissions } = {}) {
   const target = new URL(splitWispUrl(url).url.replace(/^ws/, 'http'));
   const options = { cache: 'no-store', credentials: 'omit', redirect: 'manual', signal: AbortSignal.timeout?.(DIAGNOSE_MS) };
   let response;
@@ -126,8 +131,10 @@ export async function diagnoseWisp(url, token, { origin = globalThis.location?.o
       await fetchImpl(target, { ...options, mode: 'no-cors' });
       return { kind: 'refused', text: 'the server answered but refused the WebSocket without saying why (a wrong or missing token, or an origin it doesn\'t allow?)' };
     } catch {
-      return { kind: 'unreachable', text: `can't reach the Wisp server at ${target.host} (not running? a wrong address or port? a firewall?` +
-        `${/^wss:/.test(url) ? ' a certificate this browser doesn\'t trust?' : ''})` };
+      const text = `can't reach the Wisp server at ${target.host} (not running? a wrong address or port? a firewall?` +
+        `${/^wss:/.test(url) ? ' a certificate this browser doesn\'t trust?' : ''})`;
+      const lna = lnaTarget(target.hostname, page);
+      return (lna && lnaText('the Wisp server', target.host, lna, await lnaState(lna, permissions), text)) ?? { kind: 'unreachable', text };
     }
   }
   switch (response.status) {
@@ -193,6 +200,9 @@ export class WispSocket {
     this.wasOpen = false;
     this.diagnosis = null;
     logEvent('wisp', 'info', `connecting to ${shownUrl(url)}`);
+    // ws:// from a page on https://: said before it's tried (lna.js).
+    this.mixed = mixedContent(url);
+    if (this.mixed) logEvent('wisp', this.mixed.block ? 'error' : 'warn', `${shownUrl(url)}: ${this.mixed.text}`);
     this.connect();
   }
 
@@ -262,7 +272,8 @@ export class WispSocket {
       this.status({ state: 'closed', error: this.diagnosis?.text ?? `closed (${how})`, retryMs });
       // (A WebSocket that the page may not open at all, e.g. ws:// from a page on https://, says so itself.)
       const failure = this.failures;
-      const done = code === 0 ? Promise.resolve({ kind: 'blocked', text: `the browser won't open it: ${reason}` }) : this.diagnose(this.url, this.token);
+      const done = code === 0 ? Promise.resolve(this.mixed?.block ? { kind: 'mixed', text: this.mixed.text } :
+        { kind: 'blocked', text: `the browser won't open it: ${reason}` }) : this.diagnose(this.url, this.token);
       done.then((d) => {
         if (this.stopped || this.failures !== failure || this.open) return;
         this.diagnosis = d;

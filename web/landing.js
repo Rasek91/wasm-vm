@@ -25,6 +25,7 @@
 // window.vmLanding for the tests: { read(), url(), show(settings), start() }.
 import { AUTHKEY_SESSION, IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
   settingsUrl, virglLikely } from './settings.js';
+import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES } from './keymap.js';
@@ -347,6 +348,8 @@ async function update() {
   }
   if (phone() && Number(s.ram) > PHONE_RAM) notes.push(['warn', `more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`]);
   if (s.net === 'tailscale') notes.push(['', s.authkey ? 'The auth key stays in this tab only: it isn\'t in the link nor stored' : 'Without an auth key the console shows Tailscale\'s login']);
+  const lna = netHint(s);
+  if (lna) notes.push([lna.level, lna.text]);
   if (s.net === 'wisp' && s.token) notes.push(['', 'The token isn\'t in the link: this browser keeps it (this tab, and the remembered settings), and it goes to the Wisp server only, in the WebSocket\'s handshake']);
   if (s.share === 'pick') notes.push(['', 'The console asks for the folder when it starts']);
   if (displayOn && s.gpu.includes('venus') && !navigator.gpu) notes.push(['warn', 'This browser has no WebGPU: no Vulkan']);
@@ -367,9 +370,22 @@ async function update() {
   byId('start-top-what').textContent = what;
 }
 
+// The Wisp server's or the CORS proxy's URL, if the network has one.
+const netUrl = (s) => (s.net === 'wisp' ? s.wisp : s.net === 'fetch' ? s.proxy : '') || '';
+
+// Chrome's Local Network Access permissions as known now (lna.js), the notes again when they change.
+const lnaStates = watchLocalNetwork(() => update());
+
+// A note about the server's URL from a page on the web: mixed content, Local Network Access.
+function netHint(s) {
+  const url = netUrl(s);
+  return url ? lnaHint(s.net === 'wisp' ? 'the Wisp server' : 'the CORS proxy', url, knownState(url, lnaStates)) : null;
+}
+
 // Start: remembered for the image, the secrets into this tab (a Wisp token, a Tailscale key), then
-// the console.
-function start(s = read()) {
+// the console. A server on this device or the local network, from a page on the web: Chrome's
+// prompt for it now (lna.js askLocalNetwork), while the user is here, and the console after the answer.
+async function start(s = read()) {
   const bad = problem(s);
   if (bad || ($('boot').value === 'resume' && !s.resume)) {
     byId('problem').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -378,6 +394,12 @@ function start(s = read()) {
   if (s.reset && !confirm('Discard this image\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
   remember(s);
   keepSecrets(s);
+  const url = netUrl(s);
+  if (url && knownState(url, lnaStates) === 'prompt') {
+    byId('notes').prepend(Object.assign(document.createElement('li'), { className: 'warn',
+      textContent: 'Chrome asks whether this page may reach the server: answer its prompt (Allow lets the console connect)' }));
+    await askLocalNetwork(url, { timeoutMs: 60_000 });
+  }
   location.assign(settingsUrl(s, CONSOLE));
 }
 

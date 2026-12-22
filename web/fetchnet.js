@@ -35,6 +35,8 @@
 // CA's certificate as a newc cpio archive that the page appends to the image's initramfs, so the
 // image's /init can add it to the guest's CA bundle).
 
+import { lnaTarget } from './lna.js';
+
 // Bytes of a response (or a WebSocket's messages) on their way to the engine before reading waits;
 // and of the guest's WebSocket messages the browser hasn't sent before the guest's upload waits.
 const WINDOW = 1 << 20;
@@ -284,7 +286,8 @@ export class FetchBackend {
       if (controller.signal.aborted) return;
       let why = `fetch(${target}) failed: ${e.name}: ${e.message}. The browser refused the request or couldn't complete it: ` +
         (target !== url && this.proxy && target.startsWith(this.proxy.prefix)
-          ? `the CORS proxy (#proxy=${this.proxy.host}) may not be running or may not allow this page, or the connection failed `
+          ? `the CORS proxy (#proxy=${this.proxy.host}) may not be running or may not allow this page, or the connection failed` +
+            `${lnaTarget(this.proxy.host.replace(/:\d+$/, '')) ? ', or Chrome\'s Local Network Access keeps this page from it (the page\'s event log says)' : ''} `
           : 'the site may not allow cross-origin requests (CORS), the name may not exist, or the connection failed ') +
         '(the browser console says which).';
       // A redirect to somewhere fetch() may not go? fetch() hides where (redirect: manual).

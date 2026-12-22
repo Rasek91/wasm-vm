@@ -20,6 +20,7 @@
 
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
+import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { keepWispToken, wispToken } from './net.js';
 
 const STORE = 'wasm-vm-settings';
@@ -257,6 +258,10 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   const note = dialog.querySelector('#settings-note');
   const cores = navigator.hardwareConcurrency || 1;
   const imageDefaults = new Map();
+  // The Wisp server's or the CORS proxy's URL, and Chrome's Local Network Access permissions as
+  // known now (lna.js): the hints again when they change.
+  const netUrl = (s) => (s.net === 'wisp' ? s.wisp : s.net === 'fetch' ? s.proxy : '') || '';
+  const lnaStates = watchLocalNetwork(() => dialog.open && update());
 
   const fill = (select, items) => {
     select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
@@ -314,6 +319,9 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const hints = [];
     if (phone() && Number(s.ram) > PHONE_RAM) hints.push(`more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`);
     if (s.net === 'tailscale' && s.authkey) hints.push('the auth key stays in this tab only: it isn\'t in the URL above nor stored');
+    const url = netUrl(s);
+    const lna = url && lnaHint(s.net === 'wisp' ? 'the Wisp server' : 'the CORS proxy', url, knownState(url, lnaStates), { button: 'Apply' });
+    if (lna) hints.push(lna.text.replace(/^(The|This|An) /, (w) => w.toLowerCase()));
     if (s.net === 'wisp' && s.token) hints.push('the token is kept in this browser (this tab, and the remembered settings), never in the URL above');
     if (s.net === 'tailscale' && !s.authkey) hints.push('without an auth key the bar shows a "Log in to Tailscale" link');
     if (s.share === 'pick') hints.push('the page asks for the folder when it starts');
@@ -426,12 +434,18 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     save(stored);
     show(withRemembered({ ...settingsOf(new URL(location.origin + location.pathname)), image: read().image, net: 'none' }));
   };
-  form.onsubmit = (e) => {
+  form.onsubmit = async (e) => {
     e.preventDefault();
     const s = read();
     if (problem(s)) return;
     remember(s);
     keepSecrets(s);
+    // (A server on this device or the local network: Chrome's prompt for it now, lna.js.)
+    const url = netUrl(s);
+    if (url && knownState(url, lnaStates) === 'prompt') {
+      note.textContent = 'Chrome asks whether this page may reach the server: answer its prompt';
+      await askLocalNetwork(url, { timeoutMs: 60_000 });
+    }
     dialog.close();
     go(settingsUrl(s));
   };

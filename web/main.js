@@ -257,6 +257,7 @@ import { Terminals, clipboardKeys, fitXterm } from './terms.js';
 import { GuestClipboard } from './clipboard.js';
 import { layout, memoryDescriptor } from './vm.js';
 import { logEvent } from './log.js';
+import { askLocalNetwork, lnaTarget, lnaText } from './lna.js';
 import { netOptions, shownUrl, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
@@ -761,11 +762,26 @@ function wispSummary(s) {
   const say = (level, kind, short, text) => ({ level, kind, short, text, key: `${kind} ${text}` });
   if (s.state === 'open') return say('info', 'open', 'net: wisp', `connected to the Wisp server ${shownUrl(s.url)}`);
   const short = { token: 'net: token refused', origin: 'net: origin refused', path: 'net: wrong path', unreachable: 'net: server unreachable',
-    refused: 'net: refused', blocked: 'net: blocked', accepts: 'net: reconnecting' }[s.kind];
+    refused: 'net: refused', blocked: 'net: blocked', lna: 'net: blocked by Chrome', mixed: 'net: needs wss://', accepts: 'net: reconnecting' }[s.kind];
   if (!s.error) return say('info', 'connecting', 'net: connecting…', `connecting to the Wisp server ${shownUrl(s.url)}`);
   const level = s.kind === 'accepts' || (!s.kind && /^the connection closed/.test(s.error)) ? 'warn' : 'error';
   return say(level, s.kind ?? 'closed', short ?? (level === 'warn' ? 'net: reconnecting' : 'net: no server'),
     `Wisp server ${shownUrl(s.url)}: ${s.error}${s.state === 'closed' && s.retryMs ? `, trying again in ${s.retryMs / 1000} s` : ', trying again'}`);
+}
+
+// The fetch network's CORS proxy on this device or the local network, from a page on the web:
+// Chrome's Local Network Access asks first (lna.js), and the fetch network's worker can't show
+// its prompt, so the page asks (once, now: lna.js askLocalNetwork); if Chrome says no, the event
+// log and the status line say so and how to allow it.
+function proxyAccess(prefix) {
+  askLocalNetwork(prefix).then((state) => {
+    const url = new URL(prefix);
+    const said = lnaText('the CORS proxy', url.host, lnaTarget(url.hostname), state, `the fetch network can't reach the CORS proxy at ${url.host} ` +
+      '(not running? a wrong address or port?)');
+    if (!said) return;
+    logEvent('fetch', said.kind === 'lna' ? 'error' : 'warn', said.text);
+    if (said.kind === 'lna') status(`net: ${said.text}`, true, 15_000);
+  });
 }
 
 // The network's state in the bar (#net-state: a word or two, coloured; a tap shows all of it on
@@ -1291,6 +1307,7 @@ async function main() {
       fetchCa = replayCa;
     } else {
       status('starting the fetch network');
+      if (network.proxy) proxyAccess(network.proxy.prefix);
       wisp = await FetchNet.start(network, {
         deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
         onStatus: (s) => {
