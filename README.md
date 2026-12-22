@@ -635,6 +635,50 @@ where the guest may go (`wasm-vm wisp` alone lists its options: by default no pr
 addresses). The card hands the guest TCP data in segments of up to 64 KiB (as from a card with
 receive offloads: one frame and one interrupt instead of ~45).
 
+A page on the web (the live site) and a server on this machine or at home meet two browser rules,
+and the page says which one stopped it: the badge ("net: blocked by Chrome", "net: needs wss://"),
+the status line and the event log; the start page and Settings say so as soon as such a URL is
+entered.
+- Local Network Access (Chrome 142 and later): a page on a public address may reach this device
+  (127.0.0.1, `localhost`, `::1`) only once the site is allowed "Apps on device", and the local
+  network (10/8, 172.16/12, 192.168/16, link-local, IPv6 ULA, `.local` names, Tailscale's
+  100.64.0.0/10 and so `*.ts.net` names) only once it is allowed "Local network". Chrome asks the
+  first time ("Access other apps and services on this device", "Access other devices on your
+  local network"); Start on the start page (Apply in Settings) makes that first request, so the
+  prompt comes there and not in the console, whose fetch network can't show it from its worker.
+  Headless Chrome says no without asking. A blocked connection looks to the page just like a
+  server that isn't running; the permission's state tells them apart, so once Chrome has blocked
+  it the page says "Chrome blocks this page from reaching the Wisp server at 127.0.0.1:8081 on this
+  device (Local Network Access: "Apps on device" isn't allowed for this site), so whether it runs
+  can't be told: allow it: ...", and before that, with Chrome's question still open, the "can't
+  reach" text adds "or Chrome's Local Network Access: it asks ...". The same for the fetch
+  network's CORS proxy (`#proxy=`).
+- Mixed content: a page on `https://` can't open an unencrypted `ws://` (or fetch `http://`) to
+  anything but this device. Chrome lets it through to a private IP address or a `.local` name, as
+  a local network request ("Local network" allowed; it warns that this is deprecated); any other
+  name (`pi.lan`, `*.ts.net`) or a public address it refuses at once, and so do other browsers.
+  The page says so before it connects.
+
+The ways out:
+1. Allow it: the lock icon left of the address → Site settings → "Apps on device" (a server on
+   this machine) or "Local network" (one at home or on the tailnet) → Allow, then reload.
+2. A local page: `wasm-vm serve`, or the site served from this machine
+   (`python3 -m http.server --directory zig-out/site`), at `http://127.0.0.1:8080/`. A loopback page
+   is already the most private, so there is nothing to allow, and on `http://` a `ws://` is fine.
+3. A public `wss://` address: the server behind a domain with a certificate (a reverse proxy, or a
+   platform: see [the container](#the-network-wasm-vm-wisp-in-a-container)), or Tailscale Funnel.
+   A public address needs no permission. (`tailscale serve` gives `wss://<machine>.<tailnet>.ts.net/`
+   with a certificate, but that name is a 100.x address: "Local network" still applies.)
+4. An admin policy: `LocalNetworkAllowedForUrls` and `LoopbackNetworkAllowedForUrls` (Chrome before
+   the two: `LocalNetworkAccessAllowedForUrls`) list the sites allowed without asking, e.g.
+   `["https://rasek91.github.io"]` in a JSON file in `/etc/opt/chrome/policies/managed/` on Linux.
+   For tests only: `--disable-features=LocalNetworkAccessChecks` turns the checks off.
+
+The [Pi at home](#the-network-on-a-raspberry-pi) and a phone on the live site: the phone needs
+`wss://` (3: Tailscale Serve on a phone in the tailnet, with "Local network" allowed; or Funnel or a
+domain), or a page served on the LAN. `ws://<pi-lan-ip>:8080/` from the live site works only in
+Chrome with "Local network" allowed, and only while Chrome still lets `ws://` through.
+
 Wisp itself has no half-close, no ICMP and no flow control towards the client, so `wasm-vm wisp`
 and the engine add Wisp v2 extensions of their own, which they use only when both list them in the
 handshake (other Wisp servers work as before, without them):
@@ -1704,12 +1748,15 @@ The page reaches the server at `ws://<pi-lan-ip>:8080/`:
   Settings). Chrome's local network access
   checks (formerly Private Network Access) don't get in the way: they ask only when a page goes to
   a more private address than its own, and the loopback page is already the most private.
-- From an https page (the site on Pages): it can't open `ws://` to a LAN address (mixed content).
+- From an https page (the site on Pages): browsers don't open `ws://` to a LAN address (mixed
+  content); Chrome does for now, only with "Local network" allowed for the site (see
+  "The ways out" in Usage, by the Wisp server), and a phone needs `wss://`.
   Its way to the Pi is the page's Tailscale backend with the Pi as the exit node. Devices in the
   tailnet can also get `wss://` from the Pi without opening anything to the internet:
   `sudo tailscale serve --bg --https=443 http://127.0.0.1:8080` gives
   `wss://<pi>.<tailnet>.ts.net/` (HTTPS within the tailnet only, with the tailnet's HTTPS
-  certificates turned on in the admin console's DNS page; `tailscale serve reset` undoes it).
+  certificates turned on in the admin console's DNS page; `tailscale serve reset` undoes it); a
+  page on the web still needs "Local network" allowed for it (a 100.x address).
   Tailscale Funnel would put the same on the internet; `deploy/pi/` doesn't turn it on.
 - Older binaries (before `--allow-only` took port rules alone) refuse every stream with the
   options above: follow `main`, or remove the `--allow port:` rules and `--allow-only` before
