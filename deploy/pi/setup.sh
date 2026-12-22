@@ -169,4 +169,4 @@ CONF
 fi
 
 step "done"
-echo "the page: #wisp=ws://<this machine's address>:$port/&token=<sudo cat /etc/wasm-vm-wisp/token>"
+echo "the page: #wisp=ws://<this machine's address>:$port/, with the token (sudo cat /etc/wasm-vm-wisp/token) on its start page or in Settings, never in the URL"

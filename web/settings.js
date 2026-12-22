@@ -11,12 +11,16 @@
 // nor the one-shot ones: fresh, resume, reset), and the Wisp
 // server's URL and token, the CORS proxy and the Tailscale host name and exit node. A visit to the
 // page without any of these options (only ?image=, or nothing) gets that image's remembered ones
-// put into its URL before it starts ("Reset to defaults" forgets them). A Tailscale auth key is
-// never put into localStorage nor into the URL: it stays in this tab's sessionStorage, which
-// tailnet.js reads when the URL has no &authkey=.
+// put into its URL before it starts ("Reset to defaults" forgets them).
+// Secrets are never in the URL. The Wisp token goes to the console in this tab's sessionStorage
+// (net.js keepWispToken, for that server's URL), and is remembered with the settings; the console
+// takes the tab's, else the remembered one, for the same server (net.js wispToken). A Tailscale
+// auth key is never put into localStorage: it stays in this tab's sessionStorage, which
+// tailnet.js reads.
 
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
+import { keepWispToken, wispToken } from './net.js';
 
 const STORE = 'wasm-vm-settings';
 export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
@@ -124,7 +128,7 @@ export function problem(s) {
 }
 
 // The URL for these settings, from `from` (the page's URL): the options the panel doesn't set stay.
-// With `withKey`, a Tailscale auth key goes into it too (never: the panel keeps it in the tab).
+// No secret goes into it (keepSecrets keeps them for the console), and an old one in `from` goes.
 export function settingsUrl(s, from = location) {
   const search = new URLSearchParams(from.search);
   const hash = new URLSearchParams(from.hash.slice(1));
@@ -153,7 +157,6 @@ export function settingsUrl(s, from = location) {
     if (s.proxy) hash.set('proxy', s.proxy);
   } else if (s.net === 'wisp') {
     hash.set('wisp', s.wisp);
-    if (s.token) hash.set('token', s.token);
   } else if (s.net === 'tailscale') {
     hash.set('net', 'tailscale');
     if (s.hostname) hash.set('hostname', s.hostname);
@@ -185,7 +188,7 @@ export function applyRemembered() {
   const remembered = stored.images?.[imageKey(search.get('image'))];
   if (!remembered) return false;
   const s = { ...settingsOf(location), ...remembered, image: imageKey(search.get('image')), check: '', fresh: '', resume: '', reset: false };
-  if (s.net === 'wisp') Object.assign(s, { wisp: stored.wisp?.url ?? '', token: stored.wisp?.token ?? '' });
+  if (s.net === 'wisp') s.wisp = stored.wisp?.url ?? '';
   if (s.net === 'fetch') s.proxy = stored.proxy ?? '';
   if (s.net === 'tailscale') Object.assign(s, { hostname: stored.tailscale?.hostname ?? '', exitnode: stored.tailscale?.exitnode ?? '' });
   if (problem(s)) return false;
@@ -208,6 +211,18 @@ export function remember(s) {
   if (s.net === 'fetch') stored.proxy = s.proxy;
   if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
   save(stored);
+}
+
+// The secrets of settings `s`, for the console they start (this tab's sessionStorage, as net.js
+// and tailnet.js read them): the Wisp token for its server, the Tailscale auth key.
+export function keepSecrets(s) {
+  try {
+    if (s.net === 'wisp') keepWispToken(s.wisp, s.token);
+    if (s.net === 'tailscale' && s.authkey) sessionStorage.setItem(AUTHKEY_SESSION, s.authkey);
+    else sessionStorage.removeItem(AUTHKEY_SESSION);
+  } catch {
+    // (storage off: the console goes without them)
+  }
 }
 
 // Goes to `url`: a reload when only the fragment changes (assigning that only scrolls).
@@ -296,6 +311,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const hints = [];
     if (phone() && Number(s.ram) > PHONE_RAM) hints.push(`more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`);
     if (s.net === 'tailscale' && s.authkey) hints.push('the auth key stays in this tab only: it isn\'t in the URL above nor stored');
+    if (s.net === 'wisp' && s.token) hints.push('the token is kept in this browser (this tab, and the remembered settings), never in the URL above');
     if (s.net === 'tailscale' && !s.authkey) hints.push('without an auth key the bar shows a "Log in to Tailscale" link');
     if (s.share === 'pick') hints.push('the page asks for the folder when it starts');
     if (s.gpu !== '2d' && s.display && s.gpu.includes('venus') && !navigator.gpu) hints.push('this browser has no WebGPU: no Vulkan');
@@ -361,7 +377,8 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   // Empty fields of the network from what's remembered.
   const withRemembered = (s) => {
     const stored = load();
-    if (!s.wisp && stored.wisp) Object.assign(s, { wisp: stored.wisp.url ?? '', token: s.token || stored.wisp.token || '' });
+    if (!s.wisp && stored.wisp) s.wisp = stored.wisp.url ?? '';
+    if (s.wisp && !s.token) s.token = wispToken(s.wisp);
     if (!s.proxy && stored.proxy) s.proxy = stored.proxy;
     if (!s.hostname && stored.tailscale?.hostname) s.hostname = stored.tailscale.hostname;
     if (!s.exitnode && stored.tailscale?.exitnode) s.exitnode = stored.tailscale.exitnode;
@@ -411,8 +428,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const s = read();
     if (problem(s)) return;
     remember(s);
-    if (s.net === 'tailscale' && s.authkey) sessionStorage.setItem(AUTHKEY_SESSION, s.authkey);
-    else sessionStorage.removeItem(AUTHKEY_SESSION);
+    keepSecrets(s);
     dialog.close();
     go(settingsUrl(s));
   };

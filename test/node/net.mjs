@@ -1,12 +1,33 @@
 // The guest network's worker end (web/net.js NetHost): a held packet is offered again only once its
 // connection has room for it, and the packets of its stream after it wait their turn. The main
 // thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting, and what it says
-// (diagnoseWisp, the event log) when the server refuses or is away. Part of
+// (diagnoseWisp, the event log) when the server refuses or is away. The token never in a URL:
+// not on the WebSocket's nor on diagnoseWisp's, and an old link's taken out of the page's. Part of
 // `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
 import { logEntries } from '../../web/log.js';
-import { diagnoseWisp, NetHost, shownUrl, WispSocket } from '../../web/net.js';
+import { diagnoseWisp, keepWispToken, netOptions, NetHost, shownUrl, splitWispUrl, WISP_SESSION, WispSocket, wispToken } from '../../web/net.js';
+import '../../web/secrets.js';
+
+// A Storage for sessionStorage and localStorage.
+class MemoryStorage {
+  constructor() {
+    this.map = new Map();
+  }
+
+  getItem(k) {
+    return this.map.has(k) ? this.map.get(k) : null;
+  }
+
+  setItem(k, v) {
+    this.map.set(k, String(v));
+  }
+
+  removeItem(k) {
+    this.map.delete(k);
+  }
+}
 
 // A Wisp DATA packet for stream `id`.
 function data(id, payload) {
@@ -59,15 +80,17 @@ const tests = {
     assert.deepEqual(posted, []);
   },
 
-  async 'reconnecting: v1 every other try after two failures, never once the server took v2'() {
+  async 'reconnecting: v1 every other try after two failures (never with a token), never once the server took v2'() {
     // A WebSocket that fails or opens as told; setTimeout runs the retries at once.
     const opened = [];
+    const offered = [];
     let behave = 'fail';
     class FakeSocket {
       constructor(url, protocols) {
         this.url = url;
         this.protocol = '';
         opened.push(protocols.length ? `v2 ${url}` : `v1 ${url}`);
+        offered.push(protocols);
         queueMicrotask(() => {
           if (behave === 'open' && protocols.includes('wisp-v2')) {
             this.protocol = 'wisp-v2';
@@ -87,11 +110,21 @@ const tests = {
       await new Promise((r) => realTimeout(r, 0));
     };
     try {
-      const w = new WispSocket({ url: 'ws://s/', token: 't0123456789abcdef' }, { deliver: () => {}, onStatus: () => {},
+      // With a token, a server that never answers: v2 every time, the token as a subprotocol only.
+      const t = new WispSocket({ url: 'ws://s/', token: 't0123456789abcdef' }, { deliver: () => {}, onStatus: () => {},
         diagnose: async () => ({ kind: 'unreachable', text: 'away' }) });
       for (let i = 0; i < 4; i++) await step();
-      // A server that never answers: v2, v2, then v1 (token in the URL) every other time.
-      assert.deepEqual(opened.slice(0, 5), ['v2 ws://s/', 'v2 ws://s/', 'v1 ws://s/?token=t0123456789abcdef', 'v2 ws://s/', 'v1 ws://s/?token=t0123456789abcdef']);
+      assert.deepEqual(opened.slice(0, 5), ['v2 ws://s/', 'v2 ws://s/', 'v2 ws://s/', 'v2 ws://s/', 'v2 ws://s/']);
+      assert.ok(offered.every((p) => p.join() === 'wisp-v2,wisp-token.t0123456789abcdef'));
+      t.stopped = true;
+      await step();
+      pending.length = 0;
+      opened.length = 0;
+      // Without one: v2, v2, then v1 every other time.
+      const w = new WispSocket({ url: 'ws://s/', token: null }, { deliver: () => {}, onStatus: () => {},
+        diagnose: async () => ({ kind: 'unreachable', text: 'away' }) });
+      for (let i = 0; i < 4; i++) await step();
+      assert.deepEqual(opened.slice(0, 5), ['v2 ws://s/', 'v2 ws://s/', 'v1 ws://s/', 'v2 ws://s/', 'v1 ws://s/']);
       // It comes up and takes v2; then it goes away for a while: v2 only from now on.
       behave = 'open';
       opened.length = 0;
@@ -113,17 +146,34 @@ const tests = {
 };
 
 Object.assign(tests, {
-  async 'why a WebSocket failed: the plain GET of the same URL, with the token'() {
+  async 'why a WebSocket failed: the plain GET of the same URL, then with the token as Authorization'() {
     const seen = [];
-    const answer = (status) => async (url, options) => {
-      seen.push(`${options.mode ?? 'cors'} ${url}`);
-      return { status };
+    const answer = (status, withToken = status) => async (url, options) => {
+      const auth = options.headers?.Authorization;
+      seen.push(`${options.mode ?? 'cors'} ${url}${auth ? ` ${auth}` : ''}`);
+      return { status: auth ? withToken : status };
     };
     const at = { origin: 'https://page.example' };
     assert.equal((await diagnoseWisp('ws://h:1/w/', 'tok0123456789abcd', { ...at, fetchImpl: answer(401) })).kind, 'token');
-    assert.deepEqual(seen, ['cors http://h:1/w/?token=tok0123456789abcd']);
+    assert.deepEqual(seen, ['cors http://h:1/w/', 'cors http://h:1/w/ Bearer tok0123456789abcd']);
+    // (A ?token= in the URL never goes: netOptions takes it out, and so does this.)
+    seen.length = 0;
+    await diagnoseWisp('ws://h:1/w/?a=1&token=tok0123456789abcd', 'tok0123456789abcd', { ...at, fetchImpl: answer(401, 426) });
+    assert.deepEqual(seen, ['cors http://h:1/w/?a=1', 'cors http://h:1/w/?a=1 Bearer tok0123456789abcd']);
     assert.match((await diagnoseWisp('wss://h/', null, { ...at, fetchImpl: answer(401) })).text, /wants a token/);
     assert.match((await diagnoseWisp('wss://h/', 'x'.repeat(16), { ...at, fetchImpl: answer(401) })).text, /refused the token/);
+    assert.equal((await diagnoseWisp('wss://h/', 'x'.repeat(16), { ...at, fetchImpl: answer(401, 426) })).kind, 'accepts');
+    // A server that wants none: asked once, without it.
+    seen.length = 0;
+    assert.equal((await diagnoseWisp('wss://h/', 'x'.repeat(16), { ...at, fetchImpl: answer(426) })).kind, 'accepts');
+    assert.equal(seen.length, 1);
+    // A server from before the preflight (the request with the header fails): it says so.
+    const old = await diagnoseWisp('wss://h/', 'x'.repeat(16), { ...at, fetchImpl: async (url, options) => {
+      if (options.headers) throw new TypeError('Failed to fetch');
+      return { status: 401 };
+    } });
+    assert.equal(old.kind, 'token');
+    assert.match(old.text, /older than this page/);
     const origin = await diagnoseWisp('wss://h/', null, { ...at, fetchImpl: answer(403) });
     assert.equal(origin.kind, 'origin');
     assert.match(origin.text, /--origin https:\/\/page\.example/);
@@ -158,7 +208,7 @@ Object.assign(tests, {
     try {
       const before = logEntries().length;
       const w = new WispSocket({ url: 'ws://s/?token=secret0123456789', token: null }, { deliver: () => {}, onStatus: (s) => statuses.push(s),
-        diagnose: async () => (kind === 'token' ? { kind, text: 'the server refused the token (401): &token= is wrong' } : { kind, text: 'can\'t reach it' }) });
+        diagnose: async () => (kind === 'token' ? { kind, text: 'the server refused the token (401): the Wisp token in Settings is wrong' } : { kind, text: 'can\'t reach it' }) });
       for (let i = 0; i < 3; i++) {
         await flush();
         await flush();
@@ -177,8 +227,8 @@ Object.assign(tests, {
       // Connecting, then attempt 1 (token), 2 (again: a power of two), not 3; then the new reason (4).
       assert.deepEqual(logged.map((e) => `${e.level} ${e.text.replace(/;.*/, '')}`), [
         'info connecting to ws://s/?token=...',
-        'error ws://s/?token=...: the server refused the token (401): &token= is wrong',
-        'error ws://s/?token=...: the server refused the token (401): &token= is wrong',
+        'error ws://s/?token=...: the server refused the token (401): the Wisp token in Settings is wrong',
+        'error ws://s/?token=...: the server refused the token (401): the Wisp token in Settings is wrong',
         'error ws://s/?token=...: can\'t reach it',
       ]);
       assert.ok(logged.every((e) => !e.text.includes('secret0123456789')));
@@ -188,6 +238,58 @@ Object.assign(tests, {
     } finally {
       globalThis.WebSocket = realSocket;
       globalThis.setTimeout = realTimeout;
+    }
+  },
+});
+
+Object.assign(tests, {
+  async 'the secrets out of URLs: a Wisp URL\'s ?token=, an old link\'s &token= and &authkey=, the token kept per server'() {
+    assert.deepEqual(splitWispUrl('wss://h/w/'), { url: 'wss://h/w/', token: null });
+    assert.deepEqual(splitWispUrl('wss://h/w/?token=a%2Bb'), { url: 'wss://h/w/', token: 'a+b' });
+    assert.deepEqual(splitWispUrl('wss://h/?x=1&TOKEN=t&y=2'), { url: 'wss://h/?x=1&y=2', token: 't' });
+    assert.deepEqual(splitWispUrl('wss://h/?tokens=1'), { url: 'wss://h/?tokens=1', token: null });
+    const session = new MemoryStorage();
+    const local = new MemoryStorage();
+    // An old link (secrets.js): the token into the tab, for that server; the rest of the fragment as it was.
+    const take = globalThis.vmTakeSecrets;
+    assert.equal(take('#wisp=ws://127.0.0.1:8081/&token=secret0123456789ab&dns=9.9.9.9&share=opfs:x', session),
+      'wisp=ws://127.0.0.1:8081/&dns=9.9.9.9&share=opfs:x');
+    assert.deepEqual(JSON.parse(session.getItem(WISP_SESSION)), { url: 'ws://127.0.0.1:8081/', token: 'secret0123456789ab' });
+    assert.equal(take('#wisp=ws%3A%2F%2Fh%2F%3Ftoken%3Dsecret0123456789ab&display=1', session), 'wisp=ws://h/&display=1');
+    assert.deepEqual(JSON.parse(session.getItem(WISP_SESSION)), { url: 'ws://h/', token: 'secret0123456789ab' });
+    assert.equal(take('#wisp=ws%3A%2F%2Fh%2F%3Fa%3D1%26token%3Dsecret0123456789ab', session), 'wisp=ws://h/?a%3D1');
+    assert.equal(take('#wisp=ws://h/&dns=9.9.9.9', session), null);
+    assert.equal(take('', session), null);
+    assert.equal(take('#display=1&token=x', session), 'display=1');
+    // And a Tailscale auth key (where tailnet.js reads it).
+    assert.equal(take('#net=tailscale&authkey=tskey-auth-k0123-abcdef&hostname=n', session), 'net=tailscale&hostname=n');
+    assert.equal(session.getItem('wasm-vm-tailscale-authkey'), 'tskey-auth-k0123-abcdef');
+    // A tab that can't keep them: the URL keeps them.
+    const full = { getItem: () => null, setItem: () => {
+      throw new Error('QuotaExceededError');
+    }, removeItem: () => {} };
+    assert.equal(take('#wisp=ws://h/&token=secret0123456789ab', full), null);
+    assert.equal(netOptions('#wisp=ws://h/&token=secret0123456789ab').token, 'secret0123456789ab');
+    // The token kept: this tab's for its server, else the remembered one for its server, else none.
+    keepWispToken('ws://a/', 'tabtoken0123456789', session);
+    local.setItem('wasm-vm-settings', JSON.stringify({ wisp: { url: 'ws://b/', token: 'stored0123456789ab' } }));
+    assert.equal(wispToken('ws://a/', { session, local }), 'tabtoken0123456789');
+    assert.equal(wispToken('ws://b/', { session, local }), 'stored0123456789ab');
+    assert.equal(wispToken('ws://c/', { session, local }), '');
+    // netOptions: the URL without it, the token from the old fragment, else what's kept.
+    const real = { s: globalThis.sessionStorage, l: globalThis.localStorage };
+    try {
+      globalThis.sessionStorage = session;
+      globalThis.localStorage = local;
+      assert.deepEqual([netOptions('#wisp=ws://a/').url, netOptions('#wisp=ws://a/').token], ['ws://a/', 'tabtoken0123456789']);
+      assert.deepEqual([netOptions('#wisp=ws://b/').url, netOptions('#wisp=ws://b/').token], ['ws://b/', 'stored0123456789ab']);
+      assert.equal(netOptions('#wisp=ws://c/').token, null);
+      const q = netOptions('#wisp=ws%3A%2F%2Fc%2F%3Ftoken%3Dq0123456789abcdef');
+      assert.deepEqual([q.url, q.token], ['ws://c/', 'q0123456789abcdef']);
+      assert.equal(netOptions('#wisp=ws://c/&token=old0123456789abcd').token, 'old0123456789abcd');
+    } finally {
+      globalThis.sessionStorage = real.s;
+      globalThis.localStorage = real.l;
     }
   },
 });

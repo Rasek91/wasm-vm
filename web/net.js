@@ -4,11 +4,15 @@
 //
 // The page gets the server from its URL's fragment (it stays in the browser: never sent to the
 // page's own server):
-//   #wisp=<ws:// or wss:// URL>&token=<token>&dns=<ip[:port]>
+//   #wisp=<ws:// or wss:// URL>&dns=<ip[:port]>
 // - wisp: the Wisp server's WebSocket URL (percent-encode it if it has a '&' or '#' itself).
-// - token: the server's token (16-256 characters of A-Za-z0-9._~-). It goes as the WebSocket
-//   subprotocol `wisp-token.<token>` next to `wisp-v2`, which is what a browser can send; a URL
-//   with ?token= works too.
+// - The server's token (16-256 characters of A-Za-z0-9._~-) is never in a URL: the start page and
+//   Settings keep it in this tab's sessionStorage (and, with the remembered settings, in this
+//   browser's localStorage), for this server's URL only (wispToken). It goes to the server as the
+//   WebSocket subprotocol `wisp-token.<token>` next to `wisp-v2` (what a browser can send on a
+//   WebSocket), and as `Authorization: Bearer` on diagnoseWisp's GET; never in a query.
+//   An old link's &token= (or a ?token= in the Wisp URL) is moved there by secrets.js before
+//   anything reads the URL, and the address bar loses it at once.
 // - dns: where the guest's DNS requests (to 10.0.2.3) go, default 1.1.1.1:53.
 // Or #net=fetch: no server, HTTP(S) through the page's fetch() (fetchnet.js). Or #net=tailscale:
 // the page joins a tailnet, and the guest's traffic goes to its peers and through its exit node
@@ -36,24 +40,87 @@ const MAX_RETRY_MS = 30_000;
 // How long the check of why the WebSocket failed may take.
 const DIAGNOSE_MS = 10_000;
 
-// A Wisp URL for messages: a token in its query masked.
+// A Wisp URL for messages: a token in its query masked (the page never sends one: netOptions takes
+// it out).
 export function shownUrl(url) {
-  return url.replace(/([?&]token=)[^&#]*/g, '$1...');
+  return url.replace(/([?&]token=)[^&#]*/gi, '$1...');
+}
+
+// Where the start page, Settings and secrets.js keep the Wisp token for the console (this tab
+// only): { url, token }. settings.js's remembered settings keep { url, token } too (localStorage).
+export const WISP_SESSION = 'wasm-vm-wisp-token';
+const WISP_STORE = 'wasm-vm-settings';
+
+// A Wisp URL without a token in its query, and that token (null if none).
+export function splitWispUrl(url) {
+  const q = url.indexOf('?');
+  if (q < 0) return { url, token: null };
+  let token = null;
+  const end = url.indexOf('#', q);
+  const query = url.slice(q + 1, end < 0 ? url.length : end).split('&').filter((p) => {
+    if (!/^token(=|$)/i.test(p)) return true;
+    try {
+      token ??= decodeURIComponent(p.slice(6));
+    } catch {
+      token ??= p.slice(6);
+    }
+    return false;
+  });
+  return { url: `${url.slice(0, q)}${query.length ? `?${query.join('&')}` : ''}${end < 0 ? '' : url.slice(end)}`, token };
+}
+
+// The token kept for the Wisp server at `url`: this tab's (sessionStorage), else the one this
+// browser remembers with its settings, if for the same URL; '' for none.
+export function wispToken(url, { session = globalThis.sessionStorage, local = globalThis.localStorage } = {}) {
+  const read = (f) => {
+    try {
+      return f();
+    } catch {
+      return null;
+    }
+  };
+  const tab = read(() => JSON.parse(session.getItem(WISP_SESSION)));
+  if (tab && tab.url === url) return tab.token ?? '';
+  const stored = read(() => JSON.parse(local.getItem(WISP_STORE)))?.wisp;
+  if (stored && stored.url === url) return stored.token ?? '';
+  return '';
+}
+
+// Keeps `token` for the Wisp server at `url` in this tab (no URL: forgets it). Returns whether it
+// could.
+export function keepWispToken(url, token, session = globalThis.sessionStorage) {
+  try {
+    if (url) session.setItem(WISP_SESSION, JSON.stringify({ url, token: token ?? '' }));
+    else session.removeItem(WISP_SESSION);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // Why a WebSocket to a Wisp server failed before it opened (a browser doesn't tell a page the
-// HTTP status of a refused handshake): a plain GET of the same URL, with the token as `?token=`.
-// `wasm-vm wisp` answers it as it would the upgrade (401 for a missing or wrong token, 403 for an
-// origin it doesn't allow, else 426) and lets any page read the answer; another server's answer the
-// page may not read, and no answer at all is a server it can't reach. `fetchImpl`: for tests.
+// HTTP status of a refused handshake): a plain GET of the same URL, first without the token (a
+// simple request, no preflight); if that's a 401 and there is a token, again with it as
+// `Authorization: Bearer <token>` (never in the URL). `wasm-vm wisp` answers them as it would the
+// upgrade (401 for a missing or wrong token, 403 for an origin it doesn't allow, else 426), lets
+// any page read the answer, and answers the second's CORS preflight for the origins it allows (one
+// from before that can't: the token's check fails, and the page says so); another server's answer
+// the page may not read, and no answer at all is a server it can't reach. `fetchImpl`: for tests.
 // Returns { kind: 'token' | 'origin' | 'path' | 'refused' | 'unreachable' | 'accepts', text }.
 export async function diagnoseWisp(url, token, { origin = globalThis.location?.origin, fetchImpl = fetch } = {}) {
-  const target = new URL(url.replace(/^ws/, 'http'));
-  if (token) target.searchParams.set('token', token);
+  const target = new URL(splitWispUrl(url).url.replace(/^ws/, 'http'));
   const options = { cache: 'no-store', credentials: 'omit', redirect: 'manual', signal: AbortSignal.timeout?.(DIAGNOSE_MS) };
   let response;
   try {
     response = await fetchImpl(target, options);
+    if (response.status === 401 && token) {
+      try {
+        response = await fetchImpl(target, { ...options, headers: { Authorization: `Bearer ${token}` } });
+      } catch {
+        return { kind: 'token', text: 'the server wants a token (401) and couldn\'t be asked about this one: a wrong token, or a wasm-vm wisp older ' +
+          'than this page (it doesn\'t answer the check\'s CORS preflight: update it)' };
+      }
+    }
   } catch {
     try {
       await fetchImpl(target, { ...options, mode: 'no-cors' });
@@ -65,8 +132,8 @@ export async function diagnoseWisp(url, token, { origin = globalThis.location?.o
   }
   switch (response.status) {
     case 401:
-      return token ? { kind: 'token', text: 'the server refused the token (401): &token= is wrong' } :
-        { kind: 'token', text: 'the server wants a token (401): add &token=<the token> to the URL\'s #wisp= (or in Settings)' };
+      return token ? { kind: 'token', text: 'the server refused the token (401): the Wisp token in Settings is wrong' } :
+        { kind: 'token', text: 'the server wants a token (401): give it as the Wisp token in Settings (or on the start page)' };
     case 403:
       return { kind: 'origin', text: `the server doesn't allow this page's origin (403): start it with --origin ${origin}` };
     case 404:
@@ -101,7 +168,11 @@ export function netOptions(hash) {
   }
   const ipv6 = params.get('ipv6') ?? '1';
   if (ipv6 !== '0' && ipv6 !== '1') throw new Error(`#ipv6= is 1 (the default) or 0, not ${ipv6}`);
-  return { mode: 'wisp', url, token: params.get('token'), resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1' };
+  // (The token: from the old link's &token= or the URL's ?token=, which main.js has moved into
+  // storage before this, else what's kept for this server; the URL without it, always.)
+  const clean = splitWispUrl(url);
+  const token = params.get('token') ?? clean.token ?? (wispToken(clean.url) || null);
+  return { mode: 'wisp', url: clean.url, token, resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1' };
 }
 
 // The WebSocket on the main thread. `deliver(message)` posts to vCPU 0's worker; `onStatus(state)`
@@ -125,18 +196,17 @@ export class WispSocket {
     this.connect();
   }
 
-  // Wisp v2 with the token as a subprotocol; after two failures in a row, every other attempt
-  // as a v1 client (no subprotocol, the token in the URL), for servers that refuse subprotocols;
-  // never once the server has taken v2 (it restarting would otherwise cost the session wasm-vm's
-  // extensions and stream confirmation, which the guest's IPv6 and refused connects rely on).
+  // Wisp v2 with the token as a subprotocol. Without a token, after two failures in a row, every
+  // other attempt as a v1 client (no subprotocol), for servers that refuse subprotocols; never
+  // with a token (a v1 client has nowhere to put it but the URL, where a secret doesn't go, and a
+  // server that wants a token takes it as a subprotocol or a header), and never once the server
+  // has taken v2 (it restarting would otherwise cost the session wasm-vm's extensions and stream
+  // confirmation, which the guest's IPv6 and refused connects rely on).
   connect() {
-    const v1 = !this.v2 && this.failures >= 2 && this.failures % 2 === 0;
-    let url = this.url;
+    const v1 = !this.token && !this.v2 && this.failures >= 2 && this.failures % 2 === 0;
+    const url = this.url;
     const protocols = v1 ? [] : ['wisp-v2'];
-    if (this.token) {
-      if (v1) url += `${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(this.token)}`;
-      else protocols.push(`wisp-token.${this.token}`);
-    }
+    if (this.token) protocols.push(`wisp-token.${this.token}`);
     let ws;
     try {
       ws = new WebSocket(url, protocols);

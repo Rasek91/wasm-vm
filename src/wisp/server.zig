@@ -4,10 +4,14 @@
 //! One connection:
 //! 1. HTTP: `GET /healthz` answers 200; anything but a WebSocket upgrade on the configured path
 //!    is refused (404/426/400), then the Origin allowlist (403) and the token (401) are checked
-//!    before upgrading. A plain GET of the path gets the same checks before its 426, and every
-//!    refusal has `Access-Control-Allow-Origin: *`: a browser doesn't tell a page why its
-//!    WebSocket was refused, so the page asks that way (web/net.js diagnoseWisp). Nothing is
-//!    allocated for a connection before that but its buffers.
+//!    before upgrading. The token comes in a header (the `wisp-token.<token>` subprotocol or
+//!    `Authorization: Bearer`), never in the URL: a request with `?token=` is refused (401), as
+//!    query strings end up in logs, and nothing logs a request's query. A plain GET of the path
+//!    gets the same checks before its 426, and every refusal has `Access-Control-Allow-Origin: *`:
+//!    a browser doesn't tell a page why its WebSocket was refused, so the page asks that way
+//!    (web/net.js diagnoseWisp), its token as `Authorization: Bearer`, whose CORS preflight
+//!    (`OPTIONS`) the server allows for the origins it allows. Nothing is allocated for a
+//!    connection before that but its buffers.
 //! 2. Wisp v2 when the client sent `Sec-WebSocket-Protocol` (INFO handshake: UDP and stream
 //!    confirmation extensions, and wasm-vm's half-close, ICMP echo, ICMP errors and downlink
 //!    flow control ones, see frame.zig), else v1; then the CONTINUE on stream 0 with the
@@ -229,16 +233,19 @@ pub const Server = struct {
             return null;
         }
         if (!std.mem.eql(u8, path, s.config.path)) return s.refuse(request, id, peer, .not_found, "unknown path", null);
+        if (request.head.method == .OPTIONS) return s.preflight(request, id, peer);
         const upgrade = ws.Upgrade.parse(request) catch |err| {
             if (err == error.NotUpgrade and request.head.method == .GET) {
                 const plain = ws.Upgrade.fields(request);
                 if (!s.originAllowed(plain.origin)) return s.refuse(request, id, peer, .forbidden, "origin not allowed (plain GET)", null);
+                if (queryToken(plain.query)) return s.refuseQueryToken(request, id, peer);
                 if (!s.authorized(&plain)) return s.refuse(request, id, peer, .unauthorized, "missing or wrong token (plain GET)", null);
             }
             const version: ?http.Header = if (err == error.UnsupportedVersion) .{ .name = "sec-websocket-version", .value = "13" } else null;
             return s.refuse(request, id, peer, ws.status(err), @errorName(err), version);
         };
         if (!s.originAllowed(upgrade.origin)) return s.refuse(request, id, peer, .forbidden, "origin not allowed", null);
+        if (queryToken(upgrade.query)) return s.refuseQueryToken(request, id, peer);
         if (!s.authorized(&upgrade)) return s.refuse(request, id, peer, .unauthorized, "missing or wrong token", null);
 
         // Echo a subprotocol the client offered (browsers require it), never the token one.
@@ -259,6 +266,45 @@ pub const Server = struct {
         return .{ .v2 = v2 };
     }
 
+    /// Answers the CORS preflight of a page's plain GET with its token as `Authorization: Bearer`
+    /// (diagnoseWisp): allowed for the origins the server allows, else 403 without CORS headers
+    /// (the page's GET then fails; without the header it learns its 403).
+    fn preflight(s: *Server, request: *http.Server.Request, id: u64, peer: net.IpAddress) !?Accepted {
+        const plain = ws.Upgrade.fields(request);
+        var private_network = false;
+        var it = request.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "access-control-request-private-network")) private_network = std.mem.eql(u8, h.value, "true");
+        }
+        if (!s.originAllowed(plain.origin)) {
+            log.info("conn {d} {f}: 403 origin not allowed (preflight)", .{ id, peer });
+            try request.respond("403 Forbidden\n", .{ .status = .forbidden, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }} });
+            return null;
+        }
+        log.debug("conn {d} {f}: 204 preflight", .{ id, peer });
+        var headers: [6]http.Header = .{
+            .{ .name = "access-control-allow-origin", .value = "*" },
+            .{ .name = "access-control-allow-methods", .value = "GET" },
+            .{ .name = "access-control-allow-headers", .value = "authorization" },
+            .{ .name = "access-control-max-age", .value = "600" },
+            .{ .name = "vary", .value = "origin" },
+            undefined,
+        };
+        var n: usize = 5;
+        // (Chrome's Private Network Access: a public page asking a server on a private network.)
+        if (private_network) {
+            headers[n] = .{ .name = "access-control-allow-private-network", .value = "true" };
+            n += 1;
+        }
+        try request.respond("", .{ .status = .no_content, .keep_alive = false, .extra_headers = headers[0..n] });
+        return null;
+    }
+
+    /// A token in the URL's query: refused whatever it is, with why (the query isn't logged).
+    fn refuseQueryToken(s: *Server, request: *http.Server.Request, id: u64, peer: net.IpAddress) !?Accepted {
+        return s.refuseWith(request, id, peer, .unauthorized, "token in the URL query, refused", null, query_token_text);
+    }
+
     fn refuse(
         s: *Server,
         request: *http.Server.Request,
@@ -268,10 +314,24 @@ pub const Server = struct {
         why: []const u8,
         extra: ?http.Header,
     ) !?Accepted {
+        return s.refuseWith(request, id, peer, status, why, extra, null);
+    }
+
+    /// `why` goes to the log, `body` (else the status) to the client.
+    fn refuseWith(
+        s: *Server,
+        request: *http.Server.Request,
+        id: u64,
+        peer: net.IpAddress,
+        status: http.Status,
+        why: []const u8,
+        extra: ?http.Header,
+        body: ?[]const u8,
+    ) !?Accepted {
         _ = s;
         log.info("conn {d} {f}: {d} {s}", .{ id, peer, @intFromEnum(status), why });
         var text_buffer: [64]u8 = undefined;
-        const text = std.fmt.bufPrint(&text_buffer, "{d} {s}\n", .{ @intFromEnum(status), status.phrase() orelse "" }) catch unreachable;
+        const text = body orelse std.fmt.bufPrint(&text_buffer, "{d} {s}\n", .{ @intFromEnum(status), status.phrase() orelse "" }) catch unreachable;
         // (Any page may read why: it learns no more than a WebSocket's own failure tells it.)
         var headers: [3]http.Header = .{ .{ .name = "content-type", .value = "text/plain" }, .{ .name = "access-control-allow-origin", .value = "*" }, undefined };
         var n: usize = 2;
@@ -290,18 +350,12 @@ pub const Server = struct {
         return false;
     }
 
-    /// The token may come as `?token=`, `Authorization: Bearer`, or a `wisp-token.<token>`
-    /// subprotocol (browsers can't set headers on a WebSocket, but can offer subprotocols).
+    /// The token may come as `Authorization: Bearer` or a `wisp-token.<token>` subprotocol
+    /// (browsers can't set headers on a WebSocket, but can offer subprotocols); never in the URL
+    /// (`queryToken`).
     fn authorized(s: *const Server, upgrade: *const ws.Upgrade) bool {
         const token = s.config.token orelse return true;
         var ok = false;
-        if (upgrade.queryParam("token")) |raw| {
-            var buffer: [256]u8 = undefined;
-            if (raw.len <= buffer.len) {
-                @memcpy(buffer[0..raw.len], raw);
-                ok = ok or tokenEql(token, std.Uri.percentDecodeInPlace(buffer[0..raw.len]));
-            }
-        }
         if (upgrade.authorization) |value| {
             const bearer = "Bearer ";
             if (value.len > bearer.len and std.ascii.eqlIgnoreCase(value[0..bearer.len], bearer))
@@ -316,6 +370,24 @@ pub const Server = struct {
 };
 
 pub const token_protocol_prefix = "wisp-token.";
+
+/// What a client that sent its token in the URL gets told (with a 401).
+pub const query_token_text = "401 Unauthorized: wasm-vm wisp doesn't take a token in the URL (?token=), which logs and " ++
+    "browser histories keep: send it as the WebSocket subprotocol wisp-token.<token> or as Authorization: Bearer <token>\n";
+
+/// Whether the query (without `?`) has a `token` parameter (with a value or without, any case,
+/// percent-encoded or not).
+pub fn queryToken(query: []const u8) bool {
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        const name = pair[0 .. std.mem.findScalar(u8, pair, '=') orelse pair.len];
+        var buffer: [16]u8 = undefined;
+        if (name.len > buffer.len) continue;
+        @memcpy(buffer[0..name.len], name);
+        if (std.ascii.eqlIgnoreCase(std.Uri.percentDecodeInPlace(buffer[0..name.len]), "token")) return true;
+    }
+    return false;
+}
 
 /// Compares tokens in constant time (for any lengths) by comparing their SHA-256 digests.
 pub fn tokenEql(expected: []const u8, given: []const u8) bool {
@@ -2397,6 +2469,18 @@ test Limiter {
     try std.testing.expectEqual(s, l.reserve(10 * s, 1000));
     var unlimited: Limiter = .init(0, 0);
     try std.testing.expectEqual(0, unlimited.reserve(0, 1 << 30));
+}
+
+test queryToken {
+    try std.testing.expect(queryToken("token=abc"));
+    try std.testing.expect(queryToken("a=1&token=abc&b=2"));
+    try std.testing.expect(queryToken("TOKEN=abc"));
+    try std.testing.expect(queryToken("token"));
+    try std.testing.expect(queryToken("x=1&token="));
+    try std.testing.expect(queryToken("%74oken=abc"));
+    try std.testing.expect(!queryToken(""));
+    try std.testing.expect(!queryToken("tokens=1&mytoken=2"));
+    try std.testing.expect(!queryToken("a=token"));
 }
 
 test tokenEql {

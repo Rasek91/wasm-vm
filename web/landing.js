@@ -1,5 +1,7 @@
 // The start page (index.html): every setting of the machine before it starts, then "Start" opens
 // the console (console.html) with the URL for them, which the page shows to copy, bookmark or share.
+// Secrets never go in it: Start hands the Wisp token and the Tailscale auth key to the console in
+// this tab's sessionStorage (settings.js keepSecrets), and this browser remembers the token.
 //
 // - The settings: the image (the demo, the desktop demo, another image's URL), RAM, CPUs, the
 //   engine (?mem=32|64), the JIT (?jit=0), the display (#display=, &scale=), its 3D (&gpu=), keyboard
@@ -21,8 +23,9 @@
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start() }.
-import { AUTHKEY_SESSION, IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, imageKey, load, phone, problem, remember, settingsOf, settingsUrl,
-  virglLikely } from './settings.js';
+import { AUTHKEY_SESSION, IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
+  settingsUrl, virglLikely } from './settings.js';
+import { wispToken } from './net.js';
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES } from './keymap.js';
 import { DISKS, diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
@@ -241,8 +244,8 @@ async function show(s) {
 // Empty network fields from what this browser remembers (settings.js).
 function withRemembered(s) {
   const stored = load();
-  if (!s.wisp && stored.wisp) Object.assign(s, { wisp: stored.wisp.url ?? '', token: s.token || stored.wisp.token || '' });
-  else if (s.wisp && !s.token && stored.wisp?.url === s.wisp) s.token = stored.wisp.token ?? '';
+  if (!s.wisp && stored.wisp) s.wisp = stored.wisp.url ?? '';
+  if (s.wisp && !s.token) s.token = wispToken(s.wisp);
   if (!s.proxy && stored.proxy) s.proxy = stored.proxy;
   if (!s.hostname && stored.tailscale?.hostname) s.hostname = stored.tailscale.hostname;
   if (!s.exitnode && stored.tailscale?.exitnode) s.exitnode = stored.tailscale.exitnode;
@@ -342,7 +345,7 @@ async function update() {
   }
   if (phone() && Number(s.ram) > PHONE_RAM) notes.push(['warn', `more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`]);
   if (s.net === 'tailscale') notes.push(['', s.authkey ? 'The auth key stays in this tab only: it isn\'t in the link nor stored' : 'Without an auth key the console shows Tailscale\'s login']);
-  if (s.net === 'wisp' && s.token) notes.push(['', 'The token is in the link\'s fragment (#...), which the page never sends to a server']);
+  if (s.net === 'wisp' && s.token) notes.push(['', 'The token isn\'t in the link: this browser keeps it (this tab, and the remembered settings), and it goes to the Wisp server only, in the WebSocket\'s handshake']);
   if (s.share === 'pick') notes.push(['', 'The console asks for the folder when it starts']);
   if (displayOn && s.gpu.includes('venus') && !navigator.gpu) notes.push(['warn', 'This browser has no WebGPU: no Vulkan']);
   if (displayOn && s.gpu.includes('virgl') && !virglLikely()) notes.push(['warn', 'This browser has no WebGL 2 in a worker: no OpenGL']);
@@ -362,7 +365,8 @@ async function update() {
   byId('start-top-what').textContent = what;
 }
 
-// Start: remembered for the image, a Tailscale key into this tab, then the console.
+// Start: remembered for the image, the secrets into this tab (a Wisp token, a Tailscale key), then
+// the console.
 function start(s = read()) {
   const bad = problem(s);
   if (bad || ($('boot').value === 'resume' && !s.resume)) {
@@ -371,10 +375,7 @@ function start(s = read()) {
   }
   if (s.reset && !confirm('Discard this image\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
   remember(s);
-  try {
-    if (s.net === 'tailscale' && s.authkey) sessionStorage.setItem(AUTHKEY_SESSION, s.authkey);
-    else sessionStorage.removeItem(AUTHKEY_SESSION);
-  } catch {}
+  keepSecrets(s);
   location.assign(settingsUrl(s, CONSOLE));
 }
 

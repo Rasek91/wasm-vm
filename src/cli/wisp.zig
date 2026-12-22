@@ -58,9 +58,9 @@ pub const usage =
     \\                      don't offer wasm-vm's downlink flow control extension (the client
     \\                      then gets the destinations' data as fast as they send it, and
     \\                      buffers what its guest can't take yet)
-    \\Clients send the token as `?token=<t>` in the URL, as a `wisp-token.<t>` entry of
-    \\Sec-WebSocket-Protocol (browsers: new WebSocket(url, ["wisp-v2", "wisp-token." + t])),
-    \\or as `Authorization: Bearer <t>`.
+    \\Clients send the token as a `wisp-token.<t>` entry of Sec-WebSocket-Protocol (browsers:
+    \\new WebSocket(url, ["wisp-v2", "wisp-token." + t])), or as `Authorization: Bearer <t>`;
+    \\never in the URL: a request with `?token=` is refused (401).
     \\
 ;
 
