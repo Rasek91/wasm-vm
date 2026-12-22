@@ -5,7 +5,7 @@ name: pages
 # in headless Chrome), the demo's prebuilt boot snapshot (image/boot-snapshot.*, from another such
 # boot, with this build's engines) and the static OCI registry (registry/, the demo OCI image) into zig-out/site, `zig build e2e` boots it in headless Chrome (every scenario: from a
 # plain static server through the service worker, engine32, also with #oci= from its registry and
-# the desktop demo's boot, apk and display, and from `wasm-vm serve`, engine64 with 2 vCPUs), and
+# the desktop demo's boot, apk and display (Weston's and XFCE's), and from `wasm-vm serve`, engine64 with 2 vCPUs), and
 # the site is
 # uploaded as the `github-pages` artifact. The demo image and the demo OCI image are pushed to
 # ghcr.io/<owner>/wasm-vm/demo and .../alpine (README.md, Deploy). On main the site is then
@@ -56,6 +56,8 @@ jobs:
           key: demo-${{ hashFiles('build/demo-image.sh') }}
       # (It records each demo's boot set, boot-chunks.json, and makes the demo's prebuilt boot
       # snapshot from boots in the runner's Chrome; the e2e's first scenario, prebuilt, resumes it.)
+      # The desktop demo's XFCE caches are built on the host (build/demo-image.sh, Needs).
+      - run: sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info gtk-update-icon-cache
       - run: build/site.sh zig-out/site
         env:
           OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
@@ -71,6 +73,7 @@ jobs:
           zig build e2e -- --url http://127.0.0.1:8000/
           zig build e2e -- --url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24
           zig build e2e -- --url "http://127.0.0.1:8000/?image=desktop/" --only boot,apk,display
+          zig build e2e -- --url "http://127.0.0.1:8000/?image=desktop/" --only display --desktop xfce
       - name: e2e from wasm-vm serve, engine64, 2 vCPUs
         env:
           CHROME_FLAGS: --no-sandbox
@@ -130,7 +133,8 @@ jobs:
 
   # The live site, as deployed: the demo through the service worker (with a Wisp server on the
   # runner), every scenario in engine32 and those that depend on the engine build (boot, snapshot)
-  # in engine64, #oci= from the site's own registry, and the desktop demo's boot and display.
+  # in engine64, #oci= from the site's own registry, and the desktop demo's boot and display (Weston's
+  # and XFCE's).
   live:
     needs: deploy
     runs-on: ubuntu-latest
@@ -149,3 +153,4 @@ jobs:
           zig build e2e -- --url "$url" --mem 64 --smp 2 --only boot,snapshot
           zig build e2e -- --url "$url" --oci "${url}registry/alpine:3.24"
           zig build e2e -- --url "${url}?image=desktop/" --only boot,display
+          zig build e2e -- --url "${url}?image=desktop/" --only display --desktop xfce

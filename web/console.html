@@ -195,10 +195,11 @@
         <option value="venus">Vulkan (venus; WebGPU)</option>
         <option value="virgl,venus">OpenGL and Vulkan</option>
       </select></label>
-      <label>Keyboard <select name="kbd" title="The guest's keyboard layout on the display (the console and Weston)"></select></label>
-      <label title="Whether an image with a desktop (the desktop image) starts it at boot (#desktop=)">Desktop <select name="desktop">
-        <option value="">Starts by itself (Weston and a terminal)</option>
-        <option value="0">Not at boot (weston.sh starts it)</option>
+      <label>Keyboard <select name="kbd" title="The guest's keyboard layout on the display (the console, Weston and XFCE)"></select></label>
+      <label title="Which desktop an image with desktops (the desktop image) starts at boot: Weston, XFCE or none (#desktop=)">Desktop <select name="desktop">
+        <option value="">Weston: light, the fastest (with a terminal)</option>
+        <option value="xfce">XFCE: a full desktop (panel, Thunar, Firefox)</option>
+        <option value="0">Not at boot (weston.sh or xfce.sh starts one)</option>
       </select></label>
       <label>Network <select name="net">
         <option value="none">None</option>

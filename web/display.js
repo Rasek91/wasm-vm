@@ -4,7 +4,7 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>][&desktop=0|1]
+//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>][&desktop=1|xfce|0]
 // or, without #display=, from the image (its vm.json's "display", `wasm-vm image --display`: the
 // desktop demo's is 1); #display=0 is none even then.
 // - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
@@ -34,10 +34,12 @@
 //   default: the page's keyboard's, where Chrome tells it (main.js), else us. Keys go to the guest
 //   as the physical keys they are (KeyboardEvent.code), and the guest's console and Weston map them
 //   with this layout (the kernel command line's wasmvm.kbd=), so its characters are the layout's.
-// - desktop: whether an image with a desktop starts it at boot (main.js puts wasmvm.desktop= on
-//   the kernel command line: the desktop demo's /etc/init.d/desktop reads it). 1 (the default):
-//   Weston with a weston-terminal comes up by itself, with Weston's GL renderer when gpu=virgl
-//   gives OpenGL; 0: not (the console as before: weston.sh starts it by hand).
+// - desktop: which desktop an image with desktops starts at boot (main.js puts wasmvm.desktop= on
+//   the kernel command line: the desktop demo's /etc/init.d/desktop reads it). 1 (or weston, the
+//   default): Weston with a weston-terminal comes up by itself, with Weston's GL renderer when
+//   gpu=virgl gives OpenGL; xfce: XFCE on Xorg with an xfce4-terminal, Xorg's glamor on OpenGL
+//   when gpu=virgl gives it; 0: none (the console as before: weston.sh or xfce.sh starts one by
+//   hand).
 // Without #display= (and no display from the image) the guest has no display and no input
 // devices, and nothing changes.
 //
@@ -72,6 +74,8 @@ const MAX_HEIGHT = 1600;
 const CURSOR = 64;
 const ABS_MAX = 32767;
 const RESIZE_MS = 300;
+// desktop=: Weston (1, the default), XFCE, none at boot (0).
+const DESKTOPS = ['1', 'xfce', '0'];
 // How long after a resize the display is plugged in again if the guest hasn't let go of it.
 const RECONNECT_MS = 10_000;
 const CAPTURE_WAIT_MS = 250; // gpu=virgl: how long a capture waits for the guest's next frame
@@ -192,8 +196,9 @@ export function displayOptions(hash, imageDefault = null) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const display = params.get('display') ?? imageDefault;
   if (display === null || display === '0') return null;
-  const desktop = params.get('desktop') ?? '1';
-  if (desktop !== '0' && desktop !== '1') throw new Error(`desktop= must be 0 or 1, not ${desktop}`);
+  // (weston is 1's other name.)
+  const desktop = (params.get('desktop') ?? '1').replace(/^weston$/, '1');
+  if (!DESKTOPS.includes(desktop)) throw new Error(`desktop= must be 1 (Weston), xfce or 0, not ${desktop}`);
   const render = params.get('render') ?? 'webgl';
   if (!RENDERS.includes(render)) throw new Error(`render= must be ${RENDERS.join(', ')}, not ${render}`);
   let gpu = params.get('gpu') ?? '2d';

@@ -27,7 +27,7 @@ export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
 // The site's images (build/site.sh): the default is image/.
 export const IMAGES = [
   { value: '', label: 'Demo: Alpine Linux, console (small)' },
-  { value: 'desktop/', label: 'Desktop: Alpine with Weston, OpenGL and Vulkan' },
+  { value: 'desktop/', label: 'Desktop: Alpine with Weston or XFCE, OpenGL and Vulkan' },
 ];
 export const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072];
 const MAX_RAM = 3072;
@@ -70,6 +70,9 @@ function save(stored) {
   }
 }
 
+// The desktop at boot (&desktop=): '' Weston (the default; also 1 and weston), xfce, 0 none.
+export const desktopChoice = (value) => (value === 'xfce' || value === '0' ? value : '');
+
 export const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
 
 // The settings in a URL (a Location or URL).
@@ -86,7 +89,7 @@ export function settingsOf(url) {
     scale: hash.get('scale') ?? '',
     gpu: hash.get('gpu') ?? '2d',
     kbd: hash.get('kbd') ?? '',
-    desktop: hash.get('desktop') === '0' ? '0' : '',
+    desktop: desktopChoice(hash.get('desktop')),
     net,
     wisp: hash.get('wisp') ?? '',
     token: hash.get('token') ?? '',
@@ -148,7 +151,7 @@ export function settingsUrl(s, from = location) {
     if (s.display === 'auto' && s.scale) hash.set('scale', s.scale);
     if (s.gpu && s.gpu !== '2d') hash.set('gpu', s.gpu);
     if (s.kbd) hash.set('kbd', s.kbd);
-    if (s.desktop === '0') hash.set('desktop', '0');
+    if (desktopChoice(s.desktop)) hash.set('desktop', desktopChoice(s.desktop));
   } else {
     hash.delete('render');
   }
@@ -361,7 +364,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     if (s.kbd && !LAYOUT_NAMES[s.kbd]) kbdItems.push([s.kbd, s.kbd]);
     fill($('kbd'), kbdItems);
     $('kbd').value = s.kbd;
-    $('desktop').value = s.desktop === '0' ? '0' : '';
+    $('desktop').value = desktopChoice(s.desktop);
     $('net').value = s.net;
     $('wisp').value = s.wisp;
     $('token').value = s.token;

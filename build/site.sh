@@ -7,18 +7,20 @@
 #                          offline use; build/sw-version.sh writes its BUILD line (the version,
 #                          and the SHA-256 of every file it keeps for offline use)
 #   image/                 the demo, Alpine Linux (build/demo-image.sh): the page boots it by default
-#   desktop/               the desktop demo, Alpine Linux with Weston and Mesa's virgl and venus
-#                          drivers (DEMO=desktop build/demo-image.sh), opt-in:
-#                          ?image=desktop/#display=1&gpu=virgl (or &gpu=venus, &gpu=virgl,venus)
+#   desktop/               the desktop demo, Alpine Linux with Weston, XFCE and Mesa's virgl and
+#                          venus drivers (DEMO=desktop build/demo-image.sh), opt-in:
+#                          ?image=desktop/ (XFCE: #desktop=xfce; 3D: #gpu=virgl, venus, virgl,venus)
 #   bare/                  the bare test programs (?bare=bare/hello.elf)
 #   registry/              a static OCI registry with the demo OCI image (build/demo-oci.sh, its
 #                          layout in zig-out/oci/alpine): #oci=<the site's URL>registry/alpine:3.24
-#   image/boot-chunks.json, desktop/boot-chunks.json   each demo's boot set: the disk chunks its
+#   image/boot-chunks.json, desktop/boot-chunks.json, desktop/boot-chunks-xfce.json   each demo's
+#                          (and the desktop's XFCE's) boot set: the disk chunks its
 #                          boot reads up to the shell prompt, in order, which the page fetches 8 at
 #                          a time once the kernel and initrd are in (web/disk.js `warm`). Recorded
 #                          from a boot of the image just built, in headless Chrome (`zig build e2e
 #                          -- --record`: the demo with the page's defaults, the desktop with
-#                          #display=1), so the list follows the image. Without Chrome (or with
+#                          #display=1, up to its terminal on the desktop, Weston's and XFCE's),
+#                          so the list follows the image. Without Chrome (or with
 #                          RECORD_BOOT=0) there is none, and the page reads the disk as the guest
 #                          asks; a list of an older image only costs its own download (an entry
 #                          whose chunk changed is skipped). More flags for that e2e (e.g. its
@@ -67,6 +69,9 @@ else
     zig build e2e ${ZIG_BUILD_FLAGS:-} -De2e-root="$OUT" -De2e-image="$OUT/$d" -- --record "$OUT/$d/boot-chunks.json" \
       $([ "$d" = desktop ] && echo --record-display) ${RECORD_FLAGS:-}
   done
+  # shellcheck disable=SC2086
+  zig build e2e ${ZIG_BUILD_FLAGS:-} -De2e-root="$OUT" -De2e-image="$OUT/desktop" -- --record "$OUT/desktop/boot-chunks-xfce.json" \
+    --record-display --desktop xfce ${RECORD_FLAGS:-}
   # The demo's prebuilt boot snapshot (not the desktop's: its 3D renderer can't be snapshotted, and
   # its page has #display= anyway).
   if [ "${BOOT_SNAPSHOT:-1}" = 0 ]; then

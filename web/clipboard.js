@@ -3,7 +3,8 @@
 // module), over the virtio-console's plain port org.wasm-vm.clipboard (worker.js CLIPBOARD_PORT).
 //
 // The port carries lines (both ways "S <base64 of the UTF-8 text>"; from the guest "R" when the
-// module starts and "A" once the page's text is the selection).
+// module starts, or "R <desktop>" once that desktop is up, and "A" once the page's text is the
+// selection). XFCE's end is build/wasmvm-x11-agent.c (the X11 CLIPBOARD selection).
 //
 // - Copied in the guest (weston-terminal's Ctrl+Shift+C, any client's copy): the text goes onto
 //   this device's clipboard where the browser lets the page write it (focused, permitted);
@@ -15,8 +16,8 @@
 //   "Paste in guest" (the same) or "Set guest clipboard" (the selection only).
 //
 // The button shows once the guest's module said it's there (Weston started: the desktop service
-// at boot, or weston.sh), so a terminal-only machine never shows it; `onReady()` runs then (main.js:
-// the desktop is up).
+// at boot, or weston.sh; XFCE: once its first terminal is up), so a terminal-only machine never
+// shows it; `onReady(name)` runs then, with the desktop's name (main.js: the desktop is up).
 //
 // window.vmClipboard for the tests: .ready, .guest (the last text from the guest), .copied (it's
 // on this device's clipboard), .send(text, paste), .acks (selections the guest set).
@@ -32,7 +33,8 @@ const fromBase64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 export class GuestClipboard {
   // `button`: the bar's Clipboard button; `dialog`: its panel; `display()`: the display, if any;
-  // `status(text)`: the status line; `onReady()`: the guest's module said it's there (once a boot).
+  // `status(text)`: the status line; `onReady(name)`: the guest's module said it's there (once a
+  // boot), on desktop `name` (Weston, XFCE).
   constructor({ button, dialog, display, status, onReady = () => {} }) {
     Object.assign(this, { button, dialog, display, status, onReady });
     this.encoder = new TextEncoder();
@@ -114,11 +116,12 @@ export class GuestClipboard {
   }
 
   message(line) {
-    if (line === 'R') {
+    if (line === 'R' || line.startsWith('R ')) {
       const first = !this.isReady;
       this.isReady = true;
       this.button.hidden = false;
-      if (first) this.onReady();
+      // (Weston's module says "R", the X11 agent "R <desktop>".)
+      if (first) this.onReady(line.slice(2) || 'Weston');
     } else if (line === 'A') {
       this.acks++;
       if (this.pasteOnAck > 0) {

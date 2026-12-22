@@ -101,6 +101,8 @@ const tests = {
     assert.equal(displayOptions('#display=0'), null);
     assert.equal(displayOptions('#display=1&desktop=0').desktop, '0');
     assert.equal(displayOptions('#desktop=0', '1').desktop, '0');
+    assert.equal(displayOptions('#display=1&desktop=xfce').desktop, 'xfce');
+    assert.equal(displayOptions('#desktop=weston', '1').desktop, '1');
     assert.throws(() => displayOptions('#display=1&desktop=yes'), /desktop=/);
   },
 
