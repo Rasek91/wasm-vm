@@ -5,7 +5,7 @@
 //
 // - The settings: the image (the demo, the desktop demo, another image's URL), RAM, CPUs, the
 //   engine (?mem=32|64), the JIT (?jit=0), the display (#display=, &scale=), its 3D (&gpu=), keyboard
-//   layout (&kbd=) and desktop at boot (&desktop=0), the network (none, #net=fetch with a CORS
+//   layout (&kbd=) and desktop at boot (&desktop=xfce or 0), the network (none, #net=fetch with a CORS
 //   proxy, a Wisp server's URL and token, Tailscale with an auth key or its login, exit node and
 //   host name), the shared folder (#share=), Reset disk (#reset), how it starts (as the URL says:
 //   the prebuilt boot snapshot where it applies; ?fresh=1; ?resume=<id>, from the image's snapshots
@@ -13,7 +13,7 @@
 //   (?background=run), the boot's prefetch (?prefetch=0), the clock's catch-up (?catchup=0), check
 //   mode (?check=1). settings.js builds the URL (as the console's Settings panel does) and
 //   remembers them per image.
-// - Quick start: presets (the terminal, the desktop, the desktop with OpenGL, a build box on
+// - Quick start: presets (the terminal, the desktop, the desktop with OpenGL, XFCE, a build box on
 //   engine64, check mode), each to start at once or to change first; they keep the network chosen.
 // - The last machine started in this browser (main.js remembers its URL, without one-shot options
 //   and secrets): "Start it again" (with the secrets this browser remembers), or its settings.
@@ -23,7 +23,7 @@
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start() }.
-import { AUTHKEY_SESSION, IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
+import { AUTHKEY_SESSION, IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
   settingsUrl, virglLikely } from './settings.js';
 import { wispToken } from './net.js';
 import { defaultRam } from './device.js';
@@ -47,6 +47,8 @@ const PRESETS = [
     s: { image: 'desktop/' } },
   { id: 'desktop-gl', icon: 'zap', title: 'Desktop with OpenGL', text: 'The desktop with 3D: Mesa\'s virgl on WebGL 2 (glmark2, kmscube, eglinfo).',
     s: { image: 'desktop/', gpu: 'virgl' } },
+  { id: 'xfce', icon: 'screen', title: 'Full desktop (XFCE)', text: 'XFCE on Xorg: panel, Thunar, a terminal, Mousepad, Firefox, all installed. Up by itself in about a minute.',
+    s: { image: 'desktop/', desktop: 'xfce' } },
   { id: 'build', icon: 'cpu', title: 'Build box', text: 'engine64, 4 CPUs and 2 GiB of RAM, running on while the tab is hidden.',
     s: { image: '', mem: '64', smp: '4', ram: '2048', background: 'run' } },
   { id: 'check', icon: 'check', title: 'Check mode', text: 'Deterministic: a reference interpreter in lockstep on one vCPU. Slow; the run replays.',
@@ -224,7 +226,7 @@ async function show(s) {
   setRadio('gpu', ['2d', 'virgl', 'venus', 'virgl,venus'].includes(s.gpu) ? s.gpu : s.gpu === 'venus,virgl' ? 'virgl,venus' : '2d');
   if (s.kbd && !LAYOUT_NAMES[s.kbd]) $('kbd').append(new Option(s.kbd, s.kbd));
   $('kbd').value = s.kbd;
-  $('desktop').value = s.desktop === '0' ? '0' : '';
+  $('desktop').value = desktopChoice(s.desktop);
   setRadio('net', ['none', 'fetch', 'wisp', 'tailscale'].includes(s.net) ? s.net : 'none');
   for (const k of ['wisp', 'token', 'proxy', 'hostname', 'exitnode']) $(k).value = s[k];
   $('authkey').value = s.authkey || sessionStorage.getItem(AUTHKEY_SESSION) || '';
@@ -288,7 +290,7 @@ const displayWords = (s) => {
   return `${s.display === '1' ? '1024x768' : s.display === 'auto' ? 'the page\'s size' : s.display}${gpu}`;
 };
 const short = (s) => [shortImage(s.image), `engine${s.mem || '32'}`, `${s.smp || defaultCpus()} vCPU${(s.smp || defaultCpus()) === '1' || (s.smp || defaultCpus()) === 1 ? '' : 's'}`,
-  s.display && s.display !== '0' ? 'display' : null, s.net !== 'none' ? netWords(s) : 'no network', s.check ? 'check mode' : null,
+  s.display && s.display !== '0' ? (s.desktop === 'xfce' ? 'XFCE' : 'display') : null, s.net !== 'none' ? netWords(s) : 'no network', s.check ? 'check mode' : null,
   s.resume ? 'resume' : null].filter((x) => x).join(' · ');
 
 let lastUpdate = 0;

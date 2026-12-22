@@ -307,12 +307,13 @@ async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
 }
 
 // Fetches the chunks of the image's boot set (`boot-chunks.json` next to vm.json, recorded by the
-// site build from a boot to the prompt: disk.js `warm`) ahead of the guest's reads. Without one, or
-// with a broken one, nothing happens: the guest reads as it would anyway.
-async function warmBoot(disk, base) {
+// site build from a boot to the prompt: disk.js `warm`; `name`: another one, the desktop demo's
+// boot-chunks-xfce.json for XFCE) ahead of the guest's reads. Without one, or with a broken one,
+// nothing happens: the guest reads as it would anyway.
+async function warmBoot(disk, base, name = 'boot-chunks.json') {
   let list;
   try {
-    const response = await fetch(`${base}boot-chunks.json`);
+    const response = await fetch(`${base}${name ?? 'boot-chunks.json'}`);
     if (!response.ok) return;
     list = (await response.json())?.chunks;
   } catch {
@@ -457,7 +458,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       vm.boot(append, rngSeed, fetchCa);
       postMessage({ type: 'booting', loadMs: performance.now() - t0 });
       // The kernel and initrd are in: the chunks the boot will read, ahead of it.
-      if (prefetch && image?.base && disks.length > 0 && !disks[0].disk.load) warmBoot(disks[0].disk, image.base);
+      if (prefetch && image?.base && disks.length > 0 && !disks[0].disk.load) warmBoot(disks[0].disk, image.base, image.bootSet);
     } else if (image?.boot === 'disk') {
       await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed, fetchCa });
     } else {

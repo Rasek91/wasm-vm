@@ -29,10 +29,11 @@
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
 //!             On an image with a desktop (the desktop demo's /etc/init.d/desktop): the desktop
-//!             comes up by itself instead (window.vmDesktop: Weston's clipboard module said so), a
-//!             weston-terminal runs, and keys typed on the canvas reach its shell; then the page
-//!             with `#desktop=0` alone (the image's own display, vm.json's "display"): no Weston,
-//!             and tty1 as above
+//!             comes up by itself instead (window.vmDesktop: Weston's clipboard module said so, or
+//!             with `--desktop xfce` XFCE's wasmvm-x11-agent), its terminal (weston-terminal,
+//!             xfce4-terminal) runs, its window is on the canvas, and keys typed on the canvas reach
+//!             its shell; then the page with `#desktop=0` alone (the image's own display, vm.json's
+//!             "display"): no desktop, and tty1 as above
 //!   smp8      the most vCPUs, 8 (?smp=8, whatever --smp says), on each engine (?mem=32, then
 //!             ?mem=64): the prompt, `nproc` and the online CPUs, CPU 7 offline and back, then 8
 //!             shell loops at once, one pinned to each CPU (a cgroup's cpuset): every loop ends on
@@ -41,8 +42,9 @@
 //! browser's logs.
 //!
 //! `--record <file>` runs no scenario: it boots the page without a network (with `#display=1`
-//! too for `--record-display`) and writes the image's boot set at the shell prompt (with a
-//! desktop that starts by itself: once it's up, with its weston-terminal) to <file>
+//! too for `--record-display`, and `&desktop=<name>` for `--desktop <name>`) and writes the
+//! image's boot set at the shell prompt (with a desktop that starts by itself: once it's up, with
+//! its terminal) to <file>
 //! (`window.vmBootChunks()`: the chunks the boot read, in order, as the page's prefetch wants
 //! its boot-chunks.json; build/site.sh records the demos' with it). `--boot-snapshot <dir>` runs
 //! none either: it boots the page (?fresh=1, ?smp= and ?mem= as given, no network) to the shell
@@ -51,7 +53,7 @@
 //! ?ram=, engine build, size and the boot's last output (build/site.sh makes the demos' with it).
 //!
 //!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--only <list>]
-//!       [--record <file> [--record-display]] [--boot-snapshot <dir>]
+//!       [--record <file> [--record-display]] [--desktop weston|xfce] [--boot-snapshot <dir>]
 //!       [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
 //!       [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
@@ -61,6 +63,8 @@
 //!   --oci      boot this OCI image (`#oci=<ref>`, e.g. the site's own static registry) instead,
 //!              with no network: `uname -a` and /etc/os-release are checked (no other scenario)
 //!   --only     the scenarios to run, comma-separated (default: all of them)
+//!   --desktop  the desktop the display scenario (and --record-display) asks an image with
+//!              desktops for (`&desktop=`; default: the image's, the desktop demo's Weston)
 //!   --mem, --smp   ?mem= and ?smp= (default 32, 1)
 //!   --chrome   the browser (default: $CHROME, else google-chrome, chromium, ... on the PATH);
 //!              more flags in $CHROME_FLAGS (e.g. --no-sandbox where it has no sandbox)
@@ -78,6 +82,7 @@ const getString = cdp_.getString;
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
     \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display,smp8] [--record <file> [--record-display]]
+    \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
     \\           [--chrome <file>] [--timeout <s>] [--keep]
@@ -86,6 +91,27 @@ const usage =
 ;
 
 pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display, smp8 };
+
+/// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
+pub const Desktop = enum {
+    weston,
+    xfce,
+
+    fn terminal(d: Desktop) []const u8 {
+        return switch (d) {
+            .weston => "weston-terminal",
+            .xfce => "xfce4-terminal",
+        };
+    }
+
+    /// What to show of the guest when it doesn't come up.
+    fn logs(d: Desktop) []const u8 {
+        return switch (d) {
+            .weston => "pgrep -l weston; cat /tmp/desktop.log /tmp/weston-terminal.log; tail -20 /tmp/weston.log",
+            .xfce => "pgrep -l 'Xorg|xfce|xfwm'; cat /tmp/desktop.log /tmp/wasmvm-x11-agent.log; tail -30 /tmp/xfce.log; grep -E '\\((EE|WW)\\)' /tmp/Xorg.log",
+        };
+    }
+};
 
 const Options = struct {
     wasm_vm: []const u8 = "",
@@ -97,6 +123,8 @@ const Options = struct {
     only_given: bool = false,
     record: ?[]const u8 = null,
     record_display: bool = false,
+    /// The display's desktop (`&desktop=`): Weston, the default, or XFCE.
+    desktop: Desktop = .weston,
     boot_snapshot: ?[]const u8 = null,
     mem: []const u8 = "32",
     smp: u8 = 1,
@@ -136,6 +164,8 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.oci = value;
         } else if (std.mem.eql(u8, flag, "--record")) {
             o.record = value;
+        } else if (std.mem.eql(u8, flag, "--desktop")) {
+            o.desktop = std.meta.stringToEnum(Desktop, value) orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, flag, "--boot-snapshot")) {
             o.boot_snapshot = value;
         } else if (std.mem.eql(u8, flag, "--only")) {
@@ -478,7 +508,10 @@ const Page = struct {
         const hash = switch (kind) {
             .net, .resumed => try std.fmt.allocPrint(arena, "#wisp=ws://127.0.0.1:{d}/&token={s}", .{ run.wisp_port, run.token }),
             .share => try std.fmt.allocPrint(arena, "#share=opfs:{s}", .{run.share_dir}),
-            .display => "#display=1",
+            .display => switch (run.options.desktop) {
+                .weston => "#display=1",
+                .xfce => "#display=1&desktop=xfce",
+            },
             // (The image's own display, vm.json's "display", without its desktop.)
             .desktop_off => "#desktop=0",
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
@@ -1176,11 +1209,11 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
         if (try outputWithin(p, arena, from, "wt-42", 20)) break;
         if (tries == 2) {
             run.log("FAIL: no \"wt-42\" from the guest, typed 3 times in {d:.1} s", .{run.seconds() - t0});
-            _ = p.check(arena, .{ .command = "pgrep -l weston; cat /tmp/desktop.log /tmp/weston-terminal.log; tail -20 /tmp/weston.log", .show = true }) catch {};
+            _ = p.check(arena, .{ .command = run.options.desktop.logs(), .show = true }) catch {};
             return error.Timeout;
         }
     }
-    run.log("ok: keys typed on the canvas reached weston-terminal's shell: wt-42 on the serial console {d:.1} s after the first key", .{run.seconds() - t0});
+    run.log("ok: keys typed on the canvas reached {s}'s shell: wt-42 on the serial console {d:.1} s after the first key", .{ run.options.desktop.terminal(), run.seconds() - t0 });
     // The typed command and the next prompt add to the terminal's text (more than the panel's
     // clock changes it); a slow display shows it a while later.
     const deadline = run.seconds() + 30;
@@ -1198,13 +1231,13 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
     // #desktop=0: the image's display still, without the desktop.
     try p.open(arena, .desktop_off);
     _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", "1024,768" } });
-    _ = try p.check(arena, .{ .command = "grep -o 'wasmvm.desktop=0' /proc/cmdline; pgrep -x weston || echo no-weston", .expect = &.{ "wasmvm.desktop=0", "no-weston" } });
+    _ = try p.check(arena, .{ .command = "grep -o 'wasmvm.desktop=0' /proc/cmdline; pgrep -x 'weston|Xorg' || echo no-desktop", .expect = &.{ "wasmvm.desktop=0", "no-desktop" } });
     if (!std.mem.eql(u8, try p.evaluate(arena, "String(!!window.vmDesktop?.up)"), "false")) {
         run.log("FAIL: #desktop=0: the page says the desktop is up", .{});
         return error.CheckFailed;
     }
     const console = try waitCanvas(p, arena, 1000, null, 60);
-    run.log("ok: #desktop=0: no Weston, the canvas shows the console: {d}x{d}, {d} pixels lit", .{ console.width, console.height, console.lit });
+    run.log("ok: #desktop=0: no desktop, the canvas shows the console: {d}x{d}, {d} pixels lit", .{ console.width, console.height, console.lit });
     try displayConsole(p, arena);
 }
 
@@ -1216,38 +1249,50 @@ fn hasDesktop(p: *Page, arena: std.mem.Allocator) !bool {
     return has;
 }
 
-/// Waits for the desktop that starts by itself: the page says it's up (its clipboard module said
-/// so), and weston-terminal's window is on it. Returns the canvas then.
+/// Waits for the desktop that starts by itself: the page says it's up (its clipboard module, or
+/// XFCE's agent, said so) and which, and its terminal's window is on it. Returns the canvas then.
 fn desktopUp(p: *Page, arena: std.mem.Allocator) !Canvas {
     const run = p.run;
     const ms = try p.waitEvaluate(arena, "window.vmDesktop?.up ? String(window.vmDesktop.ms) : ''", 300) orelse {
         run.log("FAIL: the desktop didn't come up within 300 s (window.vmDesktop: {s})", .{try p.evaluate(arena, "JSON.stringify(window.vmDesktop ?? null)")});
-        _ = p.check(arena, .{ .command = "cat /tmp/desktop.log; tail -20 /tmp/weston.log", .show = true }) catch {};
+        _ = p.check(arena, .{ .command = run.options.desktop.logs(), .show = true }) catch {};
         return error.Timeout;
     };
-    run.log("ok: the desktop came up by itself, {s} ms after the machine started", .{ms});
-    // Weston is up before its terminal's window is: the keys go to that window once it's mapped
-    // (it has the keyboard then), so wait for weston-terminal's shell and for its maximized window
-    // on the canvas, twice in a row: Weston's panel and the window's title bar light the top rows
+    const name = try p.evaluate(arena, "window.vmDesktop.name ?? ''");
+    run.log("ok: the desktop ({s}) came up by itself, {s} ms after the machine started", .{ name, ms });
+    const want: []const u8 = switch (run.options.desktop) {
+        .weston => "Weston",
+        .xfce => "XFCE",
+    };
+    if (!std.mem.eql(u8, name, want)) {
+        run.log("FAIL: the page says the desktop is {s}, not {s}", .{ name, want });
+        return error.CheckFailed;
+    }
+    // Weston is up before its terminal's window is (XFCE's agent says so once the window manager
+    // has the terminal's window, which may not be drawn yet): the keys go to that window once it's
+    // mapped (it has the keyboard then), so wait for the terminal's shell and for its maximized
+    // window on the canvas, twice in a row: the panel and the window's title bar light the top rows
     // (the console's text lights a third of them at most), and the rest is mostly the terminal's
     // black (the desktop's background alone lights all of it).
+    const terminal = run.options.desktop.terminal();
+    const shell_check = try std.fmt.allocPrint(arena, "t=$(pgrep -x {s}) && pgrep -P $t >/dev/null && echo terminal-$((6*7))", .{terminal});
     const deadline = run.seconds() + 120;
     var dark: u32 = 0;
     var shell = false;
     while (true) {
         if (!shell) {
-            const text, _ = try p.command(arena, "t=$(pgrep -x weston-terminal) && pgrep -P $t >/dev/null && echo terminal-$((6*7))", 30);
+            const text, _ = try p.command(arena, shell_check, 30);
             shell = std.mem.find(u8, text, "terminal-42") != null;
         }
         const now = (try canvasNow(p, arena)) orelse return error.BadAnswer;
         dark = if (shell and now.top >= 90 and now.lit * 2 < now.width * now.height) dark + 1 else 0;
         if (dark == 2) {
-            run.log("ok: weston-terminal's window is on the desktop ({d} pixels lit, {d}% of the top rows), {d:.1} s after the shell prompt", .{ now.lit, now.top, run.seconds() - p.prompt_at });
+            run.log("ok: {s}'s window is on the desktop ({d} pixels lit, {d}% of the top rows), {d:.1} s after the shell prompt", .{ terminal, now.lit, now.top, run.seconds() - p.prompt_at });
             return now;
         }
         if (run.seconds() > deadline) {
-            run.log("FAIL: no weston-terminal window within 120 s of the desktop (its shell: {}, {d} pixels lit, {d}% of the top rows)", .{ shell, now.lit, now.top });
-            _ = p.check(arena, .{ .command = "pgrep -l weston; cat /tmp/desktop.log /tmp/weston-terminal.log; tail -20 /tmp/weston.log", .show = true }) catch {};
+            run.log("FAIL: no {s} window within 120 s of the desktop (its shell: {}, {d} pixels lit, {d}% of the top rows)", .{ terminal, shell, now.lit, now.top });
+            _ = p.check(arena, .{ .command = run.options.desktop.logs(), .show = true }) catch {};
             return error.Timeout;
         }
         try run.io.sleep(.fromSeconds(1), .awake);
@@ -1592,6 +1637,10 @@ test parseArgs {
     const rec = try parseArgs(&.{ "--wasm-vm", "w", "--record", "f.json", "--record-display" });
     try std.testing.expectEqualStrings("f.json", rec.record.?);
     try std.testing.expect(rec.record_display and rec.only.count() == 0);
+    try std.testing.expectEqual(Desktop.weston, rec.desktop);
+    const xfce = try parseArgs(&.{ "--wasm-vm", "w", "--record", "f.json", "--record-display", "--desktop", "xfce" });
+    try std.testing.expectEqual(Desktop.xfce, xfce.desktop);
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--desktop", "lxqt" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record", "f", "--only", "boot" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record-display" }));
     const snap = try parseArgs(&.{ "--wasm-vm", "w", "--boot-snapshot", "d", "--smp", "2" });

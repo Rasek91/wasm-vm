@@ -127,7 +127,7 @@
 //                    &proxy=<url prefix> (and &proxyhosts=, as for #net=fetch): the registry's
 //                    URLs through a CORS proxy (`wasm-vm cors-proxy --registry`) for registries that
 //                    send no CORS headers (Docker Hub, ghcr.io, ...); the reference names the real one.
-//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&desktop=0|1]
+//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&desktop=1|xfce|0]
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
 //                    or the size of the page's display area in the screen's pixels, `scale` of them
 //                    a guest pixel, by default the devicePixelRatio rounded; drawn by a worker of its own with WebGL
@@ -146,13 +146,16 @@
 //                    An image may have a display by default (vm.json's "display", `wasm-vm image
 //                    --display`: the desktop demo's is 1, so ?image=desktop/ alone shows it; not in
 //                    check mode nor for #oci=); #display=0 turns it off.
-//                    &desktop=0|1: whether an image with a desktop starts it at boot (default 1: the
-//                    desktop demo comes up in Weston with a weston-terminal, by itself, with Weston's
-//                    GL renderer when &gpu=virgl gives OpenGL; 0: not, the console as before, and
-//                    weston.sh starts it by hand). It goes to the guest as wasmvm.desktop=0 (or
-//                    wasmvm.desktop=gl) on the kernel command line. window.vmDesktop says when the
-//                    desktop is up ({ up, ms }: its clipboard module's first word, clipboard.js),
-//                    and window gets a `vm-desktop` event then (the event log, log.js, an entry).
+//                    &desktop=1|xfce|0: which desktop an image with desktops starts at boot (default
+//                    1, or weston: the desktop demo comes up in Weston with a weston-terminal, by
+//                    itself, with Weston's GL renderer when &gpu=virgl gives OpenGL; xfce: XFCE on
+//                    Xorg with an xfce4-terminal, Xorg's glamor on OpenGL with &gpu=virgl, and the
+//                    image's boot-chunks-xfce.json as its boot set; 0: none, the console as before,
+//                    and weston.sh or xfce.sh starts one by hand). It goes to the guest as
+//                    wasmvm.desktop=0, xfce or xfce-gl (or gl, for Weston's GL renderer) on the kernel
+//                    command line. window.vmDesktop says when the desktop is up ({ up, ms, name }:
+//                    its clipboard module's first word, clipboard.js), and window gets a `vm-desktop`
+//                    event then (the event log, log.js, an entry).
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
@@ -615,19 +618,19 @@ onTheme(() => {
 });
 themeButton(document.getElementById('theme'));
 const activeTerm = () => terms.active();
-// The clipboard shared with the desktop image's Weston (clipboard.js): the Clipboard button, a
-// paste on the display. Its module's first word in a boot is also the sign that the desktop is up:
-// window.vmDesktop = { up, ms (since the machine started), at (performance.now()) }, and a
-// `vm-desktop` event on window (for a page that shows the display then).
-window.vmDesktop = { up: false, ms: null, at: null };
+// The clipboard shared with the desktop image's Weston or XFCE (clipboard.js): the Clipboard
+// button, a paste on the display. Its module's first word in a boot is also the sign that the
+// desktop is up: window.vmDesktop = { up, ms (since the machine started), at (performance.now()),
+// name (Weston, XFCE) }, and a `vm-desktop` event on window (for a page that shows the display then).
+window.vmDesktop = { up: false, ms: null, at: null, name: null };
 let machineStartedAt = 0;
 const guestClipboard = new GuestClipboard({ button: document.getElementById('clipboard-button'),
   dialog: document.getElementById('clipboard'), display: () => keyDisplay, status: (text, error) => status(text, error, error ? 0 : 5000),
-  onReady: () => {
+  onReady: (name) => {
     const at = performance.now();
-    window.vmDesktop = { up: true, ms: Math.round(at - machineStartedAt), at: Math.round(at) };
-    status(`the desktop is up on the display (Weston, ${(window.vmDesktop.ms / 1000).toFixed(1)} s after the start)`, false, 8000);
-    logEvent('desktop', 'info', `the desktop is up on the display (Weston, ${(window.vmDesktop.ms / 1000).toFixed(1)} s after the start)`);
+    window.vmDesktop = { up: true, ms: Math.round(at - machineStartedAt), at: Math.round(at), name };
+    status(`the desktop is up on the display (${name}, ${(window.vmDesktop.ms / 1000).toFixed(1)} s after the start)`, false, 8000);
+    logEvent('desktop', 'info', `the desktop is up on the display (${name}, ${(window.vmDesktop.ms / 1000).toFixed(1)} s after the start)`);
     window.dispatchEvent(new CustomEvent('vm-desktop', { detail: window.vmDesktop }));
   } });
 let clipboardPort = null;
@@ -1270,9 +1273,13 @@ async function main() {
     screen.kbd ??= (await detectKbd()) ?? 'us';
     if (screen.kbd !== 'us') guestArg(`wasmvm.kbd=${screen.kbd}`);
     // The desktop at boot (an image with one: the desktop demo's /etc/init.d/desktop): off with
-    // desktop=0, Weston's GL renderer where the display has OpenGL (gpu=virgl), else pixman's.
+    // desktop=0; XFCE with desktop=xfce (Xorg's glamor on OpenGL where the display has it, xfce-gl);
+    // else Weston, its GL renderer where the display has OpenGL (gpu=virgl), else pixman's. XFCE
+    // reads a boot set of its own (boot-chunks-xfce.json).
     if (screen.desktop === '0') guestArg('wasmvm.desktop=0');
+    else if (screen.desktop === 'xfce') guestArg(kinds.gl ? 'wasmvm.desktop=xfce-gl' : 'wasmvm.desktop=xfce');
     else if (kinds.gl) guestArg('wasmvm.desktop=gl');
+    if (screen.desktop === 'xfce' && image) image.bootSet = 'boot-chunks-xfce.json';
   }
 
   const network = netOptions(location.hash);
@@ -1833,7 +1840,7 @@ async function main() {
         terms.ready(data.consoles ?? 0, (message) => workers[0]?.postMessage(message));
         clipboardPort = data.clipboard ?? null;
         machineStartedAt = performance.now();
-        window.vmDesktop = { up: false, ms: null, at: null };
+        window.vmDesktop = { up: false, ms: null, at: null, name: null };
         guestClipboard.ready(clipboardPort, (message) => workers[0]?.postMessage(message));
         if (data.display) {
           display = new Display({ memory, address: data.display.address, area: displayArea,

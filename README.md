@@ -48,13 +48,13 @@ it (`desktop/`, below: `DEMO=desktop build/demo-image.sh`, kept in `~/.cache/was
 builds the demo OCI image (build/demo-oci.sh: Alpine's minirootfs as a one-layer linux/arm64
 image, `alpine:3.24`, as an OCI image layout in zig-out/oci/alpine) and puts it into the site's
 static OCI registry, `registry/` (build/static-registry.sh, below), records each demo's boot set
-(`image/boot-chunks.json`, `desktop/boot-chunks.json`: the disk chunks its boot reads up to the
-shell prompt, in order, from a boot of the image just built in headless Chrome, `zig build e2e --
+(`image/boot-chunks.json`, `desktop/boot-chunks.json`, and `desktop/boot-chunks-xfce.json` for
+XFCE: the disk chunks its boot reads up to the shell prompt (the desktop's: up to its desktop), in order, from a boot of the image just built in headless Chrome, `zig build e2e --
 --record`; skipped without Chrome or with `RECORD_BOOT=0`), makes the demo's prebuilt boot snapshot
 (`image/boot-snapshot.snapshot` and `.json`, below: `zig build e2e -- --boot-snapshot`, 2 vCPUs;
 skipped with them, or with `BOOT_SNAPSHOT=0`), and checks GitHub Pages'
-limits: every file under 100 MB and the site under 1 GB (it is about 253 MB, 3900 files: the demo
-64 MB, the desktop demo 178 MB). The demo images are reproducible: the same APKINDEX (the
+limits: every file under 100 MB and the site under 1 GB (it is about 470 MB, 7500 files: the demo
+78 MB with its boot snapshot, the desktop demo 350 MB). The demo images are reproducible: the same APKINDEX (the
 branch's packages at the time) gives the same image, byte for byte, on any machine (times are
 clamped to the newest package's build time). The image keeps the index it was built
 from, `image/APKINDEX.tar.gz`, and `image/SOURCES.txt` has its sha256 and version (e.g.
@@ -107,6 +107,8 @@ boots):
   redraws the canvas. On the desktop demo the desktop comes up by itself instead (the page's
   `window.vmDesktop`), its weston-terminal's window covers the screen and a command typed on the
   canvas reaches its shell (typed again after a Ctrl+U if it didn't come back); then `#desktop=0` alone (the image's own display): no Weston, tty1 as above.
+  `--desktop xfce` does the same with XFCE (`#desktop=xfce`): the page says XFCE is up, and the
+  keys reach xfce4-terminal's shell.
 
 It waits for what it checks (the prompt, a marker after each command, the page's state), with
 no fixed sleeps, and exits 1 on a failure, with the guest's output and the servers' and the
@@ -115,7 +117,8 @@ browser's logs.
   PATH; `$CHROME_FLAGS` adds flags (e.g. `--no-sandbox` where Chrome can't use its sandbox).
 - `-De2e-image=<dir>` boots another image, `-De2e-root=<dir>` serves another page directory, and
   `-De2e-root=zig-out/site -De2e-image=` boots the site as it is (its `image/`).
-- Options after `--`: `--only <scenario,...>`, `--mem 64`, `--smp <n>`, `--timeout <s>` (default
+- Options after `--`: `--only <scenario,...>`, `--mem 64`, `--smp <n>`, `--desktop weston|xfce`
+  (the desktop the display scenario, and `--record-display`, asks for), `--timeout <s>` (default
   900), `--keep` (keep the profile, the token and the logs), `--serve-port`, `--wisp-port` and
   `--devtools-port` (default: free ones the system picks), and `--url <url>` to open a page served
   by something else, e.g.
@@ -139,11 +142,12 @@ and `zig build test-node`, and for src/tailnet/ `gofmt`, `go vet` (for the host 
 the Go unit tests with the race detector, and `build/tailnet.sh` twice from two directories (the
 same bytes). `.github/workflows/pages.yml` builds the site and runs `zig build e2e`
 on it (every scenario in engine32 from a static server through the service worker, also `#oci=`
-from the site's registry there and `boot`, `apk` and `display` on the desktop demo, and every
+from the site's registry there and `boot`, `apk` and `display` (Weston's, then XFCE's) on the
+desktop demo, and every
 scenario in engine64 with 2 vCPUs from `wasm-vm serve`), on pull requests too; it pushes the demo
 images to ghcr.io, deploys the site from main and runs `zig build e2e` against the deployed site
 (every scenario in engine32, `boot` and `snapshot` in engine64 with 2 vCPUs, `#oci=` from its
-registry, and `boot` and `display` on the desktop demo). `.github/workflows/wisp.yml` builds
+registry, and `boot` and `display`, Weston's and XFCE's, on the desktop demo). `.github/workflows/wisp.yml` builds
 the Wisp server's container for amd64 and arm64, pushes it to ghcr.io and runs each on a runner
 of its architecture. `.github/workflows/ghcr-cleanup.yml` lists the old versions on ghcr.io and
 deletes them once that is turned on. (Deploy, below.)
@@ -159,11 +163,12 @@ build/site.sh && zig-out/bin/wasm-vm serve --root zig-out/site          # http:/
 openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
 # http://localhost:8080/: Network: Wisp, ws://127.0.0.1:8081/ and the token    with a network
 ```
-The start page has presets (the terminal, the desktop, the desktop with OpenGL, a build box:
+The start page has presets (the terminal, the desktop, the desktop with OpenGL, the full desktop
+with XFCE, a build box:
 engine64, 4 CPUs and 2 GiB running while hidden, check mode), each to start at once or to change
 first, and the settings in groups: the machine (the image: the demo, the desktop demo or another
 image's URL; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display
-(off or on, its size, its 3D, the keyboard layout, the desktop at boot), the network (none, the
+(off or on, its size, its 3D, the keyboard layout, the desktop at boot: Weston, XFCE or none), the network (none, the
 web only, a Wisp server's URL and token, Tailscale with an auth key or its login, exit node and host
 name), storage (the shared folder, Reset disk), how it starts (as usual, which is the prebuilt boot
 snapshot where it applies, the page says whether; boot fresh; resume one of the image's snapshots
@@ -224,7 +229,8 @@ line shows each download with how much of how much has arrived and a bar behind 
 ("downloading kernel: 3.4 of 8.6 MB (39%)"), then the disk's "N MB fetched" while it boots; a visit
 within 10 minutes takes them from the browser's cache, a later one only checks them. Once the kernel
 and initrd are in, the page fetches the chunks the boot will read (the image's `boot-chunks.json`,
-recorded by the site build from a boot to the prompt) 8 at a time, ahead of the guest, so the boot
+recorded by the site build from a boot to the prompt; with `#desktop=xfce` its
+`boot-chunks-xfce.json`) 8 at a time, ahead of the guest, so the boot
 hardly waits for the disk; a list from an older image skips the chunks that changed, and an image
 without one boots as before.
 
@@ -249,12 +255,37 @@ page says when the desktop is up (the status line; `window.vmDesktop`, a `vm-des
 Weston's clipboard module, below, said hello). Its motd says what to try: `eglinfo -B -p gbm`
 (`virgl (wasm-vm WebGL 2)`) and `glmark2-es2-wayland`, from the console or a weston-terminal.
 With `&gpu=venus` (WebGPU) it has Vulkan too: `vulkaninfo --summary`, and `vkcube --wsi wayland`
-on the (pixman) desktop. The image is 179 MB (chunks compressed), but like any image it is fetched
-as the guest reads it: about 18 MB to the shell prompt and the desktop (its boot set has the
-desktop's chunks too), then about 70 MB more the first time a program loads Mesa (its Gallium
+on the (pixman) desktop. The image is 350 MB (chunks compressed; Weston alone was 178 MB), but
+like any image it is fetched as the guest reads it: about 24 MB to the shell prompt and Weston's
+desktop (its boot set has the desktop's chunks too; XFCE's, `boot-chunks-xfce.json`, about 43 MB), then about 70 MB more the first time a program loads Mesa (its Gallium
 library and LLVM: at boot with `&gpu=virgl`, for Weston's GL renderer). Its disk is a 4 GiB
-filesystem with 3.5 GiB free: `apk add firefox` (370 MiB) fits, and Firefox runs on the desktop
-(`firefox` from the weston-terminal or the console).
+filesystem with 3.1 GiB free, and Firefox is installed (`firefox` from a terminal on the desktop).
+
+XFCE, a full desktop, is in the same image, picked instead of Weston on the start page (Desktop:
+XFCE, or the "Full desktop (XFCE)" preset) or in the console's Settings, remembered for the
+image: `?image=desktop/#desktop=xfce` (https://rasek91.github.io/wasm-vm/?image=desktop/#desktop=xfce,
+with 3D `#desktop=xfce&gpu=virgl`). It is XFCE 4.20 on Xorg (its modesetting driver on the
+virtio GPU, libinput), started at boot by the same service (`wasmvm.desktop=xfce` on the kernel
+command line) and logged in as root, with everything installed: the panel (the applications
+menu, launchers for a terminal, the file manager and the web browser, the windows, a clock),
+xfwm4, xfdesktop, Thunar, xfce4-terminal (open and maximized at the start), Mousepad, Ristretto,
+the task manager and Firefox. It is set up to be light (its defaults in /etc/xdg/wasm-vm): no
+compositing, no animations, one workspace, a plain background without icons, no power manager,
+screensaver, thumbnailer, notification area or update notifier, an XPM window theme (its PNG
+themes cost seconds to decode), DejaVu as the one font, and GTK without OpenGL (Mesa isn't
+loaded without 3D). With `&gpu=virgl` Xorg's glamor draws with virgl (`glxinfo -B`: `virgl
+(wasm-vm WebGL 2)`), and GL programs get it too. `wasmvm-x11-agent` (started with the session)
+tells the page when the terminal is up (the status line, `window.vmDesktop.name` is `XFCE`),
+shares the clipboard (below), and follows the page's display size (`#display=auto`: a new size
+is a new mode, `xrandr --auto`). The keyboard layout (`&kbd=`) is Xorg's too. `rc-service desktop
+stop|start` as for Weston; with `#desktop=0`, `xfce.sh` starts it by hand. Its logs are
+/tmp/Xorg.log, /tmp/xfce.log, /tmp/xfce4-terminal.log and /tmp/wasmvm-x11-agent.log. It is
+heavier than Weston: on a desktop PC (Chrome, 4 vCPUs) XFCE is up about 37 s after the machine
+starts (44 s with `&gpu=virgl`) and its terminal takes keys about 44 s after the page opens (Weston:
+16 s and 23 s), its boot reads about 43 MB of the disk (Weston's 24 MB), the guest uses about 180 MB
+of its RAM (Weston about 145 MB), and a program takes 7 to 9 s to open the first time (the
+terminal, Thunar, Mousepad); moving a window draws about 50 frames a second, and a key shows on
+the display about 35 ms after it's typed (weston-terminal: about 120 ms). A phone takes longer.
 
 The terminal fills the page's terminal area and follows its size (the window, a phone turned, an
 on-screen keyboard). A serial console has no way to tell the guest that size, so the demos' shell
@@ -312,7 +343,7 @@ The machine is hard to lose by mistake:
   available offline" (in the menu) downloads the whole image into the browser's storage, with its
   progress in the status line and on the button (a click stops it; the next one goes on): its
   kernel, initrd and every chunk of its disk that isn't all zeros (the demo about 65 MB, the
-  desktop about 180 MB; for more than 200 MB it asks first, saying how much at most). The image
+  desktop about 350 MB; for more than 200 MB it asks first, saying how much at most). The image
   then boots without a network. Without it an image booted online before still has what it read
   (chunks are kept as they're fetched), and the status line says that the rest loads once the
   network is back. Storage lists the offline images, their size and what booting read, to
@@ -1033,8 +1064,9 @@ guest maps them with its keyboard layout: `&kbd=<layout>` (`us`, `gb`, `de`, `hu
 `it`, ... or `<layout>-<variant>` such as `de-nodeadkeys`; default: the computer's own layout where
 Chrome tells it, else `us`). The kernel command line gets it as `wasmvm.kbd=<layout>`, and the
 demo images load it as the console's keymap (kbd-bkeymaps' file of that name) and give it to
-Weston as its xkb layout: with `&kbd=hu` (a Hungarian layout, as an example) the key right of T
-types z, the key right of 9 types ö and AltGr+V @, on the console and in weston-terminal alike.
+Weston (or Xorg, for XFCE) as its xkb layout: with `&kbd=hu` (a Hungarian layout, as an example) the key right of T
+types z, the key right of 9 types ö and AltGr+V @, on the console and in weston-terminal (or
+xfce4-terminal) alike.
 Text the page types itself (the on-screen keyboard, the extra keys, Paste) goes through the same
 layout, each character to the key that types it there; the page knows the characters of us, gb,
 de, ch, fr, be, es, it, pt, nl, se, no, dk, pl, cz, sk, hu and ro (other layouts: a US keyboard's).
@@ -1069,6 +1101,10 @@ extra keys' Paste does the same while the display has the keyboard, and the pane
 `org.wasm-vm.clipboard` (`/dev/vport*p2`), and a small Weston module in the image
 (`build/wasmvm-clipboard.c`, `/usr/local/lib/weston/wasmvm-clipboard.so`, loaded by `weston.sh`),
 because Weston has no data-control protocol for a client such as `wl-copy` to use; up to 1 MiB.
+XFCE does the same through `wasmvm-x11-agent` (`build/wasmvm-x11-agent.c`, started with the
+session): it owns the X CLIPBOARD for the page's text and reads what any X program puts there
+(Ctrl+Shift+C in xfce4-terminal, Ctrl+C in Mousepad or Firefox); Ctrl+Shift+V on the display
+pastes, as on Weston.
 The site's desktop demo (The demo, above) has all of this ready, 3D too:
 ```sh
 # https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl   the live site

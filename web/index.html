@@ -116,9 +116,10 @@ aarch64
           </div>
           <div class="field-row">
             <div class="field"><label for="f-kbd">Keyboard layout</label><select id="f-kbd" name="kbd"></select></div>
-            <div class="field"><label for="f-desktop">Desktop at boot</label><select id="f-desktop" name="desktop">
-              <option value="">Starts by itself (Weston and a terminal)</option>
-              <option value="0">Not at boot (weston.sh starts it)</option>
+            <div class="field"><label for="f-desktop">Desktop</label><select id="f-desktop" name="desktop">
+              <option value="">Weston: light, the fastest (with a terminal)</option>
+              <option value="xfce">XFCE: a full desktop (panel, Thunar, Firefox)</option>
+              <option value="0">Not at boot (weston.sh or xfce.sh starts one)</option>
             </select></div>
           </div>
         </fieldset>
