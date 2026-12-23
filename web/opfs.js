@@ -61,6 +61,34 @@ export async function opfsDirectory(path = '', create = true) {
   return dir;
 }
 
+// The OPFS directories the site keeps its own data in: wasm-vm (disk overlays, snapshots, OCI
+// images, the fetch network's CA with its secret key: snapshot.js, oci.js, fetch-worker.js) and
+// replay-logs (what was typed into recorded machines, replay.js). A new one goes in here too.
+const SITE_DIRS = ['wasm-vm', 'replay-logs'];
+
+// `name` as a file system may take it: some don't tell the case, ignore invisible characters or
+// drop spaces and dots at the end.
+const fold = (name) => name.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase().trim().replace(/[\s.]+$/, '');
+
+// The OPFS directory a guest may get as its shared directory: `path` (a link's #share=opfs:, a
+// form's or a snapshot's) without its empty and '.' components. Throws for what no guest may read or
+// write: the OPFS root and the site's own directories, with everything under them.
+export function guestPath(path) {
+  const names = path.split('/').filter((n) => n !== '' && n !== '.');
+  if (names.length === 0) throw new FsError('EACCES', 'the shared folder needs a name: the browser\'s whole storage of this site isn\'t shared');
+  if (names.some((n) => fold(n) === '' || n.includes('\\'))) throw new FsError('EACCES', `the shared folder can't be ${JSON.stringify(path)}`);
+  if (SITE_DIRS.includes(fold(names[0]))) {
+    throw new FsError('EACCES', `the folder ${JSON.stringify(names[0])} has this site's own data (disks, snapshots, keys) and isn't shared: use another name`);
+  }
+  return names.join('/');
+}
+
+// The shared directory at `path`, made if it isn't there. Everything that opens one goes through
+// this, the workers too: they don't rely on the page having checked its name.
+export async function guestDirectory(path) {
+  return opfsDirectory(guestPath(path));
+}
+
 // Whether this context can open sync access handles (a dedicated worker).
 export function syncAccess() {
   return typeof FileSystemFileHandle !== 'undefined' && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function';

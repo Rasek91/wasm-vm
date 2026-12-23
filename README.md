@@ -1050,13 +1050,16 @@ it, and mounts it with 9P2000.L (the demo images at `/root/share` themselves):
 mount -t 9p -o trans=virtio share /mnt                       # in the guest
 ```
 `opfs:<dir>` serves a directory of the page's origin private file system (made if it isn't there;
-`opfs` alone is `opfs:share`). `pick` shows a button, and the guest boots once you have picked a
-folder with it (read and write permission; Chrome and Edge only). The page remembers the folder
-(its handle in IndexedDB): the next time it boots with it at once if the browser still allows it,
-else it offers "Share <folder> again" (one click to allow it) next to "Pick another folder";
-`pick:new` shows only the picker. `&tag=<tag>` changes the mount tag (default `share`); it can be
-combined with `#wisp=` (`#wisp=...&share=opfs`). The guest's kernel needs `9p` and
-`9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself).
+`opfs` alone is `opfs:share`), but not that file system's root, nor the site's own directories in
+it: `wasm-vm` (the disks' writes, snapshots, pulled images and the fetch network's CA key of every
+machine) and `replay-logs`. The page refuses such a name in a link, in the settings and in a
+snapshot, and settings remembered with one start the machine without a shared folder. `pick` shows a
+button, and the guest boots once you have picked a folder with it (read and write permission; Chrome
+and Edge only). The page remembers the folder (its handle in IndexedDB): the next time it boots with
+it at once if the browser still allows it, else it offers "Share <folder> again" (one click to allow
+it) next to "Pick another folder"; `pick:new` shows only the picker. `&tag=<tag>` changes the mount
+tag (default `share`); it can be combined with `#wisp=` (`#wisp=...&share=opfs`). The guest's kernel
+needs `9p` and `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself).
 
 Modes, owners, times, symbolic links, FIFOs, device nodes, hard links and extended attributes are
 kept in a small file at the top of the shared directory, `.wasm-vm-meta.json` (OPFS and the File
@@ -1504,7 +1507,8 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   Tailscale's login link
 - `#share=opfs[:<dir>]|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
-  the OPFS directory `share` (not in check mode), `off`: no shared directory
+  the OPFS directory `share` (not in check mode), `off`: no shared directory; `<dir>` can't be the
+  OPFS root nor the site's own data (above)
 - `#display=1|<width>x<height>|auto|0&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>&desktop=0|1`: a
   display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
   too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout, `desktop=0`: an image with a

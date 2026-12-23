@@ -107,7 +107,8 @@
 //                    shows Tailscale's login link. See tailnet.js.
 //   #share=opfs[:<dir>]|pick[:new]|off&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
-//                    the OPFS directory <dir> (default share) or a folder picked after a click on the
+//                    the OPFS directory <dir> (default share; not the OPFS root nor the
+//                    site's own data, opfs.js guestPath) or a folder picked after a click on the
 //                    page's button (remembered: the next time it's used again, or offered again if the
 //                    browser asks for permission; pick:new picks another), see share.js. Modes,
 //                    owners, times and symbolic links are kept in the directory's .wasm-vm-meta.json
@@ -263,7 +264,7 @@ import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, filesPanel } from './sharefiles.js';
-import { opfsDirectory } from './opfs.js';
+import { guestDirectory, opfsDirectory } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
 import { DISKS, diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
@@ -1340,10 +1341,22 @@ async function main() {
     const had = snapshot ? snapshot.devices?.share ?? null : 'opfs';
     shareFallback = had === null ? null : had.startsWith('opfs') ? had : 'pick';
   }
-  let share = shareOptions(location.hash, shareFallback);
-  if (share?.kind === 'opfs' && !new URLSearchParams(location.hash.slice(1)).has('share')) {
+  const shareAsked = new URLSearchParams(location.hash.slice(1)).has('share');
+  let share;
+  try {
+    share = shareOptions(location.hash, shareFallback);
+  } catch (e) {
+    // (The guest has the device: it can't go on without one, but it can with another folder.)
+    if (!snapshot || shareAsked) throw e;
+    throw new Error(`snapshot ${snapshot.id} can't have its shared folder: ${e.message}. #share=opfs:<name> in the URL resumes it with another one`);
+  }
+  if (remembered?.refused) {
+    status(`no shared folder: ${remembered.refused} (Settings, Shared folder)`, true, 30_000);
+    logEvent('share', 'warn', `no shared folder: ${remembered.refused}`);
+  }
+  if (share?.kind === 'opfs' && !shareAsked) {
     try {
-      await opfsDirectory(share.dir);
+      await guestDirectory(share.dir);
     } catch (e) {
       console.warn(`share: no shared directory (OPFS: ${e?.message ?? e})`);
       share = null;
@@ -1356,7 +1369,8 @@ async function main() {
   }
   // "Files": the shared directory's files, to add and download (check mode: download only).
   shareFiles = share && new ShareFiles(share, { status, readOnly: check });
-  const noShare = bare ? 'no shared folder: a bare program has none' :
+  const noShare = remembered?.refused ? `no shared folder: ${remembered.refused}` :
+    bare ? 'no shared folder: a bare program has none' :
     check ? 'no shared folder: check mode has one only with #share= in the URL' :
     snapshot && shareFallback === null ? `no shared folder: snapshot ${snapshot.id} was taken without one` :
     shareFallback === null || new URLSearchParams(location.hash.slice(1)).get('share') === 'off' ? 'no shared folder (#share=off)' :

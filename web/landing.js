@@ -472,7 +472,12 @@ function lastMachine() {
   byId('last-when').textContent = ago < 60_000 ? 'just now' : ago < 3600_000 ? `${Math.round(ago / 60_000)} min ago` :
     ago < 86400_000 ? `${Math.round(ago / 3600_000)} h ago` : new Date(last.at).toLocaleDateString();
   byId('last-url').textContent = last.href.replace(`${location.origin}`, '');
-  byId('last-start').onclick = () => start(withRemembered(settingsOfUrl(last.href)));
+  byId('last-start').onclick = async () => {
+    const again = withRemembered(settingsOfUrl(last.href));
+    // (Settings a newer version of the page refuses: the form says why.)
+    if (problem(again)) await show(again);
+    start(again);
+  };
   byId('last-edit').onclick = async () => {
     await show(s);
     form.scrollIntoView({ behavior: 'smooth', block: 'start' });

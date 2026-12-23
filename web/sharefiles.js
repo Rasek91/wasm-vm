@@ -8,7 +8,7 @@
 // (share.js): a file the guest has open can't be replaced (OPFS: the worker's sync access handle),
 // that's reported as busy. Files go into the folder the panel shows (the top one for a drop);
 // directories are listed to open, not downloaded (tar them in the guest).
-import { opfsDirectory } from './opfs.js';
+import { guestDirectory } from './opfs.js';
 import { hidden } from './sharemeta.js';
 
 const MAX_NAME = 255; // bytes (share.js)
@@ -28,7 +28,7 @@ export class ShareFiles {
   }
 
   async root() {
-    return this.share.handle ?? (await opfsDirectory(this.share.dir));
+    return this.share.handle ?? (await guestDirectory(this.share.dir));
   }
 
   async folder(path) {
