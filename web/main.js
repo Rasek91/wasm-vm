@@ -1404,7 +1404,8 @@ async function main() {
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
-    network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch' }, fetchCa,
+    network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
+      taken: network.mode === 'tailscale' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };
@@ -1917,6 +1918,9 @@ async function main() {
         break;
       case 'net-credit':
         wisp?.credit?.(data.list);
+        break;
+      case 'net-taken':
+        wisp?.taken?.(data.packets);
         break;
       case 'running': {
         if (data.disk) disk = data.disk;

@@ -58,6 +58,9 @@ async function handle(data) {
       if (error) postMessage({ type: 'protocol', error });
       break;
     }
+    case 'taken':
+      backend?.taken(data.packets);
+      break;
     case 'exitnode':
       backend?.setExitNode(data.name);
       break;

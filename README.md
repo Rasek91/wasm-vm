@@ -1030,7 +1030,8 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
   for a Wisp server; the far end is `tailnet.wasm` in a worker of the page, which opens each of them
   in Tailscale's userspace network stack (gVisor's netstack): TCP (with the half-closes and the
   downlink flow control of `wasm-vm wisp`), UDP, and ping (the echo requests go into the tailnet as
-  packets from the node's address, the replies come back the same way). The destinations: the
+  packets from the node's address, the replies come back the same way). Datagrams that come faster
+  than the guest takes them are dropped, as a full socket buffer would. The destinations: the
   tailnet's machines (their 100.x.y.z and fd7a:115c:a1e0:: addresses, the subnets they route), and
   everything else through the exit node, if one is in use. DNS goes to Tailscale's own resolver in
   the page (`&dns=` changes that): MagicDNS names (`<machine>.<tailnet>.ts.net`), and the rest as

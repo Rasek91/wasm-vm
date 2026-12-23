@@ -9,8 +9,9 @@
 //
 //	config:    { authKey, controlURL, hostname, exitNode, verbose, loopback }
 //	callbacks: { send(Uint8Array): a Wisp packet for the engine, status(json): the node's status }
-//	returns:   { open(), reset(), input(Uint8Array) -> error string or null, setExitNode(name),
-//	             login(), logout(), counters() -> json }
+//	returns:   { open(), reset(), input(Uint8Array) -> error string or null, taken(packets): how
+//	             many packets since open() the engine handled, setExitNode(name), login(), logout(),
+//	             counters() -> json }
 //
 // With `loopback` there is no tailnet: test servers on 127.0.0.1 instead (pkg/internal/loopback).
 package cmd
@@ -115,6 +116,10 @@ func start(config js.Value, callbacks js.Value) (backend any) {
 			if err := server.Input(packet); err != nil {
 				return err.Error()
 			}
+			return nil
+		}),
+		"taken": function(func(args []js.Value) any {
+			server.Taken(uint64(args[0].Float()))
 			return nil
 		}),
 		"setExitNode": function(func(args []js.Value) any {

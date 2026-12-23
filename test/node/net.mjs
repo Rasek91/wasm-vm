@@ -80,6 +80,31 @@ const tests = {
     assert.deepEqual(posted, []);
   },
 
+  'taken: how many messages it handled, every 32 or 64 KiB, from the connection\'s start; only if asked'() {
+    const vm = { attachNet: () => {}, netOpen: () => {}, netClose: () => {}, netInput: () => 'accepted', netRoom: () => 0, netPoll: () => 0, netStats: () => ({}) };
+    let posted = [];
+    const options = { resolver: '100.100.100.100', resolverPort: 53 };
+    const host = new NetHost(vm, { ...options, taken: true }, (m) => posted.push(m));
+    const messages = (n, size) => {
+      for (let i = 0; i < n; i++) host.handle({ type: 'net-message', bytes: data(1, new Uint8Array(size)).buffer });
+    };
+    host.handle({ type: 'net-open' });
+    messages(31, 1);
+    assert.deepEqual(posted, []);
+    messages(33, 0);
+    assert.deepEqual(posted, [{ type: 'net-taken', packets: 32 }, { type: 'net-taken', packets: 64 }]);
+    messages(3, 30000);
+    assert.deepEqual(posted.at(-1), { type: 'net-taken', packets: 67 });
+    host.handle({ type: 'net-close' });
+    host.handle({ type: 'net-open' });
+    posted = [];
+    messages(32, 1);
+    assert.deepEqual(posted, [{ type: 'net-taken', packets: 32 }]);
+    const without = new NetHost(vm, options, (m) => posted.push(m));
+    for (let i = 0; i < 64; i++) without.handle({ type: 'net-message', bytes: data(1, [1]).buffer });
+    assert.equal(posted.length, 1);
+  },
+
   async 'reconnecting: v1 every other try after two failures (never with a token), never once the server took v2'() {
     // A WebSocket that fails or opens as told; setTimeout runs the retries at once.
     const opened = [];

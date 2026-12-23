@@ -45,8 +45,8 @@ func (server *Server) Open() {
 	if families := server.network.ICMPFamilies(); families != 0 {
 		extensions = append(extensions, Extension{ID: ICMPExtensionID, Payload: []byte{families}})
 	}
-	server.send(Info(extensions))
-	server.send(Continue(0, WindowPackets))
+	server.emit(Info(extensions))
+	server.emit(Continue(0, WindowPackets))
 }
 
 // Reset ends the connection: every stream is closed, and what the client's INFO said is
@@ -60,6 +60,39 @@ func (server *Server) Reset() {
 	}
 	server.ctx, server.cancel = context.WithCancel(context.Background())
 	server.halfClose, server.downlinkHalfClose, server.creditWindow, server.icmpFamilies = false, false, 0, 0
+	server.sent, server.ahead, server.waiting = 0, 0, nil
+}
+
+// emit sends a packet to the client. The lock is held.
+func (server *Server) emit(packet []byte) {
+	server.sent++
+	server.send(packet)
+}
+
+// Taken says that the client handled the first `packets` packets since Open. Datagrams are sent
+// only so far ahead of it (MaxDatagramsAhead): nothing else bounds what a client that is behind
+// has waiting for it.
+func (server *Server) Taken(packets uint64) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+	for len(server.waiting) > 0 && server.waiting[0].number <= packets {
+		server.ahead -= server.waiting[0].size
+		server.waiting = server.waiting[1:]
+	}
+}
+
+// datagram sends the client a datagram, or drops it if the client is far behind, as a full socket
+// buffer would. The lock is held.
+func (server *Server) datagram(stream *stream, data []byte) {
+	size := len(data) + datagramOverhead
+	if server.ahead+size > MaxDatagramsAhead {
+		server.counters.Dropped++
+		return
+	}
+	server.counters.BytesDown += uint64(len(data))
+	server.emit(Data(stream.id, data))
+	server.ahead += size
+	server.waiting = append(server.waiting, waiting{number: server.sent, size: size})
 }
 
 func (server *Server) Counters() (counters Counters) {
@@ -151,7 +184,7 @@ func (server *Server) connect(packet Packet) {
 	}
 	refuse := func(reason CloseReason) {
 		server.counters.Refused++
-		server.send(Close(packet.StreamID, reason))
+		server.emit(Close(packet.StreamID, reason))
 	}
 	if len(server.streams) >= MaxStream {
 		refuse(ThrottledCloseReason)
@@ -191,7 +224,7 @@ func (server *Server) connect(packet Packet) {
 		queue:         make(chan item, 2*WindowPackets+1),
 		outstanding:   WindowPackets,
 		allowance:     int64(server.creditWindow),
-		credit:        server.creditWindow > 0,
+		credit:        server.creditWindow > 0 && packet.StreamType == TCPStreamType,
 		creditChannel: make(chan struct{}, 1),
 	}
 	stream.ctx, stream.cancel = context.WithCancel(server.ctx)
@@ -249,7 +282,7 @@ func (server *Server) finish(stream *stream, reason CloseReason, notify bool) {
 	delete(server.streams, stream.id)
 	server.counters.Active--
 	if notify {
-		server.send(Close(stream.id, reason))
+		server.emit(Close(stream.id, reason))
 	}
 	stream.cancel()
 	if stream.conn != nil {
@@ -305,7 +338,7 @@ func (server *Server) run(stream *stream, address netip.AddrPort) {
 	if stream.kind == TCPStreamType {
 		// stream confirmation, with a fresh window
 		stream.outstanding = WindowPackets - min(stream.queued, WindowPackets)
-		server.send(Continue(stream.id, stream.outstanding))
+		server.emit(Continue(stream.id, stream.outstanding))
 	}
 	server.mutex.Unlock()
 	// reader
@@ -346,7 +379,7 @@ func (server *Server) written(stream *stream) {
 		return
 	}
 	stream.outstanding = WindowPackets - stream.queued
-	server.send(Continue(stream.id, stream.outstanding))
+	server.emit(Continue(stream.id, stream.outstanding))
 }
 
 // the client's SHUTDOWN, after its last DATA: the FIN; the stream ends if the destination is done
@@ -365,7 +398,8 @@ func (server *Server) shutdown(stream *stream, conn net.Conn) {
 	}
 }
 
-// read sends what the destination sends, within the stream's allowance (downlink credit)
+// read sends what the destination sends: TCP within the stream's allowance (downlink credit),
+// datagrams unless the client is far behind
 func (server *Server) read(stream *stream, conn net.Conn) {
 	buffer := make([]byte, MaxData)
 	for {
@@ -390,11 +424,16 @@ func (server *Server) read(stream *stream, conn net.Conn) {
 			server.mutex.Unlock()
 			return
 		}
-		// (a datagram may be empty)
-		if n > 0 || (stream.kind == UDPStreamType && err == nil) {
+		switch {
+		case stream.kind != TCPStreamType:
+			// (a datagram may be empty)
+			if err == nil {
+				server.datagram(stream, buffer[:n])
+			}
+		case n > 0:
 			stream.allowance -= int64(n)
 			server.counters.BytesDown += uint64(n)
-			server.send(Data(stream.id, buffer[:n]))
+			server.emit(Data(stream.id, buffer[:n]))
 		}
 		if err == nil {
 			server.mutex.Unlock()
@@ -403,7 +442,7 @@ func (server *Server) read(stream *stream, conn net.Conn) {
 		switch {
 		case stream.kind == TCPStreamType && errors.Is(err, io.EOF) && server.downlinkHalfClose:
 			stream.shutdownDown = true
-			server.send(Shutdown(stream.id))
+			server.emit(Shutdown(stream.id))
 			if stream.shutdownSent {
 				server.finish(stream, VoluntaryCloseReason, true)
 			}
