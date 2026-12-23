@@ -19,7 +19,10 @@
 //!   (cloud metadata) and other non-public addresses are refused unless `--allow` names them,
 //!   every address a name resolves to is checked, and the proxy connects only to a checked one
 //!   (so a name pointed at a private address stays blocked);
-//! - only GET and HEAD; `--origin` limits the pages that may use it.
+//! - only GET and HEAD; `--origin` limits the pages that may use it;
+//! - one request in is one request out: a URL (decoded, or a redirect's) with a space, a control
+//!   or a non-ASCII byte, or a header value with a line break, could end the request line or the
+//!   header early and start another request on the connection to the server, which is refused.
 //!
 //! The proxy sees what the guest fetches in plain text: under #net=fetch TLS ends in the page
 //! anyway, and the proxy makes its own https connection to the server.
@@ -350,6 +353,8 @@ pub const Proxy = struct {
         const url = parseTarget(target, p.config.token, &url_buffer) catch |err| switch (err) {
             error.Unauthorized => return fail(request, &cors, .unauthorized, "wasm-vm cors-proxy: no token or a wrong one: requests are /<token>/<url>\n", .{}),
             error.BadUrl => return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: requests are /{s}<http or https URL>\n", .{if (p.config.token != null) "<token>/" else ""}),
+            error.UnescapedUrl => return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: the URL has a space, a control or a non-ASCII character: " ++
+                "percent-encode it (%20, or %2520 in a URL that is encoded as a whole)\n", .{}),
         };
 
         switch (request.head.method) {
@@ -357,7 +362,12 @@ pub const Proxy = struct {
             .GET, .HEAD => {},
             else => return fail(request, &cors, .method_not_allowed, "wasm-vm cors-proxy: only GET and HEAD\n", .{}),
         }
-        return p.forward(request, &cors, url, passed[0..nf], user_agent, authorization);
+        const headers = passed[0..nf];
+        const safe = for (headers) |h| {
+            if (!safeValue(h.value)) break false;
+        } else safeValue(user_agent) and safeValue(authorization orelse "");
+        if (!safe) return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: a request header has a line break or a NUL in it\n", .{});
+        return p.forward(request, &cors, url, headers, user_agent, authorization);
     }
 
     /// Fetches `url` (following redirects) and streams the response back. `authorization` (with
@@ -414,6 +424,7 @@ pub const Proxy = struct {
                 var w: Io.Writer = .fixed(next);
                 resolved.writeToStream(&w, .{ .scheme = true, .authority = true, .path = true, .query = true }) catch
                     return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect too long\n", .{url});
+                if (!escaped(w.buffered())) return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect to a bad URL\n", .{url});
                 url = w.buffered();
                 redirects += 1;
                 continue;
@@ -622,8 +633,8 @@ fn headerList(text: []const u8) bool {
 
 /// The URL in a request target `/[<token>/]<url>` (the URL as it is, or percent-encoded),
 /// written to `buffer` with a lowercase scheme and the `//` after it (a slash merged on the
-/// way is put back).
-pub fn parseTarget(target: []const u8, token: ?[]const u8, buffer: []u8) error{ Unauthorized, BadUrl }![]u8 {
+/// way is put back). What it returns is `escaped`.
+pub fn parseTarget(target: []const u8, token: ?[]const u8, buffer: []u8) error{ Unauthorized, BadUrl, UnescapedUrl }![]u8 {
     if (target.len == 0 or target[0] != '/') return error.BadUrl;
     var rest = target[1..];
     if (token) |t| {
@@ -634,6 +645,9 @@ pub fn parseTarget(target: []const u8, token: ?[]const u8, buffer: []u8) error{ 
     @memcpy(buffer[0..rest.len], rest);
     var url = buffer[0..rest.len];
     if (startsWithIgnoreCase(url, "http%3a") or startsWithIgnoreCase(url, "https%3a")) url = std.Uri.percentDecodeInPlace(url);
+    // (After the decoding, which makes a line break of %0D%0A; one that wasn't encoded at all is
+    // still in the target, too: http.Server ends its first line at CR LF only, not at a lone LF.)
+    if (!escaped(url)) return error.UnescapedUrl;
     const scheme_len: usize = if (startsWithIgnoreCase(url, "https:")) 5 else if (startsWithIgnoreCase(url, "http:")) 4 else return error.BadUrl;
     for (url[0..scheme_len]) |*ch| ch.* = std.ascii.toLower(ch.*);
     const after = url[scheme_len + 1 ..];
@@ -649,6 +663,21 @@ pub fn parseTarget(target: []const u8, token: ?[]const u8, buffer: []u8) error{ 
     // A fragment isn't sent to a server.
     if (std.mem.findScalar(u8, url, '#')) |i| url = url[0..i];
     return url;
+}
+
+/// Whether `url` can be a request's target as it is: http.Client writes it without a look at it,
+/// so a space would end the target and a line break the whole request line. Only visible ASCII;
+/// everything else is percent-encoded in a URL.
+fn escaped(url: []const u8) bool {
+    for (url) |ch| if (ch <= ' ' or ch >= 0x7f) return false;
+    return true;
+}
+
+/// Whether a header's value can be passed on (http.Client writes it as it is too): http.Server
+/// ends a line at CR LF only, so a lone CR or LF is still in the value, and many servers take
+/// it for the end of the line.
+fn safeValue(value: []const u8) bool {
+    return std.mem.findAny(u8, value, "\r\n\x00") == null;
 }
 
 fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
@@ -849,6 +878,33 @@ test parseTarget {
     }
     var small: [8]u8 = undefined;
     try testing.expectError(error.BadUrl, parseTarget("/https://a.b/long", null, &small));
+
+    // What is encoded in the URL itself stays so: only the encoding of the whole URL is undone.
+    try testing.expectEqualStrings("https://a.b/x%20y%0D%0A?q=%C3%A9", try parseTarget("/https://a.b/x%20y%0D%0A?q=%C3%A9", null, &buffer));
+    try testing.expectEqualStrings("https://a.b/x%20y%0D%0A?q=%C3%A9", try parseTarget("/https%3A%2F%2Fa.b%2Fx%2520y%250D%250A%3Fq%3D%25C3%25A9", null, &buffer));
+    try testing.expectEqualStrings("http://[2606:4700::1111]:8080/x", try parseTarget("/http://[2606:4700::1111]:8080/x", null, &buffer));
+    try testing.expectEqualStrings("http://[2606:4700::1111]:8080/x", try parseTarget("/http%3A%2F%2F%5B2606%3A4700%3A%3A1111%5D%3A8080%2Fx", null, &buffer));
+}
+
+test "parseTarget: no byte that ends a request line, encoded or not, anywhere in the URL" {
+    var buffer: [256]u8 = undefined;
+    var t: [256]u8 = undefined;
+    for (0..256) |byte| {
+        const ch: u8 = @intCast(byte);
+        const refused = ch <= 0x20 or ch >= 0x7f;
+        for ([_][2][]const u8{
+            .{ "http%3A%2F%2Fa.b%2Fx", "y" },     .{ "http%3A%2F%2Fa.b%2Fx%3Fq%3D", "y" },
+            .{ "http%3A%2F%2Fa", "b.c%2Fx" },     .{ "http%3A%2F%2F%5B2606%3A4700%3A%3A1", "%5D%2Fx" },
+            .{ "http%3A%2F%2Fa.b%3A80", "%2Fx" }, .{ "http%3A%2F%2Fa.b%2Fx%23", "y" },
+            .{ "HTTPS%3a", "%2F%2Fa.b%2Fx" },     .{ "https%3A%2F%2Fa.b%2Fx", "" },
+        }) |around| {
+            const got = parseTarget(try std.fmt.bufPrint(&t, "/{s}%{X:0>2}{s}", .{ around[0], ch, around[1] }), null, &buffer);
+            if (refused) try testing.expectError(error.UnescapedUrl, got);
+        }
+        // Not encoded, as a client other than a browser can send it.
+        const got = parseTarget(try std.fmt.bufPrint(&t, "/http://a.b/x{c}y", .{ch}), null, &buffer);
+        if (refused) try testing.expectError(error.UnescapedUrl, got) else _ = try got;
+    }
 }
 
 fn destinationOf(url: []const u8, buffer: *[net.HostName.max_len]u8) !Destination {
@@ -921,9 +977,12 @@ test ipText {
 /// to /file), /notmodified (304), /headers (the request headers it got, as the body); a registry:
 /// /v2/x/manifests/latest (a 401 with a Bearer challenge without `Authorization: Bearer t`),
 /// /v2/x/blobs/away (a 307 to another host's /headers: localhost for 127.0.0.1, its CDN) and
-/// /v2/x/blobs/same (a 307 to its own /headers).
+/// /v2/x/blobs/same (a 307 to its own /headers). /echo... answers with the target it got, and
+/// /to/<hex> is a 302 to these bytes.
 const Upstream = struct {
     listener: net.Server,
+    /// The requests it got.
+    requests: std.atomic.Value(u32) = .init(0),
 
     const file = "0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -935,12 +994,13 @@ const Upstream = struct {
                 error.Canceled => return error.Canceled,
                 else => continue,
             };
-            group.concurrent(io, serveOne, .{ io, stream, u.listener.socket.address.getPort() }) catch stream.close(io);
+            group.concurrent(io, serveOne, .{ u, io, stream }) catch stream.close(io);
         }
     }
 
-    fn serveOne(io: Io, stream: net.Stream, port: u16) Io.Cancelable!void {
+    fn serveOne(u: *Upstream, io: Io, stream: net.Stream) Io.Cancelable!void {
         defer stream.close(io);
+        const port = u.listener.socket.address.getPort();
         var rb: [8192]u8 = undefined;
         var wb: [8192]u8 = undefined;
         var r = stream.reader(io, &rb);
@@ -948,6 +1008,7 @@ const Upstream = struct {
         var server: http.Server = .init(&r.interface, &w.interface);
         while (server.reader.state == .ready) {
             var request = server.receiveHead() catch return;
+            _ = u.requests.fetchAdd(1, .monotonic);
             const target = request.head.target;
             const ok = if (std.mem.eql(u8, target, "/file")) blk: {
                 var range: ?[]const u8 = null;
@@ -994,7 +1055,15 @@ const Upstream = struct {
                 request.respond("", .{ .status = .not_modified, .transfer_encoding = .none })
             else if (std.mem.eql(u8, target, "/dropped"))
                 request.respond("dropped", .{})
-            else if (std.mem.eql(u8, target, "/headers")) blk: {
+            else if (std.mem.startsWith(u8, target, "/echo")) blk: {
+                var copy: [4096]u8 = undefined;
+                @memcpy(copy[0..target.len], target);
+                break :blk request.respond(copy[0..target.len], .{});
+            } else if (std.mem.startsWith(u8, target, "/to/")) blk: {
+                var location: [128]u8 = undefined;
+                const to = std.fmt.hexToBytes(&location, target["/to/".len..]) catch unreachable;
+                break :blk request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = to }} });
+            } else if (std.mem.eql(u8, target, "/headers")) blk: {
                 var out: [2048]u8 = undefined;
                 var ow: Io.Writer = .fixed(&out);
                 var it = request.iterateHeaders();
@@ -1184,6 +1253,95 @@ test "end to end: CORS headers, ranges, HEAD, redirects, preflight, tokens and r
     try testing.expectEqual(401, got.status);
     try testing.expectEqual(null, got.header("www-authenticate"));
     try testing.expect(std.mem.indexOf(u8, got.header("access-control-expose-headers").?, "WWW-Authenticate") == null);
+}
+
+test "one request in is one request out: nothing smuggled in the URL, a redirect or a header" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+
+    var port_rule: [16]u8 = undefined;
+    var proxy: Proxy = try .init(testing.allocator, io, .{
+        .policy = .{ .allow = &.{ try .parse("127.0.0.1"), try .parse(try std.fmt.bufPrint(&port_rule, "port:{d}", .{up_port})) } },
+        .registry = true,
+    });
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+    var t: [2048]u8 = undefined;
+
+    // A whole second request in the encoded path, then one byte at a time: in the path, the
+    // query, the host and the port. The server sees nothing of any.
+    var got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http%3A%2F%2F127.0.0.1%3A{d}%2Fecho%20HTTP%2F1.1%0D%0AHost%3A%20a%0D%0A%0D%0APOST%20%2Fecho%2Fsmuggled", .{up_port}), "Origin: http://page.test\r\n");
+    try testing.expectEqual(400, got.status);
+    try testing.expectEqualStrings("*", got.header("access-control-allow-origin").?);
+    try testing.expectEqualStrings("1", got.header("x-cors-proxy-error").?);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "percent-encode it (%20") != null);
+    for ([_][]const u8{ "%0D", "%0A", "%20", "%00", "%09", "%7F", "%C3%A9" }) |bad| {
+        for ([_][]const u8{
+            try std.fmt.bufPrint(t[0..256], "/http%3A%2F%2F127.0.0.1%3A{d}%2Fecho{s}x", .{ up_port, bad }),
+            try std.fmt.bufPrint(t[256..512], "/http%3A%2F%2F127.0.0.1%3A{d}%2Fecho%3Fq{s}x", .{ up_port, bad }),
+            try std.fmt.bufPrint(t[512..768], "/http%3A%2F%2F127.0.0.1{s}%3A{d}%2Fecho", .{ bad, up_port }),
+            try std.fmt.bufPrint(t[768..1024], "/http%3A%2F%2F127.0.0.1%3A{d}{s}%2Fecho", .{ up_port, bad }),
+            // The host is decoded once more, for the policy and the connection.
+            try std.fmt.bufPrint(t[1024..1280], "/http://127.0.0.1{s}:{d}/echo", .{ bad, up_port }),
+        }) |target| {
+            got = try ask(io, port, "GET", target, "");
+            try testing.expectEqual(400, got.status);
+        }
+    }
+    // Not encoded (no browser sends that): a lone LF is part of the target for http.Server.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/echo HTTP/1.1\nHost: a\nX: ", .{up_port}), "");
+    try testing.expectEqual(400, got.status);
+    // The headers passed on, with a lone CR or LF (or a NUL). (Another header after them:
+    // http.HeadParser can miss a head's end right after a lone LF, and waits for more then.)
+    for ([_][]const u8{ "Range", "Accept", "If-None-Match", "User-Agent", "Authorization" }) |name| {
+        for ([_][]const u8{ "a\nX-Smuggled: 1", "a\rX-Smuggled: 1", "a\n", "a\x00b" }) |value| {
+            var header: [64]u8 = undefined;
+            got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/headers", .{up_port}), try std.fmt.bufPrint(&header, "{s}: {s}\r\nX-Last: 1\r\n", .{ name, value }));
+            try testing.expectEqual(400, got.status);
+        }
+    }
+    try testing.expectEqual(0, upstream.requests.load(.monotonic));
+
+    // A redirect to such a URL: the server sees the request that it redirected only.
+    var seen: u32 = 0;
+    for ([_][]const u8{ "/echo\nX-Smuggled: 1", "/echo\rx", "/echo x", "/echo\x00", "/echo\tx", "/echo?q\x7f", "/echo\xc3\xa9", "echo\nx", "?q\nx", "http://127.0.0.1\n/echo", "//127.0.0.1/\n" }) |location| {
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/to/{x}", .{ up_port, location }), "");
+        try testing.expectEqual(502, got.status);
+        seen += 1;
+        try testing.expectEqual(seen, upstream.requests.load(.monotonic));
+    }
+
+    // What is encoded in the URL reaches the server as it is, in both forms and in a redirect;
+    // so do a long query and headers with a tab, UTF-8 and a token.
+    const path = "/echo/a%20b%0D%0A/%C3%A9%2520?sig=a%2Bb%3D&n=~!$'()*,;:@[]";
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}{s}", .{ up_port, path }), "");
+    try testing.expectEqualStrings(path, got.bodyText());
+    var w: Io.Writer = .fixed(&t);
+    try w.print("/http%3A%2F%2F127.0.0.1%3A{d}", .{up_port});
+    try std.Uri.Component.percentEncode(&w, path, std.ascii.isAlphanumeric);
+    got = try ask(io, port, "GET", w.buffered(), "");
+    try testing.expectEqualStrings(path, got.bodyText());
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/to/{x}", .{ up_port, path }), "");
+    try testing.expectEqualStrings(path, got.bodyText());
+    var long: [3000]u8 = undefined;
+    const target = try std.fmt.bufPrint(&long, "/http://127.0.0.1:{d}/echo?{s}", .{ up_port, "0123456789" ** 280 });
+    got = try ask(io, port, "GET", target, "");
+    try testing.expectEqualStrings(target[std.mem.indexOf(u8, target, "/echo").?..], got.bodyText());
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/headers", .{up_port}), "Accept: a\tb, \xc3\xa9\r\nAuthorization: Bearer eyJ.a-b_c~+/==\r\n");
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "accept: a\tb, \xc3\xa9\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "authorization: Bearer eyJ.a-b_c~+/==\n") != null);
 }
 
 test "--registry: Authorization to the URL asked for only, the challenge passed back" {

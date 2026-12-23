@@ -909,6 +909,9 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     to start.
   - Only http:// and https:// URLs, to ports 80 and 443 (`--allow port:8080` adds one), `GET` and
     `HEAD` only.
+  - One request in is one request out: a URL that has a space, a line break or another control or
+    non-ASCII character once it's decoded is refused (400; 502 for a redirect to one), as is a
+    line break in a header passed on. In a URL encoded as a whole, its own `%20` is `%2520`.
   - The egress policy of `wasm-vm wisp` (`--allow`, `--deny`, `--allow-only`, above): private,
     loopback, link-local (cloud metadata), CGNAT and other non-public addresses are refused (403),
     also when a name resolves to one or a redirect leads there; the proxy checks every address a
