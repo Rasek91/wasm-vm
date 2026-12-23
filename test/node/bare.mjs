@@ -33,6 +33,7 @@ async function main() {
     mmu: 'mmu on\nhello from el0\nel0 data\nmmu ok\n',
     faults: 'faults ok\n',
     tlb: 'tlb ok\n',
+    cross: 'cross ok\n',
     phys: 'phys ok\n',
     chain: 'chain ok\n',
     benchmmu: /^benchmmu ok [0-9a-f]{16}\n$/,

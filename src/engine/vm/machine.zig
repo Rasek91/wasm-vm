@@ -1568,7 +1568,7 @@ pub const Machine = struct {
                 var v: u64 = 0;
                 const pa = pages[0] | va % page_size;
                 for (0..size.bytes()) |k| {
-                    const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
+                    const at = (if (k < first) pages[0] else pages[1]) | (va +% k) % page_size;
                     const byte = m.bus.read(at, .b8, index) orelse return .{ .access = .{ .bus_error = at }, .pa = pa };
                     v |= byte << @intCast(8 * k);
                 }
@@ -1609,7 +1609,7 @@ pub const Machine = struct {
             .split => |pages| {
                 const first = page_size - va % page_size;
                 for (0..size.bytes()) |k| {
-                    const at = (if (k < first) pages[0] else pages[1]) | (va + k) % page_size;
+                    const at = (if (k < first) pages[0] else pages[1]) | (va +% k) % page_size;
                     if (!m.bus.write(at, .b8, value >> @intCast(8 * k), index)) return .{ .access = .{ .bus_error = at }, .pa = pages[0] | va % page_size };
                 }
                 return .{ .access = .{ .ok = 0 }, .pa = pages[0] | va % page_size };
@@ -1702,7 +1702,7 @@ pub const Machine = struct {
         };
         if (map.device() and !aligned) return .{ .fault = .{ .kind = .alignment } };
         if (va % page_size + n > page_size) {
-            const next = switch (m.translate(cpu, va + n - 1, kind, el)) {
+            const next = switch (m.translate(cpu, va +% (n - 1), kind, el)) {
                 .ok => |next| next,
                 .fault => |f| return .{ .fault = .{ .kind = f.kind, .level = f.level, .next_page = true } },
             };
@@ -1945,6 +1945,12 @@ test "tlb.elf sees its remappings after TLB maintenance" {
     const t = try runBare(@embedFile("tlb.elf"));
     defer t.destroy(std.testing.allocator);
     try std.testing.expectEqualStrings("tlb ok\n", t.out.buffered());
+}
+
+test "cross.elf: an access into the next page uses each page's translation" {
+    const t = try runBare(@embedFile("cross.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("cross ok\n", t.out.buffered());
 }
 
 test "phys.elf runs the right code after ASID switches and remappings" {
