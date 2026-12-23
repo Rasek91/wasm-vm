@@ -2246,27 +2246,16 @@ fn inlined(insn: u32) bool {
 /// (wasm32), with the v128 locals it uses.
 pub fn validateProbe(code: []const u8) !void {
     const validate = @import("validate.zig");
-    const header = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x11\x02\x60\x04\x7f\x7f\x7e\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e" ++
-        "\x02\x11\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01s\x00\x01" ++
-        "\x03\x02\x01\x00" ++
-        "\x07\x05\x01\x01f\x00\x01";
     // Locals 4-29: v128, 30-38: i32; then the code, i32.const 0 and end.
     const locals = "\x02\x1a\x7b\x09\x7f";
-    var buf: [8 * max_inline_bytes]u8 = undefined;
-    var w: Writer = .{ .buf = &buf };
-    w.bytes(header);
-    w.byte(10);
-    const at = w.reserve();
-    w.uleb(1);
-    const body_at = w.reserve();
+    var body_buf: [8 * max_inline_bytes]u8 = undefined;
+    var w: Writer = .{ .buf = &body_buf };
     w.bytes(locals);
     w.bytes(code);
     w.i32Const(0);
     w.op(.end);
-    w.patch(body_at);
-    w.patch(at);
-    try validate.module(w.written(), false);
+    var buf: [9 * max_inline_bytes]u8 = undefined;
+    try validate.module(validate.testModule(&buf, w.written()), false);
 }
 
 test "pair, narrowing and replication tables" {

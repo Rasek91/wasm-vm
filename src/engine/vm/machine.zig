@@ -1667,18 +1667,17 @@ pub const Machine = struct {
     }
 
     /// The PA of a data access that the fast TLB answers, looked up exactly as JIT code does
-    /// (jit/emit.zig `tlbAddress`): the entry of the VA's page, of the EL whose permissions
-    /// apply, must carry the page of the access's last byte as its read (write) tag. So
+    /// (jit/emit.zig `tlbAddress`): an entry of the VA page's set, of the EL whose permissions
+    /// apply, must carry the page of the access's last byte as its read (write) tag
+    /// (`FastTlb.lookup`). So
     /// interpreted accesses use the fast TLB the way JIT code does, and fill it only on a miss
     /// (`translateData`): its contents then depend only on the accesses made, not on which of
     /// them JIT code made, and check mode's two machines keep the same fast TLB, stale entries
     /// included (vm/check.zig).
-    fn fastPa(s: *const State, va: u64, size: ir.Size, unpriv: bool, write: bool) ?u64 {
+    fn fastPa(s: *State, va: u64, size: ir.Size, unpriv: bool, write: bool) ?u64 {
         if (s.get(.sctlr_el1) & (sysreg.sctlr_m | sysreg.sctlr_a) != sysreg.sctlr_m) return null;
         const el: u1 = if (unpriv) 0 else @intCast(s.el);
-        const e = &s.fast_tlb.el[el][FastTlb.index(va)];
-        const tag = if (write) e.write else e.read;
-        if (tag != (va +% (size.bytes() - 1)) & ~@as(u64, page_size - 1)) return null;
+        const e = s.fast_tlb.lookup(el, va, va +% (size.bytes() - 1), write) orelse return null;
         return ram_base +% e.addend +% va;
     }
 

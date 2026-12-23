@@ -5,6 +5,10 @@
 //! Module layout (one region function):
 //! - imports `e.m` (the shared memory: i64 addresses for memory64) and `e.s`, the engine's
 //!   `vm_simd` (main.zig), which performs FP/AdvSIMD instructions (cpu/a64/simd.zig `exec`);
+//! - has a second function, which swaps the ways of a fast TLB set (emit.zig `swapWays`);
+//! - has branch hints (the custom section `metadata.code.branch_hint`) for the `br_if`s of
+//!   the function that are mostly taken (emit.zig `Scratch.hints`), so V8 lays the code they
+//!   skip out of the way of the code that runs;
 //! - exports the function as `f`, which the host puts into its table slot, `table_base` +
 //!   region id. (Not an active element segment with the table imported: V8 keeps every
 //!   instance that imports a table alive as long as the table, and registering one gets slower
@@ -201,13 +205,15 @@ pub const Jit = struct {
         w.bytes("\x00asm\x01\x00\x00\x00");
 
         // Types: the region, (func (param addr i32 i64 i32) (result i32)) (state, entry, delta,
-        // mask), and the FP/AdvSIMD helper, (func (param addr i32 i32 i64) (result i64)).
+        // mask), the FP/AdvSIMD helper, (func (param addr i32 i32 i64) (result i64)), and the
+        // fast TLB's swap of ways, (func (param addr)).
         const i32_: u8 = @intFromEnum(emit.ValType.i32);
         const i64_: u8 = @intFromEnum(emit.ValType.i64);
         w.byte(1);
         var at = w.reserve();
-        w.bytes(&.{ 2, 0x60, 4, @intFromEnum(addr), i32_, i64_, i32_, 1, i32_ });
+        w.bytes(&.{ 3, 0x60, 4, @intFromEnum(addr), i32_, i64_, i32_, 1, i32_ });
         w.bytes(&.{ 0x60, 4, @intFromEnum(addr), i32_, i32_, i64_, 1, i64_ });
+        w.bytes(&.{ 0x60, 1, @intFromEnum(addr), 0 });
         w.patch(at);
 
         // Imports: e.m, the shared memory (limits: max | shared | memory64), and e.s, the helper
@@ -222,10 +228,10 @@ pub const Jit = struct {
         w.bytes(&.{ 1, 'e', 1, 's', 0x00, 1 });
         w.patch(at);
 
-        // Functions.
+        // Functions: the region (function 1) and the swap (function 2).
         w.byte(3);
         at = w.reserve();
-        w.bytes(&.{ 1, 0 });
+        w.bytes(&.{ 2, 0, 2 });
         w.patch(at);
 
         // Exports: the region function (function 1) as "f".
@@ -235,11 +241,36 @@ pub const Jit = struct {
         w.patch(at);
 
         // Code.
+        const code_at = w.len;
         w.byte(10);
         at = w.reserve();
-        w.uleb(1);
+        w.uleb(2);
         emit.function(&w, l, r, blocks, &jit.scratch);
+        emit.swapWays(&w);
         w.patch(at);
+
+        // Before it, the branch hints of the region function: its `br_if`s that are mostly
+        // taken (V8 lays the code they skip out of the way). Written after the code, which says
+        // where they are, then moved in front of it.
+        const hints = jit.scratch.hints[0..jit.scratch.n_hints];
+        if (hints.len > 0) {
+            const end = w.len;
+            w.byte(0);
+            at = w.reserve();
+            const name = "metadata.code.branch_hint";
+            w.uleb(name.len);
+            w.bytes(name);
+            w.uleb(1);
+            w.uleb(1);
+            w.uleb(hints.len);
+            for (hints) |offset| {
+                w.uleb(offset);
+                w.uleb(1);
+                w.byte(1);
+            }
+            w.patch(at);
+            if (!w.overflow) std.mem.rotate(u8, w.buf[code_at..w.len], end - code_at);
+        }
 
         if (w.overflow) return null;
         return w.written();

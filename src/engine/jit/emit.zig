@@ -38,10 +38,13 @@
 //! - Memory accesses go straight to guest RAM in the shared memory. With the MMU off the address
 //!   is physical; with it on (or alignment checks on), the region does an inline lookup in the
 //!   vCPU's fast TLB (cpu/state.zig `FastTlb`, of the EL whose permissions apply), which only
-//!   holds plain RAM pages the EL may access. Anything else (a TLB miss, MMIO, an address
-//!   outside RAM, an access across a page boundary with the MMU on, or a store to a page that
-//!   holds translated code) returns 1 (`Exit.slow`) with the state precise at the start of that
-//!   instruction, and the dispatcher interprets it: faults become exceptions there. Stores check
+//!   holds plain RAM pages the EL may access: the entry of the page (EL1's table) or way 0
+//!   of its set, then (out of the way: a branch hint says way 0 mostly has it) way 1, which
+//!   then swaps with way 0 (EL0's; `swapWays`).
+//!   Anything else (a TLB miss, MMIO, an address outside RAM, an access across a page boundary
+//!   with the MMU on, or a store to a page that holds translated code) returns 1 (`Exit.slow`)
+//!   with the state precise at the start of that instruction, and the dispatcher interprets it:
+//!   faults become exceptions there. Stores check
 //!   the code map (vm/machine.zig `CodeMap`) for that. A slow exit branches to a tail of its
 //!   block with the instruction's index, which sets `state.pc` and the count: one edge per
 //!   block into the epilogue instead of one per access.
@@ -424,6 +427,13 @@ pub const Scratch = struct {
     /// The last op that reads a value (`ops.len`: the block's exit), and its value local.
     last: [ir.max_block_ops]u32,
     slot: [ir.max_block_ops]u32,
+    /// The offsets in the function body (from its locals' declarations on) of the `br_if`s that
+    /// are mostly taken, the first `n_hints` of them: the module's branch hints
+    /// (jit/module.zig), so V8 puts the code they skip out of the way of the code that runs.
+    hints: [max_hints]u32,
+    n_hints: u32,
+
+    pub const max_hints = 4096;
 };
 
 /// How to push a value.
@@ -480,6 +490,7 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
         .has_simd = has_simd,
         .vregs = vregs,
     };
+    scratch.n_hints = 0;
     f.body(nzcv_touched or nzcv_written, nzcv_written);
     w.op(.end);
 
@@ -507,6 +518,33 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
     std.mem.copyForwards(u8, w.buf[locals_at + d.len ..], w.buf[body_at..w.len]);
     @memcpy(w.buf[locals_at..][0..d.len], d.written());
     w.len -= max_locals_bytes - d.len;
+    w.patch(size_at);
+    // (Recorded where they were in the buffer.)
+    for (scratch.hints[0..scratch.n_hints]) |*at| at.* = at.* - @as(u32, @intCast(body_at)) + @as(u32, @intCast(d.len));
+}
+
+/// Writes the body (size first) of every region module's second function (function 2,
+/// jit/module.zig): `(func (param addr))`, which swaps the two ways of the fast TLB set at that
+/// address (cpu/state.zig `FastTlb.lookup`).
+pub fn swapWays(w: *Writer) void {
+    const size_at = w.reserve();
+    // One i64 local: the field on its way.
+    w.bytes(&.{ 1, 1, @intFromEnum(ValType.i64) });
+    const way_bytes = @sizeOf(FastTlb.Entry);
+    var field: u32 = 0;
+    while (field < way_bytes) : (field += 8) {
+        w.local(.local_get, 0);
+        w.mem(.i64_load, 3, field);
+        w.local(.local_set, 1);
+        w.local(.local_get, 0);
+        w.local(.local_get, 0);
+        w.mem(.i64_load, 3, way_bytes + field);
+        w.mem(.i64_store, 3, field);
+        w.local(.local_get, 0);
+        w.local(.local_get, 1);
+        w.mem(.i64_store, 3, way_bytes + field);
+    }
+    w.op(.end);
     w.patch(size_at);
 }
 
@@ -624,6 +662,17 @@ const Fn = struct {
     fn close(f: *Fn) void {
         f.w.op(.end);
         f.depth -= 1;
+    }
+
+    /// A `br_if` to `level` that is mostly taken, with a branch hint that says so.
+    fn brIfLikely(f: *Fn, level: u32) void {
+        const sc = f.scratch;
+        if (sc.n_hints < Scratch.max_hints) {
+            sc.hints[sc.n_hints] = @intCast(f.w.len);
+            sc.n_hints += 1;
+        }
+        f.w.op(.br_if);
+        f.w.uleb(f.depth - level);
     }
 
     fn body(f: *Fn, nzcv_touched: bool, nzcv_written: bool) void {
@@ -2171,46 +2220,74 @@ const Fn = struct {
         if (!l.memory64) w.op(.i32_wrap_i64);
     }
 
-    /// `address` through the fast TLB: the entry for the VA's page must have the page as its
-    /// read (write) tag; the access must not cross into the next page, so the tag is compared
-    /// with the page of its last byte.
+    /// `address` through the fast TLB: an entry of the VA page's set (EL0's table: way 0, then
+    /// way 1) must have the page as its read (write) tag; the access must not cross into the
+    /// next page, so the tag is compared with the page of its last byte (cpu/state.zig
+    /// `FastTlb.lookup`).
     fn tlbAddress(f: *Fn, addr: ir.Ref, bytes: u8, insn: u8, store: bool, unpriv: bool) void {
         const w = f.w;
         const l = f.layout;
         const addr_add: Op = if (l.memory64) .i64_add else .i32_add;
         const va = l_scratch;
-        const el: u64 = if (unpriv) 0 else f.regime.el;
-        const table = state_fast_tlb + el * @sizeOf([FastTlb.entries]FastTlb.Entry);
-        // The entry's address: state + table + index * 32 (the index: cpu/state.zig
-        // `FastTlb.index`).
+        const el: u1 = if (unpriv) 0 else @intCast(f.regime.el);
+        const table = state_fast_tlb + @as(u64, el) * @sizeOf([FastTlb.entries]FastTlb.Entry);
+        const tag = table + @as(u64, if (store) @offsetOf(FastTlb.Entry, "write") else @offsetOf(FastTlb.Entry, "read"));
+        const entry_bytes = @sizeOf(FastTlb.Entry);
+        const ways = FastTlb.ways(el);
+        // The set's first entry: state + table + set * ways * 32 (the set: `FastTlb.group`).
         f.push(addr);
         w.local(.local_tee, va);
         w.i64Const(12);
         w.op(.i64_shr_u);
         w.local(.local_get, va);
-        w.i64Const(FastTlb.index_fold);
+        w.i64Const(FastTlb.indexFold(el));
         w.op(.i64_shr_u);
         w.op(.i64_xor);
-        w.i64Const(FastTlb.entries - 1);
+        w.i64Const(FastTlb.sets(el) - 1);
         w.op(.i64_and);
-        w.i64Const(@ctz(@as(u64, @sizeOf(FastTlb.Entry))));
+        w.i64Const(@ctz(@as(u64, ways * entry_bytes)));
         w.op(.i64_shl);
         if (!l.memory64) w.op(.i32_wrap_i64);
         w.local(.local_get, l_state);
         w.op(addr_add);
-        w.local(.local_tee, l_entry_addr);
-        w.mem(.i64_load, 3, table + @as(u64, if (store) @offsetOf(FastTlb.Entry, "write") else @offsetOf(FastTlb.Entry, "read")));
-        w.local(.local_get, va);
-        if (bytes != 1) {
-            w.i64Const(bytes - 1);
-            w.op(.i64_add);
+        if (ways == 1) {
+            w.local(.local_tee, l_entry_addr);
+            w.mem(.i64_load, 3, tag);
+            f.pushLastPage(va, bytes);
+            w.op(.i64_ne);
+            f.open(.@"if", void_block);
+            f.slowExit(insn);
+            f.close();
+        } else {
+            w.local(.local_set, l_entry_addr);
+            // Way 0 has the page: a branch past way 1, which a branch hint says is mostly taken
+            // (TurboFan lays way 1 out of the way).
+            f.open(.block, void_block);
+            const found = f.depth;
+            w.local(.local_get, l_entry_addr);
+            w.mem(.i64_load, 3, tag);
+            // The page, kept for way 1 (`l_off` is free until the address).
+            f.pushLastPage(va, bytes);
+            w.local(.local_tee, l_off);
+            w.op(.i64_eq);
+            f.brIfLikely(found);
+            // Way 1 has it, or the access leaves.
+            w.local(.local_get, l_entry_addr);
+            w.mem(.i64_load, 3, tag + entry_bytes);
+            w.local(.local_get, l_off);
+            w.op(.i64_ne);
+            f.open(.@"if", void_block);
+            f.slowExit(insn);
+            f.close();
+            // Way 1 has it: it swaps with way 0 (function 2, `swapWays`), as the engine's
+            // lookups do.
+            w.local(.local_get, l_entry_addr);
+            if (l.memory64) w.i64Const(table) else w.i32Const(@intCast(table));
+            w.op(addr_add);
+            w.op(.call);
+            w.uleb(2);
+            f.close();
         }
-        w.i64Const(~@as(u64, 0xfff));
-        w.op(.i64_and);
-        w.op(.i64_ne);
-        f.open(.@"if", void_block);
-        f.slowExit(insn);
-        f.close();
         w.local(.local_get, l_entry_addr);
         w.mem(.i64_load, 3, table + @offsetOf(FastTlb.Entry, "addend"));
         w.local(.local_get, va);
@@ -2225,6 +2302,18 @@ const Fn = struct {
         }
         w.local(.local_get, l_off);
         if (!l.memory64) w.op(.i32_wrap_i64);
+    }
+
+    /// Pushes the page of the last byte of a `bytes`-byte access at the VA in local `va`.
+    fn pushLastPage(f: *Fn, va: u32, bytes: u8) void {
+        const w = f.w;
+        w.local(.local_get, va);
+        if (bytes != 1) {
+            w.i64Const(bytes - 1);
+            w.op(.i64_add);
+        }
+        w.i64Const(~@as(u64, 0xfff));
+        w.op(.i64_and);
     }
 
     /// Pushes the code map byte of the page of RAM offset `off` + `delta`.
