@@ -25,6 +25,10 @@
 //!             catches up with the time the snapshot sat (`date` is the host's again); the same
 //!             as another engine build's; and as one's with another layout, which the page refuses,
 //!             offering "Restore the disk only": a boot with the disk as it was
+//!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
+//!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
+//!             after reloads each has its own only, both in OPFS; then the second one is removed
+//!             and its files are gone
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
@@ -90,7 +94,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,vms,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -99,7 +103,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, vms, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -448,6 +452,7 @@ fn e2e(run: *Run) !void {
                 .overlay => overlay(&page, arena),
                 .reboot => reboot(&page, arena),
                 .snapshot => snapshot(&page, arena),
+                .vms => vms(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
@@ -1208,6 +1213,41 @@ fn editSnapshot(p: *Page, arena: std.mem.Allocator, js: []const u8) !void {
         \\  if (machine) await write('machine', machine[0], new Uint8Array(machine.slice(1)), true);
         \\  await write('meta.json', 0, JSON.stringify(m), false); return ''; }})()
     , .{js}));
+}
+
+/// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.
+/// Each keeps its own file over a reload, and removing the second frees its storage.
+fn vms(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .plain);
+    const ours = try randomName(run, arena, "default-vm-");
+    const theirs = try randomName(run, arena, "second-vm-");
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-vm && sync && cat /root/e2e-vm", .{ours}), .expect = &.{ours} });
+    const id = try p.evaluate(arena, "window.vmVms.create('e2e').then((vm) => vm.id)");
+    run.log("ok: a second VM of the image: {s}", .{id});
+    const base = run.page_url[0 .. std.mem.findScalar(u8, run.page_url, '?') orelse run.page_url.len];
+    try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}?vm={s}&mem={s}&smp={d}&fresh=1", .{ base, id, run.options.mem, run.options.smp }));
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "test -e /root/e2e-vm || echo not-there", .expect = &.{"not-there"} });
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-vm && sync && cat /root/e2e-vm", .{theirs}), .expect = &.{theirs} });
+    try overlayInOpfs(p, arena);
+    try p.reload(arena);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-vm", .expect = &.{theirs}, .reject = &.{ours} });
+    try p.open(arena, .plain);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-vm", .expect = &.{ours}, .reject = &.{theirs} });
+    try overlayInOpfs(p, arena);
+    const left = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(async () => {{ await window.vmVms.remove('{s}');
+        \\  const vms = await (await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm')).getDirectoryHandle('vms');
+        \\  const names = []; for await (const name of vms.keys()) names.push(name);
+        \\  return JSON.stringify({{ gone: !names.includes('{s}'), listed: (await window.vmVms.list()).map((v) => v.id === window.vmVms.current.id) }}); }})()
+    , .{ id, id }));
+    if (!std.mem.eql(u8, left, "{\"gone\":true,\"listed\":[true]}")) {
+        run.log("FAIL: after removing the second VM: {s}", .{left});
+        return error.CheckFailed;
+    }
+    run.log("ok: the second VM is removed, the default one is listed", .{});
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An

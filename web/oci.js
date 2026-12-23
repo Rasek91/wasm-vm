@@ -24,7 +24,8 @@
 
 import { isLocal, proxyOptions } from './fetchnet.js';
 import { opfsDirectory, opfsRemove } from './opfs.js';
-import { DISKS, diskId } from './snapshot.js';
+import { diskId } from './snapshot.js';
+import { listVms, placesOf, storesOf } from './vms.js';
 
 // The OCI options from the URL fragment's parameters, or null without #oci=.
 export function ociOptions(params) {
@@ -47,6 +48,11 @@ export function ociOptions(params) {
     proxy,
   };
 }
+
+// The fragment's parameters that say which image to pull and what it runs, for a VM's record
+// (vms.js): no credentials, and not pull=1.
+export const ociNamed = (params) => Object.fromEntries(['oci', 'cmd', 'entrypoint', 'shell', 'max', 'proxy', 'proxyhosts'].filter((k) => params.has(k))
+  .map((k) => [k, params.get(k)]));
 
 // The credentials of the URL fragment's `auth` (null: none), taken out of the URL (the fragment's
 // other parameters stay as they were). { user, secret } (secret null: to be asked for).
@@ -179,7 +185,7 @@ async function imageBlobs(meta, blobs, hex) {
 // The pulled images, the blobs, the rest: { usage, quota, images: [{ hex, digest, name, names
 // (references that resolved to it), built, layers, compressed, unpacked, finished, inUse, disk
 // (bytes of its pack and files), blobs (bytes of its layers' blobs that are kept), shared (of
-// those, bytes other images use too), writes (bytes of its disk's overlay) }], unused: { files,
+// those, bytes other images use too), writes (bytes of its disk's overlays, every VM's) }], unused: { files,
 // bytes } (blobs no finished image uses, downloads and builds that didn't end), overlays and
 // snapshots: { files, bytes } (all of them, any image's) }.
 export async function ociStorage() {
@@ -196,6 +202,16 @@ export async function ociStorage() {
       if (h.kind === 'file' && r?.digest) names.set(r.digest, [...(names.get(r.digest) ?? []), r.name]);
     }
   }
+  const vms = await listVms();
+  const allOf = async (paths) => {
+    const sum = { files: 0, bytes: 0 };
+    for (const path of paths) {
+      const u = await usage(await directory(path));
+      sum.files += u.files;
+      sum.bytes += u.bytes;
+    }
+    return sum;
+  };
   const images = [];
   const imagesDir = await directory(`${ROOT}/images`);
   if (imagesDir) {
@@ -206,7 +222,7 @@ export async function ociStorage() {
       const digest = `sha256:${hex}`;
       const used = (await imageBlobs(meta, blobs, hex)).map((d) => d.slice(7));
       let writes = 0;
-      if (disk) writes = (await usage(await directory(`${DISKS}/${await diskId(disk)}`))).bytes;
+      if (disk) writes = (await allOf(storesOf(await diskId(disk), vms))).bytes;
       images.push({ hex, digest, name: meta?.name ?? names.get(digest)?.[0] ?? digest, names: names.get(digest) ?? [], built: meta?.built ?? null,
         layers: meta?.layers ?? null, compressed: meta?.compressed ?? null, unpacked: meta?.unpacked ?? null, finished: !!disk,
         inUse: held.has(`${IMAGE_LOCK}${hex}`), disk: (await usage(h)).bytes, used, writes });
@@ -236,8 +252,9 @@ export async function ociStorage() {
   unused.files += tars.files;
   unused.bytes += tars.bytes;
   images.sort((a, b) => (b.built ?? 0) - (a.built ?? 0));
+  const places = placesOf(vms);
   return { usage: used, quota, images: images.filter((x) => x.finished), unused,
-    overlays: await usage(await directory(DISKS)), snapshots: await usage(await directory('wasm-vm/snapshots')) };
+    overlays: await allOf(places.overlays), snapshots: await allOf(places.snapshots) };
 }
 
 // Runs `f` with the pulls' lock (none under way).

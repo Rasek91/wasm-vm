@@ -21,6 +21,10 @@
 //                    A full disk image (`wasm-vm image --disk`) has no kernel: the direct loader
 //                    boots the kernel, initrd and command line of the disk's boot configuration
 //                    (extlinux.conf, loader entries or grub.cfg), with the image's extra arguments.
+//   ?vm=<id>         a VM of this browser (vms.js): its image, disks, snapshots and settings, instead
+//                    of ?image= (which opens the image's default VM, made the first time).
+//                    window.vmVms: { current, list(), create(name, { settings }) (another VM of this
+//                    page's image), remove(id) }
 //   ?entry=<n|title> full disks: the boot entry (default: the configuration's default)
 //   ?extra=<text>    full disks: arguments added to the entry's command line (default: the image's,
 //                    console=ttyAMA0); ?append= replaces the entry's command line instead
@@ -67,9 +71,9 @@
 //   ?overlay=0       the disks' writes stay in memory (gone with the page) instead of going to their
 //                    OPFS overlay; no snapshots then, except in check mode (the default there, so
 //                    every run starts from the same disk), whose snapshots keep the writes. The
-//                    default (1) keeps them in OPFS, per disk (keyed by its content: a changed image
-//                    starts with a fresh overlay), so they survive a reload. If another tab has the
-//                    disk open, its writes stay in memory (the status line says so).
+//                    default (1) keeps them in OPFS, per VM and disk (vms.js; a changed image starts
+//                    with a fresh overlay), so they survive a reload. If another tab has the VM
+//                    open, its writes stay in memory (the status line says so).
 //   ?resume=1|<id>   resumes the latest snapshot of this image (or snapshot <id>) instead of booting.
 //                    The page needs the same image, devices (#wisp, #share, #display), vCPUs and RAM
 //                    as when it was taken (?mem, ?smp and ?ram default to the snapshot's), and an
@@ -88,7 +92,7 @@
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
 //                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
 //   ?fresh=1         boots instead of resuming the image's prebuilt boot snapshot (below)
-//   #reset           discards this image's disk overlays and snapshots before starting (the URL loses
+//   #reset           discards this VM's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
 //   #wisp=<url>&dns=<ip[:port]>&ipv6=0
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
@@ -232,7 +236,8 @@
 // Settings (settings.js): the "Settings" button's panel sets the image, RAM, vCPUs, engine, JIT,
 // display, GPU, keyboard layout, network and shared directory by going to the URL with those
 // options (shown, to bookmark or share); its "Start page" link has all of them (landing.js).
-// It remembers them per image: a visit without these options gets the last ones applied.
+// It remembers them per image (a VM of ?vm=: in its record): a visit without these options gets the
+// last ones applied.
 //
 // Storage (oci.js): the "Storage" button lists what the page keeps in OPFS (the pulled OCI images:
 // their disks, layers and writes; all the disk writes and snapshots; what no image uses) with the
@@ -280,15 +285,16 @@ import { imageDisks } from './disk.js';
 import { guestDirectory, opfsDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
-import { DISKS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetImage,
+import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetPlace,
   sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
-import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
+import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
-import { applyRemembered, defaultCpus, settingsPanel, usedBefore } from './settings.js';
+import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
 import { accept, accepted, linkQuestion, ownerOf, takeMark } from './trust.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
+import { createVm, holdVm, listVms, openDefault, placeOf, readVm, removeVm, updateVm } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -303,9 +309,29 @@ const CHECK_RTC = 1767225600;
 // (Secrets are out of the address bar already: secrets.js, which console.html runs first, moved an
 // old link's Wisp token and Tailscale auth key into this tab's sessionStorage.)
 
-// A visit without settings in its URL: the ones last applied with "Settings" for its image.
-const remembered = applyRemembered();
+// The VM of ?vm= (vms.js: its record), whose image this page runs; main says it if there's none.
+// (Without it, the image's default VM, once the image is known.)
+let vm = null;
+let vmError = null;
+const vmId = new URLSearchParams(location.search).get('vm');
+if (vmId !== null) {
+  try {
+    vm = await readVm(vmId);
+    if (!vm) throw new Error(`there is no VM ${vmId} in this browser: it was deleted, or it is in another browser or profile`);
+  } catch (e) {
+    vmError = e;
+  }
+}
+// A visit without settings in its URL: the ones last applied with "Settings" for its image or VM.
+const remembered = applyRemembered(vm);
 const params = new URLSearchParams(location.search);
+// (The console's fragment, with what names the VM's image if that's an OCI one.)
+const fragment = () => new URLSearchParams([...new URLSearchParams(location.hash.slice(1)), ...Object.entries((vmId && vm?.image.oci) || {})]);
+if (vm) {
+  const other = ['image', 'kernel', 'initrd', 'bare'].find((k) => params.has(k)) ?? (new URLSearchParams(location.hash.slice(1)).has('oci') ? 'oci' : null);
+  if (other) vmError = new Error(`?vm= has its own image: the URL can't have ${other}= too`);
+  params.set('image', vm.image.url || 'image/');
+}
 let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
 const check = params.get('check') === '1';
@@ -512,14 +538,15 @@ function rememberLast(summary) {
     const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',');
     const q = tidy(url.searchParams);
     const h = tidy(hash);
-    localStorage.setItem(LAST_KEY, JSON.stringify({ href: `${url.origin}${url.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`, at: Date.now(), summary }));
+    localStorage.setItem(LAST_KEY, JSON.stringify({ href: `${url.origin}${url.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`, at: Date.now(), summary,
+      ...(vmId ? { vm: vm.name } : {}) }));
   } catch {
     // (storage off: nothing remembered)
   }
 }
 
 // The badge that stays (console.html): this tab's disk writes are kept in memory only, gone with the
-// page (another tab of the image has its disks, or ?overlay=0). A tap says why in the status line.
+// page (another tab of the VM has its disks, or ?overlay=0). A tap says why in the status line.
 const badge = document.getElementById('badge');
 function notSaved(why, remedy) {
   badge.hidden = false;
@@ -908,7 +935,7 @@ const CLEAN_STOPS = ['self_loop', 'poweroff', 'reset'];
 // else null. Throws if the download or the import fails.
 // `window.vmPrebuilt.state` says what became of it: none (the image has none), not taken (`why`),
 // failed, resumed.
-async function prebuiltSnapshot(image, imageHex, diskIds, imageRam) {
+async function prebuiltSnapshot(image, imageHex, place, imageRam) {
   const json = new URL('boot-snapshot.json', image.base).href;
   // (Past the service worker: not kept in its caches, and streamed.)
   const response = await fetch(json, { cache: 'no-store' }).catch(() => null);
@@ -926,10 +953,10 @@ async function prebuiltSnapshot(image, imageHex, diskIds, imageRam) {
   if (!want('mem', j.mem, true)) return notTaken(`?mem=${params.get('mem')}, the snapshot's is ${j.mem}`);
   if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
   if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
-  if ((await listSnapshots(imageHex)).length > 0) return notTaken('this browser has snapshots of the image');
-  for (const id of diskIds) {
+  if ((await listSnapshots(imageHex, place.snapshots)).length > 0) return notTaken('this browser has snapshots of the image');
+  for (const path of place.disks) {
     try {
-      const dir = await opfsDirectory(`${DISKS}/${id}`, false);
+      const dir = await opfsDirectory(path, false);
       const data = await (await dir.getFileHandle('data')).getFile();
       if (data.size > 0) return notTaken('this browser has disk writes of the image');
     } catch (e) {
@@ -953,7 +980,7 @@ async function prebuiltSnapshot(image, imageHex, diskIds, imageRam) {
     },
   }));
   const t0 = performance.now();
-  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, name: 'prebuilt boot snapshot' });
+  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, place, name: 'prebuilt boot snapshot' });
   console.info(`prebuilt boot snapshot: ${m.id}, ${mb(loaded)} MB downloaded and imported in ${Math.round(performance.now() - t0)} ms`);
   return { ...m, prebuilt: { ...j, id: m.id, downloaded: loaded, importMs: performance.now() - t0 } };
 }
@@ -984,12 +1011,13 @@ function summary({ insns, ms, stats }, cpus) {
 }
 
 // What a link starts that isn't the site's own (trust.js: an image of another site, a server the
-// visitor hasn't used...) is asked about, once, before anything of it is fetched. Throws if the
-// visitor says no. "Without my files" goes into the URL (#share=own), so it stays so. A test's page
-// has window.vmLinkAllowed = true (set by a script: no link can), and isn't asked.
+// visitor hasn't used...; of ?vm=, what its record says too) is asked about, once, before anything
+// of it is fetched. Throws if the visitor says no. "Without my files" goes into the URL
+// (#share=own), so it stays so. A test's page has window.vmLinkAllowed = true (set by a script: no
+// link can), and isn't asked.
 async function askAboutLink() {
-  const question = () => linkQuestion({ search: params, hash: new URLSearchParams(location.hash.slice(1)), accepted: accepted(),
-    used: usedBefore(params.get('image')), token: (url) => wispToken(url) !== '' });
+  const question = () => linkQuestion({ search: params, hash: fragment(), accepted: accepted(),
+    used: usedBefore(params.get('image'), vm), token: (url) => wispToken(url) !== '' });
   let link = question();
   // (Read in any case: the mark is for one visit.)
   const own = takeMark(location.href);
@@ -1049,6 +1077,7 @@ async function main() {
   sessionStorage.removeItem('swReloads');
   // Isolated by the service worker: a new version of the site, if there is one, is picked up now.
   if (sw?.controller) await updatePage((text) => status(text, false, 10_000), () => leaveFor(null));
+  if (vmError) throw vmError;
   // #oci=...&auth=: out of the URL before anything else reads it (after the reloads above, which
   // need it still).
   const ociAuth = takeAuth();
@@ -1138,7 +1167,7 @@ async function main() {
   // #oci=: an image pulled by the page itself (oci.js), on the image's kernel and initramfs, its
   // disk instead of the image's and what it runs appended to the initramfs. Replaying, the digest
   // the recording pulled.
-  const oci = ociOptions(new URLSearchParams(location.hash.slice(1)));
+  const oci = ociOptions(fragment());
   let container = null;
   let pulled = null;
   if (oci) {
@@ -1169,10 +1198,10 @@ async function main() {
   }
 
   // What the snapshots are of: the image (its vm.json), or the kernel and initrd, or the program.
-  const imageKey = image ? `image ${imageText}` : kernel ? `kernel ${absolute(kernel)} ${absolute(initrd)}` : `bare ${absolute(bare)}`;
-  const imageId = await sha256(imageKey);
+  const identity = image ? `image ${imageText}` : kernel ? `kernel ${absolute(kernel)} ${absolute(initrd)}` : `bare ${absolute(bare)}`;
+  const imageId = await sha256(identity);
   const imageHex = hex(imageId);
-  // The disks' overlays, by content (two alike in one image get one each).
+  // The disks' ids, by content (two alike in one image get one each).
   const diskIds = [];
   for (const d of image?.disks ?? []) {
     let id = await diskId(d);
@@ -1180,11 +1209,21 @@ async function main() {
     diskIds.push(id);
     d.id = id;
   }
+  // The machine's VM (vms.js) and where its data is: ?vm='s, or the image's default one (a kernel or
+  // a bare program without an image has none, only snapshots).
+  let place = { snapshots: SNAPSHOTS, disks: [] };
+  if (image) {
+    const of = { image: { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
+    vm ??= await openDefault({ ...of, name: pulled?.name ?? shortImage(of.image.url) });
+    place = placeOf(vm, image.disks);
+    holdVm(vm.id);
+    window.vmVms = { current: vm, list: listVms, remove: removeVm, create: (name, { settings = null } = {}) => createVm({ ...of, name, settings }) };
+  }
   if (diskIds.length > 0 && !overlay && !check) notSaved('?overlay=0: the disk\'s writes are kept in memory only', 'Without ?overlay=0 they\'re kept.');
   const hashParams = new URLSearchParams(location.hash.slice(1));
   if (hashParams.has('reset')) {
-    status('discarding the disk overlays and snapshots of this image');
-    await resetImage(imageHex, diskIds);
+    status('discarding the disk overlays and snapshots of this machine');
+    await resetPlace(imageHex, place);
     hashParams.delete('reset');
     const rest = hashParams.toString();
     history.replaceState(null, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`);
@@ -1194,7 +1233,7 @@ async function main() {
   const importFile = async (source, name) => {
     status(`importing snapshot ${name}`);
     const t0 = performance.now();
-    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], name });
+    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], place, name });
     console.info(`imported snapshot ${m.id} (${mb(m.bytes)} MB machine) in ${Math.round(performance.now() - t0)} ms`);
     return m;
   };
@@ -1279,10 +1318,10 @@ async function main() {
     leaveFor(`${location.pathname}?${search}${location.hash}`);
   };
   const prebuiltWanted = !resume && !check && !fresh && !bare && !oci && imageUrl && image && !location.hash.slice(1) &&
-    [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k));
+    [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k));
   if (prebuiltWanted) {
     try {
-      prebuilt = await prebuiltSnapshot(image, imageHex, diskIds, ramMiB);
+      prebuilt = await prebuiltSnapshot(image, imageHex, place, ramMiB);
     } catch (e) {
       window.vmPrebuilt = { state: 'failed', error: e.message };
       console.warn(`prebuilt boot snapshot: ${e.message}`);
@@ -1292,16 +1331,16 @@ async function main() {
   } else {
     window.vmPrebuilt = { state: 'not wanted' };
   }
-  linkManifest(imageUrl ?? (oci ? `#oci=${oci.ref}` : null));
+  linkManifest(vmId ? vm.name : imageUrl ?? (oci ? `#oci=${oci.ref}` : null));
   // The default RAM scaled to the device (a snapshot's own RAM below goes first); check mode's
   // isn't, so a run replays the same anywhere.
   if (!params.has('ram') && !check) ramMiB = defaultRam(ramMiB);
   let snapshot = null; // the meta.json of the snapshot to resume
   if (resume) {
     // Check mode resumes the snapshots taken in check mode, and only those.
-    const all = await listSnapshots(imageHex);
+    const all = await listSnapshots(imageHex, place.snapshots);
     snapshot = resume === '1' ? all.find((m) => !!m.check === check) : all.find((m) => m.id === resume);
-    if (!snapshot) throw new Error(resume === '1' ? `no snapshot of this image${check ? ' taken in check mode' : ''} to resume` : `no snapshot ${resume} of this image`);
+    if (!snapshot) throw new Error(resume === '1' ? `no snapshot of this machine${check ? ' taken in check mode' : ''} to resume` : `no snapshot ${resume} of this machine`);
     if (!!snapshot.check !== check) {
       throw new Error(check ? `snapshot ${snapshot.id} wasn't taken in check mode: it resumes without ?check=1` :
         `snapshot ${snapshot.id} was taken in check mode: it resumes with ?check=1`);
@@ -1318,8 +1357,8 @@ async function main() {
   let restored = null; // the meta.json of the snapshot whose disks to restore
   if (restore) {
     if (check) throw new Error('?restore= isn\'t for check mode: its runs start from the image\'s disk');
-    restored = (await listSnapshots(imageHex)).find((m) => m.id === restore);
-    if (!restored) throw new Error(`no snapshot ${restore} of this image`);
+    restored = (await listSnapshots(imageHex, place.snapshots)).find((m) => m.id === restore);
+    if (!restored) throw new Error(`no snapshot ${restore} of this machine`);
     if (restored.check) throw new Error(`snapshot ${restore} was taken in check mode: only check mode has its disk`);
   }
   if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
@@ -1511,7 +1550,7 @@ async function main() {
   }
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, restore: restored, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
+    timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
       taken: network.mode !== 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
@@ -1649,11 +1688,12 @@ async function main() {
     return `${location.pathname}?${search}${location.hash}`;
   };
   const metaOf = async (id) => {
-    const m = (await listSnapshots(imageHex)).find((s) => s.id === id);
-    if (!m) throw new Error(`no snapshot ${id} of this image`);
+    const m = (await listSnapshots(imageHex, place.snapshots)).find((s) => s.id === id);
+    if (!m) throw new Error(`no snapshot ${id} of this machine`);
     return m;
   };
-  const exportBlob = async (id) => snapshotBlob(await metaOf(id));
+  const exportBlob = async (id) => snapshotBlob(await metaOf(id), place);
+  const dropSnapshot = (id) => removeSnapshot(id, place.snapshots);
   const exportName = (id) => `wasm-vm-${id}.snapshot`;
   // Saves the export file of snapshot `id`: written to `handle` (a FileSystemFileHandle, from the
   // save picker) as it's made, else a download.
@@ -1663,7 +1703,7 @@ async function main() {
       const m = await metaOf(id);
       const w = await handle.createWritable();
       try {
-        const bytes = await exportSnapshot(m, (piece) => w.write(piece));
+        const bytes = await exportSnapshot(m, place, (piece) => w.write(piece));
         await w.close();
         return { bytes, ms: performance.now() - t0, name: handle.name, streamed: true };
       } catch (e) {
@@ -1694,8 +1734,8 @@ async function main() {
   };
   window.vmSnapshot = {
     take: takeSnapshot,
-    list: () => listSnapshots(imageHex),
-    remove: removeSnapshot,
+    list: () => listSnapshots(imageHex, place.snapshots),
+    remove: dropSnapshot,
     resumeUrl,
     exportBlob,
     download,
@@ -1703,10 +1743,10 @@ async function main() {
   };
   const panel = document.getElementById('snapshots');
   const showSnapshots = async () => {
-    const list = await listSnapshots(imageHex);
+    const list = await listSnapshots(imageHex, place.snapshots);
     panel.classList.remove('offer');
     panel.replaceChildren();
-    if (list.length === 0) panel.textContent = 'no snapshots of this image';
+    if (list.length === 0) panel.textContent = 'no snapshots of this machine';
     const table = document.createElement('table');
     for (const m of list) {
       const row = table.insertRow();
@@ -1747,7 +1787,7 @@ async function main() {
       const del = document.createElement('button');
       del.textContent = 'Delete';
       del.onclick = async () => {
-        await removeSnapshot(m.id).then(() => logEvent('snapshot', 'info', `deleted snapshot ${m.id}`),
+        await dropSnapshot(m.id).then(() => logEvent('snapshot', 'info', `deleted snapshot ${m.id}`),
           (e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
         showSnapshots();
       };
@@ -1809,7 +1849,7 @@ async function main() {
     try {
       sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
     } catch {}
-    if (id) removeSnapshot(id).catch((e) => console.warn(`deleting the automatic snapshot ${id}: ${e.message}`));
+    if (id) dropSnapshot(id).catch((e) => console.warn(`deleting the automatic snapshot ${id}: ${e.message}`));
   };
   const saveForDiscard = async () => {
     autoTimer = null;
@@ -1818,7 +1858,7 @@ async function main() {
       const m = await takeSnapshot({ auto: true });
       if (!hiddenPaused) {
         // Shown again meanwhile: the machine went on from it.
-        removeSnapshot(m.id).catch(() => {});
+        dropSnapshot(m.id).catch(() => {});
         return;
       }
       autoSnapshot = m.id;
@@ -1974,7 +2014,7 @@ async function main() {
         warnings.push(data.message);
         console.warn(data.message);
         status(data.message, true);
-        if (data.memoryOnly) notSaved(data.message, 'Another tab of this image may have its disk: close it and reload this one to keep the writes.');
+        if (data.memoryOnly) notSaved(data.message, 'Another tab may have this machine\'s disk: close it and reload this one to keep the writes.');
         break;
       case 'paused':
         if (data.reason === 'snapshot') snapshots.paused?.(data.cpu);
@@ -1997,6 +2037,7 @@ async function main() {
           document.getElementById('snap').disabled = false;
           logEvent('boot', 'info', `the machine runs (${nCpus} vCPU${nCpus === 1 ? '' : 's'})`);
           setPower('on');
+          if (vm && !vm.unsaved) updateVm(vm.id, (v) => ({ ...v, lastRun: Date.now() })).catch((e) => console.warn(`vms: ${e.message}`));
           if (boots === 1) rememberLast(`${build}, ${ramMiB} MiB${network ? `, network ${network.mode}` : ''}${screen ? ', display' : ''}`);
         }
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
@@ -2611,12 +2652,13 @@ let running = null;
 settingsPanel(document.getElementById('settings'), document.getElementById('settings-button'), {
   current: () => running,
   onClose: () => activeTerm().focus(),
+  vm: vmId ? vm : null,
 });
 if (remembered) console.info(`settings: the ones last applied for this image (Settings, Reset to defaults forgets them): ${location.href}`);
 
 // "Reset disk": the page again with #reset (and without ?resume=), once confirmed.
 document.getElementById('reset').onclick = () => {
-  if (!confirm('Discard this image\'s disk writes and snapshots, and start over?')) return;
+  if (!confirm('Discard this machine\'s disk writes and snapshots, and start over?')) return;
   const search = new URLSearchParams(location.search);
   search.delete('resume');
   const hash = new URLSearchParams(location.hash.slice(1));

@@ -108,6 +108,8 @@ boots):
   after it; `?resume=1`: the variable is back and the later file gone. Then as if the page had been
   updated since: the snapshot of another engine build resumes too, and from one with another layout
   "Restore the disk only" boots with the disk as it was.
+- `vms`: a file in the image's default VM and another in a second VM of the same image
+  (`?vm=<id>`): after reloads each has its own only; then the second one is removed.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that.
@@ -359,7 +361,7 @@ The machine is hard to lose by mistake:
   Safari does after 7 days without a visit. Chrome grants it by itself to a site installed as an
   app or bookmarked (or used a lot), Firefox asks. The Storage dialog says whether the page has
   it, and asks again.
-- A second tab of the same image keeps its disk writes in memory only (the first has the disk):
+- A second tab of the same VM (below) keeps its disk writes in memory only (the first has the disk):
   it shows a "writes not saved" badge in the bar for as long as it runs (a tap says why).
 - Offline: after one visit the page itself (its scripts and engines, about 5 MB) loads without a
   network, from its service worker's cache (`web/sw.js`), installed as an app or not. "Make
@@ -389,7 +391,8 @@ device). It shows what runs now and the URL for the settings it shows, to copy, 
 configuration: options in it win. The page remembers the settings last applied for each image in
 the browser (localStorage, with the Wisp server's URL and token, the CORS proxy and the Tailscale
 host name and exit node): a visit without any of these options (the page's plain URL, or only
-`?image=`) starts with them, and "Reset to defaults" forgets them. The Wisp token isn't put into
+`?image=`) starts with them, and "Reset to defaults" forgets them. A VM opened with `?vm=<id>`
+has settings of its own (below). The Wisp token isn't put into
 the URL: the console takes it from the tab or the remembered settings, for the same server's URL.
 A Tailscale auth key typed there is neither stored nor put into the URL: it stays in that tab only
 (sessionStorage), for its reloads and for the coordination server in the URL then (`&controlurl=`,
@@ -1316,22 +1319,39 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
   breaks a rule makes that context lost (the guest's driver reports the device lost), so a guest
   can only break its own rendering. `window.vmDisplay.stats().venus` counts what the renderer did.
 
-Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk.
-An overlay is keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt image starts
-with a fresh one. Reads look in the overlay first, then in the chunks. The overlay is made durable
-when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` in the URL (or the
-"Reset disk" button) discards the image's overlays and snapshots before it starts. `?overlay=0`
-keeps the writes in memory only. If another tab already has the disk, this one keeps its writes
-in memory and says so in the status line, and with a "writes not saved" badge in the bar that
-stays (`?overlay=0` too). Overlays and snapshots live under `wasm-vm/` in the
-origin's OPFS. Chunks that a resume or a deleted snapshot left behind are reused for the next
-writes, and the overlay is compacted two seconds after the start and whenever a snapshot is deleted
-(in any tab): the chunks in use move into the free room below them and the file is cut after the
-last one, so it holds the live disk's chunks and the remaining snapshots' and no more. It works in
-steps of about 10 ms (2 MiB copied and flushed) between which the guest runs, and waits while an
-export reads the overlay. A page closed or crashing during it leaves the disk and every snapshot as they were
-(chunks are copied and flushed before an index points to them, and a moved chunk's old copy stays
-until every index is rewritten).
+One image can have several VMs in the browser, each with its own disk writes, snapshots and
+settings; the image's chunks are shared. `?image=` (or the page without options, or `#oci=`) opens
+the image's default VM, made the first time, and `?vm=<id>` any VM, by its id. There is no list
+of them on the start page yet: `window.vmVms` in the console has `list()`, `create(name)` (another
+VM of the page's image, starting from its disk as it is) and `remove(id)` (its disk writes and
+snapshots too; not while a tab has it open). A VM is a small record in OPFS,
+`wasm-vm/vms/<id>/vm.json` (web/vms.js says what's in it): its name, its image, its disks with
+the content they were made from, its settings, and when it was made and last run. If the image at
+its URL has another disk since, `?vm=` refuses with a message and keeps the VM's data, and
+`?image=` opens a new default VM, of the new image.
+
+What the page kept before it had VMs (an image's disk writes, snapshots and settings) is its
+default VM now, where it was: the first visit only adds the record. So nothing is copied, a visit
+interrupted there loses nothing, and a tab with an older version of the page still open has the
+same machine, and the same lock on its disk.
+
+Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk of a
+VM. The default VM's are keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt
+image starts with a fresh one. Reads look in the overlay first, then in the chunks. The overlay is
+made durable when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` in the
+URL (or the "Reset disk" button) discards the VM's overlays and snapshots before it starts.
+`?overlay=0` keeps the writes in memory only. If another tab already has the disk, this one keeps
+its writes in memory and says so in the status line, and with a "writes not saved" badge in the bar
+that stays (`?overlay=0` too). Overlays and snapshots live under `wasm-vm/` in the origin's OPFS
+(the default VMs' in `disks/` and `snapshots/`, another VM's in `vms/<id>/`). Chunks that a resume
+or a deleted snapshot left behind are reused for the next writes, and the overlay is compacted two
+seconds after the start and whenever a snapshot is deleted (in any tab): the chunks in use move
+into the free room below them and the file is cut after the last one, so it holds the live disk's
+chunks and the remaining snapshots' and no more. It works in steps of about 10 ms (2 MiB copied and
+flushed) between which the guest runs, and waits while an export reads the overlay. A page closed
+or crashing during it leaves the disk and every snapshot as they were (chunks are copied and
+flushed before an index points to them, and a moved chunk's old copy stays until every index is
+rewritten).
 
 The disk supports discard and write zeroes (virtio-blk `VIRTIO_BLK_F_DISCARD` and
 `VIRTIO_BLK_F_WRITE_ZEROES`), so `fstrim -v /`, a filesystem mounted with `-o discard`, or
@@ -1371,7 +1391,7 @@ aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues
 buffers) and the disks' overlay indexes. The "Snapshot" button (or `window.vmSnapshot.take()`)
 pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, Restore disk, Export
 and Delete.
-`?resume=1` resumes the image's latest snapshot instead of booting, and `?resume=<id>` resumes a
+`?resume=1` resumes the VM's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`
 and `?ram` default to the snapshot's, and the engine says what doesn't match. After a resume:
 - The disks are back to what they were at the snapshot. Writes made after it are dropped.
@@ -1492,7 +1512,7 @@ engine build, its size and the boot's last lines of output); every deploy makes 
 engines. The page resumes it (imported as any
 `?import=`, named "prebuilt boot snapshot" in "Snapshots") when the visit uses the image's
 defaults and the browser has nothing of its own for the image yet:
-- no URL options but `?image=` (and `?mem=32`, `?smp=2`, `?ram=512`, the snapshot's, or `?cache=`,
+- no URL options but `?image=` or `?vm=` (and `?mem=32`, `?smp=2`, `?ram=512`, the snapshot's, or `?cache=`,
   `?background=`, `?prefetch=`), nothing after the `#` (no network, shared folder of its own,
   display, ...), not check mode, no `?resume=`, `?import=` or `?replay=`;
 - a device with the RAM and cores for it: the snapshot has 2 vCPUs and the image's 512 MiB, which
@@ -1502,7 +1522,7 @@ defaults and the browser has nothing of its own for the image yet:
   small: one at 4 vCPUs too would be another 15 MB and boot;
 - the page's engine is the build that took it, or saves the machine the same way (above). They
   differ for a moment after a deploy, when the browser still has the page from before;
-- no snapshot and no disk writes of the image in this browser: resuming would put the disk back to
+- no snapshot and no disk writes of the VM in this browser: resuming would put the disk back to
   the boot's and drop them. So the first visit resumes it, a later one boots its disk as it is
   then (as it did before), and "Reset disk" makes the next visit a first one again.
 
@@ -1544,8 +1564,10 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
 - `?kernel=<url>`, `?initrd=<url>`, `?append=<command line>` (default
   `console=ttyAMA0 earlycon`), or `?bare=<url>`: what to run instead of what `serve` provides
 - `?image=<url>`: an image from `wasm-vm image` (its directory or its `vm.json`); its kernel, initrd,
-  command line and RAM are the defaults. Of a disk only its size, chunk size, compression and chunk
-  list count, and a `vm.json` with a malformed one is refused: any site can name its image here
+  command line and RAM are the defaults; the machine is the image's default VM (above). Of a disk
+  only its size, chunk size, compression and chunk list count, and a `vm.json` with a malformed one
+  is refused: any site can name its image here
+- `?vm=<id>`: a VM of this browser instead (above): its image, disk writes, snapshots and settings
 - `?entry=<n|title>`, `?extra=<args>`: with a full disk image, the boot entry (default: the boot
   config's default) and the arguments added to its command line (default: the image's)
 - `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:
@@ -1619,7 +1641,7 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   (`wasm-vm cors-proxy --registry`) for the registries that send no CORS headers (above)
 - `?overlay=0`: disk writes stay in memory instead of OPFS (no snapshots then, but in check mode,
   where it's the default and snapshots keep the writes; `?overlay=1` keeps them in OPFS)
-- `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting; with
+- `?resume=1|<id>`: resume the VM's latest snapshot (or snapshot `<id>`) instead of booting; with
   `?check=1` the latest one taken in check mode, and with `?replay=` too a log of a run resumed
   from it
 - `?restore=<id>`: put only the disk back to snapshot `<id>`, then boot (above); the URL loses it, so
@@ -1629,7 +1651,7 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
 - `?background=run`: the vCPUs keep running while the page is hidden (by default they pause, above)
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `?fresh=1`: boot, instead of resuming the image's prebuilt boot snapshot (above)
-- `#reset`: discard the image's disk overlays and snapshots before starting
+- `#reset`: discard the VM's disk overlays and snapshots before starting
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 

@@ -204,10 +204,11 @@ pub fn build(b: *std.Build) void {
     // content keeps the page from its server (web/net.js, web/lna.js), check mode's input log
     // (web/replay.js), the shared directory's host and metadata (web/share.js, web/sharemeta.js)
     // against a directory in memory, what a link may start without a question (web/trust.js),
-    // snapshot compression and export files (web/pack.js), and the display's options and frames
-    // (web/display.js), the 3D renderer and its shaders (web/virgl.js, web/tgsi.js), and venus with
-    // its codec and shader translator (web/venus.js, web/venus-codec.js, web/spirv.js), in node.
-    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/lna.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/trust.mjs", "test/node/snapshot.mjs", "test/node/display.mjs", "test/node/virgl.mjs", "test/node/venus.mjs", "test/node/offline.mjs" }) |script| {
+    // snapshot compression and export files (web/pack.js), the VMs' records and places
+    // (web/vms.js), and the display's options and frames (web/display.js), the 3D renderer and its
+    // shaders (web/virgl.js, web/tgsi.js), and venus with its codec and shader translator
+    // (web/venus.js, web/venus-codec.js, web/spirv.js), in node.
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/lna.mjs", "test/node/replay.mjs", "test/node/share.mjs", "test/node/trust.mjs", "test/node/snapshot.mjs", "test/node/vms.mjs", "test/node/display.mjs", "test/node/virgl.mjs", "test/node/venus.mjs", "test/node/offline.mjs" }) |script| {
         const node_tests = b.addSystemCommand(&.{ "node", script });
         node_tests.has_side_effects = true;
         test_step.dependOn(&node_tests.step);
