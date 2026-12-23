@@ -578,6 +578,13 @@ that are configured by cloud-init, plus a `vendor-data` of wasm-vm's if the dire
 makes the guest trust the fetch network's CA, below). `?extra=` replaces the arguments added to the entry's command
 line, `?append=` the whole command line, and `?entry=<n|title>` picks another boot entry.
 
+A qcow2 image names its backing file, and the converter puts that file's content on the guest's
+disk, so a downloaded image could ask for any file of yours (`/home/me/.ssh/id_ed25519`). It gets
+only regular files in the directory of the image given to `--disk`, or below it, symlinks followed:
+one rule for the whole chain. A backing file anywhere else is refused, with its path, unless
+`--allow-backing <file>` names it (repeatable: each such file of a chain has to be named). Names that
+aren't plain files (`json:{...}`, `nbd://...`) and external data files are refused in any case.
+
 On btrfs (Fedora's cloud images, openSUSE) the loader reads one device's filesystem: the chunk
 tree, the subvolumes, and files stored inline, as extents or compressed (zlib, lzo, zstd). Paths
 are looked up in the default subvolume (what Linux mounts), then from the top level (where GRUB

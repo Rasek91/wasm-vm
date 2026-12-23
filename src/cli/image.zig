@@ -38,7 +38,8 @@ pub const usage =
     \\                     [--append <cmdline>] [--size <MiB> | --free <MiB>] [--ram <MiB>]
     \\                     [--display 1|auto|<width>x<height>] [--chunk-size <KiB>] [--raw <file>]
     \\       wasm-vm image --disk <raw or qcow2 image> --out <dir> [--append <args>]
-    \\                     [--cidata <dir>] [--ram <MiB>] [--chunk-size <KiB>] [--raw <file>]
+    \\                     [--allow-backing <file>]... [--cidata <dir>] [--ram <MiB>]
+    \\                     [--chunk-size <KiB>] [--raw <file>]
     \\       wasm-vm image --oci <ref> | --oci-layout <dir> | --docker-archive <file.tar>
     \\                     --kernel <file> --modules <dir> --out <dir> [--tag <name>]
     \\                     [--platform <os/arch[/variant]>] [--cache <dir>] [--auth <user:password>]
@@ -62,6 +63,9 @@ pub const usage =
     \\ Full disks (the page's direct loader boots the kernel its boot config names):
     \\  --disk      a whole disk (GPT or MBR), raw or qcow2 (v2/v3, compressed clusters,
     \\              backing files), converted to chunks; all-zero clusters aren't stored
+    \\  --allow-backing  a backing file the image may use though it isn't in the image's directory
+    \\              (one deeper in the chain, too); repeatable. Others are refused: a downloaded
+    \\              image can name any file of this computer
     \\  --append    with --disk: added to the boot entry's command line (default:
     \\              console=ttyAMA0 systemd.default_device_timeout_sec=600)
     \\  --cidata    a second disk: a FAT filesystem labelled CIDATA with the files of this
@@ -116,8 +120,15 @@ pub const Options = struct {
     cmd: ?[]const u8 = null,
     hostname: []const u8 = "wasm-vm",
     disk: ?[]const u8 = null,
+    /// --allow-backing, as many as given: a chain has no more backing files than fit.
+    allow_backing_buffer: [image.qcow2.max_backing_depth][]const u8 = undefined,
+    allow_backing_len: usize = 0,
     cidata: ?[]const u8 = null,
     append_set: bool = false,
+
+    fn allowBacking(o: *const Options) []const []const u8 {
+        return o.allow_backing_buffer[0..o.allow_backing_len];
+    }
 
     fn isOci(o: *const Options) bool {
         return o.oci != null or o.oci_layout != null or o.docker_archive != null;
@@ -175,6 +186,10 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.append_set = true;
         } else if (eql(flag, "--disk")) {
             o.disk = value;
+        } else if (eql(flag, "--allow-backing")) {
+            if (o.allow_backing_len == o.allow_backing_buffer.len) return error.InvalidArgs;
+            o.allow_backing_buffer[o.allow_backing_len] = value;
+            o.allow_backing_len += 1;
         } else if (eql(flag, "--cidata")) {
             o.cidata = value;
         } else if (eql(flag, "--size")) {
@@ -225,7 +240,7 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
         // Under emulation udev is slow: systemd's default 45 s for a device (the disk's
         // partitions by UUID, the serial console) can run out, and Fedora ends in emergency mode.
         if (!o.append_set) o.append = "console=ttyAMA0 systemd.default_device_timeout_sec=600";
-    } else if (o.kernel.len == 0 or o.cidata != null) return error.InvalidArgs;
+    } else if (o.kernel.len == 0 or o.cidata != null or o.allow_backing_len > 0) return error.InvalidArgs;
     if (o.modules != null and o.initrd != null) return error.InvalidArgs;
     // An OCI image's initramfs carries what it runs; options for one only.
     if (o.isOci() and o.initrd != null) return error.InvalidArgs;
@@ -374,8 +389,14 @@ fn runDisk(gpa: std.mem.Allocator, io: Io, o: Options, out: Io.Dir, log: *Io.Wri
     const cwd = Io.Dir.cwd();
     const chunk_size = o.chunk_kib << 10;
     const start = Io.Clock.awake.now(io);
-    var disk = image.qcow2.Disk.open(gpa, io, cwd, o.disk.?) catch |err| {
-        try log.print("--disk {s}: {s}\n", .{ o.disk.?, diskError(err) });
+    var backing: image.backing.Backing = .init(gpa, o.disk.?, o.allowBacking());
+    defer backing.deinit();
+    var disk = image.qcow2.Disk.open(gpa, io, cwd, o.disk.?, &backing) catch |err| {
+        try log.print("--disk {s}: ", .{o.disk.?});
+        if (backing.last) |file| try log.print("its backing file {f}: ", .{printable(file)});
+        try log.writeAll(diskError(err));
+        if (err == error.BackingOutside) try log.print("; to put its content on the disk: --allow-backing {f}", .{printable(backing.last.?)});
+        try log.writeAll("\n");
         return err;
     };
     defer disk.close();
@@ -383,10 +404,15 @@ fn runDisk(gpa: std.mem.Allocator, io: Io, o: Options, out: Io.Dir, log: *Io.Wri
     const size = std.mem.alignForward(u64, disk.size, chunk_size);
     try log.print("disk: {s}, {d:.1} MiB", .{ disk.formatName(), mib(disk.size) });
     if (size != disk.size) try log.print(" (padded to {d:.1} MiB)", .{mib(size)});
-    switch (disk.format) {
-        .qcow2 => |q| if (q.backing_name) |name| try log.print(", backing file {s}", .{name}),
-        .raw => {},
-    }
+    // All of the chain: their content ends up on the disk.
+    var link: ?*const image.qcow2.Disk = &disk;
+    while (link) |d| link = switch (d.format) {
+        .qcow2 => |q| next: {
+            if (q.backing_name) |name| try log.print(", backing file {f}", .{printable(name)});
+            break :next q.backing;
+        },
+        .raw => null,
+    };
     try log.writeAll("\n");
     try log.flush();
 
@@ -452,7 +478,8 @@ fn diskError(err: anyerror) []const u8 {
     return switch (err) {
         error.UnsupportedVersion => "a qcow2 version other than 2 or 3",
         error.Encrypted => "an encrypted qcow2 image (decrypt it first: qemu-img convert)",
-        error.ExternalDataFile => "a qcow2 image with an external data file (qemu-img convert it first)",
+        // qemu-img reads whatever file the image names, so no plain "convert it first" here.
+        error.ExternalDataFile => "a qcow2 image with an external data file (qemu-img convert puts that file's content in the image: see its name in qemu-img info first)",
         error.ExtendedL2 => "a qcow2 image with subclusters (extended L2 entries; qemu-img convert it first)",
         error.MarkedCorrupt => "the qcow2 image is marked corrupt (qemu-img check -r all)",
         error.UnknownFeature => "the qcow2 image needs a feature this converter doesn't know",
@@ -460,9 +487,26 @@ fn diskError(err: anyerror) []const u8 {
         error.Corrupt => "the qcow2 image is corrupt (a table or cluster outside the file)",
         error.NotQcow2 => "a broken qcow2 header",
         error.BackingTooDeep => "the backing files nest too deep (or loop)",
-        error.FileNotFound => "not found (or its backing file isn't, next to it)",
+        error.BackingOutside => "not in the image's directory",
+        error.BackingNotRegular => "not a regular file",
+        error.BackingNotFile => "not a plain file name",
+        error.FileNotFound => "not found",
         else => @errorName(err),
     };
+}
+
+/// A file name out of an image, for the terminal: control characters (escape sequences could
+/// hide or change the text around them) as \x...
+fn printable(name: []const u8) std.fmt.Alt([]const u8, writePrintable) {
+    return .{ .data = name };
+}
+
+fn writePrintable(name: []const u8, w: *Io.Writer) Io.Writer.Error!void {
+    for (name, 0..) |c, i| {
+        // U+0080 to U+009F are controls as well: 0xc2 and this byte.
+        const c1 = c >= 0x80 and c < 0xa0 and i > 0 and name[i - 1] == 0xc2;
+        if (std.ascii.isControl(c) or c1) try w.print("\\x{x:0>2}", .{c}) else try w.writeByte(c);
+    }
 }
 
 /// The cloud-init NoCloud seed: a FAT disk labelled CIDATA with the regular files of `path`
@@ -593,6 +637,12 @@ test parseArgs {
         try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--display", bad }));
     }
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--disk", "d", "--out", "o", "--display", "1" }));
+    const b = try parseArgs(&.{ "--disk", "d", "--out", "o", "--allow-backing", "x", "--allow-backing", "y" });
+    try std.testing.expectEqual(2, b.allowBacking().len);
+    try std.testing.expectEqualStrings("x", b.allowBacking()[0]);
+    try std.testing.expectEqualStrings("y", b.allowBacking()[1]);
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--allow-backing", "x" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(.{ "--disk", "d", "--out", "o" } ++ .{ "--allow-backing", "x" } ** 9)));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--chunk-size", "96" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--rootfs", "r", "--kernel", "k", "--out", "o", "--modules", "m", "--initrd", "i" }));
 }
@@ -653,6 +703,49 @@ test run {
     const k = try tmp.dir.readFileAlloc(io, "out/kernel", gpa, .unlimited);
     defer gpa.free(k);
     try std.testing.expectEqualStrings("kernel", k);
+}
+
+test "run: --disk with a backing file outside the image's directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "img");
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = "a secret" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const key = try tmp.dir.realPathFileAlloc(io, "key", arena);
+    const disk = try std.fmt.allocPrintSentinel(arena, "{s}/img/top.qcow2", .{base}, 0);
+    const out = try std.fmt.allocPrintSentinel(arena, "{s}/out", .{base}, 0);
+    const raw = try std.fmt.allocPrintSentinel(arena, "{s}/raw", .{base}, 0);
+    const log_buffer = try arena.alloc(u8, 16 << 10);
+
+    var b: image.qcow2.TestBuilder = .{ .gpa = arena, .size = 4096, .backing = "../key" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "img/top.qcow2", .data = try b.build() });
+    var log: Io.Writer = .fixed(log_buffer);
+    try std.testing.expectError(error.BackingOutside, run(gpa, io, try parseArgs(&.{ "--disk", disk, "--out", out }), &log));
+    // The file and the flag.
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(
+        arena,
+        "--disk {s}: its backing file {s}: not in the image's directory; to put its content on the disk: --allow-backing {s}\n",
+        .{ disk, key, key },
+    ), log.buffered());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/vm.json", .{}));
+
+    log = .fixed(log_buffer);
+    try run(gpa, io, try parseArgs(&.{ "--disk", disk, "--out", out, "--raw", raw, "--allow-backing", key }), &log);
+    try std.testing.expect(std.mem.find(u8, log.buffered(), ", backing file ../key\n") != null);
+    const bytes = try tmp.dir.readFileAlloc(io, "raw", arena, .unlimited);
+    try std.testing.expectEqualStrings("a secret", std.mem.sliceTo(bytes, 0));
+
+    // A name can't write to the terminal.
+    b.backing = "no\r\x1b[2Kfile\u{9b}\u{e9}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "img/top.qcow2", .data = try b.build() });
+    log = .fixed(log_buffer);
+    try std.testing.expectError(error.FileNotFound, run(gpa, io, try parseArgs(&.{ "--disk", disk, "--out", out }), &log));
+    try std.testing.expect(std.mem.endsWith(u8, log.buffered(), "/img/no\\x0d\\x1b[2Kfile\xc2\\x9b\u{e9}: not found\n"));
 }
 
 test "parseArgs: OCI images" {
