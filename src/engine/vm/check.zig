@@ -35,7 +35,6 @@ const sysreg = @import("../cpu/sysreg.zig");
 const interp = @import("../ir/interp.zig");
 const trace = @import("trace.zig");
 const Trace = trace.Trace;
-const FastTlb = @import("../cpu/state.zig").FastTlb;
 const mmu = @import("../cpu/mmu.zig");
 const tlb = @import("../cpu/tlb.zig");
 
@@ -260,10 +259,7 @@ pub const Check = struct {
                 try w.print("\n  {s}{d} 0x{x} -> 0x{x} = 0x{x} at EL{d} @{d}; fast TLB: ", .{
                     @tagName(e.kind), e.size, e.pc, e.to_pc, e.to_insns, e.el, e.insns,
                 });
-                const entry = &real.fast_tlb.el[e.el & 1][FastTlb.index(e.pc)];
-                const page = e.pc & ~@as(u64, machine.page_size - 1);
-                const tag = if (e.kind == .load) entry.read else entry.write;
-                if (tag == page) {
+                if (real.fast_tlb.peek(@intCast(e.el & 1), e.pc, e.pc, e.kind != .load)) |entry| {
                     try w.print("0x{x}", .{machine.ram_base +% entry.addend +% e.pc});
                 } else {
                     try w.writeAll("-");

@@ -78,6 +78,28 @@ const Reader = struct {
     }
 };
 
+/// The custom section of the region function's branch hints: offsets in ascending order of `if`
+/// or `br_if` opcodes in `body` (from the locals' declarations on), each hint one byte, 0 or 1.
+fn branchHints(section: Reader, body: []const u8) Error!void {
+    var r = section;
+    const name = "metadata.code.branch_hint";
+    if (try r.uleb(u32) != name.len) return error.BadSection;
+    try r.expect(name, error.BadSection);
+    try r.expect(&.{ 1, 1 }, error.BadSection);
+    const n = try r.uleb(u32);
+    var last: ?u32 = null;
+    for (0..n) |_| {
+        const offset = try r.uleb(u32);
+        if (last) |l| if (offset <= l) return error.BadSection;
+        last = offset;
+        if (offset >= body.len) return error.BadSection;
+        if (body[offset] != @intFromEnum(Op.@"if") and body[offset] != @intFromEnum(Op.br_if)) return error.BadSection;
+        try r.expect(&.{1}, error.BadSection);
+        if (try r.byte() > 1) return error.BadSection;
+    }
+    try r.done();
+}
+
 fn valType(b: u8) Error!T {
     return switch (b) {
         0x7f => .i32,
@@ -93,15 +115,17 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
     var r: Reader = .{ .bytes = bytes };
     try r.expect("\x00asm\x01\x00\x00\x00", error.BadHeader);
 
-    // Type 0: the region function; type 1: the helper.
+    // Type 0: the region function; type 1: the helper; type 2: the swap of fast TLB ways.
     var types = try r.section(1);
-    try types.expect(&.{ 2, 0x60, 4 }, error.BadType);
+    try types.expect(&.{ 3, 0x60, 4 }, error.BadType);
     var params: [4]T = undefined;
     for (&params) |*t| t.* = try valType(try types.byte());
     if (!std.mem.eql(T, &params, &.{ addr, .i32, .i64, .i32 })) return error.BadType;
     try types.expect(&.{ 1, 0x7f, 0x60, 4 }, error.BadType);
     if (try valType(try types.byte()) != addr) return error.BadType;
-    try types.expect(&.{ 0x7f, 0x7f, 0x7e, 1, 0x7e }, error.BadType);
+    try types.expect(&.{ 0x7f, 0x7f, 0x7e, 1, 0x7e, 0x60, 1 }, error.BadType);
+    if (try valType(try types.byte()) != addr) return error.BadType;
+    try types.expect(&.{0}, error.BadType);
     try types.done();
 
     var imports = try r.section(2);
@@ -114,19 +138,30 @@ pub fn module(bytes: []const u8, memory64: bool) Error!void {
     try imports.done();
 
     var functions = try r.section(3);
-    try functions.expect(&.{ 1, 0 }, error.BadSection);
+    try functions.expect(&.{ 2, 0, 2 }, error.BadSection);
     try functions.done();
 
     var exports = try r.section(7);
     try exports.expect(&.{ 1, 1, 'f', 0x00, 1 }, error.BadExport);
     try exports.done();
 
+    // The branch hints, if any (module.zig).
+    const hints: ?Reader = if (r.pos < r.bytes.len and r.bytes[r.pos] == 0) try r.section(0) else null;
+
     var code = try r.section(10);
-    try code.expect(&.{1}, error.BadCode);
+    try code.expect(&.{2}, error.BadCode);
     const size = try code.uleb(u32);
-    if (code.bytes.len - code.pos != size) return error.BadCode;
-    var body: Reader = .{ .bytes = code.bytes[code.pos..] };
+    if (code.bytes.len - code.pos < size) return error.Truncated;
+    var body: Reader = .{ .bytes = code.bytes[code.pos..][0..size] };
+    code.pos += size;
     try function(&body, params, memory64);
+    if (hints) |h| try branchHints(h, body.bytes);
+    // The swap, always the same bytes.
+    var swap_buf: [256]u8 = undefined;
+    var swap: emit.Writer = .{ .buf = &swap_buf };
+    emit.swapWays(&swap);
+    try code.expect(swap.written(), error.BadCode);
+    try code.done();
     try r.done();
 }
 
@@ -274,14 +309,18 @@ fn function(r: *Reader, params: [4]T, memory64: bool) Error!void {
                 _ = try c.pop(.i32);
                 c.setUnreachable();
             },
-            .call => {
-                // Only the helper, function 0: (addr i32 i32 i64) -> i64.
-                if (try r.uleb(u32) != 0) return error.BadCode;
-                _ = try c.pop(.i64);
-                _ = try c.pop(.i32);
-                _ = try c.pop(.i32);
-                _ = try c.pop(addr);
-                try c.push(.i64);
+            .call => switch (try r.uleb(u32)) {
+                // The helper, function 0: (addr i32 i32 i64) -> i64.
+                0 => {
+                    _ = try c.pop(.i64);
+                    _ = try c.pop(.i32);
+                    _ = try c.pop(.i32);
+                    _ = try c.pop(addr);
+                    try c.push(.i64);
+                },
+                // The swap of fast TLB ways, function 2: (addr) -> ().
+                2 => _ = try c.pop(addr),
+                else => return error.BadCode,
             },
             .drop => _ = try c.pop(.unknown),
             .select => {
@@ -495,12 +534,28 @@ fn lanesOf(op: SimdOp) u8 {
     };
 }
 
-test "the validator rejects broken bodies" {
+/// For the tests: a wasm32 module as jit/module.zig makes them (without branch hints), with
+/// `body` (the locals' declarations and the code) as the region function, written into `buf`.
+pub fn testModule(buf: []u8, body: []const u8) []const u8 {
     const header = "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x11\x02\x60\x04\x7f\x7f\x7e\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e" ++
+        "\x01\x15\x03\x60\x04\x7f\x7f\x7e\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7e\x01\x7e\x60\x01\x7f\x00" ++
         "\x02\x11\x02\x01e\x01m\x02\x03\x00\x80\x80\x04\x01e\x01s\x00\x01" ++
-        "\x03\x02\x01\x00" ++
+        "\x03\x03\x02\x00\x02" ++
         "\x07\x05\x01\x01f\x00\x01";
+    var w: emit.Writer = .{ .buf = buf };
+    w.bytes(header);
+    w.byte(10);
+    const at = w.reserve();
+    w.uleb(2);
+    w.uleb(body.len);
+    w.bytes(body);
+    emit.swapWays(&w);
+    w.patch(at);
+    std.debug.assert(!w.overflow);
+    return w.written();
+}
+
+test "the validator rejects broken bodies" {
     const Case = struct { body: []const u8, err: ?Error };
     const cases = [_]Case{
         .{ .body = "\x00\x41\x00\x0b", .err = null }, // i32.const 0
@@ -522,13 +577,13 @@ test "the validator rejects broken bodies" {
         .{ .body = "\x00\x41\x00\x41\x00\x41\x00\x42\x00\x10\x00\xa7\x0b", .err = null }, // call
         .{ .body = "\x00\x41\x00\x41\x00\x41\x00\x41\x00\x10\x00\xa7\x0b", .err = error.TypeMismatch },
         .{ .body = "\x00\x41\x00\x41\x00\x41\x00\x42\x00\x10\x01\xa7\x0b", .err = error.BadCode },
+        .{ .body = "\x00\x41\x00\x10\x02\x41\x00\x0b", .err = null }, // the swap of fast TLB ways
+        .{ .body = "\x00\x42\x00\x10\x02\x41\x00\x0b", .err = error.TypeMismatch },
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        var buf: [128]u8 = undefined;
-        const code = try std.fmt.bufPrint(&buf, "\x0a{c}\x01{c}{s}", .{ @as(u8, @intCast(case.body.len + 2)), @as(u8, @intCast(case.body.len)), case.body });
-        var full: [256]u8 = undefined;
-        const bytes = try std.fmt.bufPrint(&full, "{s}{s}", .{ header, code });
+        var full: [512]u8 = undefined;
+        const bytes = testModule(&full, case.body);
         if (case.err) |err| {
             try std.testing.expectError(err, module(bytes, false));
         } else try module(bytes, false);
