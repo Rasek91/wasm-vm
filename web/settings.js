@@ -22,6 +22,7 @@ import { defaultRam } from './device.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { keepWispToken, wispToken } from './net.js';
+import { guestPath } from './opfs.js';
 
 const STORE = 'wasm-vm-settings';
 export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
@@ -107,6 +108,16 @@ export function settingsOf(url) {
   };
 }
 
+// Why no guest gets the OPFS directory `dir` (the form's: '' is the default one), or ''.
+function shareProblem(dir) {
+  try {
+    if (dir !== '') guestPath(dir);
+    return '';
+  } catch (e) {
+    return e.message;
+  }
+}
+
 // What's wrong with these settings (in the page's own limits), or ''.
 export function problem(s) {
   if (s.ram !== '' && !(/^\d+$/.test(s.ram) && Number(s.ram) >= 16 && Number(s.ram) <= MAX_RAM)) return `RAM must be 16 to ${MAX_RAM} MiB`;
@@ -121,6 +132,7 @@ export function problem(s) {
     if (/\s/.test(s.exitnode)) return 'the exit node: a name, a Tailscale IP or auto';
   }
   if (s.share === 'opfs' && /[#&]/.test(s.shareDir)) return 'the folder name has # or &';
+  if (s.share === 'opfs' && shareProblem(s.shareDir)) return shareProblem(s.shareDir);
   if (s.mem && !['32', '64'].includes(s.mem)) return 'the engine is engine32 or engine64';
   const gpu3d = !!s.display && s.display !== '0' && s.gpu && s.gpu !== '2d';
   if (s.check === '1') {
@@ -184,22 +196,26 @@ export function settingsUrl(s, from = location) {
 }
 
 // Before main.js reads its URL: a visit without any of the panel's options gets the image's
-// remembered settings into its URL (history.replaceState: no reload). Returns whether it did.
+// remembered settings into its URL (history.replaceState: no reload). Returns null if it didn't,
+// else { refused }: '', or why the machine starts without the remembered shared folder (one
+// remembered before the page refused its name: the other settings still count).
 export function applyRemembered() {
   const search = new URLSearchParams(location.search);
-  if ([...search.keys()].some((k) => k !== 'image') || location.hash.length > 1) return false;
+  if ([...search.keys()].some((k) => k !== 'image') || location.hash.length > 1) return null;
   const stored = load();
   const remembered = stored.images?.[imageKey(search.get('image'))];
-  if (!remembered) return false;
+  if (!remembered) return null;
   const s = { ...settingsOf(location), ...remembered, image: imageKey(search.get('image')), check: '', fresh: '', resume: '', reset: false };
   if (s.net === 'wisp') s.wisp = stored.wisp?.url ?? '';
   if (s.net === 'fetch') s.proxy = stored.proxy ?? '';
   if (s.net === 'tailscale') Object.assign(s, { hostname: stored.tailscale?.hostname ?? '', exitnode: stored.tailscale?.exitnode ?? '' });
-  if (problem(s)) return false;
+  const refused = s.share === 'opfs' ? shareProblem(s.shareDir) : '';
+  if (refused) s.share = 'none';
+  if (problem(s)) return null;
   const url = settingsUrl(s);
-  if (url === location.href) return false;
+  if (url === location.href) return null;
   history.replaceState(null, '', url);
-  return true;
+  return { refused };
 }
 
 export function remember(s) {

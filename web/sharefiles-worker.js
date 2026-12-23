@@ -11,13 +11,13 @@
 // Message: { root (a FileSystemDirectoryHandle) or opfs (an OPFS path), path (the folder's names
 // under it), name, file }; answers { progress: bytes } as it goes, then { done: bytes } or
 // { error, busy }.
-import { opfsDirectory } from './opfs.js';
+import { guestDirectory } from './opfs.js';
 
 const PROGRESS_MS = 250;
 
 onmessage = async ({ data }) => {
   try {
-    let dir = data.root ?? (await opfsDirectory(data.opfs));
+    let dir = data.root ?? (await guestDirectory(data.opfs));
     for (const name of data.path) dir = await dir.getDirectoryHandle(name);
     let moved = false;
     if (typeof FileSystemHandle !== 'undefined' && typeof FileSystemHandle.prototype.move === 'function') {

@@ -2,10 +2,13 @@
 // against an in-memory directory with the File System Access API's handles (a picked folder:
 // no sync access handles): modes, owners, times, symbolic links and device nodes kept in the
 // metadata file, which the guest doesn't see, across a reopen, renames and removals; check mode's
-// times from the guest's clock. Part of `zig build test`:
+// times from the guest's clock. And which OPFS directories a guest never gets (web/opfs.js
+// guestPath), whoever names them: a link, a snapshot, the settings remembered. Part of `zig build test`:
 //   node test/node/share.mjs
 import assert from 'node:assert/strict';
-import { ShareHost } from '../../web/share.js';
+import { guestDirectory, guestPath } from '../../web/opfs.js';
+import { applyRemembered, problem, settingsOf } from '../../web/settings.js';
+import { ShareHost, openTree, shareOptions } from '../../web/share.js';
 import { META_NAME, Meta, SET, hidden, pathHash } from '../../web/sharemeta.js';
 
 // The API's errors are DOMExceptions with these names.
@@ -509,6 +512,75 @@ const tests = {
     await m.flush();
     assert.deepEqual(JSON.parse(text(file)).files, { k: { m: 0o100700 }, '': { mt: [0, 0] } });
     assert.equal(m.flush(), undefined);
+  },
+
+  async "the OPFS root and the site's own directories are no guest's"() {
+    // (With a trailing dot or space, an invisible character, a long s or full width letters: the
+    // same directory on some file systems.)
+    const own = ['wasm-vm', './wasm-vm', 'wasm-vm/', 'wasm-vm/disks', '//wasm-vm//x', 'wasm-vm/snapshots/1', 'WASM-VM', 'Wasm-vm/oci',
+      'wasm-vm ', ' wasm-vm', 'wasm-vm.', 'wasm-vm. .', 'wasm-\u200bvm', 'wa\u017fm-vm', '\uff57asm-vm', 'replay-logs', './Replay-Logs/x'];
+    for (const path of own) assert.throws(() => guestPath(path), /has this site's own data .* use another name/, path);
+    for (const path of ['', '/', '.', './', '//', './/.']) assert.throws(() => guestPath(path), /needs a name/, path);
+    for (const path of ['..', 'mydir/..', 'mydir/../wasm-vm', '../wasm-vm', '.. ', '...', ' ', 'mydir/ /x', 'mydir\\..\\wasm-vm']) {
+      assert.throws(() => guestPath(path), /can't be/, path);
+    }
+    for (const [path, dir] of [['mydir', 'mydir'], ['a/b', 'a/b'], ['/a/./b//', 'a/b'], ['wasm-vm-files', 'wasm-vm-files'], ['share', 'share'],
+      ['mydir/wasm-vm', 'mydir/wasm-vm'], ['.hidden', '.hidden'], ['Meine Dateien', 'Meine Dateien'], ['\u00fcber/v1.2', '\u00fcber/v1.2']]) {
+      assert.equal(guestPath(path), dir);
+    }
+
+    // The link's, and (the fallback) a snapshot's, which may come from an imported file.
+    for (const share of ['opfs:', 'opfs:/', 'opfs:wasm-vm', 'opfs:%2Fwasm-vm%2Fdisks', 'opfs:replay-logs', 'opfs:x/../wasm-vm']) {
+      assert.throws(() => shareOptions(`#share=${share}`), / \(#share=opfs:.*\)$/, share);
+      assert.throws(() => shareOptions('', decodeURIComponent(share)), / \(#share=opfs:.*\)$/, share);
+    }
+    assert.deepEqual(shareOptions('#share=opfs:/mydir/'), { kind: 'opfs', dir: 'mydir', tag: 'share', name: 'opfs:mydir' });
+    assert.equal(shareOptions('#share=opfs').dir, 'share');
+    assert.equal(shareOptions('', 'opfs:a/b').dir, 'a/b');
+    assert.equal(shareOptions('#share=off', 'opfs'), null);
+  },
+
+  async 'what opens the shared directory checks its name again, before it makes anything'() {
+    const root = new FakeDir('');
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { storage: { getDirectory: async () => root } } });
+    try {
+      for (const dir of ['', '.', 'wasm-vm', 'wasm-vm/disks', 'new/../wasm-vm']) {
+        await assert.rejects(openTree({ kind: 'opfs', dir }), { code: 'EACCES' }, dir);
+        await assert.rejects(guestDirectory(dir), { code: 'EACCES' }, dir);
+      }
+      assert.equal(root.children.size, 0);
+      assert.equal((await openTree({ kind: 'opfs', dir: 'a/b' })).root, fileAt(root, 'a/b'));
+      assert.equal(await guestDirectory('a/b'), fileAt(root, 'a/b'));
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', before);
+    }
+  },
+
+  async "the settings refuse such a folder; one remembered before that is left out, with why"() {
+    const s = settingsOf(new URL('http://localhost/console.html'));
+    assert.equal(problem(s), '');
+    assert.equal(problem({ ...s, shareDir: 'mydir' }), '');
+    assert.match(problem({ ...s, shareDir: 'wasm-vm' }), /this site's own data/);
+    assert.match(problem({ ...s, shareDir: '/' }), /needs a name/);
+    assert.equal(problem({ ...s, share: 'none', shareDir: 'wasm-vm' }), '');
+
+    const visit = (shareDir) => {
+      let url = 'http://localhost/console.html';
+      const images = { '': { ram: '512', smp: '2', display: '', net: 'none', share: 'opfs', shareDir } };
+      globalThis.localStorage = { getItem: () => JSON.stringify({ images }) };
+      globalThis.location = new URL(url);
+      globalThis.history = { replaceState: (_, __, to) => (url = to) };
+      try {
+        return { applied: applyRemembered(), url: url.replace('http://localhost/console.html', '') };
+      } finally {
+        for (const name of ['localStorage', 'location', 'history']) delete globalThis[name];
+      }
+    };
+    assert.deepEqual(visit('mydir'), { applied: { refused: '' }, url: '?ram=512&smp=2#share=opfs:mydir' });
+    const old = visit('wasm-vm');
+    assert.equal(old.url, '?ram=512&smp=2#share=off');
+    assert.match(old.applied.refused, /this site's own data/);
   },
 };
 

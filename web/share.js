@@ -6,6 +6,7 @@
 //
 // The page gets it from its URL's fragment:
 //   #share=opfs[:<dir>]&tag=<tag>   the OPFS directory <dir> (default share), made if it isn't there
+//                                   (not the OPFS root nor the site's own data, opfs.js guestPath)
 //   #share=pick[:new]&tag=<tag>     a folder the user picks: the page waits for a click on its button
 //                                   (browsers only show the picker after one), then boots. The folder
 //                                   is remembered (its handle in IndexedDB): the next time the page
@@ -27,7 +28,7 @@
 // on its data and attributes go to the name holding them (Meta.resolve). Extended attributes are
 // kept in the metadata too: a value being read or written lives here, by the guest's fid, between
 // the requests (`values`).
-import { Tree, FsError, errorCode, opfsDirectory } from './opfs.js';
+import { Tree, FsError, errorCode, guestDirectory, guestPath } from './opfs.js';
 import { Meta, SET, XATTR_TOTAL, hidden } from './sharemeta.js';
 
 const DEFAULT_TAG = 'share';
@@ -58,7 +59,12 @@ export function shareOptions(hash, fallback = null) {
   if (share === 'pick' || share === 'pick:new') return { kind: 'pick', tag, name: 'a picked folder', fresh: share === 'pick:new' };
   const m = /^opfs(?::(.*))?$/.exec(share);
   if (!m) throw new Error(`#share= must be opfs, opfs:<dir>, pick, pick:new or off, not ${share}`);
-  const dir = (m[1] ?? DEFAULT_DIR).replace(/^\/+|\/+$/g, '');
+  let dir;
+  try {
+    dir = guestPath(m[1] ?? DEFAULT_DIR);
+  } catch (e) {
+    throw new Error(`${e.message} (#share=${share})`);
+  }
   return { kind: 'opfs', dir, tag, name: `opfs:${dir}` };
 }
 
@@ -156,7 +162,7 @@ export async function pickFolder(button, again, { fresh = false, status = () => 
 
 // vCPU 0's worker: the directory as a Tree (`share` from shareOptions, with `handle` for pick).
 export async function openTree(share) {
-  if (share.kind === 'opfs') return new Tree(await opfsDirectory(share.dir), { sync: true });
+  if (share.kind === 'opfs') return new Tree(await guestDirectory(share.dir), { sync: true });
   const permission = share.handle.queryPermission ? await share.handle.queryPermission({ mode: 'readwrite' }) : 'granted';
   if (permission !== 'granted') {
     throw new Error(`share: no permission to write to ${share.handle.name}`);

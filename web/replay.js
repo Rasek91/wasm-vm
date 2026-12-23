@@ -151,6 +151,7 @@ export class OutputCompare {
 
 // Logs loaded from a file ("Replay log") wait in OPFS for the page that replays them
 // (?replay=opfs:<name>): a page can't hand a file to the next one. The latest few are kept.
+// (No guest gets this directory: opfs.js SITE_DIRS.)
 const STORED = 'replay-logs';
 const KEEP_STORED = 4;
 
