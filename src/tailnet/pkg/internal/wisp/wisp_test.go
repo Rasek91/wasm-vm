@@ -587,6 +587,107 @@ func TestInputDatagramPositive(state *testing.T) {
 	}
 }
 
+// Test if wisp.Server.Input returns with the expected output: empty DATA packets. On UDP each is a
+// datagram, both ways; on ICMP it is dropped; on TCP it is no FIN, but counts for the window.
+func TestInputEmptyPositive(state *testing.T) {
+	udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+
+	if err != nil {
+		state.Fatalf("Test of wisp.Server.Input failed, cannot listen, error: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := udpConn.Close(); closeErr != nil {
+			state.Errorf("Test of wisp.Server.Input failed, cannot close, error: %s", closeErr.Error())
+		}
+	}()
+	// UDP echo, and the lengths that reached it
+	lengths := make(chan int, 8)
+	go func() {
+		buffer := make([]byte, 2048)
+		for {
+			n, from, readErr := udpConn.ReadFromUDPAddrPort(buffer)
+			if readErr != nil {
+				return
+			}
+			lengths <- n
+			if _, writeErr := udpConn.WriteToUDPAddrPort(buffer[:n], from); writeErr != nil {
+				return
+			}
+		}
+	}()
+	tcpAddress := listen(state, func(conn *net.TCPConn) (err error) {
+		request, err := io.ReadAll(conn)
+
+		if err != nil {
+			return
+		}
+		_, err = conn.Write(append([]byte("got:"), request...))
+		return
+	})
+	testClient := newClient()
+	err = testClient.open(allExtensions)
+
+	if err != nil {
+		state.Fatalf("Test of wisp.Server.Input failed, error: %s", err.Error())
+	}
+	// input sends the packets, in order
+	input := func(packets ...[]byte) {
+		state.Helper()
+		for _, packet := range packets {
+			if inputErr := testClient.server.Input(packet); inputErr != nil {
+				state.Fatalf("Test of wisp.Server.Input failed, error: %s", inputErr.Error())
+			}
+		}
+	}
+	// expectData reads the stream's next packet: DATA with `expected`
+	expectData := func(streamID uint32, expected []byte) {
+		state.Helper()
+		packet, dataErr := testClient.expect(wisp.DataPacketType, streamID)
+		if dataErr != nil {
+			state.Fatalf("Test of wisp.Server.Input failed, error: %s", dataErr.Error())
+		}
+		if !bytes.Equal(packet.Data, expected) {
+			state.Errorf("Test of wisp.Server.Input failed, data should be %q, data: %q", expected, packet.Data)
+		}
+	}
+	udpAddress := udpConn.LocalAddr().(*net.UDPAddr).AddrPort()
+	input(wisp.Connect(1, wisp.UDPStreamType, udpAddress.Addr().String(), udpAddress.Port()), wisp.Data(1, nil), wisp.Data(1, []byte("after")))
+	for _, expected := range [][]byte{{}, []byte("after")} {
+		expectData(1, expected)
+		if length := <-lengths; length != len(expected) {
+			state.Errorf("Test of wisp.Server.Input failed, datagram length should be %d, length: %d", len(expected), length)
+		}
+	}
+	echoRequest := []byte{8, 0, 0, 0, 0x12, 0x34, 0, 1, 'a', 'b'}
+	input(wisp.Connect(2, wisp.ICMPStreamType, "100.64.0.1", 0), wisp.Data(2, nil), wisp.Data(2, echoRequest[:7]), wisp.Data(2, echoRequest))
+	expectData(2, append([]byte{0}, echoRequest[1:]...))
+	input(wisp.Connect(3, wisp.TCPStreamType, tcpAddress.Addr().String(), tcpAddress.Port()))
+	for range 2 {
+		// the confirmation, then the new window once the empty packets used up the first
+		window, windowErr := testClient.expect(wisp.ContinuePacketType, 3)
+		if windowErr != nil {
+			state.Fatalf("Test of wisp.Server.Input failed, error: %s", windowErr.Error())
+		}
+		if window.Value < wisp.WindowPackets/2 {
+			state.Errorf("Test of wisp.Server.Input failed, window should be at least %d, window: %d", wisp.WindowPackets/2, window.Value)
+		}
+		for range window.Value {
+			input(wisp.Data(3, nil))
+		}
+	}
+	_, err = testClient.expect(wisp.ContinuePacketType, 3)
+
+	if err != nil {
+		state.Fatalf("Test of wisp.Server.Input failed, error: %s", err.Error())
+	}
+	// no FIN reached the destination yet: it would have answered and closed
+	if err = testClient.quiet(); err != nil {
+		state.Errorf("Test of wisp.Server.Input failed, error: %s", err.Error())
+	}
+	input(wisp.Data(3, []byte("hello")), wisp.Data(3, nil), wisp.Shutdown(3))
+	expectData(3, []byte("got:hello"))
+}
+
 // Test if wisp.Server.Input returns with the expected errors: refused, unreachable and invalid
 // connects, a client that overruns its window, and streams cut by Reset.
 func TestInputNegative(state *testing.T) {

@@ -50,6 +50,7 @@
     <button id="net-state" hidden title="The network's state: tap for all of it (and the event log)"></button>
     <button id="fresh" class="btn" data-icon="rocket" hidden title="This machine resumed the site's prebuilt boot snapshot: boot it from the start instead (?fresh=1)">Boot fresh</button>
     <a id="ts-login" class="btn primary" hidden target="_blank" rel="noopener" title="The page joins your tailnet once you log in there (#net=tailscale without an auth key)">Log in to Tailscale</a>
+    <button id="ts-restart" class="btn primary" hidden title="Tailscale's client in this page stopped: start it again. It joins the tailnet as a new node (with the auth key, or another login), and the guest gets its network back">Restart Tailscale</button>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
     <button id="keyboard" class="btn" data-icon="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
     <button id="clipboard-button" class="btn" data-icon="clipboard" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>

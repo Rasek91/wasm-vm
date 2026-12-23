@@ -9,34 +9,43 @@ let backend = null;
 // The page's connection the packets belong to (TailNet drops those of an earlier one).
 let generation = 0;
 
+// tailnet.wasm is gone: TailNet ends this worker, and starts another if it's asked to.
+const failed = (message) => postMessage({ type: 'error', message });
+
 onmessage = async ({ data }) => {
+  try {
+    await handle(data);
+  } catch (e) {
+    failed(e.message);
+  }
+};
+
+async function handle(data) {
   switch (data.type) {
-    case 'init':
-      try {
-        // The Go toolchain's wasm_exec.js, which defines globalThis.Go.
-        await import(new URL('./wasm_exec.js', import.meta.url).href);
-        const response = await fetchRetry(new URL('./tailnet.wasm', import.meta.url), { what: 'tailnet.wasm', read: (r) => r,
-          patience: BOOT_PATIENCE_MS }).catch((e) => {
-          throw e.status ? new Error(`${e.message} (build it with build/tailnet.sh)`) : e;
-        });
-        const module = await WebAssembly.compileStreaming(response);
-        backend = await TailnetBackend.start(module, globalThis.Go, {
-          config: data.config,
-          send: (packets) => postMessage({ type: 'packets', packets, generation }, packets),
-          onStatus: (status) => postMessage({ type: 'status', status }),
-        });
-        let last = '';
-        setInterval(() => {
-          const counters = backend.counters();
-          const text = JSON.stringify(counters);
-          if (text === last) return;
-          last = text;
-          postMessage({ type: 'counters', counters });
-        }, COUNTERS_MS);
-      } catch (e) {
-        postMessage({ type: 'error', message: e.message });
-      }
+    case 'init': {
+      // The Go toolchain's wasm_exec.js, which defines globalThis.Go.
+      await import(new URL('./wasm_exec.js', import.meta.url).href);
+      const response = await fetchRetry(new URL('./tailnet.wasm', import.meta.url), { what: 'tailnet.wasm', read: (r) => r,
+        patience: BOOT_PATIENCE_MS }).catch((e) => {
+        throw e.status ? new Error(`${e.message} (build it with build/tailnet.sh)`) : e;
+      });
+      const module = await WebAssembly.compileStreaming(response);
+      backend = await TailnetBackend.start(module, globalThis.Go, {
+        config: data.config,
+        send: (packets) => postMessage({ type: 'packets', packets, generation }, packets),
+        onStatus: (status) => postMessage({ type: 'status', status }),
+        onExit: failed,
+      });
+      let last = '';
+      setInterval(() => {
+        const counters = backend.counters();
+        const text = JSON.stringify(counters);
+        if (text === last) return;
+        last = text;
+        postMessage({ type: 'counters', counters });
+      }, COUNTERS_MS);
       break;
+    }
     case 'open':
       generation = data.generation;
       backend?.open();
@@ -59,4 +68,4 @@ onmessage = async ({ data }) => {
       backend?.logout();
       break;
   }
-};
+}

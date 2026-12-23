@@ -99,7 +99,7 @@ func (server *Server) Input(bytes []byte) (err error) {
 			return
 		}
 		stream.shutdownReceived = true
-		stream.queue <- nil
+		stream.queue <- item{shutdown: true}
 	case CreditPacketType:
 		if stream.kind != TCPStreamType || server.creditWindow == 0 {
 			return
@@ -188,7 +188,7 @@ func (server *Server) connect(packet Packet) {
 	stream := &stream{
 		id:            packet.StreamID,
 		kind:          packet.StreamType,
-		queue:         make(chan []byte, 2*WindowPackets+1),
+		queue:         make(chan item, 2*WindowPackets+1),
 		outstanding:   WindowPackets,
 		allowance:     int64(server.creditWindow),
 		credit:        server.creditWindow > 0,
@@ -212,10 +212,15 @@ func (server *Server) connect(packet Packet) {
 
 // the client's DATA for the stream's writer
 func (server *Server) data(stream *stream, data []byte) {
+	if stream.kind == ICMPStreamType && len(data) < echoHeaderLength {
+		// no echo request: dropped, as `wasm-vm wisp` does
+		return
+	}
 	if stream.kind != TCPStreamType {
-		// datagrams: dropped when the writer is far behind, as a full socket buffer would
+		// datagrams, empty ones too: dropped when the writer is far behind, as a full socket
+		// buffer would
 		select {
-		case stream.queue <- append([]byte(nil), data...):
+		case stream.queue <- item{data: append([]byte(nil), data...)}:
 		default:
 		}
 		return
@@ -232,7 +237,7 @@ func (server *Server) data(stream *stream, data []byte) {
 	if stream.outstanding > 0 {
 		stream.outstanding--
 	}
-	stream.queue <- append([]byte(nil), data...)
+	stream.queue <- item{data: append([]byte(nil), data...)}
 }
 
 // finish ends the stream, with a CLOSE for the client if `notify`. The lock is held.
@@ -309,12 +314,15 @@ func (server *Server) run(stream *stream, address netip.AddrPort) {
 		select {
 		case <-stream.ctx.Done():
 			return
-		case data := <-stream.queue:
-			if data == nil {
+		case next := <-stream.queue:
+			if next.shutdown {
 				server.shutdown(stream, conn)
 				continue
 			}
-			_, err = conn.Write(data)
+			// an empty TCP packet only counts for the window
+			if stream.kind != TCPStreamType || len(next.data) > 0 {
+				_, err = conn.Write(next.data)
+			}
 
 			if err != nil {
 				server.logger.Debug("Could not write", "error", err, "stream", stream.id)
@@ -382,7 +390,8 @@ func (server *Server) read(stream *stream, conn net.Conn) {
 			server.mutex.Unlock()
 			return
 		}
-		if n > 0 {
+		// (a datagram may be empty)
+		if n > 0 || (stream.kind == UDPStreamType && err == nil) {
 			stream.allowance -= int64(n)
 			server.counters.BytesDown += uint64(n)
 			server.send(Data(stream.id, buffer[:n]))
