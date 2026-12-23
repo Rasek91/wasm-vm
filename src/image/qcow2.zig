@@ -7,8 +7,8 @@
 //! or zstd with the compression type of v3). Big-endian throughout.
 //!
 //! Supported: v2 and v3, compressed clusters (deflate and zstd), zero clusters, backing files
-//! (raw or qcow2, by name relative to the image, a few levels deep) and dirty images (the
-//! refcounts may be stale, the data isn't). Refused with a reason: encryption, external data
+//! (raw or qcow2, by name relative to the image, a few levels deep; which ones may be read,
+//! backing.zig decides) and dirty images (the refcounts may be stale, the data isn't). Refused with a reason: encryption, external data
 //! files, extended L2 entries (subclusters), images marked corrupt and unknown incompatible
 //! features. Snapshots are ignored: the disk is the active one.
 
@@ -16,6 +16,7 @@ const std = @import("std");
 const Io = std.Io;
 const flate = std.compress.flate;
 const zstd = std.compress.zstd;
+const Backing = @import("backing.zig").Backing;
 
 pub const magic = "QFI\xfb";
 
@@ -136,13 +137,14 @@ pub const Disk = struct {
         qcow2: *Qcow2,
     };
 
-    /// Opens `path` (in `dir`), a raw or qcow2 image, by its first bytes.
-    pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8) !Disk {
-        return openDepth(gpa, io, dir, path, 0);
+    /// Opens `path` (in `dir`), a raw or qcow2 image, by its first bytes. `files` opens the
+    /// backing files, or refuses to.
+    pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, files: *Backing) !Disk {
+        return openFile(gpa, io, dir, try dir.openFile(io, path, .{}), path, files, 0);
     }
 
-    fn openDepth(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, depth: u32) anyerror!Disk {
-        const file = try dir.openFile(io, path, .{});
+    /// Takes `file` (closes it on an error, too), found at `path`.
+    fn openFile(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, file: Io.File, path: []const u8, files: *Backing, depth: u32) anyerror!Disk {
         errdefer file.close(io);
         const st = try file.stat(io);
         var head: [512]u8 = @splat(0);
@@ -159,18 +161,13 @@ pub const Disk = struct {
             var name_buf: [1023]u8 = undefined;
             const name = name_buf[0..q.header.backing_len];
             if (try file.readPositionalAll(io, name, q.header.backing_offset) != name.len) return error.Corrupt;
-            // Relative to the image's directory.
-            const joined = if (std.fs.path.isAbsolute(name))
-                try gpa.dupe(u8, name)
-            else
-                try std.fs.path.join(gpa, &.{ std.fs.path.dirname(path) orelse ".", name });
-            defer gpa.free(joined);
+            q.backing_name = try gpa.dupe(u8, name);
             const backing = try gpa.create(Disk);
             errdefer gpa.destroy(backing);
-            backing.* = try openDepth(gpa, io, dir, joined, depth + 1);
+            const opened = try files.open(io, dir, path, name);
+            backing.* = try openFile(gpa, io, dir, opened.file, opened.path, files, depth + 1);
             // From here on `q.deinit` closes it.
             q.backing = backing;
-            q.backing_name = try gpa.dupe(u8, name);
         }
         return .{ .gpa = gpa, .io = io, .file = file, .file_size = st.size, .size = q.header.size, .format = .{ .qcow2 = q } };
     }
@@ -472,7 +469,9 @@ test "qcow2: data, compressed, zero and unallocated clusters, v2 and v3" {
         defer gpa.free(bytes);
         try tmp.dir.writeFile(io, .{ .sub_path = "d.qcow2", .data = bytes });
 
-        var d = try Disk.open(gpa, io, tmp.dir, "d.qcow2");
+        var files: Backing = .init(gpa, "d.qcow2", &.{});
+        defer files.deinit();
+        var d = try Disk.open(gpa, io, tmp.dir, "d.qcow2", &files);
         defer d.close();
         try std.testing.expectEqual(200 << 10, d.size);
         var out: [2048]u8 = undefined;
@@ -515,7 +514,9 @@ test "qcow2: a backing file, and what is refused" {
     defer gpa.free(bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "img/top.qcow2", .data = bytes });
 
-    var d = try Disk.open(gpa, io, tmp.dir, "img/top.qcow2");
+    var files: Backing = .init(gpa, "img/top.qcow2", &.{});
+    defer files.deinit();
+    var d = try Disk.open(gpa, io, tmp.dir, "img/top.qcow2", &files);
     defer d.close();
     var out: [8 * 512]u8 = undefined;
     try d.read(0, &out);
@@ -533,7 +534,7 @@ test "qcow2: a backing file, and what is refused" {
     const missing = try b2.build();
     defer gpa.free(missing);
     try tmp.dir.writeFile(io, .{ .sub_path = "img/missing.qcow2", .data = missing });
-    try std.testing.expectError(error.FileNotFound, Disk.open(gpa, io, tmp.dir, "img/missing.qcow2"));
+    try std.testing.expectError(error.FileNotFound, Disk.open(gpa, io, tmp.dir, "img/missing.qcow2", &files));
 
     // A backing chain that loops.
     var b3: TestBuilder = .{ .gpa = gpa, .size = 512, .backing = "loop.qcow2" };
@@ -541,7 +542,7 @@ test "qcow2: a backing file, and what is refused" {
     const loop = try b3.build();
     defer gpa.free(loop);
     try tmp.dir.writeFile(io, .{ .sub_path = "img/loop.qcow2", .data = loop });
-    try std.testing.expectError(error.BackingTooDeep, Disk.open(gpa, io, tmp.dir, "img/loop.qcow2"));
+    try std.testing.expectError(error.BackingTooDeep, Disk.open(gpa, io, tmp.dir, "img/loop.qcow2", &files));
 
     // Headers that are refused.
     var h: [112]u8 = @splat(0);
@@ -579,10 +580,109 @@ test "qcow2: a backing file, and what is refused" {
     try std.testing.expectError(error.NotQcow2, Header.parse("QFI"));
 
     // A raw file is read as it is.
-    var raw = try Disk.open(gpa, io, tmp.dir, "img/base.raw");
+    var raw = try Disk.open(gpa, io, tmp.dir, "img/base.raw", &files);
     defer raw.close();
     try std.testing.expectEqualStrings("raw", raw.formatName());
     try std.testing.expectEqual(base.len, raw.size);
+}
+
+test "qcow2: backing files outside the image's directory are refused, unless named" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The first bytes of the disk of `image`, with `allow` named.
+    const T = struct {
+        dir: Io.Dir,
+
+        fn overlay(t: @This(), path: []const u8, backing: []const u8) !void {
+            var b: TestBuilder = .{ .gpa = gpa, .size = 512, .backing = backing };
+            defer b.deinit();
+            const bytes = try b.build();
+            defer gpa.free(bytes);
+            try t.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn expect(t: @This(), content: []const u8, path: []const u8, allow: []const []const u8) !void {
+            var files: Backing = .init(gpa, path, allow);
+            defer files.deinit();
+            var d = try Disk.open(gpa, io, t.dir, path, &files);
+            defer d.close();
+            var out: [512]u8 = undefined;
+            try d.read(0, &out);
+            try std.testing.expectEqualStrings(content, std.mem.sliceTo(&out, 0));
+        }
+
+        fn refuse(t: @This(), err: anyerror, file: []const u8, path: []const u8, allow: []const []const u8) !void {
+            var files: Backing = .init(gpa, path, allow);
+            defer files.deinit();
+            try std.testing.expectError(err, Disk.open(gpa, io, t.dir, path, &files));
+            try std.testing.expectEqualStrings(file, files.last.?);
+        }
+    };
+    const t: T = .{ .dir = tmp.dir };
+    try tmp.dir.createDirPath(io, "img/sub");
+    // Its name starts like the image's directory.
+    try tmp.dir.createDirPath(io, "img2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "img2/key", .data = "secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "img/sub/base", .data = "base" });
+    const key = try tmp.dir.realPathFileAlloc(io, "img2/key", arena);
+    const base = try tmp.dir.realPathFileAlloc(io, "img/sub/base", arena);
+
+    // An absolute name, ../ and a symlink, each as it is and as the last of a chain.
+    try tmp.dir.symLink(io, "../img2/key", "img/link", .{});
+    for ([_][]const u8{ key, "../img2/key", "sub/../../img2/key", "link" }) |name| {
+        try t.overlay("img/top", name);
+        try t.overlay("img/chain", "top");
+        for ([_][]const u8{ "img/top", "img/chain" }) |path| {
+            try t.refuse(error.BackingOutside, key, path, &.{});
+            try t.refuse(error.BackingOutside, key, path, &.{ "img/sub/base", "img2", "nothing" });
+            try t.expect("secret", path, &.{ "nothing", "img2/key" });
+            try t.expect("secret", path, &.{key});
+            try t.expect("secret", path, &.{"img/link"});
+        }
+    }
+
+    // In the directory: below it, by an absolute name, and through a symlink to the directory.
+    try tmp.dir.symLink(io, "img", "linked", .{ .is_directory = true });
+    for ([_][]const u8{ "sub/base", "./sub/base", "../img/sub/base", base }) |name| {
+        try t.overlay("img/top", name);
+        try t.expect("base", "img/top", &.{});
+        try t.expect("base", "linked/top", &.{});
+    }
+
+    // The rule goes by the directory of the image given, wherever the chain has got to: a named
+    // backing file's own one, next to it, has to be named too.
+    try t.overlay("img/top", "../img2/mid");
+    try t.overlay("img2/mid", "key");
+    try t.refuse(error.BackingOutside, key, "img/top", &.{"img2/mid"});
+    try t.expect("secret", "img/top", &.{ "img2/mid", "img2/key" });
+    // And one in a subdirectory may use a file above itself.
+    try tmp.dir.writeFile(io, .{ .sub_path = "img/up", .data = "up" });
+    try t.overlay("img/top", "sub/mid");
+    try t.overlay("img/sub/mid", "../up");
+    try t.expect("up", "img/top", &.{});
+
+    // QEMU's other ways to name a backing file.
+    for ([_][]const u8{ "json:{\"driver\":\"file\",\"filename\":\"/etc/passwd\"}", "file:base", "nbd://127.0.0.1/x" }) |name| {
+        try t.overlay("img/top", name);
+        try t.refuse(error.BackingNotFile, name, "img/top", &.{name});
+    }
+
+    // Not regular files, named or not: a directory, a device, and a pipe (nothing writes to it).
+    try t.overlay("img/top", "sub");
+    try t.refuse(error.BackingNotRegular, "img/sub", "img/top", &.{"img/sub"});
+    if (@import("builtin").os.tag != .linux) return;
+    try t.overlay("img/top", "/dev/zero");
+    try t.refuse(error.BackingNotRegular, "/dev/zero", "img/top", &.{"/dev/zero"});
+    const linux = std.os.linux;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(tmp.dir.handle, "img/pipe", linux.S.IFIFO | 0o600, 0)));
+    try t.overlay("img/top", "pipe");
+    try t.refuse(error.BackingNotRegular, "img/pipe", "img/top", &.{"img/pipe"});
 }
 
 test "qcow2: zstd clusters" {
@@ -598,7 +698,9 @@ test "qcow2: zstd clusters" {
     const bytes = try b.build();
     defer gpa.free(bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "z.qcow2", .data = bytes });
-    var d = try Disk.open(gpa, io, tmp.dir, "z.qcow2");
+    var files: Backing = .init(gpa, "z.qcow2", &.{});
+    defer files.deinit();
+    var d = try Disk.open(gpa, io, tmp.dir, "z.qcow2", &files);
     defer d.close();
     var out: [512]u8 = undefined;
     try d.read(512, &out);
