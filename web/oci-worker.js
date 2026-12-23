@@ -277,6 +277,15 @@ class Puller {
         }
       }
       if (response.status === 401 && tries === 0) {
+        // A challenge is the registry's only if the registry answered: a host it redirects to (a
+        // blob's CDN) could name a token endpoint of its own, which would get the credentials. (No
+        // use in a token without them: fetch() drops Authorization on such a redirect. The CORS
+        // proxy refuses to pass such a challenge on.)
+        const from = response.url ? new URL(response.url).origin : null;
+        if (from && !proxied(this.proxy, url) && from !== new URL(url).origin) {
+          throw new Error(`${this.name}: authentication required: the registry redirects ${what} to ${from}, which wants credentials, ` +
+            'and they only go to the registry itself: name that one in the reference if it is the image\'s registry');
+        }
         const challenge = response.headers.get('www-authenticate');
         if (!challenge) {
           if (proxied(this.proxy, url)) {

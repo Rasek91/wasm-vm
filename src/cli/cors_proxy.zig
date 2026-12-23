@@ -429,6 +429,10 @@ pub const Proxy = struct {
                 redirects += 1;
                 continue;
             }
+            // The page answers a registry's challenge with its credentials, and can't tell that this
+            // one is of another host, which the registry redirects to: not passed back.
+            if (p.config.registry and head.status == .unauthorized and !first.?.same(&dest))
+                return fail(request, cors, .unauthorized, "wasm-vm cors-proxy: {s} (where the registry redirects to) wants credentials: they only go to the registry itself\n", .{dest.host});
             return respond(request, cors, &upstream, &dest);
         }
     }
@@ -976,6 +980,7 @@ test ipText {
 /// The upstream of the end-to-end tests: /file (Range: bytes=a-b gives a 206), /redirect (a 302
 /// to /file), /notmodified (304), /headers (the request headers it got, as the body); a registry:
 /// /v2/x/manifests/latest (a 401 with a Bearer challenge without `Authorization: Bearer t`),
+/// /v2/x/manifests/away (a 302 to another host's, with its challenge),
 /// /v2/x/blobs/away (a 307 to another host's /headers: localhost for 127.0.0.1, its CDN) and
 /// /v2/x/blobs/same (a 307 to its own /headers). /echo... answers with the target it got, and
 /// /to/<hex> is a 302 to these bytes.
@@ -1042,6 +1047,12 @@ const Upstream = struct {
                 break :blk request.respond("", .{ .status = .unauthorized, .extra_headers = &.{.{
                     .name = "www-authenticate",
                     .value = std.fmt.bufPrint(&challenge, "Bearer realm=\"http://127.0.0.1:{d}/token\",service=\"s\"", .{port}) catch unreachable,
+                }} });
+            } else if (std.mem.eql(u8, target, "/v2/x/manifests/away")) blk: {
+                var location: [64]u8 = undefined;
+                break :blk request.respond("", .{ .status = .found, .extra_headers = &.{.{
+                    .name = "location",
+                    .value = std.fmt.bufPrint(&location, "http://localhost:{d}/v2/x/manifests/latest", .{port}) catch unreachable,
                 }} });
             } else if (std.mem.eql(u8, target, "/v2/x/blobs/away")) blk: {
                 var location: [64]u8 = undefined;
@@ -1378,6 +1389,12 @@ test "--registry: Authorization to the URL asked for only, the challenge passed 
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/v2/x/manifests/latest", .{up_port}), "Authorization: Bearer t\r\n");
     try testing.expectEqual(200, got.status);
     try testing.expectEqualStrings("sha256:00", got.header("docker-content-digest").?);
+
+    // The challenge of a host the registry redirects to isn't passed back.
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/v2/x/manifests/away", .{up_port}), "");
+    try testing.expectEqual(401, got.status);
+    try testing.expectEqual(null, got.header("www-authenticate"));
+    try testing.expectEqualStrings("1", got.header("x-cors-proxy-error").?);
 
     // The URL asked for gets it (the token endpoint: the credentials).
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/headers", .{up_port}), "Authorization: Basic dTpw\r\nCookie: c=1\r\n");

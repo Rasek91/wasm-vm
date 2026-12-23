@@ -374,7 +374,7 @@ test "a pull: token flow, index, layers, the disk the host tools make" {
     var t = try image.tree.Tree.init(arena);
     var merge: oci.Merge = .init(gpa, &t);
     defer merge.deinit();
-    for (resolved.layers) |l| try merge.addLayer(io, (try oci.unpackLayer(arena, io, l, try std.fmt.allocPrint(arena, "{s}/cache", .{dir}))).blob);
+    for (resolved.layers) |l| try merge.addLayer(io, (try oci.unpackLayer(arena, io, l, try std.fmt.allocPrint(arena, "{s}/cache", .{dir}), 1 << 30)).blob);
     const run = try oci.finishTree(arena, io, &t, resolved.config, .{});
     var fs = try image.ext4.planRoot(gpa, io, &t, .{});
     defer fs.deinit();
