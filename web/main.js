@@ -809,13 +809,16 @@ function netBadge(summary) {
 }
 
 // The Tailscale network's controls in the bar (tailnet.js): the link to Tailscale's login page
-// while the node waits for one (and once a card in the middle that says what to do), and the exit
-// node picker once there are exit nodes.
+// while the node waits for one (and once a card in the middle that says what to do), the exit
+// node picker once there are exit nodes, and a restart once tailnet.wasm failed.
 let tsCardDismissed = false;
 let tsLoginShown = false;
 function tailnetControls(s) {
   const t = s?.tailscale;
   if (!t) return;
+  const again = document.getElementById('ts-restart');
+  again.hidden = !s.error;
+  again.onclick = () => wisp?.relaunch?.();
   const login = document.getElementById('ts-login');
   login.hidden = !t.loginURL;
   if (t.loginURL) login.href = t.loginURL;

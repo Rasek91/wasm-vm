@@ -2,9 +2,10 @@
 // from build/tailnet.sh) in node, with the wasm's loopback network instead of a tailnet (servers
 // inside the wasm on 127.0.0.1, ICMP echo answered in memory, 192.0.2.0/24 without a route): the
 // Wisp handshake and its extensions, TCP with both half-closes, HTTP, UDP, ping over IPv4 and IPv6,
-// refused and unreachable destinations, a protocol error, a new connection after a reset; and
-// TailNet's connection to the engine (it opens once vCPU 0 and the node are both ready, starts over
-// on a new exit node, drops the packets of an earlier connection), what the page says about each
+// refused and unreachable destinations, a protocol error, a new connection after a reset, the end of
+// the Go program; and TailNet's connection to the engine (it opens once vCPU 0 and the node are both
+// ready, starts over on a new exit node, drops the packets of an earlier connection, ends with
+// tailnet.wasm and comes back with a relaunch), what the page says about each
 // state and failure (tailnetSummary, the event log), and the options.
 //   node test/node/tailnet.mjs <zig-out>
 import assert from 'node:assert/strict';
@@ -169,6 +170,14 @@ test('UDP: each datagram on its own', async () => {
   engine.send(close(3));
 });
 
+test('UDP: an empty datagram is one too, both ways', async () => {
+  engine.send(connect(13, UDP, '127.0.0.1', 9));
+  engine.send(data(13, ''), data(13, 'after'));
+  await until(() => engine.of(13, 2).length === 2, 'two datagrams back');
+  assert.deepEqual(engine.of(13, 2).map((p) => dec.decode(p.payload)), ['', 'after']);
+  engine.send(close(13));
+});
+
 test('ping: echo replies over IPv4 and IPv6', async () => {
   const request = (type) => new Uint8Array([type, 0, 0, 0, 0x12, 0x34, 0, 7, 0xaa, 0xbb]);
   engine.send(connect(4, ICMP, '100.64.0.1', 0), data(4, request(8)));
@@ -197,7 +206,7 @@ test('refused, unreachable and invalid destinations get the CLOSE reason the eng
   assert.equal(c.refused, 6);
   // Streams opened (those whose connect failed too).
   assert.equal(c.tcp, 4);
-  assert.equal(c.udp, 2);
+  assert.equal(c.udp, 3);
   assert.equal(c.icmp, 3);
 });
 
@@ -221,7 +230,7 @@ function tailNet() {
   const posted = [];
   const reported = [];
   const net = new TailNet((m) => delivered.push(m), (s) => reported.push(s));
-  net.worker = { postMessage: (m) => posted.push(m) };
+  net.worker = { postMessage: (m) => posted.push(m), terminate: () => posted.push({ type: 'terminate' }) };
   return { net, delivered, posted, reported };
 }
 
@@ -286,6 +295,97 @@ test('TailNet: the engine gone (a reboot) disconnects it, the next one connects 
   net.open();
   assert.deepEqual(delivered.at(-1), { type: 'net-open', protocol: 'wisp-v2' });
   assert.deepEqual(posted.at(-1), { type: 'open', generation: 2 });
+});
+
+test('the Go program ends (a panic, a trap): onExit says so', async () => {
+  const exits = [];
+  const options = { config: { loopback: true }, send: () => {}, onStatus: () => {}, onExit: (why) => exits.push(why) };
+  const b = await TailnetBackend.start(module, globalThis.Go, options);
+  // A callback that throws is a panic in Go.
+  b.queue = () => { throw new Error('a panic for the test'); };
+  b.open();
+  await until(() => exits.length > 0, 'the end of the Go program');
+  assert.match(exits[0], /^it stopped unexpectedly \(exit code 2; the browser's console/);
+  // go.run rejects.
+  class Rejects extends globalThis.Go {
+    async run(instance) {
+      super.run(instance);
+      throw new WebAssembly.RuntimeError('unreachable');
+    }
+  }
+  await TailnetBackend.start(module, Rejects, options);
+  await until(() => exits.length > 1, 'the rejected run');
+  assert.equal(exits[1], 'unreachable');
+});
+
+test('TailNet: a client that stopped shows as failed, and a relaunch starts a new one', () => {
+  const { net, delivered, posted, reported } = tailNet();
+  const workers = [];
+  const saved = globalThis.Worker;
+  globalThis.Worker = class {
+    constructor() {
+      this.posted = [];
+      this.terminated = false;
+      workers.push(this);
+    }
+
+    postMessage(m) {
+      this.posted.push(m);
+    }
+
+    terminate() {
+      this.terminated = true;
+    }
+  };
+  try {
+    const before = logEntries().length;
+    net.options = { authKey: 'tskey-auth-secret', controlURL: '', hostname: 'vm', exitNode: '', verbose: false };
+    net.relaunch();
+    assert.equal(workers.length, 0); // nothing failed
+    net.launch();
+    const [first] = workers;
+    const say = (worker, m) => worker.onmessage({ data: m });
+    assert.deepEqual(first.posted, [{ type: 'init', config: { authKey: 'tskey-auth-secret', controlURL: '', hostname: 'vm', exitNode: '', verbose: false } }]);
+    net.open();
+    say(first, { type: 'status', status: { state: 'Running', self: 'vm', peers: 1, exitNode: '' } });
+    assert.equal(reported.at(-1).state, 'open');
+    net.setExitNode('pi');
+    say(first, { type: 'error', message: 'it stopped unexpectedly (exit code 2; the browser\'s console has the details)' });
+    // The engine's connections end, and the page has the badge, the reason and the way out.
+    assert.equal(delivered.at(-1).type, 'net-close');
+    assert.equal(first.terminated, true);
+    const s = reported.at(-1);
+    assert.deepEqual([s.state, s.summary.kind, s.summary.level, s.summary.short], ['closed', 'failed', 'error', 'Tailscale failed']);
+    assert.match(s.summary.text, /it stopped unexpectedly \(exit code 2; .*The guest has no network until "Restart Tailscale"/);
+    const logged = logEntries().slice(before).filter((e) => e.source === 'tailscale' && e.level === 'error');
+    assert.deepEqual(logged.map((e) => e.text), [s.summary.text]);
+    // Neither what the old worker still says, nor a reboot meanwhile, connects the engine.
+    const count = delivered.length;
+    say(first, { type: 'status', status: { state: 'Running', self: 'vm', peers: 1, exitNode: '' } });
+    first.onerror({ message: 'late' });
+    net.detach();
+    net.open();
+    net.login();
+    net.send([new ArrayBuffer(5)]);
+    assert.equal(delivered.length, count);
+    assert.equal(reported.at(-1).error, s.error);
+    net.relaunch();
+    const second = workers[1];
+    assert.equal(workers.length, 2);
+    assert.equal(second.posted[0].config.exitNode, 'pi'); // as picked meanwhile
+    assert.deepEqual([reported.at(-1).state, reported.at(-1).summary.kind], ['connecting', 'starting']);
+    say(second, { type: 'status', status: { state: 'Running', self: 'vm-1', peers: 1, exitNode: 'pi' } });
+    assert.deepEqual(delivered.at(-1), { type: 'net-open', protocol: 'wisp-v2' });
+    assert.deepEqual(second.posted.at(-1), { type: 'open', generation: 2 });
+    assert.equal(reported.at(-1).state, 'open');
+    // The same failure again is said again.
+    second.onerror({ message: 'boom' });
+    assert.equal(reported.at(-1).summary.kind, 'failed');
+    assert.equal(second.terminated, true);
+    assert.deepEqual(posted, []);
+  } finally {
+    globalThis.Worker = saved;
+  }
 });
 
 test('what the page says: each failure, the login, running', () => {

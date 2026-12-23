@@ -80,7 +80,8 @@ export function tailnetSummary({ authKey = '', controlURL = '' } = {}, s = {}) {
   const say = (level, kind, short, text, key = `${kind} ${text}`) => ({ level, kind, short, text, key });
   if (s.error) {
     const memory = /memory|RangeError/i.test(s.error) ? ': the browser hasn\'t the memory for it next to the machine (try less RAM in Settings)' : '';
-    return say('error', 'failed', 'Tailscale failed', `Tailscale's client (tailnet.wasm) failed: ${s.error}${memory}`);
+    return say('error', 'failed', 'Tailscale failed', `Tailscale's client (tailnet.wasm) failed: ${s.error}${memory}. ` +
+      'The guest has no network until "Restart Tailscale" (in the bar) starts it again');
   }
   const warnings = t.warnings ?? [];
   const lastLogin = /last login error was: ([^]*)$/.exec(warnings.find((w) => w.code === 'login-state')?.text ?? '')?.[1]?.trim();
@@ -134,19 +135,26 @@ export function tailnetSummary({ authKey = '', controlURL = '' } = {}, s = {}) {
 
 // tailnet.wasm: `Go` is wasm_exec.js's (the Go toolchain's, next to tailnet.wasm). `send(packets)`
 // gets the Wisp packets for the engine (ArrayBuffers), `onStatus(status)` the node's status
-// (state, loginURL, self, addresses, peers, exitNode, exitNodes, error). `loopback`: no tailnet,
-// test servers inside the wasm instead (node tests).
+// (state, loginURL, self, addresses, peers, exitNode, exitNodes, error). `onExit(why)`: the Go
+// program ended, which it never does by itself (a panic, no memory): nothing here works any more.
+// `loopback`: no tailnet, test servers inside the wasm instead (node tests).
 export class TailnetBackend {
-  static async start(module, Go, { config, send, onStatus }) {
+  static async start(module, Go, { config, send, onStatus, onExit = () => {} }) {
     const go = new Go();
+    let ended = null;
+    // (Go prints why, a panic's text and stack, on the console.)
+    go.exit = (code) => {
+      ended = `it stopped unexpectedly (exit code ${code}; the browser's console has the details)`;
+    };
     const instance = await WebAssembly.instantiate(module, go.importObject);
-    go.run(instance).catch?.((e) => console.error(`tailnet: ${e.message}`));
+    go.run(instance).then(() => onExit(ended ?? 'it stopped unexpectedly'), (e) => onExit(e.message));
     const backend = new TailnetBackend(send);
     const api = globalThis.tailnetStart(config, {
       send: (bytes) => backend.queue(bytes),
       status: (json) => onStatus(JSON.parse(json)),
     });
     if (typeof api === 'string') throw new Error(`tailnet: ${api}`);
+    if (!api) throw new Error(ended ?? 'it did not start');
     backend.api = api;
     return backend;
   }
@@ -211,18 +219,17 @@ export class TailnetBackend {
 // WispSocket: `deliver(message, transfer)` posts to vCPU 0's worker, `onStatus(state)` gets the
 // state ({ state, protocol: 'tailscale', tailscale: the node's status, counters }). The engine's
 // "WebSocket" opens once vCPU 0 is up (`open`) and the node is running, and starts over when the
-// exit node changes (the guest's connections get resets; it finds out about IPv6 again).
+// exit node changes (the guest's connections get resets; it finds out about IPv6 again). If
+// tailnet.wasm fails (it doesn't load, or its program ends), the engine's connection closes and the
+// state is `closed`, with `error`, until `relaunch`: not by itself, as the new node has to log in
+// again, which takes a person without a reusable auth key.
 export class TailNet {
   static start(options, { deliver, onStatus }) {
     const net = new TailNet(deliver, onStatus);
     net.options = options;
     logEvent('tailscale', 'info', `starting Tailscale's client${options.authKey ? ', with an auth key' : ', without an auth key (a login on Tailscale\'s page)'}` +
       `${options.controlURL ? `, coordination server ${options.controlURL}` : ''}${options.exitNode ? `, exit node ${options.exitNode}` : ''}`);
-    net.worker = new Worker(new URL('./tailnet-worker.js', import.meta.url), { type: 'module' });
-    net.worker.onerror = (e) => net.failed(`the worker failed: ${e.message}`);
-    net.worker.onmessage = ({ data }) => net.message(data);
-    net.worker.postMessage({ type: 'init', config: { authKey: options.authKey, controlURL: options.controlURL, hostname: options.hostname,
-      exitNode: options.exitNode, verbose: options.verbose } });
+    net.launch();
     addEventListener('pagehide', () => net.stop());
     return net;
   }
@@ -239,6 +246,27 @@ export class TailNet {
     this.options = {};
     // What the event log said last (tailnetSummary's key).
     this.logged = null;
+  }
+
+  // The worker with tailnet.wasm. (Nothing counts that an earlier one still says.)
+  launch() {
+    const { authKey, controlURL, hostname, exitNode, verbose } = this.options;
+    const worker = new Worker(new URL('./tailnet-worker.js', import.meta.url), { type: 'module' });
+    worker.onerror = (e) => this.worker === worker && this.failed(`the worker failed: ${e.message}`);
+    worker.onmessage = ({ data }) => this.worker === worker && this.message(data);
+    worker.postMessage({ type: 'init', config: { authKey, controlURL, hostname, exitNode, verbose } });
+    this.worker = worker;
+  }
+
+  // After a failure: a new worker, whose node logs in again; the engine connects once it runs.
+  relaunch() {
+    if (!this.error) return;
+    logEvent('tailscale', 'info', 'starting Tailscale\'s client again');
+    this.error = null;
+    this.node = { state: 'loading' };
+    this.counters = {};
+    this.launch();
+    this.report();
   }
 
   message(m) {
@@ -265,8 +293,13 @@ export class TailNet {
     }
   }
 
+  // tailnet.wasm is of no use any more: its worker goes, and the engine's connection.
   failed(message) {
     this.error = message;
+    this.node = { state: 'Stopped' };
+    if (this.connected) this.disconnect();
+    this.worker?.terminate();
+    this.worker = null;
     this.report();
   }
 
@@ -293,7 +326,7 @@ export class TailNet {
       `${this.node.state !== 'Running' ? ` (the node is ${(this.node.state ?? 'gone').toLowerCase()})` : ''}`);
     this.connected = false;
     this.deliver({ type: 'net-close' });
-    this.worker.postMessage({ type: 'reset' });
+    this.worker?.postMessage({ type: 'reset' });
   }
 
   report() {
@@ -334,11 +367,13 @@ export class TailNet {
 
   setExitNode(name) {
     logEvent('tailscale', 'info', name ? `exit node ${name} picked` : 'no exit node picked: the guest reaches the tailnet only');
-    this.worker.postMessage({ type: 'exitnode', name });
+    // (For a relaunch too.)
+    this.options = { ...this.options, exitNode: name };
+    this.worker?.postMessage({ type: 'exitnode', name });
   }
 
   login() {
-    this.worker.postMessage({ type: 'login' });
+    this.worker?.postMessage({ type: 'login' });
   }
 
   // The page goes away: the node logs out (the tailnet drops it at once).

@@ -1006,7 +1006,10 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
   reach (with Tailscale's last login error), the relay servers (DERP) unreachable (Tailscale's own
   health warning), an exit node that no machine by that name offers, that the admin hasn't
   approved, or none online for `auto` (the guest then reaches the tailnet only), a device the
-  admin must approve first, and tailnet.wasm failing to load or start. Tailscale's other health
+  admin must approve first, and tailnet.wasm failing to load or start, or stopping while it runs.
+  After such a failure the guest has no network, and the bar has "Restart Tailscale": it starts the
+  client again without a reload, as a new node of the tailnet (with the auth key, which must be a
+  reusable one, or another login), and the guest's network comes back. Tailscale's other health
   warnings that bear on the connection are on the status line too.
 - The node is ephemeral: the tailnet forgets it soon after the page is gone (the page logs it out
   when it closes, which removes it at once). Its name is `&hostname=` (default `wasm-vm`; Tailscale

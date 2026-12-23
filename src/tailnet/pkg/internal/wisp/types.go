@@ -68,6 +68,8 @@ const (
 	// the largest DATA payload sent to the client
 	MaxData   = 64 << 10
 	MaxStream = 256
+	// the smallest ICMP echo message (type, code, checksum, identifier, sequence)
+	echoHeaderLength = 8
 )
 
 // Packet is a decoded Wisp packet; its slices point into the bytes it came from.
@@ -125,6 +127,13 @@ type Server struct {
 	counters          Counters
 }
 
+// item is what a stream's writer does next: write a DATA packet's bytes (none for an empty
+// datagram), or the client's SHUTDOWN.
+type item struct {
+	data     []byte
+	shutdown bool
+}
+
 // stream is one TCP, UDP or ICMP stream and its connection.
 type stream struct {
 	id     uint32
@@ -132,8 +141,8 @@ type stream struct {
 	conn   net.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
-	// the client's DATA (nil: its SHUTDOWN) for the writer, in order
-	queue chan []byte
+	// the client's DATA and SHUTDOWN for the writer, in order
+	queue chan item
 	// DATA packets queued, and those the client may still send under its window (TCP)
 	queued      uint32
 	outstanding uint32

@@ -224,11 +224,11 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
   #bar { gap: 4px; min-height: 44px; padding: 4px 6px; }
   .brand span { display: none; }
   .brand { padding: 4px; margin-right: 0; }
-  #bar > .btn:not(#ts-login), #bar > #menu { width: 36px; min-height: 34px; padding: 0; gap: 0; font-size: 0; }
+  #bar > .btn:not(#ts-login, #ts-restart), #bar > #menu { width: 36px; min-height: 34px; padding: 0; gap: 0; font-size: 0; }
   #bar > .btn::before { width: 18px; height: 18px; }
   #log-button .count { position: absolute; top: -4px; right: -4px; }
   #net-state { max-width: 40vw; }
-  #ts-login { min-height: 32px; padding: 0 10px; font-size: 13px; }
+  #ts-login, #ts-restart { min-height: 32px; padding: 0 10px; font-size: 13px; }
   #exit-node { max-width: 30vw; }
   #statusbar { order: 0; min-height: 0; padding: 2px 6px; border-top: 0; border-bottom: 1px solid var(--border); }
   #chips { display: none; }
