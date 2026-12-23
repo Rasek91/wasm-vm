@@ -44,6 +44,30 @@ const DEFAULT_CACHE_BYTES = 64 << 20;
 const RECORD_MAX = 8192; // the chunks `touched` notes, at most (1 GiB of 128 KiB chunks)
 const WARM_PARALLEL = 8; // `warm`'s fetches at a time
 
+// The chunk sizes `wasm-vm image` makes (--chunk-size): powers of two in this range.
+const MIN_CHUNK = 4 << 10;
+const MAX_CHUNK = 16 << 20;
+
+// The disks of `spec`, a vm.json: its `disk`, then its `disks`. A vm.json may be anybody's (?image=
+// takes any URL), so of each disk only the fields above are taken, checked: where the page keeps
+// data (`pack`, `slots` and `offsets`, an OCI pull's; `id`, the overlay's) isn't an image's to
+// say, nor another `base`. Throws with what's wrong.
+export function imageDisks(spec) {
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) throw new Error('not an image\'s vm.json');
+  if (!Array.isArray(spec.disks ?? [])) throw new Error('its disks aren\'t a list');
+  return [spec.disk, ...(spec.disks ?? [])].filter((d) => d).map((d, k) => {
+    const { size, chunk_size: chunkSize, compression = 'none', chunks } = d;
+    const bad = (what) => new Error(`its disk ${k} has ${what}`);
+    if (!(Number.isInteger(chunkSize) && chunkSize >= MIN_CHUNK && chunkSize <= MAX_CHUNK && (chunkSize & (chunkSize - 1)) === 0)) throw bad('a bad chunk size');
+    if (!['deflate-raw', 'none'].includes(compression)) throw bad('an unknown compression');
+    if (!Array.isArray(chunks)) throw bad('no list of chunks');
+    if (chunks.length === 0 || size !== chunks.length * chunkSize) throw bad('a size that isn\'t its chunks\'');
+    // (An empty or short hash would fit any bytes.)
+    if (!chunks.every((h) => h === null || (typeof h === 'string' && /^[0-9a-f]{32}$/.test(h)))) throw bad('a bad chunk hash');
+    return { size, chunk_size: chunkSize, compression, chunks };
+  });
+}
+
 // The overlay: the disk's written chunks in a store of two files, 'index' and 'data'. The data file
 // holds chunk-sized slots (slot k at k * chunkSize); the index is a 64-byte header and then, for
 // every chunk of the disk, its slot + 1 (0: not written; ZERO: all zeros, in no slot; a Uint32 each,

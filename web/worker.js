@@ -42,7 +42,7 @@
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, watch } from './retry.js';
-import { SyncFiles, opfsDirectory, syncAccess } from './opfs.js';
+import { SyncFiles, opfsDirectory, packPath, syncAccess } from './opfs.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
 import { ShareHost } from './share.js';
@@ -351,7 +351,7 @@ async function openOverlay(spec, persist, kept = null) {
 // `compression` says how, and Disk decompresses), or (older builds) a chunk's size each, slot k
 // at k * the chunk size.
 async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }) {
-  const names = pack.split('/');
+  const names = packPath(pack).split('/');
   const name = names.pop();
   const file = await (await (await opfsDirectory(names.join('/'), false)).getFileHandle(name)).getFile();
   return async (i) => {
