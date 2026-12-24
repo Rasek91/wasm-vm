@@ -61,7 +61,8 @@ pub const usage =
     \\                #display= has it; #display=0 turns it off): for an image with a desktop
     \\  --chunk-size  chunk size (default: 128)
     \\  --raw         also write the disk as a raw (sparse) file, for e2fsck
-    \\ Full disks (the page's direct loader boots the kernel its boot config names):
+    \\ Full disks (the page's direct loader boots the kernel its boot config names, or
+    \\ without one the newest):
     \\  --disk      a whole disk (GPT or MBR), raw or qcow2 (v2/v3, compressed clusters,
     \\              backing files), converted to chunks; all-zero clusters aren't stored
     \\  --allow-backing  a backing file the image may use though it isn't in the image's directory

@@ -266,7 +266,7 @@ pub const Vm = struct {
         }
         if (d.missed) return error.Missing;
         if (p.initrds.len > 0) vm.initrd = .{ start, end };
-        text.print("{s}\n\"{s}\" from {s} on {f} ({s})", .{ p.cmdline, p.title, p.config, loader.volumeName(p.volume.*), p.volume.kind() }) catch {};
+        text.print("{s}\n{f}", .{ p.cmdline, p }) catch {};
     }
 
     /// Generates the device tree (with the fetch network's CA `fetch_ca`, PEM, if not empty) and

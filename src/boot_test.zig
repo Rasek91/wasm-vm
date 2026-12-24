@@ -1,7 +1,7 @@
 //! Tests of the direct loader's readers (src/engine/boot/) against disk images made by the
 //! image tools (src/image/): our ext4 and FAT writers, mkfs.ext4 and mkfs.vfat when the host has
-//! them, and mkfs.btrfs's filesystems in src/engine/boot/testdata/. A module of its own, so that
-//! it can see both directories.
+//! them, and the btrfs, XFS and LVM fixtures in src/engine/boot/testdata/. A module of
+//! its own, so that it can see both directories.
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,6 +9,8 @@ const disk = @import("engine/boot/disk.zig");
 const ext4 = @import("engine/boot/ext4.zig");
 const fat = @import("engine/boot/fat.zig");
 const btrfs = @import("engine/boot/btrfs.zig");
+const xfs = @import("engine/boot/xfs.zig");
+const lvm = @import("engine/boot/lvm.zig");
 const gpt = @import("engine/boot/gpt.zig");
 const loader = @import("engine/boot/loader.zig");
 const ext4_writer = @import("image/ext4_writer.zig");
@@ -291,8 +293,8 @@ test "loader: a GPT disk with grub.cfg on ext4, as Debian's cloud images" {
     const p, const rounds = try disk.withFetches(arena, bytes, 128 << 10, planOf, .{ arena, "", &why });
     try testing.expectEqualStrings("Debian GNU/Linux", p.title);
     try testing.expectEqualStrings("root=PARTUUID=ab357ec5 ro", p.cmdline);
-    try testing.expectEqualStrings("/boot/grub/grub.cfg", p.config);
-    try testing.expectEqual(1, p.volume.number);
+    try testing.expectEqualStrings("/boot/grub/grub.cfg", p.config.?);
+    try testing.expectEqual(1, p.volume.name.number);
     try testing.expectEqual(kernel.len, p.kernel.size());
     try testing.expectEqual(1, p.initrds.len);
     try testing.expect(rounds > 3 and rounds < 30);
@@ -341,7 +343,7 @@ test "loader: BLS entries on a FAT ESP, extlinux.conf on an MBR disk, a bare fil
     var d = disk.memory(&slice);
     var p = try loader.plan(arena, &d, "", &why);
     try testing.expectEqualStrings("Arch (old)", p.title);
-    try testing.expectEqual(15, p.volume.number);
+    try testing.expectEqual(15, p.volume.name.number);
     p = try loader.plan(arena, &d, "Arch", &why);
     try testing.expectEqualStrings("root=LABEL=root rw", p.cmdline);
     try testing.expectEqualStrings("cpio", blk: {
@@ -367,7 +369,7 @@ test "loader: BLS entries on a FAT ESP, extlinux.conf on an MBR disk, a bare fil
     const mbr_slice: []const u8 = mbr_disk;
     var md = disk.memory(&mbr_slice);
     p = try loader.plan(arena, &md, "", &why);
-    try testing.expectEqual(2, p.volume.number);
+    try testing.expectEqual(2, p.volume.name.number);
     try testing.expectEqualStrings("/extlinux/../Image", p.kernel.path);
     try testing.expectEqualStrings("console=ttyAMA0 root=/dev/vda2", p.cmdline);
 
@@ -375,20 +377,24 @@ test "loader: BLS entries on a FAT ESP, extlinux.conf on an MBR disk, a bare fil
     const bare_slice: []const u8 = boot;
     var bd = disk.memory(&bare_slice);
     p = try loader.plan(arena, &bd, "", &why);
-    try testing.expectEqual(0, p.volume.number);
+    try testing.expectEqual(0, p.volume.name.number);
     const none_slice: []const u8 = root;
     var nd = disk.memory(&none_slice);
     why = .fixed(&why_buffer);
     try testing.expectError(error.NoBootConfig, loader.plan(arena, &nd, "", &why));
-    try testing.expectEqualStrings("no extlinux.conf, loader entries or grub.cfg with an entry on the disk (ext4)", why.buffered());
+    try testing.expectEqualStrings("no extlinux.conf, loader entries or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on the disk (ext4)", why.buffered());
 }
 
 // btrfs: filesystems mkfs.btrfs made (src/engine/boot/testdata/btrfs.sh, which says what is on
 // them), zstd-compressed.
 
-/// A fixture, decompressed.
 fn btrfsFixture(arena: std.mem.Allocator, comptime name: []const u8) ![]u8 {
-    var in: Io.Reader = .fixed(@embedFile("engine/boot/testdata/btrfs-" ++ name ++ ".img.zst"));
+    return fixture(arena, "btrfs-" ++ name);
+}
+
+/// A fixture, decompressed.
+fn fixture(arena: std.mem.Allocator, comptime name: []const u8) ![]u8 {
+    var in: Io.Reader = .fixed(@embedFile("engine/boot/testdata/" ++ name ++ ".img.zst"));
     // Straight into a buffer that holds it all (the fixtures are 101 MiB at most).
     const buffer = try arena.alloc(u8, 128 << 20);
     var d: std.compress.zstd.Decompress = .init(&in, &.{}, .{ .window_len = 128 << 20 });
@@ -488,10 +494,10 @@ test "btrfs reader: Fedora's layout (subvolumes under the top level, zstd)" {
     const p, const rounds = try disk.withFetches(fba.allocator(), gpt_bytes, 128 << 10, planOf, .{ fba.allocator(), "", &why });
     try testing.expectEqualStrings("Fedora Linux (6.1.0) 45 (Cloud Edition)", p.title);
     try testing.expectEqualStrings("root=UUID=d751d330-1a8f-4e36-a511-d727edf3dbca rootflags=subvol=root console=ttyAMA0", p.cmdline);
-    try testing.expectEqualStrings("/boot/loader/entries", p.config);
+    try testing.expectEqualStrings("/boot/loader/entries", p.config.?);
     try testing.expectEqualStrings("btrfs", p.volume.kind());
     try testing.expectEqualStrings("d751d330-1a8f-4e36-a511-d727edf3dbca", p.volume.uuid);
-    try testing.expectEqual(1, p.volume.number);
+    try testing.expectEqual(1, p.volume.name.number);
     try testing.expectEqual(kernel.len, p.kernel.size());
     try testing.expect(rounds > 3 and rounds < 30);
     const gpt_slice: []const u8 = gpt_bytes;
@@ -633,5 +639,505 @@ test "loader: a btrfs it can't read says so" {
     var why_buffer: [1024]u8 = undefined;
     var why: Io.Writer = .fixed(&why_buffer);
     try testing.expectError(error.NoFilesystem, loader.plan(arena, &d, "", &why));
-    try testing.expectEqualStrings("no partition with an ext2/3/4, btrfs or FAT filesystem; can't read the disk (unsupported)", why.buffered());
+    try testing.expectEqualStrings("no partition with an ext2/3/4, btrfs, XFS or FAT filesystem; can't read the disk (unsupported)", why.buffered());
+}
+
+// XFS: filesystems mkfs.xfs made and the kernel filled (testdata/xfs.sh).
+
+/// What the scripts' `numbered` makes: a line of 8 bytes, its number the KiB it is in.
+fn numbered(arena: std.mem.Allocator, size: usize) ![]u8 {
+    const out = try arena.alloc(u8, size);
+    var line: [8]u8 = undefined;
+    for (out, 0..) |*b, i| {
+        if (i % 8 == 0) _ = try std.fmt.bufPrint(&line, "{d:0>7}\n", .{i / 1024});
+        b.* = line[i % 8];
+    }
+    return out;
+}
+
+/// As `numbered`, with an arm64 kernel's header.
+fn kernelBytes(arena: std.mem.Allocator, size: usize) ![]u8 {
+    const out = try numbered(arena, size);
+    @memset(out[0..64], 0);
+    out[56..60].* = "ARM\x64".*;
+    return out;
+}
+
+fn expectXfsFile(fs: *xfs.Fs, path: []const u8, want: []const u8) !void {
+    const i = try fs.lookup(path) orelse {
+        std.debug.print("not found: {s}\n", .{path});
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(xfs.Kind.file, i.kind());
+    try testing.expectEqual(want.len, i.size);
+    const got = try testing.allocator.alloc(u8, want.len + 100);
+    defer testing.allocator.free(got);
+    try fs.read(&i, 0, got, got.len, true);
+    try testing.expectEqualSlices(u8, want, got[0..want.len]);
+    try testing.expect(std.mem.allEqual(u8, got[want.len..], 0));
+    for ([_]usize{ 0, 1, 1023, 4095, 8191, 999999, 1003999 }) |at| if (at < want.len) {
+        const n = @min(want.len - at, 9000);
+        try fs.read(&i, at, got[0..n], n, false);
+        try testing.expectEqualSlices(u8, want[at..][0..n], got[0..n]);
+    };
+}
+
+/// `numbered`, with only every other block of `block` bytes written, `count` of them.
+fn everyOther(arena: std.mem.Allocator, block: usize, count: usize) ![]u8 {
+    const out = try numbered(arena, (2 * count - 1) * block);
+    for (0..count - 1) |k| @memset(out[(2 * k + 1) * block ..][0..block], 0);
+    return out;
+}
+
+fn expectEntries(fs: *xfs.Fs, path: []const u8, want: usize) !void {
+    const dir = (try fs.lookup(path)).?;
+    const entries = try fs.list(&dir, null);
+    try testing.expectEqual(want, entries.len);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (entries) |e| try testing.expect((try seen.getOrPut(fs.gpa, e.name)).found_existing == false);
+}
+
+test "XFS reader: version 5, directories in every form" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try fixture(arena, "xfs-v5");
+    var d = disk.memory(&@as([]const u8, bytes));
+    var fs = (try xfs.Fs.probe(arena, .whole(&d))).?;
+    try testing.expect(fs.v5 and fs.ftype);
+    try testing.expectEqualStrings("fedora-root", fs.labelText());
+    try expectXfsFile(&fs, "/boot/vmlinuz-6.10.3-200.fc42", try kernelBytes(arena, 100000));
+    try expectXfsFile(&fs, "/boot/vmlinuz", try kernelBytes(arena, 9000));
+    try expectXfsFile(&fs, "/labelled", try numbered(arena, 3000));
+    try expectXfsFile(&fs, "/fragmented", try everyOther(arena, 4096, 100));
+    const sparse = try arena.alloc(u8, 3000000);
+    @memset(sparse, 0);
+    @memcpy(sparse[1000000..1005000], (try numbered(arena, 1005000))[1000000..]);
+    try expectXfsFile(&fs, "/sparse", sparse);
+    // (Links to one file, and in /short a symlink.)
+    try expectEntries(&fs, "/short", 6);
+    try expectEntries(&fs, "/block", 40);
+    try expectEntries(&fs, "/leaf", 300);
+    try expectEntries(&fs, "/node", 3000);
+    try expectXfsFile(&fs, "/node/entry-with-a-longer-name-0", "node\n");
+    try expectXfsFile(&fs, "/node/entry-with-a-longer-name-2999", "node\n");
+    try expectXfsFile(&fs, "/leaf/../block//./entry-with-a-longer-name-39", "block\n");
+    for ([_][]const u8{ "/node/entry-with-a-longer-name-3000", "/loop", "/loop/x", "/sparse/x", "/nothing/x" }) |path| {
+        try testing.expectEqual(null, try fs.lookup(path));
+    }
+    const fstab = (try fs.lookup("/short/absolute")).?;
+    try testing.expect(std.mem.endsWith(u8, try fs.readAll(&fstab, 1000), "/ xfs defaults 0 0\n"));
+    try testing.expectEqual(fstab.ino, (try fs.lookup("/slow")).?.ino);
+    try testing.expectError(error.Unsupported, fs.readAll(&fstab, 10));
+}
+
+test "XFS reader: small blocks, larger directory blocks, B+trees of two levels" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try fixture(arena, "xfs-small");
+    var d = disk.memory(&@as([]const u8, bytes));
+    var fs = (try xfs.Fs.probe(arena, .whole(&d))).?;
+    try testing.expectEqual(1024, fs.block_size);
+    try testing.expectEqual(8192, fs.dir_block_size);
+    try expectXfsFile(&fs, "/fragmented", try everyOther(arena, 1024, 2600));
+    try expectEntries(&fs, "/many", 1101);
+    try expectEntries(&fs, "/other", 700);
+    try expectXfsFile(&fs, "/other/1099-" ++ "y" ** 200, try numbered(arena, 2000));
+    try testing.expectEqual(null, try fs.lookup("/other/0400-" ++ "y" ** 200));
+    // (A symlink of two blocks.)
+    try expectXfsFile(&fs, "/slow", try numbered(arena, 2000));
+}
+
+test "XFS reader: version 4" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try fixture(arena, "xfs-v4");
+    var d = disk.memory(&@as([]const u8, bytes));
+    var fs = (try xfs.Fs.probe(arena, .whole(&d))).?;
+    try testing.expect(!fs.v5 and !fs.ftype);
+    try expectXfsFile(&fs, "/boot/Image.link", try numbered(arena, 50000));
+    try expectEntries(&fs, "/many", 150);
+    try expectXfsFile(&fs, "/many/entry-with-a-longer-name-149", &(.{0} ** 1000));
+}
+
+/// As `loadsCleanly`, reading some files too.
+fn readsCleanly(heap: []u8, bytes: []const u8, paths: []const []const u8) bool {
+    var fba: std.heap.FixedBufferAllocator = .init(heap);
+    const slice: []const u8 = bytes;
+    var d = disk.memory(&slice);
+    var fs = (xfs.Fs.probe(fba.allocator(), .whole(&d)) catch return false) orelse return false;
+    var buffer: [8192]u8 = undefined;
+    var good = true;
+    for (paths) |path| {
+        const i = (fs.lookup(path) catch null) orelse {
+            good = false;
+            continue;
+        };
+        if (i.kind() == .dir) {
+            _ = fs.list(&i, null) catch {
+                good = false;
+            };
+            continue;
+        }
+        var at: u64 = 0;
+        while (at < @min(i.size, 6 << 20)) : (at += buffer.len) fs.read(&i, at, &buffer, buffer.len, at % 16384 == 0) catch {
+            good = false;
+            break;
+        };
+    }
+    return good;
+}
+
+test "XFS reader: corrupt and truncated filesystems fail cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const heap = try arena.alloc(u8, 4 << 20);
+    var prng: std.Random.DefaultPrng = .init(263);
+    const r = prng.random();
+    const Block = struct { at: usize, size: usize, sum: ?usize };
+    inline for (.{ "v5", "small", "v4" }) |name| {
+        const paths: []const []const u8 = if (comptime std.mem.eql(u8, name, "v5"))
+            &.{ "/boot/vmlinuz", "/node", "/leaf/entry-with-a-longer-name-299", "/block", "/short/absolute", "/slow", "/fragmented", "/sparse" }
+        else if (comptime std.mem.eql(u8, name, "small"))
+            &.{ "/slow", "/many", "/fragmented" }
+        else
+            &.{ "/boot/Image.link", "/many" };
+        const bytes = try fixture(arena, "xfs-" ++ name);
+        try testing.expect(readsCleanly(heap, bytes, paths));
+        var d = disk.memory(&@as([]const u8, bytes));
+        const fs = (try xfs.Fs.probe(arena, .whole(&d))).?;
+        const loads = loadsCleanly(heap, bytes);
+        try testing.expectEqual(comptime std.mem.eql(u8, name, "v5"), loads);
+        // The metadata, by kind (there are far more of some), and where each has its checksum.
+        var kinds: [5]std.ArrayList(Block) = @splat(.empty);
+        try kinds[0].append(arena, .{ .at = 0, .size = 512, .sum = 224 });
+        var at: usize = 0;
+        while (at + fs.dir_block_size <= bytes.len) : (at += fs.inode_size) {
+            const b = bytes[at..];
+            if (std.mem.eql(u8, b[0..2], "IN") and b[4] >= 2 and b[4] <= 3 and std.mem.readInt(u16, b[2..4], .big) != 0) {
+                try kinds[1].append(arena, .{ .at = at, .size = fs.inode_size, .sum = 100 });
+            }
+            const magics = [_]struct { []const u8, usize, usize, ?usize }{
+                .{ "XDB3", 2, fs.dir_block_size, 4 }, .{ "XDD3", 2, fs.dir_block_size, 4 },    .{ "BMA3", 3, fs.block_size, 64 },
+                .{ "XSLM", 4, fs.block_size, 12 },    .{ "XD2B", 2, fs.dir_block_size, null }, .{ "XD2D", 2, fs.dir_block_size, null },
+                .{ "BMAP", 3, fs.block_size, null },
+            };
+            for (magics) |m| if (std.mem.eql(u8, b[0..4], m[0])) try kinds[m[1]].append(arena, .{ .at = at, .size = m[2], .sum = m[3] });
+        }
+        const saved = try arena.alloc(u8, fs.dir_block_size);
+        var good: u32 = 0;
+        for (0..1200) |_| {
+            var kind = r.uintLessThan(usize, kinds.len);
+            while (kinds[kind].items.len == 0) kind = r.uintLessThan(usize, kinds.len);
+            const b = kinds[kind].items[r.uintLessThan(usize, kinds[kind].items.len)];
+            const block = bytes[b.at..][0..b.size];
+            @memcpy(saved[0..b.size], block);
+            for (0..r.intRangeAtMost(usize, 1, 3)) |_| {
+                const where = if (r.boolean()) r.uintLessThan(usize, @min(b.size, 256)) else r.uintLessThan(usize, b.size);
+                switch (r.uintLessThan(u8, 5)) {
+                    0 => block[where] ^= @as(u8, 1) << r.int(u3),
+                    1 => block[where] = r.int(u8),
+                    2 => if (where + 8 <= b.size) std.mem.writeInt(u64, block[where..][0..8], r.int(u64), .big),
+                    3 => if (where + 4 <= b.size) std.mem.writeInt(u32, block[where..][0..4], r.uintLessThan(u32, 0x30000), .big),
+                    // Numbers a little off: neighbouring blocks, inodes and counts.
+                    else => if (where + 2 <= b.size) {
+                        const field = block[where & ~@as(usize, 1) ..][0..2];
+                        std.mem.writeInt(u16, field, std.mem.readInt(u16, field, .big) +% r.uintLessThan(u16, 9) -% 4, .big);
+                    },
+                }
+            }
+            if (fs.v5) if (b.sum) |sum| std.mem.writeInt(u32, block[sum..][0..4], xfs.checksum(block, sum), .little);
+            if (readsCleanly(heap, bytes, paths)) good += 1;
+            _ = loadsCleanly(heap, bytes);
+            @memcpy(block, saved[0..b.size]);
+        }
+        try testing.expect(good > 0 and good < 1200);
+        for (0..200) |_| {
+            const cut = bytes[0..r.uintLessThan(usize, bytes.len)];
+            _ = readsCleanly(heap, cut, paths);
+            _ = loadsCleanly(heap, cut);
+        }
+        try testing.expect(readsCleanly(heap, bytes, paths));
+        // Without the checksum made right, nothing passes.
+        if (fs.v5) {
+            bytes[20] ^= 1;
+            var broken = disk.memory(&@as([]const u8, bytes));
+            try testing.expectError(error.Corrupt, xfs.Fs.probe(arena, .whole(&broken)));
+        }
+    }
+}
+
+// LVM: two physical volumes with one group (testdata/lvm.sh), on a disk's partitions.
+
+const pv_size = 16 << 20;
+
+test "LVM: a linear volume in segments on two physical volumes, the others say what they are" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pvs = try fixture(arena, "lvm");
+    const bytes = try gptDisk(arena, pvs[0..pv_size], pvs[pv_size..]);
+    var d = disk.memory(&@as([]const u8, bytes));
+    var skipped_buffer: [512]u8 = undefined;
+    var skipped: Io.Writer = .fixed(&skipped_buffer);
+    const vols = try loader.volumes(arena, &d, &skipped);
+    try testing.expectEqualStrings("volume vg-0/mirrored (raid1 LVM volume), volume vg-0/pool (thin-pool LVM volume), " ++
+        "volume vg-0/thin (thin LVM volume), volume vg-0/striped (striped LVM volume)", skipped.buffered());
+    try testing.expectEqual(1, vols.len);
+    try testing.expectEqualStrings("lvmroot", vols[0].label);
+    try testing.expectEqual(3, vols[0].fs.ext4.part.runs.len);
+    try expectFile(&vols[0].fs.ext4, "/data", try numbered(arena, 6000000));
+
+    // One of the two alone: the volume is partly on the other.
+    var alone = disk.memory(&@as([]const u8, pvs[0..pv_size]));
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    try testing.expectError(error.NoFilesystem, loader.plan(arena, &alone, "", &why));
+    try testing.expect(std.mem.indexOf(u8, why.buffered(), "volume vg-0/root (LVM volume, partly on another disk)") != null);
+}
+
+/// Changes a physical volume's metadata text: `text`, of the same length, with its checksums.
+fn setMetadata(pv: []u8, text: []const u8) void {
+    const area = pv[4096..];
+    const size: usize = @intCast(std.mem.readInt(u64, area[32..40], .little));
+    const offset: usize = @intCast(std.mem.readInt(u64, area[40..48], .little));
+    const first = @min(text.len, size - offset);
+    @memcpy(area[offset..][0..first], text[0..first]);
+    @memcpy(area[512..][0 .. text.len - first], text[first..]);
+    std.mem.writeInt(u32, area[56..60], lvm.checksum(&.{text}), .little);
+    std.mem.writeInt(u32, area[0..4], lvm.checksum(&.{area[4..512]}), .little);
+}
+
+test "LVM: corrupt metadata fails cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const heap = try arena.alloc(u8, 4 << 20);
+    const pvs = try fixture(arena, "lvm");
+    const bytes = try gptDisk(arena, pvs[0..pv_size], pvs[pv_size..]);
+    const both = [_][]u8{ bytes[2048 * 512 ..][0..pv_size], bytes[2048 * 512 + pv_size ..][0..pv_size] };
+    const Check = struct {
+        /// Whether the root volume's filesystem is found and its file read.
+        fn root(h: []u8, b: []const u8) bool {
+            var fba: std.heap.FixedBufferAllocator = .init(h);
+            const gpa = fba.allocator();
+            var d = disk.memory(&b);
+            var skipped_buffer: [512]u8 = undefined;
+            var skipped: Io.Writer = .fixed(&skipped_buffer);
+            const vols = loader.volumes(gpa, &d, &skipped) catch return false;
+            if (vols.len == 0) return false;
+            const f = (vols[0].find("/etc/hostname") catch return false) orelse return false;
+            var out: [8]u8 = undefined;
+            vols[0].read(f, 0, &out, 8, true) catch return false;
+            return std.mem.eql(u8, &out, "fixture\n");
+        }
+    };
+    try testing.expect(Check.root(heap, bytes));
+    const pv = (try lvm.probe(arena, blk: {
+        const d = try arena.create(disk.Disk);
+        const slice = try arena.create([]const u8);
+        slice.* = both[0];
+        d.* = disk.memory(slice);
+        break :blk .whole(d);
+    })).?;
+    const text = pv.text.?;
+    var prng: std.Random.DefaultPrng = .init(264);
+    const r = prng.random();
+    var good: u32 = 0;
+    const copy = try arena.alloc(u8, text.len);
+    for (0..2000) |round| {
+        if (round % 4 == 3) {
+            // The label's sector or the area's header.
+            const label = r.boolean();
+            const b = both[r.uintLessThan(usize, 2)][if (label) 512 else 4096..][0..512];
+            const saved = b.*;
+            const where = r.uintLessThan(usize, if (label) 160 else 72);
+            if (r.boolean()) b[where] = r.int(u8) else std.mem.writeInt(u64, b[where..][0..8], r.int(u64) >> r.int(u6), .little);
+            if (label) std.mem.writeInt(u32, b[16..20], lvm.checksum(&.{b[20..]}), .little) else std.mem.writeInt(u32, b[0..4], lvm.checksum(&.{b[4..]}), .little);
+            if (Check.root(heap, bytes)) good += 1;
+            b.* = saved;
+            continue;
+        }
+        @memcpy(copy, text);
+        for (0..r.intRangeAtMost(usize, 1, 3)) |_| {
+            const where = r.uintLessThan(usize, copy.len);
+            switch (r.uintLessThan(u8, 4)) {
+                0 => copy[where] = r.int(u8),
+                1 => copy[where] = "{}[]=,\"# 0129\n"[r.uintLessThan(usize, 14)],
+                // A number changed or made huge.
+                2 => {
+                    const digit = std.mem.indexOfAnyPos(u8, copy, where, "0123456789") orelse continue;
+                    const n = @min(r.intRangeAtMost(usize, 1, 20), copy.len - digit);
+                    for (copy[digit..][0..n]) |*c| c.* = '0' + r.uintLessThan(u8, 10);
+                },
+                // A piece of it moved somewhere else.
+                else => {
+                    const n = @min(r.uintLessThan(usize, 200), copy.len - where);
+                    std.mem.copyForwards(u8, copy[r.uintLessThan(usize, copy.len - n + 1)..][0..n], text[where..][0..n]);
+                },
+            }
+        }
+        for (both) |b| setMetadata(b, copy);
+        if (Check.root(heap, bytes)) good += 1;
+        for (both) |b| setMetadata(b, text);
+    }
+    try testing.expect(good > 0 and good < 2000);
+    try testing.expect(Check.root(heap, bytes));
+
+    // Of two copies the newer one counts.
+    const older = try arena.dupe(u8, text);
+    const seqno = std.mem.indexOf(u8, older, "seqno = ").? + 8;
+    older[seqno] = '0';
+    const type_at = std.mem.indexOf(u8, older, "vg-0 {").?;
+    older[type_at + 1] = 'X';
+    setMetadata(both[0], older);
+    try testing.expect(Check.root(heap, bytes));
+    var d = disk.memory(&@as([]const u8, bytes));
+    var skipped: Io.Writer = .fixed(heap[0..512]);
+    try testing.expectEqualStrings("vg-0", (try loader.volumes(arena, &d, &skipped))[0].name.lv.?.vg);
+    // And a checksum that is wrong only takes its own copy away.
+    setMetadata(both[0], text);
+    both[0][4096 + 56] ^= 1;
+    try testing.expect(!Check.root(heap, bytes));
+}
+
+// Disks without a boot configuration.
+
+fn expectPlan(bytes: []const u8, selector: []const u8, cmdline: []const u8, what: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    // As the page reads the disk: chunks that arrive a round after they were asked for.
+    const p, const rounds = disk.withFetches(arena, bytes, 128 << 10, planOf, .{ arena, selector, &why }) catch |err| {
+        std.debug.print("{t}: {s}\n", .{ err, why.buffered() });
+        return err;
+    };
+    try testing.expect(rounds <= 12);
+    try testing.expectEqualStrings(cmdline, p.cmdline);
+    try testing.expectEqualStrings(what, try std.fmt.allocPrint(arena, "{f}", .{p}));
+}
+
+fn expectNoPlan(bytes: []const u8, selector: []const u8, want: loader.Error, text: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var d = disk.memory(&bytes);
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    try testing.expectError(want, planOf(&d, arena_state.allocator(), selector, &why));
+    try testing.expectEqualStrings(text, why.buffered());
+}
+
+/// An ext4 filesystem with these files (a kernel's or an initrd's contents by their names).
+fn rootImage(arena: std.mem.Allocator, paths: []const []const u8) ![]u8 {
+    var t: tree.Tree = try .init(arena);
+    for (paths) |path| {
+        const name = std.fs.path.basename(path);
+        const kernel = std.mem.startsWith(u8, name, "vmlinuz") or std.mem.startsWith(u8, name, "Image");
+        try add(&t, path, if (kernel) try kernelBytes(arena, 5000) else if (std.mem.eql(u8, name, "fstab")) "UUID=x / ext4 defaults 0 1\n" else "x", 0o644);
+    }
+    return ext4Image(arena, &t);
+}
+
+fn uuidOf(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    var d = disk.memory(&bytes);
+    var skipped: Io.Writer = .fixed(&.{});
+    return (try loader.volumes(arena, &d, &skipped))[0].uuid;
+}
+
+test "loader: without a configuration, the newest kernel with its own initrd" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { files: []const []const u8, kernel: []const u8, initrd: []const u8, count: []const u8 };
+    const cases = [_]Case{
+        // Debian
+        .{ .files = &.{ "boot/vmlinuz-6.1.0-9-arm64", "boot/initrd.img-6.1.0-9-arm64", "boot/vmlinuz-6.1.0-32-arm64", "boot/initrd.img-6.1.0-32-arm64" }, .kernel = "/boot/vmlinuz-6.1.0-32-arm64", .initrd = "/boot/initrd.img-6.1.0-32-arm64", .count = "newest of 2 kernels" },
+        // Fedora
+        .{ .files = &.{ "boot/vmlinuz-6.9.12-200.fc40.aarch64", "boot/initramfs-6.9.12-200.fc40.aarch64.img", "boot/vmlinuz-6.10.3-200.fc40.aarch64", "boot/initramfs-6.10.3-200.fc40.aarch64.img", "boot/vmlinuz-0-rescue-ab", "boot/initramfs-0-rescue-ab.img" }, .kernel = "/boot/vmlinuz-6.10.3-200.fc40.aarch64", .initrd = "/boot/initramfs-6.10.3-200.fc40.aarch64.img", .count = "newest of 3 kernels" },
+        // Arch Linux ARM
+        .{ .files = &.{ "boot/Image", "boot/Image.gz", "boot/initramfs-linux.img", "boot/initramfs-linux-fallback.img" }, .kernel = "/boot/Image", .initrd = "/boot/initramfs-linux.img", .count = "newest of 2 kernels" },
+        // Alpine
+        .{ .files = &.{ "boot/vmlinuz-virt", "boot/initramfs-virt" }, .kernel = "/boot/vmlinuz-virt", .initrd = "/boot/initramfs-virt", .count = "only kernel" },
+        // openSUSE
+        .{ .files = &.{ "boot/Image-6.4.0-150600.23-default", "boot/initrd-6.4.0-150600.23-default" }, .kernel = "/boot/Image-6.4.0-150600.23-default", .initrd = "/boot/initrd-6.4.0-150600.23-default", .count = "only kernel" },
+        // In the root directory; and a newer kernel whose initrd is missing.
+        .{ .files = &.{ "vmlinuz", "initrd.img" }, .kernel = "/vmlinuz", .initrd = "/initrd.img", .count = "only kernel" },
+        .{ .files = &.{ "boot/vmlinuz-6.2", "boot/vmlinuz-6.1", "boot/initrd.img-6.1" }, .kernel = "/boot/vmlinuz-6.1", .initrd = "/boot/initrd.img-6.1", .count = "newest of 2 kernels" },
+    };
+    for (cases) |c| {
+        const bytes = try rootImage(arena, try std.mem.concat(arena, []const u8, &.{ c.files, &.{"etc/fstab"} }));
+        const cmdline = try std.fmt.allocPrint(arena, "root=UUID={s} rootfstype=ext4 ro", .{try uuidOf(arena, bytes)});
+        try expectPlan(bytes, "", cmdline, try std.fmt.allocPrint(arena, "{s} on the disk (ext4), initrd {s}, root on the disk (ext4); no boot configuration on the disk, so took the {s}", .{ c.kernel, c.initrd, c.count }));
+    }
+}
+
+test "loader: without a configuration, the entry chosen, no initrd, no root" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const empty = try rootImage(arena, &.{"x"});
+    const two = try rootImage(arena, &.{ "boot/Image-6.1", "boot/Image-6.2", "etc/os-release" });
+    // Without an initrd the root is a device name; without an fstab it is mounted read-write.
+    try expectPlan(try gptDisk(arena, empty, two), "", "root=/dev/vda1 rootfstype=ext4 rw", "/boot/Image-6.2 on partition 1 (ext4), no initrd, root on partition 1 (ext4); no boot configuration on the disk, so took the newest of 2 kernels");
+    for ([_][]const u8{ "1", "/boot/Image-6.1", "6.1" }) |selector| {
+        try expectPlan(two, selector, "root=/dev/vda rootfstype=ext4 rw", "/boot/Image-6.1 on the disk (ext4), no initrd, root on the disk (ext4); no boot configuration on the disk, so took one of 2 kernels");
+    }
+    try expectNoPlan(two, "7", error.NoEntry, "no kernel \"7\", and there is no boot configuration; there are: 0 \"/boot/Image-6.2\" 1 \"/boot/Image-6.1\"");
+    // A disk with a kernel and an initrd only (they boot alone), and with a kernel only.
+    try expectPlan(try rootImage(arena, &.{ "vmlinuz", "initrd" }), "", "", "/vmlinuz on the disk (ext4), initrd /initrd, no root filesystem found; no boot configuration on the disk, so took the only kernel");
+    try expectNoPlan(try rootImage(arena, &.{"vmlinuz"}), "", error.NoBootConfig, "no root filesystem for /vmlinuz on the disk: none has an /etc/fstab or /etc/os-release");
+    // Another machine's kernel, next to an encrypted partition.
+    var t: tree.Tree = try .init(arena);
+    try add(&t, "boot/vmlinuz-6.1.0-amd64", "MZ" ++ "x" ** 100, 0o644);
+    const luks = try arena.alloc(u8, 1 << 20);
+    @memset(luks, 0);
+    luks[0..6].* = "LUKS\xba\xbe".*;
+    try expectNoPlan(try gptDisk(arena, try ext4Image(arena, &t), luks), "", error.NoBootConfig, "no extlinux.conf, loader entries or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on partition 15 (ext4); " ++
+        "/boot/vmlinuz-6.1.0-amd64 isn't one; can't read partition 1 (encrypted)");
+}
+
+test "loader: without a configuration, /boot of its own, XFS, LVM and btrfs roots" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The kernel's modules say which filesystem is its root: here not the kernel's own, which
+    // looks like one too.
+    const boot = try rootImage(arena, &.{ "vmlinuz-6.12", "initramfs-6.12.img", "etc/os-release" });
+    const root = try rootImage(arena, &.{ "etc/fstab", "usr/lib/modules/6.12/modules.dep" });
+    try expectPlan(try gptDisk(arena, boot, root), "", try std.fmt.allocPrint(arena, "root=UUID={s} rootfstype=ext4 ro", .{try uuidOf(arena, root)}), "/vmlinuz-6.12 on partition 15 (ext4), initrd /initramfs-6.12.img, root on partition 1 (ext4); no boot configuration on the disk, so took the only kernel");
+    // XFS
+    const v5 = try fixture(arena, "xfs-v5");
+    try expectPlan(v5, "", "root=UUID=5f1d7a52-0123-4567-89ab-0123456789ab rootfstype=xfs ro", "/boot/vmlinuz-6.10.3-200.fc42 on the disk (xfs), initrd /boot/initramfs-6.10.3-200.fc42.img, root on the disk (xfs); no boot configuration on the disk, so took the newest of 4 kernels");
+    // btrfs: found in the subvolume @, which its /etc/fstab names.
+    try expectPlan(try fixture(arena, "btrfs-ubuntu"), "", "root=UUID=22222222-3333-4444-5555-666666666666 rootfstype=btrfs rootflags=subvol=@ ro", "/boot/vmlinuz-6.14.0-27-generic on the disk (btrfs), initrd /boot/initrd.img-6.14.0-27-generic, root on the disk (btrfs); no boot configuration on the disk, so took the only kernel");
+    // An LVM root of two physical volumes, with the kernel on a partition of its own.
+    const pvs = try fixture(arena, "lvm");
+    const three = struct {
+        fn disk(a: std.mem.Allocator, parts: []const []const u8) ![]u8 {
+            var size: usize = 2048 * 512;
+            for (parts) |p| size += p.len;
+            const bytes = try a.alloc(u8, size + 64 * 512);
+            @memset(bytes, 0);
+            var entries: std.ArrayList(struct { u64, u64, u32 }) = .empty;
+            var at: usize = 2048 * 512;
+            for (parts, 0..) |p, i| {
+                try entries.append(a, .{ at / 512, (at + p.len) / 512 - 1, @intCast(i) });
+                @memcpy(bytes[at..][0..p.len], p);
+                at += p.len;
+            }
+            gpt.testTable(bytes, entries.items);
+            return bytes;
+        }
+    }.disk;
+    const lvm_cmdline = "root=/dev/mapper/vg--0-root rd.lvm.lv=vg-0/root rootfstype=ext4 ro";
+    const with_initrd = try rootImage(arena, &.{ "vmlinuz-6.12", "initrd.img-6.12" });
+    try expectNoPlan(try gptDisk(arena, with_initrd, pvs[0..pv_size]), "", error.NoBootConfig, "no root filesystem for /vmlinuz-6.12 on partition 15: none has an /etc/fstab or /etc/os-release; can't read volume vg-0/mirrored (raid1 LVM volume), " ++
+        "volume vg-0/pool (thin-pool LVM volume), volume vg-0/thin (thin LVM volume), volume vg-0/root (LVM volume, partly on another disk), volume vg-0/striped (striped LVM volume)");
+    try expectPlan(try three(arena, &.{ with_initrd, pvs[0..pv_size], pvs[pv_size..] }), "", lvm_cmdline, "/vmlinuz-6.12 on partition 1 (ext4), initrd /initrd.img-6.12, root on volume vg-0/root (ext4); no boot configuration on the disk, so took the only kernel");
+    try expectNoPlan(try three(arena, &.{ try rootImage(arena, &.{"vmlinuz-6.12"}), pvs[0..pv_size], pvs[pv_size..] }), "", error.NoBootConfig, "/vmlinuz-6.12 on partition 1 has no initrd, which a root filesystem on an LVM volume (volume vg-0/root) needs");
 }
