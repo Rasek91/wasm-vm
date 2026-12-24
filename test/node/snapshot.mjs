@@ -462,13 +462,13 @@ function encodeExportV1(meta, parts) {
   const parts = [{ name: 'machine', data: new Uint8Array(100) }, { name: 'chunks0', data: encodeChunksV1([], 512) }];
   for (const extra of wrong) {
     const says = /the snapshot is (damaged|compressed with zip)/;
-    await assert.rejects(resumeSnapshot({ vm: vm('ok'), disks: [disk], meta: { ...old, ...extra } }), says, JSON.stringify(extra));
+    await assert.rejects(resumeSnapshot({ vm: vm('ok'), disks: [disk], place, meta: { ...old, ...extra } }), says, JSON.stringify(extra));
     const file = encodeExportV1({ ...old, ...extra, id: 's3', disks: [{ id: 'd0' }] }, parts);
-    await assert.rejects(importSnapshot(new Blob([file]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] }), says, JSON.stringify(extra));
+    await assert.rejects(importSnapshot(new Blob([file]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }], place }), says, JSON.stringify(extra));
   }
   // More blocks than the machine file has room for.
   const short = encodeExportV1({ ...old, pack: { ...packs, blocks: 1000, tableOffset: null }, id: 's3', disks: [{ id: 'd0' }] }, parts);
-  await assert.rejects(importSnapshot(new Blob([short]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] }), /its machine's block table/);
+  await assert.rejects(importSnapshot(new Blob([short]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }], place }), /its machine's block table/);
   assert.deepEqual((await listSnapshots('ab')).map((m) => m.id), ['s1']);
   // Writes that are in memory only wouldn't last: refused.
   const memory = new Overlay(new MemoryStore(), 512, 8);
