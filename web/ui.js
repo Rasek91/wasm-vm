@@ -247,7 +247,7 @@ export function statusChips(element, facts) {
 // The question before a link starts something (trust.js linkQuestion's result) in `dialog`
 // (console.html's #link). Resolves to 'start', 'own' (start, but without the visitor's files), or ''
 // (Cancel, which has the focus, or Esc).
-export function askStart(dialog, { runs, network, folder, files, remembered }) {
+export function askStart(dialog, { runs, network, folder, data, start, files, remembered }) {
   const button = (name) => dialog.querySelector(`button[value="${name}"]`);
   const line = (name, texts) => dialog.querySelector(`[data-link="${name}"]`).replaceChildren(...texts.map((text) => {
     const p = document.createElement('div');
@@ -257,6 +257,9 @@ export function askStart(dialog, { runs, network, folder, files, remembered }) {
   line('runs', runs);
   line('network', [network]);
   line('folder', [folder]);
+  line('data', data);
+  for (const e of dialog.querySelectorAll('.link-data')) e.hidden = data.length === 0;
+  button('start').textContent = start;
   line('remembered', remembered.length ? [`You're asked once: Start remembers ${remembered.join(', ')}.`] : []);
   button('own').hidden = !files;
   // (A click meant for the page before, as in a double click that a link opened this with, isn't an answer.)

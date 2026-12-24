@@ -15,16 +15,24 @@
 //          come with a token this browser has
 //   share  a shared folder the link names (`share`, the default, isn't asked about for the site's own
 //          images; another site's image gets one of its own by default, `place`)
-// An id accepted once (accept(), localStorage) isn't asked about again. What a text, net or share id
+// And, every time (`once`), about what a link does to the visitor's own machine: deleting its disk
+// writes and snapshots (#reset), a snapshot put into it (?import=), or going back to one of its own
+// (?resume=, or ?restore= for the disk only), which drops the disk writes since; and about a Tailscale auth key in the link (secrets.js),
+// which puts the machine into somebody's tailnet.
+// An id accepted once (accept(), localStorage; Settings lists them, acceptedList, to forget) isn't asked about again. What a text, net or share id
 // says is for the origins (and the visitor's folder) it was accepted with: a folder given to one
 // site's image isn't another's.
 //
 // The start page and Settings mark the URL they go to (markOwn, takeMark: this tab's sessionStorage,
-// once): the visitor picked it there, so it counts as accepted. A link can't set the mark.
-import { splitWispUrl } from './net.js';
+// once), as the console's own buttons do (Resume, Import, Reset disk): the visitor picked it there, so
+// it counts as accepted. A link can't set the mark.
+import { keepWispToken, splitWispUrl } from './net.js';
+import { keepTailscaleKey } from './tailnet.js';
 
 const STORE = 'wasm-vm-accepted';
 const MARK = 'wasm-vm-own-url';
+const ANSWERED = 'wasm-vm-answered';
+const LINK_SECRETS = 'wasm-vm-link-secrets'; // (secrets.js)
 // The accepted ids kept, the last ones.
 const MAX_IDS = 300;
 const MAX_SHOWN = 300;
@@ -84,17 +92,23 @@ function onPage(server, page) {
 //   accepted       the ids accepted before (a Set: accepted())
 //   used           what the visitor's own settings have (settings.js usedBefore): { servers, share }
 //   token          (url) => whether this browser has a token for that Wisp server
+//   secrets        the link's own (linkSecrets): { wisp, tailscale }
+//   machine        the name of the visitor's machine it is about, by default its image's
+//   again          the visitor loads the page again that they said yes to (wasAnswered)
 // Returns
-//   ids      what needs an answer: [] for a URL that starts at once
+//   ids, once    what needs an answer, `once` each time (names): both [] for a URL that starts at once
 //   foreign  whether the machine is somebody else's (its default shared folder isn't the visitor's)
 //   place    what names the machine's own shared folder: its image's URLs, so it stays the same when
 //            the image gets a new version
 //   runs, network, folder   what the dialog says (texts)
+//   data     what happens to the visitor's own machine (texts)
+//   start    what the button that says yes says
 //   files    whether the link gives it the visitor's files ("Start without my files" is a choice)
 //   remembered  what Start remembers: the origins and repositories
 //   opaque   whether a program is in the link itself (data:): it has no origin to trust, so what is
 //            accepted with it isn't remembered
-export function linkQuestion({ search, hash, page = location, accepted = new Set(), used = {}, token = () => false }) {
+export function linkQuestion({ search, hash, page = location, accepted = new Set(), used = {}, token = () => false,
+  secrets = {}, machine = null, again = false }) {
   const url = (name) => (search.get(name) ? new URL(search.get(name), page.href) : null);
   const asks = [];
   const runs = [];
@@ -155,10 +169,12 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   if (wisp && !known(wisp)) ask('net', owner, `wisp ${wisp}`, files);
   if (proxy && !known(proxy)) ask('net', owner, `proxy ${proxy}`, files);
   if (kind === 'tailscale' && (foreign || control)) ask('net', owner, `tailscale ${control}`, files);
+  const key = kind === 'tailscale' && (secrets.tailscale || hash.has('authkey'));
   const through = proxy ? `, through the CORS proxy ${shown(proxy)}` : '';
-  const network = kind === 'wisp' ? `everything, through the Wisp server ${shown(wisp)}${token(wisp) ? ', with the token this browser has for it' : ''}` :
+  const network = kind === 'wisp' ? `everything, through the Wisp server ${shown(wisp)}${secrets.wisp?.url === wisp ? ', with the token in the link' :
+      token(wisp) ? ', with the token this browser has for it' : ''}` :
     kind === 'fetch' ? `the web (HTTP and HTTPS)${through}` :
-    kind === 'tailscale' ? `your Tailscale network${control ? `, of the control server ${shown(control)}` : ''}` :
+    kind === 'tailscale' ? `${key ? 'the Tailscale network that the key in the link is for' : 'your Tailscale network'}${control ? `, of the control server ${shown(control)}` : ''}` :
     `none${through && oci ? ` (the container image is pulled${through.slice(1)})` : ''}`;
 
   if (files && (foreign || files !== 'opfs:share') && !(!foreign && used.share === files)) ask('share', owner, files);
@@ -168,11 +184,41 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
     pick ? 'a folder on this device you pick: it can read, change and delete your files there' :
     `your folder "${shown(dir)}" in this browser's storage: it can read, change and delete your files there`;
 
+  // The visitor's machine: check mode keeps its disk writes in memory, so a resume or a restore drops none.
+  const mine = machine ?? `the machine of ${shown(oci ?? search.get('image') ?? search.get('kernel') ?? search.get('bare') ?? 'image/')}`;
+  const overlay = search.has('overlay') ? search.get('overlay') !== '0' : search.get('check') !== '1';
+  const once = [];
+  const data = [];
+  if (hash.has('reset')) {
+    once.push('reset');
+    data.push(`everything ${mine} wrote to its disk in this browser and all its snapshots are deleted`);
+  }
+  if (from.import) {
+    once.push('import');
+    data.push(`${mine} goes on from the snapshot ${shown(from.import.href)}, with the disk as it was there: what it wrote to its disk until now is lost`);
+  }
+  if (search.get('restore') && overlay) {
+    once.push('restore');
+    data.push(`the disk of ${mine} goes back to its ${snapshotName(search.get('restore'))}: what it wrote to it after that is lost`);
+  } else if (search.get('resume') && !from.import && overlay && !again) {
+    once.push('resume');
+    data.push(`${mine} goes back to its ${snapshotName(search.get('resume'))}: what it wrote to its disk after that is lost`);
+  }
+  if (key) once.push('key');
+
   const json = image && !/\.json$/.test(image.href) ? `${image.href.replace(/\/?$/, '/')}vm.json` : image?.href;
   const place = [json ?? (from.kernel || from.bare ? null : new URL('image/vm.json', page.href).href), from.kernel?.href, from.initrd?.href, from.bare?.href,
     repository ? `oci ${repository}` : null].filter((p) => p).join('\n');
-  if (runs.length === 0) runs.push('this site\'s own machine');
-  return { ids: asks.filter((a) => opaque || !accepted.has(a)), opaque, foreign, place, runs, network, folder, files: files !== '', remembered };
+  if (runs.length === 0) runs.push(machine ?? 'this site\'s own machine');
+  const ids = asks.filter((a) => opaque || !accepted.has(a));
+  return { ids, once, opaque, foreign, place, runs, network, folder, data, start: hash.has('reset') ? 'Delete and start' : 'Start',
+    files: files !== '' && (ids.length > 0 || !!key), remembered: ids.length > 0 ? remembered : [] };
+}
+
+// ?resume='s or ?restore='s snapshot, for a person: its id starts with when it was taken (snapshot.js newId).
+function snapshotName(id) {
+  const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-[0-9a-f]+$/.exec(id);
+  return id === '1' ? 'latest snapshot' : m ? `snapshot of ${new Date(Date.UTC(m[1], m[2] - 1, ...m.slice(3))).toLocaleString()}` : `snapshot ${shown(id)}`;
 }
 
 // The ids accepted in this browser.
@@ -192,6 +238,81 @@ export function accept({ ids, opaque }, local = globalThis.localStorage) {
     local.setItem(STORE, JSON.stringify([...new Set([...accepted(local), ...ids])].slice(-MAX_IDS)));
   } catch {
     // (storage off: asked again the next time)
+  }
+}
+
+// The accepted ids for a person to take back: [{ text, ids }], one for each origin or repository, with
+// what it was given, and one for each server, folder and command of the site's own machines.
+export function acceptedList(local = globalThis.localStorage) {
+  const all = [...accepted(local)].flatMap((id) => {
+    try {
+      const [kind, owner, value = ''] = JSON.parse(id);
+      return [{ id, kind, owner: String(owner), value: String(value) }];
+    } catch {
+      return [];
+    }
+  });
+  const text = ({ kind, value }) => (kind === 'share' ? (value === 'pick' ? 'a folder on this device' : `the folder "${shown(value.replace(/^opfs:/, ''))}"`) :
+    kind === 'text' ? `the command ${shown(value)}` :
+    value.replace(/^wisp /, 'the Wisp server ').replace(/^proxy /, 'the CORS proxy ').replace(/^tailscale ?/, 'Tailscale ').trim());
+  const row = (name, items) => ({ text: [name, [...new Set(items.filter((i) => i.kind !== 'run').map(text))].join(', ')].filter((t) => t).join(', with '), ids: items.map((i) => i.id) });
+  // (An owner is several origins if the image's and its kernel's differ: with any of them.)
+  const origins = [...new Set(all.filter((i) => i.kind === 'run').map((i) => i.owner))];
+  const rows = origins.map((o) => row(o.replace(/^oci /, ''), all.filter((i) => ` ${i.owner} `.includes(` ${o} `))));
+  const own = new Map();
+  for (const i of all.filter((i) => i.kind !== 'run' && i.owner === '')) own.set(text(i), [...(own.get(text(i)) ?? []), i]);
+  return [...rows, ...[...own.values()].map((items) => row('', items))];
+}
+
+// Takes back accepted `ids`: a link that needs them asks again.
+export function forget(ids, local = globalThis.localStorage) {
+  try {
+    local.setItem(STORE, JSON.stringify([...accepted(local)].filter((i) => !ids.includes(i))));
+  } catch {
+    // (storage off: nothing is kept)
+  }
+}
+
+// The secrets of the link that opened the page at `url` (secrets.js took them out of it):
+// { wisp: { url, token }, tailscale: { key, controlURL } }, either missing; {} for none. They're the
+// link's until the visitor said yes to it.
+export function linkSecrets(url, session = globalThis.sessionStorage) {
+  try {
+    const s = JSON.parse(session.getItem(LINK_SECRETS));
+    return s?.href === url ? s : {};
+  } catch {
+    return {};
+  }
+}
+
+// Puts a link's secrets, once it's accepted, where the network reads them (null: drops them).
+export function keepLinkSecrets(secrets, session = globalThis.sessionStorage) {
+  try {
+    if (secrets?.wisp) keepWispToken(secrets.wisp.url, secrets.wisp.token, session);
+    if (secrets?.tailscale) keepTailscaleKey(secrets.tailscale.controlURL, secrets.tailscale.key, session);
+    session.removeItem(LINK_SECRETS);
+  } catch {
+    // (storage off: they're in the URL still)
+  }
+}
+
+// The page resumes the snapshot its URL `url` names, with the visitor's yes: loading it again in this
+// tab isn't asked about again. (A link to the same URL is: wasAnswered is for a reload only.)
+export function keepAnswer(url, session = globalThis.sessionStorage) {
+  try {
+    session.setItem(ANSWERED, url);
+  } catch {
+    // (storage off: asked again)
+  }
+}
+
+export function wasAnswered(url, { session = globalThis.sessionStorage, type = performance.getEntriesByType('navigation')[0]?.type } = {}) {
+  try {
+    // (Any other visit ends the answer: the page itself may load a link's page again, for an update.)
+    if (type !== 'reload') session.removeItem(ANSWERED);
+    return session.getItem(ANSWERED) === url;
+  } catch {
+    return false;
   }
 }
 

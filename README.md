@@ -198,8 +198,8 @@ console's settings. No secret is ever in a URL: a Wisp token stays in the browse
 tab's sessionStorage, and with the remembered settings), for its server only, and goes to the
 server only in the WebSocket's handshake; a Tailscale auth key stays in the tab (sessionStorage),
 for its coordination server only.
-An old link's `&token=` or `&authkey=` still works: the console moves it into the tab's storage
-and out of the address bar at once.
+An old link's `&token=` or `&authkey=` still works: the console takes it out of the address bar at
+once, and uses it once you have accepted the link, if it asks (below; for an `&authkey=` it does).
 
 A link can ask for a machine that isn't the site's: the console then says what it runs, from where,
 with which network and shared folder, before it fetches anything of it, and starts it only on
@@ -208,8 +208,12 @@ kernel, snapshot (`?import=`) or input log of another origin, an OCI image, a co
 command in the link (`?append=`, `?extra=`, `&cmd=`, `&entrypoint=`), a Wisp server, CORS proxy or
 Tailscale control server you haven't used, and a shared folder other than the default one. Each is
 asked about once: the browser remembers the origins (for an OCI image, the repository) and what
-they were given. The site's own images start at once, and so does what you pick on the start page or
-in Settings.
+they were given; Settings lists them ("Accepted from links"), to remove. The site's own images start
+at once, and so does what you pick on the start page or in Settings. The same dialog asks, every
+time, before a link touches your own machine: `#reset` (it deletes the machine's disk writes and
+snapshots), `?import=`, `?resume=` and `?restore=` (the disk goes back to the snapshot). The page's
+own buttons don't ask again, nor does loading a resumed page again. (A test that opens such a URL
+sets `window.vmLinkAllowed = true` with a script before the page loads: nothing in a URL can.)
 
 The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
 header has the machine's power state (starting, running, stopping, rebooting, off) and its power
@@ -1345,8 +1349,8 @@ Disk writes go to an overlay in the browser's origin private file system (OPFS),
 VM. The default VM's are keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt
 image starts with a fresh one. Reads look in the overlay first, then in the chunks. The overlay is
 made durable when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` in the
-URL (or the "Reset disk" button) discards the VM's overlays and snapshots before it starts.
-`?overlay=0` keeps the writes in memory only. If another tab already has the disk, this one keeps
+URL (or the "Reset disk" button) discards the VM's overlays and snapshots before it starts; in a
+link it asks first. `?overlay=0` keeps the writes in memory only. If another tab already has the disk, this one keeps
 its writes in memory and says so in the status line, and with a "writes not saved" badge in the bar
 that stays (`?overlay=0` too). Overlays and snapshots live under `wasm-vm/` in the origin's OPFS
 (in `disks/` and `snapshots/` for the default VMs of the page's own images, else in `vms/<id>/`).
@@ -1657,7 +1661,8 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
 - `?background=run`: the vCPUs keep running while the page is hidden (by default they pause, above)
 - `?import=<url>`: import the snapshot export file at `<url>` and resume it (above)
 - `?fresh=1`: boot, instead of resuming the image's prebuilt boot snapshot (above)
-- `#reset`: discard the VM's disk overlays and snapshots before starting
+- `#reset`: discard the VM's disk overlays and snapshots before starting (a link with
+  it asks first, as with `?resume=`, `?restore=` and `?import=`)
 - `?threshold=<n>`: interpreted runs before a block is compiled (default 1024 for a kernel, 512 for a
   `?bare=` program)
 

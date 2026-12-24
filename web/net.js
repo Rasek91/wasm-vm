@@ -11,8 +11,8 @@
 //   browser's localStorage), for this server's URL only (wispToken). It goes to the server as the
 //   WebSocket subprotocol `wisp-token.<token>` next to `wisp-v2` (what a browser can send on a
 //   WebSocket), and as `Authorization: Bearer` on diagnoseWisp's GET; never in a query.
-//   An old link's &token= (or a ?token= in the Wisp URL) is moved there by secrets.js before
-//   anything reads the URL, and the address bar loses it at once.
+//   An old link's &token= (or a ?token= in the Wisp URL) leaves the address bar at once (secrets.js),
+//   and goes there once the link is accepted (trust.js).
 // - dns: where the guest's DNS requests (to 10.0.2.3) go, default 1.1.1.1:53.
 // Or #net=fetch: no server, HTTP(S) through the page's fetch() (fetchnet.js). Or #net=tailscale:
 // the page joins a tailnet, and the guest's traffic goes to its peers and through its exit node
@@ -52,7 +52,7 @@ export function shownUrl(url) {
   return url.replace(/([?&]token=)[^&#]*/gi, '$1...');
 }
 
-// Where the start page, Settings and secrets.js keep the Wisp token for the console (this tab
+// Where the start page, Settings and an accepted old link (trust.js keepLinkSecrets) keep the Wisp token for the console (this tab
 // only): { url, token }. settings.js's remembered settings keep { url, token } too (localStorage).
 export const WISP_SESSION = 'wasm-vm-wisp-token';
 const WISP_STORE = 'wasm-vm-settings';

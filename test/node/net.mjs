@@ -7,12 +7,14 @@
 // Part of `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { logEntries } from '../../web/log.js';
 import { AUTHKEY_SESSION, controlUrlOf, keepTailscaleKey, tailscaleKey } from '../../web/tailnet.js';
 import { diagnoseWisp, keepWispToken, netOptions, NetHost, shownUrl, splitWispUrl, WISP_SESSION, WispSocket, wispToken } from '../../web/net.js';
 import '../../web/secrets.js';
 import { keepSecrets, settingsOf, settingsUrl } from '../../web/settings.js';
 import { Inbound } from '../../web/inbound.js';
+import { keepLinkSecrets, linkSecrets } from '../../web/trust.js';
 
 // A Storage for sessionStorage and localStorage.
 class MemoryStorage {
@@ -32,6 +34,24 @@ class MemoryStorage {
     this.map.delete(k);
   }
 }
+
+// What console.html's secrets.js does on a page at `url`: the page's URL after it, or the URL left as
+// it was if the tab can't keep them.
+function load(url, session, type = 'navigate') {
+  const names = ['location', 'history', 'sessionStorage', 'performance'];
+  const before = names.map((n) => Object.getOwnPropertyDescriptor(globalThis, n));
+  const page = new URL(url);
+  const values = { location: page, history: { replaceState: (_, __, to) => (page.href = new URL(to, page).href) }, sessionStorage: session,
+    performance: { getEntriesByType: () => [{ type }] } };
+  for (const n of names) Object.defineProperty(globalThis, n, { configurable: true, writable: true, value: values[n] });
+  try {
+    new Function(SECRETS)();
+    return page.href;
+  } finally {
+    names.forEach((n, i) => (before[i] ? Object.defineProperty(globalThis, n, before[i]) : delete globalThis[n]));
+  }
+}
+const SECRETS = readFileSync(new URL('../../web/secrets.js', import.meta.url), 'utf8');
 
 // A Wisp DATA packet for stream `id`.
 function data(id, payload) {
@@ -272,6 +292,39 @@ Object.assign(tests, {
 });
 
 Object.assign(tests, {
+  async 'a link\'s secrets are the link\'s until it is accepted, and only for its URL'() {
+    const session = new MemoryStorage();
+    keepWispToken('wss://mine/', 'mytoken', session);
+    keepTailscaleKey('', 'mykey', session);
+    const mine = () => [wispToken('wss://mine/', { session }), tailscaleKey('', session)];
+    const link = 'https://page.example/console.html?image=x/#wisp=wss://mine/&token=planted&authkey=planted key';
+    const at = load(link, session);
+    assert.equal(at, 'https://page.example/console.html?image=x/#wisp=wss://mine/');
+    assert.deepEqual(mine(), ['mytoken', 'mykey']);
+    assert.deepEqual(linkSecrets(`${at}&share=pick`, session), {});
+    const { href, ...secrets } = linkSecrets(at, session);
+    assert.deepEqual([href, secrets], [at, { wisp: { url: 'wss://mine/', token: 'planted' }, tailscale: { key: 'planted key', controlURL: '' } }]);
+    // Loaded again (the service worker's reload): still there. Another visit to that URL: gone.
+    load(at, session, 'reload');
+    assert.equal(linkSecrets(at, session).wisp.token, 'planted');
+    load(at, session);
+    assert.deepEqual(linkSecrets(at, session), {});
+    assert.deepEqual(mine(), ['mytoken', 'mykey']);
+    // Accepted: where the network reads them.
+    load(link, session);
+    keepLinkSecrets(linkSecrets(at, session), session);
+    assert.deepEqual(mine(), ['planted', 'planted key']);
+    assert.deepEqual(linkSecrets(at, session), {});
+    // Dropped, as for the start page's own secrets.
+    load(link, session);
+    keepLinkSecrets(null, session);
+    assert.deepEqual(linkSecrets(at, session), {});
+    const full = { getItem: () => null, setItem: () => {
+      throw new Error('QuotaExceededError');
+    }, removeItem: () => {} };
+    assert.equal(load(link, full), new URL(link).href);
+  },
+
   async 'the secrets out of URLs: a Wisp URL\'s ?token=, an old link\'s &token= and &authkey=, the token kept per server'() {
     assert.deepEqual(splitWispUrl('wss://h/w/'), { url: 'wss://h/w/', token: null });
     assert.deepEqual(splitWispUrl('wss://h/w/?token=a%2Bb'), { url: 'wss://h/w/', token: 'a+b' });
@@ -279,27 +332,22 @@ Object.assign(tests, {
     assert.deepEqual(splitWispUrl('wss://h/?tokens=1'), { url: 'wss://h/?tokens=1', token: null });
     const session = new MemoryStorage();
     const local = new MemoryStorage();
-    // An old link (secrets.js): the token into the tab, for that server; the rest of the fragment as it was.
+    // An old link (secrets.js): the token, for that server; the rest of the fragment as it was.
     const take = globalThis.vmTakeSecrets;
-    assert.equal(take('#wisp=ws://127.0.0.1:8081/&token=secret0123456789ab&dns=9.9.9.9&share=opfs:x', session),
-      'wisp=ws://127.0.0.1:8081/&dns=9.9.9.9&share=opfs:x');
-    assert.deepEqual(JSON.parse(session.getItem(WISP_SESSION)), { url: 'ws://127.0.0.1:8081/', token: 'secret0123456789ab' });
-    assert.equal(take('#wisp=ws%3A%2F%2Fh%2F%3Ftoken%3Dsecret0123456789ab&display=1', session), 'wisp=ws://h/&display=1');
-    assert.deepEqual(JSON.parse(session.getItem(WISP_SESSION)), { url: 'ws://h/', token: 'secret0123456789ab' });
-    assert.equal(take('#wisp=ws%3A%2F%2Fh%2F%3Fa%3D1%26token%3Dsecret0123456789ab', session), 'wisp=ws://h/?a%3D1');
-    assert.equal(take('#wisp=ws://h/&dns=9.9.9.9', session), null);
-    assert.equal(take('', session), null);
-    assert.equal(take('#display=1&token=x', session), 'display=1');
-    // And a Tailscale auth key (where tailnet.js reads it).
-    assert.equal(take('#net=tailscale&authkey=tskey-auth-k0123-abcdef&hostname=n', session), 'net=tailscale&hostname=n');
-    assert.deepEqual(JSON.parse(session.getItem(AUTHKEY_SESSION)), { key: 'tskey-auth-k0123-abcdef', controlURL: '' });
-    assert.equal(take('#net=tailscale&controlurl=https%3A%2F%2Fhs.example&authkey=hskey', session), 'net=tailscale&controlurl=https%3A%2F%2Fhs.example');
-    assert.deepEqual(JSON.parse(session.getItem(AUTHKEY_SESSION)), { key: 'hskey', controlURL: 'https://hs.example' });
-    // A tab that can't keep them: the URL keeps them.
-    const full = { getItem: () => null, setItem: () => {
-      throw new Error('QuotaExceededError');
-    }, removeItem: () => {} };
-    assert.equal(take('#wisp=ws://h/&token=secret0123456789ab', full), null);
+    assert.deepEqual(take('#wisp=ws://127.0.0.1:8081/&token=secret0123456789ab&dns=9.9.9.9&share=opfs:x'),
+      { rest: 'wisp=ws://127.0.0.1:8081/&dns=9.9.9.9&share=opfs:x', wisp: { url: 'ws://127.0.0.1:8081/', token: 'secret0123456789ab' } });
+    assert.deepEqual(take('#wisp=ws%3A%2F%2Fh%2F%3Ftoken%3Dsecret0123456789ab&display=1'),
+      { rest: 'wisp=ws://h/&display=1', wisp: { url: 'ws://h/', token: 'secret0123456789ab' } });
+    assert.equal(take('#wisp=ws%3A%2F%2Fh%2F%3Fa%3D1%26token%3Dsecret0123456789ab').rest, 'wisp=ws://h/?a%3D1');
+    assert.equal(take('#wisp=ws://h/&dns=9.9.9.9'), null);
+    assert.equal(take(''), null);
+    assert.deepEqual(take('#display=1&token=x'), { rest: 'display=1' });
+    // And a Tailscale auth key.
+    assert.deepEqual(take('#net=tailscale&authkey=tskey-auth-k0123-abcdef&hostname=n'),
+      { rest: 'net=tailscale&hostname=n', tailscale: { key: 'tskey-auth-k0123-abcdef', controlURL: '' } });
+    assert.deepEqual(take('#net=tailscale&controlurl=https%3A%2F%2Fhs.example&authkey=hskey'),
+      { rest: 'net=tailscale&controlurl=https%3A%2F%2Fhs.example', tailscale: { key: 'hskey', controlURL: 'https://hs.example' } });
+    // (A tab that can't keep them: the URL keeps them.)
     assert.equal(netOptions('#wisp=ws://h/&token=secret0123456789ab').token, 'secret0123456789ab');
     // The token kept: this tab's for its server, else the remembered one for its server, else none.
     keepWispToken('ws://a/', 'tabtoken0123456789', session);

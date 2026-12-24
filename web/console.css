@@ -189,6 +189,7 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #link dl { display: grid; grid-template-columns: 7.5em 1fr; gap: 8px; margin: 0 0 10px; }
 #link dt { color: var(--muted); }
 #link dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+#link .link-data { color: var(--err); }
 #link .note { color: var(--muted); font-size: 13px; }
 #link .row { margin-top: 12px; }
 /* The settings and the clipboard dialogs */
@@ -198,6 +199,10 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #settings textarea { height: 4.5em; }
 #settings-image-url { grid-column: 2; }
 #settings .row { margin-top: 12px; }
+#settings-accepted { margin: 8px 0; color: var(--muted); font-size: 13px; }
+#settings-accepted ul { max-height: 12em; margin: 0; padding: 0; overflow: auto; list-style: none; }
+#settings-accepted li { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; }
+#settings-accepted li span { min-width: 0; overflow-wrap: anywhere; }
 #settings-problem { color: var(--err); }
 #settings-note, #settings-running { color: var(--muted); font-size: 13px; }
 .restart-note { margin: 0 0 10px; padding: 8px 10px; font-size: 13px; color: var(--muted); background: var(--accent-soft); border-radius: var(--radius-sm); }

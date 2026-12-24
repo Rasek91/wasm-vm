@@ -3,7 +3,7 @@
 // of `zig build test`:
 //   node test/node/trust.mjs
 import assert from 'node:assert/strict';
-import { accept, accepted, linkQuestion, markOwn, ociRepository, ownerOf, shown, takeMark } from '../../web/trust.js';
+import { accept, accepted, acceptedList, forget, keepAnswer, linkQuestion, markOwn, ociRepository, ownerOf, shown, takeMark, wasAnswered } from '../../web/trust.js';
 
 const PAGE = new URL('https://site.example/wasm-vm/console.html');
 const EVIL = 'https://evil.example/img/';
@@ -25,9 +25,10 @@ const tests = {
   'the site\'s own machines start at once'() {
     for (const url of ['', '?image=image/', '?image=/image/', '?image=desktop/#desktop=xfce', '?image=https://site.example/other/vm.json&mem=64&smp=2&fresh=1',
       '?image=desktop/#display=1&gpu=virgl', '#net=fetch', '#net=tailscale&exitnode=auto', '#share=opfs', '#share=opfs:share', '#share=off', '#share=own',
-      '?kernel=/vmlinuz&initrd=/initrd', '?bare=/hello.elf', '?resume=1', '?check=1&replay=opfs:log-1', '?import=/a.snapshot', '#wisp=wss://site.example/wisp/',
+      '?kernel=/vmlinuz&initrd=/initrd', '?bare=/hello.elf', '?check=1&replay=opfs:log-1', '?check=1&resume=1', '#wisp=wss://site.example/wisp/',
       '#oci=https://site.example/wasm-vm/registry/alpine:3.24']) {
       assert.deepEqual(asks(url), [], url);
+      assert.deepEqual(link(url).once, [], url);
       assert.equal(link(url).foreign, false, url);
     }
     // (cmd= is nothing without oci=.)
@@ -160,6 +161,105 @@ const tests = {
     assert.equal(shown('a\u202eb\nc\u200b'), 'a\ufffdb\ufffdc\ufffd');
     assert.ok(shown('x'.repeat(5000)).length < 400);
     assert.equal(link('?bare=data:,evil').runs[0], 'the program in the link itself');
+  },
+
+  'what a link does to the visitor\'s machine is asked about every time'() {
+    const once = (url, options) => link(url, options).once;
+    assert.deepEqual(once('#reset'), ['reset']);
+    assert.deepEqual(once('?image=desktop/#display=1&reset='), ['reset']);
+    assert.deepEqual(once('?check=1#reset'), ['reset']);
+    assert.deepEqual(once('?import=/a.snapshot'), ['import']);
+    assert.deepEqual(once('?import=/a.snapshot&resume=1#reset'), ['reset', 'import']);
+    assert.deepEqual(once('?resume=1'), ['resume']);
+    assert.deepEqual(once('?resume=20261224-101112-abcdef'), ['resume']);
+    assert.deepEqual(once('?resume='), []);
+    // (The disk alone: it goes before a ?resume=.)
+    assert.deepEqual(once('?restore=20261224-101112-abcdef&resume=1'), ['restore']);
+    assert.deepEqual(once('?restore=20261224-101112-abcdef', { again: true }), ['restore']);
+    assert.deepEqual(once('?restore=20261224-101112-abcdef&overlay=0'), []);
+    // (The disk's writes in memory: a resume drops none.)
+    assert.deepEqual(once('?resume=1&overlay=0'), []);
+    assert.deepEqual(once('?check=1&overlay=1&resume=1'), ['resume']);
+    // Loaded again after the yes: a resume only.
+    assert.deepEqual(once('?resume=1', { again: true }), []);
+    assert.deepEqual(once('?resume=1#reset', { again: true }), ['reset']);
+    // An accepted origin doesn't change that; nothing of it is remembered.
+    const local = storage();
+    accept(link(`?image=${EVIL}&import=${EVIL}a#reset`), local);
+    const again = link(`?image=${EVIL}&import=${EVIL}a#reset`, { accepted: accepted(local) });
+    assert.deepEqual([again.ids, again.once, again.remembered], [[], ['reset', 'import'], []]);
+    accept(link('#reset'), local);
+    assert.equal(accepted(local).size, 1);
+  },
+
+  'the dialog names the machine and what it loses'() {
+    const q = link('?image=desktop/#reset');
+    assert.deepEqual(q.data, ['everything the machine of desktop/ wrote to its disk in this browser and all its snapshots are deleted']);
+    assert.deepEqual([q.start, q.files], ['Delete and start', false]);
+    assert.match(link('#reset').data[0], /the machine of image\/ wrote/);
+    assert.match(link('#oci=ghcr.io/a/b&reset').data[0], /the machine of ghcr\.io\/a\/b wrote/);
+    // A machine with a name of its own (?vm=).
+    const named = link('?image=desktop/&resume=1#reset', { machine: 'your machine "work"' });
+    assert.match(named.data[0], /everything your machine "work" wrote/);
+    assert.match(named.data[1], /^your machine "work" goes back to its latest snapshot: /);
+    assert.deepEqual(named.runs, ['your machine "work"']);
+    const resumed = link('?resume=20261224-101112-abcdef');
+    assert.equal(resumed.data[0], `the machine of image/ goes back to its snapshot of ${new Date('2026-12-24T10:11:12Z').toLocaleString()}: what it wrote to its disk after that is lost`);
+    assert.equal(resumed.start, 'Start');
+    assert.match(link('?restore=20261224-101112-abcdef').data[0], /^the disk of the machine of image\/ goes back to its snapshot of /);
+    assert.match(link('?resume=x%0Ay').data[0], /its snapshot x\ufffdy: /);
+    assert.match(link('?import=/a.snapshot').data[0], /the snapshot https:\/\/site\.example\/a\.snapshot/);
+    assert.deepEqual(link('?image=desktop/').data, []);
+  },
+
+  'a link\'s own secrets'() {
+    const key = { tailscale: { key: 'k', controlURL: '' } };
+    const q = link('#net=tailscale', { secrets: key });
+    assert.deepEqual([q.ids, q.once, q.files], [[], ['key'], true]);
+    assert.match(q.network, /the key in the link/);
+    assert.deepEqual(link('#net=tailscale&authkey=k').once, ['key']); // (the tab can't keep it)
+    assert.deepEqual(link('#net=fetch', { secrets: key }).once, []);
+    const wisp = { wisp: { url: 'wss://net.example/', token: 't' } };
+    assert.match(link('#wisp=wss://net.example/', { secrets: wisp, token: () => true }).network, /the token in the link/);
+    assert.match(link('#wisp=wss://net2.example/', { secrets: wisp, token: () => true }).network, /the token this browser has/);
+  },
+
+  'a snapshot said yes to: not asked about when the page is loaded again'() {
+    const session = storage();
+    const url = 'https://site.example/console.html?resume=1';
+    keepAnswer(url, session);
+    assert.equal(wasAnswered(url, { session, type: 'reload' }), true);
+    assert.equal(wasAnswered(`${url}#x`, { session, type: 'reload' }), false);
+    // A link to the same URL is asked about, also after the page loads itself again (an update).
+    for (const type of ['navigate', 'back_forward']) {
+      keepAnswer(url, session);
+      assert.equal(wasAnswered(url, { session, type }), false);
+      assert.equal(wasAnswered(url, { session, type: 'reload' }), false);
+    }
+  },
+
+  'what was accepted, to take back'() {
+    const local = storage();
+    const urls = [`?image=${EVIL}#wisp=wss://net.example/&share=pick`, '#oci=ghcr.io/a/b', '#wisp=wss://net.example/', '#wisp=wss://net.example/&share=opfs:work',
+      '?append=quiet#net=fetch&proxy=http://p.example/', `?image=${EVIL}&kernel=https://other.example/k#share=opfs:both`];
+    for (const url of urls) accept(link(url), local);
+    const list = () => acceptedList(local).map((r) => r.text);
+    assert.deepEqual(list(), ['https://evil.example, with the Wisp server wss://net.example/, a folder on this device, the folder "both"', 'ghcr.io/a/b',
+      'https://other.example, with the folder "both"', 'the Wisp server wss://net.example/', 'the folder "work"', 'the command append=quiet', 'the CORS proxy http://p.example/']);
+    const left = (url) => asks(url, { accepted: accepted(local) });
+    for (const url of urls) assert.deepEqual(left(url), [], url);
+    const drop = (text) => forget(acceptedList(local).find((r) => r.text.startsWith(text)).ids, local);
+    drop('https://evil.example');
+    assert.deepEqual(left(urls[0]), ['run', 'net wisp wss://net.example/', 'share pick']);
+    assert.deepEqual(left(urls[5]), ['run', 'share opfs:both']);
+    assert.deepEqual(left(urls[2]), []);
+    drop('the Wisp server');
+    assert.deepEqual(left(urls[2]), ['net wisp wss://net.example/']);
+    assert.deepEqual(left(urls[3]), ['net wisp wss://net.example/']);
+    while (acceptedList(local).length) forget(acceptedList(local)[0].ids, local);
+    assert.equal(accepted(local).size, 0);
+    // (Something else's: nothing to show, nothing thrown.)
+    assert.deepEqual(acceptedList(storage(new Map([['wasm-vm-accepted', '["x", "[1]", "null", 5]']]))), []);
   },
 
   'a program in the link itself is asked about every time'() {
