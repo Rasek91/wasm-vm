@@ -52,6 +52,9 @@ const one = 1 << 32;
 const initial_rate = frequency * one / 100_000_000;
 const min_rate = frequency * one / 10_000_000_000;
 const max_rate = frequency * one / 1_000_000;
+/// A timer or an alarm at this counter value (1169 years) or later never fires. Check mode's counter
+/// skips ahead to the next one (`syncVirtual`), so it stays far from its end.
+pub const never = 1 << 61;
 /// A slice must run this many instructions to measure the rate.
 const min_measure_insns = 10_000;
 
@@ -190,7 +193,7 @@ pub fn ticksToNext(s: *const State) ?u64 {
     var next: ?u64 = null;
     for ([_]Which{ .phys, .virt }) |w| {
         const i = @intFromEnum(w);
-        if (s.timer.ctl[i] & (ctl_enable | ctl_imask) != ctl_enable or fired(s, w, now)) continue;
+        if (s.timer.ctl[i] & (ctl_enable | ctl_imask) != ctl_enable or fired(s, w, now) or s.timer.cval[i] >= never) continue;
         const d = s.timer.cval[i] - now;
         next = if (next) |n| @min(n, d) else d;
     }
@@ -344,6 +347,34 @@ test "after the host held the worker up, the counter doesn't stay ahead of its c
     sync(&s, now);
     // Within 1000 ticks (16 us); it would stay 1_000_000 ahead otherwise.
     try std.testing.expect(count(&s) <= now + 1000);
+}
+
+test "a timer near the counter's end never fires, and the virtual counter doesn't skip there" {
+    for ([_]u64{ std.math.maxInt(u64), std.math.maxInt(u64) - 15, std.math.maxInt(u64) - 4095, never }) |cval| {
+        var s: State = .{};
+        s.insns = 1_000_000;
+        write(&s, cntv_cval, cval);
+        write(&s, cntv_ctl, ctl_enable);
+        try std.testing.expectEqual(null, ticksToNext(&s));
+        try std.testing.expectEqual(std.math.maxInt(u64), deadline(&s));
+        markIdle(&s);
+        syncVirtual(&s, null);
+        try std.testing.expectEqual(625_000, count(&s));
+        try std.testing.expect(!level(&s, .virt));
+        try std.testing.expectEqual(cval, read(&s, cntv_cval));
+        // One before that is reached, and the counter goes on from there.
+        write(&s, cntp_cval, never - 1);
+        write(&s, cntp_ctl, ctl_enable);
+        markIdle(&s);
+        syncVirtual(&s, null);
+        try std.testing.expectEqual(never - 1, count(&s));
+        try std.testing.expect(level(&s, .phys));
+        s.insns += 1_000_000_000;
+        markIdle(&s);
+        syncVirtual(&s, null);
+        try std.testing.expect(count(&s) > never and valid(&s));
+        try std.testing.expectEqual(std.math.maxInt(u64), deadline(&s));
+    }
 }
 
 test "the virtual counter follows the instructions and skips WFI to the next timer" {

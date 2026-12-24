@@ -921,6 +921,41 @@ test "the fid table: many fids, collisions, a full name tree" {
     try std.testing.expectEqual(1, t.server.nodeCount());
 }
 
+test "a walk to a path that gets too long leaves no nodes behind" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    const part = "d" ** 255;
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(gpa);
+    for (0..31) |i| {
+        if (i > 0) try path.append(gpa, '/');
+        try path.appendSlice(gpa, part);
+        try t.fake.add(path.items, .dir, "");
+    }
+    for ([_][]const u8{ "/" ++ "a" ** 100, "/" ++ "b" ** 200 }) |name| {
+        try path.appendSlice(gpa, name);
+        try t.fake.add(path.items, .dir, "");
+    }
+    try std.testing.expect(path.items.len > p9.max_path);
+    try t.mount(64 << 10);
+    const c = &t.client;
+    const parts: [16][]const u8 = @splat(part);
+    _ = try c.walk(0, 1, &parts);
+    _ = try c.walk(1, 1, parts[0..15]);
+    const nodes = t.server.nodeCount();
+    try std.testing.expectEqual(32, nodes);
+    // The first name is still short enough, the second isn't.
+    try c.fails(E.nametoolong, T.walk, .{ @as(u32, 1), @as(u32, 2), @as([]const []const u8, &.{ "a" ** 100, "b" ** 200 }) });
+    try std.testing.expectEqual(nodes, t.server.nodeCount());
+    try std.testing.expectEqual(2, t.server.fidCount());
+    // The way there is still good, and clunked it goes too.
+    _ = try c.walk(1, 2, &.{"a" ** 100});
+    _ = try c.ok(T.clunk, .{@as(u32, 1)});
+    _ = try c.ok(T.clunk, .{@as(u32, 2)});
+    try std.testing.expectEqual(1, t.server.nodeCount());
+}
+
 test "a snapshot of the server: the fids go on working after a load into a new server" {
     const gpa = std.testing.allocator;
     const snapshot = @import("../../vm/snapshot.zig");

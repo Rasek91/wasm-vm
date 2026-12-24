@@ -170,14 +170,9 @@ pub const Transport = struct {
         for (&t.regs.queues) |*q| {
             if (q.num != 0 and (q.num > t.backend.queue_max or !std.math.isPowerOfTwo(q.num))) return error.Corrupt;
             if (q.ready and q.num == 0) return error.Corrupt;
-            // The rings' addresses are the guest's own, in RAM or not, but the queue adds up from there.
-            for ([_]u64{ q.desc, q.driver, q.device }) |a| if (a > std.math.maxInt(u64) - max_ring) return error.Corrupt;
         }
         t.update();
     }
-
-    /// More bytes than any part of a queue has.
-    const max_ring = 1 << 20;
 
     pub fn driverOk(t: *const Transport) bool {
         return t.regs.status & status_driver_ok != 0 and t.regs.status & status_needs_reset == 0;

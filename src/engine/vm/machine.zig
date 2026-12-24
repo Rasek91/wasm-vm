@@ -780,7 +780,8 @@ pub const Machine = struct {
     fn rtcAlarm(m: *Machine) ?u64 {
         m.bus.lock.acquire();
         defer m.bus.lock.release();
-        return m.rtc.alarmCount(0);
+        const at = m.rtc.alarmCount(0) orelse return null;
+        return if (at < timer.never) at else null;
     }
 
     /// After an `idle` stop: the counter ticks until the vCPU has something to do without an
@@ -2097,6 +2098,23 @@ pub fn setUpSpin(t: *TestMachine, daif: u64, ticks: ?u64) void {
         t.state.timer.cval[@intFromEnum(timer.Which.virt)] = timer.count(&t.state) + d;
     }
     t.machine.updateTimers(t.vcpu());
+}
+
+test "check mode's counter doesn't skip to an RTC alarm near its end" {
+    const t = try TestMachine.create(std.testing.allocator, 1 << 16);
+    defer t.destroy(std.testing.allocator);
+    t.machine.virtual_time = true;
+    const d = t.machine.rtc.device(0);
+    // The alarm 5 seconds ahead: before `never` the counter goes there, past it it stays.
+    for ([_]u64{ timer.never - 6 * timer.frequency, timer.never - 4 * timer.frequency }, [_]bool{ true, false }) |start, skips| {
+        t.state.timer.base = start;
+        d.write(d.ctx, 0, 0x004, .b32, d.read(d.ctx, 0, 0x000, .b32) + 5);
+        try std.testing.expectEqual(skips, t.machine.idleTicks(t.vcpu()) != null);
+        timer.markIdle(&t.state);
+        t.machine.syncTime(t.vcpu(), 0);
+        const moved = timer.count(&t.state) - start;
+        try std.testing.expect(if (skips) moved > 4 * timer.frequency and moved <= 5 * timer.frequency else moved == 0);
+    }
 }
 
 test "b . with IRQs unmasked waits for the next interrupt like WFI; masked, or with nothing to wait for, it ends" {
