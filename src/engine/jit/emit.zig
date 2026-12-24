@@ -427,6 +427,10 @@ pub const Scratch = struct {
     /// The last op that reads a value (`ops.len`: the block's exit), and its value local.
     last: [ir.max_block_ops]u32,
     slot: [ir.max_block_ops]u32,
+    /// The accesses that `findRuns` joined: the bytes that op k checks for its whole run (0 if
+    /// it has none), and op k's offset in the run whose check it relies on (0 if it checks).
+    span: [ir.max_block_ops]u8,
+    delta: [ir.max_block_ops]u8,
     /// The offsets in the function body (from its locals' declarations on) of the `br_if`s that
     /// are mostly taken, the first `n_hints` of them: the module's branch hints
     /// (jit/module.zig), so V8 puts the code they skip out of the way of the code that runs.
@@ -854,24 +858,30 @@ const Fn = struct {
             }
         }
         f.analyzeFlags();
+        f.findRuns();
 
-        // A value's local is free again after its last reader.
+        // A value's local is free again after its last reader. The additions that nothing reads
+        // (the addresses of joined accesses) are left out: from the end, so chains of them are.
         const n: u32 = @intCast(b.ops.len);
         @memset(s.last[0..n], 0);
         @memset(s.slot[0..n], no_slot);
         var buf: [max_reads]ir.Ref = undefined;
-        for (b.ops, 0..) |op, i| {
-            for (f.reads(op, &buf)) |d| s.last[d] = @intCast(i);
-        }
         switch (b.exit) {
             .branch => |branch| s.last[s.origin[branch.cond]] = n,
             .indirect => |r| s.last[s.origin[r]] = n,
             .jump, .undefined, .system => {},
         }
+        k = n;
+        while (k > 0) {
+            k -= 1;
+            if (b.ops[k] == .add and s.last[k] == 0) continue;
+            for (f.reads(@intCast(k), &buf)) |d| s.last[d] = @max(s.last[d], @as(u32, @intCast(k)));
+        }
         f.known = @splat(null);
         for (b.ops, 0..) |op, i| {
+            if (op == .add and s.last[i] == 0) continue;
             f.emitOp(@intCast(i), op);
-            for (f.reads(op, &buf)) |d| f.release(d, @intCast(i));
+            for (f.reads(@intCast(i), &buf)) |d| f.release(d, @intCast(i));
         }
         f.emitExit();
         if (loops) f.close();
@@ -938,14 +948,16 @@ const Fn = struct {
     const no_slot = std.math.maxInt(u32);
     const max_reads = 4 * 7;
 
-    /// The values (as their `origin`) whose locals op `op` may read: its operands, and, for a
+    /// The values (as their `origin`) whose locals op `k` may read: its operands, and, for a
     /// flag op it reads, that op's operands (a condition or NZCV write may read them in its
-    /// place), and the operand of a NOT among those (`fusion` compares with it).
-    fn reads(f: *const Fn, op: ir.Op, buf: *[max_reads]ir.Ref) []const ir.Ref {
+    /// place), and the operand of a NOT among those (`fusion` compares with it). A joined access
+    /// doesn't read its address.
+    fn reads(f: *const Fn, k: ir.Ref, buf: *[max_reads]ir.Ref) []const ir.Ref {
         const s = f.scratch;
         var n: usize = 0;
         var ops: [4]ir.Ref = undefined;
-        for (operands(op, &ops)) |ref| {
+        const all = operands(f.block.ops[k], &ops);
+        for (if (s.delta[k] != 0) all[1..] else all) |ref| {
             const d = s.origin[ref];
             buf[n] = d;
             n += 1;
@@ -1023,6 +1035,80 @@ const Fn = struct {
             .indirect => |r| s.lazy[s.origin[r]] = false,
             .jump, .undefined, .system => {},
         }
+    }
+
+    /// Finds the accesses of one instruction to consecutive bytes (LDP, STP, LD1 and ST1 of
+    /// several registers, DC ZVA): the first checks all of the bytes (one TLB lookup), and the
+    /// others use its address, which stays in `l_off` between them. Joining the accesses of
+    /// several instructions would save more lookups, but makes Linux slower: each of them needs
+    /// its own way out then.
+    fn findRuns(f: *Fn) void {
+        const s = f.scratch;
+        const ops = f.block.ops;
+        @memset(s.span[0..ops.len], 0);
+        @memset(s.delta[0..ops.len], 0);
+        var first: usize = 0;
+        var run: ?Access = null;
+        for (ops, 0..) |op, k| {
+            const a = Access.of(op) orelse switch (op) {
+                .imm, .get, .set, .add => continue,
+                else => {
+                    run = null;
+                    continue;
+                },
+            };
+            if (run) |r| if (a.insn == r.insn and a.store == r.store and a.unpriv == r.unpriv and
+                r.bytes + a.bytes <= max_span and f.offsetFrom(r.addr, a.addr) == r.bytes)
+            {
+                s.delta[k] = r.bytes;
+                s.span[first] = r.bytes + a.bytes;
+                run.?.bytes += a.bytes;
+                continue;
+            };
+            first = k;
+            run = a;
+        }
+    }
+
+    /// The most bytes one check covers: DC ZVA's block, or LD1's four registers.
+    const max_span = 64;
+
+    /// A plain load or store.
+    const Access = struct {
+        addr: ir.Ref,
+        bytes: u8,
+        insn: u8,
+        store: bool,
+        unpriv: bool = false,
+
+        fn of(op: ir.Op) ?Access {
+            return switch (op) {
+                .load => |o| .{ .addr = o.addr, .bytes = o.size.bytes(), .insn = o.insn, .store = false, .unpriv = o.unpriv },
+                .store => |o| .{ .addr = o.addr, .bytes = o.size.bytes(), .insn = o.insn, .store = true, .unpriv = o.unpriv },
+                .vload => |o| .{ .addr = o.addr, .bytes = o.bytes, .insn = o.insn, .store = false },
+                .vstore => |o| .{ .addr = o.addr, .bytes = o.bytes, .insn = o.insn, .store = true },
+                else => null,
+            };
+        }
+    };
+
+    /// How far value `ref` is after value `from`, if it is that plus constants.
+    fn offsetFrom(f: *const Fn, from: ir.Ref, ref: ir.Ref) ?u64 {
+        const s = f.scratch;
+        var at = s.origin[ref];
+        var offset: u64 = 0;
+        while (at != s.origin[from]) switch (f.block.ops[at]) {
+            .add => |o| {
+                if (o.width != .x) return null;
+                offset +%= switch (f.opAt(o.b)) {
+                    .imm => |v| v,
+                    else => return null,
+                };
+                at = s.origin[o.a];
+            },
+            else => return null,
+        };
+        return offset;
     }
 
     /// Computes NZCV from the lazy flags, if they are lazy.
@@ -1467,22 +1553,22 @@ const Fn = struct {
             },
 
             .load => |o| {
-                f.address(o.addr, o.size.bytes(), o.insn, false, o.unpriv);
+                const at = f.access(k, o.addr, o.size.bytes(), o.insn, false, o.unpriv);
                 const loads = [4][2]Op{
                     .{ .i64_load8_u, .i64_load8_s },
                     .{ .i64_load16_u, .i64_load16_s },
                     .{ .i64_load32_u, .i64_load32_s },
                     .{ .i64_load, .i64_load },
                 };
-                w.mem(loads[@intFromEnum(o.size)][@intFromBool(o.signed)], 0, f.layout.ram);
+                w.mem(loads[@intFromEnum(o.size)][@intFromBool(o.signed)], 0, at);
                 if (o.signed) f.mask(o.width);
                 f.result(k);
             },
             .store => |o| {
-                f.address(o.addr, o.size.bytes(), o.insn, true, o.unpriv);
+                const at = f.access(k, o.addr, o.size.bytes(), o.insn, true, o.unpriv);
                 f.push(o.v);
                 const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
-                w.mem(stores[@intFromEnum(o.size)], 0, f.layout.ram);
+                w.mem(stores[@intFromEnum(o.size)], 0, at);
             },
             .store_excl => |o| f.storeExcl(k, o),
             .atomic => |o| f.atomicRmw(k, o),
@@ -1491,38 +1577,38 @@ const Fn = struct {
             // After the checks (no partial transfers): a load writes the register (its local
             // and `state.v`), with the rest cleared; a store reads it.
             .vload => |o| {
-                f.address(o.addr, o.bytes, o.insn, false, false);
+                const at = f.access(k, o.addr, o.bytes, o.insn, false, false);
                 w.local(.local_set, l_entry_addr);
                 w.local(.local_get, l_state);
                 if (o.bytes == 16) {
                     w.local(.local_get, l_entry_addr);
                     emit_simd.op(w, .v128_load);
                     w.byte(0);
-                    w.uleb(f.layout.ram);
+                    w.uleb(at);
                 } else {
                     const loads = [4]Op{ .i64_load8_u, .i64_load16_u, .i64_load32_u, .i64_load };
                     emit_simd.constant(w, 0);
                     w.local(.local_get, l_entry_addr);
-                    w.mem(loads[std.math.log2_int(u8, o.bytes)], 0, f.layout.ram);
+                    w.mem(loads[std.math.log2_int(u8, o.bytes)], 0, at);
                     emit_simd.op(w, .i64x2_replace_lane);
                     w.byte(0);
                 }
                 f.storeV(o.reg);
             },
             .vstore => |o| {
-                f.address(o.addr, o.bytes, o.insn, true, false);
+                const at = f.access(k, o.addr, o.bytes, o.insn, true, false);
                 w.local(.local_set, l_entry_addr);
                 w.local(.local_get, l_entry_addr);
                 f.getV(o.reg);
                 if (o.bytes == 16) {
                     emit_simd.op(w, .v128_store);
                     w.byte(0);
-                    w.uleb(f.layout.ram);
+                    w.uleb(at);
                 } else {
                     const stores = [4]Op{ .i64_store8, .i64_store16, .i64_store32, .i64_store };
                     emit_simd.op(w, .i64x2_extract_lane);
                     w.byte(0);
-                    w.mem(stores[std.math.log2_int(u8, o.bytes)], 0, f.layout.ram);
+                    w.mem(stores[std.math.log2_int(u8, o.bytes)], 0, at);
                 }
             },
             // Wasm SIMD where jit/emit_simd.zig knows the instruction, else the engine's helper
@@ -2189,6 +2275,14 @@ const Fn = struct {
         w.op(ops[@intFromEnum(width)]);
     }
 
+    /// `address` for load or store `k`, joined with the ones of its run (`findRuns`). Returns
+    /// the memarg's offset.
+    fn access(f: *Fn, k: ir.Ref, addr: ir.Ref, bytes: u8, insn: u8, store: bool, unpriv: bool) u64 {
+        const s = f.scratch;
+        if (s.delta[k] == 0) f.address(addr, @max(bytes, s.span[k]), insn, store, unpriv) else f.offAddress();
+        return f.layout.ram + s.delta[k];
+    }
+
     /// Pushes the wasm address of a guest RAM access (the RAM offset; the memarg adds the
     /// base), after leaving through the slow exit if it is not plain RAM.
     fn address(f: *Fn, addr: ir.Ref, bytes: u8, insn: u8, store: bool, unpriv: bool) void {
@@ -2216,8 +2310,7 @@ const Fn = struct {
             f.slowExit(insn);
             f.close();
         }
-        w.local(.local_get, l_off);
-        if (!l.memory64) w.op(.i32_wrap_i64);
+        f.offAddress();
     }
 
     /// `address` through the fast TLB: an entry of the VA page's set (EL0's table: way 0, then
@@ -2301,8 +2394,7 @@ const Fn = struct {
             f.slowExit(insn);
             f.close();
         }
-        w.local(.local_get, l_off);
-        if (!l.memory64) w.op(.i32_wrap_i64);
+        f.offAddress();
     }
 
     /// Pushes the page of the last byte of a `bytes`-byte access at the VA in local `va`.

@@ -1520,7 +1520,7 @@ Or run a bare test program:
 zig build && zig-out/bin/wasm-vm serve --bare zig-out/bare/hello.elf
 ```
 The bare test programs in `test/bare` are installed in `zig-out/bare`: `mmu.elf`, `faults.elf`,
-`tlb.elf` and `cross.elf` exercise exceptions, EL0 and the MMU, `excl.elf`, `gic.elf` and
+`tlb.elf`, `cross.elf` and `pair.elf` exercise exceptions, EL0 and the MMU, `excl.elf`, `gic.elf` and
 `timer.elf` the exclusives, the GIC and the timers, `spin.elf` (an atomics and spinlock stress
 test) and `ipi.elf` (PSCI CPU_ON, IPIs, cross-vCPU code and TLB invalidation) are for `?smp=4`,
 `boot.img` boots like a kernel and tests the boot protocol and PSCI, `simd.elf` tests FP and
