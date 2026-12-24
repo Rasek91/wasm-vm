@@ -53,9 +53,10 @@
 // doesn't.
 //
 // Locks (Web Locks): 'wasm-vm vms' while a record is read, changed and written; 'wasm-vm vm <id>'
-// held shared by every page that has the VM open (removeVm refuses then). Which of two tabs has the
+// held shared by every page that has the VM open (removeVm refuses then), and 'wasm-vm running <id>'
+// by those where it's powered on (for the start page's list, `vmState`). Which of two tabs has the
 // disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
-import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
+import { errorCode, opfsDirectory, opfsRemove, usage } from './opfs.js';
 import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 
 const ROOT = 'wasm-vm';
@@ -69,6 +70,7 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 class NewerError extends Error {}
 
 const vmLock = (id) => `wasm-vm vm ${id}`;
+const runningLock = (id) => `wasm-vm running ${id}`;
 
 // Runs `f` with the records to itself (every tab of the origin).
 function locked(f) {
@@ -256,6 +258,88 @@ export function holdVm(id) {
   globalThis.navigator?.locks?.request(vmLock(id), { mode: 'shared' }, () => new Promise(() => {}));
 }
 
+// Says to the other tabs whether VM `id` runs in this page, open there anyway (holdVm): returns
+// the function to call with true or false when that changes.
+export function showRunning(id) {
+  let end = null;
+  return (on) => {
+    if (on === (end !== null)) return;
+    end?.();
+    end = null;
+    if (!on) return;
+    const until = new Promise((resolve) => (end = resolve));
+    globalThis.navigator?.locks?.request(runningLock(id), { mode: 'shared' }, () => until);
+  };
+}
+
+// The names of the locks held now, by any tab, for `vmState`.
+export async function heldLocks() {
+  return new Set(((await globalThis.navigator?.locks?.query?.())?.held ?? []).map((l) => l.name));
+}
+
+// What VM `vm` is doing, from the locks held (heldLocks) and its snapshots (vmSnapshots):
+//   running     in a tab
+//   open        in a tab, powered off or stopped there
+//   suspended   in no tab, and its tab was hidden when it closed: the automatic snapshot of then
+//               (main.js saveForDiscard; dropped once the machine goes on) is its state
+//   off
+export function vmState(vm, held, snapshots) {
+  if (held.has(runningLock(vm.id))) return 'running';
+  if (held.has(vmLock(vm.id))) return 'open';
+  return suspendedAs(vm, snapshots) ? 'suspended' : 'off';
+}
+
+// The snapshot that is a suspended VM's state (above), if there is one: nothing of the VM is newer.
+export const suspendedAs = (vm, snapshots) => (snapshots[0]?.auto && snapshots[0].created >= (vm.lastRun ?? 0) ? snapshots[0] : null);
+
+// The overlays of VM `vm` that no VM of `records` has too. (Two images' default VMs may share a
+// disk: its overlay is by content.)
+function ownStores(vm, records) {
+  const others = new Set(records.filter((r) => r.id !== vm.id).flatMap((r) => (r.disks ?? []).map((d) => d.store)));
+  return vm.disks.filter((d) => !others.has(d.store)).map((d) => `${ROOT}/${d.store}`);
+}
+
+// VM `vm`'s snapshots (their meta.json), the newest first: where it keeps them with other VMs, those
+// of its disks.
+export async function vmSnapshots(vm) {
+  const all = await listSnapshots(null, snapshotsOf(vm));
+  if (!byContent(vm)) return all;
+  return all.filter((m) => (vm.disks.length > 0 ? m.disks?.length === vm.disks.length && m.disks.every((d, k) => d.id === vm.disks[k].base.id) :
+    m.imageId === vm.image.id));
+}
+
+// What VM `vm` keeps in the browser, which goes when it's removed: { writes (bytes of its disks'
+// overlays), snapshots (vmSnapshots), snapshotBytes }. `vms`: every VM (listVms).
+export async function usageOf(vm, vms) {
+  const sum = async (paths) => {
+    let bytes = 0;
+    for (const path of paths) {
+      try {
+        bytes += (await usage(await opfsDirectory(path, false))).bytes;
+      } catch (e) {
+        // (None, or it went meanwhile.)
+        if (errorCode(e) !== 'ENOENT') throw e;
+      }
+    }
+    return bytes;
+  };
+  const snapshots = await vmSnapshots(vm);
+  return { writes: await sum(ownStores(vm, vms)), snapshots, snapshotBytes: await sum(snapshots.map((m) => `${snapshotsOf(vm)}/${m.id}`)) };
+}
+
+// A VM's name from text the visitor typed, or a link's image has: one line of at most MAX_NAME
+// characters, without the characters that aren't seen and could make it read as something else.
+export const MAX_NAME = 64;
+export const nameText = (text) => [...String(text).replace(/\s+/g, ' ').replace(/[\p{Cc}\p{Cs}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu, '')].slice(0, MAX_NAME).join('').trim();
+
+// `name`, or with a number if a VM of `vms` has it: "Terminal 2".
+export function freeName(name, vms) {
+  const taken = new Set(vms.map((vm) => vm.name));
+  let free = name;
+  for (let n = 2; taken.has(free); n++) free = `${name} ${n}`;
+  return free;
+}
+
 // Removes VM `id`: its disks' overlays, its snapshots, then its record, so one interrupted is
 // still listed and can be removed again. Not while a page has it open. (The settings remembered
 // for its image stay.)
@@ -263,13 +347,10 @@ export async function removeVm(id) {
   const run = async () => {
     const vm = await readVm(id);
     if (!vm) throw new Error(`no VM ${id} in this browser`);
-    // Two images' default VMs may share a disk (its overlay is by content): it stays with the other.
-    const others = new Set((await records()).filter((r) => r.id !== id).flatMap((r) => (r.disks ?? []).map((d) => d.store)));
-    for (const { store } of vm.disks) if (!others.has(store)) await opfsRemove(`${ROOT}/${store}`);
+    // (An overlay another VM has too stays with it.)
+    for (const store of ownStores(vm, await records())) await opfsRemove(store);
     if (byContent(vm)) {
-      const mine = (m) => (vm.disks.length > 0 ? m.disks?.length === vm.disks.length && m.disks.every((d, k) => d.id === vm.disks[k].base.id) :
-        m.imageId === vm.image.id);
-      for (const m of await listSnapshots()) if (mine(m)) await removeSnapshot(m.id);
+      for (const m of await vmSnapshots(vm)) await removeSnapshot(m.id);
     } else {
       await opfsRemove(snapshotsOf(vm));
     }

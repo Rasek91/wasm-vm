@@ -59,32 +59,32 @@ aarch64
 4
 <span class="p">localhost:~#</span> <span class="cur"> </span></pre>
       </div>
-      <div id="last" class="card last" hidden>
-        <div class="card-head"><span class="kicker" data-icon="clock">Last machine</span><span id="last-when" class="muted"></span></div>
-        <div id="last-summary" class="last-summary"></div>
-        <div id="last-url" class="mono small muted"></div>
-        <div class="row">
-          <button id="last-start" class="btn primary" data-icon="play" type="button">Start it again</button>
-          <button id="last-edit" class="btn" data-icon="settings" type="button">Change its settings</button>
-        </div>
-      </div>
     </section>
 
-    <section aria-labelledby="presets-title">
-      <h2 id="presets-title" class="section-title">Quick start</h2>
+    <section id="vms" aria-labelledby="vms-title" hidden>
+      <div class="vms-head">
+        <h2 id="vms-title" class="section-title">Your machines</h2>
+        <button id="new-button" class="btn" data-icon="plus" type="button" aria-expanded="false" aria-controls="new">New VM</button>
+      </div>
+      <ul id="vm-list" class="vm-list"></ul>
+    </section>
+
+    <section id="new" aria-labelledby="new-title">
+      <h2 id="new-title" class="section-title">New VM</h2>
       <div id="presets" class="presets"></div>
     </section>
 
     <section class="config" aria-labelledby="setup-title">
       <form id="setup" class="setup" autocomplete="off">
-        <h2 id="setup-title" class="section-title">Settings <span class="muted small">remembered for each image in this browser</span></h2>
+        <h2 id="setup-title" class="section-title"><span id="setup-what">Settings</span> <span id="setup-note" class="muted small">remembered in this browser</span></h2>
 
         <fieldset class="card">
           <legend data-icon="cpu">Machine</legend>
+          <div class="field" id="f-name-box"><label for="f-name">Name</label><input id="f-name" name="vm-name" maxlength="64" spellcheck="false"></div>
           <div class="field">
             <label for="f-image">Image</label>
             <select id="f-image" name="image"></select>
-            <input id="f-image-url" name="image-url" hidden placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off">
+            <input id="f-image-url" name="image-url" hidden aria-label="The image's URL" placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off">
           </div>
           <div class="field-row">
             <div class="field"><label for="f-ram">RAM</label><select id="f-ram" name="ram"></select></div>
@@ -198,7 +198,7 @@ aarch64
           <textarea id="url" readonly rows="3"></textarea>
           <div class="row">
             <button id="copy" class="btn" data-icon="copy" type="button">Copy link</button>
-            <button id="defaults" class="btn ghost" data-icon="undo" type="button" title="Forget the settings remembered for this image">Defaults</button>
+            <button id="defaults" class="btn ghost" data-icon="undo" type="button" title="Forget the settings remembered for this machine">Defaults</button>
           </div>
           <button id="start" class="btn primary big wide" data-icon="power" type="button">Start</button>
           <p class="fine">Tokens and keys are never in a link or a URL: Start hands them to the console in this tab. A Wisp token is
@@ -212,6 +212,18 @@ aarch64
     <div id="dock-what" class="dock-what"></div>
     <button id="start-dock" class="btn primary big" data-icon="power" type="button">Start</button>
   </div>
+  <dialog id="ask" class="sheet" aria-labelledby="ask-title" aria-describedby="ask-text">
+    <form method="dialog">
+      <h2 id="ask-title"></h2>
+      <div id="ask-text"></div>
+      <div class="field" id="ask-name-box"><label for="ask-name">Name</label><input id="ask-name" maxlength="64" spellcheck="false" autocomplete="off"></div>
+      <div id="ask-problem" class="problem" role="alert" hidden></div>
+      <div class="row ask-actions">
+        <button id="ask-cancel" class="btn" type="button"></button>
+        <button id="ask-ok" class="btn" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
   <script type="module" src="landing.js"></script>
 </body>
 </html>

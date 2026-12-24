@@ -223,6 +223,10 @@ const byImage = (vm) => !!vm.default && !vm.image.oci;
 // The settings remembered for VM `vm` (its record), or undefined.
 export const settingsOfVm = (vm) => (byImage(vm) ? load().images?.[imageKey(vm.image.url)] : vm.settings) ?? undefined;
 
+// Whether another of `vms` has the settings of VM `vm`: one image's default VMs do, the one from
+// before the image changed and the one after.
+export const sharesSettings = (vm, vms) => byImage(vm) && vms.some((v) => v.id !== vm.id && byImage(v) && imageKey(v.image.url) === imageKey(vm.image.url));
+
 // Before main.js reads its URL: a visit without any of the panel's options gets the remembered
 // settings of the image, or of the VM of ?vm= (`vm`: its record), into its URL
 // (history.replaceState: no reload). Returns null if it didn't, else { refused }: '', or why the

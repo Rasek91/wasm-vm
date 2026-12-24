@@ -1,4 +1,4 @@
-/* The start page (index.html, landing.js): the presets, the settings in cards, the summary with
+/* The start page (index.html, landing.js): the list of VMs (vmlist.js), the presets, the settings in cards, the summary with
    the console link and Start (a dock at the bottom on a phone). */
 body { min-height: 100vh; overflow-x: hidden; }
 .glow { position: fixed; inset: -20vh -10vw auto; height: 70vh; z-index: -1; pointer-events: none;
@@ -25,7 +25,10 @@ h1 { margin: 0 0 14px; font-size: clamp(30px, 4.4vw, 50px); line-height: 1.06; l
 .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .hero-art { overflow: hidden; background: var(--term-bg); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow), 0 0 0 1px rgb(255 255 255 / 2%) inset;
   transform: perspective(1200px) rotateY(-7deg) rotateX(2deg); transform-origin: left center; }
-.hero:has(#last:not([hidden])) .hero-art { display: none; }
+/* (With VMs to show, their list comes first: only the title stays.) */
+.hero:has(~ #vms:not([hidden])) { grid-template-columns: 1fr; padding: 22px 0 0; }
+.hero:has(~ #vms:not([hidden])) :is(.hero-art, .eyebrow, .lead, .hero-actions) { display: none; }
+.hero:has(~ #vms:not([hidden])) h1 { margin: 0; font-size: 26px; letter-spacing: -0.4px; }
 .art-bar { display: flex; align-items: center; gap: 6px; padding: 9px 12px; color: var(--muted); font-size: 12px; background: var(--surface-2);
   border-bottom: 1px solid var(--border); }
 .art-bar i { width: 10px; height: 10px; border-radius: 50%; background: var(--border); }
@@ -43,11 +46,22 @@ h1 { margin: 0 0 14px; font-size: clamp(30px, 4.4vw, 50px); line-height: 1.06; l
 
 .card { position: relative; padding: 18px 20px; background: color-mix(in srgb, var(--surface) 92%, transparent); border: 1px solid var(--border);
   border-radius: 14px; box-shadow: 0 1px 0 rgb(255 255 255 / 3%) inset, 0 8px 24px rgb(0 0 0 / 12%); }
-.card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
-.kicker { display: inline-flex; align-items: center; gap: 7px; color: var(--accent); font: 700 12px/1 var(--font); text-transform: uppercase; letter-spacing: 0.8px; }
-.last { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 10%, var(--surface)), var(--surface)); }
-.last-summary { margin: 4px 0 6px; font-size: 15px; font-weight: 600; }
-.last .mono { margin-bottom: 14px; overflow-wrap: anywhere; }
+.vms-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 18px 0 12px; }
+.vms-head .section-title { margin: 0; }
+.vm-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.vm { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 15px 16px; }
+.vm[data-state="running"], .vm[data-state="open"] { border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+.vm-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin-bottom: 2px; }
+.vm h3 { min-width: 0; margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.vm-image, .vm-from { overflow-wrap: anywhere; }
+.vm-from { color: var(--warn); }
+.vm-why { padding: 8px 10px; background: var(--warn-soft); border-radius: var(--radius-sm); }
+.vm-actions { gap: 6px; margin-top: auto; padding-top: 8px; }
+.vm-actions .btn { padding: 0 10px; }
+
+#ask-text p { margin: 0 0 10px; color: var(--muted); }
+#ask .problem { margin-top: 12px; }
+.ask-actions { justify-content: flex-end; margin-top: 18px; }
 
 .section-title { display: flex; align-items: baseline; gap: 10px; margin: 30px 0 14px; font-size: 19px; letter-spacing: -0.2px; }
 .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }

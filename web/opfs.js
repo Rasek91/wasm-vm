@@ -52,6 +52,23 @@ export function errorCode(e) {
   }
 }
 
+// { files, bytes } under a directory handle (null: none).
+export async function usage(dir) {
+  const out = { files: 0, bytes: 0 };
+  if (!dir) return out;
+  for await (const h of dir.values()) {
+    if (h.kind === 'directory') {
+      const u = await usage(h);
+      out.files += u.files;
+      out.bytes += u.bytes;
+    } else {
+      out.files++;
+      out.bytes += (await h.getFile()).size;
+    }
+  }
+  return out;
+}
+
 // The OPFS directory at `path` (made if it isn't there, with `create`).
 export async function opfsDirectory(path = '', create = true) {
   let dir = await navigator.storage.getDirectory();

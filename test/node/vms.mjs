@@ -4,7 +4,8 @@
 // tabs at once, a record of a newer page or a damaged one; two VMs of one image with their own
 // writes and snapshots (and a snapshot of one imported into the other), ?vm='s check of the image,
 // the settings of each, images of other origins (which get nothing of the page's own), compaction,
-// and a VM's removal, which frees its files and nobody else's.
+// a VM's removal, which frees its files and nobody else's, and what the start page's list says of
+// each: its state (from the locks and the records), its size, its name.
 // Part of `zig build test`:
 //   node test/node/vms.mjs
 import assert from 'node:assert/strict';
@@ -116,6 +117,10 @@ class FakeDir {
   async *entries() {
     yield* [...this.children];
   }
+
+  async *values() {
+    yield* [...this.children.values()];
+  }
 }
 
 let root = new FakeDir();
@@ -138,6 +143,7 @@ const locks = {
       for (const w of waiting.splice(0)) w();
     }
   },
+  query: async () => ({ held: [...held].map(([name, { mode }]) => ({ name, mode })), pending: [] }),
 };
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks, storage: { getDirectory: async () => root } } });
 const local = new Map();
@@ -149,9 +155,10 @@ console.warn = () => {};
 
 const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, listSnapshots, removeSnapshot, resetPlace, restoreDisks, sha256, hex } =
   await import('../../web/snapshot.js');
-const { createVm, defaultId, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, placesOf, readVm, removeVm, storesOf, updateVm } = await import('../../web/vms.js');
+const { MAX_NAME, createVm, defaultId, defaultPlace, freeName, hasWrites, heldLocks, holdVm, listVms, nameText, openDefault, placeOf, placesOf, readVm, removeVm, showRunning,
+  storesOf, suspendedAs, updateVm, usageOf, vmSnapshots, vmState } = await import('../../web/vms.js');
 const { ownerOf } = await import('../../web/trust.js');
-const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl, usedBefore } = await import('../../web/settings.js');
+const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
 
 // Every file, { path: its contents }.
 function files(dir = root, at = '', out = {}) {
@@ -560,4 +567,91 @@ const oldData = async (place) => {
   assert.equal(await read(legacy, 0, 1), 0x99);
 }
 
-console.log('ok: the VMs\' records, places and settings');
+// --- The start page's list. ---
+
+// A VM's state: what its tab says with its locks, then its own snapshots and record.
+{
+  await oldPage();
+  const a = await openDefault(of);
+  const b = await createVm({ ...of, name: 'b' });
+  const state = async (id) => {
+    const vm = await readVm(id);
+    return vmState(vm, await heldLocks(), await vmSnapshots(vm));
+  };
+  assert.deepEqual([await state(a.id), await state(b.id)], ['off', 'off']);
+  let close;
+  // (holdVm's lock is held as long as the page lives: one that can go.)
+  locks.request(`wasm-vm vm ${b.id}`, { mode: 'shared' }, () => new Promise((resolve) => (close = resolve)));
+  const runs = showRunning(b.id);
+  assert.equal(await state(b.id), 'open');
+  runs(true);
+  runs(true);
+  assert.deepEqual([await state(a.id), await state(b.id)], ['off', 'running']);
+  // Another tab of the same VM (its disk writes in memory) stays when the first one stops.
+  const second = showRunning(b.id);
+  second(true);
+  runs(false);
+  assert.equal(await state(b.id), 'running');
+  second(false);
+  await null;
+  assert.equal(await state(b.id), 'open');
+  runs(true);
+  assert.equal(await state(b.id), 'running');
+  runs(false);
+  close();
+  await new Promise((resolve) => setTimeout(resolve));
+  assert.equal(await state(b.id), 'off');
+  // Its tab closed while it was hidden: the automatic snapshot is its state, until it runs again.
+  const pb = placeOf(b, disks);
+  const at = Date.now();
+  await updateVm(b.id, (r) => ({ ...r, lastRun: at - 1000 }));
+  await snapshot(pb, 'snap-auto', { auto: true, created: at });
+  assert.equal(await state(b.id), 'suspended');
+  assert.equal(suspendedAs(await readVm(b.id), await vmSnapshots(b)).id, 'snap-auto');
+  await updateVm(b.id, (r) => ({ ...r, lastRun: at + 1000 }));
+  assert.equal(await state(b.id), 'off');
+  // (Nor with a newer snapshot: it went on from there.)
+  await updateVm(b.id, (r) => ({ ...r, lastRun: at - 1000 }));
+  await snapshot(pb, 'snap-taken', { created: at + 1 });
+  assert.equal(await state(b.id), 'off');
+  assert.equal(await state(a.id), 'off');
+}
+
+// What a VM keeps is what its removal frees; the default VMs' snapshots are in one directory.
+{
+  await oldPage();
+  await snapshot(legacy, 'snap-of-another-image', { imageId: 'ff', disks: [{ id: 'other', instance: 'x' }] });
+  const a = await openDefault(of);
+  const b = await createVm({ ...of, name: 'b' });
+  const total = (paths) => Object.entries(files()).filter(([f]) => paths.some((p) => f.startsWith(p))).reduce((n, [, data]) => n + data.length / 2, 0);
+  const none = await usageOf(b, await listVms());
+  assert.deepEqual(none, { writes: 0, snapshots: [], snapshotBytes: 0 });
+  await write(placeOf(b, disks), 0, 1, 0x55);
+  assert.equal((await usageOf(b, await listVms())).writes, total([`wasm-vm/vms/${b.id}/disks/`]));
+  const before = total(['wasm-vm/']) - total([`wasm-vm/vms/${a.id}/`]);
+  const used = await usageOf(a, await listVms());
+  assert.ok(used.writes >= 2 * CHUNK);
+  assert.deepEqual(used.snapshots.map((m) => m.id), ['snap-old']);
+  await removeVm(a.id);
+  assert.equal(before - total(['wasm-vm/']), used.writes + used.snapshotBytes);
+  // A disk that another image's default VM has too isn't counted: it stays.
+  const one = await openDefault({ image: { url: 'one/', id: 'aa' }, disks: [vda], name: 'one' });
+  await openDefault(of);
+  await write(legacy, 0, 1, 0x99);
+  assert.equal((await usageOf(one, await listVms())).writes, 0);
+}
+
+// Names, and whose the remembered settings are.
+{
+  assert.equal(nameText('  my \n  "box"\u202e\u200b '), 'my "box"');
+  assert.equal(nameText('<b>é 🖥️</b>'), '<b>é 🖥️</b>');
+  assert.equal([...nameText('🖥'.repeat(99))].length, MAX_NAME);
+  assert.equal(nameText('\u0000\u2067 '), '');
+  assert.deepEqual([freeName('a', []), freeName('a', [{ name: 'a' }]), freeName('a', [{ name: 'a' }, { name: 'a 2' }])], ['a', 'a 2', 'a 3']);
+  const vm = (id, url, more = {}) => ({ id, default: true, image: { url }, ...more });
+  const old = vm('1', '');
+  assert.ok(sharesSettings(old, [old, vm('2', 'image/')]));
+  assert.ok(!sharesSettings(old, [old, vm('2', 'desktop/'), vm('3', '', { default: undefined }), { ...vm('4', ''), image: { url: '', oci: { oci: 'x' } } }]));
+}
+
+console.log('ok: the VMs\' records, places, settings and states');

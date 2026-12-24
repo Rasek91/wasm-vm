@@ -111,7 +111,8 @@ boots):
   updated since: the snapshot of another engine build resumes too, and from one with another layout
   "Restore the disk only" boots with the disk as it was.
 - `vms`: a file in the image's default VM and another in a second VM of the same image
-  (`?vm=<id>`): after reloads each has its own only; then the second one is removed.
+  (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
+  first one as running, renames the second and deletes it.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that.
@@ -171,29 +172,41 @@ deletes them once that is turned on. (Deploy, below.)
 ## Usage
 ### The demo
 The site (`build/site.sh`, or GitHub Pages once deployed, see Deploy) opens with its start page
-(`index.html`): every setting of the machine before it starts, then "Start" opens its console
-(`console.html`), which boots the demo when its URL names nothing else: Alpine Linux v3.24 (busybox,
-OpenRC, bash, curl, ssh) with root logged in on the console.
+(`index.html`): the virtual machines in this browser, and every setting of one before it starts;
+"Start" opens its console (`console.html`), which boots the demo when its URL names nothing else:
+Alpine Linux v3.24 (busybox, OpenRC, bash, curl, ssh) with root logged in on the console.
 ```sh
 build/site.sh && zig-out/bin/wasm-vm serve --root zig-out/site          # http://localhost:8080/
 openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
 # http://localhost:8080/: Network: Wisp, ws://127.0.0.1:8081/ and the token    with a network
 ```
-The start page has presets (the terminal, the desktop, the desktop with OpenGL, the full desktop
-with XFCE, a build box:
-engine64, 4 CPUs and 2 GiB running while hidden, check mode), each to start at once or to change
-first, and the settings in groups: the machine (the image: the demo, the desktop demo or another
-image's URL; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display
-(off or on, its size, its 3D, the keyboard layout, the desktop at boot: Weston, XFCE or none), the network (none, the
-web only, a Wisp server's URL and token and the ports that lead into
-the guest, Tailscale with an auth key or its login, exit node and host name), storage (the shared folder, Reset disk), how it starts (as usual, which is the prebuilt boot
-snapshot where it applies, the page says whether; boot fresh; resume one of the image's snapshots
-in this browser, listed with their engine, vCPUs, RAM and devices, to resume or delete) and the
-advanced ones (running in the background, the boot's prefetch, the clock's catch-up, check mode).
-It shows the console's URL for them, to copy, bookmark or share, and what the choice means (a
+The start page lists the machines, the one that ran last first, each with its state (off; running,
+or open but powered off, in another tab; suspended: its tab closed while it was hidden, and Resume
+goes on from the automatic snapshot of then), its image, and the site or registry it's from if
+that isn't this site, the storage it takes in the browser and when it last ran. Start opens it with its
+settings, Settings shows them below, Rename changes its name, and Delete removes it after a question
+that says what goes: what it wrote to its disk, its snapshots and its settings. A machine that is
+open in a tab can't be deleted. When the site has another image than the one a machine was made
+from, the list says so: what it wrote doesn't fit the new disk, so it can only be deleted.
+
+"New VM" (open by itself while there is none) has presets (the terminal, the desktop, the desktop
+with OpenGL, the full desktop with XFCE, a build box: engine64, 4 CPUs and 2 GiB running while
+hidden, check mode, which makes no machine of its own) and another image by its URL, each to start
+at once or to name and change first. The first machine of an image is its default one, which its
+link opens too; the next ones have a disk of their own beside it. The settings are in groups: the
+machine (for a new one its name and the image: the demo, the desktop demo or another image's URL;
+RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display (off or on, its
+size, its 3D, the keyboard layout, the desktop at boot: Weston, XFCE or none), the network (none,
+the web only, a Wisp server's URL and token and the ports that lead into the guest, Tailscale with
+an auth key or its login, exit node and host name), storage (the shared folder, Reset disk), how it
+starts (as usual, which is the prebuilt boot snapshot where it applies, the page says whether; boot
+fresh; resume one of the image's snapshots in this browser, listed with their engine, vCPUs, RAM and
+devices, to resume or delete) and the advanced ones (running in the background, the boot's prefetch,
+the clock's catch-up, check mode). It shows the console's URL for them, to copy, bookmark or share,
+and what the choice means (a
 fast start or not, and why; a phone's RAM; a browser without WebGPU). The settings are remembered
-per image in the browser; the machine started last is offered again at the top ("Start it again",
-the URL without one-shot options and secrets). The page's URL with any option (`/?image=desktop/`,
+per machine in the browser (if there are none, and it's the one that was started last, from a link, it
+starts with that link's options again, but for one-shot options and secrets). The page's URL with any option (`/?image=desktop/`,
 `/#wisp=...`, old links and bookmarks) goes straight to the console with them, so links keep
 working; the console's brand and its Settings' "Start page" go back to the start page with the
 console's settings. No secret is ever in a URL: a Wisp token stays in the browser's storage (the
@@ -667,7 +680,7 @@ settings' localStorage), for that server's URL only, and sends it as the WebSock
 `wisp-token.<token>`. A link of the older kind, `#wisp=<url>&token=<token>`, still works: the
 console moves the token into the tab's storage and out of the address bar at once (and so with a
 `?token=` in the Wisp URL); links the page makes (Settings' and the start page's, the installed
-app's, "Start it again") never have it.
+app's, the start page's list) never have it.
 The guest gets a virtio-net card, and the engine is its network: a user-space TCP/IP stack and NAT
 like QEMU's `-netdev user`. A DHCP server gives the guest 10.0.2.15/24, the gateway 10.0.2.2 and
 the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection and UDP flow of the
@@ -1373,19 +1386,20 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
 
 One image can have several VMs in the browser, each with its own disk writes, snapshots and
 settings; the image's chunks are shared. `?image=` (or the page without options, or `#oci=`) opens
-the image's default VM, made the first time, and `?vm=<id>` any VM, by its id. There is no list
-of them on the start page yet: `window.vmVms` in the console has `list()`, `create(name)` (another
-VM of the page's image, starting from its disk as it is) and `remove(id)` (its disk writes and
-snapshots too; not while a tab has it open). A VM is a small record in OPFS,
-`wasm-vm/vms/<id>/vm.json` (web/vms.js says what's in it): its name, its image, its disks with
-the content they were made from, its settings, and when it was made and last run. If the image at
-its URL has another disk since, `?vm=` refuses with a message and keeps the VM's data, and
-`?image=` opens a new default VM, of the new image.
+the image's default VM, made the first time, and `?vm=<id>` any VM, by its id. The start page lists
+them, makes, renames and deletes them (The demo, above); `window.vmVms` in the console has `list()`,
+`create(name)` (another VM of the page's image, starting from its disk as it is) and `remove(id)`
+(its disk writes and snapshots too; not while a tab has it open). A VM is a small record in OPFS,
+`wasm-vm/vms/<id>/vm.json` (web/vms.js says what's in it): its name, its image, its disks with the
+content they were made from, its settings, and when it was made and last run. If the image at its
+URL has another disk since, `?vm=` refuses with a message and keeps the VM's data, and `?image=`
+opens a new default VM, of the new image.
 
-What the page kept before it had VMs (an image's disk writes, snapshots and settings) is its
-default VM now, where it was: the first visit only adds the record. So nothing is copied, a visit
-interrupted there loses nothing, and a tab with an older version of the page still open has the
-same machine, and the same lock on its disk.
+What the page kept before it had VMs (an image's disk writes, snapshots and settings) is its default
+VM now, where it was: the first visit only adds the record (the start page does for the site's own
+images; one of another image is listed once it was opened). So nothing is copied, a visit
+interrupted there loses nothing, and a tab with an older version of the page still open has the same
+machine, and the same lock on its disk.
 
 An image from another origin than the page's (`?image=https://...`, or the page's image with such a
 `?kernel=` or `?initrd=`) has a default VM of its own per origin: it doesn't get the disk writes or

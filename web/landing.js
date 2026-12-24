@@ -12,19 +12,23 @@
 //   in this browser, listed with a Delete each), and running in the background
 //   (?background=run), the boot's prefetch (?prefetch=0), the clock's catch-up (?catchup=0), check
 //   mode (?check=1). settings.js builds the URL (as the console's Settings panel does) and
-//   remembers them per image. (Opened from a console with ?vm=, they are that VM's: vms.js.)
-// - Quick start: presets (the terminal, the desktop, the desktop with OpenGL, XFCE, a build box on
-//   engine64, check mode), each to start at once or to change first; they keep the network chosen.
-// - The last machine started in this browser (main.js remembers its URL, without one-shot options
-//   and secrets): "Start it again" (with the secrets this browser remembers), or its settings.
+//   remembers them for the VM.
+// - The VMs of this browser (vmlist.js), the one that ran last first: start, settings, rename,
+//   delete. Its settings are those remembered for it, else those it was last started with (from a
+//   link: main.js remembers that URL, without one-shot options and secrets).
+// - New VM: presets (the terminal, the desktop, the desktop with OpenGL, XFCE, a build box on
+//   engine64, check mode) and another image by its URL, each to start at once or to change first;
+//   they keep the network chosen. An image's first VM is its default one, which ?image= opens, the
+//   next ones are made beside it (vms.js createVm) once they start. Check mode writes nothing to a
+//   disk: it runs on the image's default VM.
 // - Opened from the console (its brand or its Settings panel's link), the page shows that machine's
 //   settings (the console hands its URL over in this tab's sessionStorage).
 // - A server without the site's images (`wasm-vm serve --kernel` or `--bare`) goes straight to the
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
-// window.vmLanding for the tests: { read(), url(), show(settings), start() }.
+// window.vmLanding for the tests: { read(), url(), show(settings), start(), ready }.
 import { IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, forgetSettings, imageKey, keepSecrets, load, phone, problem,
-  remember, settingsOf, settingsUrl, shortImage, virglLikely, PORTS_NETS } from './settings.js';
+  remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, shortImage, virglLikely, PORTS_NETS } from './settings.js';
 import { portsTable } from './forward.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
@@ -32,9 +36,10 @@ import { defaultRam } from './device.js';
 import { LAYOUT_NAMES } from './keymap.js';
 import { imageDisks } from './disk.js';
 import { diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
-import { defaultPlace, hasWrites, readVm, snapshotsOf, storesOfVm } from './vms.js';
+import { createVm, defaultId, defaultPlace, freeName, hasWrites, listVms, nameText, openDefault, snapshotsOf, storesOfVm } from './vms.js';
+import { vmList, vmName } from './vmlist.js';
 import { tailscaleKey } from './tailnet.js';
-import { markOwn, ownerOf } from './trust.js';
+import { markOwn, ownerOf, shown } from './trust.js';
 import { themeButton } from './ui.js';
 
 const CONSOLE = new URL('console.html', location.href);
@@ -57,25 +62,31 @@ const PRESETS = [
     s: { image: 'desktop/', desktop: 'xfce' } },
   { id: 'build', icon: 'cpu', title: 'Build box', text: 'engine64, 4 CPUs and 2 GiB of RAM, running on while the tab is hidden.',
     s: { image: '', mem: '64', smp: '4', ram: '2048', background: 'run' } },
-  { id: 'check', icon: 'check', title: 'Check mode', text: 'Deterministic: a reference interpreter in lockstep on one vCPU. Slow; the run replays.',
-    s: { image: '', check: '1', smp: '1' } },
+  { id: 'check', icon: 'check', title: 'Check mode', text: 'Deterministic: a reference interpreter in lockstep on one vCPU. Slow; the run replays. Makes no VM of its own.',
+    s: { image: '', check: '1', smp: '1' }, once: true },
+  { id: 'other', icon: 'globe', title: 'Another image', text: 'By its URL: a directory with a vm.json, from wasm-vm image.', s: {}, other: true },
 ];
 // The settings with nothing chosen: the console's defaults.
 const defaults = () => ({ ...settingsOf(new URL(CONSOLE.href)), net: 'none' });
 
-// The VM whose settings the form shows (its record, vms.js), when they came from a console with ?vm=
-// or from the last machine; null: the image's default VM. Picking an image leaves it.
+// The VMs in this browser (their records, vms.js) as the list shows them, and the ids of those whose
+// image has another disk now.
+let vms = [];
+let stale = new Set();
+// The VM whose settings the form shows (its record), null: of a new one, which Start makes, for the
+// image picked in the form. `byUrl`: ?image= opens the VM (it's its image's default one, and the
+// image is the one it was made from).
 let openVm = null;
+let byUrl = false;
+// Whether the visitor typed the new VM's name.
+let named = false;
 
-// What an image is (its vm.json): RAM, its own display, its prebuilt boot snapshot, its snapshots
-// in this browser and whether it has disk writes here (the VM's, if the form shows one's settings).
-// Null fields where it can't be known.
-const images = new Map();
-function imageInfo(image) {
-  const key = `${openVm?.id ?? ''} ${image}`;
-  const vm = openVm;
-  if (!images.has(key)) {
-    images.set(key, (async () => {
+// What an image is (its vm.json): its disks, the id its default VM has, its RAM, its own display and
+// its prebuilt boot snapshot. Null if it can't be read.
+const bases = new Map();
+function imageBase(image) {
+  if (!bases.has(image)) {
+    bases.set(image, (async () => {
       const dir = image || 'image/';
       const json = new URL(dir.endsWith('.json') ? dir : `${dir.replace(/\/?$/, '/')}vm.json`, location.href).href;
       const response = await fetch(json).catch(() => null);
@@ -92,17 +103,36 @@ function imageInfo(image) {
       const base = new URL('./', json).href;
       const imageHex = hex(await sha256(`image ${text}`));
       const prebuilt = await fetch(new URL('boot-snapshot.json', base), { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      const place = vm ? { snapshots: snapshotsOf(vm), disks: storesOfVm(vm) } :
-        await defaultPlace({ image: { id: imageHex }, disks, owner: ownerOf([json]) });
-      return { json, spec, base, hex: imageHex, ram: spec.ram ?? 256, display: typeof spec.display === 'string' ? spec.display : null, prebuilt, place,
-        snapshots: await listSnapshots(imageHex, place.snapshots).catch(() => []), writes: await hasWrites(place.disks).catch(() => false) };
+      const owner = ownerOf([json]);
+      return { json, spec, base, hex: imageHex, disks, owner, id: await defaultId(imageHex, disks, owner), ram: spec.ram ?? 256,
+        display: typeof spec.display === 'string' ? spec.display : null, prebuilt };
+    })());
+  }
+  return bases.get(image);
+}
+// The same with what the form's VM has of it in this browser: its snapshots, and whether it has disk
+// writes.
+const images = new Map();
+function imageInfo(image) {
+  const vm = openVm;
+  const key = `${vm?.id ?? ''} ${image}`;
+  if (!images.has(key)) {
+    images.set(key, (async () => {
+      const base = await imageBase(image);
+      if (!base) return null;
+      const place = vm ? { snapshots: snapshotsOf(vm), disks: storesOfVm(vm) } : { snapshots: null, disks: [] };
+      const info = { ...base, place, snapshots: [], writes: await hasWrites(place.disks).catch(() => false) };
+      // (An #oci= image's snapshots are of it, not of the one it boots on.)
+      if (vm?.image.oci) info.hex = vm.image.id;
+      if (vm) info.snapshots = await listSnapshots(info.hex, place.snapshots).catch(() => []);
+      return info;
     })());
   }
   return images.get(key);
 }
 const refreshSnapshots = async (image) => {
   const info = await imageInfo(image);
-  if (info) info.snapshots = await listSnapshots(info.hex, info.place.snapshots).catch(() => []);
+  if (info && openVm) info.snapshots = await listSnapshots(info.hex, info.place.snapshots).catch(() => []);
 };
 // An image's disks with their ids (as main.js names them).
 async function disksWithIds(spec) {
@@ -202,7 +232,7 @@ function read() {
   const image = $('image').value === 'other' ? $('image-url').value.trim() : $('image').value;
   const boot = $('boot').value;
   const s = {
-    vm: openVm?.id ?? '', image, ram: $('ram').value, smp: $('smp').value, mem: $('mem').value === '64' ? '64' : '', jit: $('jit').checked ? '' : '0',
+    vm: openVm && !byUrl ? openVm.id : '', image, ram: $('ram').value, smp: $('smp').value, mem: $('mem').value === '64' ? '64' : '', jit: $('jit').checked ? '' : '0',
     display: $('display').value, scale: $('scale').value, gpu: $('gpu').value || '2d', kbd: $('kbd').value, desktop: $('desktop').value,
     net: $('net').value || 'none', wisp: $('wisp').value.trim(), token: $('token').value.trim(), proxy: $('proxy').value.trim(),
     hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(), publish: $('publish').value,
@@ -221,12 +251,36 @@ function read() {
 let snapshotsShown = [];
 const currentSnapshots = () => snapshotsShown;
 
-// Puts settings `s` into the form.
-async function show(s) {
+// (show's options for the new VM in the form, if it's one.)
+const draft = () => (openVm ? {} : { create: true, name: $('vm-name').value, other: $('image').value === 'other' && read().image === '' });
+
+// The default VM of an image, if this browser has it.
+async function defaultOf(image) {
+  const base = await imageBase(image);
+  return vms.find((vm) => (base ? vm.id === base.id : vm.default && !vm.image.oci && imageKey(vm.image.url) === image)) ?? null;
+}
+
+// The VM a console's URL (settingsOf's, `hash` its fragment) opens, if this browser has it.
+async function vmOfUrl(s, hash) {
+  if (s.vm) return vms.find((vm) => vm.id === s.vm) ?? null;
+  if (!hash.has('oci')) return defaultOf(s.image);
+  return vms.find((vm) => vm.default && vm.image.oci && Object.entries(vm.image.oci).every(([k, v]) => hash.get(k) === v)) ?? null;
+}
+
+// Puts settings `s` into the form: those of a VM (`s.vm`, or the image's default one), else, or with
+// `create`, of a new VM, called `name`. `other`: of an image whose URL isn't given yet.
+async function show(s, { create = false, name = null, other = false } = {}) {
   s = { ...defaults(), ...s };
-  openVm = s.vm ? await readVm(s.vm).catch(() => null) : null;
-  if (openVm) s.image = imageKey(openVm.image.url);
-  const known = IMAGES.some((i) => i.value === s.image);
+  const vm = create ? null : s.vm ? vms.find((v) => v.id === s.vm) ?? null : await defaultOf(s.image);
+  if (vm) s.image = imageKey(vm.image.url);
+  const base = await imageBase(s.image);
+  openVm = vm;
+  byUrl = !!vm?.default && !vm.image.oci && base?.id === vm.id;
+  $('vm-name').value = name ?? (other ? '' : freeName(nameText(shortImage(s.image)), vms));
+  named = false;
+  $('image').disabled = $('image-url').disabled = !!vm;
+  if (vm) for (const c of byId('presets').children) c.classList.remove('on');
+  const known = !other && IMAGES.some((i) => i.value === s.image);
   $('image').value = known ? s.image : 'other';
   $('image-url').value = known ? '' : s.image;
   $('smp').value = s.smp;
@@ -264,19 +318,30 @@ function withRemembered(s) {
   if (!s.exitnode && stored.tailscale?.exitnode) s.exitnode = stored.tailscale.exitnode;
   return s;
 }
-// An image's remembered settings, else its defaults.
-function rememberedFor(image) {
-  const mine = load().images?.[image];
+// A new VM's settings to start from: those remembered for the image, unless they're another VM's, its
+// default one's.
+async function settingsForNew(image) {
+  const mine = (await defaultOf(image)) ? null : load().images?.[image];
   return withRemembered({ ...defaults(), ...(mine ?? {}), image });
 }
-
-// The settings of a console URL (the last machine's, the console's own).
-const settingsOfUrl = (href) => withRemembered({ ...settingsOf(new URL(href)) });
+// VM `vm`'s: those remembered for it, else those it was last started with, if it's the last one that
+// was (from a link).
+function settingsFor(vm) {
+  let last = {};
+  try {
+    const { vm: id, href } = JSON.parse(localStorage.getItem(LAST_KEY)) ?? {};
+    if (id === vm.id) last = settingsOf(new URL(href));
+  } catch {
+    // (None.)
+  }
+  const mine = settingsOfVm(vm) ?? (last.check ? {} : last);
+  return withRemembered({ ...defaults(), ...mine, vm: vm.id, image: imageKey(vm.image.url), check: '', fresh: '', resume: '', reset: false });
+}
 
 // Whether a start with these settings resumes the image's prebuilt boot snapshot (main.js's
 // conditions), and why not.
 function prebuiltNote(s, url, info) {
-  if (!info?.prebuilt) return null;
+  if (!info?.prebuilt || openVm?.image.oci) return null;
   const j = info.prebuilt;
   const u = new URL(url);
   const hash = new URLSearchParams(u.hash.slice(1));
@@ -300,7 +365,8 @@ const displayWords = (s) => {
   const gpu = { virgl: ', OpenGL', venus: ', Vulkan', 'virgl,venus': ', OpenGL and Vulkan' }[s.gpu] ?? '';
   return `${s.display === '1' ? '1024x768' : s.display === 'auto' ? 'the page\'s size' : s.display}${gpu}`;
 };
-const short = (s) => [s.vm && openVm ? openVm.name : shortImage(s.image), `engine${s.mem || '32'}`, `${s.smp || defaultCpus()} vCPU${(s.smp || defaultCpus()) === '1' || (s.smp || defaultCpus()) === 1 ? '' : 's'}`,
+const formName = () => (openVm ? vmName(openVm) : nameText($('vm-name').value) || 'New VM');
+const short = (s) => [formName(), `engine${s.mem || '32'}`, `${s.smp || defaultCpus()} vCPU${(s.smp || defaultCpus()) === '1' || (s.smp || defaultCpus()) === 1 ? '' : 's'}`,
   s.display && s.display !== '0' ? (s.desktop === 'xfce' ? 'XFCE' : 'display') : null, s.net !== 'none' ? netWords(s) : 'no network', s.check ? 'check mode' : null,
   s.resume ? 'resume' : null].filter((x) => x).join(' · ');
 
@@ -310,6 +376,8 @@ async function update() {
   const n = ++lastUpdate;
   const s = read();
   byId('f-image-url').hidden = $('image').value !== 'other';
+  byId('f-name-box').hidden = !!openVm;
+  byId('setup-what').textContent = openVm ? `Settings of ${vmName(openVm)}` : 'New VM: settings';
   const displayOn = !!s.display && s.display !== '0';
   for (const r of form.querySelectorAll('input[name="gpu"]')) r.disabled = !displayOn || (s.check && r.value !== '2d') || (!!s.resume && r.value !== '2d');
   $('kbd').disabled = !displayOn;
@@ -325,7 +393,8 @@ async function update() {
   if (s.check) $('smp').value = '1';
   byId('snapshots').hidden = $('boot').value !== 'resume';
   const bad = problem(s) || (s.image === '' && $('image').value === 'other' ? 'the image needs a URL' : '') ||
-    ($('boot').value === 'resume' && !s.resume ? 'pick the snapshot to resume' : '');
+    ($('boot').value === 'resume' && !s.resume ? 'pick the snapshot to resume' : '') ||
+    (openVm && stale.has(openVm.id) ? 'the site has another image now, which this machine\'s disk writes don\'t fit. Make a new VM' : '');
   const url = bad ? '' : settingsUrl(s, CONSOLE);
   byId('url').value = url;
   byId('problem').hidden = !bad;
@@ -337,8 +406,8 @@ async function update() {
   const ramDefault = info ? defaultRam(info.ram) : null;
   const snap = s.resume ? currentSnapshots().find((m) => m.id === s.resume) : null;
   const rows = [
-    ...(openVm ? [['VM', openVm.name]] : []),
-    ['Image', imageName(s.image) || '(its URL)'],
+    [openVm ? 'VM' : 'New VM', formName()],
+    ['Image', openVm?.image.oci ? `OCI image ${shown(openVm.image.oci.oci)}` : imageName(s.image) || '(its URL)'],
     ['Engine', snap ? `engine${snap.mem} (the snapshot's)` : `engine${s.mem || '32'}${s.mem === '64' ? ' (Memory64)' : ''}${s.jit === '0' ? ', no JIT' : ''}`],
     ['CPUs', snap ? `${snap.smp} (the snapshot's)` : s.smp ? s.smp : `${defaultCpus()} (this device's default)`],
     ['RAM', snap ? `${snap.ram} MiB (the snapshot's)` : s.ram ? `${s.ram} MiB` : `${ramDefault ?? '?'} MiB (the image's)`],
@@ -353,6 +422,10 @@ async function update() {
   byId('summary').replaceChildren(...rows.flatMap(([k, v]) => [Object.assign(document.createElement('dt'), { textContent: k }),
     Object.assign(document.createElement('dd'), { textContent: v })]));
   const notes = [];
+  if (openVm && ['running', 'open'].includes(list.state(openVm.id))) notes.push(['warn', 'It\'s open in another tab: here too, this one would keep its disk writes in memory only']);
+  if (url && !openVm && vms.some((vm) => vm.id === info?.id)) {
+    notes.push(['', 'Start makes a new machine with a disk of its own. The link opens the first one of this image']);
+  }
   if (!info && s.image !== '') notes.push(['warn', 'This image\'s vm.json can\'t be read from here: the console says why when it starts']);
   if (url && info) {
     const p = prebuiltNote(s, url, info);
@@ -403,17 +476,62 @@ function netHint(s) {
   return url ? lnaHint(s.net === 'wisp' ? 'the Wisp server' : 'the CORS proxy', url, knownState(url, lnaStates)) : null;
 }
 
-// Start: remembered for the image, the secrets into this tab (a Wisp token, a Tailscale key), then
+// Makes the new VM of the form, for `s.image`: the image's default one if this browser hasn't it yet,
+// else another. Returns its record, null if there can't be one (the image's vm.json can't be read:
+// the console says why; or nothing can be stored: its machine runs without).
+async function makeVm(s) {
+  const base = await imageBase(s.image);
+  if (!base) return null;
+  const of = { image: { url: s.image, id: base.hex }, disks: base.disks, owner: base.owner };
+  const own = nameText(shortImage(s.image));
+  // (What an older page left of the image is that default one's.)
+  if (!(await defaultOf(s.image)) && (await leftOf(base))) await openDefault({ ...of, name: own });
+  vms = await listVms();
+  const name = nameText($('vm-name').value) || freeName(own, vms);
+  if (await defaultOf(s.image)) return createVm({ ...of, name });
+  const vm = await openDefault({ ...of, name });
+  return vm.unsaved ? null : vm;
+}
+
+// Whether a page from before there were VMs left disk writes or snapshots of the image.
+async function leftOf(base) {
+  const place = await defaultPlace({ image: { id: base.hex }, disks: base.disks, owner: base.owner });
+  return (await hasWrites(place.disks).catch(() => false)) || (await listSnapshots(base.hex, place.snapshots)).length > 0;
+}
+
+// Start: the VM made if it's a new one, the settings remembered for it (`keep`), the secrets into this tab (a Wisp token, a Tailscale key), then
 // the console. A server on this device or the local network, from a page on the web: Chrome's
 // prompt for it now (lna.js askLocalNetwork), while the user is here, and the console after the answer.
-async function start(s = read()) {
+let starting = false;
+async function start(s = read(), { keep = true } = {}) {
+  if (starting) return;
   const bad = problem(s);
-  if (bad || ($('boot').value === 'resume' && !s.resume)) {
+  if (bad || byId('start').disabled || ($('boot').value === 'resume' && !s.resume)) {
     byId('problem').scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
   if (s.reset && !confirm('Discard this machine\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
-  await remember(s);
+  starting = true;
+  try {
+    await startNow(s, keep);
+  } catch (e) {
+    byId('problem').hidden = false;
+    byId('problem').textContent = `It can't start: ${e.message}`;
+    byId('problem').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } finally {
+    starting = false;
+  }
+}
+async function startNow(s, keep) {
+  if (!openVm) {
+    const vm = await makeVm(s);
+    if (vm) {
+      openVm = vm;
+      byUrl = !!vm.default;
+      s.vm = byUrl ? '' : vm.id;
+    }
+  }
+  if (keep) await remember(s);
   keepSecrets(s, settingsUrl(s, CONSOLE));
   const url = netUrl(s);
   if (url && knownState(url, lnaStates) === 'prompt') {
@@ -455,61 +573,113 @@ function presets() {
     go.textContent = 'Start';
     go.onclick = async (e) => {
       e.stopPropagation();
-      await show(settings());
-      start();
+      if (starting) return;
+      await show(settings(), p.once ? {} : { create: true, name: freeName(p.title, vms) });
+      start(read(), { keep: !p.once });
     };
     const edit = document.createElement('button');
     edit.type = 'button';
     edit.className = 'btn';
-    edit.textContent = 'Customize';
+    edit.textContent = p.other ? 'Choose' : 'Customize';
+    for (const b of [go, edit]) b.setAttribute('aria-label', `${b.textContent}: ${p.title}`);
     const customize = async () => {
+      await show(settings(), p.once ? {} : { create: true, name: p.other ? null : freeName(p.title, vms), other: !!p.other });
       for (const c of box.children) c.classList.toggle('on', c === card);
-      await show(settings());
-      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      showForm();
+      if (p.other) $('image-url').focus({ preventScroll: true });
     };
     edit.onclick = (e) => {
       e.stopPropagation();
       customize();
     };
     card.onclick = customize;
-    acts.append(go, edit);
+    acts.append(...(p.other ? [edit] : [go, edit]));
     card.append(ico, title, text, acts);
     return card;
   }));
 }
 
-async function lastMachine() {
-  let last = null;
-  try {
-    last = JSON.parse(localStorage.getItem(LAST_KEY));
-  } catch {}
-  if (!last?.href) return null;
-  try {
-    if (new URL(last.href).origin !== location.origin) return null;
-  } catch {
-    return null;
+const showForm = () => form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+// "New VM" is open while there is no VM, and after its button.
+let newOpen = false;
+function showNew(open) {
+  newOpen = open;
+  byId('new').hidden = vms.length > 0 && !open;
+  byId('new-button').setAttribute('aria-expanded', String(!byId('new').hidden));
+}
+
+const list = vmList(byId('vm-list'), {
+  imageName: (url) => (imageKey(url) === '' || IMAGES.some((i) => i.value === url) ? imageName(imageKey(url)) : shown(url)),
+  stale: (vm) => stale.has(vm.id),
+  start: async (vm, suspended) => {
+    if (starting) return;
+    await show({ ...settingsFor(vm), resume: suspended?.id ?? '' });
+    // (Its snapshot is of an image from before an update: its disk is as it was then.)
+    if (suspended && read().resume !== suspended.id) {
+      setRadio('boot', '');
+      await update();
+    }
+    start();
+  },
+  settings: async (vm) => {
+    await show(settingsFor(vm));
+    showForm();
+    form.querySelector('select:enabled').focus({ preventScroll: true });
+  },
+  changed: (now) => {
+    vms = now;
+    byId('vms').hidden = vms.length === 0;
+    showNew(newOpen);
+    if (openVm) openVm = vms.find((vm) => vm.id === openVm.id) ?? openVm;
+    images.clear();
+    if (shownOnce) update();
+    checkImages();
+  },
+  removed: async (vm, left) => {
+    // (An image's default VM's are remembered by the image, not in the record that is gone.)
+    if (vm.default && !vm.image.oci && !sharesSettings(vm, left)) await forgetSettings({ vm: '', image: imageKey(vm.image.url) });
+    try {
+      if (JSON.parse(localStorage.getItem(LAST_KEY))?.vm === vm.id) localStorage.removeItem(LAST_KEY);
+    } catch {
+      // (Storage off.)
+    }
+    vms = left;
+    if (openVm?.id === vm.id) await showFirst();
+  },
+});
+
+// Which VMs' images have another disk now (the site was updated): only the site's own are asked, no
+// other site hears of this visit.
+async function checkImages() {
+  const now = new Set();
+  for (const vm of vms) {
+    const url = imageKey(vm.image.url);
+    if (vm.owner || vm.image.oci || ownerOf([url]) !== '') continue;
+    const base = await imageBase(url);
+    if (base && (vm.disks.length !== base.disks.length || vm.disks.some((d, k) => d.base?.image === k && d.base.id !== base.disks[k].id))) now.add(vm.id);
   }
-  const s = settingsOfUrl(last.href);
-  // (A VM deleted since can't start again.)
-  if (s.vm && !(await readVm(s.vm).catch(() => null))) return null;
-  const card = byId('last');
-  card.hidden = false;
-  byId('last-summary').textContent = last.summary ? `${last.vm ?? shortImage(s.image)}: ${last.summary}` : short(s);
-  const ago = Math.max(0, Date.now() - last.at);
-  byId('last-when').textContent = ago < 60_000 ? 'just now' : ago < 3600_000 ? `${Math.round(ago / 60_000)} min ago` :
-    ago < 86400_000 ? `${Math.round(ago / 3600_000)} h ago` : new Date(last.at).toLocaleDateString();
-  byId('last-url').textContent = last.href.replace(`${location.origin}`, '');
-  byId('last-start').onclick = async () => {
-    const again = withRemembered(settingsOfUrl(last.href));
-    // (Settings a newer version of the page refuses: the form says why.)
-    if (problem(again)) await show(again);
-    start(again);
-  };
-  byId('last-edit').onclick = async () => {
-    await show(s);
-    form.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
-  return s;
+  if ([...now].sort().join() === [...stale].sort().join()) return;
+  stale = now;
+  await list.refresh();
+}
+
+// What the form shows by itself: the VM that ran last, else a new one of the site's image.
+let shownOnce = false;
+async function showFirst() {
+  const first = vms.find((vm) => !stale.has(vm.id)) ?? vms[0];
+  if (first) await show(settingsFor(first));
+  else if (await imageBase('')) await show(await settingsForNew(''), { create: true });
+  else await show(withRemembered(defaults()), { create: true, other: true });
+}
+
+// An image of the site that an older page left disk writes or snapshots of, from before there were
+// VMs: its default VM, as if it had been opened (vms.js: only a record is written).
+async function adopt(image) {
+  const base = await imageBase(image);
+  if (!base || (await defaultOf(image)) || !(await leftOf(base))) return;
+  await openDefault({ image: { url: image, id: base.hex }, disks: base.disks, owner: base.owner, name: nameText(shortImage(image)) });
+  await list.refresh();
 }
 
 async function main() {
@@ -527,7 +697,8 @@ async function main() {
   if (!window.showDirectoryPicker) $('share').querySelector('option[value="pick"]').disabled = true;
   presets();
   // A server without the site's demo (wasm-vm serve --kernel, --bare): its console.
-  const demo = await imageInfo('');
+  await list.refresh();
+  const demo = await imageBase('');
   if (!demo) {
     const has = async (url) => (await fetch(url, { method: 'HEAD' }).catch(() => null))?.ok;
     if ((await has('kernel')) || (await has('bare.elf'))) {
@@ -538,19 +709,26 @@ async function main() {
     byId('serve-note').textContent = 'This server has no image/ (its vm.json): pick "Another image" and give its URL.';
   }
   for (const option of $('image').options) {
-    if (option.value && option.value !== 'other') imageInfo(option.value).then((i) => (option.disabled = i === null));
+    if (option.value && option.value !== 'other') imageBase(option.value).then((i) => (option.disabled = i === null));
   }
   if (!demo) $('image').querySelector('option[value=""]').disabled = true;
-  // What to show first: the console's machine (handed over), the last one, the demo's remembered.
+  await adopt('').catch((e) => console.warn(`vms: ${e.message}`));
+  // What to show first: the console's machine (handed over), else the one that ran last.
   let handed = null;
   try {
     handed = sessionStorage.getItem(SETUP_KEY);
     sessionStorage.removeItem(SETUP_KEY);
   } catch {}
-  const last = await lastMachine();
-  if (handed) await show({ ...settingsOfUrl(handed), fresh: '', resume: '', reset: false });
-  else if (last) await show(last.vm ? last : rememberedFor(last.image));
-  else await show(rememberedFor(demo ? '' : 'other'));
+  if (handed) {
+    const url = new URL(handed);
+    const s = withRemembered({ ...settingsOf(url), fresh: '', resume: '', reset: false });
+    const vm = await vmOfUrl(s, new URLSearchParams(url.hash.slice(1)));
+    await show({ ...s, vm: vm?.id ?? '' }, vm ? {} : { create: true });
+  } else {
+    await showFirst();
+  }
+  shownOnce = true;
+  for (const { value } of IMAGES) if (value) adopt(value).catch((e) => console.warn(`vms: ${e.message}`));
   form.addEventListener('input', () => update());
   form.addEventListener('change', async (e) => {
     const name = e.target.name;
@@ -563,10 +741,13 @@ async function main() {
     }
     if (name === 'image' || name === 'image-url') {
       const image = read().image;
-      if (image !== '' || name === 'image') await show(rememberedFor(image));
+      const typed = named ? $('vm-name').value : null;
+      if (image !== '' || name === 'image') await show(await settingsForNew(image), { create: true, name: typed });
       else update();
+      named = typed !== null;
       return;
     }
+    if (name === 'vm-name') named = e.target.value.trim() !== '';
     if (name === 'check' && e.target.checked) {
       $('smp').value = '1';
       setRadio('gpu', '2d');
@@ -592,14 +773,22 @@ async function main() {
   };
   byId('defaults').onclick = async () => {
     const s = read();
-    await forgetSettings(s);
-    await show(withRemembered({ ...defaults(), vm: s.vm, image: s.image }));
+    if (openVm) await forgetSettings(s);
+    await show(withRemembered({ ...defaults(), vm: s.vm, image: s.image }), draft());
+  };
+  byId('new-button').onclick = () => {
+    const open = byId('new').hidden;
+    showNew(open);
+    if (!open) return;
+    byId('new').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    byId('presets').querySelector('button').focus({ preventScroll: true });
   };
   // Back from the console with the browser's Back (a page from the cache): its snapshots may be new.
   addEventListener('pageshow', async (e) => {
     if (!e.persisted) return;
     images.clear();
-    await show(read());
+    await list.refresh();
+    await show(read(), draft());
   });
 }
 
