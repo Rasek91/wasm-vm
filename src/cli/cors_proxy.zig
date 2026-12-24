@@ -18,7 +18,8 @@
 //! - the egress policy of `wasm-vm wisp` (src/wisp/policy.zig): private, loopback, link-local
 //!   (cloud metadata) and other non-public addresses are refused unless `--allow` names them,
 //!   every address a name resolves to is checked, and the proxy connects only to a checked one
-//!   (so a name pointed at a private address stays blocked);
+//!   (so a name pointed at a private address stays blocked); with `--deny-local-nets` the networks
+//!   this machine is on too, whose addresses may be public;
 //! - only GET and HEAD; `--origin` limits the pages that may use it;
 //! - it answers fetch() only: a browser that opens or frames one of its URLs (Sec-Fetch-Mode and
 //!   -Dest say so) gets a 403, and every answer is sandboxed (Content-Security-Policy), so a
@@ -71,6 +72,9 @@ pub const usage =
     \\  --deny <rule>       deny a CIDR / IP, port or hostname; wins over --allow; repeatable
     \\  --allow-only        allow only the hosts and CIDRs --allow names (port rules don't
     \\                      count: the ports are 80, 443 and the allowed ones anyway)
+    \\  --deny-local-nets   deny the networks this machine is on and its own addresses, public
+    \\                      ones too (a LAN's IPv6, a VPS), and follow their changes; an
+    \\                      --allow CIDR lifts it
     \\  --origin <origin>   allowed page Origin (e.g. https://user.github.io); repeatable;
     \\                      default: any
     \\  --public-host <name>  a name this proxy is reached by (behind a reverse proxy) for requests
@@ -96,6 +100,7 @@ pub const Options = struct {
     allow: []const wisp.policy.Rule = &.{},
     deny: []const wisp.policy.Rule = &.{},
     allow_only: bool = false,
+    deny_local_nets: bool = false,
     origins: []const []const u8 = &.{},
     public_hosts: []const []const u8 = &.{},
     max_connections: u32 = 64,
@@ -113,6 +118,10 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--allow-only")) {
             options.allow_only = true;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--deny-local-nets")) {
+            options.deny_local_nets = true;
             continue;
         }
         if (std.mem.eql(u8, flag, "--registry")) {
@@ -191,12 +200,21 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
     };
 
     const address = try net.IpAddress.parse(options.addr, options.port);
-    const policy: Policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only };
+    var policy: Policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only };
     if (!safeToListen(address, token != null, policy.restrictsAddresses())) {
         log.err("--addr {s} is not a loopback address: anyone who reaches it could use the proxy. " ++
             "Give it a token (--token-file, --token-env) or an allow-list (--allow <host> ... --allow-only)", .{options.addr});
         return error.OpenProxy;
     }
+
+    var local: wisp.localnets.LocalNets = undefined;
+    if (options.deny_local_nets) {
+        try wisp_cli.startLocalNets(&local, gpa, io);
+        policy.local = &local;
+    }
+    defer if (options.deny_local_nets) local.deinit();
+    var watching: ?Io.Future(Io.Cancelable!void) = if (options.deny_local_nets) try io.concurrent(wisp.localnets.LocalNets.watch, .{&local}) else null;
+    defer if (watching) |*w| w.cancel(io) catch {};
 
     var proxy: Proxy = try .init(gpa, io, .{
         .policy = policy,
@@ -1175,19 +1193,19 @@ test parseArgs {
     try testing.expectEqualStrings("127.0.0.1", defaults.addr);
     try testing.expectEqual(8082, defaults.port);
     try testing.expectEqual(null, defaults.token_file);
-    try testing.expect(!defaults.allow_only);
+    try testing.expect(!defaults.allow_only and !defaults.deny_local_nets);
 
     const o = try parseArgs(arena, &.{
-        "--addr",  "0.0.0.0",       "--port",       "9000",   "--token-env", "T",        "--allow",     "deb.debian.org",
-        "--allow", "port:8080",     "--allow-only", "--deny", "1.1.1.1",     "--origin", "https://a.b", "--max-conns",
-        "8",       "--public-host", "p.test",
+        "--addr",  "0.0.0.0",       "--port",       "9000",              "--token-env", "T",        "--allow",     "deb.debian.org",
+        "--allow", "port:8080",     "--allow-only", "--deny",            "1.1.1.1",     "--origin", "https://a.b", "--max-conns",
+        "8",       "--public-host", "p.test",       "--deny-local-nets",
     });
     try testing.expectEqualStrings("0.0.0.0", o.addr);
     try testing.expectEqual(9000, o.port);
     try testing.expectEqualStrings("T", o.token_env.?);
     try testing.expectEqual(2, o.allow.len);
     try testing.expectEqual(1, o.deny.len);
-    try testing.expect(o.allow_only);
+    try testing.expect(o.allow_only and o.deny_local_nets);
     try testing.expectEqualStrings("https://a.b", o.origins[0]);
     try testing.expectEqual(8, o.max_connections);
     try testing.expectEqualStrings("p.test", o.public_hosts[0]);
@@ -1677,6 +1695,50 @@ test "end to end: CORS headers, ranges, HEAD, redirects, preflight, tokens and r
     try testing.expectEqual(401, got.status);
     try testing.expectEqual(null, got.header("www-authenticate"));
     try testing.expect(std.mem.indexOf(u8, got.header("access-control-expose-headers").?, "WWW-Authenticate") == null);
+}
+
+test "--deny-local-nets: this machine's networks are refused, by address or redirect, and as they change" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+
+    const Fake = wisp.localnets.Fake;
+    Fake.nets = &.{ "5.6.7.8/24", "2a02:1:2:3::5/64" };
+    var local: wisp.localnets.LocalNets = try .init(testing.allocator, io, Fake.read);
+    defer local.deinit();
+    var port_rule: [16]u8 = undefined;
+    var proxy: Proxy = try .init(testing.allocator, io, .{ .policy = .{
+        .allow = &.{ try .parse("127.0.0.1"), try .parse(try std.fmt.bufPrint(&port_rule, "port:{d}", .{up_port})) },
+        .local = &local,
+    } });
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+
+    var t: [512]u8 = undefined;
+    for ([_][]const u8{ "http://5.6.7.1/", "http://[2a02:1:2:3::1]/", "http://[::ffff:5.6.7.1]/", "http://[64:ff9b::506:701]/", "http://[2a02:1:2:4::1]/" }, 0..) |url, i| {
+        // The last one is on the network it gets while it runs.
+        if (i == 4) {
+            Fake.nets = &.{"2a02:1:2:4::5/64"};
+            try testing.expect(try local.refresh());
+        }
+        var got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/{s}", .{url}), "");
+        try testing.expectEqual(403, got.status);
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/to/{x}", .{ up_port, url }), "");
+        try testing.expectEqual(403, got.status);
+    }
+    // The others are as they were (an --allow CIDR covers the test's server).
+    const got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/file", .{up_port}), "");
+    try testing.expectEqualStrings(Upstream.file, got.bodyText());
 }
 
 test "one request in is one request out: nothing smuggled in the URL, a redirect or a header" {

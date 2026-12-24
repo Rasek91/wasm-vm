@@ -4,11 +4,13 @@
 pub const frame = @import("frame.zig");
 pub const client = @import("client.zig");
 pub const policy = @import("policy.zig");
+pub const localnets = @import("localnets.zig");
 pub const server = @import("server.zig");
 
 test {
     _ = frame;
     _ = client;
     _ = policy;
+    _ = localnets;
     _ = server;
 }

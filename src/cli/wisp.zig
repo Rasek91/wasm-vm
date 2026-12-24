@@ -27,6 +27,9 @@ pub const usage =
     \\                      or hostname, and with --allow port: rules one of those ports
     \\                      (port rules alone restrict the ports only: --allow port:443
     \\                      --allow-only is any public address on port 443)
+    \\  --deny-local-nets   deny the networks this machine is on and its own addresses, public
+    \\                      ones too (a LAN's IPv6, a VPS), and follow their changes; an
+    \\                      --allow CIDR lifts it
     \\  --origin <origin>   allowed browser Origin (e.g. https://user.github.io); repeatable;
     \\                      default: any
     \\  --max-streams <n>   streams per connection (default: 128)
@@ -74,6 +77,7 @@ pub const Options = struct {
     allow: []const wisp.policy.Rule = &.{},
     deny: []const wisp.policy.Rule = &.{},
     allow_only: bool = false,
+    deny_local_nets: bool = false,
     origins: []const []const u8 = &.{},
     max_streams: u32 = 128,
     max_connections: u32 = 256,
@@ -101,6 +105,9 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
             continue;
         } else if (std.mem.eql(u8, flag, "--allow-only")) {
             options.allow_only = true;
+            continue;
+        } else if (std.mem.eql(u8, flag, "--deny-local-nets")) {
+            options.deny_local_nets = true;
             continue;
         } else if (std.mem.eql(u8, flag, "--no-udp")) {
             options.udp = false;
@@ -192,6 +199,16 @@ pub fn validToken(token: []const u8) bool {
     return true;
 }
 
+/// `--deny-local-nets`, for `wasm-vm cors-proxy` too: this machine's networks, logged.
+pub fn startLocalNets(local: *wisp.localnets.LocalNets, gpa: std.mem.Allocator, io: Io) !void {
+    local.* = wisp.localnets.LocalNets.init(gpa, io, wisp.localnets.readKernel) catch |err| {
+        std.log.scoped(.local_nets).err("--deny-local-nets: this machine's networks can't be read ({t}), so they can't be denied: not starting. " ++
+            "Name them with --deny <CIDR> instead", .{err});
+        return err;
+    };
+    local.report();
+}
+
 /// Serves until the process is killed.
 pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.process.Environ.Map) !void {
     var token: ?[]const u8 = null;
@@ -229,6 +246,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
     defer threaded.deinit();
     const wio = threaded.io();
 
+    var local: wisp.localnets.LocalNets = undefined;
+    if (options.deny_local_nets) try startLocalNets(&local, gpa, wio);
+    defer if (options.deny_local_nets) local.deinit();
+    var watching: ?Io.Future(Io.Cancelable!void) = if (options.deny_local_nets) try wio.concurrent(wisp.localnets.LocalNets.watch, .{&local}) else null;
+    defer if (watching) |*w| w.cancel(wio) catch {};
+
     const address = try Io.net.IpAddress.parse(options.addr, options.port);
     var listener = try address.listen(wio, .{ .reuse_address = true });
     defer listener.deinit(wio);
@@ -239,7 +262,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
     }
 
     var server: wisp.server.Server = .init(gpa, wio, .{
-        .policy = .{ .allow = options.allow, .deny = options.deny, .allow_only = options.allow_only },
+        .policy = .{
+            .allow = options.allow,
+            .deny = options.deny,
+            .allow_only = options.allow_only,
+            .local = if (options.deny_local_nets) &local else null,
+        },
         .token = token,
         .path = options.path,
         .origins = options.origins,
@@ -296,20 +324,21 @@ test parseArgs {
     try std.testing.expect(defaults.half_close and defaults.icmp and defaults.downlink_half_close and defaults.icmp_errors and defaults.downlink_credit);
     try std.testing.expect(defaults.tcp_icmp_errors);
     try std.testing.expectEqual(16, defaults.probe_rate);
+    try std.testing.expect(!defaults.deny_local_nets);
 
     const o = try parseArgs(arena, &.{
-        "--insecure-no-token",  "--addr",       "0.0.0.0",         "--port",    "7860",                     "--path",           "/wisp/",
-        "--allow",              "10.0.0.0/8",   "--allow",         "port:25",   "--deny",                   "1.1.1.1",          "--allow-only",
-        "--origin",             "https://a.b",  "--rate",          "2M",        "--max-streams",            "16",               "--max-conns",
-        "4",                    "--no-udp",     "--no-half-close", "--no-icmp", "--no-downlink-half-close", "--no-icmp-errors", "--no-downlink-credit",
-        "--no-tcp-icmp-errors", "--probe-rate", "3",
+        "--insecure-no-token",  "--addr",       "0.0.0.0",         "--port",            "7860",                     "--path",           "/wisp/",
+        "--allow",              "10.0.0.0/8",   "--allow",         "port:25",           "--deny",                   "1.1.1.1",          "--allow-only",
+        "--origin",             "https://a.b",  "--rate",          "2M",                "--max-streams",            "16",               "--max-conns",
+        "4",                    "--no-udp",     "--no-half-close", "--no-icmp",         "--no-downlink-half-close", "--no-icmp-errors", "--no-downlink-credit",
+        "--no-tcp-icmp-errors", "--probe-rate", "3",               "--deny-local-nets",
     });
     try std.testing.expect(o.insecure_no_token);
     try std.testing.expectEqual(7860, o.port);
     try std.testing.expectEqualStrings("/wisp/", o.path);
     try std.testing.expectEqual(2, o.allow.len);
     try std.testing.expectEqual(1, o.deny.len);
-    try std.testing.expect(o.allow_only);
+    try std.testing.expect(o.allow_only and o.deny_local_nets);
     try std.testing.expectEqualStrings("https://a.b", o.origins[0]);
     try std.testing.expectEqual(2 << 20, o.rate);
     try std.testing.expectEqual(16, o.max_streams);
