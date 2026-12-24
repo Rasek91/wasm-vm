@@ -101,8 +101,8 @@ pub const Status = enum(u32) {
     snapshot_too_large,
     /// `vm_snapshot_load`: not a snapshot, or a damaged one.
     snapshot_corrupt,
-    /// `vm_snapshot_load`: a snapshot of another machine, image or engine build (`vm_snapshot_text`
-    /// says what differs).
+    /// `vm_snapshot_load`: a snapshot of another machine or image, or in another format or layout
+    /// (`vm_snapshot_text` says what differs).
     snapshot_mismatch,
     /// `vm_snapshot_save`: the machine has a 3D display, whose renderer's state (in the page's
     /// WebGL context) a snapshot can't keep.
@@ -620,7 +620,7 @@ pub const Vm = struct {
         vm.ram_fresh = false;
         var states: [smp.max_cpus]*state.State = undefined;
         for (vm.cpus[0..vm.n_cpus], states[0..vm.n_cpus]) |c, *st| st.* = &c.slot.state;
-        return snap.load(&vm.machine, vm.parts(&states), comptime pack(build_options.version), image_id, bytes, out, why);
+        return snap.load(&vm.machine, vm.parts(&states), image_id, bytes, out, why);
     }
 
     fn parts(vm: *Vm, states: *[smp.max_cpus]*state.State) snap.Parts {
@@ -1593,6 +1593,12 @@ var snapshot_len: usize = 0;
 var snapshot_extents: []const snap.Extent = &.{};
 var snapshot_text: [512]u8 = undefined;
 var snapshot_text_len: usize = 0;
+
+comptime {
+    // Which snapshots this build loads, as an export's name: the page reads it off the compiled
+    // module, without a memory for an instance (web/snapshot.js `engineState`).
+    if (is_wasm) @export(&version, .{ .name = std.fmt.comptimePrint("snapshots:{f}:{d}:{x:0>16}", .{ build_options.version, snap.format_version, snap.layout }) });
+}
 
 export fn vm_snapshot_buffer() u32 {
     return address(&snapshot_buffer);

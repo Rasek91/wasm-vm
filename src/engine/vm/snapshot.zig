@@ -2,10 +2,11 @@
 //! can resume it instead of booting (web/snapshot.js).
 //!
 //! A snapshot is a `Header`, then the sections, then the data:
-//! - The header says what the snapshot is of: the format, the engine (its version and the layout of
-//!   everything saved as raw bytes, `layout`), the memory model, the vCPUs, the RAM, the image (an
-//!   id the page gives) and the devices in their virtio-mmio slots. A machine only loads a snapshot
-//!   whose header matches its own (`Config.check` says what doesn't).
+//! - The header says what the snapshot is of: the format, the layout of everything saved as raw
+//!   bytes (`layout`), the memory model, the vCPUs, the RAM, the image (an id the page gives) and
+//!   the devices in their virtio-mmio slots. A machine only loads a snapshot whose header matches
+//!   its own (`Config.check` says what doesn't). The engine's version is there too, but isn't
+//!   compared: another build loads the snapshot if all that matches ("Other builds" below).
 //! - The sections hold the state: each vCPU's registers, timers and PSCI power state, the machine's
 //!   clock bookkeeping, and every device's state (each device saves and loads its own), all as a
 //!   tag, a length and the bytes. They end with the RAM's and the display pool's page lists.
@@ -21,6 +22,20 @@
 //! restored: net/nat.zig starts over), check mode's reference machine (the same as the vCPU's at a
 //! snapshot: main.zig `Vm.snapshot` checks, and a load copies it again) and anything the page
 //! keeps.
+//!
+//! Other builds: `layout` sees a change of the saved types, but not of what their values mean. A
+//! change of one of these must raise `format_version`, or a snapshot of the build before resumes
+//! into a wrong machine:
+//! - What a saved field says: its unit, its encoding, what 0 is, which of two fields holds the
+//!   current value (the vCPU's registers: `State.get`, `exception.selectSp`; the `Timer`'s rates;
+//!   the GIC's bits; pool offsets and RAM offsets in the devices).
+//! - What a section holds, and in which order (`save`, and each device's).
+//! - What the guest found out at its boot and goes on using: an address or interrupt of a device, a
+//!   CPU feature (ID registers), a device's feature. Something new is fine (this guest doesn't use
+//!   it), as long as the state from before means that it's off. Something gone or moved is not.
+//! What the engine derives (translations, lines and deadlines, damage, hash tables) belongs here
+//! only if a load can't work it out again. The last test in this file notices the changes a program
+//! can see, and asks.
 
 const std = @import("std");
 const machine = @import("machine.zig");
@@ -28,6 +43,7 @@ const Machine = machine.Machine;
 const state = @import("../cpu/state.zig");
 const State = state.State;
 const smp = @import("../cpu/smp.zig");
+const sysreg = @import("../cpu/sysreg.zig");
 const timer = @import("../dev/timer.zig");
 const gic = @import("../dev/gic.zig");
 const Pl011 = @import("../dev/pl011.zig").Pl011;
@@ -42,7 +58,8 @@ const input = @import("../dev/virtio/input.zig");
 const console = @import("../dev/virtio/console.zig");
 
 pub const magic = "wvm-snap".*;
-/// Bumped when the format changes in a way `layout` doesn't see.
+/// Raised when a snapshot of the build before would mean something else to this one and `layout`
+/// doesn't see it ("Other builds" above).
 pub const format_version = 1;
 /// Pages in the RAM's page list.
 pub const page_size = 4096;
@@ -67,8 +84,9 @@ pub const Writer = struct {
         w.end += b.len;
     }
 
-    /// The bytes of `v` as they are in memory (plain data of this engine build: `layout` covers it).
+    /// The bytes of `v` as they are in memory: a number, an array or one of the types `layout` is of.
     pub fn value(w: *Writer, v: anytype) Error!void {
+        comptime if (!covered(@TypeOf(v))) @compileError(@typeName(@TypeOf(v)) ++ " goes into snapshots, but isn't in `raw_types`");
         try w.bytes(std.mem.asBytes(&v));
     }
 
@@ -211,11 +229,11 @@ pub const Config = extern struct {
     };
 };
 
-/// The snapshot's first bytes (web/snapshot.js reads `sections_len` and `data_offset`).
+/// The snapshot's first bytes (web/snapshot.js reads `format` to `data_offset`).
 pub const Header = extern struct {
     magic: [8]u8 = magic,
     format: u32 = format_version,
-    /// The engine's version (main.zig `version`).
+    /// The version of the engine that saved it (main.zig `version`).
     engine: u32,
     layout: u64 = layout,
     /// The sections after the header and their CRC-32.
@@ -231,6 +249,9 @@ pub const Header = extern struct {
 
 comptime {
     // web/snapshot.js reads these.
+    std.debug.assert(@offsetOf(Header, "format") == 8);
+    std.debug.assert(@offsetOf(Header, "engine") == 12);
+    std.debug.assert(@offsetOf(Header, "layout") == 16);
     std.debug.assert(@offsetOf(Header, "sections_len") == 24);
     std.debug.assert(@offsetOf(Header, "data_offset") == 32);
     std.debug.assert(@offsetOf(Header, "data_len") == 40);
@@ -245,36 +266,66 @@ pub const Extent = extern struct {
     len: f64,
 };
 
-/// Everything the snapshot holds as raw bytes, by type, field offset and size: a build where any
-/// of them differ can't load the snapshots of this one.
-pub const layout: u64 = fingerprint(.{
-    State,           state.FastTlb, timer.Timer, smp.Power,
-    gic.Gic,         Pl011,         Pl031,       mmio.Transport.Regs,
-    queue.Queue,     blk.Request,   blk.Blk,     net.Net,
-    p9.P9,           p9.Server,     p9.Request,  gpu.Gpu,
-    gpu.Resource,    gpu.Display,   gpu.Scanout, gpu.Cursor,
-    input.Input,     input.Event,   Config,      Slot,
-    console.Control, console.Stats,
-});
+/// The types whose values the snapshot holds as raw bytes (`Writer.value` takes no others, but for
+/// numbers and arrays), and the vCPU's register numbers, which index its saved registers.
+const raw_types = .{
+    state.Reg,                    timer.Timer,               smp.Power,
+    gic.Gic,                      @FieldType(Pl011, "regs"), @FieldType(Pl031, "regs"),
+    mmio.Transport.Regs,          blk.Request,               input.Kind,
+    input.Stats,                  input.Event,               gpu.Resource,
+    gpu.Scanout,                  gpu.Cursor,                gpu.Replug,
+    gpu.Stats,                    gpu.Display,               console.Control,
+    console.Stats,                p9.Stats,                  p9.Kind,
+    @FieldType(p9.Node, "state"), p9.Fid,                    Config,
+    Slot,                         Run,
+};
 
-fn fingerprint(comptime types: anytype) u64 {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        var h = std.hash.Fnv1a_64.init();
-        for (types) |T| {
-            h.update(@typeName(T));
-            h.update(std.mem.asBytes(&@as(u64, @sizeOf(T))));
-            switch (@typeInfo(T)) {
-                .@"struct" => |s| for (s.fields) |f| {
-                    h.update(f.name);
-                    h.update(@typeName(f.type));
-                    h.update(std.mem.asBytes(&@as(u64, @offsetOf(T, f.name))));
-                    h.update(std.mem.asBytes(&@as(u64, @sizeOf(f.type))));
-                },
-                else => {},
-            }
-        }
-        return h.final();
+fn covered(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool => true,
+        .array => |a| covered(a.child),
+        .vector => |v| covered(v.child),
+        else => for (raw_types) |R| {
+            if (R == T) break true;
+        } else false,
+    };
+}
+
+/// What the raw bytes in a snapshot are: the fields of `raw_types` with their offsets, types and the
+/// names of their values, all the way down, and the sizes that offsets and page numbers count in. A
+/// build where any of it differs can't load the snapshots of this one. (web/snapshot.js reads it
+/// from the name of an export, main.zig.)
+pub const layout: u64 = layout: {
+    @setEvalBranchQuota(1_000_000);
+    var h = std.hash.Fnv1a_64.init();
+    for (.{ page_size, gpu.unit, @typeInfo(@FieldType(State, "regs")).array.len }) |n| hashInt(&h, n);
+    for (raw_types) |T| hashType(&h, T);
+    break :layout h.final();
+};
+
+fn hashInt(comptime h: *std.hash.Fnv1a_64, comptime n: comptime_int) void {
+    h.update(&std.mem.toBytes(@as(u64, @bitCast(@as(i64, n)))));
+}
+
+fn hashType(comptime h: *std.hash.Fnv1a_64, comptime T: type) void {
+    h.update(@tagName(@typeInfo(T)));
+    hashInt(h, @sizeOf(T));
+    switch (@typeInfo(T)) {
+        .int => |i| h.update(@tagName(i.signedness)),
+        .array => |a| hashType(h, a.child),
+        .vector => |v| hashType(h, v.child),
+        .optional => |o| hashType(h, o.child),
+        .@"enum" => |e| for (e.fields) |f| {
+            h.update(f.name);
+            hashInt(h, f.value);
+        },
+        .@"struct" => |s| for (s.fields) |f| {
+            h.update(f.name);
+            hashInt(h, @bitOffsetOf(T, f.name));
+            hashType(h, f.type);
+        },
+        .bool, .float, .pointer => {},
+        else => @compileError("no " ++ @typeName(T) ++ " in snapshots"),
     }
 }
 
@@ -505,7 +556,7 @@ fn loadCpu(s: *State, mb: *smp.Mailbox, r: *Reader, virtual_time: bool) Error!vo
 
 /// Why `load` failed.
 pub const LoadError = Error || error{
-    /// Not a snapshot of this machine (or of this engine build): `why` says why.
+    /// Not a snapshot of this machine (or of a build with another format or layout): `why` says why.
     Mismatch,
 };
 
@@ -513,12 +564,8 @@ pub const LoadError = Error || error{
 /// like the one it was taken of (the header says how, which `load` checks first) and not running.
 /// Returns the extents whose memory the snapshot's data goes into (in `out`, after it). Then the
 /// caller loads the data and drops the translations (`Vm.restored` in main.zig).
-pub fn load(m: *Machine, parts: Parts, engine: u32, image: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) LoadError![]const Extent {
+pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) LoadError![]const Extent {
     const header = try readHeader(bytes, why);
-    if (header.engine != engine) {
-        why.print("the snapshot is of engine {x:0>6}, this is {x:0>6}", .{ header.engine, engine }) catch {};
-        return error.Mismatch;
-    }
     if (!Config.of(m, image).check(&header.config, why)) return error.Mismatch;
     if (bytes.len < header_len + header.sections_len) return error.Corrupt;
     const sections = bytes[header_len..][0..header.sections_len];
@@ -610,7 +657,7 @@ pub fn readHeader(bytes: []const u8, why: *std.Io.Writer) LoadError!Header {
     @memcpy(std.mem.asBytes(&header), bytes[0..@sizeOf(Header)]);
     if (!std.mem.eql(u8, &header.magic, &magic)) return error.Corrupt;
     if (header.format != format_version or header.layout != layout) {
-        why.print("the snapshot is of another engine build (format {d}, layout {x:0>16}; this one: {d}, {x:0>16})", .{ header.format, header.layout, format_version, layout }) catch {};
+        why.print("the snapshot is of an engine build that saves the machine another way (format {d}, layout {x:0>16}; this one: {d}, {x:0>16})", .{ header.format, header.layout, format_version, layout }) catch {};
         return error.Mismatch;
     }
     return header;
@@ -814,7 +861,7 @@ test "save and load a machine: vCPUs, devices, RAM and the display pool" {
     var why_buf: [256]u8 = undefined;
     var why: std.Io.Writer = .fixed(&why_buf);
     var c_states: [smp.max_cpus]*State = undefined;
-    const extents = try load(n, c.parts(&c_states), 0x010203, test_image, snap, buf, &why);
+    const extents = try load(n, c.parts(&c_states), test_image, snap, buf, &why);
     var at: usize = 0;
     for (extents) |e| {
         const p: [*]u8 = @ptrFromInt(@as(usize, @intFromFloat(e.addr)));
@@ -909,7 +956,6 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
     const Case = struct {
         n_cpus: u32 = 2,
         net: bool = true,
-        engine: u32 = 0x010203,
         image: [32]u8 = test_image,
         /// Changes the snapshot.
         edit: ?*const fn ([]u8) void = null,
@@ -923,6 +969,9 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
         fn layout_(b: []u8) void {
             b[@offsetOf(Header, "layout")] ^= 1;
         }
+        fn format_(b: []u8) void {
+            b[@offsetOf(Header, "format")] += 1;
+        }
         fn crc_(b: []u8) void {
             b[header_len + 9] ^= 0x40;
         }
@@ -934,9 +983,9 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
         .{ .n_cpus = 1, .err = error.Mismatch, .why = "the snapshot has 2 vCPUs, this machine 1" },
         .{ .net = false, .err = error.Mismatch, .why = "the snapshot's devices are blk(2048 sectors) net p9 gpu keyboard tablet mouse, this machine's blk(2048 sectors) p9 gpu keyboard tablet mouse" },
         .{ .image = @splat(1), .err = error.Mismatch, .why = "the snapshot is of another image" },
-        .{ .engine = 0x010204, .err = error.Mismatch, .why = "the snapshot is of engine 010203, this is 010204" },
         .{ .edit = edits.magic_, .err = error.Corrupt },
-        .{ .edit = edits.layout_, .err = error.Mismatch, .why = "the snapshot is of another engine build" },
+        .{ .edit = edits.layout_, .err = error.Mismatch, .why = "the snapshot is of an engine build that saves the machine another way" },
+        .{ .edit = edits.format_, .err = error.Mismatch, .why = "the snapshot is of an engine build that saves the machine another way" },
         .{ .edit = edits.crc_, .err = error.Corrupt },
         .{ .edit = edits.truncate, .err = error.Corrupt },
     };
@@ -949,7 +998,7 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
         var why_buf: [256]u8 = undefined;
         var why: std.Io.Writer = .fixed(&why_buf);
         var c_states: [smp.max_cpus]*State = undefined;
-        try std.testing.expectError(case.err, load(&c.t.machine, c.parts(&c_states), case.engine, case.image, bytes, buf, &why));
+        try std.testing.expectError(case.err, load(&c.t.machine, c.parts(&c_states), case.image, bytes, buf, &why));
         try std.testing.expect(std.mem.startsWith(u8, why.buffered(), case.why));
     }
     // A machine with other RAM.
@@ -958,7 +1007,7 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
     var why_buf: [256]u8 = undefined;
     var why: std.Io.Writer = .fixed(&why_buf);
     var one = [_]*State{&t.state};
-    try std.testing.expectError(error.Mismatch, load(&t.machine, .{ .cpus = &one }, 0x010203, test_image, snap, buf, &why));
+    try std.testing.expectError(error.Mismatch, load(&t.machine, .{ .cpus = &one }, test_image, snap, buf, &why));
     try std.testing.expectEqualStrings("the snapshot has 2 vCPUs, this machine 1", why.buffered());
 }
 
@@ -969,4 +1018,50 @@ test "save fails cleanly when the buffer is too small" {
     var buf: [4096]u8 align(16) = undefined;
     var states: [smp.max_cpus]*State = undefined;
     try std.testing.expectError(error.NoSpace, save(&a.t.machine, a.parts(&states), 1, test_image, 0, &buf));
+}
+
+// A change here isn't a mistake, but users have snapshots of the builds before. `layout`: they only
+// get the disk of those back, so change a saved type only if it's worth that. Otherwise ("Other
+// builds" at the top): raise `format_version` if an old snapshot would now be read wrongly, or if a
+// guest from before would miss something. Then put the new text in here.
+test "what snapshots hold and what a resumed guest relies on: raise format_version, or confirm" {
+    const gpa = std.testing.allocator;
+    const a = try Rig.create(gpa, 1, true);
+    defer a.destroy(gpa);
+    const m = &a.t.machine;
+    try std.testing.expect(m.attachConsole());
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    var states: [smp.max_cpus]*State = undefined;
+    const saved = try save(m, a.parts(&states), 0, test_image, 0, buf);
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    const w = &text.writer;
+    try w.print("format {d}, layout {x:0>16}\nsections:", .{ format_version, layout });
+    var r: Reader = .{ .buf = buf[header_len..saved.len] };
+    while (r.at < r.buf.len) {
+        const tag = r.buf[r.at..][0..4];
+        try w.print(" {s} {d}", .{ std.mem.trimEnd(u8, tag, " "), (try r.section(tag)).buf.len });
+    }
+    // What the guest found: the memory map and interrupts, the CPU, the devices' features.
+    try w.print("\nmap: {x} {x} {x} {x} {x} {d} {d}\ncpu: {x} {x} {x} {d}", .{
+        machine.gic_dist_base,     machine.gic_cpu_base, machine.vmgenid_base, machine.virtio_base, machine.ram_base,
+        machine.vmgenid_irq,       machine.virtio_irq,   sysreg.midr,          sysreg.ctr,          sysreg.dczid,
+        @as(u32, timer.frequency),
+    });
+    for (1..8) |crm| for (0..8) |op2| {
+        const id = sysreg.idRegister(@intCast(crm), @intCast(op2));
+        if (id != 0) try w.print(" {d}.{d}={x}", .{ crm, op2, id });
+    };
+    try w.writeAll("\nfeatures:");
+    for ([_]*const mmio.Transport{
+        &m.blks[0].transport, &m.net.transport, &m.p9.transport, &m.gpu.transport, &m.inputs[0].transport, &m.console.transport,
+    }) |t| try w.print(" {d}:{x}", .{ t.backend.device_id, t.backend.features });
+    try std.testing.expectEqualStrings(
+        \\format 1, layout 350be5cc991befa4
+        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 354 ram 4 pool 4
+        \\map: 8000000 8010000 9020000 a000000 40000000 35 48
+        \\cpu: f0570 b444c004 4 62500000 4.0=1100000000000011 5.0=101006 6.0=100212120 7.0=f000025 7.2=1000000000000000
+        \\features: 2:110006246 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002
+    , text.written());
 }

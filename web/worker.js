@@ -24,7 +24,8 @@
 // snapshot is written). A page resuming a snapshot gives vCPU 0's
 // worker `resume` (its meta.json): it sets the machine up as usual, then loads the snapshot instead
 // of booting (decompressed by the pool). The guest's clock then catches up with the time the
-// snapshot sat, in steps at quiet moments (`catchUp`; not with ?catchup=0 or in check mode).
+// snapshot sat, in steps at quiet moments (`catchUp`; not with ?catchup=0 or in check mode). With
+// `restore` (a meta.json) instead, it puts only the disks back to that snapshot, and boots.
 //
 // Check mode (one vCPU) replays: the guest's clock follows its instructions, the RTC starts at a
 // fixed time, and the host's replies reach the guest at fixed instruction counts. After every
@@ -170,7 +171,7 @@ onmessage = ({ data }) => {
     else deliver(data);
     return;
   }
-  start(data).catch((e) => postMessage({ type: 'error', cpu: data.cpu, message: e.message }));
+  start(data).catch((e) => postMessage({ type: 'error', cpu: data.cpu, message: e.message, disksFit: e.disksFit }));
 };
 
 // Hands an input from outside to the guest: terminal input to the PL011, the Wisp server's
@@ -388,7 +389,7 @@ async function snapshot(meta) {
 }
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
-  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume,
+  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume, restore = null,
   replay = null, fetchCa = null, container = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
   thisCpu = cpu;
   quickCatchUp = quick;
@@ -431,6 +432,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       consoles = Array.from({ length: CONSOLE_PORTS }, () => new Uint8Array(0));
     }
     machine = { vm, memory, imageId, now, check };
+    if (restore) postMessage({ type: 'disks-restored', ...(await (await snapshots()).restoreDisks({ disks: disks.map((d) => d.disk), meta: restore })) });
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
       // Two machines resumed from one snapshot draw different random numbers (not in check mode,

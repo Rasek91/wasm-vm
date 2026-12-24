@@ -22,7 +22,9 @@
 //!             again; `poweroff`, then the "Power on" button: the same
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
 //!             after it; `?resume=1`: the variable is back, the later file is gone, the guest's clock
-//!             catches up with the time the snapshot sat (`date` is the host's again)
+//!             catches up with the time the snapshot sat (`date` is the host's again); the same
+//!             as another engine build's; and as one's with another layout, which the page refuses,
+//!             offering "Restore the disk only": a boot with the disk as it was
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
@@ -849,9 +851,9 @@ fn bootSnapshot(p: *Page, arena: std.mem.Allocator, dir_path: []const u8) !void 
     _ = try p.check(arena, .{ .command = "sync; echo 3 > /proc/sys/vm/drop_caches; free -m; dd if=/dev/zero of=/dev/null bs=$(awk '/MemFree/ { print int($2 / 1024) - 48 }' /proc/meminfo)M count=1; history -c; free -m", .show = true, .timeout_s = 120 });
     try run.io.sleep(.fromSeconds(1), .awake);
     const taken = try p.evaluate(arena,
-        \\window.vmSnapshot.take().then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, mem: String(m.mem), smp: m.smp, ram: m.ram, engine: m.engine }))
+        \\window.vmSnapshot.take().then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, mem: String(m.mem), smp: m.smp, ram: m.ram, engine: m.engine, state: m.state }))
     );
-    const Taken = struct { id: []const u8, bytes: u64, mem: []const u8, smp: u32, ram: u32, engine: []const u8 };
+    const Taken = struct { id: []const u8, bytes: u64, mem: []const u8, smp: u32, ram: u32, engine: []const u8, state: struct { version: []const u8, format: u32, layout: []const u8 } };
     const meta = std.json.parseFromSliceLeaky(Taken, arena, taken, .{ .ignore_unknown_fields = true }) catch {
         run.log("FAIL: the snapshot's meta isn't one: {s}", .{taken});
         return error.BadAnswer;
@@ -882,6 +884,7 @@ fn bootSnapshot(p: *Page, arena: std.mem.Allocator, dir_path: []const u8) !void 
         .smp = meta.smp,
         .ram = meta.ram,
         .engine = meta.engine,
+        .state = meta.state,
         .output = output,
     }, .{});
     var buffer: [4096]u8 = undefined;
@@ -985,11 +988,15 @@ fn apk(p: *Page, arena: std.mem.Allocator) !void {
     });
     _ = try p.check(arena, .{ .command = "less --version | head -1", .expect = &.{"less "} });
     // Every installed file is as its package has it (configuration files aside: the demo's own).
-    const audit = try p.check(arena, .{ .command = "apk audit --system; echo apk-exit-$?", .expect = &.{"apk-exit-0"}, .timeout_s = 240, .show = true });
-    if (std.mem.count(u8, audit, "\n") > 1) {
-        p.run.log("FAIL: apk audit --system found differences", .{});
-        return error.CheckFailed;
-    }
+    // apk looks through /proc too, and lists a process that ends meanwhile as an error
+    // ("e proc/1403"): not counted, it is no package's file.
+    _ = try p.check(arena, .{
+        .command = "apk audit --system > /tmp/audit-s; echo apk-exit-$?; grep -v '^e proc/[0-9]' /tmp/audit-s > /tmp/audit-f; " ++
+            "cat /tmp/audit-f; echo audit-files-$(($(wc -l < /tmp/audit-f) + 100))",
+        .expect = &.{ "apk-exit-0", "audit-files-100" },
+        .timeout_s = 240,
+        .show = true,
+    });
     // With its package's owner and mode too (busybox-suid's bbsuid, which its owner may not read,
     // is 4111): nothing on the disk. The filesystems mounted at boot have their own (proc/ and
     // sys/ 555, dev/shm/ 1777, /run's run/lock/ 775), as on any Alpine: listed, not counted.
@@ -1102,7 +1109,8 @@ fn startAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u3
 }
 
 /// A snapshot, and ?resume=1: the shell's state is back, the disk is as it was at the snapshot,
-/// and the guest's clock has caught up with the time the snapshot sat (the default).
+/// and the guest's clock has caught up with the time the snapshot sat (the default). Then as if the
+/// page had been updated since: another engine build resumes it too, or restores its disk only.
 fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
     try p.open(arena, .net);
     const token = try randomName(p.run, arena, "snapshot-");
@@ -1126,6 +1134,64 @@ fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
     };
     p.run.log("ok: the guest's clock caught up: {s}", .{caught_up});
     try guestClock(p, arena);
+
+    // The same snapshot as another engine build's (another hash, and another version in the engine's
+    // own header) that saves the machine the same way: it resumes.
+    try editSnapshot(p, arena, "m.engine = '0'.repeat(64); m.state.version = '1.2.3'; machine = [12, 3, 2, 1, 0];");
+    try p.navigate(arena, try p.url(arena, .resumed, "&resume=1"));
+    _ = try p.waitFor(.resumed, 0, 120);
+    p.kind = .resumed;
+    _ = try p.check(arena, .{ .command = "echo \"variable: $E2E_SNAP\"; echo later > /root/e2e-snap-after; sync", .expect = &.{try std.fmt.allocPrint(arena, "variable: {s}", .{token})} });
+    p.run.log("ok: another engine build's snapshot resumed", .{});
+
+    // Of a build that saves it another way: refused, but the page offers the disk, which goes back
+    // to the snapshot under a fresh boot. Once: the URL loses the ?restore=.
+    try editSnapshot(p, arena, "m.state.layout = '0'.repeat(16);");
+    try p.navigate(arena, try p.url(arena, .net, "&resume=1"));
+    // Not polled meanwhile: the page's vmResult has the refusal, which `poll` takes for the end of the run.
+    const deadline = p.run.seconds() + 60;
+    const old_page = while (true) {
+        const clicked = p.cdp.evaluate(arena, p.session,
+            \\(() => { const b = [...document.querySelectorAll('#snapshots button')].find((b) => b.textContent === 'Restore the disk only');
+            \\  if (!b || !/another engine build/.test(window.vmResult?.error)) return ''; b.click(); return String(performance.timeOrigin); })()
+        ) catch "";
+        if (clicked.len > 0) break clicked;
+        if (p.run.seconds() > deadline) {
+            p.run.log("FAIL: the page didn't offer to restore the disk only: {s}", .{try p.evaluate(arena, "document.getElementById('status').textContent")});
+            return error.CheckFailed;
+        }
+        try p.run.io.sleep(.fromMilliseconds(250), .awake);
+    };
+    p.origin = std.fmt.parseFloat(f64, old_page) catch return error.BadAnswer;
+    p.restart();
+    try p.prompt();
+    p.kind = .net;
+    _ = try p.check(arena, .{
+        .command = "echo \"variable: $E2E_SNAP.\"; cat /root/e2e-snap-before; test -e /root/e2e-snap-after || echo after-gone",
+        .expect = &.{ "variable: .", token, "after-gone" },
+    });
+    const search = try p.evaluate(arena, "location.search");
+    if (std.mem.find(u8, search, "restore") != null or std.mem.find(u8, search, "resume") != null) {
+        p.run.log("FAIL: a reload would restore the disk again: {s}", .{search});
+        return error.CheckFailed;
+    }
+    p.run.log("ok: the disk of a snapshot this engine can't resume restored, and the machine booted", .{});
+}
+
+/// Changes the image's snapshot in OPFS: `js` edits `m` (its meta.json) and `machine` ([offset,
+/// bytes...] to write into its machine file).
+fn editSnapshot(p: *Page, arena: std.mem.Allocator, js: []const u8) !void {
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(async () => {{ const {{ id }} = (await window.vmSnapshot.list())[0]; let dir = await navigator.storage.getDirectory();
+        \\  for (const name of ['wasm-vm', 'snapshots', id]) dir = await dir.getDirectoryHandle(name);
+        \\  const write = async (name, position, data, keepExistingData) => {{
+        \\    const w = await (await dir.getFileHandle(name)).createWritable({{ keepExistingData }});
+        \\    await w.write({{ type: 'write', position, data }}); await w.close(); }};
+        \\  const m = JSON.parse(await (await (await dir.getFileHandle('meta.json')).getFile()).text()); let machine = null;
+        \\  {s}
+        \\  if (machine) await write('machine', machine[0], new Uint8Array(machine.slice(1)), true);
+        \\  await write('meta.json', 0, JSON.stringify(m), false); return ''; }})()
+    , .{js}));
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An

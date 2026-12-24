@@ -71,11 +71,16 @@
 //                    starts with a fresh overlay), so they survive a reload. If another tab has the
 //                    disk open, its writes stay in memory (the status line says so).
 //   ?resume=1|<id>   resumes the latest snapshot of this image (or snapshot <id>) instead of booting.
-//                    The page needs the same image, devices (#wisp, #share, #display), vCPUs, RAM and
-//                    engine build as when it was taken (?mem, ?smp and ?ram default to the
-//                    snapshot's); the disks go back to what they were then. With ?check=1 it resumes
-//                    a snapshot taken in check mode (only those), and the run goes on in lockstep;
-//                    with ?replay= too, the log of a run resumed from that snapshot.
+//                    The page needs the same image, devices (#wisp, #share, #display), vCPUs and RAM
+//                    as when it was taken (?mem, ?smp and ?ram default to the snapshot's), and an
+//                    engine build that saves the machine the same way (snapshot.js readsMachine),
+//                    else it offers ?restore=; the disks go back to what they were then. With
+//                    ?check=1 it resumes a snapshot taken in check mode (only those, and only by the
+//                    same engine build), and the run goes on in lockstep; with ?replay= too, the
+//                    log of a run resumed from that snapshot.
+//   ?restore=<id>    puts only the disks back to what they were at snapshot <id>, and boots, as after
+//                    a power cut: for a snapshot of any engine build, and any devices (the URL loses
+//                    the ?restore= again, so a reload keeps the writes since; not in check mode).
 //   ?catchup=0       resuming: the guest's clock goes on from the snapshot's time (it lags by the
 //                    time the snapshot sat) instead of catching up with it (the default, below; never
 //                    in check mode).
@@ -188,9 +193,9 @@
 // between slices and saves the machine (CPU state, the RAM that isn't zeros, compressed, every
 // device) and the disks' overlay indexes to OPFS: the vCPUs go on once the RAM is copied aside,
 // while it's compressed and written (vmSnapshot.take() resolves then, `pausedMs` saying how long
-// they were paused); "Snapshots" lists them, to resume, export or
-// delete (vmSnapshot.list(), .exportBlob(id), .download(id, handle), .remove(id)). An export is one
-// file (pack.js) with the disks' chunks the snapshot needs, written as it's made: to the file the
+// they were paused); "Snapshots" lists them, to resume, export or delete, or to put only the disks
+// back, ?restore= (vmSnapshot.list(), .exportBlob(id), .download(id, handle), .remove(id)). An export
+// is one file (pack.js) with the disks' chunks the snapshot needs, written as it's made: to the file the
 // save picker gives (showSaveFilePicker, where the browser has it), else as a download of a Blob;
 // "Import" (or dropping the file on the page, or ?import=<url>; vmSnapshot.import(blob)) reads it
 // part by part into another browser's page of the same image and resumes it. After a resume the guest goes on where it was, with these differences:
@@ -217,8 +222,9 @@
 // instead of booting, its clock caught up at once. That is: no ?resume=, ?import=, ?replay=,
 // ?check=1 or ?fresh=1, no URL option but ?image=, ?cache=, ?background=, ?prefetch= and ?mem=,
 // ?smp=, ?ram= as the snapshot's, nothing after the #, a device with that RAM (device.js) and as
-// many cores as its vCPUs, and nothing of the visitor's own for the image yet: no snapshot, no disk
-// writes (it would undo them). Any other visit boots, and so does one whose download or import fails.
+// many cores as its vCPUs, an engine that reads it (snapshot.js readsMachine), and nothing of the
+// visitor's own for the image yet: no snapshot, no disk writes (it would undo them). Any other visit
+// boots, and so does one whose download or import fails.
 // The terminal (and window.vmLive.output) shows the boot's last output, the status line says it
 // resumed the prebuilt snapshot, and "Boot fresh" (?fresh=1) boots instead (`window.vmPrebuilt`
 // says what became of it).
@@ -274,7 +280,8 @@ import { imageDisks } from './disk.js';
 import { guestDirectory, opfsDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
-import { DISKS, diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
+import { DISKS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetImage,
+  sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
@@ -329,6 +336,8 @@ const autoResumed = (() => {
   }
 })();
 if (autoResumed) resume = autoResumed;
+const restore = params.get('restore');
+if (restore) resume = null;
 const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 let build = buildName();
 const statusLine = document.getElementById('status');
@@ -490,14 +499,14 @@ for (const id of ['home', 'settings-start-page']) {
 }
 
 // The last machine started in this browser, for the start page's "Start again": this URL without
-// the one-shot options (?resume=, ?import=, ?replay=, ?fresh=, #reset) and the secrets (the Wisp
+// the one-shot options (?resume=, ?restore=, ?import=, ?replay=, ?fresh=, #reset) and the secrets (the Wisp
 // token, a Tailscale auth key, a registry's credentials), which the start page puts back from what
 // it remembers.
 const LAST_KEY = 'wasm-vm-last';
 function rememberLast(summary) {
   try {
     const url = new URL(location.href);
-    for (const k of ['resume', 'import', 'replay', 'fresh']) url.searchParams.delete(k);
+    for (const k of ['resume', 'restore', 'import', 'replay', 'fresh']) url.searchParams.delete(k);
     const hash = new URLSearchParams(url.hash.slice(1));
     for (const k of ['token', 'authkey', 'auth', 'reset']) hash.delete(k);
     const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',');
@@ -703,17 +712,19 @@ keyRow.addEventListener('click', (e) => {
   if (b) extraKey(b.dataset.key);
 });
 
-// The SHA-256 (hex) of engine build `m` (32 or 64), fetched once.
-const engineHashes = new Map();
+// This page's engine `m` (32 or 64), fetched once: { hash (SHA-256, hex), state() (snapshot.js
+// engineState, compiled for it) }.
+const engines = new Map();
 function engineOf(m) {
-  // (`m` may come from outside: an imported snapshot, an image's boot-snapshot.json.)
+  // (`m` comes from outside: an image's boot-snapshot.json.)
   if (!['32', '64'].includes(String(m))) return Promise.reject(new Error(`the snapshot is of an unknown engine (${JSON.stringify(m)})`));
-  if (!engineHashes.has(String(m))) {
-    engineHashes.set(String(m), (async () => {
-      return hex(await sha256(new Uint8Array(await fetchRetry(`engine${m}.wasm`, { patience: BOOT_PATIENCE_MS }))));
+  if (!engines.has(String(m))) {
+    engines.set(String(m), (async () => {
+      const bytes = new Uint8Array(await fetchRetry(`engine${m}.wasm`, { patience: BOOT_PATIENCE_MS }));
+      return { hash: hex(await sha256(bytes)), state: async () => engineState(await WebAssembly.compile(bytes)) };
     })());
   }
-  return engineHashes.get(String(m));
+  return engines.get(String(m));
 }
 
 const mb = (n) => (n / 1e6).toFixed(1);
@@ -926,7 +937,8 @@ async function prebuiltSnapshot(image, imageHex, diskIds, imageRam) {
       if (e?.name !== 'NotFoundError' && e?.name !== 'TypeError') return notTaken(`its disk writes: ${e?.message ?? e}`);
     }
   }
-  if (j.engine !== (await engineOf(j.mem))) return notTaken('it is of another engine build');
+  const engine = await engineOf(j.mem);
+  if (j.engine !== engine.hash && !readsMachine({ hash: engine.hash, state: await engine.state() }, j)) return notTaken('it is of another engine build');
   const url = new URL(j.file, image.base).href;
   const file = await fetch(url, { cache: 'no-store' });
   if (!file.ok) throw new Error(`${url}: HTTP ${file.status}`);
@@ -941,7 +953,7 @@ async function prebuiltSnapshot(image, imageHex, diskIds, imageRam) {
     },
   }));
   const t0 = performance.now();
-  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, engineOf, name: 'prebuilt boot snapshot' });
+  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, name: 'prebuilt boot snapshot' });
   console.info(`prebuilt boot snapshot: ${m.id}, ${mb(loaded)} MB downloaded and imported in ${Math.round(performance.now() - t0)} ms`);
   return { ...m, prebuilt: { ...j, id: m.id, downloaded: loaded, importMs: performance.now() - t0 } };
 }
@@ -1182,16 +1194,38 @@ async function main() {
   const importFile = async (source, name) => {
     status(`importing snapshot ${name}`);
     const t0 = performance.now();
-    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], engineOf, name });
+    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], name });
     console.info(`imported snapshot ${m.id} (${mb(m.bytes)} MB machine) in ${Math.round(performance.now() - t0)} ms`);
     return m;
   };
   // This page resuming snapshot `id`, with the snapshot's ?mem, ?smp and ?ram.
   const resumeHere = (id) => {
     const search = new URLSearchParams(location.search);
-    for (const name of ['import', 'mem', 'smp', 'ram']) search.delete(name);
+    for (const name of ['import', 'restore', 'mem', 'smp', 'ram']) search.delete(name);
     search.set('resume', id);
     return `${location.pathname}?${search}${location.hash}`;
+  };
+  // This page booting with the disks of snapshot `id` (null: as they are).
+  const bootHere = (id) => {
+    const search = new URLSearchParams(location.search);
+    for (const name of ['import', 'resume', 'restore', 'replay', 'check']) search.delete(name);
+    if (id) search.set('restore', id);
+    const rest = search.toString();
+    return `${location.pathname}${rest ? `?${rest}` : ''}${location.hash}`;
+  };
+  // Snapshot `m` doesn't resume here: the panel offers its disks alone, and a boot.
+  const offerDisks = (m) => {
+    // (A page that resumed it by itself boots next time.)
+    if (autoResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+    const button = (text, id) => Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: () => leaveFor(bootHere(id)) });
+    const text = document.createElement('div');
+    text.textContent = `Snapshot ${m.id} can't resume here, but its disk can be restored: it goes back to ${new Date(m.created).toLocaleString()} ` +
+      '(what was written since is dropped), and the machine boots.';
+    const box = document.getElementById('snapshots');
+    box.replaceChildren(text, button('Restore the disk only', m.id), ' ', button('Boot with the disk as it is', null));
+    box.classList.add('offer');
+    box.hidden = false;
+    document.getElementById('snaps').onclick ??= () => (box.hidden = !box.hidden);
   };
   const importAndResume = (blob, name) =>
     importFile(blob, name).then((m) => {
@@ -1280,6 +1314,13 @@ async function main() {
     adopt('smp', snapshot.smp, nCpus, (v) => (nCpus = v));
     adopt('ram', snapshot.ram, ramMiB, (v) => (ramMiB = v));
     build = buildName();
+  }
+  let restored = null; // the meta.json of the snapshot whose disks to restore
+  if (restore) {
+    if (check) throw new Error('?restore= isn\'t for check mode: its runs start from the image\'s disk');
+    restored = (await listSnapshots(imageHex)).find((m) => m.id === restore);
+    if (!restored) throw new Error(`no snapshot ${restore} of this image`);
+    if (restored.check) throw new Error(`snapshot ${restore} was taken in check mode: only check mode has its disk`);
   }
   if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
   if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
@@ -1389,9 +1430,9 @@ async function main() {
   }
   // Without #share= a Linux guest gets the OPFS directory share (not in check mode; resuming a
   // snapshot, only if it had a shared directory, an OPFS one by its name), if the browser has OPFS.
-  // One of another site (its image, or the snapshot: ?import=) gets a directory of its own instead.
+  // One of another site (its image, or the snapshot or its disk: ?import=) gets a directory of its own instead.
   const ownDir = ownShare(hex(await sha256(link.place)));
-  const from = snapshot?.imported?.name ?? '';
+  const from = (snapshot ?? restored)?.imported?.name ?? '';
   const foreign = link.foreign || (/^https?:\/\//.test(from) && ownerOf([from]) !== '');
   let shareFallback = null;
   if (!bare && !check) {
@@ -1459,10 +1500,17 @@ async function main() {
   let memory = newMemory();
   const engineBytes = await fetchRetry(`engine${mem}.wasm`, { patience: BOOT_PATIENCE_MS, read: readProgress((p) => downloading(`engine${mem}.wasm`, p)) });
   const [module, engineHash] = await Promise.all([WebAssembly.compile(engineBytes), sha256(engineBytes).then(hex)]);
-  if (snapshot && snapshot.engine !== engineHash) throw new Error(`snapshot ${snapshot.id} is of another engine build`);
+  const engine = { hash: engineHash, state: engineState(module) };
+  // (Check mode's: by the same build only, so that a replay is of the recorded run.)
+  const resumes = (m) => m.engine === engineHash || (!m.check && readsMachine(engine, m));
+  const hasDisks = (m) => !m.check && m.disks.length > 0;
+  if (snapshot && !resumes(snapshot)) {
+    if (hasDisks(snapshot)) offerDisks(snapshot);
+    throw new Error(`snapshot ${snapshot.id} is of another engine build${check ? '' : ' that saves the machine another way (the page was updated since)'}`);
+  }
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
+    timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, restore: restored, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
       taken: network.mode !== 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
@@ -1593,6 +1641,7 @@ async function main() {
   const resumeUrl = (id, inCheck = check) => {
     const search = new URLSearchParams(location.search);
     search.set('resume', id);
+    search.delete('restore');
     if (inCheck) search.set('check', '1');
     else search.delete('check');
     search.delete('replay');
@@ -1654,6 +1703,7 @@ async function main() {
   const panel = document.getElementById('snapshots');
   const showSnapshots = async () => {
     const list = await listSnapshots(imageHex);
+    panel.classList.remove('offer');
     panel.replaceChildren();
     if (list.length === 0) panel.textContent = 'no snapshots of this image';
     const table = document.createElement('table');
@@ -1665,6 +1715,15 @@ async function main() {
       const go = document.createElement('button');
       go.textContent = 'Resume';
       go.onclick = () => leaveFor(resumeUrl(m.id, m.check));
+      // (The other engine's snapshots: the page that resumes one finds out.)
+      if (String(m.mem) === String(mem) && !resumes(m)) {
+        go.disabled = true;
+        go.title = 'It is of another engine build that saves the machine another way (the page was updated since)';
+      }
+      const disk = document.createElement('button');
+      disk.textContent = 'Restore disk';
+      disk.title = 'Put only the disk back to this snapshot, and boot';
+      disk.onclick = () => leaveFor(bootHere(m.id));
       const out = document.createElement('button');
       out.textContent = 'Export';
       out.title = 'Save it as one file, to import into another browser';
@@ -1691,7 +1750,7 @@ async function main() {
           (e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
         showSnapshots();
       };
-      row.insertCell().append(go, ' ', out, ' ', del);
+      row.insertCell().append(go, ' ', ...(hasDisks(m) ? [disk, ' '] : []), out, ' ', del);
     }
     panel.append(table);
   };
@@ -1887,10 +1946,20 @@ async function main() {
           `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
         logEvent('boot', 'info', `${autoResumed ? 'the browser discarded the hidden tab: ' : ''}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
-        if (prebuilt) window.vmPrebuilt = { state: 'resumed', ...prebuilt.prebuilt, output: undefined };
+        if (prebuilt) window.vmPrebuilt = { ...prebuilt.prebuilt, state: 'resumed', output: undefined };
         // The automatic snapshot it came from: still the machine's state while hidden, else gone.
         if (autoResumed && hiddenPaused) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
         else if (autoResumed) dropAutoSnapshot();
+        break;
+      case 'disks-restored':
+        // Done once: a reload goes on with the disk as it is then (another site's: with its own share).
+        if (share?.kind === 'opfs' && share.dir === ownDir) {
+          const rest = location.hash.slice(1).split('&').filter((p) => p && !/^share(=|$)/.test(p));
+          history.replaceState(null, '', `${location.pathname}${location.search}#${[...rest, 'share=own'].join('&')}`);
+        }
+        history.replaceState(null, '', bootHere(null));
+        window.vmRestored = { id: restored.id, ms: data.ms };
+        logEvent('boot', 'info', `the disk restored to snapshot ${restored.id}`);
         break;
       case 'caught-up': {
         // (After a resume or a hidden pause, or both.)
@@ -2038,6 +2107,7 @@ async function main() {
           bootFresh();
           break;
         }
+        if (data.disksFit && hasDisks(snapshot)) offerDisks(snapshot);
         // A replay that went wrong: how far its output was the same.
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
@@ -2066,7 +2136,7 @@ async function main() {
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
   term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
-  const starting = () => (snapshot ? `resuming snapshot ${snapshot.id}` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
+  const starting = () => (snapshot ? `resuming snapshot ${snapshot.id}` : restored ? `restoring the disk of snapshot ${restored.id}, then booting` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
   status(starting());
   logEvent('boot', 'info', `${build}: ${starting()}${network ? `, network ${network.mode}` : ''}`);
   // Resuming: the page's clock goes on from the snapshot's. Unless ?catchup=0, it then catches up
@@ -2263,10 +2333,10 @@ async function main() {
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
-    snapshot = null;
+    snapshot = restored = null;
     clockMs = 0;
     if (!check) options.clockJump = newClockJump(0);
-    Object.assign(options, { memory, resume: null, timeOrigin: performance.timeOrigin + performance.now() });
+    Object.assign(options, { memory, resume: null, restore: null, timeOrigin: performance.timeOrigin + performance.now() });
     cpus = freshCpus();
     uartAt = 0;
     uartPending.clear();
@@ -2302,7 +2372,7 @@ async function main() {
 // The page's web app manifest, for this page's URL: installed (Install app, Add to Home Screen) it
 // starts the same image with the same devices, not the default demo. manifest.webmanifest has the
 // rest (standalone, the icons); this one replaces it as a data: URL. One-shot parts of the URL stay
-// out (?import=, ?replay=, ?resume=<id>, #reset), and so do the secrets (never in the URL anyway:
+// out (?import=, ?replay=, ?resume=<id>, ?restore=, #reset), and so do the secrets (never in the URL anyway:
 // secrets.js): a Tailscale auth key (the app's page shows Tailscale's login link instead) and a
 // Wisp token (the app's page has the one this browser remembers for the server). `what`: the
 // image, for the app's name.
@@ -2310,7 +2380,7 @@ async function linkManifest(what) {
   const link = document.querySelector('link[rel="manifest"]');
   // The parts of a query or fragment, as written, without those `drop` names.
   const keep = (text, drop) => text.split('&').filter((p) => p && !drop(p.split('=')[0], p)).join('&');
-  const search = keep(location.search.slice(1), (k, p) => ['import', 'replay'].includes(k) || (k === 'resume' && p !== 'resume=1'));
+  const search = keep(location.search.slice(1), (k, p) => ['import', 'replay', 'restore'].includes(k) || (k === 'resume' && p !== 'resume=1'));
   const hash = keep(location.hash.slice(1), (k) => ['reset', 'auth', 'authkey', 'token'].includes(k));
   if (!link || (!search && !hash)) return;
   try {

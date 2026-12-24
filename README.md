@@ -105,7 +105,9 @@ boots):
   at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
   and the "Power on" button: the same.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
-  after it; `?resume=1`: the variable is back and the later file gone.
+  after it; `?resume=1`: the variable is back and the later file gone. Then as if the page had been
+  updated since: the snapshot of another engine build resumes too, and from one with another layout
+  "Restore the disk only" boots with the disk as it was.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that.
@@ -1362,9 +1364,10 @@ In check mode the run still ends at a reboot or a power off, so it replays.
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
 aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's
 buffers) and the disks' overlay indexes. The "Snapshot" button (or `window.vmSnapshot.take()`)
-pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, Export and Delete.
+pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, Restore disk, Export
+and Delete.
 `?resume=1` resumes the image's latest snapshot instead of booting, and `?resume=<id>` resumes a
-given one. The page must have the same image, devices, vCPUs, RAM and engine build. `?mem`, `?smp`
+given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`
 and `?ram` default to the snapshot's, and the engine says what doesn't match. After a resume:
 - The disks are back to what they were at the snapshot. Writes made after it are dropped.
 - The network starts over. TCP connections the guest had open get resets, and UDP flows are gone.
@@ -1417,8 +1420,19 @@ mode). A page loaded again in that tab before its vCPUs ran again resumes it ins
 (its clock catches up as any resume's does) and the status line says so. The snapshot is deleted once the vCPUs go on, since the disk moves on from it then: an older state is
 never resumed over newer disk writes. The Snapshots list marks it "automatic" while it's there.
 
+An update of the page usually brings another engine build. Snapshots taken before it go on working if
+both builds save the machine the same way: each snapshot records the engine's version, format and layout, and
+the format and the layout must match. (The layout is a fingerprint of the saved fields. The format
+is raised by hand when a field means something else than before: src/engine/vm/snapshot.zig says
+when, and a unit test asks.) If they don't match, or the devices don't, the page offers "Restore the
+disk only": the disk goes back to the snapshot and the machine boots, as after a power cut. "Restore
+disk" in "Snapshots" (or `?restore=<id>`) does that with any snapshot. A snapshot taken
+before this was recorded only gives its disk. The disk of a snapshot imported from another site
+boots with a shared folder of its own (`#share=own`).
+
 Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
-snapshot taken in check mode (and only those; a normal page resumes only normal ones). The
+snapshot taken in check mode (and only those; a normal page resumes only normal ones), with the
+engine build that took it: a replay must be of the recorded run. They have no "Restore disk". The
 snapshot is taken once the host owes the guest no disk or shared directory replies, after
 comparing the reference interpreter with the vCPU in full (registers and all of RAM: if they
 differ, the snapshot is refused with the difference). It saves the vCPU's machine only; a resume
@@ -1452,10 +1466,9 @@ server that allows CORS). The page reads the file part by part, checking it as i
 import holds the whole file in memory), and resumes it, with
 `?resume=<id>` in the URL from then on. The first resume copies the snapshot's disk chunks into the
 local disk overlay. The import is refused with a message (and nothing kept) if the file isn't an export, has
-a format version this page doesn't read (it reads versions 1 and 2), is truncated or damaged (a hash doesn't match), or is of another image or engine
-build. The engine build matters because snapshots only resume on the build that took them (the
-same commit's engines are the same everywhere, above, so a local build's exports import on the
-site of that commit and the other way round). A page
+a format version this page doesn't read (it reads versions 1 and 2), is truncated or damaged (a hash doesn't match), or is of another
+image. One of an engine build that saves the machine another way (above) is imported too, and the
+page offers its disk. A page
 of `?kernel=` URLs (instead of an image) names its image by those URLs, so its exports only import
 on the same URLs.
 
@@ -1471,7 +1484,7 @@ half a second after a 15 MB download instead of booting (about 15 s after a 16 M
 build/site.sh boots the demo just built in headless Chrome to its prompt, takes a snapshot and
 exports it as `image/boot-snapshot.snapshot`, with `image/boot-snapshot.json` (its settings, the
 engine build, its size and the boot's last lines of output); every deploy makes its own, with its
-engines (a snapshot only resumes on the build that took it). The page resumes it (imported as any
+engines. The page resumes it (imported as any
 `?import=`, named "prebuilt boot snapshot" in "Snapshots") when the visit uses the image's
 defaults and the browser has nothing of its own for the image yet:
 - no URL options but `?image=` (and `?mem=32`, `?smp=2`, `?ram=512`, the snapshot's, or `?cache=`,
@@ -1482,6 +1495,8 @@ defaults and the browser has nothing of its own for the image yet:
   snapshot's vCPUs, so a PC with 4 or more cores gets 2 there instead of its default 4 (the boot is
   what more vCPUs speed up most). One snapshot for every device keeps the site and the CI run
   small: one at 4 vCPUs too would be another 15 MB and boot;
+- the page's engine is the build that took it, or saves the machine the same way (above). They
+  differ for a moment after a deploy, when the browser still has the page from before;
 - no snapshot and no disk writes of the image in this browser: resuming would put the disk back to
   the boot's and drop them. So the first visit resumes it, a later one boots its disk as it is
   then (as it did before), and "Reset disk" makes the next visit a first one again.
@@ -1602,6 +1617,8 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
 - `?resume=1|<id>`: resume the image's latest snapshot (or snapshot `<id>`) instead of booting; with
   `?check=1` the latest one taken in check mode, and with `?replay=` too a log of a run resumed
   from it
+- `?restore=<id>`: put only the disk back to snapshot `<id>`, then boot (above); the URL loses it, so
+  a reload keeps the writes made since
 - `?catchup=0`: resuming, the guest's clock continues from the snapshot's time instead of catching
   up with the time the snapshot sat (above; check mode never catches up)
 - `?background=run`: the vCPUs keep running while the page is hidden (by default they pause, above)

@@ -43,7 +43,7 @@ const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', '
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // One-shot search options: not carried into another configuration.
-const ONE_SHOT = ['resume', 'import', 'replay'];
+const ONE_SHOT = ['resume', 'restore', 'import', 'replay'];
 // Search options set only when the settings have them (the console's panel has the first two, the
 // start page all): name -> the value that is the default (not written).
 const EXTRA = { mem: '32', jit: '1', check: '0', background: '', prefetch: '1', catchup: '1', fresh: '0', resume: '' };

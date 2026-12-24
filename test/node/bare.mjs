@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { engineState } from '../../web/snapshot.js';
 import { createVm, layout, memoryDescriptor } from '../../web/vm.js';
 
 const BUDGET = 100_000;
@@ -24,6 +25,9 @@ if (isMainThread) {
 async function main() {
   const out = process.argv[2] ?? 'zig-out';
   const module = new WebAssembly.Module(readFileSync(join(out, 'web', 'engine32.wasm')));
+  // How the build saves a machine, for snapshots of other builds.
+  const state = engineState(module);
+  if (!(state?.format >= 1 && /^\d+\.\d+\.\d+$/.test(state.version))) throw new Error(`the engine doesn't say how it saves a machine: ${JSON.stringify(state)}`);
   const programs = {
     hello: 'hello\n',
     arith: 'arith ok\n',

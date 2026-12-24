@@ -19,8 +19,9 @@
 //   snapshots/<id>/meta.json          what it is of: written last, so a snapshot without one is
 //                                     unfinished (left out of the list)
 // meta.json: { id, created (epoch ms), imageId (hex), image (what the page ran), search (its
-// ?query), engine (the SHA-256 of the engine's wasm), mem, smp, ram (MiB), devices: { net, share,
-// display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
+// ?query), engine (the SHA-256 of the engine's wasm), state: { version, format, layout } (how that
+// build saves a machine, from the machine file's header; missing in older ones), mem, smp, ram (MiB),
+// devices: { net, share, display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
 // in memory: { id, pending: true, layout: 2 }), nowMs (the page's clock then), clockOrigin (the
 // host's time when the guest's clock was 0), check (taken in check mode), bytes (the machine
@@ -33,7 +34,11 @@
 // that read and write the shared memory themselves. Taking a snapshot, they first copy the data
 // aside (up to copyBudget()), so the vCPUs go on while it's compressed and written.
 //
-// The engine checks the rest (vm/snapshot.zig Header): the image id, its own version and layout,
+// A snapshot of another engine build (after an update of the page) resumes if both save the machine
+// the same way (`readsMachine`: format and layout). If not, its disks can still be restored
+// (`restoreDisks`): they don't depend on the engine, and the guest boots as after a power cut.
+//
+// The engine checks the rest (vm/snapshot.zig Header): the image id, its own format and layout,
 // the memory model, the vCPUs, the RAM and the devices in their slots.
 import { opfsDirectory, opfsRemove, SyncFiles } from './opfs.js';
 
@@ -98,6 +103,28 @@ export async function listSnapshots(imageId = null) {
   }
   return out.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 }
+
+// How engine build `module` (a WebAssembly.Module) saves a machine: { version, format, layout }, from the name
+// of an export (main.zig).
+export function engineState(module) {
+  for (const { name } of WebAssembly.Module.exports(module)) {
+    const m = /^snapshots:([^:]+):(\d+):([0-9a-f]{16})$/.exec(name);
+    if (m) return { version: m[1], format: Number(m[2]), layout: m[3] };
+  }
+  return null;
+}
+
+// The same of a snapshot's machine file, from its header.
+function savedState(view) {
+  const v = view.getUint32(12, true);
+  return { version: `${v >> 16}.${(v >> 8) & 0xff}.${v & 0xff}`, format: view.getUint32(8, true), layout: view.getBigUint64(16, true).toString(16).padStart(16, '0') };
+}
+
+// Whether an engine build ({ hash: its SHA-256, state: its engineState }) reads the machine of a
+// snapshot `meta` (or of a boot-snapshot.json): its own always, another build's if both say that
+// they save it the same way.
+export const readsMachine = (engine, { engine: hash, state }) =>
+  hash === engine.hash || (!!state && !!engine.state && state.format === engine.state.format && state.layout === engine.state.layout);
 
 // Removes snapshot `id`, and says so to the pages' workers that have a disk overlay open (worker.js:
 // they compact it, `compactOverlay`).
@@ -404,6 +431,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
     if (state.status !== 'ok') throw new Error(`the engine: ${state.status}${state.text ? ` (${state.text})` : ''}`);
     const head = new DataView(state.head.buffer, state.head.byteOffset, HEADER);
     const dataOffset = head.getFloat64(32, true);
+    const saves = savedState(head);
     const tEngine = performance.now();
     files.truncate('machine', 0);
     files.write('machine', 0, state.head);
@@ -451,7 +479,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, meta, pool
     at += table.length * P.TABLE_ENTRY;
     const dataBytes = state.extents.reduce((n, [, len]) => n + len, 0);
     files.flush();
-    const done = { ...meta, nowMs, disks: diskMeta, bytes: at, rawBytes: dataOffset + dataBytes, dataBytes,
+    const done = { ...meta, state: saves, nowMs, disks: diskMeta, bytes: at, rawBytes: dataOffset + dataBytes, dataBytes,
       pack: { format: P.FORMAT, blockBytes: P.BLOCK_BYTES, blocks: blocks.length, tableOffset }, saveMs: t2 - t1, engineMs: tEngine - t1, copyMs: tCopy - tEngine,
       copiedBytes: aside.reduce((n, b) => n + P.piecesBytes(blocks[b]), 0), packMs: performance.now() - t2, openMs: tPool - t0, poolMs: t1 - tPool,
       workers: pool.workers.length };
@@ -483,7 +511,20 @@ export function copyBudget() {
 // into it, the disks' overlays back to what they were then (an imported snapshot's chunks moved
 // into them first; an overlay in memory gets the snapshot's chunks, every time). A compressed one
 // is decompressed by `pool()`'s workers. Throws (saying why) if it doesn't fit.
-export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: getPool }) {
+export function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: getPool }) {
+  return goBack({ disks, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
+}
+
+// vCPU 0's worker, before the boot: only the disks' overlays back to what they were at snapshot
+// `meta`, whatever engine it is of. They must be in OPFS: the page doesn't do this twice.
+export async function restoreDisks({ disks, meta }) {
+  if (disks.some((d) => !d.overlay.store.persistent)) throw new Error('the disk\'s writes are in memory only (another tab has it open, or ?overlay=0): it can\'t be restored now');
+  const r = await goBack({ disks, meta });
+  for (const d of disks) d.flush();
+  return r;
+}
+
+async function goBack({ disks, meta, machine = null }) {
   const t0 = performance.now();
   await pack();
   if (meta.disks.length !== disks.length) throw new Error(`the snapshot has ${meta.disks.length} disks, the image ${disks.length}`);
@@ -495,7 +536,7 @@ export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: g
   });
   const imports = meta.disks.flatMap((d, k) => (d.pending ? [`import${k}`] : []));
   const merging = meta.disks.some((d, k) => d.pending && !inMemory[k]);
-  const names = ['machine', ...disks.map((_, k) => `disk${k}`), ...(merging ? ['meta.json'] : []), ...imports];
+  const names = [...(machine ? ['machine'] : []), ...disks.map((_, k) => `disk${k}`), ...(merging ? ['meta.json'] : []), ...imports];
   const dir = `${SNAPSHOTS}/${meta.id}`;
   const files = await SyncFiles.open(dir, names, { create: false });
   const timing = { openMs: 0, mergeMs: 0, poolMs: 0, dataMs: 0, workers: 0 };
@@ -514,55 +555,62 @@ export async function resumeSnapshot({ vm, memory, imageId, disks, meta, pool: g
       merged = true;
       timing.mergeMs = performance.now() - t;
     }
-    const header = new Uint8Array(HEADER);
-    if (files.read('machine', 0, header) !== HEADER) throw new Error('the snapshot is damaged (too short)');
-    const view = new DataView(header.buffer);
-    const sectionsLen = view.getUint32(24, true);
-    const dataOffset = view.getFloat64(32, true);
-    const buffer = vm.snapshotBuffer();
-    const len = Math.min(HEADER_MAX + sectionsLen, dataOffset, buffer.length);
-    if (files.read('machine', 0, buffer.subarray(0, len)) !== len) throw new Error('the snapshot is damaged (too short)');
-    const load = vm.snapshotLoad(imageId, len);
-    if (load.status !== 'ok') throw new Error(`the snapshot doesn't fit: ${load.text || load.status}`);
-    let at = dataOffset;
-    if (meta.pack) {
-      if (meta.pack.format !== P.FORMAT) throw new Error(`the snapshot is compressed with ${meta.pack.format}, which this page doesn't read`);
-      const fileBytes = files.size('machine');
-      const blocks = P.blocksOf(load.extents, meta.pack.blockBytes);
-      const tableBytes = new Uint8Array(Math.max(0, fileBytes - meta.pack.tableOffset));
-      files.read('machine', meta.pack.tableOffset, tableBytes);
-      const table = P.decodeTable(tableBytes, { blocks, dataOffset, tableOffset: meta.pack.tableOffset, fileBytes });
-      const tPool = performance.now();
-      const pool = await getPool();
-      timing.poolMs = performance.now() - tPool;
-      timing.workers = pool.workers.length;
-      const tData = performance.now();
-      await pool.inflate(table.length, (b) => {
-        const { at: from, size, pieces } = table[b];
-        const data = new Uint8Array(size);
-        if (files.read('machine', from, data) !== size) throw new Error('the snapshot is damaged (its data is short)');
-        return { pieces, data, what: `the snapshot's block ${b}` };
-      });
-      timing.dataMs = performance.now() - tData;
-      at = fileBytes;
-    } else {
-      for (const [addr, n] of load.extents) {
-        if (files.read('machine', at, new Uint8Array(memory.buffer, addr, n)) !== n) throw new Error('the snapshot is damaged (its data is short)');
-        at += n;
-      }
-    }
+    const load = machine && (await machine(files, timing));
     disks.forEach((d, k) => {
       if (loaded.has(k)) return;
       const slots = new Uint32Array(d.overlay.nChunks);
       if (files.read(`disk${k}`, 0, new Uint8Array(slots.buffer)) !== slots.byteLength) throw new Error(`the snapshot's disk ${k} is damaged`);
       d.overlay.adopt(slots);
     });
-    vm.snapshotLoaded();
-    return { ms: performance.now() - t0, bytes: at, ...timing };
+    load?.done();
+    return { ms: performance.now() - t0, bytes: load?.bytes ?? 0, ...timing };
   } finally {
     files.close();
     if (merged) for (const [k, d] of meta.disks.entries()) if (!d.pending && !inMemory[k]) await opfsRemove(`${dir}/import${k}`).catch(() => {});
   }
+}
+
+// The machine of snapshot `meta` (its open `files`) into the engine: its state, then the memory's
+// data. Returns { bytes, done() (the disks are in place too) }.
+async function loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) {
+  const header = new Uint8Array(HEADER);
+  if (files.read('machine', 0, header) !== HEADER) throw new Error('the snapshot is damaged (too short)');
+  const view = new DataView(header.buffer);
+  const sectionsLen = view.getUint32(24, true);
+  const dataOffset = view.getFloat64(32, true);
+  const buffer = vm.snapshotBuffer();
+  const len = Math.min(HEADER_MAX + sectionsLen, dataOffset, buffer.length);
+  if (files.read('machine', 0, buffer.subarray(0, len)) !== len) throw new Error('the snapshot is damaged (too short)');
+  const load = vm.snapshotLoad(imageId, len);
+  if (load.status !== 'ok') throw Object.assign(new Error(`the snapshot doesn't fit: ${load.text || load.status}`), { disksFit: true });
+  let at = dataOffset;
+  if (meta.pack) {
+    if (meta.pack.format !== P.FORMAT) throw new Error(`the snapshot is compressed with ${meta.pack.format}, which this page doesn't read`);
+    const fileBytes = files.size('machine');
+    const blocks = P.blocksOf(load.extents, meta.pack.blockBytes);
+    const tableBytes = new Uint8Array(Math.max(0, fileBytes - meta.pack.tableOffset));
+    files.read('machine', meta.pack.tableOffset, tableBytes);
+    const table = P.decodeTable(tableBytes, { blocks, dataOffset, tableOffset: meta.pack.tableOffset, fileBytes });
+    const tPool = performance.now();
+    const pool = await getPool();
+    timing.poolMs = performance.now() - tPool;
+    timing.workers = pool.workers.length;
+    const tData = performance.now();
+    await pool.inflate(table.length, (b) => {
+      const { at: from, size, pieces } = table[b];
+      const data = new Uint8Array(size);
+      if (files.read('machine', from, data) !== size) throw new Error('the snapshot is damaged (its data is short)');
+      return { pieces, data, what: `the snapshot's block ${b}` };
+    });
+    timing.dataMs = performance.now() - tData;
+    at = fileBytes;
+  } else {
+    for (const [addr, n] of load.extents) {
+      if (files.read('machine', at, new Uint8Array(memory.buffer, addr, n)) !== n) throw new Error('the snapshot is damaged (its data is short)');
+      at += n;
+    }
+  }
+  return { bytes: at, done: () => vm.snapshotLoaded() };
 }
 
 // The chunks in the snapshot's file import<k> (chunks `layout` 1 or 2) put into overlay `o`: its
@@ -804,9 +852,9 @@ export async function exportBlob(meta) {
 // The page: imports an export file (a Blob, a Response or a ReadableStream of it), streamed part by
 // part into OPFS, as a snapshot of this page's image (`imageId`, hex) with `disks` (vm.json's disk
 // specs, with their ids) and returns its meta.json (the original id, or a new one if that's taken
-// here). `engineOf(mem)`: the SHA-256 (hex) of that engine build. Throws with what's wrong: not an
-// export, truncated, damaged, of another image or engine (and leaves nothing behind).
-export async function importSnapshot(source, { imageId, disks, engineOf, name = '' }) {
+// here). One whose machine this page's engine doesn't read is imported too, for its disks. Throws
+// with what's wrong: not an export, truncated, damaged, of another image (and leaves nothing behind).
+export async function importSnapshot(source, { imageId, disks, name = '' }) {
   await pack();
   const stream = source instanceof Blob ? source.stream() : source.body ?? source;
   if (!stream) throw new Error('the snapshot file is empty');
@@ -837,8 +885,7 @@ export async function importSnapshot(source, { imageId, disks, engineOf, name = 
           throw new Error(`the snapshot is of another image (${m.image ?? '?'}${m.search ? `, page ${m.search}` : ''}): open that image's page to import it`);
         }
         if (m.disks.length !== disks.length || m.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
-        const engine = await engineOf(m.mem);
-        if (m.engine !== engine) throw new Error(`the snapshot was made by another engine build (engine${m.mem} ${String(m.engine).slice(0, 12)}, this page's ${engine.slice(0, 12)})`);
+        if (!['32', '64'].includes(String(m.mem))) throw new Error(`the snapshot is of an unknown engine (${JSON.stringify(m.mem)})`);
         if (m.pack && (m.pack.format !== P.FORMAT || !(m.pack.blocks >= 0))) throw new Error(`the snapshot is compressed with ${m.pack.format}, which this page doesn't read`);
         layout = v === 1 ? 1 : 2;
         const taken = new Set((await listSnapshots()).map((x) => x.id));
