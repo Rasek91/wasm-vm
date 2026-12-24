@@ -12,7 +12,7 @@
 //   in this browser, listed with a Delete each), and running in the background
 //   (?background=run), the boot's prefetch (?prefetch=0), the clock's catch-up (?catchup=0), check
 //   mode (?check=1). settings.js builds the URL (as the console's Settings panel does) and
-//   remembers them per image.
+//   remembers them per image. (Opened from a console with ?vm=, they are that VM's: vms.js.)
 // - Quick start: presets (the terminal, the desktop, the desktop with OpenGL, XFCE, a build box on
 //   engine64, check mode), each to start at once or to change first; they keep the network chosen.
 // - The last machine started in this browser (main.js remembers its URL, without one-shot options
@@ -23,13 +23,14 @@
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start() }.
-import { IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
-  settingsUrl, virglLikely } from './settings.js';
+import { IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, forgetSettings, imageKey, keepSecrets, load, phone, problem,
+  remember, settingsOf, settingsUrl, shortImage, virglLikely } from './settings.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES } from './keymap.js';
-import { DISKS, diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
+import { DISKS, SNAPSHOTS, diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
+import { readVm, snapshotsOf, storesOfVm } from './vms.js';
 import { opfsDirectory } from './opfs.js';
 import { tailscaleKey } from './tailnet.js';
 import { markOwn, ownerOf } from './trust.js';
@@ -60,12 +61,20 @@ const PRESETS = [
 // The settings with nothing chosen: the console's defaults.
 const defaults = () => ({ ...settingsOf(new URL(CONSOLE.href)), net: 'none' });
 
+// The VM whose settings the form shows (its record, vms.js), when they came from a console with ?vm=
+// or from the last machine; null: the image's default VM. Picking an image leaves it.
+let openVm = null;
+const snapshotsDir = () => (openVm ? snapshotsOf(openVm) : SNAPSHOTS);
+
 // What an image is (its vm.json): RAM, its own display, its prebuilt boot snapshot, its snapshots
-// in this browser and whether it has disk writes here. Null fields where it can't be known.
+// in this browser and whether it has disk writes here (the VM's, if the form shows one's settings).
+// Null fields where it can't be known.
 const images = new Map();
 function imageInfo(image) {
-  if (!images.has(image)) {
-    images.set(image, (async () => {
+  const key = `${openVm?.id ?? ''} ${image}`;
+  const vm = openVm;
+  if (!images.has(key)) {
+    images.set(key, (async () => {
       const dir = image || 'image/';
       const json = new URL(dir.endsWith('.json') ? dir : `${dir.replace(/\/?$/, '/')}vm.json`, location.href).href;
       const response = await fetch(json).catch(() => null);
@@ -81,26 +90,31 @@ function imageInfo(image) {
       const imageHex = hex(await sha256(`image ${text}`));
       const prebuilt = await fetch(new URL('boot-snapshot.json', base), { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
       return { json, spec, base, hex: imageHex, ram: spec.ram ?? 256, display: typeof spec.display === 'string' ? spec.display : null, prebuilt,
-        snapshots: await listSnapshots(imageHex).catch(() => []), writes: await diskWrites(spec).catch(() => false) };
+        snapshots: await listSnapshots(imageHex, vm ? snapshotsOf(vm) : SNAPSHOTS).catch(() => []),
+        writes: await diskWrites(vm ? storesOfVm(vm) : await defaultStores(spec)).catch(() => false) };
     })());
   }
-  return images.get(image);
+  return images.get(key);
 }
 const refreshSnapshots = async (image) => {
   const info = await imageInfo(image);
-  if (info) info.snapshots = await listSnapshots(info.hex).catch(() => []);
+  if (info) info.snapshots = await listSnapshots(info.hex, snapshotsDir()).catch(() => []);
 };
-// Whether this browser has disk writes of the image (its overlays, as main.js names them).
-async function diskWrites(spec) {
+// Where the overlays of an image's default VM are (as main.js names them).
+async function defaultStores(spec) {
   const ids = [];
   for (const d of [spec.disk, ...(spec.disks ?? [])].filter((x) => x)) {
     let id = await diskId(d);
     if (ids.includes(id)) id = `${id}.${ids.length}`;
     ids.push(id);
   }
-  for (const id of ids) {
+  return ids.map((id) => `${DISKS}/${id}`);
+}
+// Whether one of these overlays has disk writes.
+async function diskWrites(stores) {
+  for (const store of stores) {
     try {
-      const dir = await opfsDirectory(`${DISKS}/${id}`, false);
+      const dir = await opfsDirectory(store, false);
       if ((await (await dir.getFileHandle('data')).getFile()).size > 0) return true;
     } catch {
       // (none)
@@ -115,7 +129,6 @@ const setRadio = (name, value) => {
 };
 const fill = (select, items) => select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
 const imageName = (image) => IMAGES.find((i) => i.value === image)?.label ?? image;
-const shortImage = (image) => (image === '' ? 'Terminal' : image === 'desktop/' ? 'Desktop' : image.replace(/\/?vm\.json$|\/$/, '').split('/').pop() || image);
 
 // The form's choices that depend on the image: its RAM default, its own display.
 async function imageChoices(image, s) {
@@ -145,8 +158,8 @@ async function showSnapshots(image, pick = selectedSnapshot) {
   const list = info?.snapshots ?? [];
   snapshotsShown = list;
   const resume = form.querySelector('input[name="boot"][value="resume"]');
-  byId('boot-resume-note').textContent = list.length ? `${list.length} snapshot${list.length === 1 ? '' : 's'} of this image in this browser` :
-    'This image has no snapshots in this browser yet (the console\'s Snapshot button takes one)';
+  byId('boot-resume-note').textContent = list.length ? `${list.length} snapshot${list.length === 1 ? '' : 's'} of this machine in this browser` :
+    'This machine has no snapshots in this browser yet (the console\'s Snapshot button takes one)';
   resume.disabled = list.length === 0 && !pick;
   if (pick === '1' && list.length) pick = list.find((m) => !m.check)?.id ?? list[0].id;
   selectedSnapshot = list.some((m) => m.id === pick) ? pick : list[0]?.id ?? '';
@@ -176,7 +189,7 @@ async function showSnapshots(image, pick = selectedSnapshot) {
     del.onclick = async (e) => {
       e.preventDefault();
       if (!confirm(`Delete snapshot ${m.id}?`)) return;
-      await removeSnapshot(m.id).catch((err) => alert(`Deleting ${m.id}: ${err.message}`));
+      await removeSnapshot(m.id, snapshotsDir()).catch((err) => alert(`Deleting ${m.id}: ${err.message}`));
       await refreshSnapshots(image);
       await showSnapshots(image);
       update();
@@ -187,7 +200,7 @@ async function showSnapshots(image, pick = selectedSnapshot) {
   if (list.length === 0) {
     const none = document.createElement('div');
     none.className = 'empty';
-    none.textContent = 'No snapshots of this image yet.';
+    none.textContent = 'No snapshots of this machine yet.';
     box.append(none);
   }
 }
@@ -197,7 +210,7 @@ function read() {
   const image = $('image').value === 'other' ? $('image-url').value.trim() : $('image').value;
   const boot = $('boot').value;
   const s = {
-    image, ram: $('ram').value, smp: $('smp').value, mem: $('mem').value === '64' ? '64' : '', jit: $('jit').checked ? '' : '0',
+    vm: openVm?.id ?? '', image, ram: $('ram').value, smp: $('smp').value, mem: $('mem').value === '64' ? '64' : '', jit: $('jit').checked ? '' : '0',
     display: $('display').value, scale: $('scale').value, gpu: $('gpu').value || '2d', kbd: $('kbd').value, desktop: $('desktop').value,
     net: $('net').value || 'none', wisp: $('wisp').value.trim(), token: $('token').value.trim(), proxy: $('proxy').value.trim(),
     hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(),
@@ -219,6 +232,8 @@ const currentSnapshots = () => snapshotsShown;
 // Puts settings `s` into the form.
 async function show(s) {
   s = { ...defaults(), ...s };
+  openVm = s.vm ? await readVm(s.vm).catch(() => null) : null;
+  if (openVm) s.image = imageKey(openVm.image.url);
   const known = IMAGES.some((i) => i.value === s.image);
   $('image').value = known ? s.image : 'other';
   $('image-url').value = known ? '' : s.image;
@@ -275,7 +290,7 @@ function prebuiltNote(s, url, info) {
   hash.delete('reset');
   const why = s.resume ? 'it resumes a snapshot' : s.fresh ? 'Boot fresh' : s.check ? 'check mode' :
     [...hash.keys()].length ? 'a device or a network (the URL\'s #...)' :
-    ![...u.searchParams.keys()].every((k) => ['image', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k)) ? 'an option (JIT, catch-up)' :
+    ![...u.searchParams.keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k)) ? 'an option (JIT, catch-up)' :
     (s.mem || '32') !== String(j.mem) ? `engine${s.mem || '32'} (the snapshot is engine${j.mem}'s)` :
     (s.smp ? s.smp !== String(j.smp) : defaultCpus() < j.smp) ? `${s.smp || defaultCpus()} vCPUs (the snapshot has ${j.smp})` :
     (s.ram ? s.ram !== String(j.ram) : defaultRam(info.ram) < j.ram) ? `${s.ram || defaultRam(info.ram)} MiB (the snapshot has ${j.ram})` :
@@ -292,7 +307,7 @@ const displayWords = (s) => {
   const gpu = { virgl: ', OpenGL', venus: ', Vulkan', 'virgl,venus': ', OpenGL and Vulkan' }[s.gpu] ?? '';
   return `${s.display === '1' ? '1024x768' : s.display === 'auto' ? 'the page\'s size' : s.display}${gpu}`;
 };
-const short = (s) => [shortImage(s.image), `engine${s.mem || '32'}`, `${s.smp || defaultCpus()} vCPU${(s.smp || defaultCpus()) === '1' || (s.smp || defaultCpus()) === 1 ? '' : 's'}`,
+const short = (s) => [s.vm && openVm ? openVm.name : shortImage(s.image), `engine${s.mem || '32'}`, `${s.smp || defaultCpus()} vCPU${(s.smp || defaultCpus()) === '1' || (s.smp || defaultCpus()) === 1 ? '' : 's'}`,
   s.display && s.display !== '0' ? (s.desktop === 'xfce' ? 'XFCE' : 'display') : null, s.net !== 'none' ? netWords(s) : 'no network', s.check ? 'check mode' : null,
   s.resume ? 'resume' : null].filter((x) => x).join(' · ');
 
@@ -328,6 +343,7 @@ async function update() {
   const ramDefault = info ? defaultRam(info.ram) : null;
   const snap = s.resume ? currentSnapshots().find((m) => m.id === s.resume) : null;
   const rows = [
+    ...(openVm ? [['VM', openVm.name]] : []),
     ['Image', imageName(s.image) || '(its URL)'],
     ['Engine', snap ? `engine${snap.mem} (the snapshot's)` : `engine${s.mem || '32'}${s.mem === '64' ? ' (Memory64)' : ''}${s.jit === '0' ? ', no JIT' : ''}`],
     ['CPUs', snap ? `${snap.smp} (the snapshot's)` : s.smp ? s.smp : `${defaultCpus()} (this device's default)`],
@@ -358,7 +374,7 @@ async function update() {
   if (displayOn && s.gpu.includes('virgl') && !virglLikely()) notes.push(['warn', 'This browser has no WebGL 2 in a worker: no OpenGL']);
   if (s.check) notes.push(['', 'Check mode runs one vCPU in lockstep with a reference interpreter: much slower, and the run replays exactly']);
   if (s.background) notes.push(['', 'The machine keeps using the CPU while the tab is hidden']);
-  if (s.reset) notes.push(['warn', 'Reset disk: this image\'s disk writes and snapshots in this browser are discarded first']);
+  if (s.reset) notes.push(['warn', 'Reset disk: this machine\'s disk writes and snapshots in this browser are discarded first']);
   if (snap) {
     const d = snap.devices ?? {};
     const want = { net: s.net !== 'none', display: displayOn, share: s.share !== 'none' };
@@ -402,8 +418,8 @@ async function start(s = read()) {
     byId('problem').scrollIntoView({ behavior: 'smooth', block: 'center' });
     return;
   }
-  if (s.reset && !confirm('Discard this image\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
-  remember(s);
+  if (s.reset && !confirm('Discard this machine\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
+  await remember(s);
   keepSecrets(s, settingsUrl(s, CONSOLE));
   const url = netUrl(s);
   if (url && knownState(url, lnaStates) === 'prompt') {
@@ -467,7 +483,7 @@ function presets() {
   }));
 }
 
-function lastMachine() {
+async function lastMachine() {
   let last = null;
   try {
     last = JSON.parse(localStorage.getItem(LAST_KEY));
@@ -478,10 +494,12 @@ function lastMachine() {
   } catch {
     return null;
   }
+  const s = settingsOfUrl(last.href);
+  // (A VM deleted since can't start again.)
+  if (s.vm && !(await readVm(s.vm).catch(() => null))) return null;
   const card = byId('last');
   card.hidden = false;
-  const s = settingsOfUrl(last.href);
-  byId('last-summary').textContent = last.summary ? `${shortImage(s.image)}: ${last.summary}` : short(s);
+  byId('last-summary').textContent = last.summary ? `${last.vm ?? shortImage(s.image)}: ${last.summary}` : short(s);
   const ago = Math.max(0, Date.now() - last.at);
   byId('last-when').textContent = ago < 60_000 ? 'just now' : ago < 3600_000 ? `${Math.round(ago / 60_000)} min ago` :
     ago < 86400_000 ? `${Math.round(ago / 3600_000)} h ago` : new Date(last.at).toLocaleDateString();
@@ -534,9 +552,9 @@ async function main() {
     handed = sessionStorage.getItem(SETUP_KEY);
     sessionStorage.removeItem(SETUP_KEY);
   } catch {}
-  const last = lastMachine();
+  const last = await lastMachine();
   if (handed) await show({ ...settingsOfUrl(handed), fresh: '', resume: '', reset: false });
-  else if (last) await show(rememberedFor(last.image));
+  else if (last) await show(last.vm ? last : rememberedFor(last.image));
   else await show(rememberedFor(demo ? '' : 'other'));
   form.addEventListener('input', () => update());
   form.addEventListener('change', async (e) => {
@@ -579,12 +597,8 @@ async function main() {
   };
   byId('defaults').onclick = async () => {
     const s = read();
-    const stored = load();
-    if (stored.images) delete stored.images[s.image];
-    try {
-      localStorage.setItem('wasm-vm-settings', JSON.stringify(stored));
-    } catch {}
-    await show(withRemembered({ ...defaults(), image: s.image }));
+    await forgetSettings(s);
+    await show(withRemembered({ ...defaults(), vm: s.vm, image: s.image }));
   };
   // Back from the console with the browser's Back (a page from the cache): its snapshots may be new.
   addEventListener('pageshow', async (e) => {

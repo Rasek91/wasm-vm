@@ -12,7 +12,7 @@
 // A disk the page pulled from an OCI registry (oci.js) is read from its pack in OPFS instead of
 // fetched, and the container's cpio (what to run) is appended to the initrd.
 //
-// Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (snapshot.js DISKS) unless the
+// Disk writes go to an overlay per disk (disk.js Overlay), in OPFS (`place`, vms.js placeOf) unless the
 // page says not to or OPFS is busy (another tab has the disk), then in memory. The overlays are
 // compacted (Overlay.compact) a moment after the start, a moment after the guest's discards took
 // chunks out of their slots, and whenever a snapshot is deleted (in any
@@ -246,7 +246,7 @@ async function compactDisks() {
       const o = d.disk.overlay;
       try {
         if (!o.store.persistent) await o.compact(async () => []);
-        else if ((await s.compactOverlay(d.disk.id, o)) === false) retry = true;
+        else if ((await s.compactOverlay(d.disk.id, o, machine.place.snapshots)) === false) retry = true;
       } catch (e) {
         console.warn(`compacting the disk overlay: ${e.message}`);
         retry = true;
@@ -323,17 +323,17 @@ async function warmBoot(disk, base, name = 'boot-chunks.json') {
   if (Array.isArray(list)) await disk.warm(list);
 }
 
-// The disk's overlay: in OPFS unless `persist` is false or that fails (then in memory, with a
+// The disk's overlay: in OPFS (`dir`) unless `persist` is false or that fails (then in memory, with a
 // warning that the page shows for good: `memoryOnly`). `kept`: the files of its overlay in memory
 // before the machine restarted (release), which it goes on with.
-async function openOverlay(spec, persist, kept = null) {
+async function openOverlay(spec, dir, persist, kept = null) {
   const n = spec.size / spec.chunk_size;
   if (kept) return new Overlay(new MemoryStore(kept), spec.chunk_size, n);
   if (persist && !syncAccess()) {
     postMessage({ type: 'warning', memoryOnly: true, message: 'this browser can\'t write OPFS files from a worker: the disk\'s writes are kept in memory only' });
   } else if (persist) {
     try {
-      const store = await SyncFiles.open(`${(await snapshots()).DISKS}/${spec.id}`, ['index', 'data']);
+      const store = await SyncFiles.open(dir, ['index', 'data']);
       try {
         return new Overlay(store, spec.chunk_size, n);
       } catch (e) {
@@ -389,7 +389,7 @@ async function snapshot(meta) {
 }
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
-  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, network, shared, screen, overlay = true, imageId, resume, restore = null,
+  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, place, network, shared, screen, overlay = true, imageId, resume, restore = null,
   replay = null, fetchCa = null, container = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
   thisCpu = cpu;
   quickCatchUp = quick;
@@ -412,8 +412,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`;
     // resuming, minus the catch-up, which the counter gets later).
     vm.setRtc(rtc ?? (timeOrigin - (clockShared?.f[1] ?? 0)) / 1000);
-    for (const d of image?.disks ?? []) {
-      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, overlay, kept.find((k) => k.id === d.id)?.files),
+    for (const [k, d] of (image?.disks ?? []).entries()) {
+      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay, kept.find((k) => k.id === d.id)?.files),
         load: d.pack ? await packLoader(d) : null, cacheBytes });
       disk.id = d.id;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
@@ -431,10 +431,10 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       vm.attachConsole();
       consoles = Array.from({ length: CONSOLE_PORTS }, () => new Uint8Array(0));
     }
-    machine = { vm, memory, imageId, now, check };
-    if (restore) postMessage({ type: 'disks-restored', ...(await (await snapshots()).restoreDisks({ disks: disks.map((d) => d.disk), meta: restore })) });
+    machine = { vm, memory, imageId, now, check, place };
+    if (restore) postMessage({ type: 'disks-restored', ...(await (await snapshots()).restoreDisks({ disks: disks.map((d) => d.disk), place, meta: restore })) });
     if (resume) {
-      const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), meta: resume, pool: getPool });
+      const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), place, meta: resume, pool: getPool });
       // Two machines resumed from one snapshot draw different random numbers (not in check mode,
       // which replays).
       if (!check) vm.renewGeneration(crypto.getRandomValues(new Uint8Array(16)));

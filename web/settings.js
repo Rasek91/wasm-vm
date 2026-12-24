@@ -11,7 +11,8 @@
 // nor the one-shot ones: fresh, resume, reset), and the Wisp
 // server's URL and token, the CORS proxy and the Tailscale host name and exit node. A visit to the
 // page without any of these options (only ?image=, or nothing) gets that image's remembered ones
-// put into its URL before it starts ("Reset to defaults" forgets them).
+// put into its URL before it starts ("Reset to defaults" forgets them). They're those of the image's
+// default VM (vms.js); another VM (?vm=<id>) has its own, in its record, for a visit with only ?vm=.
 // Secrets are never in the URL. The Wisp token goes to the console in this tab's sessionStorage
 // (net.js keepWispToken, for that server's URL), and is remembered with the settings; the console
 // takes the tab's, else the remembered one, for the same server (net.js wispToken). A Tailscale
@@ -25,6 +26,7 @@ import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
 import { controlUrlOf, keepTailscaleKey, tailscaleKey } from './tailnet.js';
 import { markOwn } from './trust.js';
+import { readVm, updateVm } from './vms.js';
 
 const STORE = 'wasm-vm-settings';
 // The site's images (build/site.sh): the default is image/.
@@ -32,13 +34,15 @@ export const IMAGES = [
   { value: '', label: 'Demo: Alpine Linux, console (small)' },
   { value: 'desktop/', label: 'Desktop: Alpine with Weston or XFCE, OpenGL and Vulkan' },
 ];
+// An image's short name, from its URL (as ?image= has it).
+export const shortImage = (image) => (image === '' ? 'Terminal' : image === 'desktop/' ? 'Desktop' : image.replace(/\/?vm\.json$|\/$/, '').split('/').pop() || image);
 export const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072];
 const MAX_RAM = 3072;
 // Phones: more than this rarely fits (the browser's memory for a tab); the page says so if it doesn't.
 export const PHONE_RAM = 1024;
 export const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
-const SEARCH_KEYS = ['image', 'ram', 'smp'];
+const SEARCH_KEYS = ['vm', 'image', 'ram', 'smp'];
 const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
@@ -85,6 +89,8 @@ export function settingsOf(url) {
   const net = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
   const share = hash.get('share');
   return {
+    // (?vm=: the VM's id; its image is in its record, not in the URL.)
+    vm: search.get('vm') ?? '',
     image: imageKey(search.get('image')),
     ram: search.get('ram') ?? '',
     smp: search.get('smp') ?? '',
@@ -155,7 +161,8 @@ export function settingsUrl(s, from = location) {
   for (const k of [...HASH_KEYS, 'reset']) hash.delete(k);
   if (oldNet !== s.net) for (const k of NET_EXTRAS[oldNet] ?? []) hash.delete(k);
   if (s.share === 'none') hash.delete('tag');
-  if (s.image) search.set('image', s.image);
+  if (s.vm) search.set('vm', s.vm);
+  else if (s.image) search.set('image', s.image);
   if (s.ram) search.set('ram', s.ram);
   if (s.smp) search.set('smp', s.smp);
   if (s.display === '0') {
@@ -197,17 +204,26 @@ export function settingsUrl(s, from = location) {
   return `${from.origin}${from.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`;
 }
 
-// Before main.js reads its URL: a visit without any of the panel's options gets the image's
-// remembered settings into its URL (history.replaceState: no reload). Returns null if it didn't,
-// else { refused }: '', or why the machine starts without the remembered shared folder (one
-// remembered before the page refused its name: the other settings still count).
-export function applyRemembered() {
+// Whether VM `vm`'s settings are the ones remembered for its image: the default VM's, as before
+// there were VMs (an #oci= image's never were: they're in the record, like the other VMs').
+const byImage = (vm) => !!vm.default && !vm.image.oci;
+
+// The settings remembered for VM `vm` (its record), or undefined.
+export const settingsOfVm = (vm) => (byImage(vm) ? load().images?.[imageKey(vm.image.url)] : vm.settings) ?? undefined;
+
+// Before main.js reads its URL: a visit without any of the panel's options gets the remembered
+// settings of the image, or of the VM of ?vm= (`vm`: its record), into its URL
+// (history.replaceState: no reload). Returns null if it didn't, else { refused }: '', or why the
+// machine starts without the remembered shared folder (one remembered before the page refused its
+// name: the other settings still count).
+export function applyRemembered(vm = null) {
   const search = new URLSearchParams(location.search);
-  if ([...search.keys()].some((k) => k !== 'image') || location.hash.length > 1) return null;
+  if ([...search.keys()].some((k) => k !== (vm ? 'vm' : 'image')) || location.hash.length > 1) return null;
   const stored = load();
-  const remembered = stored.images?.[imageKey(search.get('image'))];
+  const image = imageKey(vm ? vm.image.url : search.get('image'));
+  const remembered = vm ? settingsOfVm(vm) : stored.images?.[image];
   if (!remembered) return null;
-  const s = { ...settingsOf(location), ...remembered, image: imageKey(search.get('image')), check: '', fresh: '', resume: '', reset: false };
+  const s = { ...settingsOf(location), ...remembered, vm: vm?.id ?? '', image, check: '', fresh: '', resume: '', reset: false };
   if (s.net === 'wisp') s.wisp = stored.wisp?.url ?? '';
   if (s.net === 'fetch') s.proxy = stored.proxy ?? '';
   if (s.net === 'tailscale') Object.assign(s, { hostname: stored.tailscale?.hostname ?? '', exitnode: stored.tailscale?.exitnode ?? '' });
@@ -221,25 +237,42 @@ export function applyRemembered() {
 }
 
 // What the visitor's settings have used, which a link may use without a question (trust.js): the
-// servers, and the shared folder of `image` as #share= has it.
-export function usedBefore(image) {
+// servers, and the shared folder of `image`, or of the VM `vm` (its record), as #share= has it.
+export function usedBefore(image, vm = null) {
   const stored = load();
-  const { share, shareDir } = stored.images?.[imageKey(image)] ?? {};
+  const { share, shareDir } = (vm ? settingsOfVm(vm) : stored.images?.[imageKey(image)]) ?? {};
   return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share };
 }
 
-export function remember(s) {
-  const stored = load();
-  stored.images ??= {};
-  const old = stored.images[s.image] ?? {};
+// Remembers settings `s` for the image, or for the VM `s.vm`.
+export async function remember(s) {
+  const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
+  const image = vm ? imageKey(vm.image.url) : s.image;
   const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir } = s;
-  stored.images[s.image] = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir };
+  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir };
   // (The start page's too, kept when the console's panel doesn't set them; check mode and the
   // one-shot ones aren't remembered.)
-  for (const k of ['mem', 'jit', 'background', 'prefetch', 'catchup']) stored.images[s.image][k] = k in s ? s[k] : old[k] ?? '';
+  const old = (vm ? settingsOfVm(vm) : load().images?.[image]) ?? {};
+  for (const k of ['mem', 'jit', 'background', 'prefetch', 'catchup']) mine[k] = k in s ? s[k] : old[k] ?? '';
+  if (vm && !byImage(vm)) await updateVm(vm.id, (r) => ({ ...r, settings: mine })).catch((e) => console.warn(`settings: not remembered: ${e.message}`));
+  const stored = load();
+  if (vm ? byImage(vm) : !s.vm) stored.images = { ...stored.images, [image]: mine };
   if (s.net === 'wisp') stored.wisp = { url: s.wisp, token: s.token };
   if (s.net === 'fetch') stored.proxy = s.proxy;
   if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
+  save(stored);
+}
+
+// Forgets the settings remembered for the image, or for the VM `s.vm`.
+export async function forgetSettings(s) {
+  const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
+  if (vm && !byImage(vm)) {
+    await updateVm(vm.id, (r) => ({ ...r, settings: null })).catch((e) => console.warn(`settings: not forgotten: ${e.message}`));
+    return;
+  }
+  if (s.vm && !vm) return;
+  const stored = load();
+  if (stored.images) delete stored.images[vm ? imageKey(vm.image.url) : s.image];
   save(stored);
 }
 
@@ -276,8 +309,9 @@ export const virglLikely = () => {
 };
 
 // The panel: `dialog` is console.html's #settings, opened by `button`. `current` gives what the
-// running page resolved ({ ram, smp } or null), `onClose` runs when it closes.
-export function settingsPanel(dialog, button, { current = () => null, onClose = () => {} } = {}) {
+// running page resolved ({ ram, smp } or null), `onClose` runs when it closes. `vm`: the record of
+// the page's ?vm=, whose settings these are then (its image stays).
+export function settingsPanel(dialog, button, { current = () => null, onClose = () => {}, vm = null } = {}) {
   const form = dialog.querySelector('form');
   const $ = (name) => form.elements[name];
   const out = dialog.querySelector('#settings-url');
@@ -294,7 +328,8 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
   };
   const read = () => ({
-    image: $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
+    vm: vm?.id ?? '',
+    image: vm ? imageKey(vm.image.url) : $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
     ram: $('ram').value,
     smp: $('smp').value,
     mem: $('mem').value,
@@ -386,6 +421,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const known = IMAGES.some((i) => i.value === s.image);
     $('image').value = known ? s.image : 'other';
     $('image-url').value = known ? '' : s.image;
+    $('image').disabled = $('image-url').disabled = !!vm;
     const smpItems = [['', `Default (${defaultCpus()}: this device has ${cores} core${cores === 1 ? '' : 's'})`]];
     for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);
     fill($('smp'), smpItems);
@@ -455,17 +491,15 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     setTimeout(() => (form.elements.copy.textContent = 'Copy'), 1500);
   };
   form.elements.cancel.onclick = () => dialog.close();
-  form.elements.defaults.onclick = () => {
-    const stored = load();
-    if (stored.images) delete stored.images[read().image];
-    save(stored);
+  form.elements.defaults.onclick = async () => {
+    await forgetSettings(read());
     show(withRemembered({ ...settingsOf(new URL(location.origin + location.pathname)), image: read().image, net: 'none' }));
   };
   form.onsubmit = async (e) => {
     e.preventDefault();
     const s = read();
     if (problem(s)) return;
-    remember(s);
+    await remember(s);
     keepSecrets(s, settingsUrl(s));
     // (A server on this device or the local network: Chrome's prompt for it now, lna.js.)
     const url = netUrl(s);
@@ -480,6 +514,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
 
   button.onclick = () => {
     const s = withRemembered(settingsOf(location));
+    if (vm) s.image = imageKey(vm.image.url);
     show(s);
     probeImages();
     const resolved = current();

@@ -418,6 +418,7 @@ function encodeExportV1(meta, parts) {
 
   const overlay = new Overlay(await SyncFiles.open('wasm-vm/disks/d0', ['index', 'data']), 512, 8);
   const disk = { id: 'd0', overlay, flush: () => overlay.flush() };
+  const place = { snapshots: 'wasm-vm/snapshots', disks: ['wasm-vm/disks/d0'] }; // (vms.js: an image's default VM)
   const chunk = (n) => {
     const out = new Uint8Array(512);
     overlay.read(n, 0, out);
@@ -441,20 +442,20 @@ function encodeExportV1(meta, parts) {
       this.loaded++;
     } });
   later();
-  await assert.rejects(resumeSnapshot({ vm: vm('snapshot_mismatch'), disks: [disk], meta: old }), (e) => /doesn't fit: why/.test(e.message) && e.disksFit === true);
+  await assert.rejects(resumeSnapshot({ vm: vm('snapshot_mismatch'), disks: [disk], place, meta: old }), (e) => /doesn't fit: why/.test(e.message) && e.disksFit === true);
   assert.deepEqual([chunk(1), overlay.has(3)], [0x99, true]);
   // The disk only, without a look at the machine.
-  await restoreDisks({ disks: [disk], meta: old });
+  await restoreDisks({ disks: [disk], place, meta: old });
   assert.deepEqual([chunk(1), overlay.has(3)], [0x11, false]);
   // With the machine.
   later();
   const engine = vm('ok');
-  await resumeSnapshot({ vm: engine, disks: [disk], meta: old });
+  await resumeSnapshot({ vm: engine, disks: [disk], place, meta: old });
   assert.deepEqual([chunk(1), overlay.has(3), engine.loaded], [0x11, false, 1]);
   // Writes that are in memory only wouldn't last: refused.
   const memory = new Overlay(new MemoryStore(), 512, 8);
-  await assert.rejects(restoreDisks({ disks: [{ id: 'd0', overlay: memory, flush() {} }], meta: old }), /in memory only/);
-  await assert.rejects(restoreDisks({ disks: [{ ...disk, id: 'd1' }], meta: old }), /the image changed/);
+  await assert.rejects(restoreDisks({ disks: [{ id: 'd0', overlay: memory, flush() {} }], place, meta: old }), /in memory only/);
+  await assert.rejects(restoreDisks({ disks: [{ ...disk, id: 'd1' }], place, meta: old }), /the image changed/);
 
   // An export of a build that says nothing about its state: imported, and its disk goes in.
   const pieces = [];
@@ -466,17 +467,17 @@ function encodeExportV1(meta, parts) {
   const packed = await deflate(new Uint8Array(512).fill(0x77));
   for (const b of [chunksHead(512), chunkHead(6, packed.length), packed]) await w.write(b);
   await w.end();
-  const image = { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] };
+  const image = { imageId: 'ab', place, disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] };
   const imported = await importSnapshot(new Blob([concat(pieces)]), image);
   assert.deepEqual((await listSnapshots('ab')).map((m) => m.id), ['s2', 's1']);
-  await restoreDisks({ disks: [disk], meta: imported });
+  await restoreDisks({ disks: [disk], place, meta: imported });
   assert.deepEqual([overlay.has(1), chunk(6)], [false, 0x77]);
   // Once: from now on its chunks are in the overlay, and it goes back to them again.
   const [again] = await listSnapshots('ab');
   assert.deepEqual(again.disks, [{ id: 'd0', instance: overlay.instance }]);
   assert.deepEqual([...(await opfsDirectory('wasm-vm/snapshots/s2')).all.keys()].sort(), ['disk0', 'machine', 'meta.json']);
   later();
-  await restoreDisks({ disks: [disk], meta: again });
+  await restoreDisks({ disks: [disk], place, meta: again });
   assert.deepEqual([overlay.has(1), chunk(6)], [false, 0x77]);
   await assert.rejects(importSnapshot(new Blob([concat(pieces)]), { ...image, imageId: 'ba' }), /of another image/);
 }

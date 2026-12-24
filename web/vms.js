@@ -1,0 +1,259 @@
+// The virtual machines: a record per VM, and where its data is. One image can have several VMs,
+// each with its own disk writes, snapshots and settings; the image's chunks stay shared.
+//
+// OPFS layout (all under wasm-vm/):
+//   vms/<id>/vm.json                  the record, <id> a UUID
+//   vms/<id>/disks/<n>/index, data    disk n's overlay (disk.js Overlay)
+//   vms/<id>/snapshots/<snapshot id>/ its snapshots (snapshot.js)
+// but for an image's default VM, the one ?image= (or #oci=) opens, whose data is where it was
+// before there were VMs:
+//   disks/<content id>/index, data    its disks' overlays, by the disks' content (snapshot.js diskId)
+//   snapshots/<snapshot id>/          its snapshots, those of the image (meta.json's imageId)
+//   localStorage wasm-vm-settings     its settings, by the image's URL (settings.js; an #oci= VM's
+//                                     are in the record)
+//
+// The migration of what an older page left is therefore only a new record (openDefault): no data
+// moves, so it needs no room and nothing can be lost or doubled by a page that closes, crashes or
+// runs out of storage in the middle of it. The default VM's id is made from its disks' content, so
+// two tabs that open an image at once make the same VM, and without a record (it couldn't be
+// written) the VM is the same one, only not listed. And a tab that still runs a version of the page
+// from before VMs, or a site that goes back to one, has the same machine for ?image= in the same
+// files: the same handles lock them, its #reset and its compaction see every snapshot they have to
+// (moved ones would lose their chunks to it). It doesn't see the other VMs, so it can't harm them.
+//
+// The record: {
+//   format: 1        what this page writes. It leaves the VM of a higher one alone, says so, and
+//                    keeps the fields it doesn't know when it rewrites a record. (A change that an
+//                    older page would do harm with needs a new format, a new field that it may
+//                    ignore doesn't: a missing one means what this version does.)
+//   id, name
+//   default          true for an image's default VM
+//   image            { url (as ?image= has it, '' the site's own), id (the SHA-256 of its vm.json,
+//                    snapshots' imageId; the last one seen), oci: the fragment's parameters that
+//                    name an #oci= image, { oci, cmd, ... } }; null: a VM without one
+//   disks            in the order of the guest's /dev/vda, vdb, ...: { store (its overlay's
+//                    directory under wasm-vm/), base: what's under the overlay, { image: k (the
+//                    image's disk k), id (its content id) }, size (bytes), chunkSize }. The content
+//                    id is the check that the image's disk is still the one the overlay was
+//                    written over.
+//   settings         the settings last applied (settings.js), null: none
+//   created, lastRun (epoch ms; null: never)
+// }
+// Room for what's to come: a disk with another kind of `base` (a file, none for a blank disk), a
+// serial, read-only; a size beyond its base's (such a disk needs a store of its own, not
+// disks/<content id>: an older page would start that overlay over); a MAC address, a VM generation
+// ID, a suspended state. Each needs a page that knows it: `placeOf` refuses bases and sizes it
+// doesn't.
+//
+// Locks (Web Locks): 'wasm-vm vms' while a record is read, changed and written; 'wasm-vm vm <id>'
+// held shared by every page that has the VM open (removeVm refuses then). Which of two tabs has the
+// disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
+import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
+import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
+
+const ROOT = 'wasm-vm';
+const VMS = `${ROOT}/vms`;
+const FORMAT = 1;
+const RECORDS_LOCK = 'wasm-vm vms';
+const LOCK_MS = 5000;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+// A record this version of the page has to leave alone.
+class NewerError extends Error {}
+
+const vmLock = (id) => `wasm-vm vm ${id}`;
+
+// Runs `f` with the records to itself (every tab of the origin).
+function locked(f) {
+  const locks = globalThis.navigator?.locks;
+  return locks ? locks.request(RECORDS_LOCK, { signal: AbortSignal.timeout(LOCK_MS) }, f) : f();
+}
+
+// VM `id`'s record as it is, of any format; null if there's none (or only the empty file of one
+// whose writing was interrupted). Throws if it's damaged.
+async function stored(id) {
+  let text;
+  try {
+    const dir = await opfsDirectory(`${VMS}/${id}`, false);
+    text = await (await (await dir.getFileHandle('vm.json')).getFile()).text();
+  } catch (e) {
+    if (errorCode(e) === 'ENOENT') return null;
+    throw e;
+  }
+  if (text === '') return null;
+  let r = null;
+  try {
+    r = JSON.parse(text);
+  } catch {
+    // (below)
+  }
+  if (r?.id !== id || !(r.format >= 1)) throw new Error(`the record of VM ${id} is damaged`);
+  return r;
+}
+
+// VM `id`'s record, null if there's none. Throws if this page can't use it.
+export async function readVm(id) {
+  if (!UUID.test(id)) throw new Error(`${id} isn't the id of a VM`);
+  const r = await stored(id);
+  if (r && r.format > FORMAT) throw new NewerError(`VM "${r.name}" was saved by a newer version of this page: reload the page to get that version`);
+  return r;
+}
+
+// Writes a record: the browser puts the new file in the old one's place once it's whole.
+async function write(record) {
+  const dir = await opfsDirectory(`${VMS}/${record.id}`);
+  const w = await (await dir.getFileHandle('vm.json', { create: true })).createWritable();
+  try {
+    await w.write(new TextEncoder().encode(JSON.stringify(record)));
+  } catch (e) {
+    await w.abort().catch(() => {});
+    throw e;
+  }
+  await w.close();
+  return record;
+}
+
+// The records of every VM, of any format, damaged ones left out.
+async function records() {
+  let dir;
+  try {
+    dir = await opfsDirectory(VMS, false);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for await (const [id, h] of dir.entries()) {
+    if (h.kind !== 'directory' || !UUID.test(id)) continue;
+    try {
+      const r = await stored(id);
+      if (r) out.push(r);
+    } catch (e) {
+      console.warn(`vms: ${e.message}`);
+    }
+  }
+  return out;
+}
+
+// The VMs this page can use: their records, the one run last first.
+export async function listVms() {
+  const at = (r) => r.lastRun ?? r.created;
+  return (await records()).filter((r) => r.format <= FORMAT).sort((a, b) => at(b) - at(a) || (a.id < b.id ? -1 : 1));
+}
+
+// Changes VM `id`'s record: `change(record)` gives the new one. Returns it, null if there's no
+// such VM.
+export function updateVm(id, change) {
+  return locked(async () => {
+    const r = await readVm(id);
+    return r && write({ ...change(r), format: r.format, id });
+  });
+}
+
+// A record's disks for an image's: `disks` are vm.json's, with their content ids (`id`), `store(k,
+// id)` says where disk k's overlay is.
+const disksOf = (disks, store) => disks.map((d, k) => ({ store: store(k, d.id), base: { image: k, id: d.id }, size: d.size, chunkSize: d.chunk_size }));
+
+// The id of the default VM of an image with these disks: a UUID (version 8) from their content
+// ids, so an image whose kernel changed keeps its VM, as it kept its overlays; for an image
+// without disks, from the image's own id.
+export async function defaultId(imageId, disks) {
+  const b = await sha256(`wasm-vm default VM: ${disks.length > 0 ? `disks ${disks.map((d) => d.id).join(' ')}` : `image ${imageId}`}`);
+  b[6] = (b[6] & 0x0f) | 0x80;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  return hex(b.subarray(0, 16)).replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+}
+
+// The default VM of an image: its record, made the first time, with whatever overlays and
+// snapshots of the image an older page left as its data. If it can't be written the VM works
+// without (`unsaved`). `image`: { url, id, oci }, `disks`: as disksOf's.
+export async function openDefault({ image, disks, name }) {
+  const id = await defaultId(image.id, disks);
+  const same = (r) => r.image.url === image.url && r.image.id === image.id && JSON.stringify(r.image.oci) === JSON.stringify(image.oci);
+  const make = () => ({ format: FORMAT, id, name, default: true, image, disks: disksOf(disks, (k, d) => `disks/${d}`), settings: null,
+    created: Date.now(), lastRun: null });
+  let here = null;
+  try {
+    here = await readVm(id);
+    if (here && same(here)) return here;
+    return await locked(async () => {
+      // (Where the image was found this time, for ?vm=: another copy of it, or a new kernel.)
+      const r = await readVm(id);
+      return write(r ? { ...r, image: { ...r.image, ...image } } : make());
+    });
+  } catch (e) {
+    if (e instanceof NewerError) throw e;
+    console.warn(`vms: the record of this VM isn't saved (its disks and snapshots are): ${e.message}`);
+    return here ? { ...here, image: { ...here.image, ...image } } : { ...make(), unsaved: true };
+  }
+}
+
+// A new VM of an image, with nothing written yet (`image`, `disks`: as openDefault's).
+export function createVm({ image, disks, name, settings = null }) {
+  const id = crypto.randomUUID();
+  return locked(() => write({ format: FORMAT, id, name, image, disks: disksOf(disks, (k) => `vms/${id}/disks/${k}`), settings,
+    created: Date.now(), lastRun: null }));
+}
+
+// Where VM `vm`'s snapshots are.
+export const snapshotsOf = (vm) => (vm.default ? SNAPSHOTS : `${VMS}/${vm.id}/snapshots`);
+
+// VM `vm`'s disks' overlays (directories).
+export const storesOfVm = (vm) => vm.disks.map((d) => `${ROOT}/${d.store}`);
+
+// Where VM `vm`'s data is, { snapshots, disks: [an overlay's directory each] }, to run it with its
+// image's disks as they are now (`disks`, as openDefault's). Throws if its overlays aren't of them.
+export function placeOf(vm, disks) {
+  for (const d of vm.disks) if (!(d.base?.image >= 0)) throw new Error(`VM "${vm.name}" has a disk this version of the page doesn't know: reload the page`);
+  if (vm.disks.length !== disks.length || vm.disks.some((d, k) => d.base.image !== k || d.base.id !== disks[k].id)) {
+    throw new Error(`the image of VM "${vm.name}" (${vm.image.url || 'image/'}) isn't the one the VM was made from any more: what the VM wrote to its ` +
+      'disk doesn\'t fit the new one. The VM\'s data stays in this browser');
+  }
+  if (vm.disks.some((d, k) => d.size !== disks[k].size || d.chunkSize !== disks[k].chunk_size)) {
+    throw new Error(`VM "${vm.name}" has a disk of another size than its image's, which this version of the page doesn't know: reload the page`);
+  }
+  return { snapshots: snapshotsOf(vm), disks: storesOfVm(vm) };
+}
+
+// VM `id` is open in this page, for as long as the page lives.
+export function holdVm(id) {
+  globalThis.navigator?.locks?.request(vmLock(id), { mode: 'shared' }, () => new Promise(() => {}));
+}
+
+// Removes VM `id`: its disks' overlays, its snapshots, then its record, so one interrupted is
+// still listed and can be removed again. Not while a page has it open. (The settings remembered
+// for its image stay.)
+export async function removeVm(id) {
+  const run = async () => {
+    const vm = await readVm(id);
+    if (!vm) throw new Error(`no VM ${id} in this browser`);
+    // Two images' default VMs may share a disk (its overlay is by content): it stays with the other.
+    const others = new Set((await records()).filter((r) => r.id !== id).flatMap((r) => (r.disks ?? []).map((d) => d.store)));
+    for (const { store } of vm.disks) if (!others.has(store)) await opfsRemove(`${ROOT}/${store}`);
+    if (vm.default) {
+      const mine = (m) => (vm.disks.length > 0 ? m.disks?.length === vm.disks.length && m.disks.every((d, k) => d.id === vm.disks[k].base.id) :
+        m.imageId === vm.image.id);
+      for (const m of await listSnapshots()) if (mine(m)) await removeSnapshot(m.id);
+    } else {
+      await opfsRemove(snapshotsOf(vm));
+    }
+    await opfsRemove(`${VMS}/${id}/vm.json`);
+    await opfsRemove(`${VMS}/${id}`);
+  };
+  const locks = globalThis.navigator?.locks;
+  if (!locks) return run();
+  return locks.request(vmLock(id), { ifAvailable: true }, (lock) => {
+    if (!lock) throw new Error('the VM is open in a tab: close it first');
+    return run();
+  });
+}
+
+// The directories of the overlays that go on top of the disk with content id `disk`: the default
+// VM's, with or without a record, and the other VMs' in `vms` (listVms).
+export const storesOf = (disk, vms) => new Set([`${DISKS}/${disk}`,
+  ...vms.flatMap((r) => r.disks.filter((d) => d.base?.id === disk).map((d) => `${ROOT}/${d.store}`))]);
+
+// The directories with every VM's overlays and snapshots, for how much room they take.
+export const placesOf = (vms) => {
+  const own = vms.filter((r) => !r.default);
+  return { overlays: [DISKS, ...own.map((r) => `${VMS}/${r.id}/disks`)], snapshots: [SNAPSHOTS, ...own.map(snapshotsOf)] };
+};
