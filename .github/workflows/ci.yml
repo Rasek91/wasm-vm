@@ -26,6 +26,8 @@ jobs:
       - run: zig build test -Dmemory=64
       - name: node --check web/*.js
         run: for f in web/*.js; do node --input-type=module --check < "$f"; done
+      # What checks the demo images' downloads from Alpine.
+      - run: build/alpine-test.sh
       # tailnet.wasm (#net=tailscale), for test-node's test of it.
       - uses: actions/setup-go@v5
         with:

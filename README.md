@@ -69,11 +69,18 @@ ALPINE_INDEX=<image dir>/APKINDEX.tar.gz build/demo-image.sh <out dir> [work dir
 Its packages come from the work dir if they are there (`apk/`), else from the mirror, which keeps
 only the branch's latest versions: a package that has since been updated is gone from it.
 
+Everything from the mirror is checked before it is used, so a mirror can't put anything of its own
+into the demos (build/alpine.sh; it says where the keys are from): the index's signature (a given
+`ALPINE_INDEX`'s too) with Alpine's public keys, `build/alpine-keys/`, every package, also one from
+the work dir, against the index, and the minirootfs against its SHA-256 in the script. What doesn't
+match stops the build. It needs python3 and openssl.
+
 Tests:
 ```sh
 zig build test          # unit tests (and the disk overlay's, in node)
 zig build test-node     # the bare programs on the wasm32 engine, the fetch and Tailscale networks, in node
 (cd src/tailnet && go test -tags unit ./...)   # the Tailscale network's Go side
+build/alpine-test.sh    # the checks of the demo images' downloads from Alpine
 build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (needs the internet)
 ```
 `zig build e2e` starts `wasm-vm serve` with the page and zig-out/site/image and `wasm-vm wisp` with
