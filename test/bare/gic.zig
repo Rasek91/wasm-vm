@@ -64,6 +64,19 @@ export fn main() void {
     check(0x21, running == 0x80);
     check(0x22, rt.gicc(rt.gicc_rpr).* == 0xff);
 
+    // Often enough for the JIT to compile it: an SGI that came while IRQs were masked is taken
+    // before the instruction after the unmask, with DAIFClr and with an MSR of DAIF, and only then.
+    var late = false;
+    var early = false;
+    for (0..400) |round| {
+        n_seen = 0;
+        const before, const after = unmask(round % 4 < 2, round % 2 == 0);
+        if (before != 0) early = true;
+        if (after != @intFromBool(round % 2 == 0)) late = true;
+    }
+    check(0x23, !early);
+    check(0x24, !late);
+
     // An SPI pended by software.
     n_seen = 0;
     rt.gicEnable(40, 0xa0);
@@ -106,6 +119,33 @@ export fn main() void {
     check(0x4b, rt.gicd(rt.gicd_ispendr + 4).* & 1 << 9 == 0);
 
     rt.print(if (failures == 0) " ok\n" else "\n");
+}
+
+/// Masks IRQs, sends this CPU an SGI if `send` (else to no CPU), and unmasks them: how many
+/// interrupts were taken before that, and by the instruction after it.
+noinline fn unmask(clear: bool, send: bool) struct { u32, u32 } {
+    var before: u32 = undefined;
+    var after: u32 = undefined;
+    asm volatile (
+        \\ msr daifset, #2
+        \\ str %[sgi:w], [%[sgir]]
+        \\ isb
+        \\ ldr %[before:w], [%[n]]
+        \\ cbz %[clear:w], 1f
+        \\ msr daifclr, #2
+        \\ ldr %[after:w], [%[n]]
+        \\ b 2f
+        \\1: msr daif, xzr
+        \\ ldr %[after:w], [%[n]]
+        \\2: msr daifset, #2
+        : [before] "=&r" (before),
+          [after] "=&r" (after),
+        : [sgi] "r" (@as(u32, if (send) 2 << 24 | 1 else 1)),
+          [sgir] "r" (rt.gicd(rt.gicd_sgir)),
+          [n] "r" (&n_seen),
+          [clear] "r" (@as(u32, @intFromBool(clear))),
+        : .{ .memory = true });
+    return .{ before, after };
 }
 
 pub fn exception(f: *rt.Frame, vector: u64) void {

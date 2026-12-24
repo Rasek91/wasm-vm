@@ -92,7 +92,7 @@ async function main() {
       // when regions go on from one to the next).
       const ok = stop === (kernel ? 'poweroff' : 'self_loop') && matches(want, output) && output === first && stats.failed === 0 &&
         overshoot < MAX_OVERSHOOT &&
-        (!options.jit || stats.regions > 0 || ['hello', 'gic', 'ipi', 'boot'].includes(name)); // never hot
+        (!options.jit || stats.regions > 0 || ['hello', 'ipi', 'boot'].includes(name)); // never hot
       const mips = Math.round(vm.insns() / ms / 1000);
       report(ok, name, mode, stop, output, `${idles ? `${idles} idles, ` : ''}overshoot ${overshoot}, ` +
         `${vm.insns()} insns ${mips} MIPS, JIT ${stats.jitInsns} insns in ${stats.regions} regions` +
