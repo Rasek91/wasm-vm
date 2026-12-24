@@ -116,6 +116,8 @@ boots):
   canvas reaches its shell (typed again after a Ctrl+U if it didn't come back); then `#desktop=0` alone (the image's own display): no Weston, tty1 as above.
   `--desktop xfce` does the same with XFCE (`#desktop=xfce`): the page says XFCE is up, and the
   keys reach xfce4-terminal's shell.
+- `link`: a link with another site's image asks first, with nothing fetched from that site, and
+  Cancel starts nothing; the site's own image and the start page's Start don't ask.
 
 It waits for what it checks (the prompt, a marker after each command, the page's state), with
 no fixed sleeps, and exits 1 on a failure, with the guest's output and the servers' and the
@@ -193,6 +195,16 @@ server only in the WebSocket's handshake; a Tailscale auth key stays in the tab 
 for its coordination server only.
 An old link's `&token=` or `&authkey=` still works: the console moves it into the tab's storage
 and out of the address bar at once.
+
+A link can ask for a machine that isn't the site's: the console then says what it runs, from where,
+with which network and shared folder, before it fetches anything of it, and starts it only on
+"Start" (or "Start without my files": with an empty folder of its own). It asks about an image,
+kernel, snapshot (`?import=`) or input log of another origin, an OCI image, a command line or
+command in the link (`?append=`, `?extra=`, `&cmd=`, `&entrypoint=`), a Wisp server, CORS proxy or
+Tailscale control server you haven't used, and a shared folder other than the default one. Each is
+asked about once: the browser remembers the origins (for an OCI image, the repository) and what
+they were given. The site's own images start at once, and so does what you pick on the start page or
+in Settings.
 
 The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
 header has the machine's power state (starting, running, stopping, rebooting, off) and its power
@@ -1077,8 +1089,9 @@ Move files between your device and the guest: drop files on the page (or tap "Fi
 files", on a phone too) and they are in the guest's `/root/share`; copy a file into `/root/share`
 in the guest and "Files" lists it with a "Download" button. The page shares the OPFS directory
 `share` with a Linux guest by default (not in check mode, and resuming a snapshot only if it had
-one; `#share=off` turns it off), and the demo images mount it at `/root/share` at boot (with the
-tag `share`, without the guest's page cache, so each side sees the other's files at once). An
+one; `#share=off` turns it off), but an image of another site gets a directory of its own
+(`#share=own`, in `shares/`; to give it yours, name it in Settings: `share`), and the demo images
+mount it at `/root/share` at boot (with the tag `share`, without the guest's page cache, so each side sees the other's files at once). An
 added file is read and written piece by piece (never whole in memory), under a hidden name
 (`.<name>.part`) until it is complete, and replaces a file of that name, unless the guest has that
 one open; "Files" opens folders but downloads only files (tar a folder in the guest). Dropping one
@@ -1095,8 +1108,8 @@ mount -t 9p -o trans=virtio share /mnt                       # in the guest
 `opfs:<dir>` serves a directory of the page's origin private file system (made if it isn't there;
 `opfs` alone is `opfs:share`), but not that file system's root, nor the site's own directories in
 it: `wasm-vm` (the disks' writes, snapshots, pulled images and the fetch network's CA key of every
-machine) and `replay-logs`. The page refuses such a name in a link, in the settings and in a
-snapshot, and settings remembered with one start the machine without a shared folder. `pick` shows a
+machine), `replay-logs` and `shares` (other sites' images' folders). The page refuses such a name
+in a link, in the settings and in a snapshot, and settings remembered with one start the machine without a shared folder. `pick` shows a
 button, and the guest boots once you have picked a folder with it (read and write permission; Chrome
 and Edge only). The page remembers the folder (its handle in IndexedDB): the next time it boots with
 it at once if the browser still allows it, else it offers "Share <folder> again" (one click to allow
@@ -1549,10 +1562,10 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   internet through the exit node; the auth key from the start page or Settings (the tab keeps it;
   an old link's `&authkey=` is taken out of the address bar at once), without one the page shows
   Tailscale's login link
-- `#share=opfs[:<dir>]|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
+- `#share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
-  the OPFS directory `share` (not in check mode), `off`: no shared directory; `<dir>` can't be the
-  OPFS root nor the site's own data (above)
+  the OPFS directory `share`, another site's image one of its own, `own` (not in check mode), `off`:
+  no shared directory; `<dir>` can't be the OPFS root nor the site's own data (above)
 - `#display=1|<width>x<height>|auto|0&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>&desktop=0|1`: a
   display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
   too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout, `desktop=0`: an image with a

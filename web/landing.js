@@ -32,6 +32,7 @@ import { LAYOUT_NAMES } from './keymap.js';
 import { DISKS, diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 import { opfsDirectory } from './opfs.js';
 import { tailscaleKey } from './tailnet.js';
+import { markOwn, ownerOf } from './trust.js';
 import { themeButton } from './ui.js';
 
 const CONSOLE = new URL('console.html', location.href);
@@ -333,7 +334,7 @@ async function update() {
     ['RAM', snap ? `${snap.ram} MiB (the snapshot's)` : s.ram ? `${s.ram} MiB` : `${ramDefault ?? '?'} MiB (the image's)`],
     ['Display', displayWords(s)],
     ['Network', netWords(s)],
-    ['Shared folder', s.share === 'none' ? 'none' : s.share === 'pick' ? 'a folder on this device' : `the browser's storage (${s.shareDir || 'share'})`],
+    ['Shared folder', s.share === 'none' ? 'none' : s.share === 'own' || (s.share === 'opfs' && !s.shareDir && elsewhere(s.image)) ? 'the image\'s own, in the browser\'s storage' : s.share === 'pick' ? 'a folder on this device' : `the browser's storage (${s.shareDir || 'share'})`],
     ['Start', s.resume ? `resume ${s.resume}` : s.fresh ? 'boot fresh' : 'start'],
   ];
   const opts = [s.background ? 'runs while hidden' : null, s.prefetch === '0' ? 'no prefetch' : null, s.catchup === '0' ? 'no clock catch-up' : null,
@@ -371,6 +372,15 @@ async function update() {
   byId('start-top-what').textContent = what;
 }
 
+// Whether an image is another site's, which gets a shared folder of its own by default.
+function elsewhere(image) {
+  try {
+    return ownerOf([image]) !== '';
+  } catch {
+    return false; // (a URL still being typed)
+  }
+}
+
 // The Wisp server's or the CORS proxy's URL, if the network has one.
 const netUrl = (s) => (s.net === 'wisp' ? s.wisp : s.net === 'fetch' ? s.proxy : '') || '';
 
@@ -401,7 +411,10 @@ async function start(s = read()) {
       textContent: 'Chrome asks whether this page may reach the server: answer its prompt (Allow lets the console connect)' }));
     await askLocalNetwork(url, { timeoutMs: 60_000 });
   }
-  location.assign(settingsUrl(s, CONSOLE));
+  const target = settingsUrl(s, CONSOLE);
+  // (The visitor's own choice: the console doesn't ask about it as about a link, trust.js.)
+  markOwn(target);
+  location.assign(target);
 }
 
 function presets() {

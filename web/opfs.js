@@ -62,9 +62,10 @@ export async function opfsDirectory(path = '', create = true) {
 }
 
 // The OPFS directories the site keeps its own data in: wasm-vm (disk overlays, snapshots, OCI
-// images, the fetch network's CA with its secret key: snapshot.js, oci.js, fetch-worker.js) and
-// replay-logs (what was typed into recorded machines, replay.js). A new one goes in here too.
-const SITE_DIRS = ['wasm-vm', 'replay-logs'];
+// images, the fetch network's CA with its secret key: snapshot.js, oci.js, fetch-worker.js),
+// replay-logs (what was typed into recorded machines, replay.js) and shares (the shared folders of
+// other sites' images, one each: ownShare). A new one goes in here too.
+const SITE_DIRS = ['wasm-vm', 'replay-logs', 'shares'];
 
 // `name` as a file system may take it: some don't tell the case, ignore invisible characters or
 // drop spaces and dots at the end.
@@ -78,15 +79,20 @@ export function guestPath(path) {
   if (names.length === 0) throw new FsError('EACCES', 'the shared folder needs a name: the browser\'s whole storage of this site isn\'t shared');
   if (names.some((n) => fold(n) === '' || n.includes('\\'))) throw new FsError('EACCES', `the shared folder can't be ${JSON.stringify(path)}`);
   if (SITE_DIRS.includes(fold(names[0]))) {
-    throw new FsError('EACCES', `the folder ${JSON.stringify(names[0])} has this site's own data (disks, snapshots, keys) and isn't shared: use another name`);
+    throw new FsError('EACCES', `the folder ${JSON.stringify(names[0])} has this site's own data (disks, snapshots, keys, other images' folders) and isn't shared: use another name`);
   }
   return names.join('/');
 }
 
-// The shared directory at `path`, made if it isn't there. Everything that opens one goes through
-// this, the workers too: they don't rely on the page having checked its name.
+// The name of an image's own shared directory (#share=own, the default for an image of another site),
+// from the SHA-256 (hex) of what names the image (trust.js `place`). Only the page makes these names:
+// guestPath refuses them in a link or a snapshot.
+export const ownShare = (hash) => `shares/${hash}`;
+
+// The shared directory at `path` (a guestPath, or an ownShare), made if it isn't there. Everything
+// that opens one goes through this, the workers too: they don't rely on the page having checked its name.
 export async function guestDirectory(path) {
-  return opfsDirectory(guestPath(path));
+  return opfsDirectory(/^shares\/[0-9a-f]{64}$/.test(path) ? path : guestPath(path));
 }
 
 // The OPFS file `path` a disk's chunks may be read from (worker.js packLoader): the pack of an image

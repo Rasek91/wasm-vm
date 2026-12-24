@@ -6,8 +6,8 @@
 // guestPath), whoever names them: a link, a snapshot, the settings remembered. Part of `zig build test`:
 //   node test/node/share.mjs
 import assert from 'node:assert/strict';
-import { guestDirectory, guestPath } from '../../web/opfs.js';
-import { applyRemembered, problem, settingsOf } from '../../web/settings.js';
+import { guestDirectory, guestPath, ownShare } from '../../web/opfs.js';
+import { applyRemembered, problem, settingsOf, settingsUrl, usedBefore } from '../../web/settings.js';
 import { ShareHost, openTree, shareOptions } from '../../web/share.js';
 import { META_NAME, Meta, SET, hidden, pathHash } from '../../web/sharemeta.js';
 
@@ -518,7 +518,7 @@ const tests = {
     // (With a trailing dot or space, an invisible character, a long s or full width letters: the
     // same directory on some file systems.)
     const own = ['wasm-vm', './wasm-vm', 'wasm-vm/', 'wasm-vm/disks', '//wasm-vm//x', 'wasm-vm/snapshots/1', 'WASM-VM', 'Wasm-vm/oci',
-      'wasm-vm ', ' wasm-vm', 'wasm-vm.', 'wasm-vm. .', 'wasm-\u200bvm', 'wa\u017fm-vm', '\uff57asm-vm', 'replay-logs', './Replay-Logs/x'];
+      'wasm-vm ', ' wasm-vm', 'wasm-vm.', 'wasm-vm. .', 'wasm-\u200bvm', 'wa\u017fm-vm', '\uff57asm-vm', 'replay-logs', './Replay-Logs/x', 'shares', `shares/${'0'.repeat(64)}`, 'Shares'];
     for (const path of own) assert.throws(() => guestPath(path), /has this site's own data .* use another name/, path);
     for (const path of ['', '/', '.', './', '//', './/.']) assert.throws(() => guestPath(path), /needs a name/, path);
     for (const path of ['..', 'mydir/..', 'mydir/../wasm-vm', '../wasm-vm', '.. ', '...', ' ', 'mydir/ /x', 'mydir\\..\\wasm-vm']) {
@@ -538,6 +538,31 @@ const tests = {
     assert.equal(shareOptions('#share=opfs').dir, 'share');
     assert.equal(shareOptions('', 'opfs:a/b').dir, 'a/b');
     assert.equal(shareOptions('#share=off', 'opfs'), null);
+  },
+
+  async "an image's own directory: another site's image gets it for opfs, a link can't name another's"() {
+    const own = ownShare('0123456789abcdef'.repeat(4));
+    const mine = { kind: 'opfs', dir: own, tag: 'share', name: `opfs:${own}` };
+    for (const [hash, fallback] of [['', 'opfs'], ['', 'own'], ['#share=opfs', 'opfs'], ['#share=own', null]]) {
+      assert.deepEqual(shareOptions(hash, fallback, { own, foreign: true }), mine, `${hash} ${fallback}`);
+    }
+    assert.deepEqual(shareOptions('#share=own&tag=x', 'opfs', { own }), { ...mine, tag: 'x' });
+    assert.equal(shareOptions('', 'opfs', { own }).dir, 'share');
+    // (Named by the visitor: asked about, trust.js, or picked in the settings.)
+    assert.equal(shareOptions('#share=opfs:share', 'opfs', { own, foreign: true }).dir, 'share');
+    assert.equal(shareOptions('#share=off', 'own', { own, foreign: true }), null);
+    for (const share of [`opfs:${own}`, 'opfs:shares/x', 'opfs:shares']) assert.throws(() => shareOptions(`#share=${share}`, null, { own, foreign: true }), /this site's own data/, share);
+
+    const root = new FakeDir('');
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { storage: { getDirectory: async () => root } } });
+    try {
+      assert.equal(await guestDirectory(own), fileAt(root, own));
+      assert.equal((await openTree(mine)).root, fileAt(root, own));
+      for (const dir of ['shares', 'shares/x', `${own}/..`, `/${own}`, `${own}\n`]) await assert.rejects(guestDirectory(dir), { code: 'EACCES' }, dir);
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', before);
+    }
   },
 
   async 'what opens the shared directory checks its name again, before it makes anything'() {
@@ -581,6 +606,25 @@ const tests = {
     const old = visit('wasm-vm');
     assert.equal(old.url, '?ram=512&smp=2#share=off');
     assert.match(old.applied.refused, /this site's own data/);
+  },
+
+  async "the settings keep an image's own folder, and say what of theirs a link may use unasked"() {
+    const from = new URL('http://localhost/console.html?image=image/#share=own');
+    assert.equal(settingsOf(from).share, 'own');
+    assert.equal(new URL(settingsUrl(settingsOf(from), from)).hash, '#share=own');
+    const stored = { wisp: { url: 'wss://a/' }, proxy: 'http://b/', images: { '': { share: 'opfs', shareDir: 'work' }, 'x/': { share: 'pick', shareDir: 'work' }, 'y/': { share: 'opfs', shareDir: '' } } };
+    globalThis.localStorage = { getItem: () => JSON.stringify(stored) };
+    try {
+      assert.deepEqual(usedBefore(null), { servers: ['wss://a/', 'http://b/'], share: 'opfs:work' });
+      assert.equal(usedBefore('image/').share, 'opfs:work');
+      assert.equal(usedBefore('x/').share, 'pick');
+      assert.equal(usedBefore('y/').share, 'opfs');
+      assert.equal(usedBefore('z/').share, undefined);
+      globalThis.localStorage = { getItem: () => null };
+      assert.deepEqual(usedBefore(null).servers, []);
+    } finally {
+      delete globalThis.localStorage;
+    }
   },
 };
 

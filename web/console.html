@@ -163,6 +163,23 @@
     <input id="auth-secret" type="password" autocomplete="off" placeholder="token or password">
     <div class="row"><button type="submit" class="btn primary">Pull</button> <button type="button" class="btn" id="auth-cancel">Without</button></div>
   </form>
+  <dialog id="link" class="sheet" role="alertdialog" aria-labelledby="link-title" aria-describedby="link-about link-what">
+    <form method="dialog">
+      <h2 id="link-title">Start this machine?</h2>
+      <p id="link-about">A link opened this page. Start it only if you trust where the link comes from.</p>
+      <dl id="link-what">
+        <dt>It runs</dt><dd data-link="runs"></dd>
+        <dt>Network</dt><dd data-link="network"></dd>
+        <dt>Shared folder</dt><dd data-link="folder"></dd>
+      </dl>
+      <div class="note" data-link="remembered"></div>
+      <div class="row">
+        <button value="start" type="submit" class="btn">Start</button>
+        <button value="own" type="submit" class="btn">Start without my files</button>
+        <button value="" type="submit" class="btn primary" autofocus>Cancel</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="settings" class="sheet" aria-labelledby="settings-title">
     <form method="dialog">
       <h2 id="settings-title">Settings</h2>
@@ -222,6 +239,7 @@
       </fieldset>
       <label>Shared folder <select name="share">
         <option value="opfs">In the browser's storage (OPFS; /root/share in the demo)</option>
+        <option value="own">This image's own, in the browser's storage</option>
         <option value="none">None</option>
         <option value="pick">A folder on this device</option>
       </select></label>

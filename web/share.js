@@ -13,10 +13,12 @@
 //                                   boots with it at once if the browser still allows it, else it
 //                                   offers it again (a click to allow it) next to the picker; :new
 //                                   shows only the picker
+//   #share=own&tag=<tag>            an OPFS directory of the image's own (opfs.js ownShare): what an image
+//                                   of another site gets by default
 //   #share=off                      no shared directory
 // - tag: the mount tag (default share).
-// Without #share= a page booting a Linux kernel shares the OPFS directory share (main.js: not in
-// check mode, and resuming a snapshot only if it had it); the demo images mount it at /root/share
+// Without #share= a page booting a Linux kernel shares the OPFS directory share, an image of another
+// site gets its own (main.js: not in check mode, and resuming a snapshot only if it had one); the demo images mount it at /root/share
 // (build/demo-image.sh) and the page puts files into it and downloads them (sharefiles.js).
 //
 // vCPU 0's worker (ShareHost): after every slice it asks the engine for the next operation on the
@@ -48,17 +50,20 @@ const ATTR = 80;
 const CALL_SIZE = CALL_ATTRS + 16 * ATTR;
 
 // The page's shared directory from its URL fragment, or null with #share=off. Without #share=:
-// `fallback`'s (a #share= value), or null without one.
-export function shareOptions(hash, fallback = null) {
+// `fallback`'s (a #share= value), or null without one. `own`: the image's own directory (opfs.js
+// ownShare), `foreign`: it's another site's image, whose `opfs` is its own.
+export function shareOptions(hash, fallback = null, { own = null, foreign = false } = {}) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
-  const share = params.get('share') ?? fallback;
+  let share = params.get('share') ?? fallback;
+  if (foreign && share === 'opfs') share = 'own';
   if (share === null || share === 'off') return null;
   const tag = params.get('tag') ?? DEFAULT_TAG;
   const bytes = new TextEncoder().encode(tag).length;
   if (bytes < 1 || bytes > 64) throw new Error(`&tag= must be 1 to 64 bytes, not ${JSON.stringify(tag)}`);
   if (share === 'pick' || share === 'pick:new') return { kind: 'pick', tag, name: 'a picked folder', fresh: share === 'pick:new' };
+  if (share === 'own' && own) return { kind: 'opfs', dir: own, tag, name: `opfs:${own}` };
   const m = /^opfs(?::(.*))?$/.exec(share);
-  if (!m) throw new Error(`#share= must be opfs, opfs:<dir>, pick, pick:new or off, not ${share}`);
+  if (!m) throw new Error(`#share= must be opfs, opfs:<dir>, own, pick, pick:new or off, not ${share}`);
   let dir;
   try {
     dir = guestPath(m[1] ?? DEFAULT_DIR);
