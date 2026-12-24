@@ -5,14 +5,16 @@
 // cipher suites, x25519, secp256r1 and a HelloRetryRequest, the certificate checked against the CA;
 // TLS 1.2 with each of its suites, with and without the extended master secret, and the clients it
 // refuses (CBC or RSA key exchange only, TLS 1.1, renegotiation). And FetchNet's bound on a guest's
-// flood of DNS requests, with a stand-in for its worker.
+// flood of DNS requests, with a stand-in for its worker. What isn't UTF-8 in a request, and what
+// happens when fetchnet.wasm traps, with the real worker in this process.
 //   node test/node/fetch.mjs <zig-out>
 import assert from 'node:assert/strict';
 import { createHash, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Duplex } from 'node:stream';
 import tls from 'node:tls';
+import { pathToFileURL } from 'node:url';
 import { appendCpio, caCpio, FetchBackend, FetchNet, fetchOptions } from '../../web/fetchnet.js';
 import { netOptions } from '../../web/net.js';
 
@@ -42,11 +44,11 @@ const close = (id) => packet(4, id, new Uint8Array([2]));
 
 // The engine's side: every packet the backend sends, per stream, and the credit it gets back.
 class Engine {
-  constructor(fetch, { ports = [80, 443, 8080, 8443], ack = true, WebSocket, WebSocketStream = null } = {}) {
+  constructor(fetch, { ports = [80, 443, 8080, 8443], ack = true, WebSocket, WebSocketStream = null, upgrade, onTrap } = {}) {
     this.packets = [];
     this.streams = new Map();
     this.listeners = new Map();
-    this.backend = new FetchBackend(module, { ports, fetch, WebSocket, WebSocketStream, send: (ps) => this.got(ps) });
+    this.backend = new FetchBackend(module, { ports, fetch, WebSocket, WebSocketStream, upgrade, onTrap, send: (ps) => this.got(ps) });
     this.ack = ack;
   }
 
@@ -580,6 +582,39 @@ test('WebSockets: the 101 once open, messages and close both ways, a failed open
   assert.equal(e.backend.stats().websockets, 5);
 });
 
+test('bytes that aren\'t UTF-8: %XX in the URL, a header\'s as they are; no valid URL: 400, a WebSocket\'s 502', async () => {
+  const log = [];
+  // (`upgrade`: as on a page on https://, which looks into the URL.)
+  const e = new Engine(fakeFetch(log), { WebSocket: FakeWebSocket, upgrade: true });
+  e.backend.ca(null);
+  e.backend.open();
+  const raw = (text) => Buffer.from(text, 'latin1');
+  e.send(connect(1, true, '198.18.0.1', 80), data(1, raw('GET /caf\xe9?q=\xff\xc3\xa9 HTTP/1.1\r\nHost: raw.test\r\nX-Name: caf\xe9 \xc3\xa9\r\n\r\n')));
+  await until(() => e.streams.has(1), 'the answer');
+  assert.equal(log[0].url, 'https://raw.test/caf%E9?q=%FF%C3%A9');
+  assert.equal(log[0].init.headers.get('x-name'), 'caf\xe9 \xc3\xa9');
+  await until(() => e.backend.stats().fetching === 0, 'its end');
+  e.text(1);
+  for (const url of ['http://a\xe9.test/x', 'http://[::/']) {
+    e.send(data(1, raw(`GET ${url} HTTP/1.1\r\nHost: raw.test\r\n\r\n`)));
+    const r = parseResponse(e.text(1));
+    assert.equal(r.status, 400);
+    assert.match(r.body, /is not a valid URL/);
+  }
+  e.send(data(1, 'HEAD / HTTP/1.1\r\nHost: [::\r\n\r\n'));
+  assert.match(e.text(1), /^HTTP\/1.1 400 .*\r\n\r\n$/s);
+  assert.equal(log.length, 1);
+  assert.equal(e.closed(1), undefined);
+
+  e.send(connect(2, true, '198.18.0.1', 80), data(2, raw(upgrade('/caf\xe9'))));
+  assert.equal(FakeWebSocket.all.at(-1).url, 'wss://ws.test/caf%E9');
+  await until(() => e.streams.has(2), '101');
+  const opened = FakeWebSocket.all.length;
+  e.send(connect(3, true, '198.18.0.1', 80), data(3, raw(upgrade('http://\xe9/'))));
+  assert.match(e.text(3), /^HTTP\/1.1 502 .*http:\/\/%E9\/ is not a valid URL/s);
+  assert.equal(FakeWebSocket.all.length, opened);
+});
+
 test('WebSockets: the messages for the guest wait for the engine\'s credit', async () => {
   const e = new Engine(fakeFetch([]), { WebSocket: FakeWebSocket, ack: false });
   e.backend.ca(null);
@@ -944,6 +979,132 @@ test('FetchNet: a flood of DNS requests while the worker is busy is bounded, TCP
   net.open();
   net.message({ type: 'handled', generation: 1, bytes: 1 << 20 });
   assert.equal(net.handledBytes, 0);
+});
+
+// A call that makes fetchnet.wasm trap, as a bug in it would.
+const trap = (w) => w.response_fail(1, 0x7fffffff);
+
+test('a trap: told once, the fetch() calls and WebSockets given up, nothing called after it', async () => {
+  const traps = [];
+  let signal = null;
+  const e = new Engine((url, init) => new Promise((_, reject) => {
+    signal = init.signal;
+    signal.addEventListener('abort', () => reject(signal.reason));
+  }), { WebSocket: FakeWebSocket, onTrap: (error) => traps.push(error) });
+  e.backend.ca(null);
+  e.backend.open();
+  e.send(connect(1, true, '198.18.0.1', 80), data(1, 'GET / HTTP/1.1\r\nHost: a.test\r\n\r\n'));
+  e.send(connect(2, true, '198.18.0.1', 80), data(2, upgrade('/')));
+  await until(() => e.streams.has(2), '101');
+  const ws = FakeWebSocket.all.at(-1);
+  assert.throws(() => trap(e.backend.w), WebAssembly.RuntimeError);
+  assert.equal(signal.aborted, true);
+  assert.equal(ws.onmessage, null);
+  assert.ok(ws.closed);
+  const packets = e.packets.length;
+  for (const again of [() => e.send(connect(3, true, '198.18.0.1', 80)), () => e.backend.stats(), () => e.backend.credit([[1, 1]]), () => e.backend.open()]) {
+    assert.throws(again, (error) => error === traps[0]);
+  }
+  await tick(10);
+  assert.equal(traps.length, 1);
+  assert.equal(e.packets.length, packets);
+});
+
+test('FetchNet: a trap in the worker is reported and starts the network over with the same CA, a second one at once ends it', async () => {
+  // The real worker in this process: what it has in the browser, and a request that makes its
+  // fetchnet.wasm trap.
+  const kept = {};
+  for (const name of ['fetch', 'postMessage', 'onmessage', 'Worker', 'location', 'setInterval']) kept[name] = globalThis[name];
+  const instance = WebAssembly.Instance;
+  const intervals = [];
+  let instances = 0;
+  const worker = { onmessage: null, postMessage: (message) => queueMicrotask(() => globalThis.onmessage({ data: message })), terminate() {} };
+  Object.assign(globalThis, {
+    fetch: async (url) => (String(url).startsWith('file:') ? new Response(readFileSync(new URL(url))) : new Response('hello')),
+    postMessage: (message) => queueMicrotask(() => worker.onmessage({ data: message })),
+    onmessage: null,
+    Worker: function Worker() { return worker; },
+    location: { protocol: 'http:' },
+    setInterval: (fn, ms) => intervals.push(kept.setInterval(fn, ms)),
+  });
+  WebAssembly.Instance = function Instance(...args) {
+    instances++;
+    const exports = { ...new instance(...args).exports };
+    const { input } = exports;
+    let last = 0;
+    const { scratch } = exports;
+    exports.scratch = (n) => (last = scratch(n));
+    exports.input = (n) => (dec.decode(new Uint8Array(exports.memory.buffer, last, n)).includes('/trap') ? trap(exports) : input(n));
+    return { exports };
+  };
+  const logged = [];
+  const onLog = ({ detail }) => logged.push(detail);
+  const events = new EventTarget();
+  kept.dispatchEvent = globalThis.dispatchEvent;
+  globalThis.dispatchEvent = (event) => events.dispatchEvent(event);
+  events.addEventListener('vm-log', onLog);
+  const { error } = console;
+  console.error = () => {};
+  try {
+    await import(pathToFileURL(resolve(out, 'web/fetch-worker.js')));
+    const delivered = [];
+    const states = [];
+    const net = await FetchNet.start({ ports: [80], proxy: null }, { deliver: (m) => delivered.push(m), onStatus: (s) => states.push(s) });
+    assert.match(net.pem, /BEGIN CERTIFICATE/);
+    // (From the end of the connection on: the guest's last packets may still get answers.)
+    const types = () => delivered.map((m) => m.type).join().replace(/^(net-message,)*/, '');
+    const text = () => dec.decode(Buffer.concat(delivered.filter((m) => m.type === 'net-message').map((m) => new Uint8Array(m.bytes))));
+    const get = (id, path, host = 'a.test') => net.send([connect(id, true, '198.18.0.1', 80), data(id, `GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n`)]);
+    net.open();
+    get(1, '/hello');
+    await until(() => text().includes('hello'), 'an answer');
+    assert.equal(instances, 1);
+
+    delivered.length = 0;
+    get(3, '/trap');
+    get(5, '/lost'); // on its way when it traps
+    await until(() => types() === 'net-close,net-open,net-message,net-message', 'the new connection and its handshake');
+    assert.equal(instances, 2);
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0].level, 'error');
+    assert.match(logged[0].text, /^a bug in wasm-vm's fetch network \(fetchnet.wasm: .+\) broke the guest's connections: starting over$/);
+    assert.equal(states.at(-1).state, 'open');
+    // It works, and the guest still trusts its certificates: the CA is the same.
+    get(1, '/hello');
+    await until(() => text().includes('hello'), 'an answer after it');
+    get(3, '/ca.pem', 'ca.wasm-vm.internal');
+    await until(() => text().includes(net.pem.trim()), 'the CA');
+
+    delivered.length = 0;
+    get(5, '/trap');
+    await until(() => types() === 'net-close', 'the end');
+    get(7, '/hello');
+    await tick(20);
+    assert.equal(types(), 'net-close');
+    assert.equal(instances, 2);
+    assert.equal(states.at(-1).state, 'closed');
+    assert.equal(states.at(-1).summary.level, 'error');
+    assert.match(logged.at(-1).text, /again: the guest has no network until the machine restarts$/);
+    // The machine restarts.
+    net.detach();
+    delivered.length = 0;
+    net.open();
+    get(1, '/hello');
+    await until(() => text().includes('hello'), 'an answer after the restart');
+    assert.equal(instances, 3);
+    assert.equal(states.at(-1).summary, undefined);
+    // A trap later on starts it over again.
+    net.trappedAt -= 61_000;
+    delivered.length = 0;
+    get(3, '/trap');
+    await until(() => types().startsWith('net-close,net-open,net-message'), 'the new connection');
+    assert.equal(instances, 4);
+  } finally {
+    for (const i of intervals) clearInterval(i);
+    WebAssembly.Instance = instance;
+    console.error = error;
+    Object.assign(globalThis, kept);
+  }
 });
 
 let failed = 0;

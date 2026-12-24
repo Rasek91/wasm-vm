@@ -37,6 +37,7 @@
 
 import { Datagrams } from './datagrams.js';
 import { lnaTarget } from './lna.js';
+import { logEvent } from './log.js';
 
 // Bytes of a response (or a WebSocket's messages) on their way to the engine before reading waits;
 // and of the guest's WebSocket messages the browser hasn't sent before the guest's upload waits.
@@ -45,6 +46,9 @@ const READ_MAX = 256 << 10;
 // A guest's WebSocket close waits this long for the server's last messages: once it has sent its
 // close, the browser drops what still arrives (WebSocket and WebSocketStream alike).
 const CLOSE_GRACE_MS = 250;
+// A bug in fetchnet.wasm (a trap) starts the network over, unless the last one was as recent as this:
+// whatever sets it off is still there then.
+const TRAP_AGAIN_MS = 60_000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -92,19 +96,29 @@ export function proxied(proxy, url) {
   return prefix.endsWith('=') ? prefix + encodeURIComponent(url) : prefix + url;
 }
 
+function isUrl(url) {
+  try {
+    return !!new URL(url);
+  } catch {
+    return false;
+  }
+}
+
 export const isLocal = (host) => host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '[::1]';
 
 // fetchnet.wasm and the fetch() calls. `send(packets)` gets the Wisp packets for the engine
-// (ArrayBuffers); `fetch` is the fetch() to use.
+// (ArrayBuffers); `fetch` is the fetch() to use. `onTrap(error)`: fetchnet.wasm trapped (a bug in
+// it). Its memory can't be trusted any more, so nothing calls it again, and the fetch() calls and
+// WebSockets are given up: another FetchBackend has to take over (with the same CA).
 export class FetchBackend {
   constructor(module, { ports, upgrade = false, proxy = null, fetch = globalThis.fetch.bind(globalThis), WebSocket = globalThis.WebSocket,
-    WebSocketStream = globalThis.WebSocketStream, send }) {
+    WebSocketStream = globalThis.WebSocketStream, send, onTrap = () => {} }) {
     if (proxy && upgrade && proxy.prefix.startsWith('http:') && !isLocal(new URL(proxy.prefix).hostname)) {
       throw new Error(`#proxy=${proxy.prefix}: a page on https:// can't fetch from an http:// proxy (mixed content), except on localhost`);
     }
-    Object.assign(this, { send, fetch, upgrade, proxy, WebSocket, WebSocketStream });
-    this.instance = new WebAssembly.Instance(module, {});
-    this.w = this.instance.exports;
+    Object.assign(this, { send, fetch, upgrade, proxy, WebSocket, WebSocketStream, onTrap });
+    this.trap = null;
+    this.w = this.guarded(new WebAssembly.Instance(module, {}).exports);
     this.active = new Map(); // request id -> AbortController (a WebSocket's: closes it)
     // request id -> a WebSocket { ws, open, queue: messages for the guest, paused } or a
     // WebSocketStream { wss, open, writer, unsent: bytes it hasn't sent, sending: the last write, paused }
@@ -116,6 +130,35 @@ export class FetchBackend {
     ports.forEach((p, i) => new DataView(args.buffer).setUint16(32 + 2 * i, p, true));
     this.put(args);
     this.call('init', args.length);
+  }
+
+  guarded(exports) {
+    const w = { memory: exports.memory };
+    for (const [name, f] of Object.entries(exports)) {
+      if (typeof f !== 'function') continue;
+      w[name] = (...args) => {
+        if (this.trap) throw this.trap;
+        try {
+          return f(...args);
+        } catch (e) {
+          this.trap = e;
+          this.abort();
+          this.onTrap(e);
+          throw e;
+        }
+      };
+    }
+    return w;
+  }
+
+  // Gives up every fetch() and WebSocket.
+  abort() {
+    for (const c of [...this.active.values()]) c.abort();
+    this.active.clear();
+    this.sockets.clear();
+    const w = this.waiters;
+    this.waiters = [];
+    for (const resolve of w) resolve();
   }
 
   put(bytes) {
@@ -151,12 +194,9 @@ export class FetchBackend {
 
   // The engine is "connected": the handshake goes out.
   open() {
-    for (const c of [...this.active.values()]) c.abort();
-    this.active.clear();
-    this.sockets.clear();
+    this.abort();
     this.call('open');
     this.drain();
-    this.wake();
   }
 
   // Wisp packets from the engine.
@@ -223,7 +263,8 @@ export class FetchBackend {
       if (e.t === 'fetch') {
         // The body is in fetchnet's memory only until the response starts: take it now.
         const body = e.bodyLength > 0 && this.w.request_body(e.id) === 0 ? this.result() : null;
-        this.perform(e, body);
+        // (What still runs when fetchnet.wasm traps ends with that error, which onTrap told.)
+        this.perform(e, body).catch(this.unlessTrap);
       } else if (e.t === 'ws') {
         this.socket(e);
       } else if (e.t === 'cancel') {
@@ -233,6 +274,10 @@ export class FetchBackend {
       }
     }
   }
+
+  unlessTrap = (e) => {
+    if (e !== this.trap) throw e;
+  };
 
   // The URL fetch() gets: through the CORS proxy (#proxy=) for its hosts, with the guest's URL as
   // it is (the proxy fetches http:// URLs as such); else the URL, but http:// from a page on
@@ -266,6 +311,7 @@ export class FetchBackend {
   }
 
   async perform({ id, method, url, headers }, body) {
+    if (!isUrl(url)) return this.badUrl(id, method, url);
     const controller = new AbortController();
     this.active.set(id, controller);
     const safe = method === 'GET' || method === 'HEAD';
@@ -344,9 +390,17 @@ export class FetchBackend {
     }
   }
 
+  // The guest asked for something that isn't a URL (a host name no URL has, say): a 400.
+  badUrl(id, method, url) {
+    if (!this.head(id, { status: 400, statusText: 'Bad Request', headers: [['Content-Type', 'text/plain; charset=utf-8']] })) return;
+    if (method !== 'HEAD') this.body(id, enc.encode(`wasm-vm fetch network: ${url} is not a valid URL\n`));
+    this.finish(id, () => this.call('response_end', id));
+  }
+
   // A guest's WebSocket request: the browser's WebSocketStream (or WebSocket), and the 101 once it
   // opened.
   socket({ id, url, protocols }) {
+    if (!isUrl(url)) return this.fail(id, `${url} is not a valid URL`);
     // Not through the CORS proxy: CORS doesn't apply to WebSockets.
     const target = this.direct(url).replace(/^http/, 'ws');
     const api = this.WebSocketStream ? 'WebSocketStream' : 'WebSocket';
@@ -420,7 +474,7 @@ export class FetchBackend {
       if (!live()) return close();
       s.open = true;
       s.writer = writable.getWriter();
-      if (this.opened(id, protocol)) this.pump(id, s, readable.getReader());
+      if (this.opened(id, protocol)) this.pump(id, s, readable.getReader()).catch(this.unlessTrap);
     }, async () => {
       const code = await wss.closed.then(({ closeCode }) => closeCode, (e) => e?.closeCode ?? 1006);
       if (!live()) return;
@@ -633,6 +687,7 @@ export class FetchNet {
     this.counters = {};
     this.attached = false;
     this.generation = 0;
+    this.trappedAt = -Infinity;
   }
 
   message(m) {
@@ -652,7 +707,32 @@ export class FetchNet {
         this.counters = m.stats;
         this.onStatus({ state: 'open', protocol: 'fetch', fetch: m.stats });
         break;
+      case 'trapped':
+        this.trapped(m.message);
+        break;
     }
+  }
+
+  // A bug in fetchnet.wasm ended it: the guest's connections are lost, as when a server goes away. The
+  // worker starts a new one at the next `open`: now, or, if this keeps happening, when the machine
+  // restarts.
+  trapped(why) {
+    const now = performance.now();
+    const again = now - this.trappedAt < TRAP_AGAIN_MS;
+    this.trappedAt = now;
+    const bug = `a bug in wasm-vm's fetch network (fetchnet.wasm: ${why}) broke the guest's connections`;
+    if (!this.attached || !again) {
+      logEvent('fetch', 'error', `${bug}${this.attached ? ': starting over' : ''}`);
+      if (!this.attached) return;
+      this.deliver({ type: 'net-close' });
+      return this.open();
+    }
+    const text = `${bug} again: the guest has no network until the machine restarts`;
+    logEvent('fetch', 'error', text);
+    this.attached = false;
+    this.deliver({ type: 'net-close' });
+    this.onStatus({ state: 'closed', protocol: 'fetch', fetch: this.counters,
+      summary: { kind: 'closed', key: text, level: 'error', short: 'no network', text } });
   }
 
   // vCPU 0 is up: the engine's "WebSocket" opens.
@@ -669,6 +749,7 @@ export class FetchNet {
 
   // The engine's packets, but for the DNS requests that would wait behind too many.
   send(packets) {
+    if (!this.attached) return;
     const go = this.datagrams.out(packets, this.sentBytes - this.handledBytes);
     if (go.length === 0) return;
     for (const p of go) this.sentBytes += p.byteLength;

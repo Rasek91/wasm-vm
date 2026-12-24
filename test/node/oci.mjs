@@ -10,7 +10,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gzipSync, inflateRawSync } from 'node:zlib';
 
 const prefix = process.argv[2] ?? 'zig-out';
@@ -335,6 +336,33 @@ try {
     trapped = e;
   }
   check('ocipull.wasm has its safety checks: a length past the buffer traps', trapped instanceof WebAssembly.RuntimeError, trapped?.message ?? 'no trap');
+
+  // What the page says of a trap: oci.js with the real worker in this process, whose ocipull.wasm
+  // gets a length past its buffer.
+  const page = { postMessage: (message) => queueMicrotask(() => globalThis.onmessage({ data: message })), terminate() {} };
+  const { fetch: httpFetch } = globalThis;
+  const { instantiate } = WebAssembly;
+  const { error } = console;
+  const errors = [];
+  Object.assign(globalThis, {
+    fetch: async (url) => new Response(readFileSync(new URL(url))),
+    postMessage: (message) => page.onmessage({ data: message }),
+    onmessage: null,
+    Worker: function Worker() { return page; },
+  });
+  WebAssembly.instantiate = async (...args) => {
+    const { instance } = await instantiate(...args);
+    return { instance: { exports: { ...instance.exports, start: (n, ...rest) => instance.exports.start(0x7fffffff, ...rest) } } };
+  };
+  console.error = (e) => errors.push(e);
+  await import(pathToFileURL(resolve(prefix, 'web/oci-worker.js')));
+  const { pullOci } = await import(pathToFileURL(resolve(prefix, 'web/oci.js')));
+  const said = await pullOci({ ref: 'example.org/a/image:v1', options: {} }).then(() => 'no error', (e) => e.message);
+  Object.assign(globalThis, { fetch: httpFetch });
+  WebAssembly.instantiate = instantiate;
+  console.error = error;
+  check('a trap in the pull: the message names the image and says it is a bug',
+    /^example\.org\/a\/image:v1: a bug in wasm-vm's image code \(ocipull\.wasm: .+please report it/.test(said) && errors[0] instanceof WebAssembly.RuntimeError, said);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

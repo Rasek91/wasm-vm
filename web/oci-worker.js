@@ -626,7 +626,10 @@ onmessage = async ({ data }) => {
     postMessage({ type: 'done', ...image, cpio, pack: `${ROOT}/images/${image.digest.slice(7)}/chunks`, ...puller.counters,
       ms: performance.now() - t0 }, [cpio.buffer]);
   } catch (e) {
-    postMessage({ type: 'failed', message: e.message });
+    // (A trap in ocipull.wasm is a bug in it: oci.js says so. Where it is, for the console.)
+    const trap = e instanceof WebAssembly.RuntimeError;
+    if (trap) console.error(e);
+    postMessage({ type: 'failed', message: e.message, trap });
   } finally {
     stop();
   }

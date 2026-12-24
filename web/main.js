@@ -1406,6 +1406,7 @@ async function main() {
       wisp = await FetchNet.start(network, {
         deliver: toGuestNet,
         onStatus: (s) => {
+          netBadge(s.summary);
           if (!net) return;
           net.socket = s;
           live();
@@ -1874,6 +1875,7 @@ async function main() {
     if (replay) return ' · net: from the input log';
     const s = net.socket;
     if (s.protocol === 'fetch') {
+      if (s.summary) return ` · net: ${s.summary.text}`;
       const f = s.fetch ?? {};
       return ` · net: fetch${network.proxy ? ` (CORS proxy ${network.proxy.host})` : ''}, ${f.requests ?? 0} requests${f.failed ? `, ${f.failed} failed (502)` : ''}` +
         `${f.websockets ? `, ${f.websockets} WebSocket${f.websockets === 1 ? '' : 's'}` : ''}` +

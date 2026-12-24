@@ -248,6 +248,24 @@ test "HEAD and 304 have no body; HTTP/1.0 ends with the connection; the guest go
     try testing.expectEqual(@as(?u64, null), try t.net.responseBody(3, "x"));
 }
 
+test "bytes that aren't ASCII: %XX in the URL, a header's as characters; the error text has none" {
+    const t = try T.init();
+    defer t.deinit();
+    // (`take` parses the events: they are JSON whatever the request had.)
+    try t.connect(1, .tcp, "198.18.0.1", 80);
+    try t.data(1, "GET /caf\xe9 HTTP/1.1\r\nHost: a.test\r\nX-Name: caf\xe9\r\n\r\n");
+    try testing.expectEqualStrings("http://a.test/caf%E9", t.field(0, "url").string);
+    try testing.expectEqualStrings("caf\u{e9}", t.field(0, "headers").array.items[0].array.items[1].string);
+    try t.connect(3, .tcp, "198.18.0.1", 80);
+    try t.data(3, "GET /\xff HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: v\xe9\r\n\r\n");
+    try testing.expectEqualStrings("ws", t.field(0, "t").string);
+    try testing.expectEqualStrings("http://a.test/%FF", t.field(0, "url").string);
+    try testing.expectEqualStrings("v\u{e9}", t.field(0, "protocols").array.items[0].string);
+    t.net.setError("{s} failed", .{"caf\xe9"});
+    try testing.expectEqualStrings("caf? failed", t.net.last_error.items);
+}
+
 test "the CA's certificate from ca.wasm-vm.internal; bad requests" {
     const t = try T.init();
     defer t.deinit();
