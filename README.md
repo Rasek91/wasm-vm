@@ -261,7 +261,9 @@ and initrd are in, the page fetches the chunks the boot will read (the image's `
 recorded by the site build from a boot to the prompt; with `#desktop=xfce` its
 `boot-chunks-xfce.json`) 8 at a time, ahead of the guest, so the boot
 hardly waits for the disk; a list from an older image skips the chunks that changed, and an image
-without one boots as before.
+without one boots as before. Later on, when the guest reads a file (or several at once) in sequence,
+the page fetches up to 8 of the next chunks ahead of it too (5 from an http:// server), except in
+check mode.
 
 The desktop demo (`?image=desktop/`, opt-in: the default stays the small one) adds a graphical
 session and 3D to it, for the display below: Alpine Linux v3.25 with Weston, Mesa with its virgl
