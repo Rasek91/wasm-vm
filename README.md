@@ -1653,6 +1653,21 @@ up on its next load online (above, the demo). The same goes for any other static
 the workflow boots the live site with `zig build e2e` (both engines, and `#oci=` from its
 registry).
 
+#### Content-Security-Policy
+Whatever text of an image, a manifest or a server the page shows, only its own scripts run: its
+policy allows scripts and workers from its own site and the inline scripts of its HTML files (by
+their hashes, which the build puts in), WebAssembly but no `eval()`, no plugins and no form that
+sends anywhere. Connections stay open to any host (images, Wisp servers and proxies may be
+anywhere). No other site may show the page in a frame, where a click could be made to land on
+Import or a folder's button. `test/node/csp.mjs` checks the hashes, and `zig build e2e` fails on
+anything the policy blocks.
+
+The policy is a `<meta>` in the HTML files and a header, from `wasm-vm serve` and `web/sw.js`. A
+browser takes the part about frames only from a header, so on a host that sends none (GitHub Pages)
+it comes with the service worker: on a browser's very first visit the start page can still be
+framed. The console can't be used in a frame even then: it reloads through the service worker before
+it starts. A host that can send headers should send `Content-Security-Policy: frame-ancestors 'none'`.
+
 ### Images: ghcr.io, and the site's static registry
 The workflows push every image to the GitHub Container Registry, under
 `ghcr.io/<owner>/wasm-vm/`, with the `GITHUB_TOKEN` (`packages: write`, only in a job that pushes
