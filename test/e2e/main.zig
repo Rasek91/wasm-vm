@@ -445,6 +445,7 @@ fn e2e(run: *Run) !void {
         for (std.enums.values(Scenario)) |scenario| {
             if (!only.contains(scenario)) continue;
             const t0 = run.seconds();
+            const wisp_from = logSize(run, "wisp.log");
             run.log("== {t}", .{scenario});
             const result: anyerror!void = switch (scenario) {
                 .prebuilt => prebuilt(&page, arena),
@@ -466,6 +467,8 @@ fn e2e(run: *Run) !void {
                 run.log("FAIL: scenario {t}: {t}, after {d:.1} s; the guest's output (last 2000 bytes):\n{s}\nstatus: {s}", .{
                     scenario, err, run.seconds() - t0, tail(run.output.items, 2000), run.status.items,
                 });
+                // (Only the end of the whole log is printed after the run: other scenarios' by then.)
+                printLog(run, "wisp.log", wisp_from, 8000);
                 failed += 1;
                 page.kind = null;
                 if (err == error.Timeout and run.seconds() + 120 > @as(f64, @floatFromInt(run.options.timeout_s))) break;
@@ -1833,13 +1836,23 @@ fn profileProcesses(run: *Run) usize {
 
 /// The last lines of each log, and the guest's output.
 fn dumpLogs(run: *Run) void {
-    var buffer: [4096]u8 = undefined;
     std.debug.print("---- the guest's output (last 3000 bytes):\n{s}\n---- status: {s}\n", .{ tail(run.output.items, 3000), run.status.items });
-    for ([_][]const u8{ "serve.log", "wisp.log", "chrome.log" }) |log| {
-        const text = Io.Dir.cwd().readFileAlloc(run.io, run.path(&buffer, log), run.gpa, .limited(64 << 20)) catch continue;
-        defer run.gpa.free(text);
-        std.debug.print("---- {s} (last 2000 bytes):\n{s}\n", .{ log, tail(text, 2000) });
-    }
+    for ([_][]const u8{ "serve.log", "wisp.log", "chrome.log" }) |log| printLog(run, log, 0, 2000);
+}
+
+/// The last `n` bytes of a log, of what came after its first `from` bytes.
+fn printLog(run: *Run, log: []const u8, from: usize, n: usize) void {
+    var buffer: [4096]u8 = undefined;
+    const text = Io.Dir.cwd().readFileAlloc(run.io, run.path(&buffer, log), run.gpa, .limited(64 << 20)) catch return;
+    defer run.gpa.free(text);
+    std.debug.print("---- {s} (last {d} bytes):\n{s}\n", .{ log, n, tail(text[@min(from, text.len)..], n) });
+}
+
+/// How long a log is by now (0: there's none).
+fn logSize(run: *Run, log: []const u8) usize {
+    var buffer: [4096]u8 = undefined;
+    const stat = Io.Dir.cwd().statFile(run.io, run.path(&buffer, log), .{}) catch return 0;
+    return @intCast(stat.size);
 }
 
 test parseArgs {

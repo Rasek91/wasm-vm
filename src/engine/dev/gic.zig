@@ -107,6 +107,7 @@ pub const Gic = struct {
     pub fn load(g: *Gic, r: *snapshot.Reader) snapshot.Error!void {
         const saved = try r.value(Gic);
         if (saved.n_cpus != g.n_cpus) return error.Corrupt;
+        for (&saved.cpus) |*c| if (c.n_running > c.running.len) return error.Corrupt;
         const outputs = g.outputs;
         const wake = g.wake;
         g.* = saved;

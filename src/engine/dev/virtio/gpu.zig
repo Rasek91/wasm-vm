@@ -421,27 +421,81 @@ pub const Gpu = struct {
     pub fn load(g: *Gpu, r: *snapshot.Reader) snapshot.Error!void {
         try g.transport.load(r);
         const units = g.units;
-        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "replug", "rearm", "stats" }) |f| {
+        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "replug", "rearm" }) |f| {
             @field(g, f) = try r.value(@TypeOf(@field(g, f)));
         }
-        if (g.units != units) return error.Corrupt;
+        g.stats = try r.counters(Stats);
+        if (g.units != units or !g.sound()) return error.Corrupt;
         for (&g.resources, &g.changed) |*res, *changed| changed.* = Area.of(res);
-        for (g.resources) |res| {
-            if (res.id == 0) continue;
-            if (@as(u64, res.pixels) + res.pixel_units > units or @as(u64, res.entries) + res.entry_units > units) return error.Corrupt;
-        }
         const h = g.host orelse return;
         const saved = try r.value(Display);
         const d = h.display;
         d.acquire();
-        const pool_address = d.pool;
-        const serial = d.serial;
-        d.* = saved;
-        d.lock = 1;
-        d.pool = pool_address;
-        d.serial = serial;
+        d.* = .{
+            .lock = 1,
+            .pool = d.pool,
+            .serial = d.serial,
+            .cursor_visible = @intFromBool(saved.cursor_visible != 0),
+            .cursor_x = saved.cursor_x,
+            .cursor_y = saved.cursor_y,
+            .hot_x = saved.hot_x,
+            .hot_y = saved.hot_y,
+            .cursor_serial = saved.cursor_serial,
+            .mode_width = g.mode[0],
+            .mode_height = g.mode[1],
+            .flushes = saved.flushes,
+            .cursor = saved.cursor,
+        };
         d.release();
         g.setScanout(g.scanout);
+    }
+
+    /// Whether the state (a snapshot's) is one the commands make: the resources in the pool, each in
+    /// units of its own, those the ones in use, and the scanout inside its resource.
+    fn sound(g: *Gpu) bool {
+        if (!validMode(g.mode[0], g.mode[1])) return false;
+        var used: @TypeOf(g.used) = @splat(0);
+        for (&g.resources) |*r| {
+            if (r.id == 0) continue;
+            if (g.find(r.id) != r) return false;
+            if (r.width == 0 or r.height == 0 or r.width > max_size or r.height > max_size) return false;
+            if (!claim(&used, g.units, r.pixels, r.pixel_units, r.stride() * r.height)) return false;
+            if (!r.has_backing) continue;
+            if (r.n_entries == 0 or r.n_entries > max_entries) return false;
+            if (!claim(&used, g.units, r.entries, r.entry_units, @as(u64, r.n_entries) * @sizeOf(Entry))) return false;
+        }
+        if (!std.mem.eql(u64, &used, &g.used)) return false;
+        const s = g.scanout;
+        if (s.resource == 0) return true;
+        const r = g.find(s.resource) orelse return false;
+        return s.rect.inside(r.width, r.height);
+    }
+
+    /// Marks the `n` units from `first` on, which must be what `bytes` take and free so far.
+    fn claim(used: *[max_units / 64]u64, units: u32, first: u32, n: u32, bytes: u64) bool {
+        if (n != std.math.divCeil(u64, bytes, unit) catch unreachable) return false;
+        if (first > units or n > units - first) return false;
+        for (first..first + n) |i| {
+            const bit = @as(u64, 1) << @intCast(i % 64);
+            if (used[i / 64] & bit != 0) return false;
+            used[i / 64] |= bit;
+        }
+        return true;
+    }
+
+    /// After a snapshot's data is in the pool too, which has the backings' tables: a resource whose
+    /// table points outside RAM (only a crafted snapshot has one) loses its backing, as if the guest
+    /// had never attached it.
+    pub fn loaded(g: *Gpu) void {
+        const ram = g.transport.mem.ram.len;
+        for (&g.resources) |*r| {
+            if (r.id == 0 or !r.has_backing) continue;
+            for (g.entries(r) orelse return) |e| {
+                if (e.offset <= ram and e.len <= ram - e.offset) continue;
+                g.dropBacking(r);
+                break;
+            }
+        }
     }
 
     /// The runs of pool units in use: the pool's part of a snapshot's data.

@@ -59,6 +59,7 @@ const INDEX_HEADER = 64; // disk.js Overlay's index header
 const ZERO = 0xffffffff; // disk.js ZERO: an index entry for a chunk of zeros in no slot
 const HEADER = 64; // vm/snapshot.zig Header: the part read here
 const HEADER_MAX = 512; // ... and its most
+const MAX_MS = 1e14; // the clocks in a meta.json: milliseconds, some 3000 years
 
 export async function sha256(data) {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
@@ -514,7 +515,9 @@ export function copyBudget() {
 // `place`) into it, the disks' overlays back to what they were then (an imported snapshot's chunks moved
 // into them first; an overlay in memory gets the snapshot's chunks, every time). A compressed one
 // is decompressed by `pool()`'s workers. Throws (saying why) if it doesn't fit.
-export function resumeSnapshot({ vm, memory, imageId, disks, place, meta, pool: getPool }) {
+export async function resumeSnapshot({ vm, memory, imageId, disks, place, meta, pool: getPool }) {
+  await pack();
+  checkMeta(meta);
   return goBack({ disks, place, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
 }
 
@@ -525,6 +528,15 @@ export async function restoreDisks({ disks, place, meta }) {
   const r = await goBack({ disks, place, meta });
   for (const d of disks) d.flush();
   return r;
+}
+
+// The numbers of a snapshot's meta.json the page counts with, which come from a file if it was
+// imported: throws if they make no sense.
+function checkMeta({ pack: p, nowMs, clockOrigin }) {
+  if (p) P.checkPack(p);
+  for (const ms of [nowMs, clockOrigin]) {
+    if (ms != null && !(Number.isFinite(ms) && Math.abs(ms) <= MAX_MS)) throw new Error('the snapshot is damaged (its clock)');
+  }
 }
 
 async function goBack({ disks, place, meta, machine = null }) {
@@ -588,7 +600,6 @@ async function loadMachine({ vm, memory, imageId, meta, files, timing, pool: get
   if (load.status !== 'ok') throw Object.assign(new Error(`the snapshot doesn't fit: ${load.text || load.status}`), { disksFit: true });
   let at = dataOffset;
   if (meta.pack) {
-    if (meta.pack.format !== P.FORMAT) throw new Error(`the snapshot is compressed with ${meta.pack.format}, which this page doesn't read`);
     const fileBytes = files.size('machine');
     const blocks = P.blocksOf(load.extents, meta.pack.blockBytes);
     const tableBytes = new Uint8Array(Math.max(0, fileBytes - meta.pack.tableOffset));
@@ -890,7 +901,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
         }
         if (m.disks.length !== disks.length || m.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
         if (!['32', '64'].includes(String(m.mem))) throw new Error(`the snapshot is of an unknown engine (${JSON.stringify(m.mem)})`);
-        if (m.pack && (m.pack.format !== P.FORMAT || !(m.pack.blocks >= 0))) throw new Error(`the snapshot is compressed with ${m.pack.format}, which this page doesn't read`);
+        checkMeta(m);
         layout = v === 1 ? 1 : 2;
         const taken = new Set((await listSnapshots(null, place.snapshots)).map((x) => x.id));
         id = taken.has(m.id) ? newId() : m.id;
@@ -925,7 +936,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       // Where the block table is: at the end of the machine file (an export of a format 1 snapshot
       // only knows that once it's compressed).
       const tableOffset = machineBytes - meta.pack.blocks * P.TABLE_ENTRY;
-      if (meta.pack.tableOffset != null && meta.pack.tableOffset !== tableOffset) throw new Error('the snapshot file is damaged (its machine\'s block table isn\'t at its end)');
+      if (tableOffset < 0 || (meta.pack.tableOffset != null && meta.pack.tableOffset !== tableOffset)) throw new Error('the snapshot file is damaged (its machine\'s block table isn\'t at its end)');
       imported.pack = { ...meta.pack, tableOffset };
     }
     imported.bytes = machineBytes;

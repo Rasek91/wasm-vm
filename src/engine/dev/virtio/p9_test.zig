@@ -973,6 +973,51 @@ test "a snapshot of the server: the fids go on working after a load into a new s
     try std.testing.expectError(error.Corrupt, t.server.load(&bad));
 }
 
+test "the server's state after any requests is one that `load` takes" {
+    const gpa = std.testing.allocator;
+    const snapshot = @import("../../vm/snapshot.zig");
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.mount(64 << 10);
+    const buf = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(buf);
+    var prng: std.Random.DefaultPrng = .init(237);
+    const random = prng.random();
+    const names = [_][]const u8{ "a", "b", "c", "..", ".", "x" ** 200 };
+    const c = &t.client;
+    var most: u32 = 0;
+    for (0..4000) |i| {
+        // Few fids (0 is the root's) and names, so that requests meet; many of them fail.
+        const fid = random.uintLessThan(u32, 12);
+        const other = random.intRangeAtMost(u32, 1, 12);
+        const a = names[random.uintLessThan(usize, names.len)];
+        const b = names[random.uintLessThan(usize, names.len)];
+        const mode: u32 = 0o755;
+        _ = try switch (random.uintLessThan(u32, 24)) {
+            0...6 => c.rpc(T.mkdir, .{ fid, a, mode, @as(u32, 0) }),
+            7...16 => c.rpc(T.walk, .{ fid, if (random.boolean()) other else @max(fid, 1), @as([]const []const u8, (&[_][]const u8{ a, b, a, b, a })[0..random.uintAtMost(usize, 5)]) }),
+            17 => c.rpc(T.lopen, .{ fid, @as(u32, 0) }),
+            18 => c.rpc(T.lcreate, .{ other, a, @as(u32, 0o2), mode, @as(u32, 0) }),
+            19 => c.rpc(T.unlinkat, .{ fid, a, @as(u32, if (random.boolean()) 0x200 else 0) }),
+            20 => c.rpc(T.renameat, .{ fid, a, other, b }),
+            21 => c.rpc(T.rename, .{ other, fid, b }),
+            22 => c.rpc(T.remove, .{other}),
+            else => c.rpc(T.clunk, .{other}),
+        };
+        if (i % 8 != 0) continue;
+        var w: snapshot.Writer = .{ .buf = buf };
+        try t.server.save(&w);
+        const nodes = t.server.nodeCount();
+        const fids = t.server.fidCount();
+        most = @max(most, nodes);
+        var r: snapshot.Reader = .{ .buf = buf[0..w.end] };
+        try t.server.load(&r);
+        try r.done();
+        try std.testing.expectEqual(.{ nodes, fids }, .{ t.server.nodeCount(), t.server.fidCount() });
+    }
+    try std.testing.expect(most > 6);
+}
+
 /// Getattr's mode, uid, gid, rdev, size and the three times.
 const Stat = struct { mode: u32, uid: u32, gid: u32, rdev: u64, size: u64, atime: p9.Time, mtime: p9.Time, ctime: p9.Time, qid_type: u8 };
 

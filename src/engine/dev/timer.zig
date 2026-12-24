@@ -24,6 +24,7 @@
 const std = @import("std");
 const State = @import("../cpu/state.zig").State;
 const sysreg = @import("../cpu/sysreg.zig");
+const snapshot = @import("../vm/snapshot.zig");
 
 /// Counter ticks per second (62.5 MHz, a 16 ns tick, as on QEMU's virt board).
 pub const frequency = 62_500_000;
@@ -87,6 +88,16 @@ pub fn count(s: *const State) u64 {
 
 fn ticks(insns: u64, rate: u64) u64 {
     return @truncate(@as(u128, insns) * rate >> 32);
+}
+
+/// Whether the timer of `s` is one a vCPU can have (a snapshot's, vm/snapshot.zig): rates in their
+/// range, a counter far from its end, no bits in the controls that a guest can't set.
+pub fn valid(s: *const State) bool {
+    const t = &s.timer;
+    for ([_]u64{ t.rate, t.speed }) |r| if (r < min_rate or r > max_rate) return false;
+    if (t.base_insns > s.insns or t.base +| (@as(u128, s.insns - t.base_insns) * t.rate >> 32) >= snapshot.max_count) return false;
+    for (t.ctl) |c| if (c & ~@as(u64, ctl_enable | ctl_imask) != 0) return false;
+    return true;
 }
 
 /// Brings the counter up to the host time `now` (in ticks; the host clock may start anywhere),
