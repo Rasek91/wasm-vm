@@ -452,7 +452,8 @@ pub const Pull = struct {
                 for (m.layers) |l| _ = oci.digestHex(l.digest) catch try p.fail("{s}: a bad layer digest ({s})", .{ p.ref.name, l.digest });
                 _ = oci.digestHex(m.config.digest) catch try p.fail("{s}: a bad config digest ({s})", .{ p.ref.name, m.config.digest });
                 var total: u64 = 0;
-                for (m.layers) |l| total += l.size;
+                // (Saturating: the sizes are whatever the registry says.)
+                for (m.layers) |l| total +|= l.size;
                 if (total > p.max) try p.tooLarge(total);
                 for (m.layers) |l| if (std.mem.indexOf(u8, l.mediaType, "encrypted") != null)
                     try p.fail("{s}: an encrypted layer ({s})", .{ p.ref.name, l.mediaType });

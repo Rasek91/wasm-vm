@@ -138,8 +138,10 @@ pub fn acceptKey(key: []const u8) [28]u8 {
 
 /// Whether `key` is a valid Sec-WebSocket-Key: the base64 encoding of 16 bytes.
 pub fn validKey(key: []const u8) bool {
-    if (key.len != 24) return false;
     var nonce: [16]u8 = undefined;
+    // (`decode` writes as much as the key holds: 24 characters can be 16, 17 or 18 bytes.)
+    const len = std.base64.standard.Decoder.calcSizeForSlice(key) catch return false;
+    if (key.len != 24 or len != nonce.len) return false;
     std.base64.standard.Decoder.decode(&nonce, key) catch return false;
     return true;
 }
@@ -313,6 +315,10 @@ test acceptKey {
     try testing.expect(!validKey("dGhlIHNhbXBsZSBub25jZQ==="));
     try testing.expect(!validKey("dGhlIHNhbXBsZSBub25j!Q=="));
     try testing.expect(!validKey(""));
+    // 24 characters of 17 and 18 bytes.
+    try testing.expect(!validKey("dGhlIHNhbXBsZSBub25jZQ0="));
+    try testing.expect(!validKey("dGhlIHNhbXBsZSBub25jZQ0K"));
+    try testing.expect(!validKey("dGhlIHNhbXBsZSBub25jZ==="));
 }
 
 test "close payloads" {

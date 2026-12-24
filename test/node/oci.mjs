@@ -125,6 +125,19 @@ function registry({ arm64 = true, corrupt = false, privateRepo = false, staticFi
   return { get, counts };
 }
 
+// A registry with an image of one uncompressed layer.
+function layered(layer) {
+  const c = Buffer.from(JSON.stringify({ architecture: 'arm64', os: 'linux', rootfs: { type: 'layers', diff_ids: [digest(layer)] } }));
+  const m = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: digest(c), size: c.length },
+    layers: [{ mediaType: 'application/vnd.oci.image.layer.v1.tar', digest: digest(layer), size: layer.length }] }));
+  const get = (url) => {
+    if (url === `${BASE}manifests/latest`) return { status: 200, type: 'application/vnd.oci.image.manifest.v1+json', body: m };
+    return { status: 200, body: url.endsWith(digest(c)) ? c : layer };
+  };
+  return { get, counts: { requests: 0 } };
+}
+
 const module = await WebAssembly.compile(readFileSync(join(prefix, 'web/ocipull.wasm')));
 
 // A pull as oci-worker.js makes it; returns { disk, run, cpio, chunks, pack, files } or { error }.
@@ -296,7 +309,15 @@ try {
     const none = pull(registry({ staticFiles: true }), { ref: 'http://reg.test/site/registry/test/nothing:latest' });
     check('fails: not in the static registry', /site\/registry\/test\/nothing:latest: not found \(HTTP 404 for the tag\)/.test(none.error ?? ''), none.error);
   }
+  // A layer whose tar says that an entry has 2^64 - 1 bytes (base-256): refused, not a trap.
+  const huge = tar([{ name: 'huge' }]);
+  huge.fill(0, 125, 128);
+  huge.fill(0xff, 128, 136);
+  huge[124] = 0x80;
+  huge.write('        ', 148);
+  huge.write(`${huge.subarray(0, 512).reduce((a, b) => a + b, 0).toString(8).padStart(6, '0')}\0 `, 148);
   const failing = [
+    ['an entry of 2^64 - 1 bytes', layered(huge), {}, /isn't a good tar archive: BadTarNumber/],
     ['a corrupt blob', registry({ corrupt: true }), {}, /digest mismatch: the blob sha256:[0-9a-f]{64} the registry sent/],
     ['no arm64 image', registry({ arm64: false }), {}, /has no linux\/arm64 image \(the machine is arm64\); it has: linux\/amd64$/],
     ['no anonymous token', registry({ privateRepo: true }), {}, /authentication required/],
@@ -307,6 +328,13 @@ try {
     const r = pull(reg, opts);
     check(`fails: ${name}`, re.test(r.error ?? ''), r.error);
   }
+  let trapped = null;
+  try {
+    new WebAssembly.Instance(module, { env: { file_read: () => 0, file_write: () => 0 } }).exports.start(0x7fffffff, 0, 0, 0);
+  } catch (e) {
+    trapped = e;
+  }
+  check('ocipull.wasm has its safety checks: a length past the buffer traps', trapped instanceof WebAssembly.RuntimeError, trapped?.message ?? 'no trap');
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
