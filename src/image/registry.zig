@@ -3,7 +3,13 @@
 //! platform's manifest, and the blobs, each checked against its digest and kept in a cache
 //! directory by digest, so a second pull downloads only what changed.
 //!
-//! Credentials ("user:password") are only ever sent: they aren't logged or put in errors.
+//! Credentials ("user:password") are only ever sent: they aren't logged or put in errors. Where
+//! they go: to the registry the reference names (its scheme, host and port), or to the token
+//! endpoint the registry's own challenge names. That one is often on another host (Docker Hub's
+//! is auth.docker.io), and the registry may choose it: it could ask for the credentials itself. A
+//! host the registry only redirects to (a blob's CDN) may not: its challenge is answered without
+//! them. What a challenge gave (a token, or the credentials for Basic) goes to the origin that
+//! asked, and nowhere else.
 
 const std = @import("std");
 const Io = std.Io;
@@ -164,6 +170,9 @@ pub fn tokenUrl(arena: std.mem.Allocator, c: Challenge, default_scope: []const u
 
 // The client.
 
+/// The most an image's config may take.
+const max_config = 4 << 20;
+
 pub const Options = struct {
     /// The blob cache directory (blobs/sha256/<hex>).
     cache: []const u8,
@@ -172,6 +181,34 @@ pub const Options = struct {
     /// http:// instead of https:// (a local test registry).
     plain_http: bool = false,
     platform: oci.Platform = .{},
+    /// The most the image's blobs may take together, by the manifest.
+    max_size: u64 = oci.max_unpacked,
+};
+
+/// Where a URL's request goes: its scheme, host and port. (From the parsed URL the request is
+/// made with, so there is one reading of it.)
+const Origin = struct {
+    tls: bool,
+    host: []const u8,
+    port: u16,
+
+    fn of(arena: std.mem.Allocator, uri: std.Uri) error{ BadUrl, OutOfMemory }!Origin {
+        const tls = if (std.mem.eql(u8, uri.scheme, "https")) true else if (std.mem.eql(u8, uri.scheme, "http")) false else return error.BadUrl;
+        const host = uri.getHostAlloc(arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadUrl,
+        };
+        return .{ .tls = tls, .host = host.bytes, .port = uri.port orelse if (tls) 443 else 80 };
+    }
+
+    fn same(a: Origin, b: Origin) bool {
+        return a.tls == b.tls and a.port == b.port and std.ascii.eqlIgnoreCase(a.host, b.host);
+    }
+
+    pub fn format(o: Origin, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{s}://{s}", .{ if (o.tls) "https" else "http", o.host });
+        if (o.port != @as(u16, if (o.tls) 443 else 80)) try w.print(":{d}", .{o.port});
+    }
 };
 
 pub const Client = struct {
@@ -181,10 +218,8 @@ pub const Client = struct {
     options: Options,
     ref: Reference,
     log: *Io.Writer,
-    /// The Authorization header's value, once there is one.
-    authorization: ?[]const u8 = null,
-    /// Fetching a token (whose endpoint can't ask for another).
-    authenticating: bool = false,
+    /// The Authorization header's values: what each origin's challenge gave.
+    authorizations: std.ArrayList(struct { origin: Origin, value: []const u8 }) = .empty,
     /// Bytes received (bodies), and how many blobs came from the cache.
     downloaded: u64 = 0,
     cached_blobs: u32 = 0,
@@ -234,13 +269,19 @@ pub const Client = struct {
             }
         };
         const manifest_digest = digest orelse try c.arena.dupe(u8, &got.digest);
+        // The sizes are the manifest's word, and as much is downloaded: before that.
+        var total: u64 = 0;
+        for (manifest.layers) |d| total +|= d.size;
+        if (total > c.options.max_size) {
+            try c.log.print("{f}: {d:.1} MiB of layers, more than the {d:.0} MiB allowed\n", .{ c.ref, mib(total), mib(c.options.max_size) });
+            return error.ImageTooLarge;
+        }
+        if (manifest.config.size > max_config) return error.BadManifest;
         const config_path = try c.blob(manifest.config);
-        const config_bytes = try oci.readBlob(c.arena, c.io, config_path, 4 << 20);
+        const config_bytes = try oci.readBlob(c.arena, c.io, config_path, max_config);
         const config = try oci.parseConfig(c.arena, config_bytes);
         try oci.checkImage(config, manifest.layers.len, platform);
         const layers = try c.arena.alloc(oci.Layer, manifest.layers.len);
-        var total: u64 = 0;
-        for (manifest.layers) |d| total += d.size;
         try c.log.print("{f}: manifest {s}, {d} layers, {d:.1} MiB compressed\n", .{ c.ref, manifest_digest, layers.len, mib(total) });
         try c.log.flush();
         for (layers, manifest.layers, config.rootfs.diff_ids, 0..) |*l, d, diff_id, i| {
@@ -261,7 +302,7 @@ pub const Client = struct {
     /// A manifest by tag or digest (checked against `digest` if given).
     fn getManifest(c: *Client, reference: []const u8, digest: ?[]const u8) !Got {
         var body: Io.Writer.Allocating = .init(c.arena);
-        const response = try c.get(try c.url("manifests/{s}", .{reference}), oci.media.accept, &body.writer, 4 << 20);
+        const response = try c.get(try c.url("manifests/{s}", .{reference}), oci.media.accept, &body.writer, 4 << 20, .registry);
         const bytes = body.written();
         const got = oci.digestOf(bytes);
         if (digest) |d| if (!std.mem.eql(u8, d, &got)) return error.DigestMismatch;
@@ -292,7 +333,7 @@ pub const Client = struct {
             var file_writer = atomic.file.writer(c.io, &buffer);
             var hash_buffer: [64 << 10]u8 = undefined;
             var hashed = file_writer.interface.hashed(Sha256.init(.{}), &hash_buffer);
-            const size = if (c.get(try c.url("blobs/{s}", .{d.digest}), null, &hashed.writer, d.size)) |r| r.size else |err| {
+            const size = if (c.get(try c.url("blobs/{s}", .{d.digest}), null, &hashed.writer, d.size, .registry)) |r| r.size else |err| {
                 // Connections drop; try again a few times.
                 if (attempt < 2 and (err == error.ReadFailed or err == error.ConnectionResetByPeer or err == error.EndOfStream)) {
                     try c.log.print("  retrying {s}: {t}\n", .{ d.digest[7..19], err });
@@ -314,22 +355,36 @@ pub const Client = struct {
         size: u64,
     };
 
-    /// GETs `target` into `out` (at most `limit` bytes): follows redirects (without the
-    /// credentials to another host) and answers authentication challenges.
-    fn get(c: *Client, target: []const u8, accept: ?[]const u8, out: *Io.Writer, limit: u64) !Response {
-        var location = target;
-        var authorize = true;
+    const Authorization = union(enum) {
+        /// To the registry: what challenges gave before, and those of this request are answered.
+        registry,
+        /// To a token endpoint: the credentials' header value, if they may go there. It can't ask
+        /// for a token itself.
+        token: ?[]const u8,
+    };
+
+    /// GETs `target` into `out` (at most `limit` bytes): follows redirects (each origin gets only
+    /// the authorization meant for it, and none may lead from https to http) and answers
+    /// authentication challenges.
+    fn get(c: *Client, target: []const u8, accept: ?[]const u8, out: *Io.Writer, limit: u64, auth: Authorization) !Response {
+        var uri = std.Uri.parse(target) catch return error.BadUrl;
+        const first: Origin = try .of(c.arena, uri);
+        var origin = first;
         var redirects: u32 = 0;
         var challenges: u32 = 0;
         while (true) {
-            const uri = std.Uri.parse(location) catch return error.BadUrl;
             var headers: [1]http.Header = undefined;
             var n_headers: usize = 0;
             if (accept) |a| {
                 headers[0] = .{ .name = "accept", .value = a };
                 n_headers = 1;
             }
-            const authorization: ?[]const u8 = if (authorize) c.authorization else null;
+            const authorization: ?[]const u8 = switch (auth) {
+                .registry => for (c.authorizations.items) |a| {
+                    if (a.origin.same(origin)) break a.value;
+                } else null,
+                .token => |credentials| if (origin.same(first)) credentials else null,
+            };
             var req = try c.http.request(.GET, uri, .{
                 .redirect_behavior = .unhandled,
                 .headers = .{
@@ -363,45 +418,64 @@ pub const Client = struct {
                     return .{ .content_type = content_type, .size = n };
                 },
                 .unauthorized => {
+                    if (auth == .token) return error.Unauthorized;
                     challenges += 1;
-                    if (challenges > 2 or c.authenticating) return error.Unauthorized;
                     var it = response.head.iterateHeaders();
                     const value = while (it.next()) |h| {
                         if (std.ascii.eqlIgnoreCase(h.name, "www-authenticate")) break try c.arena.dupe(u8, h.value);
                     } else return error.Unauthorized;
-                    try c.authenticate(value);
-                    authorize = true;
+                    // (`first` is the registry.) The credentials are for its own challenge only.
+                    const elsewhere = !origin.same(first);
+                    const credentials = if (elsewhere) null else c.options.auth;
+                    (if (challenges > 2) error.Unauthorized else c.authenticate(origin, value, credentials)) catch |err| {
+                        if (elsewhere) switch (err) {
+                            error.CredentialsNeeded, error.Unauthorized, error.Forbidden => try c.log.print(
+                                "{f} redirects to {f}, which wants credentials: they only go to the registry in the image's name\n",
+                                .{ first, origin },
+                            ),
+                            else => {},
+                        };
+                        return err;
+                    };
                 },
                 .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                     redirects += 1;
                     if (redirects > 5) return error.TooManyRedirects;
                     const next = response.head.location orelse return error.BadRedirect;
-                    const old_host = hostOf(location);
-                    location = if (std.mem.startsWith(u8, next, "/"))
-                        try std.fmt.allocPrint(c.arena, "{s}{s}", .{ location[0 .. std.mem.indexOfScalarPos(u8, location, (std.mem.indexOf(u8, location, "://") orelse return error.BadUrl) + 3, '/') orelse location.len], next })
-                    else if (std.mem.indexOf(u8, next, "://") != null)
-                        try c.arena.dupe(u8, next)
-                    else
-                        return error.BadRedirect;
-                    // Blobs are often served from a CDN: the token isn't for it.
-                    authorize = authorize and std.ascii.eqlIgnoreCase(hostOf(location), old_host);
+                    uri = redirected(c.arena, uri, next) catch |err| {
+                        if (err == error.InsecureRedirect) try c.log.print("{f} redirects to http: refused\n", .{origin});
+                        return err;
+                    };
+                    origin = try .of(c.arena, uri);
                 },
                 .not_found => return error.NotFound,
                 .too_many_requests => return error.TooManyRequests,
                 .forbidden => return error.Forbidden,
                 else => {
-                    try c.log.print("{s}: HTTP {d}\n", .{ hostOf(location), @intFromEnum(status) });
+                    try c.log.print("{f}: HTTP {d}\n", .{ origin, @intFromEnum(status) });
                     return error.HttpError;
                 },
             }
         }
     }
 
-    /// Answers a challenge: a bearer token from the realm (anonymous, or with the credentials),
-    /// or basic auth with the credentials.
-    fn authenticate(c: *Client, header: []const u8) anyerror!void {
+    /// Answers the challenge of `origin`, for its requests from now on.
+    fn authenticate(c: *Client, origin: Origin, header: []const u8, auth: ?[]const u8) anyerror!void {
+        const value = try c.answer(header, auth);
+        for (c.authorizations.items) |*a| {
+            if (a.origin.same(origin)) {
+                a.value = value;
+                return;
+            }
+        }
+        try c.authorizations.append(c.arena, .{ .origin = origin, .value = value });
+    }
+
+    /// The Authorization header's value for a challenge: a bearer token from the realm
+    /// (anonymous, or for `auth`, "user:password"), or `auth` as Basic.
+    fn answer(c: *Client, header: []const u8, auth: ?[]const u8) anyerror![]const u8 {
         const challenge = try Challenge.parse(c.arena, header);
-        const basic: ?[]const u8 = if (c.options.auth) |creds| basic: {
+        const basic: ?[]const u8 = if (auth) |creds| basic: {
             const Base64 = std.base64.standard.Encoder;
             const value = try c.arena.alloc(u8, "Basic ".len + Base64.calcSize(creds.len));
             @memcpy(value[0..6], "Basic ");
@@ -409,36 +483,40 @@ pub const Client = struct {
             break :basic value;
         } else null;
         switch (challenge.scheme) {
-            .basic => c.authorization = basic orelse return error.CredentialsNeeded,
+            .basic => return basic orelse error.CredentialsNeeded,
             .other => return error.UnsupportedAuth,
             .bearer => {
                 const scope = try std.fmt.allocPrint(c.arena, "repository:{s}:pull", .{c.ref.repository});
                 const token_url = try tokenUrl(c.arena, challenge, scope);
-                if (!std.mem.startsWith(u8, token_url, "https://") and !c.options.plain_http) return error.InsecureTokenRealm;
+                const realm: Origin = try .of(c.arena, std.Uri.parse(token_url) catch return error.BadUrl);
+                if (!realm.tls and !c.options.plain_http) return error.InsecureTokenRealm;
                 var body: Io.Writer.Allocating = .init(c.arena);
-                // The token request carries the credentials (if any), not the old token.
-                c.authorization = basic;
-                c.authenticating = true;
-                defer c.authenticating = false;
-                _ = c.get(token_url, null, &body.writer, 1 << 20) catch |err| switch (err) {
+                _ = c.get(token_url, null, &body.writer, 1 << 20, .{ .token = basic }) catch |err| switch (err) {
                     error.Unauthorized, error.Forbidden => return if (basic != null) error.BadCredentials else err,
                     else => return err,
                 };
                 const Token = struct { token: ?[]const u8 = null, access_token: ?[]const u8 = null };
                 const t = std.json.parseFromSliceLeaky(Token, c.arena, body.written(), .{ .ignore_unknown_fields = true }) catch return error.BadToken;
                 const token = t.token orelse t.access_token orelse return error.BadToken;
-                c.authorization = try std.fmt.allocPrint(c.arena, "Bearer {s}", .{token});
+                return std.fmt.allocPrint(c.arena, "Bearer {s}", .{token});
             },
         }
     }
 };
 
-/// The host[:port] of a URL.
-fn hostOf(u: []const u8) []const u8 {
-    const start = (std.mem.indexOf(u8, u, "://") orelse return "") + 3;
-    const end = std.mem.indexOfAnyPos(u8, u, start, "/?#") orelse u.len;
-    const host = u[start..end];
-    return host[(std.mem.lastIndexOfScalar(u8, host, '@') orelse return host) + 1 ..];
+/// Where a redirect from `from` to `location` (absolute, or relative to `from`) leads: never from
+/// https to http.
+fn redirected(arena: std.mem.Allocator, from: std.Uri, location: []const u8) error{ BadRedirect, InsecureRedirect, OutOfMemory }!std.Uri {
+    // Resolved in place: the new URL, then room for its path merged with the old one.
+    const old_path = switch (from.path) {
+        inline else => |p| p,
+    };
+    var buffer = try arena.alloc(u8, 2 * location.len + old_path.len + 1);
+    @memcpy(buffer[0..location.len], location);
+    const to = from.resolveInPlace(location.len, &buffer) catch return error.BadRedirect;
+    if (std.mem.eql(u8, to.scheme, "https")) return to;
+    if (!std.mem.eql(u8, to.scheme, "http")) return error.BadRedirect;
+    return if (std.mem.eql(u8, from.scheme, "https")) error.InsecureRedirect else to;
 }
 
 fn mib(n: u64) f64 {
@@ -508,7 +586,51 @@ test Challenge {
     try testing.expectError(error.BadChallenge, Challenge.parse(arena, "Bearer service=x"));
     try testing.expectError(error.BadChallenge, Challenge.parse(arena, "Bearer realm=\"unterminated"));
     try testing.expectError(error.BadChallenge, Challenge.parse(arena, "Bearer realm"));
-    try testing.expectEqualStrings("example.com:5000", hostOf("https://user@example.com:5000/v2/?x"));
+}
+
+test Origin {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const of = struct {
+        fn f(a: std.mem.Allocator, url: []const u8) !Origin {
+            return .of(a, try std.Uri.parse(url));
+        }
+    }.f;
+    const a = try of(arena, "https://user@example.com:5000/v2/?x");
+    try testing.expectEqualStrings("example.com", a.host);
+    try testing.expectEqual(5000, a.port);
+    try testing.expect(a.same(try of(arena, "https://EXAMPLE.com:5000")));
+    try testing.expect((try of(arena, "https://r.io/a")).same(try of(arena, "https://r.io:443/b")));
+    for ([_][]const u8{ "http://example.com:5000", "https://example.com", "https://example.com:5000@evil.org:5000", "https://www.example.com:5000" }) |other| {
+        try testing.expect(!a.same(try of(arena, other)));
+    }
+    try testing.expectError(error.BadUrl, of(arena, "ftp://example.com/"));
+    try testing.expectEqualStrings("https://example.com:5000", try std.fmt.allocPrint(arena, "{f}", .{a}));
+    try testing.expectEqualStrings("http://r.io", try std.fmt.allocPrint(arena, "{f}", .{try of(arena, "http://r.io:80/")}));
+}
+
+test redirected {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const from = try std.Uri.parse("https://r.io:5000/v2/a/blobs/x?q");
+    for ([_][2][]const u8{
+        .{ "https://cdn.io/b%2Fc?sig=a%2Bb", "https://cdn.io/b%2Fc?sig=a%2Bb" },
+        .{ "/b?c", "https://r.io:5000/b?c" },
+        .{ "y", "https://r.io:5000/v2/a/blobs/y" },
+        // Another host, though it starts with a slash.
+        .{ "//cdn.io/b", "https://cdn.io/b" },
+    }) |case| {
+        const to = try redirected(arena, from, case[0]);
+        try testing.expectEqualStrings(case[1], try std.fmt.allocPrint(arena, "{f}", .{to.fmt(.{ .scheme = true, .authority = true, .path = true, .query = true })}));
+    }
+    try testing.expectError(error.InsecureRedirect, redirected(arena, from, "http://r.io:5000/v2/a/blobs/x"));
+    try testing.expectError(error.InsecureRedirect, redirected(arena, from, "http://cdn.io/"));
+    try testing.expectError(error.BadRedirect, redirected(arena, from, "ftp://cdn.io/"));
+    const plain = try std.Uri.parse("http://localhost:5000/v2/");
+    try testing.expectEqualStrings("http", (try redirected(arena, plain, "http://cdn.io/")).scheme);
+    try testing.expectEqualStrings("https", (try redirected(arena, plain, "https://cdn.io/")).scheme);
 }
 
 /// A registry on 127.0.0.1 for the tests: anonymous bearer tokens, a manifest list, a manifest,
@@ -658,7 +780,7 @@ test Client {
     try testing.expectEqual(1, std.mem.count(u8, fake.log.items, "/token?"));
     try testing.expect(std.mem.indexOf(u8, fake.log.items, "/cdn/layer?sig=x -\n") != null);
     // The layer unpacks to the tar it was made from.
-    const unpacked = try oci.unpackLayer(arena, io, img.layers[0], cache);
+    const unpacked = try oci.unpackLayer(arena, io, img.layers[0], cache, 1 << 20);
     try testing.expectEqual(.gzip, unpacked.compression);
     try testing.expectEqualStrings(layer_tar.written(), try oci.readBlob(arena, io, unpacked.blob, 1 << 20));
 
@@ -686,4 +808,128 @@ test Client {
     var none: Client = .init(gpa, arena, io, missing, .{ .cache = cache, .plain_http = true }, &log);
     defer none.deinit();
     try testing.expectError(error.NotFound, none.pull());
+}
+
+/// A registry on 127.0.0.1 whose token endpoint is on another host (a second port), and whose
+/// manifests redirect to a third: what each of them gets as Authorization.
+const RedirectingRegistry = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    servers: [3]Io.net.Server,
+    ports: [3]u16 = undefined,
+    /// The third host's challenge, the port of its realm in it as "PORT".
+    challenge: []const u8 = "",
+    /// The registry wants the credentials themselves, not a token.
+    basic: bool = false,
+    manifest: []const u8 = "{}",
+    log: std.ArrayList(u8) = .empty,
+
+    fn serve(f: *RedirectingRegistry, which: usize) void {
+        while (true) {
+            const stream = f.servers[which].accept(f.io) catch return;
+            defer stream.close(f.io);
+            var recv: [8 << 10]u8 = undefined;
+            var send: [8 << 10]u8 = undefined;
+            var reader = stream.reader(f.io, &recv);
+            var writer = stream.writer(f.io, &send);
+            var server: http.Server = .init(&reader.interface, &writer.interface);
+            var request = server.receiveHead() catch continue;
+            f.handle(which, &request) catch continue;
+        }
+    }
+
+    fn handle(f: *RedirectingRegistry, which: usize, request: *http.Server.Request) !void {
+        const path = request.head.target[0 .. std.mem.indexOfScalar(u8, request.head.target, '?') orelse request.head.target.len];
+        var auth: []const u8 = "-";
+        var it = request.iterateHeaders();
+        while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            auth = h.value;
+        };
+        try f.log.print(f.gpa, "{d}{s} {s}\n", .{ which, path, auth });
+        var buffer: [256]u8 = undefined;
+        if (std.mem.eql(u8, path, "/token")) {
+            const token = try std.fmt.bufPrint(&buffer, "{{\"token\":\"{s}\"}}", .{if (auth.len > 1) "private" else "anonymous"});
+            return request.respond(token, .{ .keep_alive = false });
+        }
+        if (which == 0 and std.mem.eql(u8, auth, if (f.basic) "Basic dXNlcjpwYXNz" else "Bearer private")) {
+            const location = try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/m", .{f.ports[2]});
+            return request.respond("", .{ .keep_alive = false, .status = .found, .extra_headers = &.{.{ .name = "location", .value = location }} });
+        }
+        if (which == 2 and std.mem.eql(u8, auth, "Bearer anonymous")) return request.respond(f.manifest, .{ .keep_alive = false });
+        const challenge = if (which == 0 and f.basic)
+            "Basic realm=\"r\""
+        else if (which == 0)
+            try std.fmt.bufPrint(&buffer, "Bearer realm=\"http://127.0.0.1:{d}/token\"", .{f.ports[1]})
+        else if (std.mem.eql(u8, f.challenge, "bearer"))
+            try std.fmt.bufPrint(&buffer, "Bearer realm=\"http://127.0.0.1:{d}/token\"", .{f.ports[2]})
+        else
+            f.challenge;
+        return request.respond("", .{ .keep_alive = false, .status = .unauthorized, .extra_headers = &.{.{ .name = "www-authenticate", .value = challenge }} });
+    }
+};
+
+test "credentials: to the registry's token endpoint, not to a host it redirects to" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var fake: RedirectingRegistry = .{ .io = io, .gpa = gpa, .servers = undefined };
+    for (&fake.servers, &fake.ports) |*s, *port| {
+        s.* = try address.listen(io, .{ .reuse_address = true });
+        port.* = s.socket.address.getPort();
+    }
+    defer fake.log.deinit(gpa);
+    var tasks: [3]Io.Future(void) = undefined;
+    for (0..3) |i| tasks[i] = try io.concurrent(RedirectingRegistry.serve, .{ &fake, i });
+    defer for (0..3) |i| {
+        tasks[i].cancel(io);
+        fake.servers[i].deinit(io);
+    };
+    const ref = try Reference.parse(arena, try std.fmt.allocPrint(arena, "127.0.0.1:{d}/a", .{fake.ports[0]}));
+    var log_buffer: [1024]u8 = undefined;
+    var log: Io.Writer = .fixed(&log_buffer);
+
+    const basic = "Basic dXNlcjpwYXNz"; // user:pass
+    const registry = "0/v2/a/manifests/latest -\n1/token " ++ basic ++ "\n0/v2/a/manifests/latest Bearer private\n2/m -\n";
+    // Another host that wants a token gets one without the credentials, for itself only.
+    fake.challenge = "bearer";
+    var client: Client = .init(gpa, arena, io, ref, .{ .cache = "", .plain_http = true, .auth = "user:pass" }, &log);
+    defer client.deinit();
+    try testing.expectEqualStrings("{}", (try client.getManifest("latest", null)).bytes);
+    try testing.expectEqualStrings(registry ++ "2/token -\n2/m Bearer anonymous\n", fake.log.items);
+    fake.log.clearRetainingCapacity();
+    _ = try client.getManifest("latest", null);
+    try testing.expectEqualStrings("0/v2/a/manifests/latest Bearer private\n2/m Bearer anonymous\n", fake.log.items);
+    // One that wants the credentials themselves doesn't get them.
+    fake.log.clearRetainingCapacity();
+    fake.challenge = "Basic realm=\"x\"";
+    var other: Client = .init(gpa, arena, io, ref, .{ .cache = "", .plain_http = true, .auth = "user:pass" }, &log);
+    defer other.deinit();
+    try testing.expectError(error.CredentialsNeeded, other.getManifest("latest", null));
+    try testing.expectEqualStrings(registry, fake.log.items);
+    // (The log says why.)
+    try testing.expectEqualStrings(try std.fmt.allocPrint(
+        arena,
+        "http://127.0.0.1:{d} redirects to http://127.0.0.1:{d}, which wants credentials: they only go to the registry in the image's name\n",
+        .{ fake.ports[0], fake.ports[2] },
+    ), log.buffered());
+
+    // A registry that wants them itself gets them, and the host it redirects to doesn't.
+    fake.log.clearRetainingCapacity();
+    fake.challenge = "bearer";
+    fake.basic = true;
+    var private: Client = .init(gpa, arena, io, ref, .{ .cache = "", .plain_http = true, .auth = "user:pass" }, &log);
+    defer private.deinit();
+    _ = try private.getManifest("latest", null);
+    try testing.expectEqualStrings("0/v2/a/manifests/latest -\n0/v2/a/manifests/latest " ++ basic ++ "\n2/m -\n2/token -\n2/m Bearer anonymous\n", fake.log.items);
+    fake.basic = false;
+
+    // More than the image may take, by its manifest: nothing of it is downloaded.
+    fake.log.clearRetainingCapacity();
+    fake.manifest = "{\"schemaVersion\":2,\"mediaType\":\"" ++ oci.media.oci_manifest ++ "\",\"config\":{\"digest\":\"sha256:" ++ "0" ** 64 ++ "\",\"size\":2}," ++
+        "\"layers\":[{\"digest\":\"sha256:" ++ "1" ** 64 ++ "\",\"size\":18446744073709551615},{\"digest\":\"sha256:" ++ "2" ** 64 ++ "\",\"size\":2}]}";
+    try testing.expectError(error.ImageTooLarge, client.pull());
+    try testing.expectEqualStrings("0/v2/a/manifests/latest Bearer private\n2/m Bearer anonymous\n", fake.log.items);
 }

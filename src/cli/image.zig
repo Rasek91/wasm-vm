@@ -43,8 +43,9 @@ pub const usage =
     \\       wasm-vm image --oci <ref> | --oci-layout <dir> | --docker-archive <file.tar>
     \\                     --kernel <file> --modules <dir> --out <dir> [--tag <name>]
     \\                     [--platform <os/arch[/variant]>] [--cache <dir>] [--auth <user:password>]
-    \\                     [--plain-http] [--shell | --entrypoint <command>] [--cmd <command>]
-    \\                     [--hostname <name>] [... the options above but --rootfs and --initrd]
+    \\                     [--max-unpacked <MiB>] [--plain-http]
+    \\                     [--shell | --entrypoint <command>] [--cmd <command>] [--hostname <name>]
+    \\                     [... the options above but --rootfs and --initrd]
     \\  --rootfs      directory to put on an ext4 disk (files owned by root), or a disk image
     \\  --kernel      arm64 Linux kernel (Image, Image.gz or vmlinuz.efi)
     \\  --out         the image directory to write (vm.json, kernel, initrd, chunks/)
@@ -82,6 +83,8 @@ pub const usage =
     \\  --cache       downloaded blobs and decompressed layers (default: $XDG_CACHE_HOME/wasm-vm
     \\                or ~/.cache/wasm-vm)
     \\  --auth        registry credentials (default: $WASM_VM_REGISTRY_AUTH; anonymous if unset)
+    \\  --max-unpacked  what the layers may unpack to, all together (default: 65536, and for one
+    \\                layer 100 times its compressed size plus 64: a zip bomb stops there)
     \\  --plain-http  talk to the registry over http (a local registry)
     \\  --shell       run /bin/sh instead of the image's command
     \\  --entrypoint  run this instead of the image's entrypoint and command
@@ -115,6 +118,7 @@ pub const Options = struct {
     cache: ?[]const u8 = null,
     auth: ?[]const u8 = null,
     plain_http: bool = false,
+    max_unpacked_mib: ?u64 = null,
     shell: bool = false,
     entrypoint: ?[]const u8 = null,
     cmd: ?[]const u8 = null,
@@ -221,6 +225,9 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             o.cache = value;
         } else if (eql(flag, "--auth")) {
             o.auth = value;
+        } else if (eql(flag, "--max-unpacked")) {
+            o.max_unpacked_mib = try number(u64, value, 1);
+            if (o.max_unpacked_mib.? > std.math.maxInt(u64) >> 20) return error.InvalidArgs;
         } else if (eql(flag, "--entrypoint")) {
             o.entrypoint = value;
         } else if (eql(flag, "--cmd")) {
@@ -244,7 +251,7 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     if (o.modules != null and o.initrd != null) return error.InvalidArgs;
     // An OCI image's initramfs carries what it runs; options for one only.
     if (o.isOci() and o.initrd != null) return error.InvalidArgs;
-    if (!o.isOci() and (o.tag != null or o.shell or o.entrypoint != null or o.cmd != null)) return error.InvalidArgs;
+    if (!o.isOci() and (o.tag != null or o.shell or o.entrypoint != null or o.cmd != null or o.max_unpacked_mib != null)) return error.InvalidArgs;
     if (o.shell and o.entrypoint != null) return error.InvalidArgs;
     return o;
 }
@@ -556,6 +563,7 @@ fn ociTree(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, o: Options,
     const start = Io.Clock.awake.now(io);
     const platform = try oci.Platform.parse(o.platform);
     const cache = o.cache orelse ".wasm-vm-cache";
+    const max = if (o.max_unpacked_mib) |m| m << 20 else oci.max_unpacked;
     const img = if (o.oci) |text| img: {
         const ref = image.registry.Reference.parse(arena, text) catch |err| {
             try log.print("--oci {s}: not an image reference\n", .{text});
@@ -566,6 +574,7 @@ fn ociTree(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, o: Options,
             .auth = o.auth,
             .plain_http = o.plain_http,
             .platform = platform,
+            .max_size = max,
         }, log);
         defer client.deinit();
         const img = try client.pull();
@@ -584,7 +593,14 @@ fn ociTree(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, o: Options,
     defer merge.deinit();
     var bytes: u64 = 0;
     for (img.layers, 0..) |layer, i| {
-        const unpacked = try oci.unpackLayer(arena, io, layer, cache);
+        // A limit the user gave is the only one.
+        const limit = @min(max - bytes, if (o.max_unpacked_mib == null) oci.layerLimit(layer.blob.size) else max);
+        const unpacked = oci.unpackLayer(arena, io, layer, cache, limit) catch |err| {
+            if (err == error.LayerTooLarge) try log.print("layer {d}/{d} ({d:.1} MiB) unpacks to more than the {d:.0} MiB left for it: if you trust the image, allow more with --max-unpacked <MiB>\n", .{
+                i + 1, img.layers.len, mib(layer.blob.size), mib(limit),
+            });
+            return err;
+        };
         try merge.addLayer(io, unpacked.blob);
         bytes += unpacked.blob.size;
         try log.print("  layer {d}/{d}: {d:.1} MiB tar ({t}{s})\n", .{
@@ -761,6 +777,9 @@ test "parseArgs: OCI images" {
     try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--oci-layout", "l" })));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--initrd", "i" })));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--rootfs", "r", "--shell" })));
+    try std.testing.expectEqual(100, (try parseArgs(&(base ++ .{ "--oci", "a", "--max-unpacked", "100" }))).max_unpacked_mib.?);
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--rootfs", "r", "--max-unpacked", "100" })));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--max-unpacked", "0" })));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--shell", "--entrypoint", "x" })));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--platform", "arm64" })));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&(base ++ .{ "--oci", "a", "--cmd" })));
@@ -791,7 +810,8 @@ const TestImage = struct {
     layers: [2][]const u8 = undefined,
     config: []const u8 = "",
 
-    fn build(arena: std.mem.Allocator) !TestImage {
+    /// With a file of `zeros` zeros in the compressed layer.
+    fn build(arena: std.mem.Allocator, zeros: usize) !TestImage {
         const tar = image.tar;
         const oci = image.oci;
         var img: TestImage = .{};
@@ -803,6 +823,11 @@ const TestImage = struct {
         try w.add(.{ .name = "bin/hello", .mode = 0o755 }, "#!/bin/sh\necho hello\n");
         try w.add(.{ .name = "gone/x" }, "x");
         try w.add(.{ .name = "opq/a" }, "a");
+        if (zeros > 0) {
+            const bytes = try arena.alloc(u8, zeros);
+            @memset(bytes, 0);
+            try w.add(.{ .name = "zeros" }, bytes);
+        }
         try w.finish();
         var gz: Io.Writer.Allocating = try .initCapacity(arena, 4096);
         const window = try arena.alloc(u8, std.compress.flate.max_window_len);
@@ -886,7 +911,12 @@ test "OCI layouts and docker archives" {
             return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ b, name }, 0);
         }
     }.f;
-    const img = try TestImage.build(arena);
+    const img = try TestImage.build(arena, 0);
+    const bomb = try TestImage.build(arena, 2 << 20);
+    try tmp.dir.createDirPath(io, "bomb");
+    var bomb_dir = try tmp.dir.openDir(io, "bomb", .{});
+    try bomb.writeDir(io, bomb_dir);
+    bomb_dir.close(io);
     try tmp.dir.createDirPath(io, "layout");
     var layout = try tmp.dir.openDir(io, "layout", .{});
     try img.writeDir(io, layout);
@@ -926,6 +956,22 @@ test "OCI layouts and docker archives" {
     }
     try std.testing.expectError(error.TagNotFound, image.oci.fromLayout(arena, io, .openDir(try path(arena, base, "layout")), "v2", .{}));
     try std.testing.expectError(error.WrongPlatform, image.oci.fromLayout(arena, io, .openDir(try path(arena, base, "layout")), null, .{ .architecture = "amd64", .variant = "" }));
+
+    // A layer that unpacks to more than it may (its 2 MiB of zeros are 2 KB compressed), and as
+    // much as the user allows.
+    for ([_][:0]const u8{ "1", "3" }) |max| {
+        try tmp.dir.deleteTree(io, "cache");
+        var o = try parseArgs(&.{ "--oci-layout", try path(arena, base, "bomb"), "--kernel", "k", "--out", "o", "--max-unpacked", max });
+        o.cache = try path(arena, base, "cache");
+        log = .fixed(&log_buffer);
+        var t = try image.tree.Tree.init(arena);
+        if (max[0] == '3') {
+            _ = try ociTree(gpa, arena, io, o, &t, &log);
+            break;
+        }
+        try std.testing.expectError(error.LayerTooLarge, ociTree(gpa, arena, io, o, &t, &log));
+        try std.testing.expectEqualStrings("layer 1/2 (0.0 MiB) unpacks to more than the 1 MiB left for it: if you trust the image, allow more with --max-unpacked <MiB>\n", log.buffered());
+    }
 
     // The whole image: vm.json and the initramfs's /container/.
     const o = try parseArgs(&.{ "--oci-layout", try path(arena, base, "layout"), "--kernel", try path(arena, base, "Image"), "--out", try path(arena, base, "out"), "--cache", try path(arena, base, "cache"), "--cmd", "[\"x\",\"y\"]" });

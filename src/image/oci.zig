@@ -422,6 +422,16 @@ pub fn sniff(head: []const u8) Compression {
     return .none;
 }
 
+/// The most an image's layers may unpack to, unless the user says otherwise.
+pub const max_unpacked = 64 << 30;
+
+/// The most a layer of `compressed` bytes may unpack to, unless the user says otherwise: 100 times
+/// that (deflate can do 1032 times: a zip bomb), and 64 MiB more, as a tar with next to nothing in
+/// it is mostly zeros.
+pub fn layerLimit(compressed: u64) u64 {
+    return compressed *| 100 +| (64 << 20);
+}
+
 pub const Unpacked = struct {
     /// The layer's uncompressed tar.
     blob: Blob,
@@ -432,8 +442,9 @@ pub const Unpacked = struct {
 
 /// Makes a layer's uncompressed tar available: the blob itself if it isn't compressed, else a
 /// decompressed copy in `cache_path`/layers/sha256/<diff_id hex>. Checks the blob's digest (if
-/// known) and the uncompressed digest (diff_id) on the way.
-pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: []const u8) !Unpacked {
+/// known) and the uncompressed digest (diff_id) on the way. A tar of more than `limit` bytes is
+/// error.LayerTooLarge, and nothing of it stays in the cache.
+pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: []const u8, limit: u64) !Unpacked {
     if (std.mem.indexOf(u8, layer.media_type, "encrypted") != null) return error.UnsupportedLayer;
     const diff_hex = try digestHex(layer.diff_id);
     const file = try Io.Dir.cwd().openFile(io, layer.blob.path, .{});
@@ -445,6 +456,7 @@ pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: [
     const cached_path = try std.fmt.allocPrint(arena, "{s}/layers/sha256/{s}", .{ cache_path, diff_hex });
     if (compression != .none) {
         if (Io.Dir.cwd().statFile(io, cached_path, .{})) |st| {
+            if (st.size > limit) return error.LayerTooLarge;
             return .{ .blob = .{ .path = cached_path, .size = st.size }, .compression = compression, .cached = true };
         } else |err| switch (err) {
             error.FileNotFound => {},
@@ -463,6 +475,7 @@ pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: [
 
     var diff_hash = Sha256.init(.{});
     if (compression == .none) {
+        if (layer.blob.size > limit) return error.LayerTooLarge;
         var buffer: [64 << 10]u8 = undefined;
         while (true) {
             const n = try in.readSliceShort(&buffer);
@@ -482,7 +495,7 @@ pub fn unpackLayer(arena: std.mem.Allocator, io: Io, layer: Layer, cache_path: [
     var out_buffer: [64 << 10]u8 = undefined;
     var out = atomic.file.writer(io, &out_buffer);
     const window = try arena.alloc(u8, windowLen(compression));
-    const size = try decompress(in, compression, window, &out.interface, &diff_hash, std.math.maxInt(u64));
+    const size = try decompress(in, compression, window, &out.interface, &diff_hash, limit);
     try out.interface.flush();
     // The rest of the blob (gzip padding, say) counts for its digest.
     _ = try in.discardRemaining();
@@ -1278,7 +1291,7 @@ test unpackLayer {
         .diff_id = "sha256:27fee734bb67b748e2fcbe552e5062f518a7ea9783122b0848b7d92145822446",
         .media_type = "application/vnd.oci.image.layer.v1.tar+zstd",
     };
-    var u = try unpackLayer(arena, io, z_layer, cache);
+    var u = try unpackLayer(arena, io, z_layer, cache, 1 << 20);
     try testing.expectEqual(.zstd, u.compression);
     try testing.expectEqual(10240, u.blob.size);
     var t = try Tree.init(arena);
@@ -1288,7 +1301,7 @@ test unpackLayer {
     const z = t.lookup("z.txt").?;
     try testing.expectEqualStrings("zstd layer\n", try readBlob(arena, io, .{ .path = z.data.range.path, .offset = z.data.range.offset, .size = z.size }, 100));
     // Again: from the cache.
-    u = try unpackLayer(arena, io, z_layer, cache);
+    u = try unpackLayer(arena, io, z_layer, cache, 1 << 20);
     try testing.expect(u.cached);
 
     // Two gzip members, inside a bigger file (as in a `docker save` archive), and the same
@@ -1315,7 +1328,7 @@ test unpackLayer {
         .diff_id = try arena.dupe(u8, &digestOf(tar_bytes)),
         .media_type = "",
     };
-    u = try unpackLayer(arena, io, g_layer, cache);
+    u = try unpackLayer(arena, io, g_layer, cache, 1 << 20);
     try testing.expectEqual(.gzip, u.compression);
     try testing.expectEqualStrings(tar_bytes, try readBlob(arena, io, u.blob, 1 << 20));
 
@@ -1326,17 +1339,32 @@ test unpackLayer {
         .diff_id = g_layer.diff_id,
         .media_type = "",
     };
-    u = try unpackLayer(arena, io, t_layer, cache);
+    u = try unpackLayer(arena, io, t_layer, cache, 1 << 20);
     try testing.expectEqual(.none, u.compression);
     try testing.expectEqualStrings(t_layer.blob.path, u.blob.path);
+
+    // The limit: up to it, and past it from the cache, unpacked (with nothing left behind) and as
+    // a plain tar.
+    _ = try unpackLayer(arena, io, g_layer, cache, tar_bytes.len);
+    try testing.expectError(error.LayerTooLarge, unpackLayer(arena, io, g_layer, cache, tar_bytes.len - 1));
+    try tmp.dir.deleteTree(io, "cache");
+    try testing.expectError(error.LayerTooLarge, unpackLayer(arena, io, g_layer, cache, tar_bytes.len - 1));
+    try testing.expectError(error.LayerTooLarge, unpackLayer(arena, io, z_layer, cache, 10239));
+    try testing.expectError(error.LayerTooLarge, unpackLayer(arena, io, t_layer, cache, tar_bytes.len - 1));
+    var left = try tmp.dir.openDir(io, "cache/layers/sha256", .{ .iterate = true });
+    defer left.close(io);
+    var it = left.iterate();
+    try testing.expectEqual(null, try it.next(io));
+    try testing.expectEqual(64 << 20, layerLimit(0));
+    try testing.expectEqual(std.math.maxInt(u64), layerLimit(std.math.maxInt(u64)));
 
     // Wrong digests: the blob's, then the uncompressed one (not cached either way).
     try tmp.dir.deleteTree(io, "cache");
     g_layer.digest = z_layer.digest;
-    try testing.expectError(error.DigestMismatch, unpackLayer(arena, io, g_layer, cache));
+    try testing.expectError(error.DigestMismatch, unpackLayer(arena, io, g_layer, cache, 1 << 20));
     g_layer.digest = null;
     g_layer.diff_id = z_layer.diff_id;
-    try testing.expectError(error.DiffIdMismatch, unpackLayer(arena, io, g_layer, cache));
+    try testing.expectError(error.DiffIdMismatch, unpackLayer(arena, io, g_layer, cache, 1 << 20));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "cache/layers/sha256/27fee734bb67b748e2fcbe552e5062f518a7ea9783122b0848b7d92145822446", .{}));
-    try testing.expectError(error.DiffIdMismatch, unpackLayer(arena, io, .{ .blob = t_layer.blob, .digest = null, .diff_id = z_layer.diff_id, .media_type = "" }, cache));
+    try testing.expectError(error.DiffIdMismatch, unpackLayer(arena, io, .{ .blob = t_layer.blob, .digest = null, .diff_id = z_layer.diff_id, .media_type = "" }, cache, 1 << 20));
 }

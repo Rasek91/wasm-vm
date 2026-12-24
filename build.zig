@@ -218,6 +218,10 @@ pub fn build(b: *std.Build) void {
     const oci_node = b.addSystemCommand(&.{ "node", "test/node/oci.mjs", b.install_path });
     oci_node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&oci_node.step);
+    // Where the page's OCI pull sends the credentials it was given.
+    const oci_credentials_node = b.addSystemCommand(&.{ "node", "test/node/oci-credentials.mjs", b.install_path });
+    oci_credentials_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&oci_credentials_node.step);
 }
 
 /// Adds the tests of the module rooted at `path` to `test_step` and returns that module.

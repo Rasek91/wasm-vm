@@ -409,15 +409,21 @@ zig-out/bin/wasm-vm image --oci alpine:latest --kernel vmlinuz-virt \
 zig-out/bin/wasm-vm serve --image img/
 ```
 - Sources: `--oci <ref>` pulls from a registry (`alpine`, `debian:trixie-slim`,
-  `ghcr.io/owner/repo:tag`, `name@sha256:...`; Docker Hub if no registry is named) over HTTPS
-  with an anonymous token, or with `--auth user:password` / `$WASM_VM_REGISTRY_AUTH` (never
-  printed). `--oci-layout <dir>` reads an OCI image layout and `--docker-archive <file.tar>` a
-  `docker save` archive (`--tag` picks an image if there are several).
+  `ghcr.io/owner/repo:tag`, `name@sha256:...`; Docker Hub if no registry is named) over HTTPS with
+  an anonymous token, or with `--auth user:password` / `$WASM_VM_REGISTRY_AUTH` (never printed).
+  The credentials go to the registry itself or to the token endpoint its challenge names (often
+  another host, as Docker Hub's `auth.docker.io`), over HTTPS unless `--plain-http` is given; a
+  host the registry redirects to gets neither them nor its token, and a redirect from https to
+  http is refused. `--oci-layout <dir>` reads an OCI image layout and
+  `--docker-archive <file.tar>` a `docker save` archive (`--tag` picks an image if there are
+  several).
 - It picks the `linux/arm64/v8` image from a multi-platform index (`--platform`), checks every
   digest, keeps blobs and decompressed layers (gzip or zstd) in `--cache` (default
   `~/.cache/wasm-vm`), and stacks the layers as a container runtime does (whiteouts, opaque
   directories, owners, modes, hard and symbolic links, device nodes; extended attributes such as
-  file capabilities are not kept).
+  file capabilities are not kept). A small layer can unpack to any size (a zip bomb), so one may
+  take 100 times its compressed size plus 64 MiB, and all together 64 GiB; `--max-unpacked <MiB>`
+  is one limit instead of both.
 - An image has no kernel or init system: it gets `--kernel`, and the initramfs's `/init` stays
   PID 1. It mounts `/proc`, `/sys`, `/dev/pts`, `/dev/shm` and `/tmp`, sets the hostname
   (`--hostname`, default `wasm-vm`), and runs the image's Entrypoint and Cmd with its Env,
@@ -449,13 +455,13 @@ zig-out/bin/wasm-vm serve --image img/
   names (then the token it gives, as for anonymous pulls), or, if the registry's challenge is
   `Basic`, on every request to the registry itself; only over https, or to a registry on this
   machine (`localhost`, `127.0.0.1`, `[::1]`). The browser leaves the header out when the registry
-  redirects a blob to another origin (a CDN). What's kept: nothing. The fragment never reaches
-  a server, and the page takes `auth` out of the URL as it starts (the address bar, a reload,
-  `?resume=` and replay URLs don't have it); the credentials live in the pull's worker for the
-  pull only: not in OPFS (the pulled image is kept there as for any pull, so the next visit
-  boots it without asking), the check-mode input log, the console or an error message. The
-  browser's own history and session records do keep the URL as it was typed: `&auth=<user>`,
-  with the token typed into the form, keeps the token out of them.
+  redirects a blob to another origin (a CDN), and the page doesn't answer a challenge of that one.
+  What's kept: nothing. The fragment never reaches a server, and the page takes `auth` out of the
+  URL as it starts (the address bar, a reload, `?resume=` and replay URLs don't have it); the
+  credentials live in the pull's worker for the pull only: not in OPFS (the pulled image is kept
+  there as for any pull, so the next visit boots it without asking), the check-mode input log, the
+  console or an error message. The browser's own history and session records do keep the URL as it
+  was typed: `&auth=<user>`, with the token typed into the form, keeps the token out of them.
 - It then builds the disk `wasm-vm image --oci` would build from the image (the same code, in
   `ocipull.wasm`: the layers stacked with whiteouts and opaque directories, the container's files,
   ext4, the chunks; for the same image the chunks are the same), and the image's `/init` gets what
@@ -539,7 +545,8 @@ zig-out/bin/wasm-vm serve --image img/
   credentials of `&auth=` on the token request: use a proxy you run or trust for those. The page
   sends credentials to a proxy over https, or over http only to one on this machine
   (`localhost`, `127.0.0.1`, `[::1]`). It logs the method, host, port, status and size of each
-  request, never a URL's path or query, a header or a token.
+  request, never a URL's path or query, a header or a token. The challenge of another host the
+  registry redirects to isn't passed back: the page would answer it with the credentials.
 - Or a static registry: files on any static host that allows CORS (GitHub Pages does, with
   `Access-Control-Allow-Origin: *`), laid out as the registry API's paths,
   `<base>/v2/<name>/manifests/<tag or digest>` and `<base>/v2/<name>/blobs/<digest>`.
