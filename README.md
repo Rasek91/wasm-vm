@@ -1036,6 +1036,11 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     rest waits in the page. The guest's messages: once the browser has more than 1 MiB of them
     still to send, the guest's upload waits until it has sent them.
   - A page on https:// opens wss:// for ws:// (mixed content), except localhost, as for `fetch()`.
+- Bytes of a request's URL that aren't ASCII go out as `%XX`, as a browser sends them. A request
+  for something that isn't a valid URL gets a `400` (a WebSocket's a `502`).
+- If `fetchnet.wasm` itself breaks (a bug), the event log says so and the network starts over: the
+  guest's open connections are lost, its CA stays the same. If it breaks again within a minute, the
+  guest has no network until the machine restarts, and the page's network badge says why.
 - Check mode records the network's messages like the Wisp server's, so `?check=1#net=fetch`
   replays with `?replay=` (no network then), and the log carries the CA the recording put into the
   initramfs and the device tree.

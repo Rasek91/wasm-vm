@@ -109,7 +109,10 @@ export function pullOci({ ref, max, refresh, options, proxy = null }, { pin = nu
         return;
       }
       worker.terminate();
-      if (data.type === 'failed') return reject(new Error(data.message));
+      if (data.type === 'failed') {
+        return reject(new Error(data.trap ? `${ref}: a bug in wasm-vm's image code (ocipull.wasm: ${data.message}) stopped the pull. ` +
+          'It isn\'t the registry\'s fault: please report it, with the image\'s name' : data.message));
+      }
       resolve({ ...data, disk: { ...data.disk, pack: data.pack } });
     };
     worker.onerror = (e) => {

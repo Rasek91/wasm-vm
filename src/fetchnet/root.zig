@@ -268,9 +268,15 @@ pub const Net = struct {
         n.event(.{ .t = "cancel", .id = request }) catch {};
     }
 
-    fn setError(n: *Net, comptime fmt: []const u8, args: anytype) void {
+    pub fn setError(n: *Net, comptime fmt: []const u8, args: anytype) void {
         n.last_error.clearRetainingCapacity();
         n.last_error.print(n.gpa, fmt, args) catch {};
+        // (The page gets it as JSON, which has no raw bytes: a name of the guest's may.)
+        if (!std.unicode.utf8ValidateSlice(n.last_error.items)) {
+            for (n.last_error.items) |*c| if (c.* >= 0x80) {
+                c.* = '?';
+            };
+        }
     }
 
     /// One packet from the engine.
@@ -540,7 +546,7 @@ pub const Net = struct {
             const name = if (s.tls) |t| t.sni orelse s.host else s.host;
             break :blk if (s.port == default_port) name else std.fmt.bufPrint(&authority_buf, "{s}:{d}", .{ name, s.port }) catch name;
         };
-        var url_buf: [8192]u8 = undefined;
+        var url_buf: [16384]u8 = undefined;
         const url = http.url(&url_buf, s.scheme(), authority, h.target) catch {
             s.reject = 400;
             return;
@@ -571,14 +577,14 @@ pub const Net = struct {
         if (upgrade == .websocket) {
             // To `new WebSocket(url, protocols)`: the protocols the guest offers, nothing else.
             s.ws = .{ .key = h.header("sec-websocket-key").?[0..24].* };
-            var protocols: std.ArrayList([]const u8) = .empty;
+            var protocols: std.ArrayList(http.ByteString) = .empty;
             defer protocols.deinit(n.gpa);
             for (h.all()) |x| {
                 if (!std.ascii.eqlIgnoreCase(x.name, "sec-websocket-protocol")) continue;
                 var it = std.mem.splitScalar(u8, x.value, ',');
                 while (it.next()) |p| {
                     const name = std.mem.trim(u8, p, " \t");
-                    if (name.len > 0) try protocols.append(n.gpa, name);
+                    if (name.len > 0) try protocols.append(n.gpa, .{ .bytes = name });
                 }
             }
             try s.event.print(n.gpa, "{{\"t\":\"ws\",\"id\":{d},\"stream\":{d},\"url\":{f},\"protocols\":{f}", .{
@@ -589,10 +595,10 @@ pub const Net = struct {
             });
             return;
         }
-        var headers: std.ArrayList([2][]const u8) = .empty;
+        var headers: std.ArrayList(struct { []const u8, http.ByteString }) = .empty;
         defer headers.deinit(n.gpa);
         for (h.all()) |x| {
-            if (!http.dropRequestHeader(x.name)) try headers.append(n.gpa, .{ x.name, x.value });
+            if (!http.dropRequestHeader(x.name)) try headers.append(n.gpa, .{ x.name, .{ .bytes = x.value } });
         }
         // The event without its closing brace: bodyLength goes at the end once known.
         try s.event.print(n.gpa, "{{\"t\":\"fetch\",\"id\":{d},\"stream\":{d},\"method\":{f},\"url\":{f},\"headers\":{f}", .{

@@ -299,15 +299,36 @@ pub const UrlError = error{ BadRequest, NoSpaceLeft };
 
 /// The absolute URL of a request with target `target` on a connection to `scheme`://`authority`
 /// (from its Host header, or the TLS name and port). An absolute-form target is taken as it is.
+/// The target's bytes that aren't ASCII come out as %XX, whatever they encode: JS gets text, and a
+/// browser does the same with a raw one.
 pub fn url(out: []u8, scheme: []const u8, authority: []const u8, target: []const u8) UrlError![]u8 {
-    if (std.ascii.startsWithIgnoreCase(target, "http://") or std.ascii.startsWithIgnoreCase(target, "https://")) {
-        if (target.len > out.len) return error.NoSpaceLeft;
-        @memcpy(out[0..target.len], target);
-        return out[0..target.len];
+    var w: std.Io.Writer = .fixed(out);
+    if (!std.ascii.startsWithIgnoreCase(target, "http://") and !std.ascii.startsWithIgnoreCase(target, "https://")) {
+        if (target[0] != '/' or !validHost(authority)) return error.BadRequest;
+        w.print("{s}://{s}", .{ scheme, authority }) catch return error.NoSpaceLeft;
     }
-    if (target[0] != '/' or !validHost(authority)) return error.BadRequest;
-    return std.fmt.bufPrint(out, "{s}://{s}{s}", .{ scheme, authority, target });
+    for (target) |c| {
+        (if (c < 0x80) w.writeByte(c) else w.print("%{X:0>2}", .{c})) catch return error.NoSpaceLeft;
+    }
+    return w.buffered();
 }
+
+/// A header's value as JSON for the page: a character a byte, as fetch()'s Headers want it (a
+/// ByteString), since the bytes needn't be UTF-8.
+pub const ByteString = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(b: ByteString, json: *std.json.Stringify) !void {
+        try json.beginWriteRaw();
+        const w = json.writer;
+        try w.writeByte('"');
+        for (b.bytes) |*c| {
+            if (c.* < 0x80) try std.json.Stringify.encodeJsonStringChars(c[0..1], .{}, w) else try w.print("\\u{x:0>4}", .{c.*});
+        }
+        try w.writeByte('"');
+        json.endWriteRaw();
+    }
+};
 
 /// The standard reason phrase of a status (HTTP/2 responses have none of their own).
 pub fn reason(status: u16) []const u8 {
@@ -492,6 +513,14 @@ test "URLs and headers for fetch()" {
     try testing.expectEqualStrings("http://a.test/p", try url(&buf, "https", "a.test", "http://a.test/p"));
     try testing.expectError(error.BadRequest, url(&buf, "http", "a.test", "*"));
     try testing.expectError(error.BadRequest, url(&buf, "http", "a b", "/"));
+    // Latin-1 and UTF-8 alike.
+    try testing.expectEqualStrings("http://a.test/caf%E9?%C3%A9=%FF", try url(&buf, "http", "a.test", "/caf\xe9?é=\xff"));
+    try testing.expectEqualStrings("http://b.test/%80", try url(&buf, "http", "a.test", "http://b.test/\x80"));
+    try testing.expectError(error.NoSpaceLeft, url(buf[0..20], "http", "a.test", "/123\xe9\xe9"));
+    try testing.expectEqual(20, (try url(buf[0..20], "http", "a.test", "/123\xe9")).len);
+    const header = try std.fmt.allocPrint(testing.allocator, "{f}", .{std.json.fmt(ByteString{ .bytes = "a\"\xe9\xc3\xa9\t" }, .{})});
+    defer testing.allocator.free(header);
+    try testing.expectEqualStrings("\"a\\\"\\u00e9\\u00c3\\u00a9\\t\"", header);
     try testing.expect(dropRequestHeader("Host") and dropRequestHeader("sec-fetch-mode") and dropRequestHeader("Proxy-Authorization"));
     try testing.expect(dropRequestHeader("User-Agent") and !dropRequestHeader("Accept") and !dropRequestHeader("Authorization"));
     try testing.expect(forbiddenMethod("connect") and !forbiddenMethod("PATCH"));
