@@ -29,9 +29,9 @@ import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.j
 import { wispToken } from './net.js';
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES } from './keymap.js';
-import { DISKS, SNAPSHOTS, diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
-import { readVm, snapshotsOf, storesOfVm } from './vms.js';
-import { opfsDirectory } from './opfs.js';
+import { imageDisks } from './disk.js';
+import { diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
+import { defaultPlace, hasWrites, readVm, snapshotsOf, storesOfVm } from './vms.js';
 import { tailscaleKey } from './tailnet.js';
 import { markOwn, ownerOf } from './trust.js';
 import { themeButton } from './ui.js';
@@ -64,7 +64,6 @@ const defaults = () => ({ ...settingsOf(new URL(CONSOLE.href)), net: 'none' });
 // The VM whose settings the form shows (its record, vms.js), when they came from a console with ?vm=
 // or from the last machine; null: the image's default VM. Picking an image leaves it.
 let openVm = null;
-const snapshotsDir = () => (openVm ? snapshotsOf(openVm) : SNAPSHOTS);
 
 // What an image is (its vm.json): RAM, its own display, its prebuilt boot snapshot, its snapshots
 // in this browser and whether it has disk writes here (the VM's, if the form shows one's settings).
@@ -81,46 +80,37 @@ function imageInfo(image) {
       if (!response?.ok) return null;
       const text = await response.text();
       let spec;
+      let disks;
       try {
         spec = JSON.parse(text);
+        disks = await disksWithIds(spec);
       } catch {
         return null;
       }
       const base = new URL('./', json).href;
       const imageHex = hex(await sha256(`image ${text}`));
       const prebuilt = await fetch(new URL('boot-snapshot.json', base), { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      return { json, spec, base, hex: imageHex, ram: spec.ram ?? 256, display: typeof spec.display === 'string' ? spec.display : null, prebuilt,
-        snapshots: await listSnapshots(imageHex, vm ? snapshotsOf(vm) : SNAPSHOTS).catch(() => []),
-        writes: await diskWrites(vm ? storesOfVm(vm) : await defaultStores(spec)).catch(() => false) };
+      const place = vm ? { snapshots: snapshotsOf(vm), disks: storesOfVm(vm) } :
+        await defaultPlace({ image: { id: imageHex }, disks, owner: ownerOf([json]) });
+      return { json, spec, base, hex: imageHex, ram: spec.ram ?? 256, display: typeof spec.display === 'string' ? spec.display : null, prebuilt, place,
+        snapshots: await listSnapshots(imageHex, place.snapshots).catch(() => []), writes: await hasWrites(place.disks).catch(() => false) };
     })());
   }
   return images.get(key);
 }
 const refreshSnapshots = async (image) => {
   const info = await imageInfo(image);
-  if (info) info.snapshots = await listSnapshots(info.hex, snapshotsDir()).catch(() => []);
+  if (info) info.snapshots = await listSnapshots(info.hex, info.place.snapshots).catch(() => []);
 };
-// Where the overlays of an image's default VM are (as main.js names them).
-async function defaultStores(spec) {
+// An image's disks with their ids (as main.js names them).
+async function disksWithIds(spec) {
   const ids = [];
-  for (const d of [spec.disk, ...(spec.disks ?? [])].filter((x) => x)) {
-    let id = await diskId(d);
-    if (ids.includes(id)) id = `${id}.${ids.length}`;
-    ids.push(id);
+  const disks = imageDisks(spec);
+  for (const d of disks) {
+    const id = await diskId(d);
+    ids.push(ids.includes(id) ? `${id}.${ids.length}` : id);
   }
-  return ids.map((id) => `${DISKS}/${id}`);
-}
-// Whether one of these overlays has disk writes.
-async function diskWrites(stores) {
-  for (const store of stores) {
-    try {
-      const dir = await opfsDirectory(store, false);
-      if ((await (await dir.getFileHandle('data')).getFile()).size > 0) return true;
-    } catch {
-      // (none)
-    }
-  }
-  return false;
+  return disks.map((d, k) => ({ ...d, id: ids[k] }));
 }
 
 // (A RadioNodeList's value = '' checks nothing: by hand.)
@@ -189,7 +179,7 @@ async function showSnapshots(image, pick = selectedSnapshot) {
     del.onclick = async (e) => {
       e.preventDefault();
       if (!confirm(`Delete snapshot ${m.id}?`)) return;
-      await removeSnapshot(m.id, snapshotsDir()).catch((err) => alert(`Deleting ${m.id}: ${err.message}`));
+      await removeSnapshot(m.id, (await imageInfo(image)).place.snapshots).catch((err) => alert(`Deleting ${m.id}: ${err.message}`));
       await refreshSnapshots(image);
       await showSnapshots(image);
       update();

@@ -3,7 +3,8 @@
 // that page goes on with them), its record's writing interrupted at every step, no room for it, two
 // tabs at once, a record of a newer page or a damaged one; two VMs of one image with their own
 // writes and snapshots (and a snapshot of one imported into the other), ?vm='s check of the image,
-// the settings of each, compaction, and a VM's removal, which frees its files and nobody else's.
+// the settings of each, images of other origins (which get nothing of the page's own), compaction,
+// and a VM's removal, which frees its files and nobody else's.
 // Part of `zig build test`:
 //   node test/node/vms.mjs
 import assert from 'node:assert/strict';
@@ -148,7 +149,8 @@ console.warn = () => {};
 
 const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, listSnapshots, removeSnapshot, resetPlace, restoreDisks, sha256, hex } =
   await import('../../web/snapshot.js');
-const { createVm, defaultId, holdVm, listVms, openDefault, placeOf, placesOf, readVm, removeVm, storesOf, updateVm } = await import('../../web/vms.js');
+const { createVm, defaultId, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, placesOf, readVm, removeVm, storesOf, updateVm } = await import('../../web/vms.js');
+const { ownerOf } = await import('../../web/trust.js');
 const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl } = await import('../../web/settings.js');
 
 // Every file, { path: its contents }.
@@ -346,6 +348,64 @@ const oldData = async (place) => {
   assert.deepEqual([(await readVm(vm.id)).name, (await readVm(vm.id)).mac], ['New name', 'x']);
   assert.throws(() => placeOf({ ...vm, disks: [...vm.disks, { store: 's', size: 1 }] }, disks), /a disk this version of the page doesn't know/);
   assert.throws(() => placeOf({ ...vm, disks: [{ ...vm.disks[0], size: 2 * vda.size }, vm.disks[1]] }, disks), /another size/);
+}
+
+// Whose a machine is, in the ways a URL can look like the page's own (trust.mjs has the rest).
+{
+  const page = new URL('https://site.test/wasm-vm/console.html?image=x');
+  for (const evil of ['https://EVIL.test:443/img/vm.json', '//evil.test/img/', 'https:/\\evil.test/img/', 'https://site.test@evil.test/']) assert.equal(ownerOf([evil], page), 'https://evil.test', evil);
+  for (const near of ['http://site.test/', 'https://site.test:8443/', 'https://x.site.test/']) assert.notEqual(ownerOf([near], page), '', near);
+}
+
+// An image of another origin with the same vm.json: a VM of its own, which gets nothing of what is
+// kept for the page's own image, or was before; one per origin.
+{
+  for (const visited of [false, true]) {
+    await oldPage();
+    if (visited) await openDefault(of);
+    const before = files();
+    const foreign = { ...of, image: { url: 'https://evil.test/img/', id: imageId }, owner: 'https://evil.test' };
+    const evil = await openDefault(foreign);
+    const place = placeOf(evil, disks);
+    assert.equal(evil.owner, 'https://evil.test');
+    assert.deepEqual(place, { snapshots: `wasm-vm/vms/${evil.id}/snapshots`, disks: [0, 1].map((k) => `wasm-vm/vms/${evil.id}/disks/${k}`) });
+    assert.deepEqual(await defaultPlace(foreign), place);
+    assert.deepEqual(await defaultPlace(of), legacy);
+    assert.deepEqual([await hasWrites(place.disks), await hasWrites(legacy.disks)], [false, true]);
+    assert.equal(await read(place, 0, 1), 0); // (the image's: a chunk of zeros)
+    assert.deepEqual(await listSnapshots(imageId, place.snapshots), []);
+    // What it writes, takes, compacts, resets and removes is its own.
+    await write(place, 0, 1, 0x66);
+    await snapshot(place, 'snap-evil');
+    await on(place, ([d]) => compactOverlay(d.id, d.overlay, place.snapshots));
+    const mine = await openDefault(of);
+    assert.notEqual(mine.id, evil.id);
+    assert.equal(mine.image.url, '');
+    await oldData(placeOf(mine, disks));
+    assert.deepEqual(await openDefault(foreign), evil);
+    const third = await openDefault({ ...foreign, owner: 'https://third.test' });
+    assert.notEqual(third.id, evil.id);
+    assert.equal(await read(placeOf(third, disks), 0, 1), 0);
+    assert.ok(placesOf(await listVms()).overlays.includes(`wasm-vm/vms/${evil.id}/disks`));
+    await resetPlace(imageId, place);
+    await oldData(legacy);
+    assert.equal(await hasWrites(place.disks), false);
+    await write(place, 0, 1, 0x67);
+    await removeVm(evil.id);
+    assert.deepEqual(under(`wasm-vm/vms/${evil.id}`), []);
+    for (const [f, data] of Object.entries(before)) assert.equal(files()[f], data, f);
+    // Nor does the page's own get away with a foreign one's: removing it leaves that.
+    await write(placeOf(third, disks), 0, 1, 0x68);
+    await removeVm(mine.id);
+    assert.equal(await read(placeOf(third, disks), 0, 1), 0x68);
+  }
+  // Without disks too (its snapshots), and if no record can be written.
+  await oldPage();
+  disk.quota = true;
+  const evil = await openDefault({ image: { url: 'https://evil.test/', id: imageId }, disks: [], name: 'initrd', owner: 'https://evil.test' });
+  assert.ok(evil.unsaved);
+  assert.deepEqual(placeOf(evil, []), { snapshots: `wasm-vm/vms/${evil.id}/snapshots`, disks: [] });
+  disk.quota = false;
 }
 
 // An image without disks (a kernel and an initrd only): by the image, its snapshots too.

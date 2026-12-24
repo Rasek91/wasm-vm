@@ -11,6 +11,12 @@
 //   snapshots/<snapshot id>/          its snapshots, those of the image (meta.json's imageId)
 //   localStorage wasm-vm-settings     its settings, by the image's URL (settings.js; an #oci= VM's
 //                                     are in the record)
+// That's for the page's own images only: those by content are given to any image with the same
+// disks, and one from another site may only claim them (the demo's vm.json is public) to read and
+// change the visitor's machine with a kernel of its own. So what the URL has from another origin
+// (trust.js ownerOf) gets a default VM of its own per origin, in vms/<id>/ like any other VM, with the
+// origin in its id. What such an image left in disks/ and snapshots/ before can't be told from the
+// site's own, so it stays there and isn't given to it.
 //
 // The migration of what an older page left is therefore only a new record (openDefault): no data
 // moves, so it needs no room and nothing can be lost or doubled by a page that closes, crashes or
@@ -28,6 +34,7 @@
 //                    ignore doesn't: a missing one means what this version does.)
 //   id, name
 //   default          true for an image's default VM
+//   owner            a default VM's other origins (trust.js ownerOf), if it has any
 //   image            { url (as ?image= has it, '' the site's own), id (the SHA-256 of its vm.json,
 //                    snapshots' imageId; the last one seen), oci: the fragment's parameters that
 //                    name an #oci= image, { oci, cmd, ... } }; null: a VM without one
@@ -149,28 +156,44 @@ export function updateVm(id, change) {
   });
 }
 
+// Whether VM `r`'s data is where it was before there were VMs, by content.
+const byContent = (r) => !!r.default && !r.owner;
+
 // A record's disks for an image's: `disks` are vm.json's, with their content ids (`id`), `store(k,
 // id)` says where disk k's overlay is.
 const disksOf = (disks, store) => disks.map((d, k) => ({ store: store(k, d.id), base: { image: k, id: d.id }, size: d.size, chunkSize: d.chunk_size }));
 
-// The id of the default VM of an image with these disks: a UUID (version 8) from their content
-// ids, so an image whose kernel changed keeps its VM, as it kept its overlays; for an image
-// without disks, from the image's own id.
-export async function defaultId(imageId, disks) {
-  const b = await sha256(`wasm-vm default VM: ${disks.length > 0 ? `disks ${disks.map((d) => d.id).join(' ')}` : `image ${imageId}`}`);
+// The id of the default VM of `owner`'s (trust.js ownerOf) image with these disks: a UUID (version 8) from
+// their content ids, so an image whose kernel changed keeps its VM, as it kept its overlays; for an
+// image without disks, from the image's own id.
+export async function defaultId(imageId, disks, owner = '') {
+  const b = await sha256(`wasm-vm default VM${owner && ` of ${owner}`}: ${disks.length > 0 ? `disks ${disks.map((d) => d.id).join(' ')}` : `image ${imageId}`}`);
   b[6] = (b[6] & 0x0f) | 0x80;
   b[8] = (b[8] & 0x3f) | 0x80;
   return hex(b.subarray(0, 16)).replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
 }
 
+// The record of the default VM of an image, as it's made.
+async function defaultVm({ image, disks, name, owner = '' }) {
+  const id = await defaultId(image.id, disks, owner);
+  return { format: FORMAT, id, name, default: true, ...(owner ? { owner } : {}), image,
+    disks: disksOf(disks, owner ? (k) => `vms/${id}/disks/${k}` : (k, d) => `disks/${d}`), settings: null, created: Date.now(), lastRun: null };
+}
+
+// Where the data of an image's default VM is (placeOf), whether it was opened yet or not.
+export async function defaultPlace(of) {
+  const vm = await defaultVm(of);
+  return { snapshots: snapshotsOf(vm), disks: storesOfVm(vm) };
+}
+
 // The default VM of an image: its record, made the first time, with whatever overlays and
-// snapshots of the image an older page left as its data. If it can't be written the VM works
-// without (`unsaved`). `image`: { url, id, oci }, `disks`: as disksOf's.
-export async function openDefault({ image, disks, name }) {
-  const id = await defaultId(image.id, disks);
+// snapshots of the image an older page left as its data (not another origin's: above). If it can't
+// be written the VM works without (`unsaved`). `image`: { url, id, oci }, `disks`: as disksOf's,
+// `owner`: trust.js ownerOf's.
+export async function openDefault({ image, disks, name, owner = '' }) {
+  const made = await defaultVm({ image, disks, name, owner });
+  const { id } = made;
   const same = (r) => r.image.url === image.url && r.image.id === image.id && JSON.stringify(r.image.oci) === JSON.stringify(image.oci);
-  const make = () => ({ format: FORMAT, id, name, default: true, image, disks: disksOf(disks, (k, d) => `disks/${d}`), settings: null,
-    created: Date.now(), lastRun: null });
   let here = null;
   try {
     here = await readVm(id);
@@ -178,12 +201,12 @@ export async function openDefault({ image, disks, name }) {
     return await locked(async () => {
       // (Where the image was found this time, for ?vm=: another copy of it, or a new kernel.)
       const r = await readVm(id);
-      return write(r ? { ...r, image: { ...r.image, ...image } } : make());
+      return write(r ? { ...r, image: { ...r.image, ...image } } : made);
     });
   } catch (e) {
     if (e instanceof NewerError) throw e;
     console.warn(`vms: the record of this VM isn't saved (its disks and snapshots are): ${e.message}`);
-    return here ? { ...here, image: { ...here.image, ...image } } : { ...make(), unsaved: true };
+    return here ? { ...here, image: { ...here.image, ...image } } : { ...made, unsaved: true };
   }
 }
 
@@ -195,7 +218,7 @@ export function createVm({ image, disks, name, settings = null }) {
 }
 
 // Where VM `vm`'s snapshots are.
-export const snapshotsOf = (vm) => (vm.default ? SNAPSHOTS : `${VMS}/${vm.id}/snapshots`);
+export const snapshotsOf = (vm) => (byContent(vm) ? SNAPSHOTS : `${VMS}/${vm.id}/snapshots`);
 
 // VM `vm`'s disks' overlays (directories).
 export const storesOfVm = (vm) => vm.disks.map((d) => `${ROOT}/${d.store}`);
@@ -214,6 +237,20 @@ export function placeOf(vm, disks) {
   return { snapshots: snapshotsOf(vm), disks: storesOfVm(vm) };
 }
 
+// Whether one of these overlays (directories) has disk writes.
+export async function hasWrites(stores) {
+  for (const store of stores) {
+    try {
+      const dir = await opfsDirectory(store, false);
+      if ((await (await dir.getFileHandle('data')).getFile()).size > 0) return true;
+    } catch (e) {
+      // (None: fine.)
+      if (errorCode(e) !== 'ENOENT') throw e;
+    }
+  }
+  return false;
+}
+
 // VM `id` is open in this page, for as long as the page lives.
 export function holdVm(id) {
   globalThis.navigator?.locks?.request(vmLock(id), { mode: 'shared' }, () => new Promise(() => {}));
@@ -229,7 +266,7 @@ export async function removeVm(id) {
     // Two images' default VMs may share a disk (its overlay is by content): it stays with the other.
     const others = new Set((await records()).filter((r) => r.id !== id).flatMap((r) => (r.disks ?? []).map((d) => d.store)));
     for (const { store } of vm.disks) if (!others.has(store)) await opfsRemove(`${ROOT}/${store}`);
-    if (vm.default) {
+    if (byContent(vm)) {
       const mine = (m) => (vm.disks.length > 0 ? m.disks?.length === vm.disks.length && m.disks.every((d, k) => d.id === vm.disks[k].base.id) :
         m.imageId === vm.image.id);
       for (const m of await listSnapshots()) if (mine(m)) await removeSnapshot(m.id);
@@ -254,6 +291,6 @@ export const storesOf = (disk, vms) => new Set([`${DISKS}/${disk}`,
 
 // The directories with every VM's overlays and snapshots, for how much room they take.
 export const placesOf = (vms) => {
-  const own = vms.filter((r) => !r.default);
+  const own = vms.filter((r) => !byContent(r));
   return { overlays: [DISKS, ...own.map((r) => `${VMS}/${r.id}/disks`)], snapshots: [SNAPSHOTS, ...own.map(snapshotsOf)] };
 };

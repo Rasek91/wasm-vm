@@ -1335,6 +1335,12 @@ default VM now, where it was: the first visit only adds the record. So nothing i
 interrupted there loses nothing, and a tab with an older version of the page still open has the
 same machine, and the same lock on its disk.
 
+An image from another origin than the page's (`?image=https://...`, or the page's image with such a
+`?kernel=` or `?initrd=`) has a default VM of its own per origin: it doesn't get the disk writes or
+snapshots of the site's own images, not even with the same disk. What such an image wrote before
+the page told them apart isn't given to it either (it could be a site's own machine's), and isn't
+deleted: "Storage" counts it with the others.
+
 Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk of a
 VM. The default VM's are keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt
 image starts with a fresh one. Reads look in the overlay first, then in the chunks. The overlay is
@@ -1343,15 +1349,15 @@ URL (or the "Reset disk" button) discards the VM's overlays and snapshots before
 `?overlay=0` keeps the writes in memory only. If another tab already has the disk, this one keeps
 its writes in memory and says so in the status line, and with a "writes not saved" badge in the bar
 that stays (`?overlay=0` too). Overlays and snapshots live under `wasm-vm/` in the origin's OPFS
-(the default VMs' in `disks/` and `snapshots/`, another VM's in `vms/<id>/`). Chunks that a resume
-or a deleted snapshot left behind are reused for the next writes, and the overlay is compacted two
-seconds after the start and whenever a snapshot is deleted (in any tab): the chunks in use move
-into the free room below them and the file is cut after the last one, so it holds the live disk's
-chunks and the remaining snapshots' and no more. It works in steps of about 10 ms (2 MiB copied and
-flushed) between which the guest runs, and waits while an export reads the overlay. A page closed
-or crashing during it leaves the disk and every snapshot as they were (chunks are copied and
-flushed before an index points to them, and a moved chunk's old copy stays until every index is
-rewritten).
+(in `disks/` and `snapshots/` for the default VMs of the page's own images, else in `vms/<id>/`).
+Chunks that a resume or a deleted snapshot left behind are reused for the next writes, and the
+overlay is compacted two seconds after the start and whenever a snapshot is deleted (in any tab):
+the chunks in use move into the free room below them and the file is cut after the last one, so it
+holds the live disk's chunks and the remaining snapshots' and no more. It works in steps of about
+10 ms (2 MiB copied and flushed) between which the guest runs, and waits while an export reads the
+overlay. A page closed or crashing during it leaves the disk and every snapshot as they were
+(chunks are copied and flushed before an index points to them, and a moved chunk's old copy stays
+until every index is rewritten).
 
 The disk supports discard and write zeroes (virtio-blk `VIRTIO_BLK_F_DISCARD` and
 `VIRTIO_BLK_F_WRITE_ZEROES`), so `fstrim -v /`, a filesystem mounted with `-o discard`, or
