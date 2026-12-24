@@ -504,6 +504,12 @@ test "a pull: failures say why" {
     // A schema 1 manifest.
     try testing.expectError(error.Failed, p.document("{\"schemaVersion\":1,\"fsLayers\":[]}", null));
     try testing.expect(std.mem.indexOf(u8, p.message.items, "schema 1") != null);
+    // Layers whose sizes together don't fit 64 bits are too large, not small again.
+    const hex = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    const huge = "{\"digest\":\"sha256:" ++ hex ++ "\",\"size\":18446744073709551615}";
+    try testing.expectError(error.Failed, p.document("{\"schemaVersion\":2,\"config\":{\"digest\":\"sha256:" ++ hex ++ "\",\"size\":2}," ++
+        "\"layers\":[" ++ huge ++ "," ++ huge ++ "]}", oci.media.oci_manifest));
+    try testing.expect(std.mem.indexOf(u8, p.message.items, "too large to build in the page") != null);
 }
 
 test "credentials: where they may go, what the challenges and failures say" {

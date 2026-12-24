@@ -106,7 +106,7 @@ pub const Reader = struct {
             try checkSum(&h);
             const typeflag = h[156];
             const size = try number(u64, h[124..136]);
-            const padded = std.mem.alignForward(u64, size, block_size);
+            const padded = try paddedSize(size);
             switch (typeflag) {
                 'x' => {
                     if (size > 1 << 20) return error.BadPaxHeader;
@@ -187,7 +187,7 @@ pub const Reader = struct {
                 e.minor = try number(u32, h[337..345]);
             }
             // Only regular files have data; the others' size field is skipped all the same.
-            const data = std.mem.alignForward(u64, e.size, block_size);
+            const data = try paddedSize(e.size);
             if (e.kind != .file) e.size = 0;
             r.skip = data;
             return e;
@@ -247,6 +247,13 @@ const Pax = struct {
         }
     }
 };
+
+/// What data of `size` bytes takes in the archive, up to the next block. Sizes no file has (2^63
+/// and more, which an archive can claim) are refused: rounding one up could overflow.
+fn paddedSize(size: u64) error{BadTarNumber}!u64 {
+    if (size > std.math.maxInt(i64)) return error.BadTarNumber;
+    return std.mem.alignForward(u64, size, block_size);
+}
 
 /// A header string field: up to its first NUL.
 fn field(bytes: []const u8) []const u8 {
@@ -465,6 +472,43 @@ test Reader {
     try std.testing.expectEqual(1, e.xattrs);
     try std.testing.expectEqual(null, try r.next());
     try std.testing.expectEqual(null, try r.next());
+}
+
+test "tar sizes no file has are refused" {
+    const gpa = std.testing.allocator;
+    const max = std.math.maxInt(u64);
+    // In the header (base-256), of a file and of the extended headers; and in a pax header.
+    for ([_]u64{ 1 << 63, max - 511, max - 510, max }) |size| {
+        for ([_]u8{ '0', '5', 'x', 'g', 'L', 'K' }) |typeflag| {
+            var out: Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            const w: Writer = .{ .out = &out.writer };
+            try w.block(.{ .name = "big" }, typeflag, size);
+            var in: Io.Reader = .fixed(out.written());
+            var r: Reader = .init(gpa, &in);
+            defer r.deinit();
+            try std.testing.expectError(error.BadTarNumber, r.next());
+        }
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const w: Writer = .{ .out = &out.writer };
+        var record: [40]u8 = undefined;
+        try w.add(.{ .name = "big", .records = &.{try std.fmt.bufPrint(&record, "size={d}", .{size})} }, "");
+        var in: Io.Reader = .fixed(out.written());
+        var r: Reader = .init(gpa, &in);
+        defer r.deinit();
+        try std.testing.expectError(error.BadTarNumber, r.next());
+    }
+    // The largest one that is taken isn't there: the archive is cut short.
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w: Writer = .{ .out = &out.writer };
+    try w.block(.{ .name = "big" }, '0', std.math.maxInt(i64));
+    var in: Io.Reader = .fixed(out.written());
+    var r: Reader = .init(gpa, &in);
+    defer r.deinit();
+    try std.testing.expectEqual(std.math.maxInt(i64), (try r.next()).?.size);
+    try std.testing.expectError(error.EndOfStream, r.next());
 }
 
 test "tar edge cases" {

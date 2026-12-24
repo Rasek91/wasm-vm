@@ -180,6 +180,11 @@ test('the CA: made once, saved and loaded back; its certificate is a CA', () => 
   assert.equal(new Engine(fakeFetch([])).backend.ca(broken).fresh, true);
 });
 
+test('fetchnet.wasm has its safety checks: a length past the buffer traps', () => {
+  const { w } = new Engine(fakeFetch([])).backend;
+  assert.throws(() => w.response_fail(1, 0x7fffffff), WebAssembly.RuntimeError);
+});
+
 test('handshake, DNS, refused ports, GET with keep-alive, POST, 404, failures, redirects', async () => {
   const log = [];
   const e = new Engine(fakeFetch(log));

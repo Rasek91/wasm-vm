@@ -37,6 +37,9 @@ pub fn build(b: *std.Build) void {
         addEngine(b, m, optimize, build_options, wisp_client, reproducible);
     }
 
+    // The page's two modules besides the engine read what the guest and the internet send: they keep
+    // the safety checks too (ReleaseSafe by default), so a bug there traps rather than corrupts
+    // their memory (fetchnet.wasm holds the CA's key).
     // The fetch network's end in the page (#net=fetch): zig-out/web/fetchnet.wasm, a Wisp server
     // that answers DNS, ends TLS and turns HTTP requests into fetch() and WebSocket upgrades into
     // the browser's WebSocket (src/fetchnet/; RFC 6455 framing from src/websocket/frame.zig).
@@ -50,7 +53,7 @@ pub fn build(b: *std.Build) void {
                 .os_tag = .freestanding,
                 .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .simd128 }),
             }),
-            .optimize = if (optimize == .Debug) .Debug else .ReleaseFast,
+            .optimize = optimize,
             .strip = optimize != .Debug,
             .imports = &.{
                 .{ .name = "wisp_client", .module = wisp_client },
@@ -77,7 +80,7 @@ pub fn build(b: *std.Build) void {
                 .os_tag = .freestanding,
                 .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .simd128 }),
             }),
-            .optimize = if (optimize == .Debug) .Debug else .ReleaseFast,
+            .optimize = optimize,
             .strip = optimize != .Debug,
             .imports = &.{.{ .name = "image", .module = image }},
         }),
