@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"reflect"
 	"testing"
 
 	"github.com/Rasek91/wasm-vm/src/tailnet/pkg/internal/tailnet"
+	"github.com/Rasek91/wasm-vm/src/tailnet/pkg/internal/wisp"
 	"tailscale.com/health"
 	"tailscale.com/net/packet"
 	"tailscale.com/tailcfg"
@@ -260,5 +262,79 @@ func TestWarningsPositive(state *testing.T) {
 	}
 	if warnings = tailnet.Warnings(&health.State{Warnings: nil}); warnings != nil {
 		state.Errorf("Test of tailnet.Warnings failed, got %+v for no warnings", warnings)
+	}
+}
+
+// peerConn is a connection from the tailnet.
+type peerConn struct {
+	net.Conn
+}
+
+func (conn peerConn) CloseWrite() (err error) {
+	return
+}
+
+// Test if tailnet.Ports hands over the connections to a port that is listened on, with who made
+// them: a machine's name if the tailnet has one for the address.
+func TestPortsPositive(state *testing.T) {
+	ports := tailnet.NewPorts(func(address netip.Addr) string {
+		return tailnet.PeerName(testNetworkMap(), address)
+	})
+	positiveCases := []struct {
+		Source   string
+		Expected string
+	}{
+		{Source: "100.100.1.2:50000", Expected: "100.100.1.2:50000 (laptop)"},
+		{Source: "[fd7a:115c:a1e0::3]:50001", Expected: "[fd7a:115c:a1e0::3]:50001 (pi)"},
+		{Source: "100.100.1.1:50002", Expected: "100.100.1.1:50002 (wasm-vm)"},
+		// behind a subnet router
+		{Source: "192.168.77.4:50003", Expected: "192.168.77.4:50003"},
+	}
+	var asked []string
+	var taken []wisp.TCPConn
+	stop := ports.Listen(2222, func(from string) (take func(conn wisp.TCPConn)) {
+		asked = append(asked, from)
+		take = func(conn wisp.TCPConn) {
+			taken = append(taken, conn)
+		}
+		return
+	})
+	destination := netip.MustParseAddrPort("100.100.1.1:2222")
+	for index, positive := range positiveCases {
+		handler, intercept := ports.Flow(netip.MustParseAddrPort(positive.Source), destination)
+		if handler == nil || !intercept {
+			state.Fatalf("tailnet.Ports.Flow refused %s", positive.Source)
+		}
+		conn := peerConn{}
+		handler(conn)
+		if len(taken) != index+1 || taken[index] != conn || asked[index] != positive.Expected {
+			state.Errorf("tailnet.Ports.Flow should say %q, taken: %d, asked: %q", positive.Expected, len(taken), asked)
+		}
+	}
+	stop()
+	if handler, intercept := ports.Flow(netip.MustParseAddrPort("100.100.1.2:50000"), destination); handler != nil || !intercept {
+		state.Error("tailnet.Ports.Flow still takes connections after stop")
+	}
+}
+
+// Test if tailnet.Ports refuses, and never leaves to netstack, a port nobody listens on and a
+// connection that isn't wanted.
+func TestPortsNegative(state *testing.T) {
+	ports := tailnet.NewPorts(func(address netip.Addr) string {
+		return tailnet.PeerName(nil, address)
+	})
+	source := netip.MustParseAddrPort("100.100.1.2:50000")
+	ports.Listen(2222, func(from string) (take func(conn wisp.TCPConn)) {
+		if from != source.String() {
+			state.Errorf("The connection should be from %s, from: %s", source, from)
+		}
+		return
+	})
+	for _, destination := range []string{"100.100.1.1:22", "100.100.1.1:2223", "[fd7a:115c:a1e0::1]:80", "100.100.1.1:2222"} {
+		handler, intercept := ports.Flow(source, netip.MustParseAddrPort(destination))
+
+		if handler != nil || !intercept {
+			state.Errorf("tailnet.Ports.Flow did not refuse %s", destination)
+		}
 	}
 }

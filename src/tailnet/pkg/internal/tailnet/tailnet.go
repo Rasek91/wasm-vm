@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tailscale.com/control/controlclient"
+	"tailscale.com/envknob"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
@@ -41,6 +42,10 @@ const (
 	pollInterval    = 2 * time.Second
 	// how long the exit node gets to answer a ping before it is used anyway
 	exitNodeCheckTimeout = 15 * time.Second
+	// a connection that came in and is quiet: when its peer is asked whether it is still there, and
+	// how often then (netstack's defaults keep the place of one that is gone for over two hours)
+	keepaliveIdle     = "1m"
+	keepaliveInterval = "15s"
 )
 
 // health warnings that say nothing about the page's node: updates, logging, the OS's networking
@@ -109,6 +114,12 @@ func Start(config Config, notify func(status Status), logger *slog.Logger) (node
 		return
 	}
 	system.Set(stack)
+	envknob.Setenv("TS_NETSTACK_KEEPALIVE_IDLE", keepaliveIdle)
+	envknob.Setenv("TS_NETSTACK_KEEPALIVE_INTERVAL", keepaliveInterval)
+	node.ports = NewPorts(func(address netip.Addr) string {
+		return PeerName(node.backend.NetMapWithPeers(), address)
+	})
+	stack.GetTCPHandlerForFlow = node.ports.Flow
 	stack.ProcessLocalIPs = true
 	stack.ProcessSubnets = true
 	dialer.UseNetstackForIP = func(ip netip.Addr) bool {

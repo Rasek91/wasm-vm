@@ -28,6 +28,11 @@ const (
 	InfoPacketType     PacketType = 0x05
 	ShutdownPacketType PacketType = 0xe0
 	CreditPacketType   PacketType = 0xe3
+	// published ports: the client asks for a port, the server says whether it has it, and a
+	// connection came in on it
+	ListenPacketType    PacketType = 0xe5
+	ListeningPacketType PacketType = 0xe6
+	AcceptPacketType    PacketType = 0xe7
 )
 
 const (
@@ -43,7 +48,10 @@ const (
 	UnreachableHostCloseReason   CloseReason = 0x42
 	ConnectTimeoutCloseReason    CloseReason = 0x43
 	ConnectionRefusedCloseReason CloseReason = 0x44
+	DataTimeoutCloseReason       CloseReason = 0x47
+	BlockedCloseReason           CloseReason = 0x48
 	ThrottledCloseReason         CloseReason = 0x49
+	ListenFailedCloseReason      CloseReason = 0xe1
 )
 
 const (
@@ -53,6 +61,7 @@ const (
 	ICMPExtensionID               ExtensionID = 0xe1
 	DownlinkHalfCloseExtensionID  ExtensionID = 0xe2
 	DownlinkCreditExtensionID     ExtensionID = 0xe4
+	PublishExtensionID            ExtensionID = 0xe6
 )
 
 const (
@@ -73,6 +82,16 @@ const (
 	// frames_size), and as `wasm-vm wisp` buffers for a slow client
 	MaxDatagramsAhead = 256 << 10
 	datagramOverhead  = 256
+	// Connections into the client's side (published ports), as in frame.zig: their ids, how many at
+	// once, and the DATA packets the client may send on one before the next CONTINUE (what waits for
+	// a slow peer stays small that way)
+	FirstInboundID uint32 = 0x80000000
+	EndInboundID   uint32 = 0xc0000000
+	MaxInbound            = 32
+	InboundPackets        = 16
+	MaxPorts              = 16
+	// LISTENING's reason byte for a port the client has
+	Listens CloseReason = 0x00
 	// the smallest ICMP echo message (type, code, checksum, identifier, sequence)
 	echoHeaderLength = 8
 )
@@ -83,14 +102,17 @@ type Packet struct {
 	StreamID uint32
 	// CONNECT
 	StreamType StreamType
-	Port       uint16
-	Host       string
+	// (LISTEN's, LISTENING's and ACCEPT's too)
+	Port uint16
+	Host string
 	// DATA and INFO's extension records
 	Data []byte
 	// CONTINUE and CREDIT
 	Value uint32
-	// CLOSE
+	// CLOSE and LISTENING
 	Reason CloseReason
+	// LISTENING and ACCEPT: where, and who connected
+	Text string
 	// INFO
 	Major, Minor byte
 }
@@ -136,6 +158,11 @@ type Server struct {
 	sent    uint64
 	waiting []waiting
 	ahead   int
+	// the ports the client asked for, with what stops each; the connections that came in on them,
+	// and the next one's stream id
+	listening   map[uint16]func()
+	inbound     int
+	nextInbound uint32
 }
 
 // waiting is a datagram on its way to the client: which packet since Open it is, and what it
@@ -146,10 +173,11 @@ type waiting struct {
 }
 
 // item is what a stream's writer does next: write a DATA packet's bytes (none for an empty
-// datagram), or the client's SHUTDOWN.
+// datagram), the client's SHUTDOWN, or its CLOSE after all of that.
 type item struct {
 	data     []byte
 	shutdown bool
+	last     bool
 }
 
 // stream is one TCP, UDP or ICMP stream and its connection.
@@ -161,7 +189,8 @@ type stream struct {
 	cancel context.CancelFunc
 	// the client's DATA and SHUTDOWN for the writer, in order
 	queue chan item
-	// DATA packets queued, and those the client may still send under its window (TCP)
+	// the CONTINUE window; DATA packets queued, and those the client may still send under it (TCP)
+	window      uint32
 	queued      uint32
 	outstanding uint32
 	// bytes the TCP stream may still send the client (downlink credit), and a wake-up for its
@@ -175,4 +204,10 @@ type stream struct {
 	shutdownSent     bool
 	shutdownDown     bool
 	closed           bool
+	// the client closed it, and the writer still has what came before that
+	draining bool
+	// it came in on a published port; the client took it; there was data, either way
+	inbound  bool
+	accepted bool
+	active   bool
 }

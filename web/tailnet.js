@@ -8,7 +8,7 @@
 // one is picked. The node reaches Tailscale's control server and DERP relays over HTTPS and
 // WebSockets, so no server of the page's own is needed.
 //
-//   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
+//   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&publish=<port>:<guest port>,...
 // - The auth key (a Tailscale auth key, made in the tailnet's admin console, best reusable and
 //   ephemeral) is never in a URL: the start page and Settings keep it in this tab's
 //   sessionStorage (an old link's &authkey= too, once the link is accepted: secrets.js, trust.js; read
@@ -22,6 +22,9 @@
 //   approved it.
 // - hostname: the node's name in the tailnet (default wasm-vm; Tailscale adds -1, -2... if taken).
 // - controlurl: another coordination server (e.g. Headscale), https://.
+// - publish: ports of the node that lead into the guest (forward.js): the tailnet's machines that its
+//   access rules let reach the node connect to them. Off without it, and every other port refuses.
+//   TCP only, and nothing comes in from the internet through an exit node.
 // - dns: where the guest's DNS requests (to 10.0.2.3) go, default 100.100.100.100: Tailscale's
 //   own resolver in the page, with MagicDNS names, and the rest through the exit node's resolver
 //   (or the tailnet's DNS settings).
@@ -34,6 +37,7 @@
 // TailNet (the main thread's end, WispSocket's twin).
 
 import { Datagrams } from './datagrams.js';
+import { WispPorts } from './forward.js';
 import { logEvent } from './log.js';
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -103,7 +107,7 @@ export function tailnetOptions(params) {
 const DERP_WARNINGS = ['no-derp-home', 'no-derp-connection', 'derp-timed-out', 'derp-region-error'];
 
 // What the page says about the Tailscale network, from TailNet's state (`s`: { state, error,
-// tailscale: the node's status }): { level: 'info' | 'warn' | 'error', kind, text, short (for the
+// tailscale: the node's status, ports: WispPorts' state }): { level: 'info' | 'warn' | 'error', kind, text, short (for the
 // bar), key (what the event log logs again only when it changes) }. Kinds: failed (tailnet.wasm),
 // key (the auth key refused), control (the coordination server unreachable), login (waits for
 // one on Tailscale's page), approve (the admin must approve the device), exitnode (not found, not
@@ -156,7 +160,7 @@ export function tailnetSummary({ authKey = '', controlURL = '' } = {}, s = {}) {
     const where = `${t.self ?? 'the node'}${t.exitNode ? `, exit node ${t.exitNode}` : ''}`;
     if (s.state === 'open') {
       return say(other ? 'warn' : 'info', 'running', 'net: tailscale', `joined the tailnet as ${where}, ${t.peers} peer${t.peers === 1 ? '' : 's'}` +
-        `${other ? ` · ${other.title}: ${other.text}` : ''}`, `running ${where}`);
+        `${s.ports ? `; ${s.ports.text}` : ''}${other ? ` · ${other.title}: ${other.text}` : ''}`, `running ${where}`);
     }
     return say('info', 'starting', 'net: tailscale…', `joined the tailnet as ${where}${t.exitNodePending ? ', waiting for the exit node to answer' : ''}`,
       `starting ${where}`);
@@ -254,6 +258,15 @@ export class TailnetBackend {
   }
 }
 
+// What the page says about a port of the node (forward.js).
+const PORT_WORDS = {
+  none: () => 'nothing can connect into the guest: tailnet.wasm is of an earlier version, reload the page',
+  open: (port, where) => `port ${port} of the page's node in the tailnet${where ? ` (${where})` : ''}`,
+  blocked: (port) => `the page's node in the tailnet doesn't take port ${port}`,
+  taken: (port) => `the page's node in the tailnet has port ${port} already`,
+  failed: (port) => `the page's node in the tailnet can't listen on port ${port}`,
+};
+
 // The main thread's end: tailnet-worker.js runs TailnetBackend. The same interface as net.js
 // WispSocket: `deliver(message, transfer)` posts to vCPU 0's worker, `onStatus(state)` gets the
 // state ({ state, protocol: 'tailscale', tailscale: the node's status, counters }). The engine's
@@ -283,6 +296,7 @@ export class TailNet {
     this.error = null;
     this.counters = {};
     this.options = {};
+    this.ports = null;
     // What the event log said last (tailnetSummary's key).
     this.logged = null;
   }
@@ -314,6 +328,7 @@ export class TailNet {
         // Not those of an earlier connection still on their way.
         if (!this.connected || m.generation !== this.generation) break;
         for (const bytes of m.packets) {
+          if (this.ports?.in(bytes)) continue;
           this.datagrams.closed(bytes);
           this.deliver({ type: 'net-message', bytes }, [bytes]);
         }
@@ -362,6 +377,13 @@ export class TailNet {
       // What the engine sent on this connection, and how much of it the worker handled.
       this.sentBytes = this.handledBytes = 0;
       this.datagrams = new Datagrams((bytes) => this.deliver({ type: 'net-message', bytes, own: true }, [bytes]));
+      const { publish = [] } = this.options;
+      const ports = this.ports = publish.length === 0 ? null : new WispPorts(publish, {
+        deliver: (message) => this.deliver(message),
+        send: (packet) => this.ports === ports && this.post([packet]),
+        onChange: () => this.ports === ports && this.report(),
+        words: PORT_WORDS,
+      });
       this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
       this.worker.postMessage({ type: 'open', generation: this.generation });
       logEvent('tailscale', 'info', `the guest's network is connected${exitNode ? `, through exit node ${exitNode}` : ', to the tailnet only (no exit node)'}`);
@@ -373,13 +395,15 @@ export class TailNet {
     logEvent('tailscale', this.node.state === 'Running' ? 'info' : 'warn', `the guest's network is disconnected` +
       `${this.node.state !== 'Running' ? ` (the node is ${(this.node.state ?? 'gone').toLowerCase()})` : ''}`);
     this.connected = false;
+    this.ports?.stop();
+    this.ports = null;
     this.deliver({ type: 'net-close' });
     this.worker?.postMessage({ type: 'reset' });
   }
 
   report() {
     const state = this.error ? 'closed' : this.connected ? 'open' : 'connecting';
-    const s = { state, protocol: 'tailscale', error: this.error, tailscale: this.node, counters: this.counters };
+    const s = { state, protocol: 'tailscale', error: this.error, tailscale: this.node, counters: this.counters, ports: this.ports?.state() ?? null };
     s.summary = tailnetSummary(this.options, s);
     if (s.summary.key !== this.logged) {
       this.logged = s.summary.key;
@@ -406,10 +430,14 @@ export class TailNet {
   // busy, and nothing slows a guest that sends them.
   send(packets) {
     if (!this.connected) return;
+    this.ports?.out(packets);
     const go = this.datagrams.out(packets, this.sentBytes - this.handledBytes);
-    if (go.length === 0) return;
-    for (const p of go) this.sentBytes += p.byteLength;
-    this.worker.postMessage({ type: 'input', packets: go }, go);
+    if (go.length > 0) this.post(go);
+  }
+
+  post(packets) {
+    for (const p of packets) this.sentBytes += p.byteLength;
+    this.worker.postMessage({ type: 'input', packets }, packets);
   }
 
   // The engine handled this many of the connection's packets (net.js NetHost).

@@ -317,6 +317,7 @@ async function update() {
   byId('f-scale-box').hidden = s.display !== 'auto';
   for (const k of ['fetch', 'wisp', 'tailscale']) byId(`net-${k}`).hidden = s.net !== k;
   byId('net-ports').hidden = !PORTS_NETS.includes(s.net);
+  for (const k of PORTS_NETS) byId(`net-ports-${k}`).hidden = s.net !== k;
   byId('f-share-dir-box').hidden = s.share !== 'opfs';
   $('smp').disabled = !!s.check || !!s.resume;
   $('ram').disabled = !!s.resume;

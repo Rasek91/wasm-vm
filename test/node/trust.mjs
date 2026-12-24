@@ -299,12 +299,24 @@ const tests = {
     assert.deepEqual(asksAfter([vm('a')], vm('a'), known), []);
     assert.deepEqual(asksAfter([vm('a')], vm('b'), known), ['net publish 2222:22']);
     assert.deepEqual(asksAfter([vm('a')], net, known), ['net publish 2222:22']);
+    // Others are in a tailnet: a yes to a server's port isn't one to the tailnet's, nor the other way.
+    const tailnet = '#net=tailscale&publish=2222:22';
+    assert.deepEqual(asks(tailnet, { used: { ...used, publishNet: 'tailscale' } }), []);
+    assert.deepEqual(asks(tailnet, { used: { ...used, publishNet: 'wisp' } }), ['net publish-tailnet 2222:22']);
+    assert.deepEqual(asks(net, { used: { ...used, publishNet: 'tailscale' } }), ['net publish 2222:22']);
+    assert.deepEqual(asksAfter([net], tailnet, known), ['net publish-tailnet 2222:22']);
+    assert.deepEqual(asksAfter([tailnet], tailnet, known), []);
+    assert.deepEqual(asks(`?image=${EVIL}${tailnet}`, { used: { ...used, publishNet: 'tailscale' } }), ['run', 'net publish-tailnet 2222:22', 'net tailscale ']);
+    assert.match(link(tailnet, known).network, /^your Tailscale network\. Others in that tailnet can connect to it: port 2222 of its address in the tailnet is its port 22$/);
     // In Settings' list, to take back.
     const local = storage();
     for (const url of [vm('a'), `?image=${EVIL}#wisp=wss://net.example/&publish=80:8000,81:81`]) accept(link(url, known), local);
     assert.deepEqual(acceptedList(local).map((r) => r.text), [
       'https://evil.example, with the Wisp server wss://net.example/, connections into a machine (port 80 of the server\'s machine is its port 8000, port 81 of the server\'s machine is its port 81)',
       'connections into a machine (port 2222 of the server\'s machine is its port 22)']);
+    const theirs = storage();
+    accept(link(tailnet, known), theirs);
+    assert.deepEqual(acceptedList(theirs).map((r) => r.text), ['connections into a machine (port 2222 of its address in the tailnet is its port 22)']);
     forget(acceptedList(local)[1].ids, local);
     assert.deepEqual(asks(vm('a'), { ...known, accepted: accepted(local) }), ['net publish 2222:22']);
     assert.match(link(net, { used }).network, /Others can connect to it: port 2222 of the server's machine is its port 22$/);

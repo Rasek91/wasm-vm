@@ -19,7 +19,14 @@ type Network interface {
 	DialICMP(ctx context.Context, address netip.Addr) (conn net.Conn, err error)
 	// the families DialICMP can ping (ICMPIPv4 | ICMPIPv6)
 	ICMPFamilies() (families byte)
+	// lets others connect to `port` of this end of the network until `stop`: `incoming` is asked for
+	// each connection, and gets it with what it returns, or refuses it with nil. `where`: the
+	// addresses others connect to
+	Listen(port uint16, incoming Incoming) (where string, stop func(), err error)
 }
+
+// Incoming decides about a connection that `from` makes to a port listened on.
+type Incoming func(from string) (take func(conn TCPConn))
 
 // TCPConn is a TCP connection that can half-close.
 type TCPConn interface {

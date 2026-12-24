@@ -1,9 +1,11 @@
 // Ports that lead into the guest from outside (#publish=<port>:<guest port>,...; the table "Ports" in
 // Settings and on the start page): who connects to the port there gets the guest's port. "There" is
-// a machine that can listen, which a page can't: the Wisp server's (`wasm-vm wisp --publish`).
+// something that can listen, which a page can't: the Wisp server's machine (`wasm-vm wisp
+// --publish`), or the page's own node in a tailnet (tailnet.js).
 //
 // - Off unless the machine's own settings name the ports, and a link that names some is asked about
-//   first (trust.js). What can be had is the server owner's choice: --publish.
+//   first (trust.js). What can be had is the server owner's choice too (--publish), and who connects
+//   the tailnet's (its access rules).
 // - `Forwards`: the connections that came in. Each is a stream into the guest whose packets the
 //   network carries itself (inbound.js, ids 0x80000000-0xbfffffff); the engine opens one only because
 //   the page says so ('net-connect'), for a port of the list. The event log has who connected and
@@ -11,7 +13,7 @@
 // - `WispPorts`: the page's end of the published ports extension (src/wisp/frame.zig): once the
 //   handshake is over it asks for the ports (LISTEN), takes the answers (LISTENING) and the
 //   connections (ACCEPT) out of the server's packets, and asks again for a port that somebody else
-//   has. The server stops listening when the connection ends.
+//   has. The server stops listening when the connection ends. tailnet.wasm is such a server too.
 // - `portsTable`: the table in a form.
 import { CODES, REASONS } from './inbound.js';
 import { logEvent } from './log.js';
@@ -97,10 +99,19 @@ export class Forwards {
   }
 }
 
+// What is said about a port of a Wisp server.
+const SERVER_WORDS = {
+  none: (port) => `the Wisp server lets nothing in: start it with --publish 127.0.0.1:${port}`,
+  open: (port, where) => `port ${port} of the Wisp server's machine (${where})`,
+  blocked: (port) => `the Wisp server doesn't let port ${port} be used: start it with --publish 127.0.0.1:${port}`,
+  taken: (port) => `another page or client of the Wisp server has its port ${port}`,
+  failed: (port) => `the Wisp server can't listen on port ${port} (another program has it?)`,
+};
+
 export class WispPorts {
-  // `onChange()` when `state()` is news.
-  constructor(list, { deliver, send, onChange = () => {}, retryMs = RETRY_MS }) {
-    Object.assign(this, { list, send, onChange, retryMs });
+  // `onChange()` when `state()` is news. `words`: another server's.
+  constructor(list, { deliver, send, onChange = () => {}, words = SERVER_WORDS, retryMs = RETRY_MS }) {
+    Object.assign(this, { list, send, onChange, words, retryMs });
     this.forwards = new Forwards(list, { deliver, send });
     this.offered = false;
     this.ready = false;
@@ -121,7 +132,7 @@ export class WispPorts {
       // (The engine's INFO came before it: the server takes what comes now.)
       for (const f of this.list) {
         if (this.offered) this.ask(f.port);
-        else this.say(f, false, `the Wisp server lets nothing in: start it with --publish 127.0.0.1:${f.port}`);
+        else this.say(f, false, this.words.none(f.port));
       }
     } else if (type === LISTENING && id === 0) {
       if (v.byteLength >= 8) this.answered(v.getUint16(5, true), v.getUint8(7), text(v, 8));
@@ -146,10 +157,9 @@ export class WispPorts {
   answered(port, reason, where) {
     const f = this.list.find((x) => x.port === port);
     if (!f) return;
-    if (reason === LISTENS) return this.say(f, true, `port ${port} of the Wisp server's machine (${where}) leads to the guest's port ${f.guest}`);
-    if (reason === BLOCKED) return this.say(f, false, `the Wisp server doesn't let port ${port} be used: start it with --publish 127.0.0.1:${port}`);
-    this.say(f, false, `${reason === PORT_TAKEN ? `another page or client of the Wisp server has its port ${port}` :
-      `the Wisp server can't listen on port ${port} (another program has it?)`}: trying again every ${this.retryMs / 1000} s`);
+    if (reason === LISTENS) return this.say(f, true, `${this.words.open(port, where)} leads to the guest's port ${f.guest}`);
+    if (reason === BLOCKED) return this.say(f, false, this.words.blocked(port));
+    this.say(f, false, `${reason === PORT_TAKEN ? this.words.taken(port) : this.words.failed(port)}: trying again every ${this.retryMs / 1000} s`);
     const timer = setTimeout(() => {
       this.timers.delete(timer);
       this.ask(port);
@@ -180,7 +190,7 @@ export class WispPorts {
 
 // The table of ports in `box`, which has the form's hidden input `publish`: its value is the rows' as
 // #publish= has them, and its `input` event says it changed. Returns show(value).
-export function portsTable(box, { there = 'the server\'s' } = {}) {
+export function portsTable(box) {
   const field = box.querySelector('input[name="publish"]');
   const rows = document.createElement('div');
   const add = Object.assign(document.createElement('button'), { type: 'button', className: 'btn', textContent: 'Add a port' });
@@ -198,7 +208,7 @@ export function portsTable(box, { there = 'the server\'s' } = {}) {
       r.remove();
       changed();
     };
-    r.append(input(port, '2222', `Port, ${there}`), '→', input(guest, '22', 'Port of the guest'), remove);
+    r.append(input(port, '2222', 'Port that others connect to'), '→', input(guest, '22', 'Port of the guest'), remove);
     rows.append(r);
     return r;
   };

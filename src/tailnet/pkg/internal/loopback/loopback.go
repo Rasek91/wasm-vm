@@ -176,6 +176,35 @@ func (network Network) DialTCP(ctx context.Context, address netip.AddrPort) (con
 	return
 }
 
+// Listen takes connections to 127.0.0.1, which a guest can make itself (Go's in-memory network).
+func (network Network) Listen(port uint16, incoming wisp.Incoming) (where string, stop func(), err error) {
+	where = fmt.Sprintf("127.0.0.1:%d", port)
+	listener, err := net.Listen("tcp", where)
+
+	if err != nil {
+		return
+	}
+	stop = func() {
+		// (an error: it is closed already)
+		_ = listener.Close()
+	}
+	// acceptor
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			if take := incoming(conn.RemoteAddr().String()); take != nil {
+				take(conn.(*net.TCPConn))
+				continue
+			}
+			_ = conn.Close()
+		}
+	}()
+	return
+}
+
 func (network Network) DialUDP(ctx context.Context, address netip.AddrPort) (conn net.Conn, err error) {
 	if unreachable.Contains(address.Addr()) {
 		err = wisp.ErrUnreachable

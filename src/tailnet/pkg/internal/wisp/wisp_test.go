@@ -13,8 +13,10 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Rasek91/wasm-vm/src/tailnet/pkg/internal/wisp"
@@ -26,7 +28,17 @@ type loopback struct{}
 
 type stuckConn struct {
 	net.Conn
-	done chan struct{}
+	done  chan struct{}
+	close func()
+}
+
+func newStuckConn() (conn stuckConn) {
+	done := make(chan struct{})
+	// (the server's writer and its lock's holder may both close it, as they may a real one)
+	conn = stuckConn{Conn: nil, done: done, close: sync.OnceFunc(func() {
+		close(done)
+	})}
+	return
 }
 
 func (conn stuckConn) Write(data []byte) (n int, err error) {
@@ -42,11 +54,7 @@ func (conn stuckConn) Read(data []byte) (n int, err error) {
 }
 
 func (conn stuckConn) Close() (err error) {
-	select {
-	case <-conn.done:
-	default:
-		close(conn.done)
-	}
+	conn.close()
 	return
 }
 
@@ -104,7 +112,7 @@ func (network loopback) DialTCP(ctx context.Context, address netip.AddrPort) (co
 		return
 	}
 	if address.Port() == 9 {
-		conn = stuckConn{Conn: nil, done: make(chan struct{})}
+		conn = newStuckConn()
 		return
 	}
 	dialer := net.Dialer{}
@@ -140,6 +148,82 @@ func (network loopback) ICMPFamilies() (families byte) {
 	return
 }
 
+func (network loopback) Listen(port uint16, incoming wisp.Incoming) (where string, stop func(), err error) {
+	err = errors.New("nobody connects to this network")
+	return
+}
+
+// doors is a loopback whose ports the test connects to itself (connect); port 9 can't be had.
+type doors struct {
+	loopback
+	mutex    *sync.Mutex
+	incoming map[uint16]wisp.Incoming
+}
+
+func newDoors() (network doors) {
+	network = doors{mutex: &sync.Mutex{}, incoming: map[uint16]wisp.Incoming{}}
+	return
+}
+
+func (network doors) Listen(port uint16, incoming wisp.Incoming) (where string, stop func(), err error) {
+	if port == 9 {
+		err = errors.New("in use")
+		return
+	}
+	network.mutex.Lock()
+	defer network.mutex.Unlock()
+	network.incoming[port] = incoming
+	where = fmt.Sprintf("here:%d", port)
+	stop = func() {
+		network.mutex.Lock()
+		defer network.mutex.Unlock()
+		delete(network.incoming, port)
+	}
+	return
+}
+
+// door asks to come in on a port: nil if nobody listens there, or it is refused.
+func (network doors) door(port uint16) (take func(conn wisp.TCPConn)) {
+	network.mutex.Lock()
+	incoming := network.incoming[port]
+	network.mutex.Unlock()
+	if incoming != nil {
+		take = incoming("100.64.0.9:50000 (laptop)")
+	}
+	return
+}
+
+// connect comes in on a port over a real socket pair: the peer's end.
+func (network doors) connect(state *testing.T, port uint16) (peer *net.TCPConn) {
+	take := network.door(port)
+	if take == nil {
+		state.Fatalf("Port %d refuses the connection", port)
+	}
+	listener, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+
+	if err != nil {
+		state.Fatalf("Cannot listen, error: %s", err.Error())
+	}
+	defer func() {
+		_ = listener.Close()
+	}()
+	peer, err = net.DialTCP("tcp", nil, listener.Addr().(*net.TCPAddr))
+
+	if err != nil {
+		state.Fatalf("Cannot connect, error: %s", err.Error())
+	}
+	state.Cleanup(func() {
+		_ = peer.Close()
+	})
+	conn, err := listener.AcceptTCP()
+
+	if err != nil {
+		state.Fatalf("Cannot accept, error: %s", err.Error())
+	}
+	take(conn)
+	return
+}
+
 // client is the engine's end: the packets the server sends, in order.
 type client struct {
 	server  *wisp.Server
@@ -147,10 +231,15 @@ type client struct {
 }
 
 func newClient() (testClient client) {
+	testClient = newClientOn(loopback{})
+	return
+}
+
+func newClientOn(network wisp.Network) (testClient client) {
 	packets := make(chan wisp.Packet, 4096)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	testClient = client{
-		server: wisp.New(loopback{}, func(packet []byte) {
+		server: wisp.New(network, func(packet []byte) {
 			decoded, err := wisp.Decode(append([]byte(nil), packet...))
 			if err != nil {
 				panic(err)
@@ -273,6 +362,9 @@ func TestDecodePositive(state *testing.T) {
 		{Bytes: wisp.Continue(0, 128), Expected: wisp.Packet{Type: wisp.ContinuePacketType, StreamID: 0, Value: 128}},
 		{Bytes: wisp.Credit(9, 0x10000), Expected: wisp.Packet{Type: wisp.CreditPacketType, StreamID: 9, Value: 0x10000}},
 		{Bytes: wisp.Close(9, wisp.ThrottledCloseReason), Expected: wisp.Packet{Type: wisp.ClosePacketType, StreamID: 9, Reason: wisp.ThrottledCloseReason}},
+		{Bytes: wisp.Listen(2222), Expected: wisp.Packet{Type: wisp.ListenPacketType, Port: 2222}},
+		{Bytes: wisp.Listening(22, wisp.Listens, "[fd7a::1]:22"), Expected: wisp.Packet{Type: wisp.ListeningPacketType, Port: 22, Reason: wisp.Listens, Text: "[fd7a::1]:22"}},
+		{Bytes: wisp.Accept(0x80000001, 22, 16, "100.64.0.9:1"), Expected: wisp.Packet{Type: wisp.AcceptPacketType, StreamID: 0x80000001, Port: 22, Value: 16, Text: "100.64.0.9:1"}},
 		{Bytes: wisp.Shutdown(7), Expected: wisp.Packet{Type: wisp.ShutdownPacketType, StreamID: 7}},
 		{Bytes: wisp.Info([]wisp.Extension{{ID: wisp.UDPExtensionID, Payload: nil}}), Expected: wisp.Packet{Type: wisp.InfoPacketType, Major: 2, Data: []byte{1, 0, 0, 0, 0}}},
 	}
@@ -311,6 +403,9 @@ func TestDecodeNegative(state *testing.T) {
 		{Bytes: []byte("\x03\x01\x00\x00\x00\x01\x00\x00"), Expected: wisp.ErrTruncated},
 		{Bytes: []byte("\x04\x01\x00\x00\x00"), Expected: wisp.ErrTruncated},
 		{Bytes: []byte("\x05\x00\x00\x00\x00\x02"), Expected: wisp.ErrTruncated},
+		{Bytes: []byte("\xe5\x00\x00\x00\x00\x16"), Expected: wisp.ErrTruncated},
+		{Bytes: []byte("\xe6\x00\x00\x00\x00\x16\x00"), Expected: wisp.ErrTruncated},
+		{Bytes: []byte("\xe7\x00\x00\x00\x80\x16\x00\x10\x00\x00"), Expected: wisp.ErrTruncated},
 		{Bytes: []byte("\x00\x01\x00\x00\x00"), Expected: wisp.ErrUnknownType},
 		{Bytes: []byte("\xe2\x01\x00\x00\x00\x03"), Expected: wisp.ErrUnknownType},
 	}
@@ -350,6 +445,7 @@ func TestOpenPositive(state *testing.T) {
 		{ID: wisp.HalfCloseExtensionID, Payload: []byte{}},
 		{ID: wisp.DownlinkHalfCloseExtensionID, Payload: []byte{}},
 		{ID: wisp.DownlinkCreditExtensionID, Payload: []byte{}},
+		{ID: wisp.PublishExtensionID, Payload: []byte{}},
 		{ID: wisp.ICMPExtensionID, Payload: []byte{wisp.ICMPIPv4 | wisp.ICMPIPv6}},
 	}
 	if !reflect.DeepEqual(extensions, expected) {
@@ -966,5 +1062,304 @@ func TestInputNegative(state *testing.T) {
 	// a malformed packet is the client's error
 	if err = testClient.server.Input([]byte{2, 1}); !errors.Is(err, wisp.ErrTruncated) {
 		state.Errorf("Test of wisp.Server.Input failed, error should be %v, error: %v", wisp.ErrTruncated, err)
+	}
+}
+
+// expectListening asks for a port and checks the answer.
+func (testClient client) expectListening(port uint16, reason wisp.CloseReason, where string) (err error) {
+	err = testClient.server.Input(wisp.Listen(port))
+
+	if err != nil {
+		return
+	}
+	packet, err := testClient.expect(wisp.ListeningPacketType, 0)
+
+	if err != nil {
+		return
+	}
+	if packet.Port != port || packet.Reason != reason || packet.Text != where {
+		err = fmt.Errorf("answer about port %d was not %#x, %q instead: %+v", port, reason, where, packet)
+	}
+	return
+}
+
+// Test if wisp.Server lets connections in on the ports the client asked for: who it is, data and
+// the ends both ways, and no more of them once the connection starts over.
+func TestInputListenPositive(state *testing.T) {
+	network := newDoors()
+	testClient := newClientOn(network)
+	// (No extension of the client's is needed for these streams.)
+	if err := testClient.open(nil); err != nil {
+		state.Fatalf("Cannot open, error: %s", err.Error())
+	}
+	if network.door(22) != nil {
+		state.Fatal("A port nobody asked for takes connections")
+	}
+	if err := testClient.expectListening(22, wisp.Listens, "here:22"); err != nil {
+		state.Fatal(err.Error())
+	}
+	peer := network.connect(state, 22)
+	accept, err := testClient.expect(wisp.AcceptPacketType, wisp.FirstInboundID)
+
+	if err != nil || accept.Port != 22 || accept.Value != wisp.InboundPackets || accept.Text != "100.64.0.9:50000 (laptop)" {
+		state.Fatalf("wisp.Server did not say who connected instead: %+v, error: %v", accept, err)
+	}
+	if _, err = peer.Write([]byte("hello")); err != nil {
+		state.Fatalf("Cannot write, error: %s", err.Error())
+	}
+	// nothing of it before the guest took the connection
+	if err = testClient.quiet(); err != nil {
+		state.Fatal(err.Error())
+	}
+	id := wisp.FirstInboundID
+	if err = errors.Join(testClient.server.Input(wisp.Continue(id, 3)), testClient.server.Input(wisp.Data(id, []byte("banner")))); err != nil {
+		state.Fatalf("Cannot send, error: %s", err.Error())
+	}
+	// as far as the client's window, then as far as its CREDIT
+	data, err := testClient.expect(wisp.DataPacketType, id)
+
+	if err != nil || string(data.Data) != "hel" {
+		state.Fatalf("Data was not hel instead: %q, error: %v", data.Data, err)
+	}
+	if err = errors.Join(testClient.quiet(), testClient.server.Input(wisp.Credit(id, 100))); err != nil {
+		state.Fatal(err.Error())
+	}
+	data, err = testClient.expect(wisp.DataPacketType, id)
+
+	if err != nil || string(data.Data) != "lo" {
+		state.Fatalf("Data was not lo instead: %q, error: %v", data.Data, err)
+	}
+	// the peer's end first; the guest still sends, then ends too
+	if err = peer.CloseWrite(); err != nil {
+		state.Fatalf("Cannot shut down, error: %s", err.Error())
+	}
+	if _, err = testClient.expect(wisp.ShutdownPacketType, id); err != nil {
+		state.Fatal(err.Error())
+	}
+	if err = errors.Join(testClient.server.Input(wisp.Data(id, []byte(" bye"))), testClient.server.Input(wisp.Shutdown(id)), testClient.server.Input(wisp.Close(id, wisp.VoluntaryCloseReason))); err != nil {
+		state.Fatalf("Cannot send, error: %s", err.Error())
+	}
+	answer, err := io.ReadAll(peer)
+
+	if err != nil || string(answer) != "banner bye" {
+		state.Fatalf("The peer did not get all of it instead: %q, error: %v", answer, err)
+	}
+	// one the guest refuses
+	refused := network.connect(state, 22)
+	if _, err = testClient.expect(wisp.AcceptPacketType, id+1); err != nil {
+		state.Fatal(err.Error())
+	}
+	if err = testClient.server.Input(wisp.Close(id+1, wisp.ConnectionRefusedCloseReason)); err != nil {
+		state.Fatalf("Cannot send, error: %s", err.Error())
+	}
+	if rest, readErr := io.ReadAll(refused); readErr != nil || len(rest) != 0 {
+		state.Errorf("The refused peer was not disconnected instead: %q, error: %v", rest, readErr)
+	}
+	// asked twice: it has it already
+	if err = errors.Join(testClient.server.Input(wisp.Listen(22)), testClient.quiet()); err != nil {
+		state.Fatal(err.Error())
+	}
+	// the connection starts over: a door from before leads nowhere, the open one ends
+	open := network.connect(state, 22)
+	late := network.door(22)
+	testClient.server.Reset()
+	if rest, readErr := io.ReadAll(open); readErr != nil || len(rest) != 0 {
+		state.Errorf("The open peer was not disconnected instead: %q, error: %v", rest, readErr)
+	}
+	near, far := net.Pipe()
+	late(pipeConn{Conn: near})
+	if _, err = far.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		state.Errorf("A connection of before the reset was not closed instead: %v", err)
+	}
+	if network.door(22) != nil {
+		state.Error("The port still takes connections after a reset")
+	}
+}
+
+// Test if wisp.Server refuses ports it can't have, and connections beyond the limit.
+func TestInputListenNegative(state *testing.T) {
+	network := newDoors()
+	testClient := newClientOn(network)
+	if err := testClient.open(allExtensions); err != nil {
+		state.Fatalf("Cannot open, error: %s", err.Error())
+	}
+	if err := errors.Join(testClient.expectListening(0, wisp.BlockedCloseReason, ""), testClient.expectListening(9, wisp.ListenFailedCloseReason, "")); err != nil {
+		state.Fatal(err.Error())
+	}
+	for port := range uint16(wisp.MaxPorts) {
+		if err := testClient.expectListening(100+port, wisp.Listens, fmt.Sprintf("here:%d", 100+port)); err != nil {
+			state.Fatal(err.Error())
+		}
+	}
+	if err := testClient.expectListening(200, wisp.BlockedCloseReason, ""); err != nil {
+		state.Fatal(err.Error())
+	}
+	last := network.door(100)
+	peers := make([]*net.TCPConn, wisp.MaxInbound)
+	for index := range peers {
+		peers[index] = network.connect(state, 100)
+		if _, err := testClient.expect(wisp.AcceptPacketType, wisp.FirstInboundID+uint32(index)); err != nil {
+			state.Fatal(err.Error())
+		}
+	}
+	if network.door(100) != nil {
+		state.Errorf("wisp.Server took more than %d connections", wisp.MaxInbound)
+	}
+	near, far := net.Pipe()
+	last(pipeConn{Conn: near})
+	if _, err := far.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		state.Errorf("A connection too many was not closed instead: %v", err)
+	}
+	// the guest's own aren't counted with them, and one that ended makes room
+	if err := testClient.server.Input(wisp.Connect(1, wisp.TCPStreamType, "192.0.2.1", 80)); err != nil {
+		state.Fatalf("Cannot connect, error: %s", err.Error())
+	}
+	if packet, err := testClient.expect(wisp.ClosePacketType, 1); err != nil || packet.Reason != wisp.UnreachableHostCloseReason {
+		state.Errorf("The guest's own connect was not tried instead: %+v, error: %v", packet, err)
+	}
+	if err := testClient.server.Input(wisp.Close(wisp.FirstInboundID, wisp.VoluntaryCloseReason)); err != nil {
+		state.Fatalf("Cannot send, error: %s", err.Error())
+	}
+	if network.door(100) == nil {
+		state.Error("wisp.Server takes none after one ended")
+	}
+	// a client that overruns its window
+	stuck := newClientOn(network)
+	if err := errors.Join(stuck.open(nil), stuck.expectListening(300, wisp.Listens, "here:300")); err != nil {
+		state.Fatal(err.Error())
+	}
+	network.door(300)(newStuckConn())
+	if _, err := stuck.expect(wisp.AcceptPacketType, wisp.FirstInboundID); err != nil {
+		state.Fatal(err.Error())
+	}
+	id := wisp.FirstInboundID
+	for range 2*wisp.InboundPackets + 1 {
+		if err := stuck.server.Input(wisp.Data(id, []byte("x"))); err != nil {
+			state.Fatalf("Cannot send, error: %s", err.Error())
+		}
+	}
+	if packet, err := stuck.expect(wisp.ClosePacketType, id); err != nil || packet.Reason != wisp.ThrottledCloseReason {
+		state.Errorf("The stream was not closed instead: %+v, error: %v", packet, err)
+	}
+}
+
+// pipeConn is a TCPConn in memory, for a test's own clock.
+type pipeConn struct {
+	net.Conn
+}
+
+func (conn pipeConn) CloseWrite() (err error) {
+	return
+}
+
+// Test if wisp.Server ends connections that only hold a place: one without a byte, and one whose
+// peer takes nothing of what the guest left for it.
+func TestInputListenSilent(state *testing.T) {
+	synctest.Test(state, func(state *testing.T) {
+		network := newDoors()
+		testClient := newClientOn(network)
+		if err := errors.Join(testClient.open(nil), testClient.expectListening(22, wisp.Listens, "here:22")); err != nil {
+			state.Fatal(err.Error())
+		}
+		come := func(id uint32) (far net.Conn) {
+			near, far := net.Pipe()
+			network.door(22)(pipeConn{Conn: near})
+			if _, err := testClient.expect(wisp.AcceptPacketType, id); err != nil {
+				state.Fatal(err.Error())
+			}
+			if err := testClient.server.Input(wisp.Continue(id, 1<<20)); err != nil {
+				state.Fatalf("Cannot send, error: %s", err.Error())
+			}
+			return
+		}
+		silent, spoken, slow := come(wisp.FirstInboundID), come(wisp.FirstInboundID+1), come(wisp.FirstInboundID+2)
+		if _, err := spoken.Write([]byte("x")); err != nil {
+			state.Fatalf("Cannot write, error: %s", err.Error())
+		}
+		if _, err := testClient.expect(wisp.DataPacketType, wisp.FirstInboundID+1); err != nil {
+			state.Fatal(err.Error())
+		}
+		id := wisp.FirstInboundID + 2
+		if err := errors.Join(testClient.server.Input(wisp.Data(id, []byte("one"))), testClient.server.Input(wisp.Data(id, []byte("two"))), testClient.server.Input(wisp.Close(id, wisp.VoluntaryCloseReason))); err != nil {
+			state.Fatalf("Cannot send, error: %s", err.Error())
+		}
+		// (it keeps its place as long as something is left for it)
+		for index := range wisp.MaxInbound - 3 {
+			network.door(22)(pipeConn{Conn: newStuckConn()})
+			if _, err := testClient.expect(wisp.AcceptPacketType, wisp.FirstInboundID+3+uint32(index)); err != nil {
+				state.Fatal(err.Error())
+			}
+		}
+		if network.door(22) != nil {
+			state.Errorf("wisp.Server took more than %d connections", wisp.MaxInbound)
+		}
+		for index := range wisp.MaxInbound - 3 {
+			if err := testClient.server.Input(wisp.Close(wisp.FirstInboundID+3+uint32(index), wisp.ConnectionRefusedCloseReason)); err != nil {
+				state.Fatalf("Cannot send, error: %s", err.Error())
+			}
+		}
+		time.Sleep(wisp.SilentTimeout - time.Second)
+		synctest.Wait()
+		buffer := make([]byte, 3)
+		if _, err := io.ReadFull(slow, buffer); err != nil || string(buffer) != "one" {
+			state.Errorf("The slow peer did not get what was left instead: %q, error: %v", buffer, err)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if packet, err := testClient.expect(wisp.ClosePacketType, wisp.FirstInboundID); err != nil || packet.Reason != wisp.DataTimeoutCloseReason {
+			state.Errorf("The silent stream was not closed instead: %+v, error: %v", packet, err)
+		}
+		if _, err := silent.Read(buffer); !errors.Is(err, io.EOF) {
+			state.Errorf("The silent peer was not disconnected instead: %v", err)
+		}
+		time.Sleep(wisp.DrainTimeout)
+		synctest.Wait()
+		if _, err := slow.Read(buffer); !errors.Is(err, io.EOF) {
+			state.Errorf("The peer that takes nothing was not disconnected instead: %v", err)
+		}
+		if err := testClient.quiet(); err != nil {
+			state.Error(err.Error())
+		}
+		testClient.server.Reset()
+		if _, err := spoken.Read(buffer); !errors.Is(err, io.EOF) {
+			state.Errorf("The quiet peer was not kept until the reset instead: %v", err)
+		}
+	})
+}
+
+// Test if wisp.Server sends all a guest left when it closed, to a peer that takes it slowly, and
+// not only on connections that came in.
+func TestInputClosePositive(state *testing.T) {
+	const total = 40 << 16
+	result := make(chan int, 1)
+	address := listen(state, func(conn *net.TCPConn) (err error) {
+		if err = errors.Join(conn.SetReadBuffer(256<<10), conn.CloseWrite()); err != nil {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+		n, err := io.Copy(io.Discard, conn)
+		result <- int(n)
+		return
+	})
+	testClient := newClient()
+	if err := errors.Join(testClient.open(allExtensions), testClient.server.Input(wisp.Connect(1, wisp.TCPStreamType, "127.0.0.1", address.Port()))); err != nil {
+		state.Fatalf("Cannot open, error: %s", err.Error())
+	}
+	if _, err := testClient.expect(wisp.ContinuePacketType, 1); err != nil {
+		state.Fatal(err.Error())
+	}
+	if _, err := testClient.expect(wisp.ShutdownPacketType, 1); err != nil {
+		state.Fatal(err.Error())
+	}
+	for range 40 {
+		if err := testClient.server.Input(wisp.Data(1, make([]byte, total/40))); err != nil {
+			state.Fatalf("Cannot send, error: %s", err.Error())
+		}
+	}
+	if err := errors.Join(testClient.server.Input(wisp.Shutdown(1)), testClient.server.Input(wisp.Close(1, wisp.VoluntaryCloseReason))); err != nil {
+		state.Fatalf("Cannot send, error: %s", err.Error())
+	}
+	if n := <-result; n != total {
+		state.Errorf("The destination got %d bytes of %d", n, total)
 	}
 }

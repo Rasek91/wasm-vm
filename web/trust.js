@@ -89,10 +89,11 @@ function onPage(server, page) {
   }
 }
 
-// What #publish= opens, for the dialog.
-function portsText(publish) {
+// What #publish= opens, for the dialog: `net` says where.
+function portsText(publish, net) {
+  const there = net === 'tailscale' ? 'its address in the tailnet' : 'the server\'s machine';
   try {
-    return parseForwards(publish).map((f) => `port ${f.port} of the server's machine is its port ${f.guest}`).join(', ');
+    return parseForwards(publish).map((f) => `port ${f.port} of ${there} is its port ${f.guest}`).join(', ');
   } catch {
     return shown(publish); // (net.js refuses it)
   }
@@ -102,7 +103,7 @@ function portsText(publish) {
 //   search, hash   its options (URLSearchParams), the image's defaults not in them yet
 //   page           its location
 //   accepted       the ids accepted before (a Set: accepted())
-//   used           what the visitor's own settings have (settings.js usedBefore): { servers, share, publish }
+//   used           what the visitor's own settings have (settings.js usedBefore): { servers, share, publish, publishNet }
 //   token          (url) => whether this browser has a token for that Wisp server
 //   secrets        the link's own (linkSecrets): { wisp, tailscale }
 //   machine        the name of the visitor's machine it is about, by default its image's
@@ -185,12 +186,15 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   if (wisp && !known(wisp)) ask('net', owner, `wisp ${wisp}`, files);
   if (proxy && !known(proxy)) ask('net', owner, `proxy ${proxy}`, files);
   const publish = hash.get('publish') ?? '';
-  // (The machine too, a VM by its id: what is let into one isn't let into another.)
-  if (publish && (foreign || used.publish !== publish)) ask('net', owner, `publish ${publish}`, search.get('vm') ?? place, files);
+  // (The machine too, a VM by its id: what is let into one isn't let into another. And the network:
+  // others are in a tailnet than reach a server.)
+  if (publish && (foreign || used.publish !== publish || (used.publishNet === 'tailscale') !== (kind === 'tailscale'))) {
+    ask('net', owner, `${kind === 'tailscale' ? 'publish-tailnet' : 'publish'} ${publish}`, search.get('vm') ?? place, files);
+  }
   if (kind === 'tailscale' && (foreign || control)) ask('net', owner, `tailscale ${control}`, files);
   const key = kind === 'tailscale' && (secrets.tailscale || hash.has('authkey'));
   const through = proxy ? `, through the CORS proxy ${shown(proxy)}` : '';
-  const others = publish ? `. Others can connect to it: ${portsText(publish)}` : '';
+  const others = publish ? `. ${kind === 'tailscale' ? 'Others in that tailnet' : 'Others'} can connect to it: ${portsText(publish, kind)}` : '';
   const network = (kind === 'wisp' ? `everything, through the Wisp server ${shown(wisp)}${secrets.wisp?.url === wisp ? ', with the token in the link' :
       token(wisp) ? ', with the token this browser has for it' : ''}` :
     kind === 'fetch' ? `the web (HTTP and HTTPS)${through}` :
@@ -271,7 +275,8 @@ export function acceptedList(local = globalThis.localStorage) {
   });
   const text = ({ kind, value }) => (kind === 'share' ? (value === 'pick' ? 'a folder on this device' : `the folder "${shown(value.replace(/^opfs:/, ''))}"`) :
     kind === 'text' ? `the command ${shown(value)}` :
-    value.startsWith('publish ') ? `connections into a machine (${portsText(value.slice(8))})` :
+    value.startsWith('publish ') ? `connections into a machine (${portsText(value.slice(8), 'wisp')})` :
+    value.startsWith('publish-tailnet ') ? `connections into a machine (${portsText(value.slice(16), 'tailscale')})` :
     value.replace(/^wisp /, 'the Wisp server ').replace(/^proxy /, 'the CORS proxy ').replace(/^tailscale ?/, 'Tailscale ').trim());
   const row = (name, items) => ({ text: [name, [...new Set(items.filter((i) => i.kind !== 'run').map(text))].join(', ')].filter((t) => t).join(', with '), ids: items.map((i) => i.id) });
   // (An owner is several origins if the image's and its kernel's differ: with any of them.)

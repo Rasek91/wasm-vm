@@ -48,7 +48,7 @@ const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', '
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // The networks through which others can reach the guest (#publish=, forward.js).
-export const PORTS_NETS = ['wisp'];
+export const PORTS_NETS = ['wisp', 'tailscale'];
 // One-shot search options: not carried into another configuration.
 const ONE_SHOT = ['resume', 'restore', 'import', 'replay'];
 // Search options set only when the settings have them (the console's panel has the first two, the
@@ -250,12 +250,12 @@ export function applyRemembered(vm = null) {
 
 // What the visitor's settings have used, which a link may use without a question (trust.js): the
 // servers, and the shared folder of `image`, or of the VM `vm` (its record), as #share= has it, and its ports
-// into the guest as #publish= does.
+// into the guest as #publish= does, with the network they are of.
 export function usedBefore(image, vm = null) {
   const stored = load();
   const { net, share, shareDir, publish } = (vm ? settingsOfVm(vm) : stored.images?.[imageKey(image)]) ?? {};
   return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share,
-    publish: PORTS_NETS.includes(net) ? publish ?? '' : '' };
+    publish: PORTS_NETS.includes(net) ? publish ?? '' : '', publishNet: net ?? '' };
 }
 
 // Remembers settings `s` for the image, or for the VM `s.vm`.
@@ -387,7 +387,8 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     $('kbd').disabled = !on;
     $('desktop').disabled = !on;
     dialog.querySelector('#settings-scale').hidden = s.display !== 'auto';
-    for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs'], ['ports', PORTS_NETS.includes(s.net)]]) {
+    for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs'], ['ports', PORTS_NETS.includes(s.net)],
+      ...PORTS_NETS.map((net) => [`ports-${net}`, s.net === net])]) {
       dialog.querySelector(`#settings-${name}`).hidden = !on;
     }
     const bad = problem(s);

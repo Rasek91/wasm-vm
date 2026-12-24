@@ -109,13 +109,14 @@
 //                    /init; http://ca.wasm-vm.internal/ serves it), other TCP and UDP are refused.
 //                    TCP to <ports> (default 80,443,8080,8443) is HTTP or TLS; see fetchnet.js for
 //                    what the browser allows (CORS). Fetch failures are 502s for the guest.
-//   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
+//   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&publish=<port>:<guest port>,...
 //                    networking through the owner's tailnet: the page joins it as an ephemeral node
 //                    (Tailscale's client in tailnet.wasm, loaded only then), the guest reaches its
 //                    machines, and the internet through the exit node if one is picked (also in the
 //                    bar). The auth key: the start page or Settings keep it in this tab (an old
 //                    link's &authkey= leaves the URL at once, secrets.js); without one the bar
-//                    shows Tailscale's login link. See tailnet.js.
+//                    shows Tailscale's login link. With &publish= the tailnet's machines reach
+//                    ports of the guest at the page's node. See tailnet.js.
 //   #share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share; not the OPFS root nor the
