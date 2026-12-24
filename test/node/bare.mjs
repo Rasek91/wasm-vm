@@ -38,6 +38,7 @@ async function main() {
     faults: 'faults ok\n',
     tlb: 'tlb ok\n',
     cross: 'cross ok\n',
+    pair: 'pair ok\n',
     phys: 'phys ok\n',
     chain: 'chain ok\n',
     benchmmu: /^benchmmu ok [0-9a-f]{16}\n$/,
