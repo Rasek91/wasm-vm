@@ -250,6 +250,9 @@
 // says whether the browser keeps that storage for good (navigator.storage.persist(), asked for at
 // the start: window.vmStorage.persisted(), .persist() asks again).
 //
+// The storage full (space.js): the machine is paused, with a card that says so (#full), instead of
+// I/O errors in the guest; Retry goes on once there's room again. A notice warns before that.
+//
 // Out of sight (another tab, a minimized window, a phone's home screen) the vCPUs pause between
 // slices, so a hidden page costs no CPU, and go on when it's shown again (?background=run keeps
 // them running). Back in sight the guest's clock goes on from where it paused and catches up with
@@ -297,6 +300,7 @@ import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOc
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
+import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { createVm, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, readVm, removeVm, showRunning, updateVm } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
@@ -1668,6 +1672,7 @@ async function main() {
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
     if (readies < nCpus) throw new Error('the machine is still starting');
     if (snapshots.busy) throw new Error('a snapshot is being taken');
+    if (full.open) throw new Error('the browser\'s storage is full');
     snapshots.busy = true;
     const t0 = performance.now();
     try {
@@ -1849,6 +1854,7 @@ async function main() {
     if (!panel.hidden) showSnapshots();
   };
   document.getElementById('snap').onclick = async () => {
+    lookForSpace();
     status('taking a snapshot');
     try {
       const m = await takeSnapshot();
@@ -1900,11 +1906,13 @@ async function main() {
       console.info(`hidden: no automatic snapshot (${e.message})`);
     }
   };
-  // Back in sight, the guest's clock goes on from where it paused (`hiddenAt`: when it did, if the
-  // vCPUs had started), and then catches up with the time it was hidden in steps, at its quiet
-  // moments, as after a resume (worker.js catchUp; the steps made, times 2, odd while a worker makes
-  // one: so is this). Check mode's clock follows the instructions.
-  let hiddenAt = null;
+  // The vCPUs paused for `reason` ('hidden', or 'disk': the storage is full) until no reason is left.
+  // Then the guest's clock goes on from where it paused (`pausedAt`: when it did, if the vCPUs had
+  // started), and catches up with the time it was paused in steps, at its quiet moments, as after a
+  // resume (worker.js catchUp; the steps made, times 2, odd while a worker makes one: so is this).
+  // Check mode's clock follows the instructions.
+  const pausedFor = new Set();
+  let pausedAt = null;
   const holdClock = (ms) => {
     const jump = options.clockJump;
     if (!jump || !(ms > 0)) return;
@@ -1916,21 +1924,46 @@ async function main() {
     f[2] = performance.timeOrigin + performance.now();
     Atomics.store(steps, 0, made + 2);
   };
+  // Returns how long they were paused, once they go on (else 0).
+  const pauseFor = (reason, on) => {
+    let ms = 0;
+    if (on) {
+      if (pausedFor.size === 0) pausedAt = readies === nCpus ? performance.now() : null;
+      pausedFor.add(reason);
+    } else if (pausedFor.delete(reason) && pausedFor.size === 0) {
+      ms = pausedAt === null ? 0 : performance.now() - pausedAt;
+      holdClock(ms);
+    }
+    for (const w of workers) w.postMessage({ type: on ? 'pause' : 'resume', reason });
+    return ms;
+  };
+  // The browser's storage is full (space.js), or runs low.
+  const full = fullCard(document.getElementById('full'), {
+    retry: () => workers[0]?.postMessage({ type: 'disk-retry', giveUp: false }),
+    giveUp: () => workers[0]?.postMessage({ type: 'disk-retry', giveUp: true }),
+    powerOff: () => halt('poweroff'),
+    open: (name) => {
+      if (document.getElementById(name === 'snaps' ? 'snapshots' : name).hidden) document.getElementById(name === 'snaps' ? 'snaps' : 'storage-button').click();
+    },
+  });
+  const lookForSpace = watchSpace(() => disk?.overlay?.persistent && !full.open, (text) => {
+    logEvent('disk', 'warn', `the browser's storage is almost full: ${text}`);
+    toast('warn', 'The browser\'s storage is almost full', text, [], 12_000);
+  });
+  let diskErrorAt = -Infinity;
   const followVisibility = () => {
     const hide = document.visibilityState === 'hidden' && !background;
     if (hide === hiddenPaused || finishing) return;
     hiddenPaused = hide;
     if (hide) {
-      hiddenAt = readies === nCpus ? performance.now() : null;
       window.vmHidden = { paused: true, at: Date.now() };
+      pauseFor('hidden', true);
     } else {
       // pausedMs: how long the vCPUs were paused; caughtUp: once the guest's clock caught up, how
       // long after this (afterMs) and its last step (lastMs).
-      const pausedMs = hiddenAt === null ? 0 : performance.now() - hiddenAt;
-      holdClock(pausedMs);
-      window.vmHidden = { paused: false, at: Date.now(), pausedMs, caughtUp: null };
+      window.vmHidden = { paused: false, at: Date.now(), pausedMs: 0, caughtUp: null };
+      window.vmHidden.pausedMs = pauseFor('hidden', false);
     }
-    for (const w of workers) w.postMessage({ type: hide ? 'pause' : 'resume', reason: 'hidden' });
     clearTimeout(autoTimer);
     autoTimer = hide ? setTimeout(saveForDiscard, AUTO_SNAPSHOT_MS) : null;
     if (!hide) dropAutoSnapshot();
@@ -1969,6 +2002,8 @@ async function main() {
   let finishing = false;
   const settle = (result, then = finish, deadline = performance.now() + 1000) => {
     finishing = true;
+    full.close();
+    pausedFor.delete('disk');
     if (uartPending.size > 0 && performance.now() < deadline) {
       setTimeout(() => settle(result, then, deadline), 10);
       return;
@@ -2047,6 +2082,28 @@ async function main() {
         status(data.message, true);
         if (data.memoryOnly) notSaved(data.message, 'Another tab may have this machine\'s disk: close it and reload this one to keep the writes.');
         break;
+      case 'disk-full':
+        if (!pausedFor.has('disk')) {
+          pauseFor('disk', true);
+          document.exitPointerLock?.();
+          logEvent('disk', 'warn', `the browser's storage is full, the machine is paused: ${data.message}`);
+          status('paused: the browser\'s storage is full', true);
+        }
+        full.show(data.message);
+        break;
+      case 'disk-room':
+        full.close();
+        pauseFor('disk', false);
+        logEvent('disk', 'info', 'the machine goes on');
+        activeTerm().focus();
+        break;
+      case 'disk-error': {
+        // (An error in the log shows a notice: one a minute, however many requests fail.)
+        const first = performance.now() - diskErrorAt > 60_000;
+        if (first) diskErrorAt = performance.now();
+        logEvent('disk', first ? 'error' : 'warn', `the guest got an I/O error: ${data.message}`);
+        break;
+      }
       case 'paused':
         if (data.reason === 'snapshot') snapshots.paused?.(data.cpu);
         break;
@@ -2185,6 +2242,7 @@ async function main() {
         // A replay that went wrong: how far its output was the same.
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
+        full.close();
         status(`vCPU ${data.cpu}: ${data.message}${same}`, true);
         logEvent('boot', 'error', `vCPU ${data.cpu}: ${data.message}`);
         live();
@@ -2205,7 +2263,7 @@ async function main() {
     };
     workers.push(worker);
     worker.postMessage({ ...options, cpu });
-    if (hiddenPaused) worker.postMessage({ type: 'pause', reason: 'hidden' });
+    for (const reason of pausedFor) worker.postMessage({ type: 'pause', reason });
   };
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
@@ -2352,6 +2410,11 @@ async function main() {
   };
   const askGuest = async (command) => {
     if (workers.length === 0 || powerState !== 'on') return;
+    // (Paused, the storage full: the guest can't shut down.)
+    if (full.open) {
+      halt(command === 'poweroff' ? 'poweroff' : 'reset');
+      return;
+    }
     const name = command === 'poweroff' ? 'Power off' : 'Reboot';
     const pending = command === 'poweroff' ? 'stopping' : 'rebooting';
     setPower(pending);

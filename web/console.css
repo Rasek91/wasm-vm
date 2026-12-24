@@ -148,6 +148,13 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 .toast .btn { min-height: 26px; padding: 0 8px; font-size: 12px; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } }
 
+/* The browser's storage is full (space.js): at the bottom, the panels that make room above it */
+#full { position: fixed; z-index: 46; inset: auto 0 12px; margin: 0 auto; width: min(42em, 94vw); max-height: calc(38vh - 24px); border-color: var(--warn); }
+#full p { margin: 0 0 8px; }
+#full p:empty { display: none; }
+#full .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+#full .detail { margin: 10px 0 0; color: var(--faint); font-size: 12px; overflow-wrap: anywhere; }
+
 /* The extra keys a phone's keyboard lacks, on touch screens only */
 #keys { display: none; flex: none; gap: 4px; padding: 4px; background: var(--bg-2); border-top: 1px solid var(--border); }
 #keys button { flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 2px; font: 500 14px var(--font); color: var(--text);

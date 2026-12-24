@@ -27,6 +27,10 @@
 // snapshot sat, in steps at quiet moments (`catchUp`; not with ?catchup=0 or in check mode). With
 // `restore` (a meta.json) instead, it puts only the disks back to that snapshot, and boots.
 //
+// The browser's storage full: the disks hold the guest's requests (disk.js DiskHost), the page pauses
+// every worker ('disk-full') and asks the visitor for room; at 'disk-retry' vCPU 0's worker makes the
+// held requests again and says how that went ('disk-room', or 'disk-full' again).
+//
 // Check mode (one vCPU) replays: the guest's clock follows its instructions, the RTC starts at a
 // fixed time, and the host's replies reach the guest at fixed instruction counts. After every
 // slice the worker takes the requests the guest made to the disks and the shared directory, and
@@ -79,10 +83,17 @@ let net = null;
 let share = null;
 let display = null;
 let gpu = null; // the display, if it has a 3D renderer to poll (gpu=virgl)
-// Paused (for a snapshot, or while the page is hidden: 'pause' and 'resume' say which): the next
-// slice waits in `parked` until no reason is left.
+// Paused (for a snapshot, while the page is hidden, or while the browser's storage is full: 'pause'
+// and 'resume' say which): the next slice waits in `parked` until no reason is left.
 const pauses = new Set();
 let parked = null;
+function unpause(reason) {
+  pauses.delete(reason);
+  if (pauses.size > 0) return;
+  const p = parked;
+  parked = null;
+  p?.();
+}
 // vCPU 0's worker: what snapshots need (set by start), and the workers that compress and
 // decompress their data (snapshot.js Pool, started the first time it's needed).
 let machine = null;
@@ -137,20 +148,25 @@ onmessage = ({ data }) => {
       pauses.add(data.reason ?? 'snapshot');
       postMessage({ type: 'paused', cpu: thisCpu, reason: data.reason ?? 'snapshot' });
       return;
-    case 'resume': {
-      pauses.delete(data.reason ?? 'snapshot');
-      if (pauses.size > 0) return;
-      const p = parked;
-      parked = null;
-      p?.();
+    case 'resume':
+      unpause(data.reason ?? 'snapshot');
       return;
-    }
+    case 'disk-retry':
+      retryDisks(data.giveUp).catch((e) => postMessage({ type: 'disk-full', message: e.message }));
+      return;
     case 'snapshot':
       snapshot(data.meta).then((meta) => postMessage({ type: 'snapshot-done', meta }),
         (e) => postMessage({ type: 'snapshot-failed', message: e.message }));
       return;
     case 'flush':
-      for (const d of disks) d.disk.flush();
+      for (const d of disks) {
+        // (No room for it, say: the guest's own flush will tell.)
+        try {
+          d.disk.flush();
+        } catch (e) {
+          console.warn(`flushing the disk overlay: ${e.message}`);
+        }
+      }
       share?.flush();
       return;
     case 'boot-chunks':
@@ -159,6 +175,7 @@ onmessage = ({ data }) => {
     case 'halt':
       halting = data.reason === 'reset' ? 'reset' : 'poweroff';
       machine?.vm.kick(thisCpu);
+      unpause('disk');
       return;
     case 'console-input':
       if (!consoles?.[data.port]) return;
@@ -279,6 +296,29 @@ const diskHost = {
     return sum;
   },
 };
+
+// The browser's storage is full, a disk holds the guest's requests: no more slices here from now on
+// (the page pauses the other vCPUs).
+function diskFull(message) {
+  pauses.add('disk');
+  postMessage({ type: 'disk-full', message });
+}
+
+// The held requests again. Without room for them the overlays are compacted first (a deleted
+// snapshot's chunks are free then, room that needs none from the browser), unless with `giveUp`.
+async function retryDisks(giveUp) {
+  const retry = async () => {
+    for (const d of disks) await d.retry(giveUp);
+    return disks.every((d) => d.held.length === 0);
+  };
+  if (!(await retry())) {
+    for (let tries = 0; compacting && tries < 500; tries++) await new Promise((resolve) => setTimeout(resolve, 10));
+    await compactDisks();
+    await retry();
+  }
+  const held = disks.find((d) => d.held.length > 0);
+  postMessage(held ? { type: 'disk-full', message: held.fullError } : { type: 'disk-room' });
+}
 
 // Boots a full disk with the direct loader: runs it until the chunks it reads have all arrived,
 // then boots the entry it found with its command line (or `append` instead), plus `extra`.
@@ -417,7 +457,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
         load: d.pack ? await packLoader(d) : null, cacheBytes, readAhead: !check });
       disk.id = d.id;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
-      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check }));
+      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check, onFull: diskFull,
+        onError: (message) => postMessage({ type: 'disk-error', message }) }));
     }
     // The network card goes into the slot after the disks.
     if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));
@@ -608,16 +649,25 @@ async function release() {
   clearTimeout(compactTimer);
   for (let tries = 0; compacting && tries < 500; tries++) await new Promise((resolve) => setTimeout(resolve, 10));
   if (share) {
-    while (share.pending) await share.pending;
-    await share.tree.forget();
-    await share.flush();
+    // (Without room for the last of it the disks are let go all the same.)
+    try {
+      while (share.pending) await share.pending;
+      await share.tree.forget();
+      await share.flush();
+    } catch (e) {
+      console.warn(`releasing the shared directory: ${e.message}`);
+    }
     share = null;
   }
   const kept = [];
   const transfer = [];
   for (const d of disks) {
     const store = d.disk.overlay.store;
-    d.disk.flush();
+    try {
+      d.disk.flush();
+    } catch (e) {
+      console.warn(`flushing the disk overlay: ${e.message}`);
+    }
     if (!store.persistent) {
       kept.push({ id: d.disk.id, files: store.files });
       for (const f of store.files.values()) for (const page of f.pages.values()) transfer.push(page.buffer);
