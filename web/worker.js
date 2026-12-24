@@ -414,7 +414,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     vm.setRtc(rtc ?? (timeOrigin - (clockShared?.f[1] ?? 0)) / 1000);
     for (const [k, d] of (image?.disks ?? []).entries()) {
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay, kept.find((k) => k.id === d.id)?.files),
-        load: d.pack ? await packLoader(d) : null, cacheBytes });
+        load: d.pack ? await packLoader(d) : null, cacheBytes, readAhead: !check });
       disk.id = d.id;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check }));

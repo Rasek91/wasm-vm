@@ -36,6 +36,20 @@
 // waits for that fetch, and one that arrived is in the cache), at most half the cache's bytes; an
 // entry whose hash isn't the chunk's now (a list of an older image) is skipped, so a stale list
 // costs at most its own download and a missing one nothing.
+//
+// Reading ahead (`readAhead`; not in check mode, nor from `load`): Linux asks for a file it reads in
+// sequence 128 KiB at a time (some new kernels more: the demo's 6.18 up to 8 MiB), so it has one or
+// two chunks on their way, whatever the line can carry. Once the guest's reads go on from one chunk to
+// the next, the chunks after it are fetched too, through `chunk` as well: 2 the first time, 4 the
+// second, then up to `aheadMax`, but none past one that is zeros or in the overlay. The last STREAMS
+// such sequences are followed, so files read at the same time don't end each other's. A sequence the
+// guest leaves gets no more than it had been given.
+// What the guest itself waits for goes first: nothing is fetched ahead while `aheadMax` fetches of
+// any kind are under way (the boot set's 8, say). A browser has 6 connections to a server over
+// HTTP/1.1: AHEAD_HTTP1 leaves one free for the guest. HTTP/2 has no such limit, but only the
+// service worker knows whether a chunk came over it; https:// almost always means it does, and on a
+// server where it doesn't, the browser takes the guest's request before the waiting ones of low
+// priority.
 
 import { fetchRetry } from './retry.js';
 
@@ -43,6 +57,9 @@ const SECTOR = 512;
 const DEFAULT_CACHE_BYTES = 64 << 20;
 const RECORD_MAX = 8192; // the chunks `touched` notes, at most (1 GiB of 128 KiB chunks)
 const WARM_PARALLEL = 8; // `warm`'s fetches at a time
+const AHEAD_MAX = 8; // the chunks fetched ahead of the guest's reads at a time (at most a quarter of the cache)
+const AHEAD_HTTP1 = 5; // the same from an http:// server
+const STREAMS = 8; // the sequences followed: the ones read last
 
 // The chunk sizes `wasm-vm image` makes (--chunk-size): powers of two in this range.
 const MIN_CHUNK = 4 << 10;
@@ -629,9 +646,9 @@ export class Disk {
   // `base`: the URL of the image directory (ending in '/'); `overlay`: where the writes go (default:
   // in memory).
   // `load(i)`: chunk `i`'s stored bytes (a promise of an ArrayBuffer), instead of fetching them.
-  // `cacheBytes`: the most the cache keeps.
+  // `cacheBytes`: the most the cache keeps. `readAhead`: fetch ahead of what is read in sequence.
   constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks },
-    { verify = true, overlay = null, load = null, cacheBytes = DEFAULT_CACHE_BYTES } = {}) {
+    { verify = true, overlay = null, load = null, cacheBytes = DEFAULT_CACHE_BYTES, readAhead = false } = {}) {
     if (chunks.length * chunkSize !== size) throw new Error(`the disk index has ${chunks.length} chunks of ${chunkSize} bytes for ${size} bytes`);
     Object.assign(this, { base, size, chunkSize, compression, chunks, verify, load, cacheBytes });
     this.cache = new Map(); // chunk index -> Uint8Array (insertion order: the one used longest ago first)
@@ -641,10 +658,14 @@ export class Disk {
     this.overlay = overlay ?? new Overlay(new MemoryStore(), chunkSize, chunks.length);
     this.zero = new Uint8Array(chunkSize);
     this.counters = { fetches: 0, fetchedBytes: 0, chunkBytes: 0, reads: 0, readBytes: 0, writes: 0, writtenBytes: 0, fetchMs: 0, flushes: 0,
-      retries: 0, evictions: 0 };
+      retries: 0, evictions: 0, ahead: 0, aheadUsed: 0 };
     this.seen = new Uint8Array(chunks.length); // the image's chunks the guest needed (1), in `touched`
     this.touched = [];
     this.warming = null; // `warm`'s counters, once it started
+    const most = /^https:/i.test(base) ? AHEAD_MAX : AHEAD_HTTP1;
+    this.aheadMax = readAhead && !load ? Math.min(most, Math.floor(cacheBytes / 4 / chunkSize)) : 0;
+    this.streams = []; // the sequences the guest reads, the one read last first: { last (chunk), window }
+    this.unread = new Set(); // chunks fetched ahead that the guest didn't need yet
   }
 
   // Notes the image's chunks first...last that the guest needs (`skip(i)`: not those), the first
@@ -739,18 +760,57 @@ export class Disk {
   }
 
   // The image's chunk, fetched if needed.
-  chunk(i) {
+  // `init`: for its fetch().
+  chunk(i, init = undefined) {
     const here = this.peek(i);
     if (here) return Promise.resolve(here);
     let p = this.fetching.get(i);
     if (!p) {
-      p = this.fetchChunk(i).finally(() => this.fetching.delete(i));
+      p = this.fetchChunk(i, init).finally(() => {
+        this.fetching.delete(i);
+        this.fetchAhead();
+      });
       this.fetching.set(i, p);
     }
     return p;
   }
 
-  async fetchChunk(i) {
+  // The guest reads chunks first...last: the sequence that goes on with them, or a new one.
+  follow(first, last) {
+    for (let i = first; i <= last && this.unread.size > 0; i++) if (this.unread.delete(i)) this.counters.aheadUsed++;
+    const k = this.streams.findIndex((s) => first === s.last || first === s.last + 1);
+    const s = k < 0 ? { last, window: 0 } : this.streams[k];
+    if (k !== 0) {
+      if (k > 0) this.streams.splice(k, 1);
+      else if (this.streams.length === STREAMS) this.streams.pop();
+      this.streams.unshift(s);
+    }
+    if (last <= s.last) return;
+    s.last = last;
+    s.window = Math.min(s.window > 0 ? 2 * s.window : 2, this.aheadMax);
+    this.fetchAhead();
+  }
+
+  // Starts what is to be fetched ahead now, the chunks nearest to what the guest reads first: after a
+  // read, and when a fetch is done (it made room).
+  fetchAhead() {
+    let left = this.streams;
+    for (let d = 1; left.length > 0; d++) {
+      left = left.filter(({ last, window }) => d <= window && last + d < this.chunks.length && this.chunks[last + d] !== null && !this.overlay.has(last + d));
+      for (const { last } of left) {
+        if (this.fetching.size >= this.aheadMax) return;
+        const i = last + d;
+        // (One fetched ahead that the guest didn't read yet isn't fetched so again: it failed, or
+        // the cache had no room for it.)
+        if (this.cache.has(i) || this.fetching.has(i) || this.unread.has(i)) continue;
+        this.counters.ahead++;
+        this.unread.add(i);
+        this.chunk(i, { priority: 'low' }).catch(() => {}); // (the guest's read finds out again)
+      }
+    }
+  }
+
+  async fetchChunk(i, init) {
     const hash = this.chunks[i];
     const t0 = performance.now();
     let raw;
@@ -758,7 +818,7 @@ export class Disk {
       raw = await this.load(i);
     } else {
       // A network outage waits (retry.js), a 404 fails at once; the hash below isn't tried again.
-      raw = await fetchRetry(`${this.base}chunks/${hash}`, { what: `chunk ${i} (${hash})`, onRetry: () => this.counters.retries++ });
+      raw = await fetchRetry(`${this.base}chunks/${hash}`, { what: `chunk ${i} (${hash})`, init, onRetry: () => this.counters.retries++ });
     }
     let bytes = new Uint8Array(raw);
     if (this.compression === 'deflate-raw') {
@@ -839,11 +899,11 @@ export class Disk {
     this.touch(first, last);
     let some = false;
     for (let i = first; i <= last && !some; i++) some = !this.here(i);
-    if (!some) {
-      this.copyOut(pos, dests);
-      return null;
-    }
-    return this.gather(first, last, () => false, new Map()).then((got) => this.copyOut(pos, dests, got));
+    // (gather starts its fetches at once, before any ahead of them.)
+    const gathered = some ? this.gather(first, last, () => false, new Map()).then((got) => this.copyOut(pos, dests, got)) : null;
+    if (!some) this.copyOut(pos, dests);
+    if (this.aheadMax > 0) this.follow(first, last);
+    return gathered;
   }
 
   // Puts the image's chunks first...last that are neither in the overlay nor `skip(i)` into `got`

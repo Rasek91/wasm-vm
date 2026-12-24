@@ -11,6 +11,8 @@
 // direct loader's hold, and the RAM and cache device.js scales to the device. The boot set: the
 // chunks the guest needs noted in order, `warm` fetching a list of them ahead (a stale entry
 // skipped, at most half the cache), the guest's reads then served from it, and the guest's wait.
+// Reading ahead: the chunks after what is read in sequence, how many at a time, never before the
+// guest's own, several sequences at once, not after random reads, zeros, or in check mode.
 // And what a disk of somebody's vm.json may say: never where the page keeps its data.
 // Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
@@ -1093,6 +1095,110 @@ Object.assign(tests, {
     for (const spec of [null, 'x', 1, []]) assert.throws(() => imageDisks(spec), /not an image's vm.json/);
   },
 
+  async 'reading ahead: 100 chunks in sequence with one request at a time come several at a time'() {
+    for (const [base, most] of [['http://image/', 5], ['https://image/', 8]]) {
+      const { d, log, peak } = aheadDisk(200, { base });
+      for (let i = 0; i < 100; i++) assert.equal((await read(d, i * CHUNK, CHUNK))[0], (i + 1) & 0xff);
+      assert.equal(peak(), most);
+      const s = d.stats();
+      assert.equal(s.fetches + d.fetching.size, log.length);
+      assert.equal(log.length, 100 + most); // (those after the last one)
+      assert.equal(new Set(log).size, log.length); // each once
+      assert.equal(s.ahead, log.length - 2);
+      assert.equal(s.aheadUsed, 98);
+      assert.equal(s.touched, 100); // the boot set has only what the guest needed
+      // The guest reads no more: nothing more is fetched.
+      await d.settle();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(log.length, 100 + most);
+    }
+  },
+
+  async 'reading ahead: 2 chunks, then 4, then the most; the guest\'s own first, those ahead of low priority'() {
+    const { d, log, low } = aheadDisk(100, { base: 'https://image/' });
+    await read(d, 10 * CHUNK, 512);
+    await read(d, 10 * CHUNK + 512, CHUNK - 512); // the same chunk: no sequence yet
+    assert.deepEqual(log, [10]);
+    const second = read(d, 11 * CHUNK, 512);
+    assert.deepEqual(log, [10, 11, 12, 13]);
+    await second;
+    await d.settle();
+    await read(d, 12 * CHUNK, 512);
+    assert.deepEqual(log.slice(4), [14, 15, 16]);
+    await d.settle();
+    await read(d, 13 * CHUNK, 512);
+    assert.deepEqual(log.slice(7), [17, 18, 19, 20, 21]);
+    assert.deepEqual([...low], log.slice(2));
+  },
+
+  async 'reading ahead: a read elsewhere starts at once, with a connection to spare on HTTP/1.1'() {
+    const { d, peak } = aheadDisk(400);
+    let stop = false;
+    const file = (async () => {
+      for (let i = 0; !stop; i++) await read(d, i * CHUNK, CHUNK);
+    })();
+    for (let k = 0; k < 15; k++) {
+      const p = read(d, (200 + 7 * k) * CHUNK, 512);
+      assert.ok(d.fetching.has(200 + 7 * k) && d.fetching.size <= 6, `${d.fetching.size} fetches`);
+      await p;
+    }
+    stop = true;
+    await file;
+    assert.equal(peak(), 6);
+    // Nothing ahead while others (the boot set's) take all the room.
+    const { d: w, log } = aheadDisk(100);
+    const warm = w.warm(Array.from({ length: 16 }, (_, i) => [40 + i, w.chunks[40 + i]]));
+    const p = Promise.all([read(w, 0, 512), read(w, CHUNK, 512)]);
+    assert.deepEqual(log.filter((i) => i < 40), [0, 1]);
+    await Promise.all([p, warm]);
+  },
+
+  async 'reading ahead: two files at once, each has its own'() {
+    const { d, log } = aheadDisk(400);
+    const file = async (at) => {
+      for (let i = 0; i < 50; i++) await read(d, (at + i) * CHUNK, CHUNK);
+    };
+    // One after the other in turn, and both at the same time.
+    for (let i = 0; i < 50; i++) for (const at of [0, 100]) await read(d, (at + i) * CHUNK, CHUNK);
+    await Promise.all([file(200), file(300)]);
+    await d.settle();
+    assert.ok(d.counters.aheadUsed >= 190, `${d.counters.aheadUsed} of 200 read ahead`);
+    assert.ok(log.length <= 200 + 4 * 8, `${log.length} fetches`);
+  },
+
+  async 'reading ahead: random reads fetch hardly more than they need'() {
+    const { d, log } = aheadDisk(800);
+    let a = 7;
+    const random = () => (a = (Math.imul(a, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
+    for (let k = 0; k < 300; k++) await read(d, Math.floor(random() * (800 * CHUNK - 1024) / 512) * 512, 1024);
+    await d.settle();
+    assert.ok(log.length <= 1.1 * d.touched.length, `${log.length} fetches for ${d.touched.length} chunks`);
+  },
+
+  async 'reading ahead: not past zeros or a written chunk, nor the end; at most a quarter of the cache; a 404 there waits for the guest'() {
+    const at = async (n, chunk, options, prepare = () => {}) => {
+      const { d, log } = aheadDisk(n, options);
+      await prepare(d);
+      for (const i of [chunk, chunk + 1, chunk + 2]) await read(d, i * CHUNK, 512);
+      await d.settle();
+      return log;
+    };
+    assert.deepEqual(await at(100, 10, { zeros: [14] }), [10, 11, 12, 13]);
+    assert.deepEqual(await at(100, 10, {}, (d) => write(d, 14 * CHUNK, new Uint8Array(CHUNK))), [10, 11, 12, 13]);
+    assert.deepEqual(await at(14, 10, {}), [10, 11, 12, 13]);
+    assert.deepEqual(await at(100, 10, { cacheBytes: 8 * CHUNK }), [10, 11, 12, 13, 14]);
+    assert.deepEqual(await at(100, 10, { cacheBytes: 3 * CHUNK }), [10, 11, 12]);
+    // Off (check mode), or the chunks come from a file here.
+    assert.deepEqual(await at(100, 10, { readAhead: false }), [10, 11, 12]);
+    assert.deepEqual(await at(100, 10, { load: async (i) => new Uint8Array(CHUNK).fill(i + 1).buffer }), []);
+    const { d, log } = aheadDisk(100, { missing: [13] });
+    for (const i of [10, 11, 12]) await read(d, i * CHUNK, 512);
+    await d.settle();
+    assert.equal(log.filter((i) => i === 13).length, 1);
+    await assert.rejects(read(d, 13 * CHUNK, 512), /404/);
+    assert.equal((await read(d, 14 * CHUNK, 512))[0], 15);
+  },
+
   async "a disk's chunks come from the pack of a pulled image, no other file of the page's"() {
     const image = `wasm-vm/oci/images/${'0a'.repeat(32)}`;
     assert.equal(packPath(`${image}/chunks`), `${image}/chunks`);
@@ -1103,8 +1209,32 @@ Object.assign(tests, {
   },
 });
 
+// A disk of `n` chunks that reads ahead, each fetch taking 2 ms: `log`, the chunks fetched, in order;
+// `low`, those of low priority; `peak()`, the most at a time. `zeros`, `missing` (404): chunks.
+function aheadDisk(n, { base = 'http://image/', zeros = [], missing = [], ...options } = {}) {
+  const log = [];
+  const low = new Set();
+  let busy = 0;
+  let peak = 0;
+  globalThis.fetch = async (url, init) => {
+    const i = Number(/chunks\/c(\d+)$/.exec(url)[1]);
+    log.push(i);
+    if (init?.priority === 'low') low.add(i);
+    peak = Math.max(peak, ++busy);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    busy--;
+    if (missing.includes(i)) return { ok: false, status: 404, statusText: 'Not Found' };
+    return { ok: true, arrayBuffer: async () => new Uint8Array(CHUNK).fill(i + 1).buffer };
+  };
+  const chunks = Array.from({ length: n }, (_, i) => (zeros.includes(i) ? null : `c${i}`));
+  const d = new Disk({ base, size: CHUNK * n, chunk_size: CHUNK, chunks }, { verify: false, readAhead: true, ...options });
+  return { d, log, low, peak: () => peak };
+}
+
+const imageFetch = globalThis.fetch;
 let failed = 0;
 for (const [name, test] of Object.entries(tests).filter(([n]) => !process.env.ONLY || n.includes(process.env.ONLY))) {
+  globalThis.fetch = imageFetch;
   try {
     await test();
     console.log(`ok   ${name}`);
