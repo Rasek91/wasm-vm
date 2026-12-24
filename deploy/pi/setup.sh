@@ -5,7 +5,8 @@
 # the options you changed:
 #   sudo ./setup.sh [options]
 #     --image <ref>     the image to take the server from, a tag it follows or a digest it stays
-#                       on (default: ghcr.io/rasek91/wasm-vm/wisp:main)
+#                       on: ghcr.io/<owner>/<repository>/wisp, built by that repository's wisp.yml
+#                       for main or a version tag (default: ghcr.io/rasek91/wasm-vm/wisp:main)
 #     --binary <file>   install this binary instead (zig build cli -Dtarget=aarch64-linux-musl);
 #                       the update timer leaves it alone until wasm-vm-wisp-update --force
 #     --port <n>        the port it listens on (default: 8080)
@@ -16,7 +17,8 @@
 #     --no-auto-update  don't enable the daily update timer
 # What it does:
 #   - /usr/local/lib/wasm-vm-wisp/wasm-vm: the static binary, out of the image on ghcr.io (by the
-#     registry's HTTP API, no container engine; every download checked against its digest);
+#     registry's HTTP API, no container engine; every download checked against its digest, and
+#     the image against GitHub's attestation that the repository's wisp.yml built it);
 #   - /etc/wasm-vm-wisp/token: a new random token (root only, never printed), unless there is one;
 #   - /etc/wasm-vm-wisp/wisp.env: the server's options (WISP_ARGS) and image (WISP_IMAGE);
 #   - wasm-vm-wisp.service (hardened, an unprivileged user of its own, Restart=always, with a

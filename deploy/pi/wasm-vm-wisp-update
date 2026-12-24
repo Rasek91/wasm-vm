@@ -7,12 +7,17 @@ platform, with nothing but the registry's HTTP API (no container engine):
   - it resolves the tag (or takes the pinned digest, `...@sha256:<hex>`), and checks every
     manifest and blob it downloads against its sha256 digest;
   - it does nothing when the digest is the one installed (unless --force);
+  - it installs only what the repository's own workflow built: the image must have a GitHub
+    attestation by .github/workflows/wisp.yml of ghcr.io/<owner>/<repository>/wisp's repository, on
+    main or a version tag. Whoever can only push images to ghcr.io can't make one. `gh attestation
+    verify` checks it (a pinned gh, fetched on the first use; it needs no GitHub login);
+  - it tries the new binary as a user without rights, files or network;
   - it installs the binary next to the old one (kept as wasm-vm.prev), restarts the service and
     waits for /healthz; if that fails it puts the old one back.
 What is installed is in /var/lib/wasm-vm-wisp/installed.json.
 
   wasm-vm-wisp-update                       follow WISP_IMAGE (the timer runs this)
-  wasm-vm-wisp-update --check               only say whether there is a newer one
+  wasm-vm-wisp-update --check               only say whether there is a newer one, and who signed it
   wasm-vm-wisp-update --image <ref> --save  switch to another tag or digest and keep it in wisp.env
   wasm-vm-wisp-update --binary <file>       install a binary you built
                                             (zig build cli -Dtarget=aarch64-linux-musl); the
@@ -21,6 +26,7 @@ What is installed is in /var/lib/wasm-vm-wisp/installed.json.
 """
 
 import argparse
+import datetime
 import gzip
 import hashlib
 import json
@@ -40,6 +46,7 @@ import urllib.request
 CONF = "/etc/wasm-vm-wisp/wisp.env"
 LIB = "/usr/local/lib/wasm-vm-wisp"
 STATE = "/var/lib/wasm-vm-wisp/installed.json"
+RUN = "/run/wasm-vm-wisp-update"
 SERVICE = "wasm-vm-wisp.service"
 BINARY = "wasm-vm"
 MAX_DOCUMENT = 4 << 20
@@ -53,6 +60,28 @@ ACCEPT = ", ".join([
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 GZIP_LAYERS = ("application/vnd.oci.image.layer.v1.tar+gzip", "application/vnd.docker.image.rootfs.diff.tar.gzip")
 TAR_LAYERS = ("application/vnd.oci.image.layer.v1.tar",)
+SIGSTORE_BUNDLE = "application/vnd.dev.sigstore.bundle"
+MAX_ATTESTATIONS = 30
+
+# The GitHub CLI that verifies the attestations: Debian's is too old for it. The sha256 are the
+# release's own (gh_<version>_checksums.txt), of gh_<version>_linux_<arch>.tar.gz.
+GH_VERSION = "2.108.0"
+GH_SHA256 = {
+    "amd64": "09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e",
+    "arm64": "46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02",
+}
+GH_OPTIONS = ()  # (test/pi/update-test.py's: a Sigstore of its own)
+# The one workflow whose images are installed, and the refs it may have run for: a pull request's
+# image (refs/pull/<n>/merge) or another branch's is nobody's release.
+WORKFLOW = r"/\.github/workflows/wisp\.yml@refs/(heads/main|tags/v[0-9][^/@]*)"
+
+# What a program that isn't trusted yet runs with (systemd-run): a user of its own without
+# capabilities, a read-only system, no home directories and a /tmp of its own.
+SANDBOX = (
+    "DynamicUser=yes", "CapabilityBoundingSet=", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
+    "PrivateTmp=yes", "PrivateDevices=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
+    "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "RestrictNamespaces=yes", "MemoryMax=512M", "TasksMax=256",
+)
 
 
 def log(message):
@@ -60,6 +89,10 @@ def log(message):
 
 
 class Failed(Exception):
+    pass
+
+
+class NotFound(Failed):
     pass
 
 
@@ -146,7 +179,7 @@ class Registry:
                 if e.code == 401 and attempt == 0 and self.token is None:
                     self._login(e.headers.get("WWW-Authenticate", ""))
                     continue
-                raise Failed(f"GET {url}: HTTP {e.code}") from None
+                raise (NotFound if e.code == 404 else Failed)(f"GET {url}: HTTP {e.code}") from None
             except (urllib.error.URLError, OSError) as e:
                 raise Failed(f"GET {url}: {e}") from None
         raise Failed(f"GET {url}: not authorized")
@@ -169,7 +202,7 @@ class Registry:
 
     def manifest(self, reference, digest=None):
         """The manifest or index for a tag or digest, checked against `digest` (or the
-        registry's Docker-Content-Digest for a tag): (media type, document, digest)."""
+        registry's Docker-Content-Digest for a tag): (media type, document, digest, its bytes)."""
         with self._open(f"{self.base}/manifests/{reference}", ACCEPT) as r:
             body = r.read(MAX_DOCUMENT + 1)
             said = r.headers.get("Docker-Content-Digest")
@@ -183,7 +216,30 @@ class Registry:
         if actual != want:
             raise Failed(f"manifest {reference}: sha256 {actual}, expected {want}")
         document = json.loads(body)
-        return document.get("mediaType", media), document, actual
+        return document.get("mediaType", media), document, actual, body
+
+    def attestations(self, digest):
+        """The Sigstore bundles attached to `digest`. Nothing here is trusted: gh checks them."""
+        try:
+            with self._open(f"{self.base}/referrers/{digest}", INDEXES[0]) as r:
+                attached = json.loads(r.read(MAX_DOCUMENT))
+        except NotFound:
+            # A registry without the referrers API, like ghcr.io, has them under a tag.
+            try:
+                attached = self.manifest(digest.replace(":", "-"))[1]
+            except NotFound:
+                return []
+        bundles = []
+        for m in attached.get("manifests", [])[:MAX_ATTESTATIONS]:
+            if not str(m.get("artifactType", "")).startswith(SIGSTORE_BUNDLE):
+                continue
+            for layer in self.manifest(m["digest"], m["digest"])[1].get("layers", [])[:1]:
+                with tempfile.NamedTemporaryFile() as f:
+                    if int(layer["size"]) > MAX_DOCUMENT:
+                        raise Failed(f"attestation {layer['digest']}: too big")
+                    self.blob(layer["digest"], int(layer["size"]), f.name)
+                    bundles.append(json.load(f))
+        return bundles
 
     def blob(self, digest, size, path):
         if size > MAX_BLOB:
@@ -210,19 +266,135 @@ def machine_platform():
 
 
 def resolve(ref, arch):
-    """(index digest, platform manifest digest, platform manifest) for `ref` on linux/`arch`."""
+    """(registry, index digest, the index's bytes, platform manifest digest, platform manifest) for
+    `ref` on linux/`arch`."""
     registry, repository, tag, digest = parse_ref(ref)
     reg = Registry(registry, repository)
-    media, document, top = reg.manifest(digest or tag, digest)
+    media, document, top, body = reg.manifest(digest or tag, digest)
     if media in INDEXES or "manifests" in document:
         chosen = [m for m in document.get("manifests", [])
                   if m.get("platform", {}).get("os") == "linux" and m.get("platform", {}).get("architecture") == arch]
         if not chosen:
             raise Failed(f"{ref}: no linux/{arch} image in the index")
-        _, manifest, mdigest = reg.manifest(chosen[0]["digest"], chosen[0]["digest"])
+        _, manifest, mdigest, _ = reg.manifest(chosen[0]["digest"], chosen[0]["digest"])
     else:
         manifest, mdigest = document, top
-    return reg, top, mdigest, manifest
+    return reg, top, body, mdigest, manifest
+
+
+def unprivileged(command, seconds, *properties, env=()):
+    """Runs `command` in SANDBOX when this is root, else as the user this is."""
+    if os.geteuid() == 0:
+        run = ["systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--service-type=exec"]
+        for p in SANDBOX + properties + (f"RuntimeMaxSec={seconds}",):
+            run += ["-p", p]
+        command = run + [f"--setenv={e}" for e in env] + ["--", *command]
+        environ = None
+    else:
+        environ = {"PATH": os.defpath, **dict(e.split("=", 1) for e in env)}
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds + 30, env=environ)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Failed(f"{command[0]}: {e}") from None
+
+
+def github_cli(work):
+    """The path of the pinned gh: the installed one, or downloaded, and kept if this is root."""
+    name = f"gh-{GH_VERSION}"
+    installed = os.path.join(LIB, name)
+    if os.path.exists(installed):
+        return installed
+    arch = machine_platform()
+    if arch not in GH_SHA256:
+        raise Failed(f"no GitHub CLI for {arch} to verify the image with")
+    release = f"gh_{GH_VERSION}_linux_{arch}"
+    url = f"https://github.com/cli/cli/releases/download/v{GH_VERSION}/{release}.tar.gz"
+    archive = os.path.join(work, "gh.tar.gz")
+    try:
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": "wasm-vm-wisp-update"}), timeout=60) as r:
+            with open(archive, "wb") as f:
+                shutil.copyfileobj(r, f)
+    except (urllib.error.URLError, OSError) as e:
+        raise Failed(f"GET {url}: {e}") from None
+    if sha256_file(archive) != "sha256:" + GH_SHA256[arch]:
+        raise Failed(f"{url}: {sha256_file(archive)}, expected sha256:{GH_SHA256[arch]}")
+    out = os.path.join(work, name)
+    with tarfile.open(archive) as tar, tar.extractfile(f"{release}/bin/gh") as src, open(out, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.chmod(out, 0o755)
+    if os.geteuid() != 0:
+        return out
+    os.makedirs(LIB, mode=0o755, exist_ok=True)
+    for old in os.listdir(LIB):
+        if old.startswith("gh-"):
+            os.remove(os.path.join(LIB, old))
+    shutil.copyfile(out, installed + ".new")
+    os.chmod(installed + ".new", 0o755)
+    os.replace(installed + ".new", installed)
+    return installed
+
+
+def timestamp(text):
+    """RFC 3339 -> seconds (Python 3.9 reads neither Z nor any fraction of a second)."""
+    return datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00")).timestamp()
+
+
+def verify(ref, reg, top, body, work):
+    """Fails unless the image `top` (its manifest's or index's bytes: `body`) was built by the
+    repository's wisp.yml on main or a version tag. Returns what installed.json keeps of it."""
+    registry, repository, _, _ = parse_ref(ref)
+    m = re.fullmatch(r"([a-z0-9-]+/[a-z0-9._-]+)/wisp", repository)
+    if registry != "ghcr.io" or not m:
+        raise Failed(f"{ref}: only ghcr.io/<owner>/<repository>/wisp says which repository must have built it;"
+                     " install a binary of your own with --binary")
+    source = m.group(1)
+    try:
+        bundles = reg.attestations(top)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Failed(f"{ref}: its attestations can't be read: {e!r}") from None
+    if not bundles:
+        raise Failed(f"{ref}: {top} has no attestation: not installed (an old image, a pull request's and"
+                     " the manifest of one platform have none)")
+    gh = github_cli(work)
+    # gh gets files: the image's index, whose sha256 is the attested digest, and the attestations.
+    # With those it asks neither GitHub's API nor the registry, which it won't without a login; it
+    # only fetches Sigstore's current keys.
+    root = os.geteuid() == 0
+    home = "/tmp" if root else work  # (the sandbox's own /tmp)
+    parent = RUN if root else work
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as files:
+        for path in parent, files:
+            os.chmod(path, 0o755)
+        index, attestation = os.path.join(files, "index.json"), os.path.join(files, "attestations.jsonl")
+        with open(index, "wb") as f:
+            f.write(body)
+        with open(attestation, "w") as f:
+            f.writelines(json.dumps(b) + "\n" for b in bundles)
+        for path in index, attestation:
+            os.chmod(path, 0o644)
+        # (GitHub's owner and repository names have no case; the image's are in lower case.)
+        r = unprivileged([
+            gh, "attestation", "verify", index, "--bundle", attestation, "--repo", source,
+            "--cert-identity-regex", f"^https://github\\.com/(?i:{re.escape(source)}){WORKFLOW}\\z",
+            "--deny-self-hosted-runners", "--format", "json", *GH_OPTIONS,
+        ], 120, env=(f"HOME={home}", "TZ=UTC", "GH_TELEMETRY=false", "GH_NO_UPDATE_NOTIFIER=1"))
+    if r.returncode != 0:
+        said = [line for line in r.stderr.decode(errors="replace").splitlines() if line.strip()]
+        raise Failed(f"{ref}: {top} isn't verified as built by {source}'s wisp.yml for main or a version tag: not"
+                     f" installed. gh says: {said[-1] if said else 'nothing, see journalctl'} (exit {r.returncode})")
+    try:
+        verified = [v["verificationResult"] for v in json.loads(r.stdout)]
+        newest = max(verified, key=signed)
+        certificate = newest["signature"]["certificate"]
+        return {"signed_by": certificate["subjectAlternativeName"], "commit": certificate["sourceRepositoryDigest"],
+                "signed_at": signed(newest)}
+    except (ValueError, KeyError, TypeError) as e:
+        raise Failed(f"{ref}: gh's answer can't be read: {e!r}") from None
+
+
+def signed(result):
+    return min(timestamp(t["timestamp"]) for t in result["verifiedTimestamps"])
 
 
 def extract(reg, manifest, work):
@@ -258,11 +430,9 @@ def sha256_file(path):
 
 
 def runs(path):
-    """The binary starts on this machine: `wasm-vm wisp` alone prints its usage."""
-    try:
-        r = subprocess.run([path, "wisp"], capture_output=True, timeout=20)
-    except OSError as e:
-        raise Failed(f"{path} doesn't run here: {e}") from None
+    """The binary starts on this machine: `wasm-vm wisp` alone prints its usage. (It isn't the
+    service yet, so it gets no network either.)"""
+    r = unprivileged([path, "wisp"], 20, "PrivateNetwork=yes")
     if b"usage: wasm-vm wisp" not in r.stderr + r.stdout:
         raise Failed(f"{path} doesn't run here: no usage text (exit {r.returncode})")
 
@@ -375,23 +545,33 @@ def main():
         log(f"a binary of your own is installed ({state['source']}, {state.get('binary_sha256')}): left alone;"
             f" --force goes back to {ref}")
         return
-    reg, top, mdigest, manifest = resolve(ref, a.platform)
+    reg, top, body, mdigest, manifest = resolve(ref, a.platform)
     current = os.path.join(LIB, BINARY)
     same = (state.get("manifest_digest") == mdigest and os.path.exists(current)
             and sha256_file(current) == state.get("binary_sha256"))
     if a.check:
         log(f"{ref}: {top} (linux/{a.platform} {mdigest}); installed: {state.get('manifest_digest', 'nothing')}"
-            f" -> {'up to date' if same else 'an update is available'}")
-        return
+            f" -> {'up to date' if same else 'another one'}")
     if same and not a.force:
-        log(f"{ref}: up to date ({mdigest})")
-        if a.save:
+        if not a.check:
+            log(f"{ref}: up to date ({mdigest})")
+        if a.save and not a.check:
             save_image(ref)
         return
     with tempfile.TemporaryDirectory(prefix="wasm-vm-wisp-update.", dir="/var/tmp") as work:
+        origin = verify(ref, reg, top, body, work)
+        log(f"{top}: built by {origin['signed_by']}, commit {origin['commit']}")
+        # A followed tag only goes forward: whoever can move it could else bring back an old release
+        # and its bugs, whose attestation stays good.
+        if (parse_ref(ref)[3] is None and state.get("image") == ref and origin["signed_at"] < state.get("signed_at", 0)
+                and not (a.image or a.force)):
+            raise Failed(f"{ref} went back to an image older than the installed one: not installed (--force does)")
+        if a.check:
+            log("an update is available")
+            return
         path = extract(reg, manifest, work)
         record = {"image": ref, "index_digest": top, "manifest_digest": mdigest, "platform": f"linux/{a.platform}",
-                  "binary_sha256": sha256_file(path)}
+                  "binary_sha256": sha256_file(path), **origin}
         install(path, record, port, a.no_restart)
     if a.save:
         save_image(ref)

@@ -5,7 +5,8 @@ name: wisp
 # version tag v1.2.3 as `1.2.3`, `1.2` and `latest`, and on a pull request from this repository as
 # `pr-<number>` (pull requests from forks and Dependabot's only build it). Each pushed platform is
 # then run on a runner of its own architecture: /healthz answers, a WebSocket without the token gets
-# a 401.
+# a 401. The images of main and of the version tags get an attestation (that this workflow built them,
+# for which commit), which deploy/pi/wasm-vm-wisp-update asks for before it installs one.
 
 on:
   push:
@@ -106,6 +107,57 @@ jobs:
           [ "$(oras manifest fetch --descriptor "$IMAGE:${tags%%,*}" | jq -r .digest)" = "$digest" ]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "$IMAGE:$tags: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Signs that this workflow built the image, for main or a version tag: a certificate of GitHub's
+  # identity for this run, in Sigstore's public log. A job of its own, so that a pull request's run
+  # never may (and the updater wouldn't take its image: the certificate names the ref). The attestation
+  # goes to GitHub and, for the updater, next to the image, under the tag sha256-<its digest>.
+  attest:
+    needs: [image, push]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+      packages: write
+    steps:
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.image.outputs.image }}
+          subject-digest: ${{ needs.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  # The way it gets to a Raspberry Pi, on a machine without a GitHub login: deploy/pi/setup.sh verifies
+  # the attestation, installs the binary and starts the service, and the timer's unit does it once
+  # more (without the record of the first time). (The package must be public, as for a Pi: a fork's
+  # first push makes a private one.)
+  pi:
+    needs: [image, push, attest]
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - env:
+          IMAGE: ${{ needs.image.outputs.image }}@${{ needs.push.outputs.digest }}
+        run: |
+          sudo deploy/pi/setup.sh --image "$IMAGE" --no-exit-node --no-auto-update
+          sudo rm /var/lib/wasm-vm-wisp/installed.json
+          trap 'sudo journalctl -u wasm-vm-wisp-update.service --no-pager -o cat' EXIT
+          sudo systemctl start wasm-vm-wisp-update.service
+          cat /var/lib/wasm-vm-wisp/installed.json
+          [ "$(jq -r .index_digest /var/lib/wasm-vm-wisp/installed.json)" = "${IMAGE#*@}" ]
 
   # (Skipped with the push.)
   run:
