@@ -37,6 +37,7 @@
 // entry whose hash isn't the chunk's now (a list of an older image) is skipped, so a stale list
 // costs at most its own download and a missing one nothing.
 
+import { inflate } from './inflate.js';
 import { fetchRetry } from './retry.js';
 
 const SECTOR = 512;
@@ -760,11 +761,7 @@ export class Disk {
       // A network outage waits (retry.js), a 404 fails at once; the hash below isn't tried again.
       raw = await fetchRetry(`${this.base}chunks/${hash}`, { what: `chunk ${i} (${hash})`, onRetry: () => this.counters.retries++ });
     }
-    let bytes = new Uint8Array(raw);
-    if (this.compression === 'deflate-raw') {
-      const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      bytes = new Uint8Array(await new Response(stream).arrayBuffer());
-    }
+    const bytes = this.compression === 'deflate-raw' ? await inflate(raw, this.chunkSize, `chunk ${i} (${hash})`) : new Uint8Array(raw);
     if (bytes.length !== this.chunkSize) throw new Error(`chunk ${i} (${hash}) has ${bytes.length} bytes, not ${this.chunkSize}`);
     if (this.verify) {
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
