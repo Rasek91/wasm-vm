@@ -3,7 +3,8 @@
 // thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting, and what it says
 // (diagnoseWisp, the event log) when the server refuses or is away. The token never in a URL:
 // not on the WebSocket's nor on diagnoseWisp's, and an old link's taken out of the page's. Floods of
-// datagrams either way (web/datagrams.js). Part of `zig build test`:
+// datagrams either way (web/datagrams.js). The page's connections into the guest (web/inbound.js).
+// Part of `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
 import { logEntries } from '../../web/log.js';
@@ -11,6 +12,7 @@ import { AUTHKEY_SESSION, controlUrlOf, keepTailscaleKey, tailscaleKey } from '.
 import { diagnoseWisp, keepWispToken, netOptions, NetHost, shownUrl, splitWispUrl, WISP_SESSION, WispSocket, wispToken } from '../../web/net.js';
 import '../../web/secrets.js';
 import { keepSecrets, settingsOf, settingsUrl } from '../../web/settings.js';
+import { Inbound } from '../../web/inbound.js';
 
 // A Storage for sessionStorage and localStorage.
 class MemoryStorage {
@@ -493,6 +495,165 @@ Object.assign(tests, {
       assert.equal(wisp.datagrams.dropped, dropped);
       assert.ok(wisp.datagrams.waitingIn.bytes <= 64 << 10);
     });
+  },
+});
+
+// The page's connections into the guest (inbound.js) on a stand-in for the engine, which speaks
+// for a guest that `accept`s: what the page sends it, and what it answers.
+function guestEnd() {
+  const sent = [];
+  const inbound = new Inbound((m) => sent.push(m.type === 'net-message' ? new Uint8Array(m.bytes) : m));
+  const packet = (type, id, payload) => {
+    const p = data(id, payload);
+    p[0] = type;
+    return p.buffer;
+  };
+  const u32 = (n) => new Uint8Array(new Uint32Array([n]).buffer);
+  const say = (type, id, payload = []) => assert.deepEqual(inbound.out([packet(type, id, payload)]), []);
+  return { inbound, sent, u32, say, accept: (id) => say(3, id, u32(1 << 20)) };
+}
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+Object.assign(tests, {
+  async 'into the guest: opened, data and the end both ways, the log says who'() {
+    const { inbound, sent, say, accept } = guestEnd();
+    inbound.reset(true);
+    const c = inbound.connect(22, { from: '203.0.113.7:50000' });
+    const { id } = sent[0];
+    assert.deepEqual(sent, [{ type: 'net-connect', id: 0xc0000000, port: 22, window: 32 }]);
+    accept(id);
+    const { readable, writable } = await c.opened;
+    assert.equal(logEntries().at(-1).text, '203.0.113.7:50000 connected to the guest\'s port 22');
+    const writer = writable.getWriter();
+    await writer.write(new TextEncoder().encode('hello'));
+    assert.deepEqual([...sent.at(-1)], [...data(id, new TextEncoder().encode('hello'))]);
+    // The page's end, then what the guest still sends, and its end.
+    await writer.close();
+    assert.deepEqual([...sent.at(-1).subarray(0, 1)], [0xe0]);
+    const reader = readable.getReader();
+    say(2, id, [1, 2]);
+    assert.deepEqual([...(await reader.read()).value], [1, 2]);
+    say(0xe0, id);
+    assert.equal((await reader.read()).done, true);
+    say(4, id, [2]);
+    assert.deepEqual(await c.closed, { reason: 'closed' });
+    assert.equal(inbound.connections.size, 0);
+    // Packets of other streams go on to the server: the client's own, and those it carries itself.
+    const others = [data(5, [1]).buffer, data(0x80000005, [1]).buffer];
+    assert.deepEqual(inbound.out(others), others);
+  },
+
+  async 'into the guest: refused with why, reset, closed by the page, and with the network'() {
+    const { inbound, sent, say, accept } = guestEnd();
+    // No network yet.
+    await assert.rejects(inbound.connect(80).opened, { reason: 'unreachable' });
+    assert.deepEqual(sent, []);
+    inbound.reset(true);
+    for (const [code, reason] of [[0x42, 'unreachable'], [0x43, 'timeout'], [0x44, 'refused'], [0x48, 'blocked'], [0x49, 'busy'], [0x99, 'failed']]) {
+      const c = inbound.connect(80);
+      say(4, sent.at(-1).id, [code]);
+      await assert.rejects(c.opened, { reason });
+      assert.deepEqual(await c.closed, { reason });
+    }
+    assert.match(logEntries().at(-2).text, /^the page to the guest's port 80: too many connections/);
+    const open = async () => {
+      const c = inbound.connect(80);
+      const { id } = sent.at(-1);
+      accept(id);
+      return { c, id, ...(await c.opened) };
+    };
+    // The guest resets it: both streams fail.
+    let o = await open();
+    say(4, o.id, [3]);
+    await assert.rejects(o.readable.getReader().read(), { reason: 'reset' });
+    await assert.rejects(o.writable.getWriter().write(new Uint8Array(1)), { reason: 'reset' });
+    // The page does, in each way it can: a CLOSE for the engine.
+    for (const end of [(p) => p.c.close(), (p) => p.readable.cancel(), (p) => p.writable.abort()]) {
+      o = await open();
+      await end(o);
+      assert.deepEqual([...sent.at(-1)], [...new Uint8Array([4, ...new Uint8Array(new Uint32Array([o.id]).buffer), 3])]);
+      assert.deepEqual(await o.c.closed, { reason: 'reset' });
+    }
+    // The network goes away, also under a write that waits.
+    o = await open();
+    const write = o.writable.getWriter().write(new Uint8Array(2 << 20));
+    inbound.reset(false);
+    assert.deepEqual(await o.c.closed, { reason: 'reset' });
+    await write.catch(() => {});
+    assert.equal(inbound.connections.size, 0);
+    for (const port of [0, 65536, 1.5, '22']) assert.throws(() => inbound.connect(port), RangeError);
+  },
+
+  async 'into the guest: a slow guest holds the writer, a slow reader the guest'() {
+    const { inbound, sent, u32, say, accept } = guestEnd();
+    inbound.reset(true);
+    const c = inbound.connect(80);
+    const { id } = sent[0];
+    accept(id);
+    const { readable, writable } = await c.opened;
+    let done = false;
+    writable.getWriter().write(new Uint8Array(3 << 20)).then(() => (done = true));
+    const down = () => sent.slice(1).filter((p) => p[0] === 2).reduce((n, p) => n + p.length - 5, 0);
+    await settled();
+    assert.equal(down(), 1 << 20);
+    say(0xe3, id, u32(100_000));
+    await settled();
+    assert.equal(down(), (1 << 20) + 100_000);
+    assert.ok(!done);
+    say(0xe3, id, u32(2 << 20));
+    await settled();
+    assert.equal(down(), 3 << 20);
+    assert.ok(done);
+    // The engine's packets: a new window once it used up the last and the reader is close behind.
+    const grants = () => sent.slice(1).filter((p) => p[0] === 3).length;
+    for (let i = 0; i < 31; i++) say(2, id, new Uint8Array(64 << 10));
+    await settled();
+    assert.equal(grants(), 0);
+    say(2, id, [1]);
+    await settled();
+    assert.equal(grants(), 0); // 2 MB wait for the reader
+    const reader = readable.getReader();
+    for (let i = 0; i < 25; i++) await reader.read();
+    await settled();
+    assert.equal(grants(), 1);
+    // A reader that keeps up: a grant every 32 packets.
+    for (let i = 0; i < 64 + 7; i++) {
+      say(2, id, [i]);
+      await reader.read();
+    }
+    await settled();
+    assert.equal(grants(), 3);
+  },
+
+  'into the guest: NetHost passes them on, again after a full outbox, and counts none of it as the other end\'s'() {
+    const calls = [];
+    const results = ['held', 'accepted', 'accepted', 'failed'];
+    let inputs = 0;
+    const vm = { attachNet: () => {}, netOpen: () => {}, netInput: () => ++inputs && 'accepted', netOutput: () => [], netPoll: () => {
+      calls.push('poll');
+      return 1;
+    }, netConnect: (...args) => {
+      calls.push(args.join());
+      return results.shift();
+    } };
+    const posted = [];
+    const host = new NetHost(vm, { taken: true, credit: true }, (m) => posted.push(m));
+    host.handle({ type: 'net-open' });
+    calls.length = 0;
+    host.handle({ type: 'net-connect', id: 0xc0000001, port: 22, window: 32 });
+    assert.deepEqual(calls, ['3221225473,22,32', 'poll', '3221225473,22,32', 'poll']);
+    host.handle({ type: 'net-connect', id: 0xc0000002, port: 22, window: 32 });
+    posted.length = 0;
+    for (let i = 0; i < 64; i++) host.handle({ type: 'net-message', bytes: data(0xc0000001, [1]).buffer, own: true });
+    assert.ok(posted.every((m) => m.type === 'net-send'));
+    // The other end's packets on the page's connections are nothing; on one it carries itself they count.
+    assert.equal(inputs, 64);
+    host.handle({ type: 'net-message', bytes: data(0xc0000001, [1]).buffer });
+    assert.equal(inputs, 64);
+    host.handle({ type: 'net-message', bytes: data(0x80000001, [1]).buffer });
+    assert.equal(inputs, 65);
+    host.handle({ type: 'net-connect', id: 1, port: 22, window: 32 });
+    assert.ok(posted.some((m) => m.type === 'net-failed'));
   },
 });
 

@@ -38,6 +38,9 @@ const DATA = 0x02;
 const CLOSE = 0x04;
 // wasm-vm's downlink half-close: the remote's FIN, after its last DATA.
 const SHUTDOWN = 0xe0;
+// Streams into the guest have ids from here on, the page's own from there (inbound.js).
+const INBOUND = 0x80000000;
+const PAGE_INBOUND = 0xc0000000;
 const MIN_RETRY_MS = 1000;
 const MAX_RETRY_MS = 30_000;
 // How long the check of why the WebSocket failed may take.
@@ -328,6 +331,9 @@ export class WispSocket {
   }
 }
 
+// The stream a packet is for (0 if it has none).
+const streamOf = (bytes) => (bytes.length >= 5 ? new DataView(bytes.buffer, bytes.byteOffset, 5).getUint32(1, true) : 0);
+
 // How many messages, or bytes, between two 'net-taken' (NetHost): well below what the page's end
 // lets datagrams be ahead (datagrams.js; src/tailnet, MaxDatagramsAhead), or it would wait for one
 // for good.
@@ -351,10 +357,11 @@ export class NetHost {
   }
 
   took(id, bytes) {
-    if (this.credit && bytes[0] === DATA) this.credit.set(id, (this.credit.get(id) ?? 0) + bytes.length - 5);
+    // (Those into the guest have their own flow control: the engine's CREDIT.)
+    if (this.credit && bytes[0] === DATA && id < INBOUND) this.credit.set(id, (this.credit.get(id) ?? 0) + bytes.length - 5);
   }
 
-  // A message from the main thread ('net-open', 'net-message', 'net-close').
+  // A message from the main thread ('net-open', 'net-message', 'net-close', 'net-connect').
   handle(data) {
     switch (data.type) {
       case 'net-open':
@@ -367,10 +374,22 @@ export class NetHost {
         this.vm.netClose();
         break;
       case 'net-message':
-        this.input(new Uint8Array(data.bytes));
-        // (`own`: the page's own CLOSE for a stream that the other end never saw.)
+        // (`own`: from the page itself (a CLOSE for a stream that the other end never saw, its
+        // connections into the guest, in which the other end has no say), so not counted for that.)
+        if (data.own || streamOf(new Uint8Array(data.bytes)) < PAGE_INBOUND) this.input(new Uint8Array(data.bytes));
         if (this.taken && !data.own) this.count(data.bytes.byteLength);
         break;
+      case 'net-connect': {
+        // A connection into the guest (inbound.js). With a full outbox, once that is sent.
+        const connect = () => this.vm.netConnect(data.id, data.port, data.window);
+        let r = connect();
+        if (r === 'held') {
+          this.poll();
+          r = connect();
+        }
+        if (r !== 'accepted') this.post({ type: 'net-failed' });
+        break;
+      }
     }
     this.poll();
   }
@@ -386,7 +405,7 @@ export class NetHost {
   }
 
   input(bytes) {
-    const id = bytes.length >= 5 ? new DataView(bytes.buffer, bytes.byteOffset, 5).getUint32(1, true) : 0;
+    const id = streamOf(bytes);
     const queued = this.held.get(id);
     // Behind a held packet of its stream: DATA, SHUTDOWN and CLOSE wait their turn (CONTINUE
     // needn't).

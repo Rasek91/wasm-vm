@@ -645,7 +645,18 @@ like QEMU's `-netdev user`. A DHCP server gives the guest 10.0.2.15/24, the gate
 the DNS server 10.0.2.3; the gateway answers ARP and ping. Each TCP connection and UDP flow of the
 guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go to `&dns=<ip[:port]>`
 (default 1.1.1.1:53) through the server. The page reconnects when the WebSocket closes (the guest's connections are reset);
-the status line and the console say how it's going. No inbound connections.
+the status line and the console say how it's going.
+
+Connections into the guest: the engine opens TCP connections to 10.0.2.15 for the page
+(web/inbound.js), so far only for scripts on the page:
+`const { readable, writable } = await vmConnect(22).opened` in the browser's console is the guest's
+port 22 as two streams. Nothing outside reaches the guest, and a Wisp server can't open one by
+itself. The guest sees all of them coming from the gateway, 10.0.2.2, and a port of 49152-65535, in
+every network mode: it always has a way to answer that address (no default route needed), which it
+hasn't for every real one (127.0.0.1, or a network of its own containers). Who really connects is in
+the page's event log. So rules in the guest that go by the source address see 10.0.2.2 only, and a
+service must listen on 10.0.2.15 or on all addresses, not just on 127.0.0.1. At most 32 at once; a
+resumed snapshot's are reset, like all of the guest's connections.
 
 What went wrong is on the page: the bar has the network's state in a word or two (green while
 connected, red on an error; a tap shows the whole message on the status line), a new error shows
@@ -817,7 +828,7 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
   the Host header's (or the TLS name's) with the port the guest connected to.
 - Any other TCP port is refused at once (the guest's connect gets "connection refused"), and so is
   UDP to any other port (an ICMP port unreachable, so e.g. `dig` says "connection refused" instead
-  of waiting). No ICMP beyond the gateway, no inbound connections, IPv4 only (no router
+  of waiting). No ICMP beyond the gateway, nothing from outside into the guest, IPv4 only (no router
   advertisements: the guest has just its link-local IPv6 address, and the names no AAAA records).
 - HTTPS: the TLS connection ends in the page, in `fetchnet.wasm` (Zig and std.crypto, no
   third-party code). TLS 1.3 when the client offers it: TLS_CHACHA20_POLY1305_SHA256 or
@@ -1084,7 +1095,7 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
   the page (`&dns=` changes that): MagicDNS names (`<machine>.<tailnet>.ts.net`), and the rest as
   the tailnet's DNS settings say, through the exit node's resolver when there is one. IPv6: the
   guest gets it (as with a Wisp server, above) if the exit node has it; `&ipv6=0` keeps it IPv4
-  only. No traceroute (ICMP errors), and no connections into the guest.
+  only. No traceroute (ICMP errors), and nothing in the tailnet reaches the guest.
 - The tailnet's access rules apply to the node as to any (with a tagged key, its tag's).
 - `tailnet.wasm` (about 6.5 MB to download) loads only for `#net=tailscale`; `&tsverbose=1` puts
   Tailscale's own logs on the console. Tailscale's log upload is left out of it.

@@ -1511,6 +1511,16 @@ export fn vm_net_input(len: u32) u32 {
     return @intFromEnum(h.stack.wispInput(h.input[0..@min(len, h.input.len)]));
 }
 
+/// Opens a TCP connection into the guest, to its port `port`, for the stream `id` the host picked
+/// (its top bit set, not in use): the host's packets for it go through `vm_net_input`, the engine's
+/// come with the outbox (wisp/client.zig says which). `window`: how many DATA packets the engine
+/// may send on it at first. 0 taken, 1 the outbox is full (try again after a `vm_net_poll` and
+/// `vm_net_output_done`), 2 a bad id or port.
+export fn vm_net_connect(id: u32, port: u32, window: u32) u32 {
+    const h = instance.net orelse return @intFromEnum(nat.Feed.accepted);
+    return @intFromEnum(h.stack.connectGuest(id, std.math.cast(u16, port) orelse 0, window));
+}
+
 /// How many bytes of DATA the stream `id` takes now (a held packet is worth offering again only
 /// once its connection has room for it); the most there is for anything but a TCP stream.
 export fn vm_net_room(id: u32) u32 {
@@ -1544,7 +1554,8 @@ export fn vm_net_output_done() void {
 /// 9 frames dropped, 10 TCP connections opened, 11 UDP flows opened, 12 bytes to the remotes,
 /// 13 bytes from them, 14 messages held, 15 ICMP echo flows, 16 ICMP flows opened, 17 the Wisp
 /// extensions of wasm-vm's in use (1 half-close, 2 ICMP to IPv4, 4 ICMP to IPv6, 8 downlink
-/// half-close, 16 ICMP errors, 32 downlink flow control, 64 TCP ICMP errors).
+/// half-close, 16 ICMP errors, 32 downlink flow control, 64 TCP ICMP errors), 18 connections into
+/// the guest that it took.
 export fn vm_net_stat(index: u32) u64 {
     const h = instance.net orelse return 0;
     const s = &h.stack;
@@ -1570,6 +1581,7 @@ export fn vm_net_stat(index: u32) u64 {
         17 => @as(u64, @intFromBool(s.client.half_close)) | @as(u64, s.client.icmp) << 1 |
             @as(u64, @intFromBool(s.client.downlink_half_close)) << 3 | @as(u64, @intFromBool(s.client.icmp_errors)) << 4 |
             @as(u64, @intFromBool(s.client.credit)) << 5 | @as(u64, @intFromBool(s.client.tcp_icmp_errors)) << 6,
+        18 => st.tcp_inbound,
         else => 0,
     };
 }

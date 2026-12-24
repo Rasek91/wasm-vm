@@ -1,10 +1,11 @@
-//! TCP termination (RFC 9293): the gateway's end of each connection the guest opens. The bytes
+//! TCP termination (RFC 9293): the gateway's end of each of the guest's connections. The bytes
 //! the guest sends collect in the connection's `up` ring until they go out on its Wisp stream;
 //! the bytes of the stream wait in its `down` ring until the guest has acknowledged them.
 //!
-//! The guest is always the active opener. Its SYN starts the connection in `connecting` while
-//! the stream opens; once the server confirmed it (`connected`), the SYN-ACK goes out
-//! (`syn_received`), and the guest's ACK of it makes the connection `established`.
+//! A connection the guest opens starts with its SYN, in `connecting` while the stream opens;
+//! once the server confirmed it (`connected`), the SYN-ACK goes out (`syn_received`), and the
+//! guest's ACK of it makes the connection `established`. One into the guest (`connect`) starts with
+//! our SYN (`syn_sent`), which the guest's SYN-ACK makes `established` and its RST refuses.
 //!
 //! What goes to the guest is pulled (`output`): one segment per call, whenever the guest's
 //! virtio-net has a receive buffer for it. Data is sent up to the guest's window, in segments of
@@ -38,17 +39,18 @@ pub const psh: u8 = 0x08;
 pub const ack: u8 = 0x10;
 
 pub const header_len = 20;
-/// The header with the SYN-ACK's options (MSS, NOP, window scale).
+/// The header with a SYN's or SYN-ACK's options (MSS, NOP, window scale).
 pub const syn_header_len = 28;
 /// The largest payload sent to the guest (an MTU of 1500).
 pub const max_mss = 1460;
-/// The window scale advertised to a guest that offers scaling.
+/// The window scale advertised to a guest that offers scaling (and offered with our SYN).
 pub const our_shift = 2;
 
 pub const base_rto_ms = 1000;
 pub const max_rto_ms = 16_000;
 pub const max_retries = 12;
 /// How long the SYN may wait for the stream to connect (the server gives up after 10 s).
+/// And how long the guest may take to answer ours.
 pub const connect_timeout_ms = 30_000;
 /// After the guest's FIN: how long the remote may stay silent before the stream is closed, if it
 /// had sent nothing yet (a half-closed request waiting for its reply) or had (a finished
@@ -120,7 +122,7 @@ pub const Out = struct {
     flags: u8,
     wnd: u16,
     len: usize = 0,
-    /// The SYN-ACK's options: our MSS and, if the guest offered scaling, our window scale.
+    /// A SYN's options: our MSS and our window scale (a SYN-ACK's: if the guest offered scaling).
     syn_options: ?struct { mss: u16, wscale: ?u8 } = null,
 
     pub fn headerLen(o: Out) usize {
@@ -164,6 +166,8 @@ pub const State = enum(u8) {
     free,
     /// The guest's SYN arrived; the stream is connecting.
     connecting,
+    /// Our SYN is out, the guest hasn't answered it yet.
+    syn_sent,
     /// The SYN-ACK is out, the guest hasn't acknowledged it yet.
     syn_received,
     established,
@@ -173,7 +177,7 @@ pub const State = enum(u8) {
 
 pub const Input = enum {
     ok,
-    /// The guest reset the connection: close the stream.
+    /// The guest reset the connection, or refused ours: close the stream.
     reset,
 };
 
@@ -200,7 +204,7 @@ pub const Conn = struct {
     wl1: u32 = 0,
     wl2: u32 = 0,
     mss: u16 = 536,
-    /// The MSS the SYN-ACK offers.
+    /// The MSS our SYN or SYN-ACK offers.
     max_seg: u16 = max_mss,
     snd_shift: u5 = 0,
     rcv_shift: u5 = 0,
@@ -211,6 +215,9 @@ pub const Conn = struct {
     need_ack: bool = false,
     syn_due: bool = false,
     rst_due: bool = false,
+    /// What the guest acknowledged that isn't our SYN: it takes the port pair for an older
+    /// connection, which an RST from there ends.
+    stale_ack: ?u32 = null,
     probe_due: bool = false,
     dupacks: u8 = 0,
     retries: u8 = 0,
@@ -258,6 +265,21 @@ pub const Conn = struct {
         c.wl2 = iss;
     }
 
+    /// Starts a connection into the guest: our SYN goes out next. `iss` and `max_seg` as for `open`.
+    pub fn connect(c: *Conn, now: i64, iss: u32, max_seg: u16) void {
+        const up = c.up.buf;
+        const down = c.down.buf;
+        c.* = init(up, down);
+        c.state = .syn_sent;
+        c.syn_due = true;
+        c.since = now;
+        c.iss = iss;
+        c.snd_una = iss;
+        c.snd_nxt = iss;
+        c.snd_max = iss;
+        c.max_seg = max_seg;
+    }
+
     /// The stream is connected: answer the SYN.
     pub fn connected(c: *Conn, now: i64) void {
         if (c.state != .connecting) return;
@@ -275,7 +297,10 @@ pub const Conn = struct {
 
     /// The sequence number of the first byte in `down`.
     fn base(c: *const Conn) u32 {
-        return if (c.state == .syn_received or c.state == .connecting) c.iss +% 1 else c.snd_una;
+        return switch (c.state) {
+            .connecting, .syn_sent, .syn_received => c.iss +% 1,
+            else => c.snd_una,
+        };
     }
 
     /// Takes bytes from the remote if they all fit into `down`.
@@ -322,6 +347,7 @@ pub const Conn = struct {
                 }
                 return .ok;
             },
+            .syn_sent => return c.answered(s),
             .syn_received, .established => {},
         }
         if (s.flags & rst != 0) {
@@ -351,6 +377,39 @@ pub const Conn = struct {
             c.acknowledge(now, s);
         }
         c.receive(now, s);
+        return .ok;
+    }
+
+    /// The guest's answer to our SYN (RFC 9293 3.10.7.3; its own SYN on the same ports is no
+    /// answer: ignored).
+    fn answered(c: *Conn, s: Segment) Input {
+        if (s.flags & ack == 0) return .ok;
+        if (s.ack != c.iss +% 1 or c.snd_max == c.iss) {
+            if (s.flags & rst == 0) c.stale_ack = s.ack;
+            return .ok;
+        }
+        if (s.flags & rst != 0) {
+            c.state = .closed;
+            return .reset;
+        }
+        if (s.flags & syn == 0) return .ok;
+        c.state = .established;
+        c.rcv_nxt = s.seq +% 1;
+        c.snd_una = s.ack;
+        c.snd_nxt = s.ack;
+        c.mss = @min(s.mss orelse 536, c.max_seg);
+        if (s.wscale) |w| {
+            c.snd_shift = @intCast(@min(w, 14));
+            c.rcv_shift = our_shift;
+        }
+        c.snd_wnd = s.wnd;
+        c.wl1 = s.seq;
+        c.wl2 = s.ack;
+        c.syn_due = false;
+        c.need_ack = true;
+        c.retries = 0;
+        c.rto = base_rto_ms;
+        c.timer_at = never;
         return .ok;
     }
 
@@ -433,7 +492,8 @@ pub const Conn = struct {
     pub fn tick(c: *Conn, now: i64) void {
         switch (c.state) {
             .free, .closed => return,
-            .connecting => if (now - c.since > connect_timeout_ms) c.abort(),
+            .connecting => if (now - c.since > connect_timeout_ms) return c.abort(),
+            .syn_sent => if (now - c.since > connect_timeout_ms) return c.abort(),
             .syn_received, .established => {},
         }
         if (c.remote_fin and c.fin_acked and !c.guest_fin and now - @max(c.last_down, c.last_up) > fin_wait_ms) return c.abort();
@@ -454,7 +514,7 @@ pub const Conn = struct {
         c.retries += 1;
         if (c.retries > max_retries) return c.abort();
         c.timer_at = now + c.rto;
-        if (c.state == .syn_received) c.syn_due = true else c.snd_nxt = c.snd_una;
+        if (c.state == .established) c.snd_nxt = c.snd_una else c.syn_due = true;
     }
 
     /// Bytes in `down` not sent yet.
@@ -482,6 +542,27 @@ pub const Conn = struct {
         }
         switch (c.state) {
             .free, .closed, .connecting => return null,
+            .syn_sent => {
+                if (c.stale_ack) |seq| {
+                    // (Then our SYN again, without waiting for its timeout.)
+                    c.stale_ack = null;
+                    c.syn_due = true;
+                    return .{ .seq = seq, .ack = 0, .flags = rst, .wnd = 0 };
+                }
+                if (!c.syn_due) return null;
+                c.syn_due = false;
+                c.snd_nxt = c.iss +% 1;
+                c.snd_max = c.snd_nxt;
+                if (c.timer_at == never) c.timer_at = now + c.rto;
+                c.adv_wnd = @min(@as(u32, @intCast(c.up.free())), 0xffff);
+                return .{
+                    .seq = c.iss,
+                    .ack = 0,
+                    .flags = syn,
+                    .wnd = @intCast(c.adv_wnd),
+                    .syn_options = .{ .mss = c.max_seg, .wscale = our_shift },
+                };
+            },
             .syn_received => {
                 if (!c.syn_due) return null;
                 c.syn_due = false;
@@ -569,7 +650,7 @@ pub const Conn = struct {
         return switch (c.state) {
             .free => false,
             .closed => !c.rst_due,
-            .connecting, .syn_received => false,
+            .connecting, .syn_sent, .syn_received => false,
             .established => c.guest_fin and c.fin_acked and !c.need_ack,
         };
     }
@@ -906,6 +987,102 @@ test "retransmissions give up; a zero window is probed" {
     try testing.expectEqual(max_retries, resent);
     try testing.expect(now > 60_000);
     try testing.expectEqual(rst | ack, c.output(now, &buf).?.flags);
+}
+
+test "into the guest: our SYN, its answer, and data that waited for it" {
+    var t: TestConn = .{};
+    var p: Peer = .{ .seq = 900 };
+    defer p.received.deinit(testing.allocator);
+    t.c = .init(&t.up, &t.down);
+    const c = &t.c;
+    var buf: [2048]u8 = undefined;
+    c.connect(0, 5000, max_mss);
+    // What the other side sends already waits.
+    try testing.expect(c.remoteData(0, "hello"));
+    const s1 = c.output(0, &buf).?;
+    try testing.expectEqual(syn, s1.flags);
+    try testing.expectEqual(5000, s1.seq);
+    try testing.expectEqual(0, s1.ack);
+    try testing.expectEqual(4096, s1.wnd);
+    try testing.expectEqual(max_mss, s1.syn_options.?.mss);
+    try testing.expectEqual(our_shift, s1.syn_options.?.wscale.?);
+    try testing.expectEqual(null, c.output(0, &buf));
+    // No answer: again after the timeout, which doubles.
+    c.tick(base_rto_ms - 1);
+    try testing.expectEqual(null, c.output(base_rto_ms - 1, &buf));
+    c.tick(base_rto_ms);
+    try testing.expectEqual(syn, c.output(base_rto_ms, &buf).?.flags);
+    c.tick(3 * base_rto_ms - 1);
+    try testing.expectEqual(null, c.output(3 * base_rto_ms - 1, &buf));
+    c.tick(3 * base_rto_ms);
+    try testing.expectEqual(5000, c.output(3 * base_rto_ms, &buf).?.seq);
+    // Segments that are no answer: the guest's own SYN, an ACK without one.
+    try testing.expectEqual(.ok, c.input(3100, .{ .seq = 7, .ack = 0, .flags = syn, .wnd = 10 }));
+    try testing.expectEqual(.ok, c.input(3100, .{ .seq = 7, .ack = 5001, .flags = ack, .wnd = 10 }));
+    try testing.expectEqual(.syn_sent, c.state);
+    // The SYN-ACK: its MSS and window scale count, its own window isn't scaled.
+    const sa: Segment = .{ .seq = p.seq, .ack = 5001, .flags = syn | ack, .wnd = 8, .mss = 1000, .wscale = 7 };
+    try testing.expectEqual(.ok, c.input(3200, sa));
+    try testing.expectEqual(.established, c.state);
+    try testing.expectEqual(8, c.snd_wnd);
+    try testing.expectEqual(1000, c.mss);
+    const d = c.output(3200, &buf).?;
+    try testing.expectEqualStrings("hello", buf[0..d.len]);
+    try testing.expectEqual(5001, d.seq);
+    try testing.expectEqual(901, d.ack);
+    // The guest didn't get that ACK and repeats the SYN-ACK: an ACK again.
+    try testing.expectEqual(.ok, c.input(3300, sa));
+    const again = c.output(3300, &buf).?;
+    try testing.expectEqual(ack, again.flags);
+    try testing.expectEqual(901, again.ack);
+    // Data from the guest, and its window with the scale.
+    try testing.expectEqual(.ok, c.input(3400, .{ .seq = 901, .ack = 5006, .flags = ack, .wnd = 3, .data = "hi" }));
+    try testing.expectEqual(3 << 7, c.snd_wnd);
+    try testing.expectEqual(2, c.up.len);
+    try testing.expectEqual(0, c.down.len);
+}
+
+test "into the guest: refused, no answer, an older connection on the same ports" {
+    var t: TestConn = .{};
+    t.c = .init(&t.up, &t.down);
+    const c = &t.c;
+    var buf: [2048]u8 = undefined;
+    // An RST that isn't for our SYN doesn't count; the one that is refuses, without a word back.
+    c.connect(0, 5000, max_mss);
+    try testing.expectEqual(.ok, c.input(0, .{ .seq = 0, .ack = 5001, .flags = rst | ack, .wnd = 0 })); // not sent yet
+    _ = c.output(0, &buf).?;
+    try testing.expectEqual(.ok, c.input(1, .{ .seq = 0, .ack = 4000, .flags = rst | ack, .wnd = 0 }));
+    try testing.expectEqual(.ok, c.input(1, .{ .seq = 0, .ack = 0, .flags = rst, .wnd = 0 }));
+    try testing.expectEqual(null, c.output(1, &buf));
+    try testing.expectEqual(.reset, c.input(1, .{ .seq = 0, .ack = 5001, .flags = rst | ack, .wnd = 0 }));
+    try testing.expect(c.finished());
+    try testing.expectEqual(null, c.output(1, &buf));
+    // No answer at all.
+    c.connect(0, 6000, max_mss);
+    var now: i64 = 0;
+    var syns: usize = 0;
+    while (c.state == .syn_sent) : (now += 500) {
+        c.tick(now);
+        if (c.output(now, &buf)) |o| {
+            if (o.flags == syn) syns += 1;
+        }
+    }
+    try testing.expectEqual(5, syns); // at 0, 1, 3, 7 and 15 s
+    try testing.expect(now > connect_timeout_ms and now < connect_timeout_ms + 2000);
+    // The guest still has the ports for an older connection: it answers with an ACK of that. An
+    // RST from there ends it, and our SYN goes out again.
+    c.connect(now, 7000, max_mss);
+    _ = c.output(now, &buf).?;
+    try testing.expectEqual(.ok, c.input(now, .{ .seq = 50, .ack = 1234, .flags = ack, .wnd = 9 }));
+    const r = c.output(now, &buf).?;
+    try testing.expectEqual(rst, r.flags);
+    try testing.expectEqual(1234, r.seq);
+    try testing.expectEqual(7000, c.output(now, &buf).?.seq);
+    try testing.expectEqual(.ok, c.input(now, .{ .seq = 90, .ack = 7001, .flags = syn | ack, .wnd = 9 }));
+    try testing.expectEqual(.established, c.state);
+    // Neither side scales its window then, and the guest's segments are the smallest.
+    try testing.expectEqual(536, c.mss);
+    try testing.expectEqual(0, c.rcv_shift);
 }
 
 test parse {

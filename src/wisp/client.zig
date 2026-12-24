@@ -16,12 +16,32 @@
 //! replaces the stream's allowance. UDP and ICMP streams have no flow control. A CLOSE from the
 //! server frees the slot; one from the client too (the server sends nothing back).
 //!
+//! Streams the other way, for connections into the guest (`accept`): their ids have the top bit
+//! set (`inbound_bit`), which the client's own never have, and whoever opens one picks it. No
+//! packet opens one, so a server can't: the page does, for what it lets in (web/inbound.js), and
+//! the stream's packets may then come from the page or the server. From there the sides are as
+//! for the client's own streams, with both half-closes and the downlink flow control whether the
+//! server has the extensions or not:
+//! - The client says CONTINUE once the guest took the connection (its number, the downlink window
+//!   `inbound_window`: how many bytes of DATA the opener may be ahead of the guest; it needn't wait
+//!   for the CONTINUE with them), or CLOSE with why it didn't: refused, no answer in time, the
+//!   guest's firewall (blocked), no room for more (throttled).
+//! - DATA both ways, the opener's as far as the client's CREDITs allow, the client's as far as the
+//!   opener's CONTINUEs do; SHUTDOWN after the last of it.
+//! - CLOSE from the client once both sides are done (voluntary) or the guest reset the connection
+//!   (network error); from the opener whenever it wants, with the reason voluntary the guest still
+//!   gets what came before it.
+//!
 //! The outbox holds records of a little-endian u32 length and that many bytes of one packet.
 
 const std = @import("std");
 pub const frame = @import("frame.zig");
 
 pub const max_streams = 256;
+/// Streams into the guest at once: half of what its network stack has connections for.
+pub const max_inbound = 32;
+pub const inbound_bit = 0x8000_0000;
+pub const inbound_window = 1 << 20;
 /// The largest DATA payload the client sends: every packet counts once against the window,
 /// whatever its size, and the server caps messages at 1 MiB.
 pub const max_data = 64 << 10;
@@ -103,6 +123,7 @@ pub const Client = struct {
     next_id: u32 = 1,
     live: u32 = 0,
     streams: [max_streams]Stream = @splat(.{}),
+    inbound: [max_inbound]Stream = @splat(.{}),
     out: []u8,
     out_len: usize = 0,
 
@@ -145,8 +166,44 @@ pub const Client = struct {
     /// The open stream with this id.
     pub fn find(c: *Client, id: u32) ?*Stream {
         if (id == 0) return null;
+        if (isInbound(id)) {
+            return for (&c.inbound) |*s| {
+                if (s.id == id) break s;
+            } else null;
+        }
         const s = &c.streams[id % max_streams];
         return if (s.id == id) s else null;
+    }
+
+    pub fn isInbound(id: u32) bool {
+        return id & inbound_bit != 0;
+    }
+
+    /// Takes a stream into the guest that the other side opened with the free id `id` and a window
+    /// of `window` packets; false if there are too many.
+    pub fn accept(c: *Client, id: u32, window: u32, user: u32) bool {
+        std.debug.assert(isInbound(id) and c.find(id) == null);
+        const s = for (&c.inbound) |*s| {
+            if (s.id == 0) break s;
+        } else return false;
+        s.* = .{ .id = id, .kind = .tcp, .window = .init(window), .connected = true, .user = user };
+        return true;
+    }
+
+    /// Says that the guest took the connection of the stream `id`. False if the outbox has no room
+    /// for it.
+    pub fn accepted(c: *Client, id: u32) bool {
+        if (!c.room(frame.header_len + 4)) return false;
+        c.put(.{ .stream_id = id, .payload = .{ .@"continue" = inbound_window } });
+        return true;
+    }
+
+    /// Says why there is no stream `id` into the guest (one `accept` didn't take). False if the
+    /// outbox has no room for it.
+    pub fn refuse(c: *Client, id: u32, reason: frame.CloseReason) bool {
+        if (!c.room(frame.header_len + 1)) return false;
+        c.put(.{ .stream_id = id, .payload = .{ .close = reason } });
+        return true;
     }
 
     /// Opens a stream to `host`:`port` (an IP literal or a name) and returns its id; null if the
@@ -169,8 +226,8 @@ pub const Client = struct {
         const packet_len = frame.header_len + 3 + host.len + @intFromBool(hop_limit != 0);
         if (!c.room(packet_len)) return null;
         var id = c.next_id;
-        while (id == 0 or c.streams[id % max_streams].id != 0) id +%= 1;
-        c.next_id = id +% 1;
+        while (id == 0 or c.streams[id % max_streams].id != 0) id = (id + 1) & ~@as(u32, inbound_bit);
+        c.next_id = (id + 1) & ~@as(u32, inbound_bit);
         c.streams[id % max_streams] = .{
             .id = id,
             .kind = kind,
@@ -210,7 +267,7 @@ pub const Client = struct {
     /// server passes the end on to the destination and the stream stays open for what comes
     /// back. False if the outbox has no room for it.
     pub fn shutdown(c: *Client, id: u32) bool {
-        std.debug.assert(c.half_close);
+        std.debug.assert(c.half_close or isInbound(id));
         if (c.find(id) == null) return true;
         if (!c.room(frame.header_len)) return false;
         c.put(.{ .stream_id = id, .payload = .shutdown });
@@ -230,7 +287,7 @@ pub const Client = struct {
     /// Tells the server the TCP stream may send `n` more bytes (the downlink flow control
     /// extension). False if the outbox has no room for it.
     pub fn grant(c: *Client, id: u32, n: u32) bool {
-        std.debug.assert(c.credit);
+        std.debug.assert(c.credit or isInbound(id));
         if (c.find(id) == null) return true;
         if (!c.room(frame.header_len + 4)) return false;
         c.put(.{ .stream_id = id, .payload = .{ .credit = n } });
@@ -242,10 +299,14 @@ pub const Client = struct {
     pub fn close(c: *Client, id: u32, reason: frame.CloseReason) bool {
         const s = c.find(id) orelse return true;
         if (!c.room(frame.header_len + 1)) return false;
-        s.* = .{};
-        c.live -= 1;
+        c.free(s);
         c.put(.{ .stream_id = id, .payload = .{ .close = reason } });
         return true;
+    }
+
+    fn free(c: *Client, s: *Stream) void {
+        if (!isInbound(s.id)) c.live -= 1;
+        s.* = .{};
     }
 
     /// Handles one message from the server.
@@ -280,12 +341,11 @@ pub const Client = struct {
                 if (p.stream_id == 0) return error.Protocol;
                 const s = c.find(p.stream_id) orelse return .none;
                 const user = s.user;
-                s.* = .{};
-                c.live -= 1;
+                c.free(s);
                 return .{ .closed = .{ .user = user, .reason = reason } };
             },
             .shutdown => {
-                if (!c.downlink_half_close) return .none;
+                if (!c.downlink_half_close and !isInbound(p.stream_id)) return .none;
                 const s = c.find(p.stream_id) orelse return .none;
                 if (s.kind != .tcp) return .none;
                 return .{ .shutdown = s.user };
@@ -737,4 +797,42 @@ test "stream ids skip slots in use, and the outbox fills up" {
     c.reset();
     try testing.expectEqual(null, c.find(a));
     try testing.expect(c.next_id > b);
+}
+
+test "streams into the guest: their own ids and table, no server opens one, extensions or not" {
+    var out: [1 << 16]u8 = undefined;
+    var c: Client = .init(&out);
+    c.open();
+    // A v1 server: no extension at all.
+    var b: [64]u8 = undefined;
+    _ = try c.receive(try (frame.Packet{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }).encode(&b));
+    const id = inbound_bit | 5;
+    // A CONNECT from the server is nothing, and packets for a stream that isn't open are too.
+    const asked: frame.Packet = .{ .stream_id = id, .payload = .{ .connect = .{ .stream_type = .tcp, .port = 22, .hostname = "" } } };
+    try testing.expectEqual(.none, std.meta.activeTag(try c.receive(try asked.encode(&b))));
+    try testing.expectEqual(.none, std.meta.activeTag(try c.receive(try (frame.Packet{ .stream_id = id, .payload = .{ .data = "x" } }).encode(&b))));
+    try testing.expectEqual(null, c.find(id));
+    try testing.expect(c.accept(id, 1, 7));
+    try testing.expect(c.accepted(id));
+    try testing.expect(c.send(id, &.{"a"}));
+    try testing.expect(!c.send(id, &.{"b"})); // the window's one packet is gone
+    _ = try c.receive(try (frame.Packet{ .stream_id = id, .payload = .{ .@"continue" = 2 } }).encode(&b));
+    try testing.expect(c.send(id, &.{"b"}));
+    try testing.expect(c.grant(id, 100));
+    try testing.expect(c.shutdown(id));
+    try testing.expectEqual(7, (try c.receive(try (frame.Packet{ .stream_id = id, .payload = .shutdown }).encode(&b))).shutdown);
+    try testing.expectEqual(0, c.live);
+    try testing.expect(c.close(id, .voluntary));
+    try testing.expectEqual(null, c.find(id));
+    // As many as there is room for; the client's own streams don't count.
+    for (0..max_inbound) |i| try testing.expect(c.accept(inbound_bit | @as(u32, @intCast(i)), 1, 0));
+    try testing.expect(!c.accept(id + max_inbound, 1, 0));
+    const own = c.connect(.tcp, "h", 1, 0).?;
+    try testing.expect(!Client.isInbound(own));
+    try testing.expectEqual(1, c.live);
+    // The client's ids never get there.
+    c.next_id = inbound_bit - 1;
+    const last = c.connect(.tcp, "h", 1, 0).?;
+    try testing.expect(!Client.isInbound(last));
+    try testing.expect(!Client.isInbound(c.connect(.tcp, "h", 1, 0).?));
 }

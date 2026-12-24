@@ -1537,3 +1537,333 @@ test "downlink flow control extension: the window, CREDIT for what the guest tak
     }
     try testing.expectEqual(nat.down_size, credited);
 }
+
+/// A stream into the guest: the other side of it, and the guest's.
+const In = struct {
+    t: *T,
+    id: u32,
+    /// The gateway's port, and the guest's.
+    from: u16 = 0,
+    port: u16,
+    /// The guest's next sequence number, and the gateway's.
+    seq: u32 = 9000,
+    ack: u32 = 0,
+
+    /// Opens it: the gateway's SYN reaches the guest.
+    fn open(t: *T, n: u32, port: u16) !In {
+        const id = wisp.inbound_bit | n;
+        try testing.expectEqual(.accepted, t.s.connectGuest(id, port, 4));
+        var in: In = .{ .t = t, .id = id, .port = port };
+        try in.syn();
+        return in;
+    }
+
+    fn syn(in: *In) !void {
+        const got = in.t.receive();
+        try testing.expectEqual(1, got.len);
+        const s = got[0].tcpOf();
+        try testing.expectEqual(gateway, got[0].ipOf().src);
+        try testing.expectEqual(guest, got[0].ipOf().dst);
+        try testing.expectEqual(in.port, s.dst_port);
+        try testing.expect(s.src_port >= 49152);
+        try testing.expectEqual(tcp.syn, s.seg.flags);
+        try testing.expectEqual(1460, s.seg.mss.?);
+        in.from = s.src_port;
+        in.ack = s.seg.seq +% 1;
+    }
+
+    fn guestSends(in: *In, flags: u8, data: []const u8) void {
+        in.t.guestTcp(in.port, gateway, in.from, in.seq, in.ack, flags, data);
+        in.seq +%= @intCast(data.len + @intFromBool(flags & (tcp.syn | tcp.fin) != 0));
+    }
+
+    /// The guest takes it, and the opener hears so.
+    fn accept(in: *In) !void {
+        in.guestSends(tcp.syn | tcp.ack, "");
+        const out = try in.t.sent();
+        try testing.expectEqual(1, out.len);
+        try testing.expectEqual(in.id, out[0].stream_id);
+        try testing.expectEqual(1 << 20, out[0].payload.@"continue");
+    }
+
+    fn say(in: *In, payload: frame.Payload) !void {
+        try testing.expectEqual(.accepted, in.t.server(.{ .stream_id = in.id, .payload = payload }));
+    }
+
+    fn expectClosed(in: *In, reason: frame.CloseReason) !void {
+        const out = try in.t.sent();
+        try testing.expectEqual(1, out.len);
+        try testing.expectEqual(in.id, out[0].stream_id);
+        try testing.expectEqual(reason, out[0].payload.close);
+        // (After the RST, if one is due.)
+        _ = in.t.receive();
+        in.t.s.poll(in.t.now);
+        try in.t.expectCounts(0, 0);
+    }
+};
+
+test "into the guest: data both ways, both half-closes, with a server without extensions" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connect(128);
+    var in: In = try .open(t, 1, 22);
+    // Nothing goes to the opener until the guest took it; what it sent already follows the SYN.
+    try testing.expectEqual(0, (try t.sent()).len);
+    try in.say(.{ .data = "early" });
+    try testing.expectEqual(0, t.receive().len);
+    try in.accept();
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("early", got[0].tcpOf().seg.data);
+    try testing.expectEqual(in.seq, got[0].tcpOf().seg.ack);
+    in.ack +%= 5;
+    in.guestSends(tcp.ack, "SSH-2.0");
+    var out = try t.sent();
+    try testing.expectEqual(1, out.len);
+    try testing.expectEqualStrings("SSH-2.0", out[0].payload.data);
+    // The guest's FIN: a SHUTDOWN, and the opener's data still reaches it.
+    in.guestSends(tcp.ack | tcp.fin, "bye");
+    out = try t.sent();
+    try testing.expectEqual(2, out.len);
+    try testing.expectEqualStrings("bye", out[0].payload.data);
+    try testing.expectEqual(frame.PacketType.shutdown, out[1].packetType());
+    _ = t.receive();
+    try in.say(.{ .data = "late" });
+    try in.say(.shutdown);
+    got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("late", got[0].tcpOf().seg.data);
+    try testing.expect(got[0].tcpOf().seg.flags & tcp.fin != 0);
+    try testing.expectEqual(0, (try t.sent()).len);
+    in.ack +%= 5;
+    in.guestSends(tcp.ack, "");
+    try in.expectClosed(.voluntary);
+    try testing.expectEqual(1, t.s.stats.tcp_inbound);
+    try testing.expectEqual(0, t.s.stats.tcp_opened);
+}
+
+test "into the guest: the opener's FIN first; the windows both ways" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connect(128);
+    var in: In = try .open(t, 2, 80);
+    try in.accept();
+    _ = t.receive();
+    // The guest's data goes out as far as the opener's window (4 packets), then as it grows.
+    for (0..6) |_| {
+        in.guestSends(tcp.ack, "x");
+        t.s.poll(t.now);
+    }
+    var out = try t.sent();
+    try testing.expectEqual(4, out.len);
+    try in.say(.{ .@"continue" = 4 });
+    out = try t.sent();
+    try testing.expectEqual(1, out.len);
+    try testing.expectEqualStrings("xx", out[0].payload.data);
+    // The opener's data beyond the guest's buffer is held, and CREDIT says what the guest took.
+    const chunk: [64 << 10]u8 = @splat('d');
+    for (0..4) |_| try in.say(.{ .data = &chunk });
+    try testing.expectEqual(.held, t.server(.{ .stream_id = in.id, .payload = .{ .data = &chunk } }));
+    try testing.expectEqual(0, t.s.roomFor(in.id));
+    _ = t.receive();
+    in.ack +%= 32 << 10;
+    in.guestSends(tcp.ack, "");
+    out = try t.sent();
+    try testing.expectEqual(1, out.len);
+    try testing.expectEqual(32 << 10, out[0].payload.credit);
+    try testing.expectEqual(32 << 10, t.s.roomFor(in.id));
+    // The opener is gone, with data on its way: the guest gets that and the FIN, and what it still
+    // sends an RST.
+    try in.say(.{ .close = .voluntary });
+    while (true) {
+        const got = t.receive();
+        if (got.len == 0) break;
+        for (got) |*g| in.ack +%= @intCast(g.tcpOf().seg.data.len);
+        in.guestSends(tcp.ack, "");
+        if (got[got.len - 1].tcpOf().seg.flags & tcp.fin != 0) break;
+    }
+    in.guestSends(tcp.ack, "more");
+    const got = t.receive();
+    try testing.expect(got[got.len - 1].tcpOf().seg.flags & tcp.rst != 0);
+    try testing.expectEqual(0, (try t.sent()).len);
+    try t.expectCounts(0, 0);
+}
+
+test "into the guest: refused, rejected by its firewall, no answer, reset, no room" {
+    const t = try T.create();
+    defer t.destroy();
+    // No connection to a server: at once.
+    try testing.expectEqual(.accepted, t.s.connectGuest(wisp.inbound_bit, 22, 4));
+    try testing.expectEqual(frame.CloseReason.unreachable_host, (try t.sent())[0].payload.close);
+    try t.connect(128);
+    // Nobody listens.
+    var in: In = try .open(t, 1, 22);
+    in.guestSends(tcp.rst | tcp.ack, "");
+    try in.expectClosed(.connection_refused);
+    // An ICMP error about the SYN: the firewall. (One about another SYN isn't.)
+    for ([_]struct { code: u8, reason: frame.CloseReason }{ .{ .code = 3, .reason = .connection_refused }, .{ .code = 13, .reason = .blocked } }) |c| {
+        in = try .open(t, 2, 23);
+        for ([_]u32{ 1, 0 }) |off| {
+            const at = eth.header_len + ipv4.header_len;
+            const m = t.buf[at..][0 .. 8 + ipv4.header_len + 8];
+            m[0..8].* = .{ 3, c.code, 0, 0, 0, 0, 0, 0 };
+            ipv4.write(m[8..], gateway, guest, ipv4.proto_tcp, 0, 0x4000, tcp.syn_header_len);
+            const quoted = m[8 + ipv4.header_len ..];
+            std.mem.writeInt(u16, quoted[0..2], in.from, .big);
+            std.mem.writeInt(u16, quoted[2..4], 23, .big);
+            std.mem.writeInt(u32, quoted[4..8], in.ack -% 1 +% off, .big);
+            t.s.guestFrame(t.guestIp(gateway, ipv4.proto_icmp, m.len), false);
+            if (off == 1) try testing.expectEqual(0, (try t.sent()).len);
+        }
+        try in.expectClosed(c.reason);
+        try testing.expectEqual(0, t.receive().len);
+    }
+    // No answer: the SYN again, then the end.
+    in = try .open(t, 3, 24);
+    t.now += 1000;
+    try in.syn();
+    t.now += 30_000;
+    try in.expectClosed(.connect_timeout);
+    // The opener gives up first: an RST, if the guest took it meanwhile.
+    in = try .open(t, 4, 25);
+    try in.say(.{ .close = .network_error });
+    try testing.expectEqual(tcp.rst | tcp.ack, t.receive()[0].tcpOf().seg.flags);
+    // The guest resets an open one.
+    in = try .open(t, 5, 26);
+    try in.accept();
+    _ = t.receive();
+    in.guestSends(tcp.rst, "");
+    try in.expectClosed(.network_error);
+    // A bad id, one in use, no port.
+    in = try .open(t, 6, 27);
+    try testing.expectEqual(.failed, t.s.connectGuest(in.id, 28, 4));
+    try testing.expectEqual(.failed, t.s.connectGuest(7, 28, 4));
+    try testing.expectEqual(.failed, t.s.connectGuest(wisp.inbound_bit | 7, 0, 4));
+    // Half of the connections at most.
+    for (1..wisp.max_inbound) |i| _ = try In.open(t, 100 + @as(u32, @intCast(i)), 27);
+    try testing.expectEqual(.accepted, t.s.connectGuest(wisp.inbound_bit | 99, 27, 4));
+    const out = try t.sent();
+    try testing.expectEqual(1, out.len);
+    try testing.expectEqual(frame.CloseReason.throttled, out[0].payload.close);
+    t.guestSyn(40000, remote, 80, 1000);
+    try testing.expectEqual(1, (try t.sent()).len);
+    // The outbox is full: later.
+    while (t.s.client.room(200 << 10)) _ = t.s.client.refuse(0, .unknown);
+    t.s.client.out_len = t.s.client.out.len;
+    try testing.expectEqual(.held, t.s.connectGuest(wisp.inbound_bit | 99, 27, 4));
+}
+
+test "into the guest: the gateway's ports, and one the guest still has for an older connection" {
+    const t = try T.create();
+    defer t.destroy();
+    try t.connect(128);
+    // Connections to one port of the guest have different ports of the gateway.
+    var first: In = try .open(t, 1, 80);
+    const isn = t.s.isn;
+    try first.accept();
+    _ = t.receive();
+    // The same number comes up again: the next free port.
+    t.s.isn = (isn -% 12_345) *% modInverse(1_103_515_245);
+    var second: In = try .open(t, 2, 80);
+    try testing.expectEqual(if (first.from == 0xffff) 49152 else first.from + 1, second.from);
+    try second.accept();
+    _ = t.receive();
+    // To another port of the guest it is free.
+    t.s.isn = (isn -% 12_345) *% modInverse(1_103_515_245);
+    try testing.expectEqual(first.from, (try In.open(t, 3, 81)).from);
+    // A SYN of the guest's from there doesn't touch the connection.
+    t.guestSyn(80, gateway, first.from, 77);
+    _ = t.receive();
+    first.guestSends(tcp.ack, "still here");
+    try testing.expectEqualStrings("still here", (try t.sent())[0].payload.data);
+}
+
+/// 1/a mod 2^32.
+fn modInverse(a: u32) u32 {
+    var x: u32 = a;
+    for (0..5) |_| x *%= 2 -% a *% x;
+    return x;
+}
+
+test "into the guest: a snapshot taken with a connection open" {
+    // The guest goes on with its end of the connection, the gateway of the page that resumes it
+    // starts over (the stack isn't part of a snapshot).
+    const before = try T.create();
+    defer before.destroy();
+    try before.connect(128);
+    var in: In = try .open(before, 1, 22);
+    try in.accept();
+    const t = try T.create();
+    defer t.destroy();
+    in.t = t;
+    // What the guest sends on it gets an RST, before the page is connected and after.
+    in.guestSends(tcp.ack, "x");
+    var got = t.receive();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(tcp.rst, got[0].tcpOf().seg.flags);
+    try testing.expectEqual(in.ack, got[0].tcpOf().seg.seq);
+    try t.connect(128);
+    // The new gateway may pick the same port while the guest still has the old connection there: the
+    // guest answers the SYN with an ACK of that one, which ends it, and takes the next SYN.
+    try testing.expectEqual(.accepted, t.s.connectGuest(in.id, 22, 4));
+    const old_ack = in.ack;
+    try in.syn();
+    t.guestTcp(22, gateway, in.from, in.seq, old_ack +% 1000, tcp.ack, "");
+    got = t.receive();
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(tcp.rst, got[0].tcpOf().seg.flags);
+    try testing.expectEqual(old_ack +% 1000, got[0].tcpOf().seg.seq);
+    try testing.expectEqual(tcp.syn, got[1].tcpOf().seg.flags);
+    in.seq = 50_000;
+    try in.accept();
+}
+
+test "into the guest: random segments and packets keep the stack sane" {
+    const t = try T.create();
+    defer t.destroy();
+    var prng: std.Random.DefaultPrng = .init(0x269);
+    const r = prng.random();
+    try t.connect(16);
+    var data: [600]u8 = @splat('r');
+    var ins: [6]In = undefined;
+    for (&ins, 0..) |*in, i| in.* = .{ .t = t, .id = wisp.inbound_bit | @as(u32, @intCast(i)), .port = 22 };
+    for (0..20_000) |_| {
+        const in = &ins[r.uintLessThan(usize, ins.len)];
+        t.now += r.uintLessThan(u16, 300);
+        switch (r.uintLessThan(u8, 8)) {
+            0, 1 => if (t.s.client.find(in.id) == null) {
+                try testing.expectEqual(.accepted, t.s.connectGuest(in.id, in.port, r.uintLessThan(u32, 5)));
+                for (t.receive()) |*g| {
+                    const s = g.tcpOf();
+                    if (s.seg.flags != tcp.syn) continue;
+                    in.from = s.src_port;
+                    in.ack = s.seg.seq +% 1;
+                }
+                if (r.boolean()) in.guestSends(tcp.syn | tcp.ack, "");
+            },
+            2, 3, 4 => {
+                const flags: u8 = if (r.uintLessThan(u8, 4) == 0) r.int(u8) & 0x1f else tcp.ack;
+                if (r.uintLessThan(u8, 6) == 0) in.ack +%= r.uintLessThan(u32, 2000);
+                in.guestSends(flags, data[0..r.uintLessThan(usize, data.len)]);
+            },
+            5, 6 => _ = t.server(.{ .stream_id = in.id, .payload = switch (r.uintLessThan(u8, 8)) {
+                0 => .shutdown,
+                1 => .{ .close = if (r.boolean()) .voluntary else .network_error },
+                2 => .{ .@"continue" = r.uintLessThan(u32, 8) },
+                3 => .{ .credit = 5 },
+                else => .{ .data = data[0..r.uintLessThan(usize, data.len)] },
+            } }),
+            else => {
+                _ = t.receive();
+                t.s.poll(t.now);
+            },
+        }
+        t.s.client.drained();
+    }
+    // Everything ends: the streams' slots are free again.
+    t.s.wispClosed();
+    _ = t.receive();
+    t.s.poll(t.now);
+    try t.expectCounts(0, 0);
+    for (ins) |in| try testing.expectEqual(null, t.s.client.find(in.id));
+}

@@ -17,7 +17,7 @@ const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cach
   'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links', 'tlbiBroadcasts', 'tlbiWaited',
   'tlbiSkipped', 'rehomed']; // main.zig vm_stat
 const NET_STATS = ['wisp', 'version', 'streams', 'tcp', 'udp', 'framesIn', 'framesOut', 'bytesIn', 'bytesOut', 'dropped',
-  'tcpOpened', 'udpOpened', 'up', 'down', 'held', 'icmp', 'icmpOpened', 'extensions']; // main.zig vm_net_stat
+  'tcpOpened', 'udpOpened', 'up', 'down', 'held', 'icmp', 'icmpOpened', 'extensions', 'tcpInbound']; // main.zig vm_net_stat
 const WISP_STATES = ['none', 'handshake', 'ready'];
 const NET_FEED = ['accepted', 'held', 'failed']; // net/nat.zig Feed
 const SHARE_STATS = ['requests', 'hostOps', 'errors', 'readBytes', 'writtenBytes', 'fids']; // main.zig vm_p9_stat
@@ -208,6 +208,11 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       new Uint8Array(memory.buffer, vm.vm_net_input_buffer() >>> 0, bytes.length).set(bytes);
       return NET_FEED[vm.vm_net_input(bytes.length)] ?? 'failed';
     },
+
+    // Opens a TCP connection to the guest's `port` for the stream `id` (inbound.js), on which the
+    // engine may send `window` packets at first: 'accepted', 'held' (the outbox is full: again after
+    // the next netOutput) or 'failed' (a bad id or port).
+    netConnect: (id, port, window) => NET_FEED[vm.vm_net_connect(id, port, window)] ?? 'failed',
 
     // How many bytes of DATA the stream `id` takes now (the most there is for all but TCP).
     netRoom: (id) => vm.vm_net_room(id) >>> 0,
