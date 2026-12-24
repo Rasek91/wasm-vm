@@ -6,7 +6,9 @@
 //! - non-public IPv4 and IPv6 ranges (`default_denied`): private, loopback, link-local, CGNAT,
 //!   multicast, unspecified, documentation, benchmarking, reserved, ULA, NAT64-local, 6to4 and
 //!   Teredo tunnels;
-//! - port 25 (SMTP, to keep the server from becoming a spam relay).
+//! - port 25 (SMTP, to keep the server from becoming a spam relay);
+//! - with `--deny-local-nets`, the networks the server's machine is on, whatever their addresses
+//!   (localnets.zig).
 //! IPv4-mapped (`::ffff:a.b.c.d`) and NAT64 (`64:ff9b::a.b.c.d`) IPv6 addresses are judged as the
 //! IPv4 address they embed.
 //!
@@ -30,6 +32,7 @@
 
 const std = @import("std");
 const IpAddress = std.Io.net.IpAddress;
+const LocalNets = @import("localnets.zig").LocalNets;
 
 /// An address prefix. IPv4 prefixes keep the address in the first 4 bytes.
 pub const Cidr = struct {
@@ -71,6 +74,16 @@ pub const Cidr = struct {
         if (rest == 0) return true;
         const mask = @as(u8, 0xff) << @intCast(8 - rest);
         return (c.bytes[full] ^ bytes[full]) & mask == 0;
+    }
+
+    pub fn format(c: Cidr, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (c.family) {
+            .ip4 => try w.print("{d}.{d}.{d}.{d}/{d}", .{ c.bytes[0], c.bytes[1], c.bytes[2], c.bytes[3], c.prefix }),
+            .ip6 => {
+                const address: std.Io.net.Ip6Address.Unresolved = .{ .bytes = c.bytes, .interface_name = null };
+                try w.print("{f}/{d}", .{ address, c.prefix });
+            },
+        }
     }
 };
 
@@ -168,6 +181,8 @@ pub const Policy = struct {
     /// matches, the ports an allow port rule names (each kind only if there are rules of it;
     /// see the top of the file).
     allow_only: bool = false,
+    /// `--deny-local-nets`: denied like the default ranges.
+    local: ?*LocalNets = null,
 
     pub fn allowsPort(p: *const Policy, port: u16) bool {
         if (p.deniesPort(port)) return false;
@@ -231,6 +246,7 @@ pub const Policy = struct {
         for (p.allow) |rule| if (rule == .cidr and
             (rule.cidr.contains(raw_family, raw) or rule.cidr.contains(family, bytes))) return true;
         for (default_denied) |cidr| if (cidr.contains(family, bytes)) return false;
+        if (p.local) |local| if (local.contains(family, bytes)) return false;
         return !p.restrictsAddresses() or named;
     }
 };
@@ -410,6 +426,34 @@ test "allow-only with port rules: the ports alone, or the ports and the addresse
     try testing.expect(nothing.restrictsAddresses() and !nothing.restrictsPorts());
     try testing.expect(!nothing.allowsHost("example.com"));
     try testing.expect(!nothing.allowsAddress(ip("1.1.1.1"), false));
+}
+
+test "--deny-local-nets: denied like the default ranges, in every form of the address" {
+    const Fake = @import("localnets.zig").Fake;
+    Fake.nets = &.{ "5.6.7.0/24", "2a02:1:2:3::/64" };
+    var local: LocalNets = try .init(testing.allocator, testing.io, Fake.read);
+    defer local.deinit();
+    const theirs = [_][]const u8{ "5.6.7.1", "::ffff:5.6.7.1", "64:ff9b::506:701", "2a02:1:2:3::1", "2a02:1:2:3:4:5:6:7", "168.63.129.16" };
+    const others = [_][]const u8{ "5.6.8.1", "::ffff:5.6.8.1", "64:ff9b::506:801", "2a02:1:2:4::1", "1.1.1.1" };
+
+    const open: Policy = .{};
+    const p: Policy = .{ .local = &local };
+    for (theirs) |text| try testing.expect(open.allowsAddress(ip(text), false) and !p.allowsAddress(ip(text), false));
+    for (others) |text| try testing.expect(p.allowsAddress(ip(text), false));
+    try testing.expect(!p.allowsAddress(ip("10.0.0.1"), false));
+
+    // An allow CIDR lifts it for its range, a deny rule wins over that.
+    const lifted: Policy = .{
+        .local = &local,
+        .allow = &.{ try Rule.parse("5.6.7.0/28"), try Rule.parse("2a02:1:2:3::1") },
+        .deny = &.{try Rule.parse("5.6.7.2")},
+    };
+    for (theirs[0..4]) |text| try testing.expect(lifted.allowsAddress(ip(text), false));
+    for ([_][]const u8{ "5.6.7.2", "5.6.7.16", "2a02:1:2:3::2" }) |text| try testing.expect(!lifted.allowsAddress(ip(text), false));
+    // An allowed name doesn't (it may be pointed there), nor does an allowed port.
+    const named: Policy = .{ .local = &local, .allow_only = true, .allow = &.{ try Rule.parse("example.com"), try Rule.parse("port:443") } };
+    for (theirs) |text| try testing.expect(!named.allowsAddress(ip(text), true));
+    for (others) |text| try testing.expect(named.allowsAddress(ip(text), true));
 }
 
 test "rule parsing" {

@@ -11,6 +11,7 @@ const wsframe = websocket.frame;
 const wisp = @import("frame.zig");
 const server = @import("server.zig");
 const policy = @import("policy.zig");
+const localnets = @import("localnets.zig");
 
 const token = "test-token-0123456789";
 
@@ -448,6 +449,38 @@ test "v1: tcp streams, flow control, close reasons" {
         try c.send(.{ .stream_id = @intCast(id), .payload = .{ .connect = .{ .stream_type = .tcp, .port = sink_port, .hostname = "127.0.0.1" } } });
     }
     try c.expectPacket(.{ .stream_id = 108, .payload = .{ .close = .throttled } });
+}
+
+test "--deny-local-nets: this machine's networks are blocked, also those it gets while it runs" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    localnets.Fake.nets = &.{ "5.6.7.8/24", "2a02:1:2:3::5/64" };
+    var local: localnets.LocalNets = try .init(testing.allocator, io, localnets.Fake.read);
+    defer local.deinit();
+    var f: Fixture = undefined;
+    try f.start(io, .{ .token = null, .policy = .{ .local = &local } });
+    defer f.stop();
+    var c: Client = undefined;
+    try testing.expectEqual(101, try c.connect(io, f.port(), "/", ""));
+    defer c.close();
+    try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+    for ([_][]const u8{ "5.6.7.1", "2a02:1:2:3::1", "::ffff:5.6.7.1", "64:ff9b::506:701", "2a02:1:2:4::1" }, 1..) |host, id| {
+        // The last one is on the network it gets while it runs.
+        if (id == 5) {
+            localnets.Fake.nets = &.{"2a02:1:2:4::5/64"};
+            try testing.expect(try local.refresh());
+        }
+        for ([_]wisp.StreamType{ .tcp, .udp }) |kind| {
+            const stream_id: u32 = @as(u32, @intCast(id)) * 2 + @intFromBool(kind == .udp);
+            try c.send(.{ .stream_id = stream_id, .payload = .{ .connect = .{ .stream_type = kind, .port = 80, .hostname = host } } });
+            try c.expectPacket(.{ .stream_id = stream_id, .payload = .{ .close = .blocked } });
+        }
+    }
+    // The allow rules' addresses are as they were.
+    try c.send(.{ .stream_id = 20, .payload = .{ .connect = .{ .stream_type = .tcp, .port = f.echo.listener.socket.address.getPort(), .hostname = "127.0.0.1" } } });
+    try c.send(.{ .stream_id = 20, .payload = .{ .data = "hello" } });
+    try testing.expectEqualDeep(wisp.Packet{ .stream_id = 20, .payload = .{ .data = "hello" } }, try nextNotContinue(&c));
 }
 
 test "v2: handshake, udp, stream confirmation, abrupt disconnect" {

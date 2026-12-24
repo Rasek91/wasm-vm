@@ -952,6 +952,8 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     loopback, link-local (cloud metadata), CGNAT and other non-public addresses are refused (403),
     also when a name resolves to one or a redirect leads there; the proxy checks every address a
     name resolves to and connects only to a checked one.
+    `--deny-local-nets` adds the networks the machine is on: with it a page can't reach the LAN's
+    devices through the proxy at their public IPv6 addresses.
   - `--origin https://<owner>.github.io` accepts only that page (and what isn't a browser, such as
     `curl`); `--max-conns` limits the connections.
   - Connections don't pile up: 10 s for a request to arrive, 60 s idle between two, 30 s to connect
@@ -1705,6 +1707,17 @@ docker run --rm -p 8080:8080 -v $PWD/token:/token:ro wasm-vm-wisp --token-file /
   with CIDRs or hostnames too, both have to match), `--origin https://<owner>.github.io` accepts
   only that page,
   and `--max-conns`, `--max-streams` and `--rate` limit the use (`wasm-vm wisp` lists them all).
+- `--deny-local-nets` also denies the networks the machine is on and its own addresses, whatever
+  they are. Use it for a server on a LAN with public IPv6 addresses, where every device has one and
+  the default denials don't cover it, or on a VPS, whose own services listen on its public address:
+  without it the guests reach these from the inside, past the router's or the provider's firewall.
+  The server reads the interfaces' addresses and the routes without a gateway from the kernel (not
+  the default route, nor a VPN's `0.0.0.0/1` or `2000::/3`), again every 10 s, logs what it denies,
+  and doesn't start if it can't read them. An `--allow` CIDR lifts it for its range. It also denies
+  168.63.129.16, Azure's host. What the machine can't know needs a `--deny` of its own: other
+  networks behind the router (e.g. all of the /56 it got), a public IPv4 address that the router or
+  the cloud translates (AWS, GCP), and in a container, which sees only its own network, the host's
+  (or run it with `--network host`).
 - `GET /healthz` answers 200 without a token: the platform's health check.
 - IPv6: the guests get it only if the server can connect over IPv6 (above). Docker's default
   network has no IPv6, so there they stay IPv4 only; with a network that has it (`docker network
