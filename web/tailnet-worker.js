@@ -8,6 +8,8 @@ const COUNTERS_MS = 500;
 let backend = null;
 // The page's connection the packets belong to (TailNet drops those of an earlier one).
 let generation = 0;
+// How many bytes of the engine's packets it handled on this connection.
+let handled = 0;
 
 // tailnet.wasm is gone: TailNet ends this worker, and starts another if it's asked to.
 const failed = (message) => postMessage({ type: 'error', message });
@@ -48,6 +50,7 @@ async function handle(data) {
     }
     case 'open':
       generation = data.generation;
+      handled = 0;
       backend?.open();
       break;
     case 'reset':
@@ -56,6 +59,9 @@ async function handle(data) {
     case 'input': {
       const error = backend?.input(data.packets);
       if (error) postMessage({ type: 'protocol', error });
+      // (How far datagrams may be ahead: datagrams.js.)
+      for (const p of data.packets) handled += p.byteLength;
+      postMessage({ type: 'handled', generation, bytes: handled });
       break;
     }
     case 'taken':

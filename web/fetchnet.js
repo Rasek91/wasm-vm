@@ -35,6 +35,7 @@
 // CA's certificate as a newc cpio archive that the page appends to the image's initramfs, so the
 // image's /init can add it to the guest's CA bundle).
 
+import { Datagrams } from './datagrams.js';
 import { lnaTarget } from './lna.js';
 
 // Bytes of a response (or a WebSocket's messages) on their way to the engine before reading waits;
@@ -631,6 +632,7 @@ export class FetchNet {
     Object.assign(this, { deliver, onStatus });
     this.counters = {};
     this.attached = false;
+    this.generation = 0;
   }
 
   message(m) {
@@ -638,7 +640,13 @@ export class FetchNet {
       case 'packets':
         // (Not those for an engine that is gone: `detach`.)
         if (!this.attached) break;
-        for (const bytes of m.packets) this.deliver({ type: 'net-message', bytes }, [bytes]);
+        for (const bytes of m.packets) {
+          this.datagrams.closed(bytes);
+          this.deliver({ type: 'net-message', bytes }, [bytes]);
+        }
+        break;
+      case 'handled':
+        if (m.generation === this.generation) this.handledBytes = m.bytes;
         break;
       case 'stats':
         this.counters = m.stats;
@@ -650,13 +658,21 @@ export class FetchNet {
   // vCPU 0 is up: the engine's "WebSocket" opens.
   open() {
     this.attached = true;
+    this.generation++;
+    // What the engine sent on this connection, and how much of it the worker handled.
+    this.sentBytes = this.handledBytes = 0;
+    this.datagrams = new Datagrams((bytes) => this.deliver({ type: 'net-message', bytes, own: true }, [bytes]));
     this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
-    this.worker.postMessage({ type: 'open' });
+    this.worker.postMessage({ type: 'open', generation: this.generation });
     this.onStatus({ state: 'open', protocol: 'fetch', fetch: this.counters });
   }
 
+  // The engine's packets, but for the DNS requests that would wait behind too many.
   send(packets) {
-    this.worker.postMessage({ type: 'input', packets }, packets);
+    const go = this.datagrams.out(packets, this.sentBytes - this.handledBytes);
+    if (go.length === 0) return;
+    for (const p of go) this.sentBytes += p.byteLength;
+    this.worker.postMessage({ type: 'input', packets: go }, go);
   }
 
   credit(list) {

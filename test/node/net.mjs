@@ -2,8 +2,8 @@
 // connection has room for it, and the packets of its stream after it wait their turn. The main
 // thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting, and what it says
 // (diagnoseWisp, the event log) when the server refuses or is away. The token never in a URL:
-// not on the WebSocket's nor on diagnoseWisp's, and an old link's taken out of the page's. Part of
-// `zig build test`:
+// not on the WebSocket's nor on diagnoseWisp's, and an old link's taken out of the page's. Floods of
+// datagrams either way (web/datagrams.js). Part of `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
 import { logEntries } from '../../web/log.js';
@@ -358,6 +358,141 @@ Object.assign(tests, {
     } finally {
       globalThis.sessionStorage = real;
     }
+  },
+});
+
+// A Wisp packet that opens stream `id` (1: TCP, 2: UDP, 0xe1: ping).
+function connect(id, kind) {
+  const p = new Uint8Array([1, 0, 0, 0, 0, kind, 53, 0, 0x31]);
+  new DataView(p.buffer).setUint32(1, id, true);
+  return p;
+}
+function other(type, id, ...payload) {
+  const p = data(id, payload);
+  p[0] = type;
+  return p;
+}
+
+// A connected WispSocket: `socket.sent` what it sent, `socket.bufferedAmount` for the test to set.
+async function connected(fn) {
+  let socket;
+  const real = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    constructor() {
+      socket = this;
+      Object.assign(this, { readyState: 1, protocol: 'wisp-v2', bufferedAmount: 0, sent: [], stuck: true });
+    }
+
+    send(p) {
+      this.sent.push(new Uint8Array(p));
+      if (this.stuck) this.bufferedAmount += p.byteLength;
+    }
+
+    close() {}
+  };
+  try {
+    const delivered = [];
+    const wisp = new WispSocket({ url: 'ws://s/', token: null }, { deliver: (m) => delivered.push(m), onStatus: () => {} });
+    socket.onopen();
+    delivered.length = 0;
+    await fn({ wisp, socket, delivered, send: (...packets) => wisp.send(packets.map((p) => p.buffer)) });
+    wisp.stop();
+  } finally {
+    globalThis.WebSocket = real;
+  }
+}
+const BOUND = 256 << 10;
+
+Object.assign(tests, {
+  async 'a guest\'s flood of datagrams on a stuck WebSocket: bounded, TCP goes on, and datagrams again once it drains'() {
+    await connected(({ wisp, socket, send }) => {
+      send(connect(1, 1), connect(2, 2));
+      for (let i = 0; i < 5000; i++) send(data(2, new Uint8Array(1400)), data(2, []));
+      const queued = socket.bufferedAmount;
+      assert.ok(queued > BOUND / 2 && queued <= BOUND, `${queued} bytes`);
+      // TCP: all of it, however much waits, and it takes no room from the datagrams.
+      const before = socket.sent.length;
+      for (let i = 0; i < 100; i++) send(data(1, new Uint8Array(16000)));
+      assert.equal(socket.sent.length, before + 100);
+      send(data(2, [1]));
+      assert.equal(socket.sent.length, before + 100);
+      // All but the uploads sent since: room again.
+      socket.bufferedAmount = 100 * 16005;
+      send(data(2, [1]));
+      assert.deepEqual([...socket.sent.at(-1)], [...data(2, [1])]);
+      assert.ok(wisp.datagrams.dropped > 9000);
+      // Another stream's empty datagrams: the messages count, not only their bytes.
+      socket.bufferedAmount = 0;
+      const n = socket.sent.length;
+      for (let i = 0; i < 5000; i++) send(data(2, []));
+      assert.ok(socket.sent.length - n <= 1024, `${socket.sent.length - n} messages`);
+    });
+  },
+
+  async 'a guest that sends each datagram to another port: no stream for those dropped, and the engine hears it'() {
+    await connected(({ wisp, socket, delivered, send }) => {
+      // As the engine does it: a new flow closes the oldest one.
+      for (let id = 10; id < 5010; id++) send(connect(id, id % 2 ? 2 : 0xe1), data(id, [1]), ...(id >= 74 ? [other(4, id - 64, 2)] : []));
+      assert.ok(socket.bufferedAmount <= BOUND && socket.sent.length < 2000, `${socket.sent.length} messages`);
+      const opened = socket.sent.filter((p) => p[0] === 1).length;
+      assert.equal(delivered.length, 5000 - opened);
+      // CLOSE (throttled) for the first refused one, not counted as a message of the server's.
+      const refused = 10 + opened;
+      assert.deepEqual([...new Uint8Array(delivered[0].bytes)], [...other(4, refused, 0x49)]);
+      assert.equal(delivered[0].own, true);
+      // The server hears nothing about it, but the CLOSE of every stream that it has.
+      assert.ok(socket.sent.every((p) => new DataView(p.buffer).getUint32(1, true) !== refused));
+      assert.equal(socket.sent.filter((p) => p[0] === 4).length, opened);
+      assert.equal(wisp.datagrams.streams.size, 0);
+      assert.ok(wisp.datagrams.refused.size <= 1024);
+    });
+  },
+
+  async 'a datagram\'s TTL goes out with it, the last one said if some were dropped'() {
+    await connected(({ socket, send }) => {
+      const hop = (n) => other(0xe2, 2, n);
+      send(connect(2, 2), hop(3), data(2, [3]));
+      assert.deepEqual(socket.sent.slice(1).map((p) => [...p]), [[...hop(3)], [...data(2, [3])]]);
+      for (let i = 0; i < 5000; i++) send(hop(i % 60), data(2, [1]));
+      assert.ok(socket.sent.length < 1100, `${socket.sent.length} messages`);
+      send(hop(7), data(2, [7]));
+      socket.bufferedAmount = 0;
+      send(data(2, [8]));
+      assert.deepEqual(socket.sent.slice(-2).map((p) => [...p]), [[...hop(7)], [...data(2, [8])]]);
+    });
+  },
+
+  async 'a server\'s flood of datagrams while the engine is stuck: bounded, TCP goes on, and datagrams again once it takes them'() {
+    await connected(({ wisp, socket, delivered, send }) => {
+      send(connect(1, 1), connect(2, 2));
+      const flood = (n) => {
+        for (let i = 0; i < n; i++) socket.onmessage({ data: data(2, new Uint8Array(1200)).buffer });
+      };
+      flood(5000);
+      const bytes = delivered.reduce((sum, m) => sum + m.bytes.byteLength, 0);
+      assert.ok(bytes > BOUND / 2 && bytes <= BOUND, `${bytes} bytes`);
+      const before = delivered.length;
+      for (let i = 0; i < 100; i++) socket.onmessage({ data: data(1, new Uint8Array(16000)).buffer });
+      assert.equal(delivered.length, before + 100);
+      // The engine took the first ten: room for as many.
+      wisp.taken(10);
+      flood(100);
+      assert.equal(delivered.length, before + 110);
+      // With the engine's own count (NetHost), nothing gets lost while it keeps up.
+      wisp.taken(delivered.length);
+      const dropped = wisp.datagrams.dropped;
+      const vm = { attachNet: () => {}, netOpen: () => {}, netInput: () => 'accepted', netPoll: () => 0 };
+      const host = new NetHost(vm, { taken: true }, (m) => m.type === 'net-taken' && wisp.taken(before + 110 + m.packets));
+      for (let i = 0; i < 5000; i++) {
+        flood(1);
+        host.handle(delivered.at(-1));
+        // (The page's own CLOSE in between doesn't count.)
+        host.handle({ type: 'net-message', bytes: other(4, 9, 0x49).buffer, own: true });
+      }
+      assert.equal(wisp.datagrams.dropped, dropped);
+      assert.ok(wisp.datagrams.waitingIn.bytes <= 64 << 10);
+    });
   },
 });
 

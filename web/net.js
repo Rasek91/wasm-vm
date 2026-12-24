@@ -26,7 +26,9 @@
 // is slower than the remote) is held here with the stream's packets after it, and offered again
 // once the connection has room for it. With `wasm-vm wisp` that stays small: its downlink flow
 // control extension keeps each stream within 1 MiB of what the guest took (engine/net/nat.zig).
+// Datagrams have no flow control at all: datagrams.js drops them once too many wait on the page.
 
+import { Datagrams } from './datagrams.js';
 import { fetchOptions } from './fetchnet.js';
 import { lnaState, lnaTarget, lnaText, mixedContent } from './lna.js';
 import { logEvent } from './log.js';
@@ -225,6 +227,7 @@ export class WispSocket {
     }
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    const datagrams = this.datagrams = new Datagrams((bytes) => this.deliver({ type: 'net-message', bytes, own: true }, [bytes]));
     this.status({ state: 'connecting', error: this.reason });
     ws.onopen = () => {
       const failures = this.failures;
@@ -243,7 +246,7 @@ export class WispSocket {
       if (!(data instanceof ArrayBuffer)) return;
       this.counters.messagesIn++;
       this.counters.bytesIn += data.byteLength;
-      this.deliver({ type: 'net-message', bytes: data }, [data]);
+      if (datagrams.in(data)) this.deliver({ type: 'net-message', bytes: data }, [data]);
     };
     ws.onclose = (e) => {
       if (this.ws !== ws) return;
@@ -293,14 +296,19 @@ export class WispSocket {
     this.onStatus({ ...s, url: this.url, failures: this.failures, ...this.counters });
   }
 
-  // Sends the engine's packets (ArrayBuffers).
+  // Sends the engine's packets (ArrayBuffers), but for the datagrams that would wait behind too many.
   send(packets) {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
-    for (const p of packets) {
+    for (const p of this.datagrams.out(packets, this.ws.bufferedAmount)) {
       this.ws.send(p);
       this.counters.messagesOut++;
       this.counters.bytesOut += p.byteLength;
     }
+  }
+
+  // The engine handled this many of the connection's packets (NetHost).
+  taken(packets) {
+    this.datagrams.taken(packets);
   }
 
   // The engine found the server breaking the protocol: start over with a new connection.
@@ -321,16 +329,17 @@ export class WispSocket {
 }
 
 // How many messages, or bytes, between two 'net-taken' (NetHost): well below what the page's end
-// lets datagrams be ahead (src/tailnet, MaxDatagramsAhead), or it would wait for one for good.
+// lets datagrams be ahead (datagrams.js; src/tailnet, MaxDatagramsAhead), or it would wait for one
+// for good.
 const TAKEN_PACKETS = 32;
 const TAKEN_BYTES = 64 << 10;
 
 // vCPU 0's worker: the engine's end. `post(message, transfer)` posts to the main thread. With
 // `credit` (the fetch network), the DATA bytes the engine took are reported back after each poll
 // ('net-credit'): the page's end has flow control towards the engine, a Wisp server has none. With
-// `taken` (the Tailscale network), it says every so often how many messages it handled since the
-// connection opened ('net-taken'): the page's end drops datagrams once too many are on their way,
-// which nothing else bounds.
+// `taken` (a Wisp server, the Tailscale network), it says every so often how many messages it
+// handled since the connection opened ('net-taken'): the page's end drops datagrams once too many
+// are on their way, which nothing else bounds.
 export class NetHost {
   constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false, taken = false }, post) {
     Object.assign(this, { vm, post });
@@ -359,7 +368,8 @@ export class NetHost {
         break;
       case 'net-message':
         this.input(new Uint8Array(data.bytes));
-        if (this.taken) this.count(data.bytes.byteLength);
+        // (`own`: the page's own CLOSE for a stream that the other end never saw.)
+        if (this.taken && !data.own) this.count(data.bytes.byteLength);
         break;
     }
     this.poll();

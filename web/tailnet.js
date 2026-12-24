@@ -33,6 +33,7 @@
 // This file: the options, TailnetBackend (tailnet.wasm, for the worker and for node tests) and
 // TailNet (the main thread's end, WispSocket's twin).
 
+import { Datagrams } from './datagrams.js';
 import { logEvent } from './log.js';
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -312,7 +313,13 @@ export class TailNet {
       case 'packets':
         // Not those of an earlier connection still on their way.
         if (!this.connected || m.generation !== this.generation) break;
-        for (const bytes of m.packets) this.deliver({ type: 'net-message', bytes }, [bytes]);
+        for (const bytes of m.packets) {
+          this.datagrams.closed(bytes);
+          this.deliver({ type: 'net-message', bytes }, [bytes]);
+        }
+        break;
+      case 'handled':
+        if (m.generation === this.generation) this.handledBytes = m.bytes;
         break;
       case 'status':
         this.node = m.status;
@@ -352,6 +359,9 @@ export class TailNet {
       this.exitNode = exitNode;
       this.connected = true;
       this.generation++;
+      // What the engine sent on this connection, and how much of it the worker handled.
+      this.sentBytes = this.handledBytes = 0;
+      this.datagrams = new Datagrams((bytes) => this.deliver({ type: 'net-message', bytes, own: true }, [bytes]));
       this.deliver({ type: 'net-open', protocol: 'wisp-v2' });
       this.worker.postMessage({ type: 'open', generation: this.generation });
       logEvent('tailscale', 'info', `the guest's network is connected${exitNode ? `, through exit node ${exitNode}` : ', to the tailnet only (no exit node)'}`);
@@ -392,8 +402,14 @@ export class TailNet {
     this.report();
   }
 
+  // The engine's packets, but for the datagrams that would wait behind too many: the worker may be
+  // busy, and nothing slows a guest that sends them.
   send(packets) {
-    if (this.connected) this.worker.postMessage({ type: 'input', packets }, packets);
+    if (!this.connected) return;
+    const go = this.datagrams.out(packets, this.sentBytes - this.handledBytes);
+    if (go.length === 0) return;
+    for (const p of go) this.sentBytes += p.byteLength;
+    this.worker.postMessage({ type: 'input', packets: go }, go);
   }
 
   // The engine handled this many of the connection's packets (net.js NetHost).
