@@ -6,8 +6,8 @@
 // - The settings: the image (the demo, the desktop demo, another image's URL), RAM, CPUs, the
 //   engine (?mem=32|64), the JIT (?jit=0), the display (#display=, &scale=), its 3D (&gpu=), keyboard
 //   layout (&kbd=) and desktop at boot (&desktop=xfce or 0), the network (none, #net=fetch with a CORS
-//   proxy, a Wisp server's URL and token, Tailscale with an auth key or its login, exit node and
-//   host name), the shared folder (#share=), Reset disk (#reset), how it starts (as the URL says:
+//   proxy, a Wisp server's URL and token and the ports that lead into the guest,
+//   Tailscale with an auth key or its login, exit node and host name), the shared folder (#share=), Reset disk (#reset), how it starts (as the URL says:
 //   the prebuilt boot snapshot where it applies; ?fresh=1; ?resume=<id>, from the image's snapshots
 //   in this browser, listed with a Delete each), and running in the background
 //   (?background=run), the boot's prefetch (?prefetch=0), the clock's catch-up (?catchup=0), check
@@ -24,7 +24,8 @@
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start() }.
 import { IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, forgetSettings, imageKey, keepSecrets, load, phone, problem,
-  remember, settingsOf, settingsUrl, shortImage, virglLikely } from './settings.js';
+  remember, settingsOf, settingsUrl, shortImage, virglLikely, PORTS_NETS } from './settings.js';
+import { portsTable } from './forward.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
 import { defaultRam } from './device.js';
@@ -42,6 +43,7 @@ const LAST_KEY = 'wasm-vm-last';
 const form = document.getElementById('setup');
 const $ = (name) => form.elements[name];
 const byId = (id) => document.getElementById(id);
+const showPorts = portsTable(byId('f-ports'));
 const cores = navigator.hardwareConcurrency || 1;
 
 const PRESETS = [
@@ -203,7 +205,7 @@ function read() {
     vm: openVm?.id ?? '', image, ram: $('ram').value, smp: $('smp').value, mem: $('mem').value === '64' ? '64' : '', jit: $('jit').checked ? '' : '0',
     display: $('display').value, scale: $('scale').value, gpu: $('gpu').value || '2d', kbd: $('kbd').value, desktop: $('desktop').value,
     net: $('net').value || 'none', wisp: $('wisp').value.trim(), token: $('token').value.trim(), proxy: $('proxy').value.trim(),
-    hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(),
+    hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(), publish: $('publish').value,
     share: $('share').value, shareDir: $('share-dir').value.trim(),
     background: $('background').checked ? 'run' : '', prefetch: $('prefetch').checked ? '' : '0', catchup: $('catchup').checked ? '' : '0',
     check: $('check').checked ? '1' : '', fresh: boot === 'fresh' ? '1' : '', resume: boot === 'resume' ? selectedSnapshot : '', reset: $('reset').checked,
@@ -238,6 +240,7 @@ async function show(s) {
   setRadio('net', ['none', 'fetch', 'wisp', 'tailscale'].includes(s.net) ? s.net : 'none');
   for (const k of ['wisp', 'token', 'proxy', 'hostname', 'exitnode']) $(k).value = s[k];
   $('authkey').value = s.authkey || tailscaleKey(''); // (the form has no &controlurl=)
+  showPorts(s.publish);
   $('share').value = s.share;
   $('share-dir').value = s.shareDir;
   $('background').checked = s.background === 'run';
@@ -313,6 +316,7 @@ async function update() {
   $('desktop').disabled = !displayOn;
   byId('f-scale-box').hidden = s.display !== 'auto';
   for (const k of ['fetch', 'wisp', 'tailscale']) byId(`net-${k}`).hidden = s.net !== k;
+  byId('net-ports').hidden = !PORTS_NETS.includes(s.net);
   byId('f-share-dir-box').hidden = s.share !== 'opfs';
   $('smp').disabled = !!s.check || !!s.resume;
   $('ram').disabled = !!s.resume;
@@ -440,6 +444,7 @@ function presets() {
     acts.className = 'acts';
     const settings = () => {
       const cur = read();
+      // (The ports into the guest stay with the machine they were chosen for.)
       const net = { net: cur.net, wisp: cur.wisp, token: cur.token, proxy: cur.proxy, authkey: cur.authkey, exitnode: cur.exitnode, hostname: cur.hostname };
       return { ...defaults(), ...net, ...p.s };
     };

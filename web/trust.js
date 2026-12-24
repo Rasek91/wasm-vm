@@ -13,6 +13,8 @@
 //   net    a Wisp server, a CORS proxy or a Tailscale control server that isn't on the page's origin and
 //          the visitor hasn't used (settings.js), for another site's image every one, and the visitor's tailnet too: they may
 //          come with a token this browser has
+//   net    too: ports that lead into the guest (#publish=, forward.js) that aren't in the visitor's
+//          settings of this machine: they open it to others
 //   share  a shared folder the link names (`share`, the default, isn't asked about for the site's own
 //          images; another site's image gets one of its own by default, `place`)
 // And, every time (`once`), about what a link does to the visitor's own machine: deleting its disk
@@ -28,6 +30,7 @@
 // it counts as accepted. A link can't set the mark.
 import { keepWispToken, splitWispUrl } from './net.js';
 import { keepTailscaleKey } from './tailnet.js';
+import { parseForwards } from './forward.js';
 
 const STORE = 'wasm-vm-accepted';
 const MARK = 'wasm-vm-own-url';
@@ -86,11 +89,20 @@ function onPage(server, page) {
   }
 }
 
+// What #publish= opens, for the dialog.
+function portsText(publish) {
+  try {
+    return parseForwards(publish).map((f) => `port ${f.port} of the server's machine is its port ${f.guest}`).join(', ');
+  } catch {
+    return shown(publish); // (net.js refuses it)
+  }
+}
+
 // What this URL starts and what of it to ask about.
 //   search, hash   its options (URLSearchParams), the image's defaults not in them yet
 //   page           its location
 //   accepted       the ids accepted before (a Set: accepted())
-//   used           what the visitor's own settings have (settings.js usedBefore): { servers, share }
+//   used           what the visitor's own settings have (settings.js usedBefore): { servers, share, publish }
 //   token          (url) => whether this browser has a token for that Wisp server
 //   secrets        the link's own (linkSecrets): { wisp, tailscale }
 //   machine        the name of the visitor's machine it is about, by default its image's
@@ -160,6 +172,10 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
     runs.push(`${of} ${shown(text)}`);
   }
 
+  const json = image && !/\.json$/.test(image.href) ? `${image.href.replace(/\/?$/, '/')}vm.json` : image?.href;
+  const place = [json ?? (from.kernel || from.bare ? null : new URL('image/vm.json', page.href).href), from.kernel?.href, from.initrd?.href, from.bare?.href,
+    repository ? `oci ${repository}` : null].filter((p) => p).join('\n');
+
   // The servers, whatever #net= says: a wrong combination is refused later.
   const kind = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
   const known = (server) => !foreign && ((used.servers ?? []).includes(server) || onPage(server, page));
@@ -168,14 +184,18 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   const control = hash.get('controlurl') ?? '';
   if (wisp && !known(wisp)) ask('net', owner, `wisp ${wisp}`, files);
   if (proxy && !known(proxy)) ask('net', owner, `proxy ${proxy}`, files);
+  const publish = hash.get('publish') ?? '';
+  // (The machine too, a VM by its id: what is let into one isn't let into another.)
+  if (publish && (foreign || used.publish !== publish)) ask('net', owner, `publish ${publish}`, search.get('vm') ?? place, files);
   if (kind === 'tailscale' && (foreign || control)) ask('net', owner, `tailscale ${control}`, files);
   const key = kind === 'tailscale' && (secrets.tailscale || hash.has('authkey'));
   const through = proxy ? `, through the CORS proxy ${shown(proxy)}` : '';
-  const network = kind === 'wisp' ? `everything, through the Wisp server ${shown(wisp)}${secrets.wisp?.url === wisp ? ', with the token in the link' :
+  const others = publish ? `. Others can connect to it: ${portsText(publish)}` : '';
+  const network = (kind === 'wisp' ? `everything, through the Wisp server ${shown(wisp)}${secrets.wisp?.url === wisp ? ', with the token in the link' :
       token(wisp) ? ', with the token this browser has for it' : ''}` :
     kind === 'fetch' ? `the web (HTTP and HTTPS)${through}` :
     kind === 'tailscale' ? `${key ? 'the Tailscale network that the key in the link is for' : 'your Tailscale network'}${control ? `, of the control server ${shown(control)}` : ''}` :
-    `none${through && oci ? ` (the container image is pulled${through.slice(1)})` : ''}`;
+    `none${through && oci ? ` (the container image is pulled${through.slice(1)})` : ''}`) + others;
 
   if (files && (foreign || files !== 'opfs:share') && !(!foreign && used.share === files)) ask('share', owner, files);
   const folder = without ? 'none' :
@@ -206,9 +226,6 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   }
   if (key) once.push('key');
 
-  const json = image && !/\.json$/.test(image.href) ? `${image.href.replace(/\/?$/, '/')}vm.json` : image?.href;
-  const place = [json ?? (from.kernel || from.bare ? null : new URL('image/vm.json', page.href).href), from.kernel?.href, from.initrd?.href, from.bare?.href,
-    repository ? `oci ${repository}` : null].filter((p) => p).join('\n');
   if (runs.length === 0) runs.push(machine ?? 'this site\'s own machine');
   const ids = asks.filter((a) => opaque || !accepted.has(a));
   return { ids, once, opaque, foreign, place, runs, network, folder, data, start: hash.has('reset') ? 'Delete and start' : 'Start',
@@ -254,6 +271,7 @@ export function acceptedList(local = globalThis.localStorage) {
   });
   const text = ({ kind, value }) => (kind === 'share' ? (value === 'pick' ? 'a folder on this device' : `the folder "${shown(value.replace(/^opfs:/, ''))}"`) :
     kind === 'text' ? `the command ${shown(value)}` :
+    value.startsWith('publish ') ? `connections into a machine (${portsText(value.slice(8))})` :
     value.replace(/^wisp /, 'the Wisp server ').replace(/^proxy /, 'the CORS proxy ').replace(/^tailscale ?/, 'Tailscale ').trim());
   const row = (name, items) => ({ text: [name, [...new Set(items.filter((i) => i.kind !== 'run').map(text))].join(', ')].filter((t) => t).join(', with '), ids: items.map((i) => i.id) });
   // (An owner is several origins if the image's and its kernel's differ: with any of them.)

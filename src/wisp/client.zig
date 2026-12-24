@@ -39,9 +39,9 @@ pub const frame = @import("frame.zig");
 
 pub const max_streams = 256;
 /// Streams into the guest at once: half of what its network stack has connections for.
-pub const max_inbound = 32;
-pub const inbound_bit = 0x8000_0000;
-pub const inbound_window = 1 << 20;
+pub const max_inbound = frame.max_inbound;
+pub const inbound_bit = frame.inbound_bit;
+pub const inbound_window = frame.inbound_window;
 /// The largest DATA payload the client sends: every packet counts once against the window,
 /// whatever its size, and the server caps messages at 1 MiB.
 pub const max_data = 64 << 10;
@@ -355,8 +355,10 @@ pub const Client = struct {
                 if (!(if (s.kind == .tcp) c.tcp_icmp_errors else c.icmp_errors)) return .none;
                 return .{ .icmp_error = .{ .user = s.user, .err = e } };
             },
-            // Servers don't open streams; INFO belongs to the handshake.
-            .connect, .info, .hop_limit, .credit, .connect_hop_limit => return .none,
+            // Servers don't open streams; INFO belongs to the handshake; the published ports
+            // extension is the page's (web/forward.js): it answers its packets and opens what it
+            // lets in.
+            .connect, .info, .hop_limit, .credit, .connect_hop_limit, .listen, .listening, .accept => return .none,
         }
     }
 
@@ -367,6 +369,7 @@ pub const Client = struct {
                 if (c.version == .v2 or info.major < 2) return error.Protocol;
                 c.version = .v2;
                 var server_udp = false;
+                var publish = false;
                 var it: frame.ExtensionIterator = .{ .bytes = info.extensions };
                 while (it.next() catch return error.Protocol) |ext| switch (ext.id) {
                     .udp => server_udp = true,
@@ -375,6 +378,7 @@ pub const Client = struct {
                     .downlink_half_close => c.downlink_half_close = true,
                     .icmp_errors => c.icmp_errors = true,
                     .tcp_icmp_errors => c.tcp_icmp_errors = true,
+                    .publish => publish = true,
                     .icmp => c.icmp = if (ext.payload.len > 0) ext.payload[0] & (frame.icmp_ipv4 | frame.icmp_ipv6) else 0,
                     .downlink_credit => c.credit = c.credit_window >= frame.min_downlink_window,
                     else => {},
@@ -395,6 +399,7 @@ pub const Client = struct {
                     n = frame.putExtension(&extensions, n, .downlink_credit, &window) catch unreachable;
                 }
                 if (c.tcp_icmp_errors) n = frame.putExtension(&extensions, n, .tcp_icmp_errors, "") catch unreachable;
+                if (publish) n = frame.putExtension(&extensions, n, .publish, "") catch unreachable;
                 c.put(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } });
                 return .none;
             },
@@ -484,26 +489,27 @@ test "v2 handshake: INFO both ways, then the CONTINUE on stream 0" {
     try testing.expectEqual(128, c.buffer_size);
 }
 
-test "v2 handshake with wasm-vm's extensions: half-close and ICMP" {
+test "v2 handshake with wasm-vm's extensions: half-close, ICMP and published ports" {
     var out: [4096]u8 = undefined;
     var c: Client = .init(&out);
     var f: Fake = .{};
     c.open();
-    var exts: [32]u8 = undefined;
+    var exts: [40]u8 = undefined;
     var n = try frame.putExtension(&exts, 0, .udp, "");
     n = try frame.putExtension(&exts, n, .stream_confirmation, "");
     n = try frame.putExtension(&exts, n, .half_close, "");
     n = try frame.putExtension(&exts, n, .icmp, &.{frame.icmp_ipv4});
+    n = try frame.putExtension(&exts, n, .publish, "");
     _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } }));
     try testing.expect(c.half_close);
     try testing.expectEqual(frame.icmp_ipv4, c.icmp);
     var packets: [8]frame.Packet = undefined;
     var sent = try Fake.sent(&c, &packets);
     var it: frame.ExtensionIterator = .{ .bytes = sent[0].payload.info.extensions };
-    var ids: [4]frame.ExtensionId = undefined;
+    var ids: [5]frame.ExtensionId = undefined;
     for (&ids) |*id| id.* = (try it.next()).?.id;
     try testing.expectEqual(null, try it.next());
-    try testing.expectEqualSlices(frame.ExtensionId, &.{ .udp, .stream_confirmation, .half_close, .icmp }, &ids);
+    try testing.expectEqualSlices(frame.ExtensionId, &.{ .udp, .stream_confirmation, .half_close, .icmp, .publish }, &ids);
     c.drained();
     _ = try c.receive(f.packet(.{ .stream_id = 0, .payload = .{ .@"continue" = 8 } }));
 

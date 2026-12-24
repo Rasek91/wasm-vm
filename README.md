@@ -95,6 +95,8 @@ boots):
   `/dev/urandom` than the first.
 - `boot`: the shell prompt with `#wisp=`, `uname -a`, http:// and https://example.com with `wget`,
   and the bar and the page's event log say the page is connected to the Wisp server.
+- `ports`: an HTTP request to a port of this machine that `wasm-vm wisp` publishes is answered by
+  `nc` in the guest, and reset once nothing listens there.
 - `apk`: `apk update`, every package of `/etc/apk/world` installed (`apk info -e`), `apk add less`
   installs only less (no upgrade, reinstall, replace or purge), `apk audit --system` (also with
   `--check-permissions`, owners and modes, on the disk: `/bin/bbsuid`'s 4111) and `apk fix` find
@@ -183,8 +185,8 @@ engine64, 4 CPUs and 2 GiB running while hidden, check mode), each to start at o
 first, and the settings in groups: the machine (the image: the demo, the desktop demo or another
 image's URL; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display
 (off or on, its size, its 3D, the keyboard layout, the desktop at boot: Weston, XFCE or none), the network (none, the
-web only, a Wisp server's URL and token, Tailscale with an auth key or its login, exit node and host
-name), storage (the shared folder, Reset disk), how it starts (as usual, which is the prebuilt boot
+web only, a Wisp server's URL and token and the ports that lead into
+the guest, Tailscale with an auth key or its login, exit node and host name), storage (the shared folder, Reset disk), how it starts (as usual, which is the prebuilt boot
 snapshot where it applies, the page says whether; boot fresh; resume one of the image's snapshots
 in this browser, listed with their engine, vCPUs, RAM and devices, to resume or delete) and the
 advanced ones (running in the background, the boot's prefetch, the clock's catch-up, check mode).
@@ -206,10 +208,10 @@ with which network and shared folder, before it fetches anything of it, and star
 "Start" (or "Start without my files": with an empty folder of its own). It asks about an image,
 kernel, snapshot (`?import=`) or input log of another origin, an OCI image, a command line or
 command in the link (`?append=`, `?extra=`, `&cmd=`, `&entrypoint=`), a Wisp server, CORS proxy or
-Tailscale control server you haven't used, and a shared folder other than the default one. Each is
-asked about once: the browser remembers the origins (for an OCI image, the repository) and what
-they were given; Settings lists them ("Accepted from links"), to remove. The site's own images start
-at once, and so does what you pick on the start page or in Settings. The same dialog asks, every
+Tailscale control server you haven't used, ports into the guest that aren't in that machine's
+settings, and a shared folder other than the default one. Each is asked about once: the browser
+remembers the origins (for an OCI image, the repository) and what they were given; Settings lists
+them ("Accepted from links"), to remove. The site's own images start at once, and so does what you pick on the start page or in Settings. The same dialog asks, every
 time, before a link touches your own machine: `#reset` (it deletes the machine's disk writes and
 snapshots), `?import=`, `?resume=` and `?restore=` (the disk goes back to the snapshot). The page's
 own buttons don't ask again, nor does loading a resumed page again. (A test that opens such a URL
@@ -671,11 +673,39 @@ guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go 
 (default 1.1.1.1:53) through the server. The page reconnects when the WebSocket closes (the guest's connections are reset);
 the status line and the console say how it's going.
 
-Connections into the guest: the engine opens TCP connections to 10.0.2.15 for the page
-(web/inbound.js), so far only for scripts on the page:
-`const { readable, writable } = await vmConnect(22).opened` in the browser's console is the guest's
-port 22 as two streams. Nothing outside reaches the guest, and a Wisp server can't open one by
-itself. The guest sees all of them coming from the gateway, 10.0.2.2, and a port of 49152-65535, in
+Connections into the guest: a port of the Wisp server's machine can lead to one of the guest's. The
+server allows the port (`--publish <ip:port>`, more than once for more), and the machine's
+settings say where it goes ("Ports into the guest" in Settings and on the start page, or
+`&publish=<port>:<guest port>,...` after `#wisp=`):
+```sh
+zig-out/bin/wasm-vm wisp --token-file token --publish 127.0.0.1:2222 --publish 127.0.0.1:8000
+# Settings: 2222 -> 22 and 8000 -> 8000 (&publish=2222:22,8000:8000)
+printf 'HTTP/1.0 200 OK\r\n\r\nhello\n' | nc -l -p 8000    # in the demo's guest: a web server for one request
+curl http://127.0.0.1:8000/                                # on the server's machine
+ssh -p 2222 root@127.0.0.1                                 # a guest with an ssh server (the demo has none)
+```
+- Off unless both sides say so. The server listens only on what `--publish` names, only while a
+  client that knows the token asks for the port (so it needs a token), and stops when that client's
+  connection ends. One client at a time has a port: another one is told so on its page, and asks
+  again every 15 s. The ports belong to the machine they were chosen for (two VMs of an image have
+  their own), and a link that names others is asked about first (above).
+- Who can connect: with 127.0.0.1, every program and user of the server's machine, and any web page
+  open in a browser there can send requests to the port, so a web service of the guest's needs its
+  own login if that matters. With any other
+  address (`0.0.0.0:2222`, `[::]:2222`, a LAN's), everybody who reaches it, and the server warns about
+  it at the start. The server asks them for nothing and encrypts nothing: that's up to the guest's
+  service, so give it a login (or use ssh). The egress policy and `--deny-local-nets` are for where the
+  guest goes and don't apply here. In a container the server must listen on `0.0.0.0:2222`; `docker run
+  -p 127.0.0.1:2222:2222` then keeps it to the machine.
+- At most 32 connections at once: more are reset, as is one the guest doesn't take, or one on which
+  nobody sends a byte for the first minute. A guest that is slow to read slows the sender down
+  (up to 2 MiB of each connection wait on the server). When the page is closed, the machine starts
+  again or the WebSocket breaks, the open ones are reset.
+- The page's event log has who connected, and why a port or a connection didn't work.
+
+Scripts on the page can connect too (web/inbound.js), in every network mode: `const { readable,
+writable } = await vmConnect(22).opened` in the browser's console is the guest's port 22 as two
+streams. A Wisp server can't open a connection the page didn't ask for. The guest sees all of them coming from the gateway, 10.0.2.2, and a port of 49152-65535, in
 every network mode: it always has a way to answer that address (no default route needed), which it
 hasn't for every real one (127.0.0.1, or a network of its own containers). Who really connects is in
 the page's event log. So rules in the guest that go by the source address see 10.0.2.2 only, and a
@@ -805,6 +835,8 @@ handshake (other Wisp servers work as before, without them):
   destination, including the server host's own network: its home router or a cloud's internal
   hops, by address (`traceroute -I` and UDP traceroute too). `--no-tcp-icmp-errors` turns TCP's
   off, `--no-icmp-errors` the others, `--no-icmp` all of them.
+- Published ports (`--publish`, above): the client asks for a port, and each connection that comes in
+  on it is a stream the server opens, with both half-closes and flow control both ways.
 - Downlink flow control: the server sends each TCP connection's data at most 1 MiB ahead of what
   the guest took (the engine tells it what the guest took, CREDIT), and leaves the rest with the
   remote (TCP's own flow control), instead of the page buffering whatever the guest can't take

@@ -34,6 +34,11 @@ pub const usage =
     \\                      default: any
     \\  --max-streams <n>   streams per connection (default: 128)
     \\  --max-conns <n>     connections at once (default: 256)
+    \\  --publish <ip:port>  let a client have the connections that come in on this address and
+    \\                      port, for its guest (e.g. 127.0.0.1:2222; [::1]:2222): the server
+    \\                      listens there only while a client with the token asks for the port,
+    \\                      for one at a time; repeatable. 0.0.0.0 is everyone who can reach
+    \\                      this machine. Not with --insecure-no-token
     \\  --rate <bytes/s>    bandwidth per connection and direction, K/M/G = 1024^n
     \\                      (default: unlimited)
     \\  --no-udp            refuse UDP streams
@@ -90,6 +95,7 @@ pub const Options = struct {
     tcp_icmp_errors: bool = true,
     probe_rate: u32 = 16,
     downlink_credit: bool = true,
+    publish: []const Io.net.IpAddress = &.{},
 };
 
 pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ InvalidArgs, OutOfMemory }!Options {
@@ -97,6 +103,7 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
     var allow: std.ArrayList(wisp.policy.Rule) = .empty;
     var deny: std.ArrayList(wisp.policy.Rule) = .empty;
     var origins: std.ArrayList([]const u8) = .empty;
+    var publish: std.ArrayList(Io.net.IpAddress) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
@@ -160,6 +167,11 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
             if (options.max_connections == 0) return error.InvalidArgs;
         } else if (std.mem.eql(u8, flag, "--probe-rate")) {
             options.probe_rate = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--publish")) {
+            const address = Io.net.IpAddress.parseLiteral(value) catch return error.InvalidArgs;
+            if (address.getPort() == 0) return error.InvalidArgs;
+            for (publish.items) |other| if (address.eql(&other)) return error.InvalidArgs;
+            try publish.append(arena, address);
         } else if (std.mem.eql(u8, flag, "--rate")) {
             options.rate = parseRate(value) catch return error.InvalidArgs;
         } else return error.InvalidArgs;
@@ -171,6 +183,7 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
     options.allow = allow.items;
     options.deny = deny.items;
     options.origins = origins.items;
+    options.publish = publish.items;
     return options;
 }
 
@@ -209,6 +222,23 @@ pub fn startLocalNets(local: *wisp.localnets.LocalNets, gpa: std.mem.Allocator, 
     local.report();
 }
 
+/// Who can connect to a published address, and whether that is more than this machine.
+fn reach(address: Io.net.IpAddress) struct { others: bool, text: []const u8 } {
+    const Policy = wisp.policy.Policy;
+    switch (address) {
+        .ip4 => |a| {
+            if (a.bytes[0] == 127) return .{ .others = false, .text = "programs on this machine only" };
+            if (std.mem.allEqual(u8, &a.bytes, 0)) return .{ .others = true, .text = "EVERYONE who can reach this machine, on any of its networks (the internet too, if it has a public address)" };
+        },
+        .ip6 => |a| {
+            if (std.mem.allEqual(u8, a.bytes[0..15], 0) and a.bytes[15] == 1) return .{ .others = false, .text = "programs on this machine only" };
+            if (std.mem.allEqual(u8, &a.bytes, 0)) return .{ .others = true, .text = "EVERYONE who can reach this machine over IPv6, on any of its networks (the internet too, if it has a public address)" };
+        },
+    }
+    // (The egress policy's defaults know which addresses are public.)
+    return .{ .others = true, .text = if ((Policy{}).allowsAddress(address, false)) "EVERYONE on the internet" else "everyone on that address's network" };
+}
+
 /// Serves until the process is killed.
 pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.process.Environ.Map) !void {
     var token: ?[]const u8 = null;
@@ -235,6 +265,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
             return error.InvalidToken;
         }
     } else {
+        // (Any web page could have the port then, and answer as the guest.)
+        if (options.publish.len > 0) {
+            log.err("--publish needs a token (--token-file or --token-env): without one any client could take the ports", .{});
+            return error.InvalidToken;
+        }
         log.warn("!!! --insecure-no-token: ANYONE who can reach this port can use it as a proxy.", .{});
         log.warn("!!! Use it on a loopback address for local development only.", .{});
     }
@@ -255,6 +290,24 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
     const address = try Io.net.IpAddress.parse(options.addr, options.port);
     var listener = try address.listen(wio, .{ .reuse_address = true });
     defer listener.deinit(wio);
+
+    for (options.publish) |published| {
+        wisp.server.tryListen(published) catch |err| {
+            log.err("--publish {f}: {s}", .{ published, switch (err) {
+                error.AddressInUse => "another program (or this server) has the port",
+                error.AddressUnavailable => "not an address of this machine",
+                error.AccessDenied => "not allowed to listen there (ports below 1024 need privileges)",
+                else => @errorName(err),
+            } });
+            return err;
+        };
+        const who = reach(published);
+        if (who.others) {
+            log.warn("!!! --publish {f}: {s} gets to the guest of the client that asks for port {d}.", .{ published, who.text, published.getPort() });
+        } else {
+            log.info("--publish {f}: {s} get to the guest of the client that asks for port {d}", .{ published, who.text, published.getPort() });
+        }
+    }
 
     const icmp: wisp.server.IcmpSockets = if (options.icmp) wisp.server.detectIcmp() else .{};
     if (options.icmp and icmp.families() == 0) {
@@ -282,6 +335,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         .downlink_credit = options.downlink_credit,
         .tcp_icmp_errors = options.icmp and options.tcp_icmp_errors,
         .probe_rate = options.probe_rate,
+        .publish = options.publish,
     });
     var rate_text: [10]u8 = undefined;
     log.info("listening on ws://{f}{s} ({s}, {d} allow / {d} deny rules{s}, {d} streams per connection, rate {s}, udp {s}, half-close {s}, downlink half-close {s}, icmp ipv4 {t}, ipv6 {t}, icmp errors {s}, tcp icmp errors {s} ({s} probes/s), downlink credit {s})", .{
@@ -333,6 +387,11 @@ test parseArgs {
         "4",                    "--no-udp",     "--no-half-close", "--no-icmp",         "--no-downlink-half-close", "--no-icmp-errors", "--no-downlink-credit",
         "--no-tcp-icmp-errors", "--probe-rate", "3",               "--deny-local-nets",
     });
+    const published = try parseArgs(arena, &.{ "--token-file", "t", "--publish", "127.0.0.1:2222", "--publish", "[::1]:2222" });
+    try std.testing.expectEqual(2, published.publish.len);
+    try std.testing.expectEqual(2222, published.publish[0].getPort());
+    try std.testing.expect(published.publish[1] == .ip6);
+    try std.testing.expectEqual(0, o.publish.len);
     try std.testing.expect(o.insecure_no_token);
     try std.testing.expectEqual(7860, o.port);
     try std.testing.expectEqualStrings("/wisp/", o.path);
@@ -360,6 +419,11 @@ test parseArgs {
         &.{ "--token-file", "t", "--max-streams", "0" },
         &.{ "--token-file", "t", "--probe-rate", "-1" },
         &.{ "--token-file", "t", "--port" },
+        &.{ "--token-file", "t", "--publish", "2222" },
+        &.{ "--token-file", "t", "--publish", "127.0.0.1" },
+        &.{ "--token-file", "t", "--publish", "127.0.0.1:0" },
+        &.{ "--token-file", "t", "--publish", "localhost:2222" },
+        &.{ "--token-file", "t", "--publish", "127.0.0.1:2222", "--publish", "127.0.0.1:2222" },
         &.{ "--token-file", "t", "--bogus", "1" },
     };
     for (invalid) |args| {
@@ -367,6 +431,17 @@ test parseArgs {
         for (args, 0..) |a, i| z[i] = try arena.dupeZ(u8, a);
         try std.testing.expectError(error.InvalidArgs, parseArgs(arena, z[0..args.len]));
     }
+}
+
+test reach {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "127.0.0.1:1", false },  .{ "127.1.2.3:1", false }, .{ "[::1]:1", false },
+        .{ "0.0.0.0:1", true },     .{ "[::]:1", true },       .{ "192.168.1.2:1", true },
+        .{ "100.100.1.2:1", true }, .{ "8.8.8.8:1", true },    .{ "[fd00::1]:1", true },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[1], reach(try Io.net.IpAddress.parseLiteral(case[0])).others);
+    try std.testing.expectEqualStrings("EVERYONE on the internet", reach(try Io.net.IpAddress.parseLiteral("8.8.8.8:1")).text);
+    try std.testing.expectEqualStrings("everyone on that address's network", reach(try Io.net.IpAddress.parseLiteral("192.168.1.2:1")).text);
 }
 
 test parseRate {

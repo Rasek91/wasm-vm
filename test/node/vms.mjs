@@ -151,7 +151,7 @@ const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, listS
   await import('../../web/snapshot.js');
 const { createVm, defaultId, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, placesOf, readVm, removeVm, storesOf, updateVm } = await import('../../web/vms.js');
 const { ownerOf } = await import('../../web/trust.js');
-const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl } = await import('../../web/settings.js');
+const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl, usedBefore } = await import('../../web/settings.js');
 
 // Every file, { path: its contents }.
 function files(dir = root, at = '', out = {}) {
@@ -477,6 +477,11 @@ const oldData = async (place) => {
   // Settings: the default VM's are the image's (as an older page has them), the other's its own.
   await remember({ ...settingsOf(new URL('http://page.test/console.html?vm=x')), vm: b.id, ram: '768', smp: '1' });
   assert.equal(JSON.parse(local.get('wasm-vm-settings')).images[''].ram, '512');
+  // The ports into the guest: each VM's own, and what a link may use unasked is that VM's.
+  await remember({ ...settingsOf(new URL(`http://page.test/console.html?vm=${b.id}#wisp=ws://h/&publish=2222:22`)), ram: '768', smp: '1' });
+  assert.deepEqual([usedBefore('image/', await readVm(b.id)).publish, usedBefore('image/').publish], ['2222:22', '']);
+  await remember({ ...settingsOf(new URL(`http://page.test/console.html?vm=${b.id}`)), ram: '768', smp: '1' });
+  assert.equal(usedBefore('image/', await readVm(b.id)).publish, '');
   location = new URL('http://page.test/console.html');
   assert.ok(applyRemembered());
   assert.equal(location.search, '?ram=512&smp=2');

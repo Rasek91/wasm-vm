@@ -6,7 +6,7 @@
 //! Every packet is a type byte, a little-endian u32 stream id and a payload. Stream 0 is the
 //! connection itself: the server's initial CONTINUE (and in v2 the INFO handshake before it).
 //!
-//! Six v2 extensions of wasm-vm's own (ids 0xe0-0xe5, used only when both sides list them in
+//! Seven v2 extensions of wasm-vm's own (ids 0xe0-0xe6, used only when both sides list them in
 //! their INFO, so other servers and clients never see them):
 //! - TCP half-close of the uplink (`ExtensionId.half_close`, no payload either way): the client
 //!   may send SHUTDOWN (type 0xe0, no payload) on a TCP stream after its last DATA, for the FIN of
@@ -65,6 +65,22 @@
 //!     connect, the client gets it as ICMP_ERROR (as for UDP streams, with no `original`: the
 //!     client knows its own SYN), then the CLOSE (0x42) as before. Once the stream is connected
 //!     there are none: the server's TCP deals with them itself (path MTU, retries).
+//! - Published ports (`ExtensionId.publish`, no payload either way; only a server that publishes
+//!   some lists it), for connections from outside to the client's side:
+//!   - LISTEN (type 0xe5, stream 0, a little-endian u16) asks the server to listen on that port. It
+//!     does on the addresses its owner published the port on, and on no other port, for one client at
+//!     a time, until the connection ends.
+//!   - LISTENING (type 0xe6, stream 0, `Listening`) answers it: the port, a reason byte (0: it
+//!     listens; blocked: not published; `port_taken`: another client has it; `listen_failed`: the
+//!     system refused) and the addresses as text.
+//!   - ACCEPT (type 0xe7, `Accept`), from the server for each connection that came in: on a new stream
+//!     with an id the server picks from `inbound_bit` up (`max_accept_id` at most; the client's own
+//!     streams stay below it), the port, how many DATA packets the client may send at first (as the
+//!     CONTINUE on stream 0 says for its own streams) and who connected, as text. Such a stream has
+//!     both half-closes and flow control both ways, whatever other extensions are on (client.zig,
+//!     "Streams the other way"): the server sends at most `inbound_window` bytes of DATA ahead of the
+//!     client's CREDITs. The client answers with a CONTINUE once its end took the connection, or a
+//!     CLOSE with why it didn't.
 
 const std = @import("std");
 
@@ -91,6 +107,11 @@ pub const PacketType = enum(u8) {
     /// The TCP ICMP errors extension, client to server: a CONNECT with the TTL / hop limit of the
     /// connection's packets.
     connect_hop_limit = 0xe4,
+    /// The published ports extension: the client asks the server to listen on a port, the server's
+    /// answer, and a connection that came in on it.
+    listen = 0xe5,
+    listening = 0xe6,
+    accept = 0xe7,
     _,
 };
 
@@ -126,6 +147,11 @@ pub const CloseReason = enum(u8) {
     auth_invalid_password = 0xc0,
     auth_invalid_signature = 0xc1,
     auth_required = 0xc2,
+    /// wasm-vm's, in a LISTENING: another client of the server has the port.
+    port_taken = 0xe0,
+    /// wasm-vm's, in a LISTENING: the server's system doesn't let it listen there (another program
+    /// has the port, ...).
+    listen_failed = 0xe1,
     _,
 };
 
@@ -150,8 +176,19 @@ pub const ExtensionId = enum(u8) {
     downlink_credit = 0xe4,
     /// wasm-vm's: CONNECT_HOP_LIMIT, and ICMP_ERROR for the connects of TCP streams.
     tcp_icmp_errors = 0xe5,
+    /// wasm-vm's: LISTEN, LISTENING and ACCEPT, connections from outside.
+    publish = 0xe6,
     _,
 };
+
+/// Streams for connections from outside (ACCEPT, or web/inbound.js) have this bit in their ids, the
+/// client's own never; a server's are at most `max_accept_id`, the page's own above that.
+pub const inbound_bit = 0x8000_0000;
+pub const max_accept_id = 0xbfff_ffff;
+/// How many bytes of DATA on such a stream may be ahead of the client's CREDITs.
+pub const inbound_window = 1 << 20;
+/// How many of them the client has at once.
+pub const max_inbound = 32;
 
 /// The smallest window the downlink flow control extension takes (two of the server's reads).
 pub const min_downlink_window = 64 << 10;
@@ -199,6 +236,26 @@ pub const IcmpError = struct {
     pub const max_original = 8;
 };
 
+/// The answer to a LISTEN for `port` (the published ports extension).
+pub const Listening = struct {
+    port: u16,
+    /// `listens`, or why not.
+    reason: CloseReason,
+    /// The addresses it listens on, for people.
+    text: []const u8 = "",
+
+    pub const listens: CloseReason = @enumFromInt(0);
+};
+
+/// A connection that came in on the published `port` (the published ports extension).
+pub const Accept = struct {
+    port: u16,
+    /// DATA packets the client may send on the stream at first.
+    window: u32,
+    /// Who connected, for people.
+    from: []const u8,
+};
+
 pub const Payload = union(enum) {
     connect: Connect,
     data: []const u8,
@@ -213,6 +270,10 @@ pub const Payload = union(enum) {
     /// More bytes the TCP stream may send the client (downlink flow control).
     credit: u32,
     connect_hop_limit: ConnectHopLimit,
+    /// The port to listen on.
+    listen: u16,
+    listening: Listening,
+    accept: Accept,
 };
 
 /// A decoded packet. Its slices point into the bytes it was decoded from.
@@ -232,6 +293,9 @@ pub const Packet = struct {
             .hop_limit => .hop_limit,
             .credit => .credit,
             .connect_hop_limit => .connect_hop_limit,
+            .listen => .listen,
+            .listening => .listening,
+            .accept => .accept,
         };
     }
 
@@ -248,6 +312,9 @@ pub const Packet = struct {
             .hop_limit => 1,
             .credit => 4,
             .connect_hop_limit => |c| 4 + c.connect.hostname.len,
+            .listen => 2,
+            .listening => |l| 3 + l.text.len,
+            .accept => |a| 6 + a.from.len,
         };
     }
 
@@ -287,6 +354,17 @@ pub const Packet = struct {
                 body[1] = @intFromEnum(c.connect.stream_type);
                 std.mem.writeInt(u16, body[2..4], c.connect.port, .little);
                 @memcpy(body[4..], c.connect.hostname);
+            },
+            .listen => |port| std.mem.writeInt(u16, body[0..2], port, .little),
+            .listening => |l| {
+                std.mem.writeInt(u16, body[0..2], l.port, .little);
+                body[2] = @intFromEnum(l.reason);
+                @memcpy(body[3..], l.text);
+            },
+            .accept => |a| {
+                std.mem.writeInt(u16, body[0..2], a.port, .little);
+                std.mem.writeInt(u32, body[2..6], a.window, .little);
+                @memcpy(body[6..], a.from);
             },
         }
         return buffer[0..n];
@@ -355,6 +433,17 @@ pub fn decode(bytes: []const u8) DecodeError!Packet {
                 .port = std.mem.readInt(u16, body[2..4], .little),
                 .hostname = body[4..],
             },
+        } },
+        .listen => if (body.len < 2) return error.Truncated else .{ .listen = std.mem.readInt(u16, body[0..2], .little) },
+        .listening => if (body.len < 3) return error.Truncated else .{ .listening = .{
+            .port = std.mem.readInt(u16, body[0..2], .little),
+            .reason = @enumFromInt(body[2]),
+            .text = body[3..],
+        } },
+        .accept => if (body.len < 6) return error.Truncated else .{ .accept = .{
+            .port = std.mem.readInt(u16, body[0..2], .little),
+            .window = std.mem.readInt(u32, body[2..6], .little),
+            .from = body[6..],
         } },
         _ => return error.UnknownType,
     };
@@ -510,6 +599,16 @@ test "packets round-trip" {
             .{ .stream_id = 10, .payload = .{ .connect_hop_limit = .{ .hop_limit = 5, .connect = .{ .stream_type = .tcp, .port = 443, .hostname = "2606:4700::1" } } } },
             "\xe4\x0a\x00\x00\x00\x05\x01\xbb\x012606:4700::1",
         },
+        .{ .{ .stream_id = 0, .payload = .{ .listen = 2222 } }, "\xe5\x00\x00\x00\x00\xae\x08" },
+        .{
+            .{ .stream_id = 0, .payload = .{ .listening = .{ .port = 2222, .reason = Listening.listens, .text = "127.0.0.1:2222" } } },
+            "\xe6\x00\x00\x00\x00\xae\x08\x00127.0.0.1:2222",
+        },
+        .{ .{ .stream_id = 0, .payload = .{ .listening = .{ .port = 80, .reason = .port_taken } } }, "\xe6\x00\x00\x00\x00\x50\x00\xe0" },
+        .{
+            .{ .stream_id = inbound_bit | 3, .payload = .{ .accept = .{ .port = 2222, .window = 16, .from = "10.1.2.3:50000" } } },
+            "\xe7\x03\x00\x00\x80\xae\x08\x10\x00\x00\x0010.1.2.3:50000",
+        },
     };
     var buffer: [64]u8 = undefined;
     for (packets) |case| {
@@ -537,12 +636,40 @@ test "malformed packets" {
         .{ "\xe1\x01\x00\x00\x00\x03\x01\x00\x00\x00\x00\x04\x01\x02\x03", error.Truncated },
         .{ "\xe2\x01\x00\x00\x00", error.Truncated },
         .{ "\xe4\x01\x00\x00\x00\x05\x01\x50", error.Truncated },
+        .{ "\xe5\x00\x00\x00\x00\xae", error.Truncated },
+        .{ "\xe6\x00\x00\x00\x00\xae\x08", error.Truncated },
+        .{ "\xe7\x03\x00\x00\x80\xae\x08\x10\x00\x00", error.Truncated },
     };
     for (cases) |case| try testing.expectError(case[1], decode(case[0]));
     // Trailing bytes after fixed-size payloads are ignored; an unknown stream type decodes (the
     // server answers it with CLOSE 0x41).
     try testing.expectEqual(@as(u32, 5), (try decode("\x03\x01\x00\x00\x00\x05\x00\x00\x00\xff")).payload.@"continue");
     try testing.expectEqual(@as(StreamType, @enumFromInt(3)), (try decode("\x01\x01\x00\x00\x00\x03\x50\x00x")).payload.connect.stream_type);
+}
+
+test "random and damaged packets: decoded within their bytes, and the same again when encoded" {
+    var prng: std.Random.DefaultPrng = .init(270);
+    const r = prng.random();
+    var bytes: [64]u8 = undefined;
+    var again: [80]u8 = undefined;
+    var decoded: u32 = 0;
+    for (0..200_000) |round| {
+        const n = r.uintLessThan(usize, bytes.len + 1);
+        r.bytes(bytes[0..n]);
+        // Mostly the published ports extension's types, else any.
+        if (n > 0 and round % 4 != 0) bytes[0] = r.intRangeAtMost(u8, 0xe5, 0xe7);
+        const p = decode(bytes[0..n]) catch |err| {
+            if (n >= header_len and bytes[0] == 0xe5) try testing.expect(err == error.Truncated and n < header_len + 2);
+            continue;
+        };
+        decoded += 1;
+        const out = try p.encode(&again);
+        try testing.expect(out.len <= n); // (what follows a payload of fixed size is ignored)
+        // (An ICMP error's `original` is cut, and its length isn't in the packet.)
+        try testing.expectEqualSlices(u8, bytes[0..out.len], out);
+        try testing.expectEqualDeep(p, try decode(out));
+    }
+    try testing.expect(decoded > 100_000);
 }
 
 test "v1: the server's first packet is a CONTINUE on stream 0" {

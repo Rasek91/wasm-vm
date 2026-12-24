@@ -11,6 +11,8 @@
 //!             /dev/urandom than the first (the VM generation ID). Skipped where the image has none.
 //!   boot      the page with `#wisp=`: the shell prompt, `uname -a`, http:// and https://example.com
 //!             with `wget` in the guest
+//!   ports     a port of the Wisp server (`--publish`, `&publish=`): an HTTP request to it from this
+//!             machine is answered by a server in the guest, and reset once nothing listens there
 //!   apk       the demo's apk database: `apk update`, every package of /etc/apk/world installed
 //!             (`apk info -e`), `apk add less` installs only less, `apk audit --system` (also
 //!             with `--check-permissions`, owners and modes, on the disk: /bin/bbsuid's 4111) and
@@ -95,7 +97,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,vms,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,reboot,snapshot,vms,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -104,7 +106,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, vms, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, reboot, snapshot, vms, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -239,6 +241,8 @@ const Run = struct {
     /// shared directory's name.
     page_url: []const u8 = "",
     wisp_port: u16 = 0,
+    /// The port of this machine that is the guest's port 8000 (`--publish`).
+    guest_port: u16 = 0,
     token: []const u8 = "",
     share_dir: []const u8 = "",
 
@@ -382,10 +386,12 @@ fn e2e(run: *Run) !void {
     // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init
     // configures none).
     const only = run.options.only;
-    if (run.options.oci == null and (only.contains(.boot) or only.contains(.apk) or only.contains(.overlay) or only.contains(.reboot) or only.contains(.snapshot))) {
+    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.reboot) or only.contains(.snapshot))) {
         run.wisp_port = if (run.options.wisp_port != 0) run.options.wisp_port else try freePort(io);
         const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{run.wisp_port});
-        run.wisp = try spawnLogged(run, &.{ run.options.wasm_vm, "wisp", "--token-file", try arena.dupe(u8, run.path(&buffer, "token")), "--port", wisp_port_text }, "wisp.log");
+        run.guest_port = try freePort(io);
+        const published = try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{run.guest_port});
+        run.wisp = try spawnLogged(run, &.{ run.options.wasm_vm, "wisp", "--token-file", try arena.dupe(u8, run.path(&buffer, "token")), "--port", wisp_port_text, "--publish", published }, "wisp.log");
         try waitListening(run, run.wisp_port, "wasm-vm wisp");
         run.log("wasm-vm wisp: port {d}, a token, the default policy", .{run.wisp_port});
     }
@@ -449,6 +455,7 @@ fn e2e(run: *Run) !void {
             const result: anyerror!void = switch (scenario) {
                 .prebuilt => prebuilt(&page, arena),
                 .boot => boot(&page, arena),
+                .ports => ports(&page, arena),
                 .apk => apk(&page, arena),
                 .overlay => overlay(&page, arena),
                 .reboot => reboot(&page, arena),
@@ -527,7 +534,7 @@ const Page = struct {
         const run = p.run;
         const sep: []const u8 = if (std.mem.findScalar(u8, run.page_url, '?') != null) "&" else "?";
         const hash = switch (kind) {
-            .net, .resumed => try std.fmt.allocPrint(arena, "#wisp=ws://127.0.0.1:{d}/&token={s}", .{ run.wisp_port, run.token }),
+            .net, .resumed => try std.fmt.allocPrint(arena, "#wisp=ws://127.0.0.1:{d}/&publish={d}:8000&token={s}", .{ run.wisp_port, run.guest_port, run.token }),
             .share => try std.fmt.allocPrint(arena, "#share=opfs:{s}", .{run.share_dir}),
             .display => switch (run.options.desktop) {
                 .weston => "#display=1",
@@ -988,6 +995,48 @@ fn boot(p: *Page, arena: std.mem.Allocator) !void {
         p.run.log("FAIL: the bar or the event log doesn't show the Wisp connection: {s}", .{try p.evaluate(arena, "JSON.stringify({ bar: document.getElementById('net-state').textContent, log: window.vmLog?.() })")});
         return error.CheckFailed;
     }
+}
+
+/// A port of the Wisp server's machine (this one) is the guest's port 8000 (web/forward.js).
+fn ports(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .net);
+    const said = "(window.vmLog().find((e) => e.source === 'ports' && /leads to the guest/.test(e.text)) ?? {}).text ?? ''";
+    const listening = try p.waitEvaluate(arena, said, 60) orelse {
+        run.log("FAIL: the page doesn't have port {d}: {s}", .{ run.guest_port, try p.evaluate(arena, "JSON.stringify(window.vmLog())") });
+        return error.CheckFailed;
+    };
+    run.log("ok: {s}", .{listening});
+    _ = try p.check(arena, .{ .command = "(while [ ! -e /tmp/ports-over ]; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nfrom %s\\n' $((40 + 2)) | nc -l -p 8000 >> /tmp/request; done) > /dev/null 2>&1 & sleep 1; echo started-$((40 + 2))", .expect = &.{"started-42"} });
+    const answer = try request(run, arena);
+    if (std.mem.find(u8, answer, "from 42") == null) {
+        run.log("FAIL: the answer from port {d}: '{s}'", .{ run.guest_port, answer });
+        return error.CheckFailed;
+    }
+    // The last nc of the loop is waiting: it takes one more.
+    _ = try p.check(arena, .{ .command = "cat /tmp/request; touch /tmp/ports-over; echo over-$((40 + 2))", .expect = &.{ "GET /hello", "over-42" } });
+    _ = try request(run, arena);
+    _ = try p.check(arena, .{ .command = "sleep 1; netstat -ltn; echo listed-$((40 + 2))", .expect = &.{"listed-42"}, .reject = &.{":8000 "} });
+    if (request(run, arena)) |text| {
+        run.log("FAIL: nothing listens in the guest, and yet: '{s}'", .{text});
+        return error.CheckFailed;
+    } else |err| if (err != error.ConnectionResetByPeer) return err;
+    run.log("ok: port {d} is answered by the guest, and reset when nothing listens there: {s}", .{ run.guest_port, try p.evaluate(arena, "window.vmLog().filter((e) => e.source === 'ports').map((e) => e.text).join('; ')") });
+}
+
+/// An HTTP request to the port that leads into the guest, and all that comes back.
+fn request(run: *Run, arena: std.mem.Allocator) ![]const u8 {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(run.guest_port) };
+    const stream = try address.connect(run.io, .{ .mode = .stream });
+    defer stream.close(run.io);
+    var writer = stream.writer(run.io, &.{});
+    try writer.interface.writeAll("GET /hello HTTP/1.0\r\n\r\n");
+    var buffer: [1024]u8 = undefined;
+    var reader = stream.reader(run.io, &buffer);
+    return reader.interface.allocRemaining(arena, .limited(64 << 10)) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => return err,
+    };
 }
 
 /// The demo's apk database: what build/demo-image.sh installed is what apk sees installed.

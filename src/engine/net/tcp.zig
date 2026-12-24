@@ -433,7 +433,10 @@ pub const Conn = struct {
             const acked = s.ack -% c.snd_una;
             const data = @min(acked, c.down.len);
             c.down.discard(data);
-            if (acked > data and c.remote_fin) c.fin_acked = true;
+            if (acked > data and c.remote_fin) {
+                c.fin_acked = true;
+                c.last_down = now; // (the guest's time to close starts here, however long ago the last byte was)
+            }
             c.snd_una = s.ack;
             if (lt(c.snd_nxt, c.snd_una)) c.snd_nxt = c.snd_una;
             c.dupacks = 0;
@@ -767,6 +770,30 @@ test "handshake, data both ways, FINs" {
     const last = c.output(6, &buf).?;
     try testing.expectEqual(p.seq + 1, last.ack);
     try testing.expect(c.finished());
+}
+
+test "the guest's time to close after the remote's FIN, on a connection that was quiet before" {
+    var t: TestConn = .{};
+    var p: Peer = .{ .seq = 100 };
+    defer p.received.deinit(testing.allocator);
+    try t.establish(&p);
+    const c = &t.c;
+    var buf: [2048]u8 = undefined;
+    // Not a byte either way until the remote closes.
+    const closed = 10 * fin_wait_ms;
+    c.remoteClosed(true);
+    const f = c.output(closed, &buf).?;
+    try p.deliver(testing.allocator, f, "");
+    try testing.expectEqual(.ok, c.input(closed, p.ackSeg()));
+    c.tick(closed + fin_wait_ms);
+    try testing.expectEqual(.established, c.state);
+    // What the guest sends then gives it more.
+    try testing.expectEqual(.ok, c.input(closed + fin_wait_ms, .{ .seq = p.seq, .ack = p.rcv_nxt, .flags = ack | psh, .wnd = 100, .data = "late" }));
+    c.up.discard(4);
+    c.tick(closed + 2 * fin_wait_ms);
+    try testing.expectEqual(.established, c.state);
+    c.tick(closed + 2 * fin_wait_ms + 1);
+    try testing.expectEqual(.closed, c.state);
 }
 
 test "the guest's FIN: linger, then the stream closes and a FIN follows" {
