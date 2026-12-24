@@ -942,6 +942,11 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     name resolves to and connects only to a checked one.
   - `--origin https://<owner>.github.io` accepts only that page (and what isn't a browser, such as
     `curl`); `--max-conns` limits the connections.
+  - Connections don't pile up: 10 s for a request to arrive, 60 s idle between two, 30 s to connect
+    to the site and 30 s for it to start answering (504), 60 s without a byte of its answer (a slow
+    download that goes on has no limit), 5 minutes for a client that takes none of it (a paused
+    machine). With `--max-conns` connections open, a new one takes the place of the one that has
+    waited longest for a request; if all are at work, it gets a 503.
   - It is for `fetch()` only: a URL of the proxy opened in a tab or a frame is refused (403), and
     every response carries `Content-Security-Policy: sandbox; default-src 'none'` and
     `X-Content-Type-Options: nosniff`, so a site's HTML can't run as a page of the proxy's own
