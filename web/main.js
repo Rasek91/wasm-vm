@@ -267,6 +267,7 @@ import { askLocalNetwork, lnaTarget, lnaText } from './lna.js';
 import { netOptions, shownUrl, wispToken, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
+import { Inbound } from './inbound.js';
 import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, filesPanel } from './sharefiles.js';
 import { imageDisks } from './disk.js';
@@ -367,6 +368,13 @@ function leaveFor(url) {
 }
 // The network's end in the page: net.js WispSocket, fetchnet.js FetchNet, or tailnet.js TailNet.
 let wisp = null;
+// The page's connections into the guest (inbound.js); `toGuestNet` posts to its network, vCPU 0's
+// worker, and ends them when that starts over.
+const inbound = new Inbound((message, transfer) => workers[0]?.postMessage(message, transfer));
+const toGuestNet = (message, transfer) => {
+  if (message.type === 'net-open' || message.type === 'net-close') inbound.reset(message.type === 'net-open');
+  workers[0]?.postMessage(message, transfer);
+};
 // The network's state for the status line and window.vmLive (set by main).
 let net = null;
 // The display (display.js Display), once the guest has one: the extra keys go to it while it has
@@ -869,6 +877,7 @@ function tailnetControls(s) {
 function finish(result) {
   for (const w of workers) w.terminate();
   workers = [];
+  inbound.reset(false);
   // (The outcome is what the status line says now.)
   netWaits.page = netWaits.worker = netWait = null;
   clearInterval(netWaitTimer);
@@ -1354,7 +1363,7 @@ async function main() {
       status('starting the fetch network');
       if (network.proxy) proxyAccess(network.proxy.prefix);
       wisp = await FetchNet.start(network, {
-        deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
+        deliver: toGuestNet,
         onStatus: (s) => {
           if (!net) return;
           net.socket = s;
@@ -1368,7 +1377,7 @@ async function main() {
   // The Tailscale network logs in while the machine boots (tailnet.wasm loads only now).
   if (network?.mode === 'tailscale' && !replay) {
     wisp = TailNet.start(network, {
-      deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
+      deliver: toGuestNet,
       onStatus: (s) => {
         tailnetControls(s);
         netBadge(s.summary);
@@ -1426,6 +1435,11 @@ async function main() {
   const files = filesPanel(document.getElementById('files'), document.getElementById('files-pick'), shareFiles, noShare);
   document.getElementById('files-button').onclick = files.toggle;
   window.vmShare = shareFiles; // (tests)
+  // vmConnect(port, { from }): a TCP connection into the guest (inbound.js).
+  window.vmConnect = (port, options) => {
+    if (!network) throw new Error('the machine has no network');
+    return inbound.connect(port, options);
+  };
   const { pages, enginePages, windowPages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null,
     kinds.gl, kinds.venus);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
@@ -1938,7 +1952,7 @@ async function main() {
         if ((network?.mode === 'fetch' || network?.mode === 'tailscale') && !replay) wisp?.open();
         if (network?.mode === 'wisp' && !replay) {
           wisp = new WispSocket(network, {
-            deliver: (message, transfer) => workers[0]?.postMessage(message, transfer),
+            deliver: toGuestNet,
             onStatus: (s) => {
               net.socket = s;
               netBadge(wispSummary(s));
@@ -1955,7 +1969,7 @@ async function main() {
         live();
         break;
       case 'net-send':
-        wisp?.send(data.packets);
+        wisp?.send(inbound.out(data.packets));
         break;
       case 'net-failed':
         wisp?.restart(network.mode === 'fetch' ? 'the fetch network broke the protocol' : network.mode === 'tailscale' ?
@@ -2095,6 +2109,7 @@ async function main() {
     window.vmStopped = { reason: result.reason, pc: result.pc, cpu: result.cpu };
     for (const w of workers) w.terminate();
     workers = [];
+    inbound.reset(false);
     if (network?.mode === 'wisp') {
       wisp?.stop();
       wisp = null;

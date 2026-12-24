@@ -41,6 +41,11 @@
 //!   stream each. IPv6 destinations go to the server as IPv6 literals: it connects over IPv6 if
 //!   it can, and if it can't, the stream is refused at once and the guest falls back to IPv4 (an
 //!   RST for TCP, an ICMPv6 unreachable for UDP). Connections to the gateway are refused.
+//! - TCP into the guest (`connectGuest`): the page opens these for connections from outside it lets
+//!   in. The guest sees them coming from the gateway (10.0.2.2) and a port of 49152-65535, whoever
+//!   connects: it always has a way to answer that address, on its own segment, also without a
+//!   default route, and a real source could be one of the guest's own (127.0.0.1 on the page's
+//!   machine, a container network of the guest's). They go to 10.0.2.15, over IPv4 only.
 //! - DNS: what the guest sends to a DNS address (port 53, UDP or TCP) goes to the resolver
 //!   (`Config.resolver`, default 1.1.1.1:53), and the replies come back from the DNS address.
 //!
@@ -194,6 +199,8 @@ pub const icmp_idle_ms = 30_000;
 pub const probe_timeout_ms = 20_000;
 /// The guest's TTL / hop limit below which its SYNs are traceroute's probes.
 const default_ttl = 64;
+/// The gateway's ports for connections into the guest: from here to the last.
+const first_dynamic_port = 49152;
 
 /// Wisp stream users: the connection's index, with this bit for UDP flows, this one for ICMP
 /// flows; the IPv6 probe.
@@ -227,6 +234,8 @@ pub const Stats = struct {
     up: u64 = 0,
     down: u64 = 0,
     held: u64 = 0,
+    /// Connections into the guest that it took.
+    tcp_inbound: u64 = 0,
 };
 
 const TcpEntry = struct {
@@ -249,6 +258,13 @@ const TcpEntry = struct {
     probe: bool = false,
     syn_ttl: u8 = 0,
     ip_id: u16 = 0,
+    /// A connection into the guest: `addr` and `port` are the gateway's end.
+    inbound: bool = false,
+    /// The opener knows that the guest took it.
+    told: bool = false,
+    /// Why the stream closes if the connection ends without both FINs (into the guest; the server
+    /// of the others only hears that the guest is gone).
+    lost: CloseReason = .voluntary,
 };
 
 const UdpFlow = struct {
@@ -547,14 +563,15 @@ pub const Stack = struct {
                 continue;
             }
             c.tick(now);
-            const give_up = if (s.client.half_close) e.shut and c.halfClosedIdle(now) else c.wantsStreamClose(now);
+            const give_up = if (s.halfClose(e)) e.shut and c.halfClosedIdle(now) else c.wantsStreamClose(now);
             if (give_up) {
                 s.closeStream(e, .voluntary);
                 if (e.stream == 0) c.remoteClosed(true);
             }
             // Data from the guest for a stream that is gone: it can't be delivered.
             if (e.stream == 0 and c.up.len > 0) c.abort();
-            if (c.state == .closed) s.closeStream(e, .voluntary);
+            if (c.state == .closed) s.closeStream(e, e.lost);
+            s.opened(e);
             s.flushUp(e);
             s.shutdownUp(e);
             s.grantDown(e);
@@ -599,6 +616,7 @@ pub const Stack = struct {
     /// Sends what the guest wrote, as far as the stream's window and the outbox allow.
     fn flushUp(s: *Stack, e: *TcpEntry) void {
         const c = &e.conn;
+        if (e.inbound and !e.told) return;
         while (e.stream != 0 and c.up.len > 0) {
             const n = @min(c.up.len, wisp.max_data);
             const parts = c.up.slices(0, n);
@@ -611,16 +629,31 @@ pub const Stack = struct {
     /// Tells the server what the guest took from the connection's buffer since the last CREDIT
     /// (downlink flow control), once it is `credit_step` or more.
     fn grantDown(s: *Stack, e: *TcpEntry) void {
-        if (!s.client.credit or e.stream == 0) return;
+        if (!(s.client.credit or e.inbound) or e.stream == 0) return;
         const taken = e.conn.down_total - e.conn.down.len;
         const n = taken - e.credited;
         if (n < credit_step) return;
         if (s.client.grant(e.stream, @intCast(n))) e.credited = taken;
     }
 
+    /// Whether the guest's FIN can go to the other side on its own.
+    fn halfClose(s: *const Stack, e: *const TcpEntry) bool {
+        return s.client.half_close or e.inbound;
+    }
+
+    /// Tells who opened a connection into the guest once the guest took it, before anything else
+    /// goes out on the stream.
+    fn opened(s: *Stack, e: *TcpEntry) void {
+        if (!e.inbound or e.told or e.stream == 0 or e.conn.state != .established) return;
+        if (!s.client.accepted(e.stream)) return;
+        e.told = true;
+        e.lost = .network_error;
+        s.stats.tcp_inbound += 1;
+    }
+
     /// Passes the guest's FIN on (the half-close extension), once what came before it went out.
     fn shutdownUp(s: *Stack, e: *TcpEntry) void {
-        if (!s.client.half_close or e.shut or e.stream == 0 or !e.conn.wantsShutdown()) return;
+        if (!s.halfClose(e) or e.shut or e.stream == 0 or !e.conn.wantsShutdown()) return;
         if (s.client.shutdown(e.stream)) e.shut = true;
     }
 
@@ -798,6 +831,7 @@ pub const Stack = struct {
     fn handleIcmp(s: *Stack, p: ipv4.Packet) void {
         // Echo requests: to the gateway's addresses answered here, others through Wisp.
         const m = p.payload;
+        if (m.len >= 8 and m[0] == 3 and s.isOurs(p.dst)) return s.guestUnreachable(m);
         if (m.len < 8 or m[0] != 8) return s.drop();
         if (!s.isOurs(p.dst)) return s.echoOut(mapped(p.src), mapped(p.dst), m, p.ttl);
         const at = eth.header_len + ipv4.header_len;
@@ -811,6 +845,26 @@ pub const Stack = struct {
         s.ipHeader(out, p.dst, s.cfg.guest, ipv4.proto_icmp, 0, m.len);
         eth.write(out, s.cfg.guest_mac, s.cfg.gateway_mac, eth.type_ipv4);
         s.queue(out[0 .. at + m.len]);
+    }
+
+    /// The guest's ICMP destination unreachable `m` to the gateway: its firewall rejects our SYN of
+    /// a connection into it (iptables' REJECT answers with one by default, not with an RST).
+    fn guestUnreachable(s: *Stack, m: []const u8) void {
+        const quoted = m[8..];
+        if (quoted.len < ipv4.header_len or quoted[9] != ipv4.proto_tcp) return s.drop();
+        const at = @as(usize, quoted[0] & 0xf) * 4;
+        if (at < ipv4.header_len or quoted.len < at + 8) return s.drop();
+        const port = std.mem.readInt(u16, quoted[at..][0..2], .big);
+        const guest_port = std.mem.readInt(u16, quoted[at + 2 ..][0..2], .big);
+        const e = s.findTcp(mapped(quoted[16..20].*), guest_port, mapped(quoted[12..16].*), port) orelse return s.drop();
+        if (e.conn.state != .syn_sent or std.mem.readInt(u32, quoted[at + 4 ..][0..4], .big) != e.conn.iss) return s.drop();
+        e.lost = switch (m[1]) {
+            0, 1 => .unreachable_host,
+            9, 10, 13 => .blocked,
+            else => .connection_refused,
+        };
+        e.conn.state = .closed;
+        s.closeStream(e, e.lost);
     }
 
     /// ICMPv6 from the guest: Neighbor Discovery and echo requests for the gateway's addresses.
@@ -1170,6 +1224,47 @@ pub const Stack = struct {
         s.queue(out[0 .. at + udp.header_len + r.len]);
     }
 
+    /// Opens a TCP connection from the gateway to the guest's `port` for the stream `id`, which the
+    /// caller picked (wisp/client.zig: with `inbound_bit`, and none that is open); `window`: how many
+    /// DATA packets the client may send on it at first. What becomes of it goes out on the stream:
+    /// a CONTINUE or a CLOSE with the reason. `held`: the outbox is full, try again once it is empty.
+    pub fn connectGuest(s: *Stack, id: u32, port: u16, window: u32) Feed {
+        if (!wisp.Client.isInbound(id) or s.client.find(id) != null or port == 0) return .failed;
+        if (!s.client.ready()) return s.refused(id, .unreachable_host);
+        const index = for (s.tcp, 0..) |e, i| {
+            if (e.conn.state == .free) break i;
+        } else return s.refused(id, .throttled);
+        const addr = mapped(s.cfg.gateway);
+        const guest = mapped(s.cfg.guest);
+        const isn = s.nextIsn();
+        // Any that isn't in use: the guest may still remember the last ones (TIME_WAIT).
+        var from: u16 = first_dynamic_port + @as(u16, @truncate((isn >> 12) % (0x10000 - first_dynamic_port)));
+        while (s.findTcp(guest, port, addr, from) != null) from = if (from == 0xffff) first_dynamic_port else from + 1;
+        if (!s.client.accept(id, window, @intCast(index))) return s.refused(id, .throttled);
+        const e = &s.tcp[index];
+        e.* = .{
+            .conn = e.conn,
+            .addr = addr,
+            .port = from,
+            .guest = guest,
+            .guest_port = port,
+            .stream = id,
+            .inbound = true,
+            .lost = .connect_timeout,
+        };
+        e.conn.connect(s.now, isn, @intCast(max_frame - tcpPayloadAt(addr)));
+        return .accepted;
+    }
+
+    fn refused(s: *Stack, id: u32, reason: CloseReason) Feed {
+        return if (s.client.refuse(id, reason)) .accepted else .held;
+    }
+
+    fn nextIsn(s: *Stack) u32 {
+        s.isn = s.isn *% 1_103_515_245 +% 12_345 +% @as(u32, @truncate(@as(u64, @bitCast(s.now))));
+        return s.isn;
+    }
+
     fn handleTcp(s: *Stack, p: Packet) void {
         const t = tcp.parse(p.payload) orelse return s.drop();
         const seg = t.seg;
@@ -1186,14 +1281,19 @@ pub const Stack = struct {
             if (c.state != .free) return s.drop();
             return s.newTcp(p, t);
         }
-        if (seg.flags & tcp.syn != 0 and seg.flags & tcp.ack == 0 and c.state != .connecting and c.state != .syn_received) {
+        if (seg.flags & tcp.syn != 0 and seg.flags & tcp.ack == 0 and !e.inbound and c.state != .connecting and c.state != .syn_received) {
             // The guest reuses the port pair: the old connection is over.
             s.closeStream(e, .voluntary);
             c.state = .free;
             e.stream = 0;
             return s.newTcp(p, t);
         }
-        if (c.input(s.now, seg) == .reset) s.closeStream(e, .voluntary);
+        const waiting = c.state == .syn_sent;
+        if (c.input(s.now, seg) == .reset) {
+            if (waiting) e.lost = .connection_refused;
+            s.closeStream(e, e.lost);
+        }
+        s.opened(e);
         if (e.stream == 0 and c.up.len > 0) c.abort();
         s.flushUp(e);
         s.shutdownUp(e);
@@ -1239,18 +1339,18 @@ pub const Stack = struct {
             s.client.connect(.tcp, hostName(&host, remote), remote_port, @intCast(index))) orelse
             return if (ttl_limited) s.drop() else s.reset(p, t);
         const e = &s.tcp[index];
-        e.addr = p.dst;
-        e.port = t.dst_port;
-        e.guest = p.src;
-        e.guest_port = t.src_port;
-        e.stream = stream;
-        e.shut = false;
-        e.credited = 0;
-        e.probe = ttl_limited;
-        e.syn_ttl = p.ttl;
-        e.ip_id = p.id;
-        s.isn = s.isn *% 1_103_515_245 +% 12_345 +% @as(u32, @truncate(@as(u64, @bitCast(s.now))));
-        e.conn.open(s.now, seg, s.isn, @intCast(max_frame - tcpPayloadAt(p.dst)));
+        e.* = .{
+            .conn = e.conn,
+            .addr = p.dst,
+            .port = t.dst_port,
+            .guest = p.src,
+            .guest_port = t.src_port,
+            .stream = stream,
+            .probe = ttl_limited,
+            .syn_ttl = p.ttl,
+            .ip_id = p.id,
+        };
+        e.conn.open(s.now, seg, s.nextIsn(), @intCast(max_frame - tcpPayloadAt(p.dst)));
         if (s.client.find(stream).?.connected) e.conn.connected(s.now);
         s.stats.tcp_opened += 1;
     }
