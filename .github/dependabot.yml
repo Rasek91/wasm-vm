@@ -1,0 +1,14 @@
+# The workflows' actions are pinned to commits: once a week, one pull request with their new versions.
+# (A version waits a week first: a bad one is usually found by then. These pull requests build
+# everything but push nothing: pages.yml, wisp.yml.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']

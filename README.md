@@ -1619,7 +1619,8 @@ registry).
 
 ### Images: ghcr.io, and the site's static registry
 The workflows push every image to the GitHub Container Registry, under
-`ghcr.io/<owner>/wasm-vm/`, with the `GITHUB_TOKEN` (`packages: write`), labelled with
+`ghcr.io/<owner>/wasm-vm/`, with the `GITHUB_TOKEN` (`packages: write`, only in a job that pushes
+what another one built, and not for pull requests from forks or Dependabot's), labelled with
 `org.opencontainers.image.source` (so the packages show on the repository's page):
 
 | what | where | how to use it |

@@ -3,8 +3,9 @@ name: wisp
 # The Wisp server's container (build/Dockerfile.wisp) for linux/amd64 and linux/arm64, pushed to
 # ghcr.io/<owner>/wasm-vm/wisp with the GITHUB_TOKEN: on main as `main` and `sha-<commit>`, on a
 # version tag v1.2.3 as `1.2.3`, `1.2` and `latest`, and on a pull request from this repository as
-# `pr-<number>` (pull requests from forks only build it). Each pushed platform is then run on a
-# runner of its own architecture: /healthz answers, a WebSocket without the token gets a 401.
+# `pr-<number>` (pull requests from forks and Dependabot's only build it). Each pushed platform is
+# then run on a runner of its own architecture: /healthz answers, a WebSocket without the token gets
+# a 401.
 
 on:
   push:
@@ -20,24 +21,20 @@ concurrency:
   group: wisp-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PUSH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-
 jobs:
   image:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     outputs:
       image: ${{ steps.name.outputs.image }}
-      digest: ${{ steps.build.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - id: name
         run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/wisp" >> "$GITHUB_OUTPUT"
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ steps.name.outputs.image }}
           tags: |
@@ -54,33 +51,65 @@ jobs:
             org.opencontainers.image.description=The Wisp server of wasm-vm (TCP and UDP for the VM in the browser), wasm-vm wisp on an empty image
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
-      - uses: docker/setup-buildx-action@v3
-      - if: env.PUSH == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       # Both platforms are cross-compiled on this runner (the Dockerfile's build stage runs on the
-      # build platform), so no emulation is needed.
-      - id: build
-        uses: docker/build-push-action@v6
+      # build platform), so no emulation is needed. The image goes into a file, an OCI layout, which
+      # the push job pushes as it is.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: build/Dockerfile.wisp
           platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUSH == 'true' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=oci,dest=${{ runner.temp }}/wisp-image.tar
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           provenance: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - run: echo "${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wisp-image
+          path: ${{ runner.temp }}/wisp-image.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
 
-  run:
+  # The only job that may write packages: it runs nothing of the repository's, it only pushes what the
+  # image job built. (Not for pull requests from forks, which can't write packages, nor Dependabot's,
+  # whose new versions of actions nobody has looked at yet.)
+  push:
     needs: image
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wisp-image
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
+      - id: push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          TAGS: ${{ needs.image.outputs.tags }}
+        run: |
+          echo "$TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          digest=$(tar -xOf wisp-image.tar index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("not one image") end')
+          # (TAGS: a line for each, <image>:<tag>.)
+          tags=$(sed 's/.*://' <<< "$TAGS" | paste -sd,)
+          oras cp --from-oci-layout "wisp-image.tar@$digest" "$IMAGE:$tags"
+          [ "$(oras manifest fetch --descriptor "$IMAGE:${tags%%,*}" | jq -r .digest)" = "$digest" ]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE:$tags: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # (Skipped with the push.)
+  run:
+    needs: [image, push]
     strategy:
       matrix:
         include:
@@ -90,17 +119,16 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     permissions:
-      contents: read
       packages: read
     steps:
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: docker run the ${{ matrix.arch }} image
         env:
-          IMAGE: ${{ needs.image.outputs.image }}@${{ needs.image.outputs.digest }}
+          IMAGE: ${{ needs.image.outputs.image }}@${{ needs.push.outputs.digest }}
         run: |
           docker pull --platform linux/${{ matrix.arch }} "$IMAGE"
           arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")

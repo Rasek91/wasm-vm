@@ -36,7 +36,8 @@ alpine_minirootfs() {
   local file=alpine-minirootfs-$1-aarch64.tar.gz sum=${ALPINE_MINIROOTFS[$1]:-}
   [ -n "$sum" ] || { echo "$file: its SHA-256 isn't in build/alpine.sh" >&2; return 1; }
   mkdir -p "$2"
-  echo "$sum  $2/$file" | sha256sum -c --status 2>/dev/null && return
+  # (Quiet: of a file that isn't there yet, some versions say "FAILED" even with --status.)
+  echo "$sum  $2/$file" | sha256sum -c > /dev/null 2>&1 && return
   alpine_download "$2/$file" "v${1%.*}/releases/aarch64/$file" || return 1
   echo "$sum  $2/$file" | sha256sum -c --status && return
   echo "$MIRROR: $file isn't Alpine's: its SHA-256 isn't the one in build/alpine.sh" >&2
