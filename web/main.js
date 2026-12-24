@@ -105,7 +105,7 @@
 //                    bar). The auth key: the start page or Settings keep it in this tab (an old
 //                    link's &authkey= is moved there at once, secrets.js); without one the bar
 //                    shows Tailscale's login link. See tailnet.js.
-//   #share=opfs[:<dir>]|pick[:new]|off&tag=<tag>
+//   #share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
 //                    the OPFS directory <dir> (default share; not the OPFS root nor the
 //                    site's own data, opfs.js guestPath) or a folder picked after a click on the
@@ -113,7 +113,8 @@
 //                    browser asks for permission; pick:new picks another), see share.js. Modes,
 //                    owners, times and symbolic links are kept in the directory's .wasm-vm-meta.json
 //                    (sharemeta.js). Without it a Linux guest (not check mode's) shares the OPFS
-//                    directory share; off: no shared directory. "Files" and files dropped on the page
+//                    directory share, an image of another site one of its own (own: any image's
+//                    own); off: no shared directory. "Files" and files dropped on the page
 //                    add files to it and download its files (sharefiles.js).
 //   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>:<token>
 //                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
@@ -157,6 +158,10 @@
 //                    command line. window.vmDesktop says when the desktop is up ({ up, ms, name }:
 //                    its clipboard module's first word, clipboard.js), and window gets a `vm-desktop`
 //                    event then (the event log, log.js, an entry).
+//
+// A link that starts something of another site (an image, a kernel, a snapshot, an OCI image), a
+// command line, a server the visitor hasn't used or another shared folder is asked about first
+// (trust.js, askAboutLink), once per origin.
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
@@ -259,13 +264,13 @@ import { GuestClipboard } from './clipboard.js';
 import { layout, memoryDescriptor } from './vm.js';
 import { logEvent } from './log.js';
 import { askLocalNetwork, lnaTarget, lnaText } from './lna.js';
-import { netOptions, shownUrl, WispSocket } from './net.js';
+import { netOptions, shownUrl, wispToken, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, filesPanel } from './sharefiles.js';
 import { imageDisks } from './disk.js';
-import { guestDirectory, opfsDirectory } from './opfs.js';
+import { guestDirectory, opfsDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
 import { DISKS, diskId, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, removeSnapshot, resetImage, sha256 } from './snapshot.js';
@@ -273,8 +278,9 @@ import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, store
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
-import { applyRemembered, defaultCpus, settingsPanel } from './settings.js';
-import { dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
+import { applyRemembered, defaultCpus, settingsPanel, usedBefore } from './settings.js';
+import { accept, accepted, linkQuestion, ownerOf, takeMark } from './trust.js';
+import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -956,6 +962,31 @@ function summary({ insns, ms, stats }, cpus) {
   return parts.join(' · ');
 }
 
+// What a link starts that isn't the site's own (trust.js: an image of another site, a server the
+// visitor hasn't used...) is asked about, once, before anything of it is fetched. Throws if the
+// visitor says no. "Without my files" goes into the URL (#share=own), so it stays so. A test's page
+// has window.vmLinkAllowed = true (set by a script: no link can), and isn't asked.
+async function askAboutLink() {
+  const question = () => linkQuestion({ search: params, hash: new URLSearchParams(location.hash.slice(1)), accepted: accepted(),
+    used: usedBefore(params.get('image')), token: (url) => wispToken(url) !== '' });
+  let link = question();
+  // (Read in any case: the mark is for one visit.)
+  const own = takeMark(location.href);
+  if (link.ids.length === 0 || window.vmLinkAllowed === true) return link;
+  if (!own) {
+    status('a link opened this page: start its machine?');
+    const answer = await askStart(document.getElementById('link'), link);
+    if (!answer) throw new Error('not started: cancelled (Power on asks again)');
+    if (answer === 'own') {
+      const rest = location.hash.slice(1).split('&').filter((p) => p && !/^share(=|$)/.test(p));
+      history.replaceState(history.state, '', `${location.pathname}${location.search}#${[...rest, 'share=own'].join('&')}`);
+      link = question();
+    }
+  }
+  accept(link);
+  return link;
+}
+
 async function main() {
   // A shared memory needs SharedArrayBuffer, which browsers only allow on cross-origin isolated
   // pages: served with Cross-Origin-Opener-Policy: same-origin and
@@ -1000,6 +1031,7 @@ async function main() {
   // #oci=...&auth=: out of the URL before anything else reads it (after the reloads above, which
   // need it still).
   const ociAuth = takeAuth();
+  const link = await askAboutLink();
   if (seed !== null && !(seed >= 0 && seed <= 0xffffffff && seed % 1 === 0)) throw new Error(`?seed must be 0 to 2^32 - 1, not ${seed}`);
   if (rtc !== null && !(rtc >= 0 && rtc < 2 ** 43)) throw new Error(`?rtc must be now or seconds since 1970, not ${params.get('rtc')}`);
   if (params.has('catchup') && !['0', '1'].includes(params.get('catchup'))) throw new Error(`?catchup must be 0 or 1, not ${params.get('catchup')}`);
@@ -1348,15 +1380,19 @@ async function main() {
   }
   // Without #share= a Linux guest gets the OPFS directory share (not in check mode; resuming a
   // snapshot, only if it had a shared directory, an OPFS one by its name), if the browser has OPFS.
+  // One of another site (its image, or the snapshot: ?import=) gets a directory of its own instead.
+  const ownDir = ownShare(hex(await sha256(link.place)));
+  const from = snapshot?.imported?.name ?? '';
+  const foreign = link.foreign || (/^https?:\/\//.test(from) && ownerOf([from]) !== '');
   let shareFallback = null;
   if (!bare && !check) {
     const had = snapshot ? snapshot.devices?.share ?? null : 'opfs';
-    shareFallback = had === null ? null : had.startsWith('opfs') ? had : 'pick';
+    shareFallback = had === null ? null : foreign || had === `opfs:${ownDir}` ? 'own' : had.startsWith('opfs') ? had : 'pick';
   }
   const shareAsked = new URLSearchParams(location.hash.slice(1)).has('share');
   let share;
   try {
-    share = shareOptions(location.hash, shareFallback);
+    share = shareOptions(location.hash, shareFallback, { own: ownDir, foreign });
   } catch (e) {
     // (The guest has the device: it can't go on without one, but it can with another folder.)
     if (!snapshot || shareAsked) throw e;

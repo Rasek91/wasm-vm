@@ -34,6 +34,11 @@
 //!             xfce4-terminal) runs, its window is on the canvas, and keys typed on the canvas reach
 //!             its shell; then the page with `#desktop=0` alone (the image's own display, vm.json's
 //!             "display"): no desktop, and tty1 as above
+//!   link      a link that names another site's image and a folder of the visitor's: the page asks
+//!             first, with Cancel focused, having asked that site for nothing, and Cancel starts
+//!             nothing; the site's own image doesn't ask, nor does the start page's Start. (The
+//!             other scenarios' pages have window.vmLinkAllowed, web/main.js: nobody is there to
+//!             answer about their Wisp server and folder.)
 //!   smp8      the most vCPUs, 8 (?smp=8, whatever --smp says), on each engine (?mem=32, then
 //!             ?mem=64): the prompt, `nproc` and the online CPUs, CPU 7 offline and back, then 8
 //!             shell loops at once, one pinned to each CPU (a cgroup's cpuset): every loop ends on
@@ -81,7 +86,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,apk,overlay,reboot,snapshot,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -90,7 +95,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display, smp8 };
+pub const Scenario = enum { prebuilt, boot, apk, overlay, reboot, snapshot, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -416,6 +421,7 @@ fn e2e(run: *Run) !void {
 
     var page: Page = .{ .run = run, .cdp = &cdp, .session = session };
     defer page.stop_reason.deinit(gpa);
+    try page.allowLinks(arena, true);
     if (run.options.oci != null) {
         try ociBoot(&page, arena);
     } else if (run.options.record) |file| {
@@ -439,6 +445,7 @@ fn e2e(run: *Run) !void {
                 .snapshot => snapshot(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
+                .link => link(&page, arena),
                 .smp8 => smp8(&page, arena),
             };
             if (result) {
@@ -478,6 +485,8 @@ const Page = struct {
     run: *Run,
     cdp: *Cdp,
     session: []const u8,
+    /// The script that keeps the page from asking about its URL (allowLinks), "" for none.
+    allowed: []const u8 = "",
     /// What the page in the tab was opened for (null: nothing usable).
     kind: ?Kind = null,
     /// The page's performance.timeOrigin: a new one means the page was loaded again. `stale` is
@@ -542,6 +551,19 @@ const Page = struct {
             return error.PageFailed;
         }
         p.restart();
+    }
+
+    /// Whether the pages opened from now on start what their URL says without asking (web/main.js
+    /// askAboutLink).
+    fn allowLinks(p: *Page, arena: std.mem.Allocator, on: bool) !void {
+        if (on == (p.allowed.len > 0)) return;
+        if (on) {
+            const added = try p.cdp.call(arena, p.session, "Page.addScriptToEvaluateOnNewDocument", .{ .source = "window.vmLinkAllowed = true;" });
+            p.allowed = getString(added, "identifier") orelse return error.BadAnswer;
+        } else {
+            _ = try p.cdp.call(arena, p.session, "Page.removeScriptToEvaluateOnNewDocument", .{ .identifier = p.allowed });
+            p.allowed = "";
+        }
     }
 
     /// Loads the page again.
@@ -1142,6 +1164,63 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: the page listed and read guest.txt from OPFS: {s}", .{std.mem.trimEnd(u8, got, "\n")});
+}
+
+/// Links and the question before what they start (web/trust.js). The other site's name is one no
+/// server ever has (RFC 2606's .invalid).
+fn link(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    const image = "https://other-site.invalid/image/";
+    const site = run.page_url[0 .. std.mem.findAny(u8, run.page_url, "?#") orelse run.page_url.len];
+    try p.allowLinks(arena, false);
+    defer p.allowLinks(arena, true) catch {};
+    defer p.kind = null;
+
+    // What the page has fetched of the image (resource timing has the failed fetches too).
+    const fetched = "performance.getEntriesByType('resource').some((e) => e.name.includes('other-site.invalid'))";
+    const state = "document.getElementById('link')?.open ? JSON.stringify([document.activeElement.textContent, document.getElementById('link-what').innerText, " ++ fetched ++ "]) : ''";
+    try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}?image={s}#share=pick", .{ site, image }));
+    const asked = try p.waitEvaluate(arena, state, 60) orelse {
+        run.log("FAIL: the page didn't ask about a link to {s}", .{image});
+        return error.CheckFailed;
+    };
+    for ([_][]const u8{ "[\"Cancel\"", image, "the folder on this device you picked last", ",false]" }) |part| if (std.mem.find(u8, asked, part) == null) {
+        run.log("FAIL: the question about a link doesn't have {s}: {s}", .{ part, asked });
+        return error.CheckFailed;
+    };
+    run.log("ok: the page asks before another site's image, and has asked that site for nothing: {s}", .{asked});
+    try p.cdp.typeText(arena, p.session, "\n");
+    if (p.waitEvaluate(arena, "''", 30)) |_| {
+        run.log("FAIL: Enter (Cancel) didn't end it", .{});
+        return error.CheckFailed;
+    } else |err| if (err != error.PageStopped) return err;
+    if (std.mem.find(u8, p.stop_reason.items, "cancelled") == null or std.mem.eql(u8, try p.evaluate(arena, "String(" ++ fetched ++ ")"), "true")) {
+        run.log("FAIL: after Cancel: {s}", .{p.stop_reason.items});
+        return error.CheckFailed;
+    }
+    run.log("ok: Cancel starts nothing: {s}", .{p.stop_reason.items});
+
+    // The page's own image: its vm.json is fetched, no question.
+    const started = "document.getElementById('link')?.open ? 'asked' : performance.getEntriesByType('resource').some((e) => e.name.endsWith('vm.json')) ? 'started' : ''";
+    try p.navigate(arena, try p.url(arena, .plain, ""));
+    const own = try p.waitEvaluate(arena, started, 60) orelse "nothing";
+    if (!std.mem.eql(u8, own, "started")) {
+        run.log("FAIL: a link to the site's own image: {s}", .{own});
+        return error.CheckFailed;
+    }
+    run.log("ok: the site's own image starts without a question", .{});
+
+    // The start page, with the other site's image typed into its form.
+    const start_page = if (std.mem.endsWith(u8, site, "console.html")) site[0 .. site.len - "console.html".len] else return;
+    try p.navigate(arena, start_page);
+    _ = try p.waitEvaluate(arena, "document.getElementById('summary')?.childElementCount && window.vmLanding ? 'ready' : ''", 60) orelse return error.Timeout;
+    _ = try p.evaluate(arena, "window.vmLanding.ready.then(() => window.vmLanding.show({ ...window.vmLanding.read(), image: '" ++ image ++ "' })).then(() => { window.vmLanding.start(); return ''; })");
+    const picked = try p.waitEvaluate(arena, "!location.pathname.endsWith('console.html') ? '' : document.getElementById('link').open ? 'asked' : " ++ fetched ++ " ? 'started' : ''", 60) orelse "nothing";
+    if (!std.mem.eql(u8, picked, "started")) {
+        run.log("FAIL: the start page's Start: {s}", .{picked});
+        return error.CheckFailed;
+    }
+    run.log("ok: the start page's Start isn't asked about", .{});
 }
 
 /// The canvas (as the page reads it back, web/display.js `capture`): its size, the pixels that

@@ -180,6 +180,13 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #ts-card p { margin: 0; }
 #picker { position: fixed; z-index: 30; top: 40%; left: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 10px; }
 
+/* The question before a link's machine starts */
+#link p { margin: 0 0 10px; }
+#link dl { display: grid; grid-template-columns: 7.5em 1fr; gap: 8px; margin: 0 0 10px; }
+#link dt { color: var(--muted); }
+#link dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+#link .note { color: var(--muted); font-size: 13px; }
+#link .row { margin-top: 12px; }
 /* The settings and the clipboard dialogs */
 #settings label { display: grid; grid-template-columns: 7.5em 1fr; align-items: center; gap: 8px; margin: 7px 0; color: var(--muted); font-size: 13px; }
 #settings fieldset { margin: 4px 0; padding: 0 0 0 8em; border: 0; }

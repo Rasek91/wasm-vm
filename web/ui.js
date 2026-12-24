@@ -12,6 +12,7 @@
 // - toast(level, title, text, actions): a notice in the corner for a few seconds.
 // - statusChips(element, facts): the chips, every half a second, from facts() (main.js:
 //   the engine, vCPUs, RAM, MIPS, disk, uptime).
+// - askStart(dialog, question): the question before a link's machine starts (trust.js).
 // - dismissable(panel, toggles): `panel` hides at a click outside it and outside its `toggles`.
 import { logEntries } from './log.js';
 
@@ -241,6 +242,31 @@ export function statusChips(element, facts) {
   };
   draw();
   setInterval(draw, 500);
+}
+
+// The question before a link starts something (trust.js linkQuestion's result) in `dialog`
+// (console.html's #link). Resolves to 'start', 'own' (start, but without the visitor's files), or ''
+// (Cancel, which has the focus, or Esc).
+export function askStart(dialog, { runs, network, folder, files, remembered }) {
+  const button = (name) => dialog.querySelector(`button[value="${name}"]`);
+  const line = (name, texts) => dialog.querySelector(`[data-link="${name}"]`).replaceChildren(...texts.map((text) => {
+    const p = document.createElement('div');
+    p.textContent = text;
+    return p;
+  }));
+  line('runs', runs);
+  line('network', [network]);
+  line('folder', [folder]);
+  line('remembered', remembered.length ? [`You're asked once: Start remembers ${remembered.join(', ')}.`] : []);
+  button('own').hidden = !files;
+  // (A click meant for the page before, as in a double click that a link opened this with, isn't an answer.)
+  for (const name of ['start', 'own']) {
+    button(name).disabled = true;
+    setTimeout(() => (button(name).disabled = false), 700);
+  }
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }));
 }
 
 // `panel` hides at a click (or tap) outside it and outside the buttons that toggle it.

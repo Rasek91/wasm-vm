@@ -24,6 +24,7 @@ import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.j
 import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
 import { controlUrlOf, keepTailscaleKey, tailscaleKey } from './tailnet.js';
+import { markOwn } from './trust.js';
 
 const STORE = 'wasm-vm-settings';
 // The site's images (build/site.sh): the default is image/.
@@ -99,8 +100,9 @@ export function settingsOf(url) {
     hostname: hash.get('hostname') ?? '',
     exitnode: hash.get('exitnode') ?? '',
     authkey: hash.get('authkey') ?? '',
-    // (Without #share= the page shares OPFS's share: main.js; #share=off is none.)
-    share: share === 'off' ? 'none' : share?.startsWith('pick') ? 'pick' : 'opfs',
+    // (Without #share= the page shares OPFS's share, another site's image its own: main.js; #share=off
+    // is none.)
+    share: share === 'off' ? 'none' : share === 'own' ? 'own' : share?.startsWith('pick') ? 'pick' : 'opfs',
     shareDir: share?.startsWith('opfs:') ? share.slice(5) : '',
     // (The extra search options as their URL has them, '' for the default.)
     ...Object.fromEntries(Object.entries(EXTRA).map(([k, def]) => [k, search.has(k) && search.get(k) !== def ? search.get(k) : ''])),
@@ -180,7 +182,7 @@ export function settingsUrl(s, from = location) {
   }
   if (s.share === 'none') hash.set('share', 'off');
   else if (s.share === 'opfs' && s.shareDir) hash.set('share', `opfs:${s.shareDir}`);
-  else if (s.share === 'pick') hash.set('share', 'pick');
+  else if (s.share === 'pick' || s.share === 'own') hash.set('share', s.share);
   for (const [k, def] of Object.entries(EXTRA)) {
     if (!(k in s)) continue;
     search.delete(k);
@@ -218,6 +220,14 @@ export function applyRemembered() {
   return { refused };
 }
 
+// What the visitor's settings have used, which a link may use without a question (trust.js): the
+// servers, and the shared folder of `image` as #share= has it.
+export function usedBefore(image) {
+  const stored = load();
+  const { share, shareDir } = stored.images?.[imageKey(image)] ?? {};
+  return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share };
+}
+
 export function remember(s) {
   const stored = load();
   stored.images ??= {};
@@ -244,8 +254,10 @@ export function keepSecrets(s, url) {
   }
 }
 
-// Goes to `url`: a reload when only the fragment changes (assigning that only scrolls).
+// Goes to `url`, the visitor's own settings (trust.js: not a link to ask about): a reload when only
+// the fragment changes (assigning that only scrolls).
 function go(url) {
+  markOwn(url);
   const next = new URL(url);
   if (next.pathname === location.pathname && next.search === location.search) {
     history.pushState(null, '', url);
