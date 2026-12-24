@@ -146,9 +146,16 @@ fn serveConnection(context: *const Context, stream: Io.net.Stream) void {
             if (err == error.HttpHeadersOversize) respondOversize(&writer.interface, reader.interface.buffered()) catch {};
             return;
         };
+        // (Its body isn't read, so it must not be taken for the next request.)
+        if (sentWithBody(&request.head)) request.head.keep_alive = false;
         // Mostly clients that went away mid-response.
         handle(context, &request) catch |err| return log.debug("connection: {t}", .{err});
     }
+}
+
+/// Whether a body comes after this head: a GET may have one too, by its headers.
+pub fn sentWithBody(head: *const http.Server.Request.Head) bool {
+    return head.method.requestHasBody() or head.transfer_encoding != .none or (head.content_length orelse 0) != 0;
 }
 
 /// Answers a request whose head is longer than `max_head` (`head`: what came of it) and closes:
@@ -453,4 +460,14 @@ test "a long request line is served, a longer one answered with 414, a long head
     try respondOversize(&w, "GET / HTTP/1.1\r\ncookie: xxxxxxxx");
     try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "HTTP/1.1 431 Request Header Fields Too Large\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "the request head is longer than 256 KiB\n"));
+}
+
+test sentWithBody {
+    for (
+        [_][]const u8{ "GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\ncontent-length: 0\r\n\r\n", "GET / HTTP/1.1\r\ncontent-length: 3\r\n\r\n", "HEAD / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n", "POST / HTTP/1.1\r\n\r\n" },
+        [_]bool{ false, false, true, true, true },
+    ) |text, expected| {
+        const head: http.Server.Request.Head = try .parse(text);
+        try std.testing.expectEqual(expected, sentWithBody(&head));
+    }
 }

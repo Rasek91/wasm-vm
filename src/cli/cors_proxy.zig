@@ -29,7 +29,9 @@
 //! - one request in is one request out: a URL (decoded, or a redirect's) with a space, a control
 //!   or a non-ASCII byte, or a header value with a line break, could end the request line or the
 //!   header early and start another request on the connection to the server, which is refused (and
-//!   so is a server's answer with a line break in a header).
+//!   so is a server's answer with a line break in a header);
+//! - nobody keeps a connection for nothing (`Timeouts`), and at `--max-conns` a new one takes the
+//!   place of the one that has waited longest for a request.
 //!
 //! The proxy sees what the guest fetches in plain text: under #net=fetch TLS ends in the page
 //! anyway, and the proxy makes its own https connection to the server.
@@ -45,9 +47,11 @@
 //! through the proxy itself (and checks the real token URL before it gives it credentials).
 
 const std = @import("std");
+const linux = std.os.linux;
 const Io = std.Io;
 const net = Io.net;
 const http = std.http;
+const sentWithBody = @import("serve.zig").sentWithBody;
 const wisp = @import("wisp");
 const wisp_cli = @import("wisp.zig");
 const Policy = wisp.policy.Policy;
@@ -72,7 +76,7 @@ pub const usage =
     \\  --public-host <name>  a name this proxy is reached by (behind a reverse proxy) for requests
     \\                      without an Origin (curl, a page on the same name); repeatable.
     \\                      Always: localhost, IP addresses and the names of --origin
-    \\  --max-conns <n>     connections at once (default: 64)
+    \\  --max-conns <n>     connections at once (default: 64); a new one takes the place of an idle one
     \\  --registry          also for the page's OCI pull (#oci=<ref>&proxy=...): pass the page's
     \\                      Authorization header on (to the URL asked for, never along a redirect
     \\                      to another host) and the registry's WWW-Authenticate back
@@ -233,6 +237,23 @@ pub const Config = struct {
     /// For the page's OCI pull too: Authorization passed on (not along redirects to another
     /// host), WWW-Authenticate and Docker-Content-Digest back.
     registry: bool = false,
+    timeouts: Timeouts = .{},
+};
+
+pub const Timeouts = struct {
+    /// For a request's head (and the body of one that has it, a POST: it is read and refused).
+    head: Io.Duration = .fromSeconds(10),
+    /// Between two requests on a connection.
+    idle: Io.Duration = .fromSeconds(60),
+    /// To connect to the server, TLS too. (Looking its name up has the resolver's own limits.)
+    connect: Io.Duration = .fromSeconds(30),
+    /// For the head of the server's answer.
+    answer: Io.Duration = .fromSeconds(30),
+    /// For the next bytes of the answer's body, however long all of it takes.
+    stall: Io.Duration = .fromSeconds(60),
+    /// The same for the client, which takes none. Longer: a page takes its download only as fast as
+    /// the guest does, and the guest may be paused.
+    client_stall: Io.Duration = .fromSeconds(300),
 };
 
 /// Request headers passed on to the server (the browser's User-Agent too, as the one header
@@ -259,12 +280,35 @@ const max_redirects = 5;
 /// Tries more for a request on a kept connection the server closed meanwhile.
 const max_retries = 3;
 const max_url = 8 << 10;
+/// How often timeouts are checked.
+const tick_interval: Io.Duration = .fromMilliseconds(500);
+/// The largest body of a redirect that is read to keep the connection to the server.
+const max_redirect_body = 64 << 10;
+
+/// A client's connection. Its reads and writes block in std's HTTP code, so `Proxy.watch` keeps
+/// the time: it shuts down the socket that a deadline is for, which ends the read or write.
+const Visitor = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    stream: net.Stream,
+    /// Awake ns since when it has had no request (nor all of its head), null while it has one.
+    waiting: ?i64,
+    deadline: ?i64 = null,
+    /// What is shut down at the deadline: the client's connection, or the one to the server.
+    on: net.Stream,
+    expired: bool = false,
+    /// It had to make room for another (it's off the list).
+    evicted: bool = false,
+};
 
 pub const Proxy = struct {
     io: Io,
     config: Config,
     client: http.Client,
-    connections: std.atomic.Value(u32) = .init(0),
+    /// The connections (`Visitor`), at most `max_connections`; the oldest first.
+    visitors: std.DoublyLinkedList = .{},
+    visitor_count: u32 = 0,
+    /// For `visitors` and what's in them. A socket is closed only when no deadline is on it.
+    mutex: Io.Mutex = .init,
     /// It listens on a loopback address (`serve`).
     loopback: bool = true,
 
@@ -276,12 +320,12 @@ pub const Proxy = struct {
         };
         // The system's CA certificates, once: connections to https servers are made here with
         // the address the policy checked, so http.Client doesn't load them itself.
-        const now = Io.Clock.real.now(io);
-        p.client.ca_bundle.rescan(gpa, io, now) catch |err| {
+        const t = Io.Clock.real.now(io);
+        p.client.ca_bundle.rescan(gpa, io, t) catch |err| {
             log.err("loading the system's CA certificates: {t}", .{err});
             return err;
         };
-        p.client.now = now;
+        p.client.now = t;
         return p;
     }
 
@@ -294,6 +338,7 @@ pub const Proxy = struct {
         p.loopback = isLoopback(listener.socket.address);
         var group: Io.Group = .init;
         defer group.cancel(io);
+        group.concurrent(io, watch, .{p}) catch |err| log.err("no timeouts: {t}", .{err});
         while (true) {
             const stream = listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -305,6 +350,84 @@ pub const Proxy = struct {
         }
     }
 
+    /// Ends what is past its deadline.
+    fn watch(p: *Proxy) Io.Cancelable!void {
+        while (true) {
+            try p.io.sleep(tick_interval, .awake);
+            try p.mutex.lock(p.io);
+            defer p.mutex.unlock(p.io);
+            const t = now(p.io);
+            var it = p.visitors.first;
+            while (it) |node| : (it = node.next) {
+                const v: *Visitor = @fieldParentPtr("node", node);
+                if (t <= v.deadline orelse continue) continue;
+                v.deadline = null;
+                v.expired = true;
+                v.on.shutdown(p.io, .both) catch {};
+            }
+        }
+    }
+
+    /// Takes a new connection in, for the one that has waited longest for a request if there are
+    /// `max_connections` (its browser opens another when it needs one). False if all are at work.
+    fn enter(p: *Proxy, v: *Visitor) bool {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        if (p.visitor_count >= p.config.max_connections) {
+            var oldest: ?*Visitor = null;
+            var it = p.visitors.first;
+            while (it) |node| : (it = node.next) {
+                const other: *Visitor = @fieldParentPtr("node", node);
+                const since = other.waiting orelse continue;
+                if (oldest == null or since < oldest.?.waiting.?) oldest = other;
+            }
+            const out = oldest orelse return false;
+            out.evicted = true;
+            out.stream.shutdown(p.io, .both) catch {};
+            p.remove(out);
+        }
+        p.visitors.append(&v.node);
+        p.visitor_count += 1;
+        return true;
+    }
+
+    fn leave(p: *Proxy, v: *Visitor) void {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        if (!v.evicted) p.remove(v);
+    }
+
+    fn remove(p: *Proxy, v: *Visitor) void {
+        p.visitors.remove(&v.node);
+        p.visitor_count -= 1;
+    }
+
+    /// Starts the time for the next read or write on `stream`.
+    fn arm(p: *Proxy, v: *Visitor, stream: net.Stream, limit: Io.Duration) void {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        v.on = stream;
+        v.expired = false;
+        v.deadline = now(p.io) + @as(i64, @intCast(limit.toNanoseconds()));
+    }
+
+    /// Stops it; true if it was up (and the stream is shut down).
+    fn disarm(p: *Proxy, v: *Visitor) bool {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        v.deadline = null;
+        return v.expired;
+    }
+
+    /// The connection has a request now, or (`false`) waits for the next. False if it is lost.
+    fn working(p: *Proxy, v: *Visitor, is: bool) bool {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        v.waiting = if (is) null else now(p.io);
+        v.deadline = null;
+        return !v.expired and !v.evicted;
+    }
+
     fn serveConnection(p: *Proxy, stream: net.Stream) Io.Cancelable!void {
         const io = p.io;
         defer stream.close(io);
@@ -312,19 +435,44 @@ pub const Proxy = struct {
         var send_buffer: [16 << 10]u8 = undefined;
         var reader = stream.reader(io, &recv_buffer);
         var writer = stream.writer(io, &send_buffer);
-        if (p.connections.fetchAdd(1, .monotonic) >= p.config.max_connections) {
-            _ = p.connections.fetchSub(1, .monotonic);
+        // The client's side of `client_stall`: the kernel's limit for data that the other end doesn't
+        // acknowledge or has no room for. (A deadline on the write would not see the client take
+        // some of it: a write returns when all of it is in the socket's buffer.)
+        const ms: c_uint = @intCast(p.config.timeouts.client_stall.toMilliseconds());
+        _ = linux.setsockopt(stream.socket.handle, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, std.mem.asBytes(&ms), @sizeOf(c_uint));
+        var visitor: Visitor = .{ .stream = stream, .waiting = now(io), .on = stream };
+        if (!p.enter(&visitor)) {
             writer.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n") catch {};
             for (isolation) |h| writer.interface.print("{s}: {s}\r\n", .{ h.name, h.value }) catch {};
             writer.interface.writeAll("\r\n") catch {};
             writer.interface.flush() catch {};
             return;
         }
-        defer _ = p.connections.fetchSub(1, .monotonic);
+        defer p.leave(&visitor);
         var server: http.Server = .init(&reader.interface, &writer.interface);
-        while (server.reader.state == .ready) {
+        var first = true;
+        while (server.reader.state == .ready) : (first = false) {
+            if (!first) {
+                if (!p.working(&visitor, false)) return;
+                p.arm(&visitor, stream, p.config.timeouts.idle);
+                reader.interface.fill(1) catch return;
+            }
+            p.arm(&visitor, stream, p.config.timeouts.head);
             var request = server.receiveHead() catch return;
-            p.handle(&request) catch |err| switch (err) {
+            // Refused (a POST: 405), and the rest of the connection is its body: read, without a look at it, so
+            // that closing doesn't take the answer away from a client that still sends, within the
+            // head's time. (http.Server's own way to skip a body asserts that it is all there, which
+            // is up to the client.) Never left for the next receiveHead: a request in the body of a GET would
+            // be answered too, and a reverse proxy gives that answer to somebody else.
+            if (sentWithBody(&request.head)) {
+                request.head.keep_alive = false;
+                p.handle(&visitor, &request) catch return;
+                stream.shutdown(io, .send) catch return;
+                _ = reader.interface.discardRemaining() catch {};
+                return;
+            }
+            if (!p.working(&visitor, true)) return;
+            p.handle(&visitor, &request) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return,
             };
@@ -332,7 +480,7 @@ pub const Proxy = struct {
     }
 
     /// One request; an error closes the connection.
-    fn handle(p: *Proxy, request: *http.Server.Request) !void {
+    fn handle(p: *Proxy, visitor: *Visitor, request: *http.Server.Request) !void {
         var origin: ?[]const u8 = null;
         var host: ?[]const u8 = null;
         var fetch: FetchMetadata = .{};
@@ -395,6 +543,8 @@ pub const Proxy = struct {
                 "percent-encode it (%20, or %2520 in a URL that is encoded as a whole)\n", .{}),
         };
 
+        if (sentWithBody(&request.head) and !request.head.method.requestHasBody())
+            return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: a {t} has no body\n", .{request.head.method});
         switch (request.head.method) {
             .OPTIONS => return preflight(request, &cors, preflight_headers, private_network),
             .GET, .HEAD => {},
@@ -405,7 +555,7 @@ pub const Proxy = struct {
             if (!safeValue(h.value)) break false;
         } else safeValue(user_agent) and safeValue(authorization orelse "");
         if (!safe) return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: a request header has a line break or a NUL in it\n", .{});
-        return p.forward(request, &cors, url, headers, user_agent, authorization);
+        return p.forward(visitor, request, &cors, url, headers, user_agent, authorization);
     }
 
     /// Whether a request without an Origin may name the proxy as `host` (its Host header). A page
@@ -438,7 +588,7 @@ pub const Proxy = struct {
     /// Fetches `url` (following redirects) and streams the response back. `authorization` (with
     /// --registry) goes to `first_url`'s host only: a redirect to another (scheme, host, port)
     /// drops it for the rest of the chain, as a browser does.
-    fn forward(p: *Proxy, request: *http.Server.Request, cors: *Cors, first_url: []u8, headers: []const http.Header, user_agent: []const u8, first_authorization: ?[]const u8) !void {
+    fn forward(p: *Proxy, visitor: *Visitor, request: *http.Server.Request, cors: *Cors, first_url: []u8, headers: []const http.Header, user_agent: []const u8, first_authorization: ?[]const u8) !void {
         const io = p.io;
         const method = request.head.method;
         var urls: [2][max_url]u8 = undefined;
@@ -466,11 +616,13 @@ pub const Proxy = struct {
             } else first = .of(&dest, &first_host);
             p.refreshClock();
             var upstream: Fetch = undefined;
-            p.open(&upstream, method, uri, &dest, addresses[0..n], headers, user_agent, authorization) catch |err| {
+            p.open(visitor, &upstream, method, uri, &dest, addresses[0..n], headers, user_agent, authorization) catch |err| {
                 log.info("{t} {s}:{d}: {t}", .{ method, dest.host, dest.port, err });
+                if (err == error.Canceled) return error.Canceled;
+                if (err == error.Timeout) return fail(request, cors, .gateway_timeout, "wasm-vm cors-proxy: {s}: no answer from the server in time\n", .{url});
                 return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: {t}\n", .{ url, err });
             };
-            defer upstream.request.deinit();
+            defer p.finish(visitor, &upstream);
             const head = &upstream.response.head;
             const status = @intFromEnum(head.status);
             if (head.location != null and switch (status) {
@@ -483,9 +635,7 @@ pub const Proxy = struct {
                 var aux: [max_url]u8 = undefined;
                 const location = head.location.?;
                 if (location.len > aux.len) return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect too long\n", .{url});
-                @memcpy(aux[0..location.len], location);
-                var aux_rest: []u8 = &aux;
-                const resolved = uri.resolveInPlace(location.len, &aux_rest) catch return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect to a bad URL\n", .{url});
+                const resolved = resolveRedirect(uri, location, &aux) catch return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect to a bad URL\n", .{url});
                 var w: Io.Writer = .fixed(next);
                 resolved.writeToStream(&w, .{ .scheme = true, .authority = true, .path = true, .query = true }) catch
                     return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s}: a redirect too long\n", .{url});
@@ -498,8 +648,28 @@ pub const Proxy = struct {
             // one is of another host, which the registry redirects to: not passed back.
             if (p.config.registry and head.status == .unauthorized and !first.?.same(&dest))
                 return fail(request, cors, .unauthorized, "wasm-vm cors-proxy: {s} (where the registry redirects to) wants credentials: they only go to the registry itself\n", .{dest.host});
-            return respond(request, cors, &upstream, &dest);
+            return p.respond(visitor, request, cors, &upstream, &dest);
         }
+    }
+
+    /// Gives the connection to the server back for the next request, unless the rest of the answer
+    /// is still on it. (http.Client would read all of that, however long it is, and take a 304's
+    /// Content-Length for a body.)
+    fn finish(p: *Proxy, visitor: *Visitor, fetch: *Fetch) void {
+        const connection = fetch.request.connection.?;
+        const reader = &fetch.request.reader;
+        if (reader.state == .received_head and fetch.request.method.responseHasBody()) {
+            if (!hasBody(fetch.response.head.status)) {
+                reader.state = .ready;
+            } else if ((fetch.response.head.content_length orelse std.math.maxInt(u64)) > max_redirect_body) {
+                connection.closing = true;
+            } else {
+                p.arm(visitor, connection.stream_reader.stream, p.config.timeouts.answer);
+                _ = fetch.response.reader(&.{}).discardRemaining() catch {};
+                if (p.disarm(visitor)) connection.closing = true;
+            }
+        }
+        fetch.request.deinit();
     }
 
     const Fetch = struct {
@@ -509,38 +679,22 @@ pub const Proxy = struct {
 
     /// Connects to the first of `addresses` that answers, sends the request and receives the
     /// response's head into `fetch` (in place: the response points to the request).
-    fn open(p: *Proxy, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8, authorization: ?[]const u8) !void {
+    fn open(p: *Proxy, visitor: *Visitor, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8, authorization: ?[]const u8) !void {
         // A connection kept from an earlier request may have been closed by the server meanwhile
         // (idle keep-alive connections are, after a few seconds on some): the request fails before
         // any answer then, and is sent again (GET and HEAD only, so that's safe); the failed
         // connection is closed, so the next try takes another or a new one.
         var tries: u32 = 0;
         while (true) : (tries += 1) {
-            return p.openOnce(fetch, method, uri, dest, addresses, headers, user_agent, authorization) catch |err| switch (err) {
+            return p.openOnce(visitor, fetch, method, uri, dest, addresses, headers, user_agent, authorization) catch |err| switch (err) {
                 error.HttpConnectionClosing, error.WriteFailed, error.ReadFailed => if (tries < max_retries) continue else err,
                 else => err,
             };
         }
     }
 
-    fn openOnce(p: *Proxy, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8, authorization: ?[]const u8) !void {
-        var last: anyerror = error.ConnectionRefused;
-        const connection = for (addresses) |address| {
-            var text: [64]u8 = undefined;
-            break p.client.connectTcpOptions(.{
-                .host = .{ .bytes = ipText(address, &text) },
-                .port = dest.port,
-                .protocol = dest.protocol,
-                .proxied_host = .{ .bytes = dest.host },
-                .proxied_port = dest.port,
-            }) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => {
-                    last = err;
-                    continue;
-                },
-            };
-        } else return last;
+    fn openOnce(p: *Proxy, visitor: *Visitor, fetch: *Fetch, method: http.Method, uri: std.Uri, dest: *const Destination, addresses: []const net.IpAddress, headers: []const http.Header, user_agent: []const u8, authorization: ?[]const u8) !void {
+        const connection = try p.connect(dest, addresses);
         fetch.request = p.client.request(method, uri, .{
             .connection = connection,
             .redirect_behavior = .unhandled,
@@ -559,11 +713,82 @@ pub const Proxy = struct {
             if (fetch.request.connection) |c| c.closing = true;
             fetch.request.deinit();
         }
-        try fetch.request.sendBodiless();
-        fetch.response = try fetch.request.receiveHead(&.{});
+        p.arm(visitor, connection.stream_reader.stream, p.config.timeouts.answer);
+        const answer = exchange(&fetch.request);
+        if (p.disarm(visitor)) return error.Timeout;
+        fetch.response = answer catch |err| {
+            // (Not a connection that was closed, which `open` would try again.)
+            const stopped = if (connection.stream_reader.err) |e| e == error.Canceled else if (connection.stream_writer.err) |e| e == error.Canceled else false;
+            return if (stopped) error.Canceled else err;
+        };
     }
 
-    fn respond(request: *http.Server.Request, cors: *Cors, upstream: *Fetch, dest: *const Destination) !void {
+    fn exchange(request: *http.Client.Request) !http.Client.Response {
+        try request.sendBodiless();
+        return request.receiveHead(&.{});
+    }
+
+    /// A connection to the server: one kept from an earlier request, or a new one to the first of
+    /// `addresses` that answers. Each gets its share of the time, so one that is silent leaves
+    /// some for the next.
+    fn connect(p: *Proxy, dest: *const Destination, addresses: []const net.IpAddress) !*http.Client.Connection {
+        const host: net.HostName = .{ .bytes = dest.host };
+        if (p.client.connection_pool.findConnection(p.io, .{ .host = host, .port = dest.port, .protocol = dest.protocol })) |kept| return kept;
+        const end = now(p.io) + @as(i64, @intCast(p.config.timeouts.connect.toNanoseconds()));
+        var last: anyerror = error.ConnectionRefused;
+        for (addresses, 0..) |address, i| {
+            const left = end - now(p.io);
+            if (left <= 0) return error.Timeout;
+            var text: [64]u8 = undefined;
+            return p.connectWithin(@divTrunc(left, @as(i64, @intCast(addresses.len - i))), .{
+                .host = .{ .bytes = ipText(address, &text) },
+                .port = dest.port,
+                .protocol = dest.protocol,
+                .proxied_host = host,
+                .proxied_port = dest.port,
+            }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => {
+                    last = err;
+                    continue;
+                },
+            };
+        }
+        return last;
+    }
+
+    /// http.Client's connect, canceled after `limit` ns: it has no timeout of its own, nor a socket
+    /// yet that `watch` could shut down.
+    fn connectWithin(p: *Proxy, limit: i64, options: http.Client.ConnectTcpOptions) !*http.Client.Connection {
+        const io = p.io;
+        var done: Io.Event = .unset;
+        var future = try io.concurrent(connectTask, .{ p, options, &done });
+        const end = now(io) + limit;
+        while (!done.isSet()) {
+            const left = end - now(io);
+            if (left <= 0) break;
+            done.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(left), .clock = .awake } }) catch |err| switch (err) {
+                // (Or woken for nothing.)
+                error.Timeout => {},
+                error.Canceled => {
+                    if (future.cancel(io)) |connection| {
+                        connection.closing = true;
+                        p.client.connection_pool.release(connection, io);
+                    } else |_| {}
+                    return error.Canceled;
+                },
+            };
+        }
+        // (It may have made it at the last moment.)
+        return future.cancel(io) catch |err| return if (err == error.Canceled) error.Timeout else err;
+    }
+
+    fn connectTask(p: *Proxy, options: http.Client.ConnectTcpOptions, done: *Io.Event) http.Client.ConnectTcpError!*http.Client.Connection {
+        defer done.set(p.io);
+        return p.client.connectTcpOptions(options);
+    }
+
+    fn respond(p: *Proxy, visitor: *Visitor, request: *http.Server.Request, cors: *Cors, upstream: *Fetch, dest: *const Destination) !void {
         const head = upstream.response.head;
         const status = @intFromEnum(head.status);
         // The headers to pass back, copied: the head's memory goes once the body is read.
@@ -589,10 +814,10 @@ pub const Proxy = struct {
                 break;
             }
         }
-        const no_body = request.head.method == .HEAD or status == 204 or status == 304 or status < 200;
-        var send_buffer: [64 << 10]u8 = undefined;
-        var body = try request.respondStreaming(&send_buffer, .{
-            .content_length = if (status == 204 or status == 304 or status < 200) 0 else head.content_length,
+        const no_body = request.head.method == .HEAD or !hasBody(head.status);
+        // (No buffer: what is read is written as it is.)
+        var body = try request.respondStreaming(&.{}, .{
+            .content_length = if (hasBody(head.status)) head.content_length else 0,
             .respond_options = .{ .status = head.status, .extra_headers = headers[0..n] },
         });
         if (no_body) {
@@ -603,24 +828,72 @@ pub const Proxy = struct {
         }
         var transfer_buffer: [64 << 10]u8 = undefined;
         const reader = upstream.response.reader(&transfer_buffer);
-        const bytes = reader.streamRemaining(&body.writer) catch |err| {
-            log.info("{t} {s}:{d}: {d}, broke off: {t}", .{ request.head.method, dest.host, dest.port, status, err });
+        const connection = upstream.request.connection.?;
+        var bytes: u64 = 0;
+        while (true) {
+            // The time is for each read alone, not for the writes (the client's, `client_stall`).
+            p.arm(visitor, connection.stream_reader.stream, p.config.timeouts.stall);
+            const read = reader.peekGreedy(1);
+            const late = p.disarm(visitor);
+            const err: anyerror = if (late) error.Timeout else if (read) |data| blk: {
+                body.writer.writeAll(data) catch |e| break :blk e;
+                // Passed on at once: of a slow answer the client sees what there is.
+                body.flush() catch |e| break :blk e;
+                bytes += data.len;
+                reader.toss(data.len);
+                continue;
+            } else |e| e;
+            if (err == error.EndOfStream) break;
+            log.info("{t} {s}:{d}: {d}, broke off after {d} bytes: {t}", .{ request.head.method, dest.host, dest.port, status, bytes, err });
             return err;
-        };
+        }
         try body.end();
         log.info("{t} {s}:{d}: {d}, {d} bytes", .{ request.head.method, dest.host, dest.port, status, bytes });
     }
 
     /// Certificates are checked against `client.now`: keep it within an hour.
     fn refreshClock(p: *Proxy) void {
-        const now = Io.Clock.real.now(p.io);
+        const t = Io.Clock.real.now(p.io);
         const last = p.client.now orelse return;
-        if (now.nanoseconds - last.nanoseconds < std.time.ns_per_hour) return;
+        if (t.nanoseconds - last.nanoseconds < std.time.ns_per_hour) return;
         p.client.ca_bundle_lock.lockUncancelable(p.io);
         defer p.client.ca_bundle_lock.unlock(p.io);
-        p.client.now = now;
+        p.client.now = t;
     }
 };
+
+fn now(io: Io) i64 {
+    return @intCast(Io.Clock.awake.now(io).toNanoseconds());
+}
+
+/// Whether an answer to a GET with this status has a body (whatever its Content-Length says).
+fn hasBody(status: http.Status) bool {
+    return status != .no_content and status != .not_modified and status.class() != .informational;
+}
+
+/// The URL a redirect leads to, `location` resolved against `uri`; in `aux`, which has room for it.
+/// std's resolver takes names only as hosts, not [an IPv6 address], so it gets no host to look at
+/// for a relative one, and an absolute one with an address is taken as it is (`destination` checks
+/// it).
+fn resolveRedirect(uri: std.Uri, location: []const u8, aux: []u8) !std.Uri {
+    @memcpy(aux[0..location.len], location);
+    var base = uri;
+    base.host = null;
+    var rest = aux;
+    var resolved = base.resolveInPlace(location.len, &rest) catch |err| switch (err) {
+        error.InvalidHostName => return if (std.mem.startsWith(u8, location, "//"))
+            std.Uri.parseAfterScheme(uri.scheme, aux[0..location.len])
+        else
+            std.Uri.parse(aux[0..location.len]),
+        else => return err,
+    };
+    // Relative: it has the scheme of the base (not one of its own, without a host).
+    if (resolved.host == null and resolved.scheme.ptr == uri.scheme.ptr) {
+        resolved.host = uri.host;
+        resolved.port = uri.port;
+    }
+    return resolved;
+}
 
 /// The scheme, host and port of a URL (to tell where a redirect goes).
 const Origin = struct {
@@ -1090,6 +1363,10 @@ test ipText {
 /// /v2/x/blobs/away (a 307 to another host's /headers: localhost for 127.0.0.1, its CDN) and
 /// /v2/x/blobs/same (a 307 to its own /headers). /echo... answers with the target it got, and
 /// /to/<hex> is a 302 to these bytes, /etag/<hex> a 200 with them as its ETag.
+/// And servers with a problem: /hang never answers, /stalled stops in its body, /away-stalled is a
+/// redirect to /hang that stops in its body, /away-endless one to /file whose body never ends,
+/// /flood never ends either; /drip takes 5 s for its body, and /cached is a 304 with a
+/// Content-Length.
 const Upstream = struct {
     listener: net.Server,
     /// The requests it got.
@@ -1180,6 +1457,30 @@ const Upstream = struct {
                 var location: [128]u8 = undefined;
                 const to = std.fmt.hexToBytes(&location, target["/to/".len..]) catch unreachable;
                 break :blk request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = to }} });
+            } else if (std.mem.eql(u8, target, "/hang")) {
+                return io.sleep(.fromSeconds(3600), .awake);
+            } else if (std.mem.eql(u8, target, "/stalled") or std.mem.eql(u8, target, "/away-stalled")) {
+                const head = if (target[1] == 's') "HTTP/1.1 200 OK\r\n" else "HTTP/1.1 302 Found\r\nlocation: /hang\r\n";
+                w.interface.print("{s}content-length: 10\r\n\r\n012", .{head}) catch return;
+                w.interface.flush() catch return;
+                return io.sleep(.fromSeconds(3600), .awake);
+            } else if (std.mem.eql(u8, target, "/flood") or std.mem.eql(u8, target, "/away-endless")) {
+                const head = if (target[1] == 'f') "HTTP/1.1 200 OK\r\n" else "HTTP/1.1 302 Found\r\nlocation: /file\r\n";
+                w.interface.print("{s}\r\n", .{head}) catch return;
+                while (true) w.interface.writeAll(file) catch return;
+            } else if (std.mem.eql(u8, target, "/drip")) {
+                w.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n") catch return;
+                for (0..50) |_| {
+                    w.interface.writeAll(".") catch return;
+                    w.interface.flush() catch return;
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                }
+                return;
+            } else if (std.mem.eql(u8, target, "/cached")) {
+                w.interface.writeAll("HTTP/1.1 304 Not Modified\r\ncontent-length: 36\r\n\r\n") catch return;
+                w.interface.flush() catch return;
+                server.reader.state = .ready;
+                continue;
             } else if (std.mem.startsWith(u8, target, "/etag/")) blk: {
                 var etag: [128]u8 = undefined;
                 const value = std.fmt.hexToBytes(&etag, target["/etag/".len..]) catch unreachable;
@@ -1465,6 +1766,302 @@ test "one request in is one request out: nothing smuggled in the URL, a redirect
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/headers", .{up_port}), "Accept: a\tb, \xc3\xa9\r\nAuthorization: Bearer eyJ.a-b_c~+/==\r\n");
     try testing.expect(std.mem.indexOf(u8, got.bodyText(), "accept: a\tb, \xc3\xa9\n") != null);
     try testing.expect(std.mem.indexOf(u8, got.bodyText(), "authorization: Bearer eyJ.a-b_c~+/==\n") != null);
+}
+
+/// A connection to the proxy that stays open, unlike `ask`'s.
+const Open = struct {
+    stream: net.Stream,
+    buffer: [4096]u8 = undefined,
+    reader: net.Stream.Reader = undefined,
+
+    /// (In place: the reader points to the buffer.)
+    fn init(o: *Open, io: Io, port: u16) !void {
+        const address: net.IpAddress = .{ .ip4 = .loopback(port) };
+        o.* = .{ .stream = try address.connect(io, .{ .mode = .stream }) };
+        o.reader = o.stream.reader(io, &o.buffer);
+    }
+
+    fn send(o: *Open, io: Io, bytes: []const u8) !void {
+        var w = o.stream.writer(io, &.{});
+        try w.interface.writeAll(bytes);
+    }
+
+    /// The status of the next answer, read to its end.
+    fn answer(o: *Open) !u16 {
+        const r = &o.reader.interface;
+        const status = try std.fmt.parseInt(u16, (try r.takeDelimiterInclusive('\n'))[9..12], 10);
+        var length: usize = 0;
+        while (true) {
+            const line = std.mem.trimEnd(u8, try r.takeDelimiterInclusive('\n'), "\r\n");
+            if (line.len == 0) break;
+            if (startsWithIgnoreCase(line, "content-length: ")) length = try std.fmt.parseInt(usize, line["content-length: ".len..], 10);
+        }
+        try r.discardAll(length);
+        return status;
+    }
+
+    /// Waits until the proxy closes it.
+    fn closed(o: *Open) void {
+        _ = o.reader.interface.discardRemaining() catch {};
+    }
+};
+
+/// Waits (a minute at most) until `value` is `expected`.
+fn waitFor(io: Io, value: *std.atomic.Value(u32), expected: u32) !void {
+    for (0..6000) |_| {
+        if (value.load(.monotonic) == expected) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+// Each proxy has one short limit, and nothing here depends on a limit not being reached but /drip.
+test "timeouts: silent clients and servers are given up, a slow but steady download isn't" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+    // The kernel completes connections to it, but nobody answers them.
+    var silent = try loopback.listen(io, .{});
+    defer silent.deinit(io);
+    const silent_port = silent.socket.address.getPort();
+
+    var rules: [2][16]u8 = undefined;
+    const policy: Policy = .{ .allow = &.{
+        try .parse("127.0.0.1"),
+        try .parse(try std.fmt.bufPrint(&rules[0], "port:{d}", .{up_port})),
+        try .parse(try std.fmt.bufPrint(&rules[1], "port:{d}", .{silent_port})),
+    } };
+    const short: Io.Duration = .fromMilliseconds(200);
+    const some: Io.Duration = .fromSeconds(3);
+    const head, const idle, const connect, const answer, const stall, const client_stall, const steady = .{ 0, 1, 2, 3, 4, 5, 6 };
+    var proxies: [7]Proxy = undefined;
+    for (&proxies, [_]Timeouts{
+        .{ .head = short },
+        .{ .idle = short },
+        .{ .connect = short },
+        .{ .answer = short },
+        .{ .stall = short },
+        .{ .client_stall = short },
+        .{ .head = some, .idle = some, .connect = some, .answer = some, .stall = some, .client_stall = some },
+    }) |*p, timeouts| p.* = try .init(testing.allocator, io, .{ .policy = policy, .timeouts = timeouts });
+    defer for (&proxies) |*p| p.deinit();
+    var listeners: [7]net.Server = undefined;
+    for (&listeners) |*l| l.* = try loopback.listen(io, .{});
+    defer for (&listeners) |*l| l.deinit(io);
+    var futures: [7]Io.Future(Io.Cancelable!void) = undefined;
+    for (&futures, &proxies, &listeners) |*f, *p, *l| f.* = try io.concurrent(Proxy.serve, .{ p, l });
+    defer for (&futures) |*f| f.cancel(io) catch {};
+    var ports: [7]u16 = undefined;
+    for (&ports, &listeners) |*port, *l| port.* = l.socket.address.getPort();
+    var t: [128]u8 = undefined;
+    var open: Open = undefined;
+
+    // A connection that says nothing, stops in a request's head or in the body of a POST, or sends
+    // a head whose end http.Server misses.
+    for ([_][]const u8{
+        "",
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        "POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n012",
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: a\n",
+    }) |bytes| {
+        try open.init(io, ports[head]);
+        defer open.stream.close(io);
+        try open.send(io, bytes);
+        open.closed();
+    }
+    // One that asked for something and then nothing more.
+    {
+        try open.init(io, ports[idle]);
+        defer open.stream.close(io);
+        try open.send(io, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        try testing.expectEqual(200, try open.answer());
+        open.closed();
+    }
+
+    // A server that doesn't get through the TLS handshake.
+    var got = try ask(io, ports[connect], "GET", try std.fmt.bufPrint(&t, "/https://127.0.0.1:{d}/", .{silent_port}), "");
+    try testing.expectEqual(504, got.status);
+    try testing.expectEqualStrings("1", got.header("x-cors-proxy-error").?);
+    // One that doesn't answer (asked once only), or stops in a redirect's body.
+    const before = upstream.requests.load(.monotonic);
+    got = try ask(io, ports[answer], "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/hang", .{up_port}), "");
+    try testing.expectEqual(504, got.status);
+    try testing.expect(std.mem.indexOf(u8, got.bodyText(), "no answer from the server in time") != null);
+    try testing.expectEqual(before + 1, upstream.requests.load(.monotonic));
+    got = try ask(io, ports[answer], "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/away-stalled", .{up_port}), "");
+    try testing.expectEqual(504, got.status);
+    try testing.expectEqual(before + 3, upstream.requests.load(.monotonic));
+    // One that stops in the body: the client gets what there is, and an end that is too early.
+    got = try ask(io, ports[stall], "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/stalled", .{up_port}), "");
+    try testing.expectEqual(200, got.status);
+    try testing.expectEqualStrings("10", got.header("content-length").?);
+    try testing.expectEqualStrings("012", got.bodyText());
+
+    // A client that takes nothing of an endless download.
+    {
+        try open.init(io, ports[client_stall]);
+        defer open.stream.close(io);
+        const requests = upstream.requests.load(.monotonic);
+        try open.send(io, try std.fmt.bufPrint(&t, "GET /http://127.0.0.1:{d}/flood HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{up_port}));
+        try waitFor(io, &upstream.requests, requests + 1);
+        try waitFor(io, @ptrCast(&proxies[client_stall].visitor_count), 0);
+    }
+
+    // 5 s with limits of 3 s, each byte 100 ms after the other.
+    got = try ask(io, ports[steady], "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/drip", .{up_port}), "");
+    try testing.expectEqualStrings("." ** 50, got.bodyText());
+    // No limit is needed for a redirect whose body never ends, nor for a 304 that gives the length
+    // the file would have: neither is read.
+    got = try ask(io, ports[head], "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/away-endless", .{up_port}), "");
+    try testing.expectEqualStrings(Upstream.file, got.bodyText());
+    try open.init(io, ports[idle]);
+    defer open.stream.close(io);
+    try open.send(io, try std.fmt.bufPrint(&t, "GET /http://127.0.0.1:{d}/cached HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{up_port}));
+    try testing.expectEqual(304, try open.answer());
+    try testing.expectEqual(200, try open.answer());
+}
+
+test "--max-conns: a new connection takes the place of the one idle longest, never of one at work" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+    var port_rule: [16]u8 = undefined;
+    // (Limits that aren't reached here.)
+    const long: Io.Duration = .fromSeconds(3600);
+    var proxy: Proxy = try .init(testing.allocator, io, .{
+        .policy = .{ .allow = &.{ try .parse("127.0.0.1"), try .parse(try std.fmt.bufPrint(&port_rule, "port:{d}", .{up_port})) } },
+        .max_connections = 3,
+        .timeouts = .{ .head = long, .idle = long, .answer = long },
+    });
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+    const count: *std.atomic.Value(u32) = @ptrCast(&proxy.visitor_count);
+    const healthz = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+    // Three that wait: the first in the middle of a request's head, the others after an answer.
+    var open: [6]Open = undefined;
+    try open[0].init(io, port);
+    defer open[0].stream.close(io);
+    try open[0].send(io, healthz[0..20]);
+    try waitFor(io, count, 1);
+    for (open[1..3], 2..) |*o, n| {
+        try o.init(io, port);
+        try o.send(io, healthz);
+        try testing.expectEqual(200, try o.answer());
+        try waitFor(io, count, @intCast(n));
+    }
+    defer for (open[1..3]) |*o| o.stream.close(io);
+
+    // The fourth gets in, for the first; the others are still there.
+    var t: [128]u8 = undefined;
+    const hang = try std.fmt.bufPrint(&t, "GET /http://127.0.0.1:{d}/hang HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{up_port});
+    try open[3].init(io, port);
+    defer open[3].stream.close(io);
+    try open[3].send(io, hang);
+    open[0].closed();
+    for (open[1..3]) |*o| {
+        try o.send(io, healthz);
+        try testing.expectEqual(200, try o.answer());
+    }
+    // All at work: the next one is turned away, and they aren't disturbed.
+    for (open[1..3]) |*o| try o.send(io, hang);
+    try waitFor(io, &upstream.requests, 3);
+    try open[4].init(io, port);
+    defer open[4].stream.close(io);
+    try testing.expectEqual(503, try open[4].answer());
+    try testing.expectEqual(3, count.load(.monotonic));
+}
+
+test "a POST is refused, with its body, without one or with half of one, and the proxy lives on" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var proxy: Proxy = try .init(testing.allocator, io, .{});
+    defer proxy.deinit();
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var proxy_future = try io.concurrent(Proxy.serve, .{ &proxy, &listener });
+    defer proxy_future.cancel(io) catch {};
+    const port = listener.socket.address.getPort();
+    for (
+        [_][]const u8{ "", "Content-Length: 3\r\n", "Transfer-Encoding: chunked\r\n", "Content-Length: 9\r\n", "Transfer-Encoding: chunked\r\n" },
+        [_][]const u8{ "", "abc", "3\r\nabc\r\n0\r\n\r\n", "abc", "3\r\na" },
+    ) |header, body| {
+        var t: [256]u8 = undefined;
+        var open: Open = undefined;
+        try open.init(io, port);
+        defer open.stream.close(io);
+        try open.send(io, try std.fmt.bufPrint(&t, "POST /http://10.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}\r\n{s}", .{ header, body }));
+        try open.stream.shutdown(io, .send);
+        try testing.expectEqual(405, try open.answer());
+        open.closed();
+    }
+    // One request, one answer: what is in the body of a GET isn't the next request.
+    const inner = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    for ([_][]const u8{ "GET", "HEAD", "OPTIONS" }) |method| for ([_][]const u8{ "/http://10.0.0.1/", "/healthz" }) |target| for (
+        [_][]const u8{ std.fmt.comptimePrint("Content-Length: {d}\r\n", .{inner.len}), "Transfer-Encoding: chunked\r\n" },
+        [_][]const u8{ inner, std.fmt.comptimePrint("{x}\r\n{s}\r\n0\r\n\r\n", .{ inner.len, inner }) },
+    ) |header, body| {
+        var t: [256]u8 = undefined;
+        var open: Open = undefined;
+        try open.init(io, port);
+        defer open.stream.close(io);
+        try open.send(io, try std.fmt.bufPrint(&t, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}\r\n{s}", .{ method, target, header, body }));
+        try open.stream.shutdown(io, .send);
+        const all = try open.reader.interface.allocRemaining(testing.allocator, .unlimited);
+        defer testing.allocator.free(all);
+        try testing.expectEqual(1, std.mem.count(u8, all, "HTTP/1.1 "));
+        try testing.expect(std.mem.startsWith(u8, all, if (target[1] == 'h' and target[2] == 'e') "HTTP/1.1 200" else "HTTP/1.1 400"));
+    };
+    const got = try ask(io, port, "GET", "/healthz", "");
+    try testing.expectEqual(200, got.status);
+}
+
+test resolveRedirect {
+    for ([_][3][]const u8{
+        .{ "http://a.b:81/x/y?q", "z", "http://a.b:81/x/z" },
+        .{ "http://a.b:81/x/y?q", "/z/../w?r#f", "http://a.b:81/w?r" },
+        .{ "http://a.b:81/x", "//c.d/y", "http://c.d/y" },
+        .{ "http://a.b:81/x", "https://c.d/y", "https://c.d/y" },
+        // From and to IPv6 literals.
+        .{ "http://[2001:db8::1]:81/x/y", "z", "http://[2001:db8::1]:81/x/z" },
+        .{ "https://[2001:db8::1]/x/y", "/z?r", "https://[2001:db8::1]/z?r" },
+        .{ "http://[2001:db8::1]:81/x", "http://a.b/y", "http://a.b/y" },
+        .{ "http://[2001:db8::1]:81/x", "https://[2001:db8::2]:82/y?r", "https://[2001:db8::2]:82/y?r" },
+        .{ "https://a.b/x", "//[2001:db8::2]/y", "https://[2001:db8::2]/y" },
+    }) |case| {
+        var aux: [256]u8 = undefined;
+        var out: [256]u8 = undefined;
+        var w: Io.Writer = .fixed(&out);
+        try (try resolveRedirect(try .parse(case[0]), case[1], &aux)).writeToStream(&w, .{ .scheme = true, .authority = true, .path = true, .query = true });
+        try testing.expectEqualStrings(case[2], w.buffered());
+    }
+    // A host that is none is still refused (here, or by `destination`), and so is none at all.
+    for ([_][]const u8{ "http://a_b/", "http://[x]/", "http:/x" }) |location| {
+        var aux: [256]u8 = undefined;
+        var buffer: [net.HostName.max_len]u8 = undefined;
+        const uri = resolveRedirect(try .parse("http://a.b/"), location, &aux) catch continue;
+        try testing.expectError(error.BadUrl, destination(uri, &buffer));
+    }
 }
 
 /// The headers that keep an answer from being a page of the proxy's origin, on every one of them.
