@@ -6,3 +6,28 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/wasm-vm-wisp-update
+
+# It is root, for the files it installs and for systemctl, but it writes only its own directories.
+# What it downloads runs in units of their own, without rights (SANDBOX in the script).
+ReadWritePaths=/usr/local/lib/wasm-vm-wisp /var/lib/wasm-vm-wisp
+RuntimeDirectory=wasm-vm-wisp-update
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

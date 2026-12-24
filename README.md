@@ -158,7 +158,8 @@ images to ghcr.io, deploys the site from main and runs `zig build e2e` against t
 (every scenario in engine32, `boot` and `snapshot` in engine64 with 2 vCPUs, `#oci=` from its
 registry, and `boot` and `display`, Weston's and XFCE's, on the desktop demo). `.github/workflows/wisp.yml` builds
 the Wisp server's container for amd64 and arm64, pushes it to ghcr.io and runs each on a runner
-of its architecture. `.github/workflows/ghcr-cleanup.yml` lists the old versions on ghcr.io and
+of its architecture; main's and a version tag's get a GitHub attestation, and `deploy/pi/setup.sh`
+installs them there. `.github/workflows/ghcr-cleanup.yml` lists the old versions on ghcr.io and
 deletes them once that is turned on. (Deploy, below.)
 
 ## Usage
@@ -1668,7 +1669,8 @@ what another one built, and not for pull requests from forks or Dependabot's), l
     untagged one. Deleting such an untagged manifest breaks the kept tag (`docker pull` of that
     platform fails), so before anything untagged goes, every kept index is read from the registry
     and its platforms are kept, and so are signatures and attestations (manifests with a `subject`)
-    of what is kept. If a kept version's manifest can't be read, nothing is deleted;
+    of what is kept (an attestation's own tag, `sha256-<digest>`, always stays). If a kept version's
+    manifest can't be read, nothing is deleted;
   - anything else untagged goes: with the index that refers to it, or, if nothing does, once it is
     6 hours old (`--min-age`; a younger one may be a platform of a push that hasn't put up its index
     yet). Before deleting a version the script reads it again and leaves it if its tags changed.
@@ -1769,7 +1771,11 @@ By hand, once:
 What `setup.sh` installs:
 - `/usr/local/lib/wasm-vm-wisp/wasm-vm`, out of the image for the machine's platform, every
   manifest and blob checked against its sha256 digest; the previous one stays as `wasm-vm.prev`.
-  `/var/lib/wasm-vm-wisp/installed.json` says which digest is installed.
+  `/var/lib/wasm-vm-wisp/installed.json` says which digest is installed, and the commit it is from.
+  Only an image that `.github/workflows/wisp.yml` of the image's repository built for `main` or a
+  version tag is installed (a fork's too, from `ghcr.io/<owner>/<repository>/wisp`): the updater
+  checks GitHub's attestation of it with `gh attestation verify`. It downloads that GitHub CLI
+  itself (a fixed version, by its sha256, next to the binary, 40 MB); no GitHub login is needed.
 - `/etc/wasm-vm-wisp/token`: a new random token (64 hex digits), root's only, never printed. The
   page needs it (its start page's Wisp token): `sudo cat /etc/wasm-vm-wisp/token`. The service gets a copy from systemd
   (`LoadCredential`), so the server itself can't read the file.
@@ -1795,7 +1801,10 @@ What `setup.sh` installs:
 - `wasm-vm-wisp-health.timer`: every minute, `/healthz`; three misses in a row restart the service.
 - `wasm-vm-wisp-update.timer`: daily, `wasm-vm-wisp-update` resolves `WISP_IMAGE` (a tag moves to
   its newest digest; `...@sha256:<digest>` stays put), installs a newer binary, restarts the
-  service and puts the old one back if `/healthz` doesn't answer within 30 s.
+  service and puts the old one back if `/healthz` doesn't answer within 30 s. It leaves the
+  installed one alone, and the unit fails with the reason, if the new image has no valid attestation
+  (none from before December 2026 has one, nor a pull request's) or if the tag went back to an older
+  image (`--force` takes it). The new binary is first tried as a user without any rights or network.
   `sudo wasm-vm-wisp-update --check` tells whether there is a newer one, `--image <ref> --save`
   switches to another tag or digest, `--binary <file>` installs one you built
   (`zig build cli -Dtarget=aarch64-linux-musl`; the timer then leaves it alone until `--force`),

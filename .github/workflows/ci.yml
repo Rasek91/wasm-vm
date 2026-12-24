@@ -38,6 +38,8 @@ jobs:
         run: for f in web/*.js; do node --input-type=module --check < "$f"; done
       # What checks the demo images' downloads from Alpine.
       - run: build/alpine-test.sh
+      # Which images the Raspberry Pi's updater installs, and with what rights it tries them.
+      - run: sudo CI=1 python3 test/pi/update-test.py
       # tailnet.wasm (#net=tailscale), for test-node's test of it.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
