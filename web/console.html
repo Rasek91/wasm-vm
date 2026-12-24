@@ -2,6 +2,9 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
+  <!-- What the page may load and run (README, "Content-Security-Policy"; the build puts the inline
+       scripts' hashes in). Its server's or sw.js's header has the same, and that no site may frame it. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' <inline scripts>; worker-src 'self' blob:; connect-src * data: blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; manifest-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>wasm-vm console</title>
   <!-- An old link's secrets (a Wisp token, a Tailscale auth key) out of the address bar first -->

@@ -129,11 +129,21 @@ pub fn build(b: *std.Build) void {
     const cli_step = b.step("cli", "Build only the wasm-vm binary");
     cli_step.dependOn(&b.addInstallArtifact(cli, .{}).step);
     // The page goes next to the engines: zig-out/web/{index.html (the start page),console.html,main.js,worker.js,sw.js,vendor/}.
-    b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "" });
+    // Its HTML files get the hashes of their inline scripts in their Content-Security-Policy.
+    const pages = [_][]const u8{ "index.html", "console.html" };
+    b.installDirectory(.{ .source_dir = b.path("web"), .install_dir = .{ .custom = "web" }, .install_subdir = "", .exclude_extensions = &pages });
+    const csp_module = b.createModule(.{ .root_source_file = b.path("build/csp.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    const csp = b.addExecutable(.{ .name = "csp", .root_module = csp_module });
+    for (pages) |page| {
+        const run = b.addRunArtifact(csp);
+        run.addFileArg(b.path(b.fmt("web/{s}", .{page})));
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(run.addOutputFileArg(page), .{ .custom = "web" }, page).step);
+    }
 
     // Unit tests run on the host, so engine code has to stay target-independent.
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reproducible_module })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = csp_module })).step);
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
     engine_tests.addImport("wisp_client", wisp_client);
     _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
@@ -222,6 +232,10 @@ pub fn build(b: *std.Build) void {
     const oci_node = b.addSystemCommand(&.{ "node", "test/node/oci.mjs", b.install_path });
     oci_node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&oci_node.step);
+    // The pages' Content-Security-Policy: their inline scripts' hashes, and the headers' the same.
+    const csp_node = b.addSystemCommand(&.{ "node", "test/node/csp.mjs", b.install_path });
+    csp_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&csp_node.step);
     // Where the page's OCI pull sends the credentials it was given.
     const oci_credentials_node = b.addSystemCommand(&.{ "node", "test/node/oci-credentials.mjs", b.install_path });
     oci_credentials_node.step.dependOn(b.getInstallStep());

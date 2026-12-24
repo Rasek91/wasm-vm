@@ -1,7 +1,8 @@
 //! `wasm-vm serve`: a small HTTP/1.1 dev server for the page in zig-out/web.
 //!
 //! Every response carries COOP/COEP: they make the page cross-origin isolated, and only then
-//! does the browser allow SharedArrayBuffer, so a shared WebAssembly.Memory for the vCPUs.
+//! does the browser allow SharedArrayBuffer, so a shared WebAssembly.Memory for the vCPUs. And the
+//! page's Content-Security-Policy, which keeps other sites from framing it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -177,8 +178,13 @@ pub fn respondOversize(out: *Io.Writer, head: []const u8) !void {
     try out.flush();
 }
 
+/// The page's Content-Security-Policy, the same as web/sw.js's `CSP` (which says why it has
+/// 'unsafe-inline'; test/node/csp.mjs compares them).
+const csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; worker-src 'self' blob:; connect-src * data: blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; manifest-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 /// Headers on every response.
 const common_headers = [_]http.Header{
+    .{ .name = "content-security-policy", .value = csp },
     .{ .name = "cross-origin-opener-policy", .value = "same-origin" },
     .{ .name = "cross-origin-embedder-policy", .value = "require-corp" },
     .{ .name = "cache-control", .value = "no-cache" },
@@ -451,7 +457,7 @@ test "a long request line is served, a longer one answered with 414, a long head
     const request = try server.receiveHead();
     try std.testing.expectEqual(60_000 + "/web/index.html?replay=data:".len, request.head.target.len);
 
-    var answer: [1024]u8 = undefined;
+    var answer: [2048]u8 = undefined;
     var w: Io.Writer = .fixed(&answer);
     try respondOversize(&w, "GET /?replay=data:AAAAAAAA");
     try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "HTTP/1.1 414 URI Too Long\r\n"));

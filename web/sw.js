@@ -1,5 +1,6 @@
 // The page's service worker (registered by main.js, offline.js, landing.js): cross-origin isolation where the
-// server sends no COOP/COEP headers (GitHub Pages), and offline use.
+// server sends no COOP/COEP headers (GitHub Pages), the page's Content-Security-Policy as a header,
+// and offline use.
 //
 // Isolation: every response it gives the page gets Cross-Origin-Opener-Policy: same-origin,
 // Cross-Origin-Embedder-Policy: require-corp and Cross-Origin-Resource-Policy: cross-origin (as
@@ -28,6 +29,12 @@
 // initrd come from one place. A chunk neither here nor on the network is a 503 that says so.
 // Requests with the x-wasm-vm-offline header (offline.js's own downloads) and other origins'
 // pass through (the latter only made isolated).
+
+// The page's Content-Security-Policy as a header, for the hosts that send none (wasm-vm serve sends
+// the same): only as a header can it say who may frame the page, and the page's workers have only
+// this one. The pages have it in a <meta> too, with the hashes of their inline scripts for the
+// 'unsafe-inline' here: both apply, so no other inline script runs.
+const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; worker-src 'self' blob:; connect-src * data: blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; manifest-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const BUILD = { version: 'dev', files: {} }; // build/site.sh writes this line
 
@@ -104,6 +111,8 @@ function isolate(response) {
   headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
   headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
   headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  // (With the server's own, if it has one: both apply.)
+  headers.append('Content-Security-Policy', CSP);
   // (A kept file's size, for the page's download progress.)
   if (headers.has(BYTES) && !headers.has('content-length')) headers.set('content-length', headers.get(BYTES));
   headers.delete(BYTES);

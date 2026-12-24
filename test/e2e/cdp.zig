@@ -1,7 +1,8 @@
 //! A tiny Chrome DevTools Protocol client: one WebSocket (src/websocket/client.zig) to the
 //! browser's endpoint, commands sent one at a time and answered in order, pages driven through
 //! flattened target sessions. Events are skipped, but for the page's question before it is left
-//! (beforeunload, while a machine runs), which is answered "leave" (with Page.enable on).
+//! (beforeunload, while a machine runs), which is answered "leave" (with Page.enable on), and, with
+//! `watchPolicy`, what the page's Content-Security-Policy blocked.
 
 const std = @import("std");
 const Io = std.Io;
@@ -17,6 +18,9 @@ pub const Cdp = struct {
     next_id: u32 = 1,
     /// The beforeunload questions answered "leave".
     leaves: u32 = 0,
+    /// The browser's account (JSON) of the first thing a Content-Security-Policy blocked (watchPolicy).
+    violation: [1024]u8 = undefined,
+    violation_len: usize = 0,
     /// The `error.message` of the last command that failed.
     last_error: [256]u8 = undefined,
     last_error_len: usize = 0,
@@ -86,23 +90,46 @@ pub const Cdp = struct {
         }
     }
 
-    /// Answers a page's beforeunload question with "leave": navigations and reloads wait for it
-    /// (the answer's own reply is skipped like an event's).
+    /// Keeps what a Content-Security-Policy blocks in a page and in its workers, and theirs, in
+    /// `violation`. The browser tells of each one where it fires its securitypolicyviolation event, a
+    /// worker's too, which the page never hears of.
+    pub fn watchPolicy(c: *Cdp, arena: std.mem.Allocator, session: []const u8) !void {
+        try c.post(arena, session, "Audits.enable", struct {}{});
+        try c.post(arena, session, "Target.setAutoAttach", .{ .autoAttach = true, .waitForDebuggerOnStart = false, .flatten = true });
+    }
+
+    /// Answers a page's beforeunload question with "leave": navigations and reloads wait for it.
+    /// Watches a new worker's policy too, and takes the violations.
     fn event(c: *Cdp, arena: std.mem.Allocator, value: std.json.Value) !void {
         const method = getString(value, "method") orelse return;
-        if (!std.mem.eql(u8, method, "Page.javascriptDialogOpening")) return;
         const params = value.object.get("params") orelse return;
-        const kind = getString(params, "type") orelse return;
-        if (!std.mem.eql(u8, kind, "beforeunload")) return;
+        if (std.mem.eql(u8, method, "Page.javascriptDialogOpening")) {
+            const kind = getString(params, "type") orelse return;
+            if (!std.mem.eql(u8, kind, "beforeunload")) return;
+            try c.post(arena, getString(value, "sessionId"), "Page.handleJavaScriptDialog", .{ .accept = true });
+            c.leaves += 1;
+        } else if (std.mem.eql(u8, method, "Target.attachedToTarget")) {
+            // (Only the page's own: the page itself is attached to without a session.)
+            if (getString(value, "sessionId") != null) try c.watchPolicy(arena, getString(params, "sessionId") orelse return);
+        } else if (std.mem.eql(u8, method, "Audits.issueAdded")) {
+            const issue = params.object.get("issue") orelse return;
+            if (c.violation_len > 0 or !std.mem.eql(u8, getString(issue, "code") orelse "", "ContentSecurityPolicyIssue")) return;
+            const text = try std.json.Stringify.valueAlloc(arena, issue.object.get("details") orelse return, .{});
+            c.violation_len = @min(text.len, c.violation.len);
+            @memcpy(c.violation[0..c.violation_len], text[0..c.violation_len]);
+        }
+    }
+
+    /// Sends a command without waiting for its answer, which is skipped like an event.
+    fn post(c: *Cdp, arena: std.mem.Allocator, session: ?[]const u8, method: []const u8, params: anytype) !void {
         const id = c.next_id;
         c.next_id += 1;
         try c.ws.write(.text, try std.json.Stringify.valueAlloc(arena, .{
             .id = id,
-            .method = "Page.handleJavaScriptDialog",
-            .params = .{ .accept = true },
-            .sessionId = getString(value, "sessionId"),
+            .method = method,
+            .params = params,
+            .sessionId = session,
         }, .{ .emit_null_optional_fields = false }));
-        c.leaves += 1;
     }
 
     pub fn lastError(c: *const Cdp) []const u8 {

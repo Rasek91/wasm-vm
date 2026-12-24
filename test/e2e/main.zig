@@ -45,6 +45,8 @@
 //!             ?mem=64): the prompt, `nproc` and the online CPUs, CPU 7 offline and back, then 8
 //!             shell loops at once, one pinned to each CPU (a cgroup's cpuset): every loop ends on
 //!             its CPU, every CPU's time in /proc/stat and every vCPU worker's instruction count grows
+//! In all of them, whatever the page's Content-Security-Policy blocks in the page or a worker (a
+//! securitypolicyviolation event) is a failure.
 //! A failure exits 1, after the guest's output, the page's status line and the servers' and the
 //! browser's logs.
 //!
@@ -420,6 +422,7 @@ fn e2e(run: *Run) !void {
     defer gpa.free(session);
     // (The page asks before it is left while a machine runs: Cdp answers, and needs Page's events.)
     _ = try cdp.call(arena, session, "Page.enable", struct {}{});
+    try cdp.watchPolicy(arena, session);
 
     var page: Page = .{ .run = run, .cdp = &cdp, .session = session };
     defer page.stop_reason.deinit(gpa);
@@ -438,7 +441,7 @@ fn e2e(run: *Run) !void {
             if (!only.contains(scenario)) continue;
             const t0 = run.seconds();
             run.log("== {t}", .{scenario});
-            const result = switch (scenario) {
+            const result: anyerror!void = switch (scenario) {
                 .prebuilt => prebuilt(&page, arena),
                 .boot => boot(&page, arena),
                 .apk => apk(&page, arena),
@@ -450,7 +453,7 @@ fn e2e(run: *Run) !void {
                 .link => link(&page, arena),
                 .smp8 => smp8(&page, arena),
             };
-            if (result) {
+            if (if (result) page.checkPolicy(arena) else |err| err) {
                 run.log("ok: scenario {t} in {d:.1} s", .{ scenario, run.seconds() - t0 });
                 try passed.print(arena, " {t}", .{scenario});
             } else |err| {
@@ -465,6 +468,7 @@ fn e2e(run: *Run) !void {
         run.log("scenarios passed:{s}", .{if (passed.items.len > 0) passed.items else " none"});
         if (failed > 0) return error.ScenarioFailed;
     }
+    try page.checkPolicy(arena);
     _ = cdp.call(arena, null, "Browser.close", .{}) catch {};
 }
 
@@ -673,9 +677,21 @@ const Page = struct {
         };
     }
 
+    /// Fails if the page's Content-Security-Policy blocked something up to now.
+    fn checkPolicy(p: *Page, arena: std.mem.Allocator) !void {
+        // (The browser's messages up to an answer are read with it.)
+        _ = try p.cdp.call(arena, p.session, "Runtime.evaluate", .{ .expression = "0" });
+        const n = p.cdp.violation_len;
+        if (n == 0) return;
+        p.run.log("FAIL: the page's Content-Security-Policy: {s}", .{p.cdp.violation[0..n]});
+        p.cdp.violation_len = 0;
+        return error.PolicyViolation;
+    }
+
     /// One look at the page: the new output, the status line, how it is isolated, whether it stopped.
     fn poll(p: *Page, arena: std.mem.Allocator) !void {
         const run = p.run;
+        try p.checkPolicy(arena);
         const expression = try std.fmt.allocPrint(arena,
             \\(() => {{ const l = window.vmLive, r = window.vmResult, o = l?.output ?? r?.output ?? '';
             \\  return JSON.stringify({{ origin: performance.timeOrigin, isolated: self.crossOriginIsolated,
