@@ -11,11 +11,13 @@
 // direct loader's hold, and the RAM and cache device.js scales to the device. The boot set: the
 // chunks the guest needs noted in order, `warm` fetching a list of them ahead (a stale entry
 // skipped, at most half the cache), the guest's reads then served from it, and the guest's wait.
+// And what a disk of somebody's vm.json may say: never where the page keeps its data.
 // Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
-import { Disk, DiskHost, MemoryStore, Overlay } from '../../web/disk.js';
+import { Disk, DiskHost, MemoryStore, Overlay, imageDisks } from '../../web/disk.js';
 import { chunkCacheBytes, defaultRam } from '../../web/device.js';
+import { packPath } from '../../web/opfs.js';
 import { BOOT_PATIENCE_MS, fetchRetry, networkBack, readProgress, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
 
 // The pauses between tries of a failed fetch (retry.js), short here: 2 ms, doubling up to 10.
@@ -1032,6 +1034,45 @@ Object.assign(tests, {
     }
     assert.equal(defaultRam(64, 0.5), 64); // an image asking for less keeps it
     assert.equal(defaultRam(3072, 8), 2048);
+  },
+
+  async "a vm.json's disks: only what an image says of one, never a file of the page's"() {
+    const hash = '1daea54566ccf7d93690c7001851470b';
+    const disk = { size: 3 * CHUNK, chunk_size: CHUNK, compression: 'deflate-raw', chunks: [hash, null, hash] };
+    const other = { size: 131072, chunk_size: 131072, compression: 'none', chunks: [null] };
+    assert.deepEqual(imageDisks({ disk, disks: [other] }), [disk, other]);
+    assert.deepEqual(imageDisks({ kernel: 'kernel' }), []);
+    assert.deepEqual(imageDisks({ disk: null, disks: [other] }), [other]);
+    const { compression, ...plain } = other;
+    assert.deepEqual(imageDisks({ disk: plain }), [other]);
+
+    // The page's own fields: gone.
+    const pack = { pack: 'wasm-vm/fetch-ca.bin', slots: [0, 0, 0], offsets: [0, CHUNK] };
+    assert.deepEqual(imageDisks({ disk: { ...disk, ...pack, id: '../..', base: 'https://b/', load: 1 }, disks: [{ ...other, ...pack }] }), [disk, other]);
+
+    // An empty or short hash, which any bytes would match, and anything else that isn't one.
+    for (const h of ['', 'ab', hash.toUpperCase(), `${hash}00`, `../${hash}`, `${hash}\n`, 0, undefined, {}, [hash]]) {
+      assert.throws(() => imageDisks({ disk, disks: [{ ...disk, chunks: [hash, null, h] }] }), /^Error: its disk 1 has a bad chunk hash$/, JSON.stringify(h));
+    }
+    for (const chunk_size of [undefined, '4096', 0, -4096, 16, 512, 4096.5, 3 * 4096, 32 << 20, 2 ** 40, NaN]) {
+      assert.throws(() => imageDisks({ disk: { ...disk, chunk_size } }), /a bad chunk size/, String(chunk_size));
+    }
+    for (const size of [undefined, String(disk.size), 0, disk.size + 1, 2 * CHUNK]) assert.throws(() => imageDisks({ disk: { ...disk, size } }), /a size that isn't/);
+    assert.throws(() => imageDisks({ disk: { ...disk, size: 0, chunks: [] } }), /a size that isn't/);
+    for (const chunks of [undefined, null, hash, { length: 3 }]) assert.throws(() => imageDisks({ disk: { ...disk, chunks } }), /no list of chunks/);
+    for (const c of ['gzip', '', null, {}]) assert.throws(() => imageDisks({ disk: { ...disk, compression: c } }), /an unknown compression/);
+    assert.throws(() => imageDisks({ disk: 'disk' }), /its disk 0 has/);
+    assert.throws(() => imageDisks({ disk, disks: { length: 1 } }), /aren't a list/);
+    for (const spec of [null, 'x', 1, []]) assert.throws(() => imageDisks(spec), /not an image's vm.json/);
+  },
+
+  async "a disk's chunks come from the pack of a pulled image, no other file of the page's"() {
+    const image = `wasm-vm/oci/images/${'0a'.repeat(32)}`;
+    assert.equal(packPath(`${image}/chunks`), `${image}/chunks`);
+    for (const path of ['wasm-vm/fetch-ca.bin', 'wasm-vm/disks/x/data', `${image}/meta.json`, `${image}/../../../fetch-ca.bin`, `${image}/chunks/`,
+      `/${image}/chunks`, `x/${image}/chunks`, `${image}/chunks\n`, 'wasm-vm/oci/images/../chunks', '', undefined, null, [`${image}/chunks`]]) {
+      assert.throws(() => packPath(path), { code: 'EACCES' }, String(path));
+    }
   },
 });
 

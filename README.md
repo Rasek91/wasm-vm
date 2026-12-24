@@ -1474,7 +1474,8 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
 - `?kernel=<url>`, `?initrd=<url>`, `?append=<command line>` (default
   `console=ttyAMA0 earlycon`), or `?bare=<url>`: what to run instead of what `serve` provides
 - `?image=<url>`: an image from `wasm-vm image` (its directory or its `vm.json`); its kernel, initrd,
-  command line and RAM are the defaults
+  command line and RAM are the defaults. Of a disk only its size, chunk size, compression and chunk
+  list count, and a `vm.json` with a malformed one is refused: any site can name its image here
 - `?entry=<n|title>`, `?extra=<args>`: with a full disk image, the boot entry (default: the boot
   config's default) and the arguments added to its command line (default: the image's)
 - `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:

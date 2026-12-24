@@ -264,6 +264,7 @@ import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, filesPanel } from './sharefiles.js';
+import { imageDisks } from './disk.js';
 import { guestDirectory, opfsDirectory } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
@@ -691,6 +692,8 @@ keyRow.addEventListener('click', (e) => {
 // The SHA-256 (hex) of engine build `m` (32 or 64), fetched once.
 const engineHashes = new Map();
 function engineOf(m) {
+  // (`m` may come from outside: an imported snapshot, an image's boot-snapshot.json.)
+  if (!['32', '64'].includes(String(m))) return Promise.reject(new Error(`the snapshot is of an unknown engine (${JSON.stringify(m)})`));
   if (!engineHashes.has(String(m))) {
     engineHashes.set(String(m), (async () => {
       return hex(await sha256(new Uint8Array(await fetchRetry(`engine${m}.wasm`, { patience: BOOT_PATIENCE_MS }))));
@@ -1055,7 +1058,13 @@ async function main() {
       status('offline: this image isn\'t available offline, only what it read before is here: the rest loads once the network is ' +
         'back (Make available offline, while online, keeps all of it)', false, 30_000);
     }
-    image = { base: absolute('./', json), disks: [spec.disk, ...(spec.disks ?? [])].filter((d) => d), boot: spec.boot ?? null };
+    let disks;
+    try {
+      disks = imageDisks(spec);
+    } catch (e) {
+      throw new Error(`${json}: ${e.message}`);
+    }
+    image = { base: absolute('./', json), disks, boot: spec.boot ?? null };
     if (spec.boot === 'disk' && !kernel) {
       image.boot = 'disk';
       image.extra = params.get('extra') ?? spec.extra ?? '';

@@ -89,6 +89,15 @@ export async function guestDirectory(path) {
   return opfsDirectory(guestPath(path));
 }
 
+// The OPFS file `path` a disk's chunks may be read from (worker.js packLoader): the pack of an image
+// the page pulled (oci-worker.js), nothing else. Throws for any other, whoever asks.
+export function packPath(path) {
+  if (typeof path !== 'string' || !/^wasm-vm\/oci\/images\/[0-9a-f]{64}\/chunks$/.test(path)) {
+    throw new FsError('EACCES', `${JSON.stringify(path)} isn't a disk the page pulled`);
+  }
+  return path;
+}
+
 // Whether this context can open sync access handles (a dedicated worker).
 export function syncAccess() {
   return typeof FileSystemFileHandle !== 'undefined' && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function';
