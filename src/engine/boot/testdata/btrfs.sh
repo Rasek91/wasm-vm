@@ -6,12 +6,15 @@
 #   btrfs-lzo.img.zst   a default subvolume (@) with extlinux.conf, and a decoy in the top level;
 #                       lzo, mixed block groups, a directory of 600 files
 #   btrfs-zlib.img.zst  no subvolumes, zlib, 4 KiB nodes (a deeper tree): 2000 files, grub.cfg
+#   btrfs-ubuntu.img.zst  Ubuntu's layout without a boot configuration: subvolume @ (not the
+#                       default one) with /etc/fstab and a kernel in /boot (made by mounting it:
+#                       needs root and a free loop device)
 # The files' contents are what boot_test.zig's `fixtureBytes` makes from their names.
 #   btrfs.sh <output dir>
 set -euo pipefail
 out=$(realpath "$1")
 w=$(mktemp -d)
-trap 'rm -rf "$w"' EXIT
+trap 'if mountpoint -q "$w/m"; then umount "$w/m"; fi; rm -rf "$w"' EXIT
 gen() { # gen <file> <kind: random|text> <size> <seed>
   mkdir -p "$(dirname "$1")"
   python3 -I -c '
@@ -73,5 +76,18 @@ gen "$r/boot/small" text 1800 10
 touch "$w/zlib.img"
 mkfs.btrfs -q -f -U 11111111-2222-3333-4444-555555555555 -L zlib -M -n 4096 -s 4096 --rootdir "$r" --compress zlib --shrink "$w/zlib.img"
 
-for c in zstd lzo zlib; do test -s "$w/$c.img"; zstd -q -19 -f "$w/$c.img" -o "$out/btrfs-$c.img.zst"; done
+# Ubuntu's layout.
+truncate -s 109M "$w/ubuntu.img"
+mkfs.btrfs -q -f -U 22222222-3333-4444-5555-666666666666 -L ubuntu -m single "$w/ubuntu.img"
+mkdir "$w/m"
+mount -o loop "$w/ubuntu.img" "$w/m"
+btrfs -q subvolume create "$w/m/@"
+btrfs -q subvolume create "$w/m/@home"
+mkdir -p "$w/m/@/etc" "$w/m/@/boot"
+echo 'UUID=22222222-3333-4444-5555-666666666666 / btrfs defaults,subvol=@ 0 1' > "$w/m/@/etc/fstab"
+python3 -I -c 'import sys; open(sys.argv[1], "wb").write(bytes(56) + b"ARM\x64" + b"kernel" * 1000)' "$w/m/@/boot/vmlinuz-6.14.0-27-generic"
+gen "$w/m/@/boot/initrd.img-6.14.0-27-generic" text 9000 11
+umount "$w/m"
+
+for c in zstd lzo zlib ubuntu; do test -s "$w/$c.img"; zstd -q -19 -f "$w/$c.img" -o "$out/btrfs-$c.img.zst"; done
 ls -l "$out"/btrfs-*.img.zst

@@ -596,8 +596,8 @@ zig-out/bin/wasm-vm serve --image img/
 Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2) with its own
 kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
 clusters and backing files; all-zero clusters aren't stored), and the page's direct loader reads
-the partitions (ext4, FAT or btrfs, read-only) through the chunks, finds the boot entry in
-`extlinux.conf`, systemd-boot loader entries or `grub.cfg`, and boots its kernel (`Image`,
+the partitions and LVM volumes (ext4, FAT, btrfs or XFS, read-only) through the chunks, finds the
+boot entry in `extlinux.conf`, systemd-boot loader entries or `grub.cfg`, and boots its kernel (`Image`,
 `Image.gz`, `Image.zst` or EFI zboot with gzip or zstd), initrd and command line, plus
 `console=ttyAMA0 systemd.default_device_timeout_sec=600` (under emulation udev can take longer
 than systemd's default 45 s to bring up a device, and a system that waits for one, as Fedora does
@@ -619,12 +619,26 @@ one rule for the whole chain. A backing file anywhere else is refused, with its 
 `--allow-backing <file>` names it (repeatable: each such file of a chain has to be named). Names that
 aren't plain files (`json:{...}`, `nbd://...`) and external data files are refused in any case.
 
+A disk without a boot configuration (an installer that found no UEFI leaves one, or a bare root
+filesystem) boots too: the loader takes the newest arm64 kernel in `/boot` or `/` (`vmlinuz*`,
+`Image*`; 6.10 after 6.9, rescue kernels last), its initrd by the names Debian, Fedora, Arch,
+Alpine and openSUSE give it, and as root filesystem the one with that kernel's modules, or the
+first with an `/etc/fstab` or `/etc/os-release`. The command line gets `root=` (the UUID, the LVM
+volume, or a name like `/dev/vda1` if there is no initrd), `rootfstype=` and, on btrfs, the
+subvolume from the fstab. The status line and the log say what was chosen; `?entry=` picks another
+of the kernels.
+
+XFS is read as `mkfs.xfs` makes it (version 5, and the older version 4), but without its log: after
+an unclean shutdown the last changes may be missing for the loader. LVM volumes are read if they
+are linear and all of the volume is on this disk; striped, mirrored and thin volumes and encrypted
+partitions are named in the error when nothing else can be booted.
+
 On btrfs (Fedora's cloud images, openSUSE) the loader reads one device's filesystem: the chunk
 tree, the subvolumes, and files stored inline, as extents or compressed (zlib, lzo, zstd). Paths
 are looked up in the default subvolume (what Linux mounts), then from the top level (where GRUB
-starts), and the entry's kernel and initrd also in the subvolume of its `rootflags=subvol=` (or
-`subvolid=`). Profiles that stripe data across devices (RAID0/10/5/6 with several stripes) and
-filesystems on several devices are refused; checksums of the trees are checked, those of file
+starts), then in the subvolume installers put the root filesystem in (`@`, `root` or `@rootfs`);
+an entry's kernel and initrd in that of its `rootflags=subvol=` (or `subvolid=`) instead. Profiles
+that stripe data across devices (RAID0/10/5/6 with several stripes) and filesystems on several devices are refused; checksums of the trees are checked, those of file
 data aren't. So Fedora's cloud image boots as it is, with SELinux enforcing (its files keep their
 labels):
 ```sh

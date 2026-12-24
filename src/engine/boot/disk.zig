@@ -1,4 +1,4 @@
-//! What the direct loader's readers (GPT, MBR, ext4, FAT, btrfs) read from: a disk whose
+//! What the direct loader's readers (GPT, MBR, LVM, ext4, FAT, btrfs, XFS) read from: a disk whose
 //! contents live with the host (web/disk.js), in chunks that arrive over the network.
 //!
 //! A read either finds all its bytes there or not. Metadata reads (`read`) need them now: a miss
@@ -49,11 +49,19 @@ pub const Disk = struct {
     }
 };
 
-/// A part of a disk (a partition, or the whole disk): what a filesystem reader reads.
+/// A piece of a part that isn't in one piece on its disk: `size` bytes from offset `at` in the
+/// part are at `start` on the disk.
+pub const Run = struct { at: u64, start: u64, size: u64 };
+
+/// A part of a disk (a partition, the whole disk, or a logical volume): what a filesystem reader
+/// reads.
 pub const Part = struct {
     disk: *Disk,
     start: u64,
     size: u64,
+    /// A logical volume's pieces, in order and without gaps from 0 to `size` (boot/lvm.zig);
+    /// `start` doesn't count then. Empty: the part is in one piece.
+    runs: []const Run = &.{},
 
     pub fn whole(d: *Disk) Part {
         return .{ .disk = d, .start = 0, .size = d.size };
@@ -63,18 +71,60 @@ pub const Part = struct {
         if (offset > p.size or p.size - offset < len) return error.OutOfRange;
     }
 
+    /// Where `offset` (below `size`) is on the disk, and how many bytes are in one piece there.
+    fn piece(p: Part, offset: u64) struct { u64, u64 } {
+        if (p.runs.len == 0) return .{ p.start + offset, p.size - offset };
+        var lo: usize = 0;
+        var hi = p.runs.len;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (p.runs[mid].at <= offset) lo = mid else hi = mid;
+        }
+        const r = p.runs[lo];
+        return .{ r.start + (offset - r.at), r.size - (offset - r.at) };
+    }
+
     pub fn read(p: Part, offset: u64, dst: []u8) Error!void {
         try p.check(offset, dst.len);
-        return p.disk.read(p.start + offset, dst);
+        var done: usize = 0;
+        while (done < dst.len) {
+            const at, const left = p.piece(offset + done);
+            const n: usize = @intCast(@min(left, dst.len - done));
+            try p.disk.read(at, dst[done..][0..n]);
+            done += n;
+        }
     }
 
     /// File data (see `Disk.readData`); a null `dst` prefetches `len` bytes.
     pub fn readData(p: Part, offset: u64, dst: ?[]u8, len: u64) Error!void {
         try p.check(offset, len);
-        if (dst) |d| return p.disk.readData(p.start + offset, d[0..@intCast(len)]);
-        p.disk.prefetch(p.start + offset, len);
+        var done: u64 = 0;
+        while (done < len) {
+            const at, const left = p.piece(offset + done);
+            const n = @min(left, len - done);
+            if (dst) |d| try p.disk.readData(at, d[@intCast(done)..][0..@intCast(n)]) else p.disk.prefetch(at, n);
+            done += n;
+        }
     }
 };
+
+test "a part in several pieces" {
+    var bytes: [100]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast(i);
+    const slice: []const u8 = &bytes;
+    var d = memory(&slice);
+    const p: Part = .{ .disk = &d, .start = 0, .size = 30, .runs = &.{ .{ .at = 0, .start = 50, .size = 10 }, .{ .at = 10, .start = 20, .size = 5 }, .{ .at = 15, .start = 80, .size = 15 } } };
+    var out: [30]u8 = undefined;
+    const want = bytes[50..60].* ++ bytes[20..25].* ++ bytes[80..95].*;
+    for (0..30) |from| for (from..31) |to| {
+        try p.read(from, out[from..to]);
+        try std.testing.expectEqualSlices(u8, want[from..to], out[from..to]);
+        @memset(&out, 0);
+        try p.readData(from, out[from..to], to - from);
+        try std.testing.expectEqualSlices(u8, want[from..to], out[from..to]);
+    };
+    try std.testing.expectError(error.OutOfRange, p.read(25, out[0..6]));
+}
 
 /// A disk over bytes in memory, all of them there (tests).
 pub fn memory(bytes: *const []const u8) Disk {
