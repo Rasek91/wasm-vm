@@ -282,7 +282,7 @@ import { Inbound } from './inbound.js';
 import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, filesPanel } from './sharefiles.js';
 import { imageDisks } from './disk.js';
-import { guestDirectory, opfsDirectory, ownShare } from './opfs.js';
+import { guestDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
 import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetPlace,
@@ -294,7 +294,7 @@ import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './r
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
 import { accept, accepted, linkQuestion, ownerOf, takeMark } from './trust.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, holdVm, listVms, openDefault, placeOf, readVm, removeVm, updateVm } from './vms.js';
+import { createVm, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, readVm, removeVm, updateVm } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -954,15 +954,11 @@ async function prebuiltSnapshot(image, imageHex, place, imageRam) {
   if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
   if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
   if ((await listSnapshots(imageHex, place.snapshots)).length > 0) return notTaken('this browser has snapshots of the image');
-  for (const path of place.disks) {
-    try {
-      const dir = await opfsDirectory(path, false);
-      const data = await (await dir.getFileHandle('data')).getFile();
-      if (data.size > 0) return notTaken('this browser has disk writes of the image');
-    } catch (e) {
-      // (None: fine. Open in another tab, or anything else: not ours to judge, so a boot.)
-      if (e?.name !== 'NotFoundError' && e?.name !== 'TypeError') return notTaken(`its disk writes: ${e?.message ?? e}`);
-    }
+  try {
+    if (await hasWrites(place.disks)) return notTaken('this browser has disk writes of the image');
+  } catch (e) {
+    // (Open in another tab, or anything else: not ours to judge, so a boot.)
+    return notTaken(`its disk writes: ${e?.message ?? e}`);
   }
   const engine = await engineOf(j.mem);
   if (j.engine !== engine.hash && !readsMachine({ hash: engine.hash, state: await engine.state() }, j)) return notTaken('it is of another engine build');
@@ -1124,6 +1120,8 @@ async function main() {
     nCpus = 1;
     build = buildName();
   }
+  // (Before vm.json fills in its own kernel and initramfs: those are the image's choice.)
+  const owner = ownerOf([imageUrl, kernel, params.get('initrd')]);
   const absolute = (url, base = location.href) => (url ? new URL(url, base).href : null);
   // An image: vm.json gives the kernel, initrd, command line, RAM and disk.
   let image = null;
@@ -1214,9 +1212,14 @@ async function main() {
   let place = { snapshots: SNAPSHOTS, disks: [] };
   if (image) {
     const of = { image: { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
-    vm ??= await openDefault({ ...of, name: pulled?.name ?? shortImage(of.image.url) });
+    vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
     place = placeOf(vm, image.disks);
     holdVm(vm.id);
+    // (What it wrote before images of other sites had disks of their own could be the site's.)
+    if (vm.owner && (await hasWrites((await defaultPlace(of)).disks).catch(() => false))) {
+      logEvent('storage', 'info', `the disk writes and snapshots saved earlier for disks like this image's aren't given to it: it's from ${vm.owner}, ` +
+        'and they may be of one of this site\'s own images. They stay in the browser\'s storage');
+    }
     window.vmVms = { current: vm, list: listVms, remove: removeVm, create: (name, { settings = null } = {}) => createVm({ ...of, name, settings }) };
   }
   if (diskIds.length > 0 && !overlay && !check) notSaved('?overlay=0: the disk\'s writes are kept in memory only', 'Without ?overlay=0 they\'re kept.');
