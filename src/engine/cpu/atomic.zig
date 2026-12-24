@@ -188,7 +188,7 @@ pub fn casPair(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
     } else {
         // A device: no atomicity to be had, compare and store.
         for (0..2) |k| {
-            const at = addr + 8 * k;
+            const at = addr +% 8 * k;
             old[k] = switch (m.load(cpu, at, .b64, false)) {
                 .ok => |v| v,
                 .fault => |f| return abort(s, f, at, pc),
@@ -197,7 +197,7 @@ pub fn casPair(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
         }
         if (old[0] == expected[0] and old[1] == expected[1]) {
             for (0..2) |k| {
-                const at = addr + 8 * k;
+                const at = addr +% 8 * k;
                 switch (m.store(cpu, at, .b64, values[k], false)) {
                     .ok => {},
                     .fault => |f| return abort(s, f, at, pc),
@@ -208,7 +208,7 @@ pub fn casPair(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
     }
     if (i.rs != 31) s.regs[i.rs] = old[0];
     if (i.rs + 1 != 31) s.regs[i.rs + 1] = old[1];
-    s.pc = pc + 4;
+    s.pc = pc +% 4;
     return null;
 }
 

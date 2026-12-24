@@ -135,7 +135,7 @@ pub fn store(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
                 // A device: no atomicity to be had, compare and store.
                 var same = true;
                 for (0..n) |k| {
-                    const at = addr + k * e.bytes();
+                    const at = addr +% k * e.bytes();
                     switch (m.load(cpu, at, e, false)) {
                         .ok => |v| same = same and v == expected[k],
                         .fault => |f| return abort(s, f, at, pc),
@@ -144,7 +144,7 @@ pub fn store(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
                 }
                 if (same) {
                     for (0..n) |k| {
-                        const at = addr + k * e.bytes();
+                        const at = addr +% k * e.bytes();
                         switch (m.store(cpu, at, e, values[k], false)) {
                             .ok => {},
                             .fault => |f| return abort(s, f, at, pc),
@@ -158,7 +158,7 @@ pub fn store(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop {
     }
     s.set(.excl_addr, state.excl_none);
     if (i.rs != 31) s.regs[i.rs] = status;
-    s.pc = pc + 4;
+    s.pc = pc +% 4;
     return null;
 }
 

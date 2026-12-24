@@ -2031,6 +2031,14 @@ test "lse.elf: the LSE atomics and CRC32, alone and on 1, 2 and 4 vCPUs" {
     }
 }
 
+test "wrap.elf: what follows the last instruction of the address space is address 0" {
+    for ([_]u32{ 1, 2 }) |n| {
+        const t = try runSmp(@embedFile("wrap.elf"), n, 0);
+        defer t.destroy(std.testing.allocator);
+        try std.testing.expectEqualStrings("wrap ok\n", t.out.buffered());
+    }
+}
+
 test "ipi.elf: PSCI, SGIs, code and TLB invalidation across vCPUs" {
     for ([_]u32{ 1, 4 }) |n| {
         const t = try runSmp(@embedFile("ipi.elf"), n, 0);
