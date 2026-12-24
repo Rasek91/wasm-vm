@@ -178,6 +178,25 @@ test('UDP: an empty datagram is one too, both ways', async () => {
   engine.send(close(13));
 });
 
+test('UDP faster than the engine takes it: bounded, dropped beyond that, and on once it does', async () => {
+  engine.send(connect(14, UDP, '127.0.0.1', 19), data(14, '5000 1200'));
+  await until(() => backend.counters().dropped > 4000, 'dropped datagrams');
+  await tick(50);
+  const got = engine.of(14, 2);
+  assert.ok(got.length > 100 && got.length * 1200 <= 256 << 10, `${got.length} datagrams`);
+  assert.ok(got.every((p) => p.payload.length === 1200));
+  // The engine took what it has, and takes the rest as it comes: all of it arrives, far more than
+  // its window for a TCP stream.
+  const dropped = backend.counters().dropped;
+  for (let round = 1; round <= 30; round++) {
+    backend.taken(engine.packets.length);
+    engine.send(data(14, '100 1200'));
+    await until(() => engine.of(14, 2).length === got.length + 100 * round, `round ${round}`);
+  }
+  assert.equal(backend.counters().dropped, dropped);
+  engine.send(close(14));
+});
+
 test('ping: echo replies over IPv4 and IPv6', async () => {
   const request = (type) => new Uint8Array([type, 0, 0, 0, 0x12, 0x34, 0, 7, 0xaa, 0xbb]);
   engine.send(connect(4, ICMP, '100.64.0.1', 0), data(4, request(8)));
@@ -206,7 +225,7 @@ test('refused, unreachable and invalid destinations get the CLOSE reason the eng
   assert.equal(c.refused, 6);
   // Streams opened (those whose connect failed too).
   assert.equal(c.tcp, 4);
-  assert.equal(c.udp, 3);
+  assert.equal(c.udp, 4);
   assert.equal(c.icmp, 3);
 });
 

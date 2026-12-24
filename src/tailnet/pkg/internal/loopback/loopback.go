@@ -25,7 +25,9 @@ const (
 	UpperPort = 7
 	// UDP: each datagram back (Go's in-memory network shares ports between TCP and UDP)
 	EchoPort = 9
-	Body     = "hello from the loopback tailnet\n"
+	// UDP: "<count> <size>" is answered with that many datagrams of that size, as fast as they go
+	FloodPort = 19
+	Body      = "hello from the loopback tailnet\n"
 )
 
 var unreachable = netip.MustParsePrefix("192.0.2.0/24")
@@ -55,6 +57,12 @@ func Start(logger *slog.Logger) (network Network, err error) {
 
 	if err != nil {
 		logger.Error("Could not listen", "error", err, "port", EchoPort)
+		return
+	}
+	floodConn, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", FloodPort))
+
+	if err != nil {
+		logger.Error("Could not listen", "error", err, "port", FloodPort)
 		return
 	}
 	// HTTP server
@@ -94,7 +102,33 @@ func Start(logger *slog.Logger) (network Network, err error) {
 			}
 		}
 	}()
+	// UDP flood server
+	go flood(floodConn, logger)
 	return
+}
+
+func flood(conn net.PacketConn, logger *slog.Logger) {
+	buffer := make([]byte, 64)
+	for {
+		n, from, err := conn.ReadFrom(buffer)
+
+		if err != nil {
+			return
+		}
+		var count, size int
+		_, err = fmt.Sscan(string(buffer[:n]), &count, &size)
+
+		if err != nil || size < 0 || size > 65507 {
+			continue
+		}
+		datagram := make([]byte, size)
+		for range count {
+			if _, writeErr := conn.WriteTo(datagram, from); writeErr != nil {
+				logger.Debug("Could not flood", "error", writeErr)
+				break
+			}
+		}
+	}
 }
 
 func upper(conn *net.TCPConn, logger *slog.Logger) {

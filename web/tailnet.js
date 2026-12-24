@@ -198,6 +198,11 @@ export class TailnetBackend {
     return null;
   }
 
+  // The engine handled this many packets since `open`: datagrams go out only so far ahead of it.
+  taken(packets) {
+    this.api.taken(packets);
+  }
+
   setExitNode(name) {
     this.api.setExitNode(name);
   }
@@ -356,6 +361,11 @@ export class TailNet {
 
   send(packets) {
     if (this.connected) this.worker.postMessage({ type: 'input', packets }, packets);
+  }
+
+  // The engine handled this many of the connection's packets (net.js NetHost).
+  taken(packets) {
+    if (this.connected) this.worker.postMessage({ type: 'taken', packets });
   }
 
   // The engine found a protocol error, or the backend did: start over.

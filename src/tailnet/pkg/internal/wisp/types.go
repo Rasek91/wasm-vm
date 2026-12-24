@@ -68,6 +68,11 @@ const (
 	// the largest DATA payload sent to the client
 	MaxData   = 64 << 10
 	MaxStream = 256
+	// how far datagrams for the client (UDP and ICMP) may be ahead of what it handled (Taken), in
+	// bytes with datagramOverhead for each: as much as the engine has room for (nat.zig's
+	// frames_size), and as `wasm-vm wisp` buffers for a slow client
+	MaxDatagramsAhead = 256 << 10
+	datagramOverhead  = 256
 	// the smallest ICMP echo message (type, code, checksum, identifier, sequence)
 	echoHeaderLength = 8
 )
@@ -104,6 +109,7 @@ type Counters struct {
 	UDP       int    `json:"udp"`
 	ICMP      int    `json:"icmp"`
 	Refused   int    `json:"refused"`
+	Dropped   int    `json:"dropped"`
 	BytesUp   uint64 `json:"bytesUp"`
 	BytesDown uint64 `json:"bytesDown"`
 }
@@ -125,6 +131,18 @@ type Server struct {
 	creditWindow      uint32
 	icmpFamilies      byte
 	counters          Counters
+	// packets sent since Open, and the datagrams among them that the client hasn't handled yet, in
+	// order, with their sizes' sum
+	sent    uint64
+	waiting []waiting
+	ahead   int
+}
+
+// waiting is a datagram on its way to the client: which packet since Open it is, and what it
+// counts for (MaxDatagramsAhead).
+type waiting struct {
+	number uint64
+	size   int
 }
 
 // item is what a stream's writer does next: write a DATA packet's bytes (none for an empty

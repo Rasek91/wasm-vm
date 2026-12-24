@@ -320,15 +320,24 @@ export class WispSocket {
   }
 }
 
+// How many messages, or bytes, between two 'net-taken' (NetHost): well below what the page's end
+// lets datagrams be ahead (src/tailnet, MaxDatagramsAhead), or it would wait for one for good.
+const TAKEN_PACKETS = 32;
+const TAKEN_BYTES = 64 << 10;
+
 // vCPU 0's worker: the engine's end. `post(message, transfer)` posts to the main thread. With
 // `credit` (the fetch network), the DATA bytes the engine took are reported back after each poll
-// ('net-credit'): the page's end has flow control towards the engine, a Wisp server has none.
+// ('net-credit'): the page's end has flow control towards the engine, a Wisp server has none. With
+// `taken` (the Tailscale network), it says every so often how many messages it handled since the
+// connection opened ('net-taken'): the page's end drops datagrams once too many are on their way,
+// which nothing else bounds.
 export class NetHost {
-  constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false }, post) {
+  constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false, taken = false }, post) {
     Object.assign(this, { vm, post });
     this.held = new Map(); // stream id -> [message, ...]
     this.retries = 0;
     this.credit = credit ? new Map() : null; // stream id -> bytes taken since the last report
+    this.taken = taken ? { packets: 0, said: 0, bytes: 0 } : null;
     vm.attachNet(resolver, resolverPort, ipv6);
   }
 
@@ -341,6 +350,7 @@ export class NetHost {
     switch (data.type) {
       case 'net-open':
         this.held.clear();
+        if (this.taken) this.taken = { packets: 0, said: 0, bytes: 0 };
         this.vm.netOpen();
         break;
       case 'net-close':
@@ -349,9 +359,20 @@ export class NetHost {
         break;
       case 'net-message':
         this.input(new Uint8Array(data.bytes));
+        if (this.taken) this.count(data.bytes.byteLength);
         break;
     }
     this.poll();
+  }
+
+  count(bytes) {
+    const t = this.taken;
+    t.packets++;
+    t.bytes += bytes;
+    if (t.packets - t.said < TAKEN_PACKETS && t.bytes < TAKEN_BYTES) return;
+    t.said = t.packets;
+    t.bytes = 0;
+    this.post({ type: 'net-taken', packets: t.packets });
   }
 
   input(bytes) {

@@ -688,6 +688,182 @@ func TestInputEmptyPositive(state *testing.T) {
 	expectData(3, []byte("got:hello"))
 }
 
+// Test if wisp.Server.Input returns with the expected output: UDP and ICMP streams have no credit.
+// Several of the client's windows go through each, every datagram whole.
+func TestInputDatagramCreditPositive(state *testing.T) {
+	udpConn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+
+	if err != nil {
+		state.Fatalf("Test of wisp.Server.Input failed, cannot listen, error: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := udpConn.Close(); closeErr != nil {
+			state.Errorf("Test of wisp.Server.Input failed, cannot close, error: %s", closeErr.Error())
+		}
+	}()
+	// UDP echo
+	go func() {
+		buffer := make([]byte, 65536)
+		for {
+			n, from, readErr := udpConn.ReadFromUDPAddrPort(buffer)
+			if readErr != nil {
+				return
+			}
+			if _, writeErr := udpConn.WriteToUDPAddrPort(buffer[:n], from); writeErr != nil {
+				return
+			}
+		}
+	}()
+	address := udpConn.LocalAddr().(*net.UDPAddr).AddrPort()
+	for _, positive := range []struct {
+		Connect  []byte
+		StreamID uint32
+	}{
+		{Connect: wisp.Connect(1, wisp.UDPStreamType, address.Addr().String(), address.Port()), StreamID: 1},
+		{Connect: wisp.Connect(2, wisp.ICMPStreamType, "100.64.0.1", 0), StreamID: 2},
+	} {
+		testClient := newClient()
+		err = testClient.open(allExtensions)
+
+		if err == nil {
+			err = testClient.server.Input(positive.Connect)
+		}
+		if err != nil {
+			state.Fatalf("Test of wisp.Server.Input failed, error: %s", err.Error())
+		}
+		// the handshake's INFO and CONTINUE
+		handled := uint64(2)
+		received := 0
+		for index := 0; received < 8*wisp.MinDownlinkWindow; index++ {
+			message := make([]byte, 8+(index*997)%9000)
+			message[0] = 8
+			err = testClient.server.Input(wisp.Data(positive.StreamID, message))
+
+			if err != nil {
+				state.Fatalf("Test of wisp.Server.Input failed, error: %s", err.Error())
+			}
+			reply, replyErr := testClient.expect(wisp.DataPacketType, positive.StreamID)
+			if replyErr != nil {
+				state.Fatalf("Test of wisp.Server.Input failed after %d bytes on stream %d, error: %s", received, positive.StreamID, replyErr.Error())
+			}
+			if len(reply.Data) != len(message) {
+				state.Fatalf("Test of wisp.Server.Input failed, datagram length should be %d, length: %d", len(message), len(reply.Data))
+			}
+			received += len(reply.Data)
+			handled++
+			testClient.server.Taken(handled)
+		}
+		if counters := testClient.server.Counters(); counters.Dropped != 0 || counters.BytesDown != uint64(received) {
+			state.Errorf("Test of wisp.Server.Input failed, counters: %+v", counters)
+		}
+	}
+}
+
+// Test if wisp.Server.Taken returns with the expected output: datagrams from a destination that
+// sends faster than the client takes them are dropped once they are MaxDatagramsAhead ahead, large
+// or small ones, on however many streams, and TCP goes on.
+func TestTakenPositive(state *testing.T) {
+	flood, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+
+	if err != nil {
+		state.Fatalf("Test of wisp.Server.Taken failed, cannot listen, error: %s", err.Error())
+	}
+	defer func() {
+		if closeErr := flood.Close(); closeErr != nil {
+			state.Errorf("Test of wisp.Server.Taken failed, cannot close, error: %s", closeErr.Error())
+		}
+	}()
+	tcpAddress := listen(state, func(conn *net.TCPConn) (err error) {
+		_, err = io.Copy(conn, conn)
+		return
+	})
+	testClient := newClient()
+	err = testClient.open(allExtensions)
+
+	if err != nil {
+		state.Fatalf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+	}
+	address := flood.LocalAddr().(*net.UDPAddr).AddrPort()
+	peers := make([]netip.AddrPort, 2)
+	for index := range peers {
+		err = testClient.server.Input(wisp.Connect(uint32(index+1), wisp.UDPStreamType, address.Addr().String(), address.Port()))
+
+		if err == nil {
+			err = testClient.server.Input(wisp.Data(uint32(index+1), []byte("start")))
+		}
+		if err != nil {
+			state.Fatalf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+		}
+		_, peers[index], err = flood.ReadFromUDPAddrPort(make([]byte, 16))
+
+		if err != nil {
+			state.Fatalf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+		}
+	}
+	handled := uint64(2)
+	// the client is stuck: what reaches it until datagrams are dropped, and the most there may be
+	for _, size := range []int{1200, 0, 30000} {
+		dropped := testClient.server.Counters().Dropped
+		datagram := make([]byte, size)
+		deadline := time.Now().Add(10 * time.Second)
+		for testClient.server.Counters().Dropped < dropped+100 {
+			if time.Now().After(deadline) {
+				state.Fatalf("Test of wisp.Server.Taken failed, datagrams of %d bytes were not dropped, counters: %+v", size, testClient.server.Counters())
+			}
+			for _, peer := range peers {
+				if _, err = flood.WriteToUDPAddrPort(datagram, peer); err != nil {
+					state.Fatalf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+				}
+			}
+		}
+		received := 0
+		for len(testClient.packets) > 0 {
+			packet := <-testClient.packets
+			if packet.Type != wisp.DataPacketType || len(packet.Data) != size {
+				state.Fatalf("Test of wisp.Server.Taken failed, unexpected packet: type %#x, %d bytes", packet.Type, len(packet.Data))
+			}
+			received++
+		}
+		if received == 0 || received > 1024 || received*size > wisp.MaxDatagramsAhead {
+			state.Errorf("Test of wisp.Server.Taken failed, %d datagrams of %d bytes went to a stuck client", received, size)
+		}
+		// what is still in the sockets is dropped too
+		if err = testClient.quiet(); err != nil {
+			state.Errorf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+		}
+		handled += uint64(received)
+		if size == 1200 {
+			// TCP has its own credit
+			err = testClient.server.Input(wisp.Connect(3, wisp.TCPStreamType, tcpAddress.Addr().String(), tcpAddress.Port()))
+
+			if err == nil {
+				_, err = testClient.expect(wisp.ContinuePacketType, 3)
+			}
+			if err == nil {
+				err = testClient.server.Input(wisp.Data(3, []byte("tcp")))
+			}
+			if err == nil {
+				_, err = testClient.expect(wisp.DataPacketType, 3)
+			}
+			if err != nil {
+				state.Fatalf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+			}
+			handled += 2
+		}
+		// the client goes on: so do the datagrams
+		testClient.server.Taken(handled)
+		if _, err = flood.WriteToUDPAddrPort([]byte("next"), peers[0]); err != nil {
+			state.Fatalf("Test of wisp.Server.Taken failed, error: %s", err.Error())
+		}
+		next, nextErr := testClient.expect(wisp.DataPacketType, 1)
+		if nextErr != nil || string(next.Data) != "next" {
+			state.Fatalf("Test of wisp.Server.Taken failed, packet: %+v, error: %v", next, nextErr)
+		}
+		handled++
+		testClient.server.Taken(handled)
+	}
+}
+
 // Test if wisp.Server.Input returns with the expected errors: refused, unreachable and invalid
 // connects, a client that overruns its window, and streams cut by Reset.
 func TestInputNegative(state *testing.T) {
