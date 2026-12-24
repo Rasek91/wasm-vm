@@ -4,17 +4,27 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2.2.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+      # A tag can be moved to other code, a commit can't: every action is used by its commit, with the
+      # version as a comment (Dependabot keeps both up to date, .github/dependabot.yml).
+      - name: every action is pinned to a commit
+        run: |
+          ! grep -rnE '^[^#]*\buses:' .github | grep -vE 'uses: [^@ ]+@[0-9a-f]{40} # v[0-9.]+$'
       - run: zig fmt --check .
       - run: zig build
       - run: zig build -Dmemory=32
@@ -29,7 +39,7 @@ jobs:
       # What checks the demo images' downloads from Alpine.
       - run: build/alpine-test.sh
       # tailnet.wasm (#net=tailscale), for test-node's test of it.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: src/tailnet/go.mod
           cache-dependency-path: src/tailnet/go.sum
@@ -47,8 +57,10 @@ jobs:
       run:
         working-directory: src/tailnet
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: src/tailnet/go.mod
           cache-dependency-path: src/tailnet/go.sum
@@ -73,8 +85,10 @@ jobs:
   reproducible:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2.2.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
       - run: zig build

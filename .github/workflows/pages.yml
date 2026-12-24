@@ -32,21 +32,20 @@ concurrency:
 jobs:
   site:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2.2.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
       # tailnet.wasm (#net=tailscale, build/tailnet.sh)
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: src/tailnet/go.mod
           cache-dependency-path: src/tailnet/go.sum
       # The Alpine downloads (a package's file name has its version: updates are new files).
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cache/wasm-vm/demo/release
@@ -78,19 +77,45 @@ jobs:
         env:
           CHROME_FLAGS: --no-sandbox
         run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: zig-out/site
           retention-days: 7
-      # ghcr.io (not for pull requests from forks, which can't write packages): the demo image
-      # (zig-out/site/image) as an OCI artifact, `oras pull` gives the directory back; the demo OCI
-      # image from its layout, with the digests of the site's registry/. Tags: the demo `main` and
-      # `sha-<commit>`, `1.2.3`, `1.2` and `latest` for a tag v1.2.3, `pr-<number>`; the OCI image
-      # its own tags (3.24, latest) from main and version tags, `pr-<number>` from a pull request.
-      - if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: oras-project/setup-oras@v1
+      # What the push job pushes, as a tar (an artifact's own files lose their modes). Its paths are
+      # the build's.
+      - name: the images for ghcr.io
+        run: tar -cf "$RUNNER_TEMP/ghcr-images.tar" zig-out/site/image zig-out/oci/alpine zig-out/site/registry/v2/alpine/manifests/3.24
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ghcr-images
+          path: ${{ runner.temp }}/ghcr-images.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  # ghcr.io (not for pull requests from forks, which can't write packages, nor Dependabot's, whose
+  # new versions of actions nobody has looked at yet): the demo image (zig-out/site/image) as an OCI
+  # artifact, `oras pull` gives the directory back; the demo OCI image from its layout, with the
+  # digests of the site's registry/. Tags: the demo `main` and `sha-<commit>`, `1.2.3`, `1.2` and
+  # `latest` for a tag v1.2.3, `pr-<number>`; the OCI image its own tags (3.24, latest) from main and
+  # version tags, `pr-<number>` from a pull request.
+  # The only job that may write packages: it runs nothing of the repository's or the site's, it only
+  # pushes what the site job built.
+  push:
+    needs: site
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ghcr-images
+      - run: tar -xf ghcr-images.tar
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
       - name: push the demo image and the demo OCI image to ghcr.io
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ github.event.number }}
@@ -129,7 +154,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # The live site, as deployed: the demo through the service worker (with a Wisp server on the
   # runner), every scenario in engine32 and those that depend on the engine build (boot, snapshot)
@@ -139,8 +164,10 @@ jobs:
     needs: deploy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2.2.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
       - name: e2e of the deployed site

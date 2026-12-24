@@ -52,6 +52,7 @@ jobs:
       # The full history: a sha-<commit> tag counts as a build of main only if the commit is on main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.event.action == 'closed' && github.event.repository.default_branch || '' }}
       - run: build/ghcr-cleanup-test.sh
@@ -88,6 +89,7 @@ jobs:
       # main's script, whatever branch the run came from.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.event.repository.default_branch || 'main' }}
       - name: delete
