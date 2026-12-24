@@ -2,7 +2,9 @@
 // overlay (web/disk.js Overlay.append, seal): the blocks a data stream makes, its blocks compressed
 // and back, the block table, the incremental SHA-256, the chunks parts (both layouts), and the export
 // file (version 2 streamed, and version 1) read back with every way it can be wrong (magic,
-// version, truncated, too long, damaged manifest, damaged part, missing part, records moved).
+// version, truncated, too long, damaged manifest, damaged part, missing part, records moved). And
+// which engine builds read a snapshot, and one put back on a file system in memory: the machine and
+// the disks, or (from a build that saves the machine another way) the disks only, an import's too.
 // Part of `zig build test`:
 //   node test/node/snapshot.mjs
 import assert from 'node:assert/strict';
@@ -10,7 +12,8 @@ import { MemoryStore, Overlay } from '../../web/disk.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { ChunksCheck, ExportWriter, MAGIC, RECORD_BYTES, Sha256, TABLE_ENTRY, blocksOf, chunkHead, chunksHead, decodeTable, deflate, encodeTable,
   inflate, piecesBytes, readChunks, readExport } from '../../web/pack.js';
-import { chunksInto, encodeOverlay } from '../../web/snapshot.js';
+import { SyncFiles, opfsDirectory } from '../../web/opfs.js';
+import { chunksInto, encodeOverlay, importSnapshot, listSnapshots, readsMachine, restoreDisks, resumeSnapshot } from '../../web/snapshot.js';
 
 const concat = (pieces) => {
   const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
@@ -346,6 +349,136 @@ function encodeExportV1(meta, parts) {
   assert.deepEqual([fresh.has(0), fresh.has(2), fresh.has(7)], [false, false, false]);
   assert.equal(fresh.writable(1), false, 'its chunks are frozen: a write copies them');
   await assert.rejects(chunksInto(readOf(raw), raw.length - 1, 2, new Overlay(new MemoryStore(), 512, 8), 'disk 0'), /disk 0's chunks are damaged/);
+}
+
+// Which engine builds read a snapshot's machine: the one that saved it, and any other that says it
+// saves it the same way; not when either doesn't say (a snapshot from before that was recorded).
+{
+  const state = { version: '0.1.0', format: 1, layout: '0123456789abcdef' };
+  const engine = { hash: 'aa', state };
+  assert.equal(readsMachine(engine, { engine: 'aa', state }), true);
+  assert.equal(readsMachine(engine, { engine: 'aa' }), true);
+  assert.equal(readsMachine(engine, { engine: 'bb', state: { ...state, version: '0.2.0' } }), true);
+  assert.equal(readsMachine(engine, { engine: 'bb', state: { ...state, layout: 'f123456789abcdef' } }), false);
+  assert.equal(readsMachine(engine, { engine: 'bb', state: { ...state, format: 2 } }), false);
+  assert.equal(readsMachine(engine, { engine: 'bb' }), false);
+  assert.equal(readsMachine({ hash: 'aa', state: null }, { engine: 'bb', state }), false);
+}
+
+// A snapshot put back: OPFS in memory, an overlay in it, and an engine that takes the machine or not.
+{
+  const missing = () => new DOMException('not there', 'NotFoundError');
+  class File {
+    kind = 'file';
+    data = new Uint8Array(0);
+    async getFile() {
+      return new Blob([this.data]);
+    }
+    put(src, at) {
+      if (at + src.length > this.data.length) this.data = concat([this.data, new Uint8Array(at + src.length - this.data.length)]);
+      this.data.set(src, at);
+      return src.length;
+    }
+    async createWritable() {
+      this.data = new Uint8Array(0);
+      return { write: async (bytes) => void this.put(bytes, this.data.length), close: async () => {}, abort: async () => {} };
+    }
+    async createSyncAccessHandle() {
+      return { getSize: () => this.data.length, write: (src, { at }) => this.put(src, at), flush() {}, close() {},
+        truncate: (n) => (this.data = concat([this.data.subarray(0, n), new Uint8Array(Math.max(0, n - this.data.length))])),
+        read: (dst, { at }) => {
+          const src = this.data.subarray(at, at + dst.length);
+          dst.set(src);
+          return src.length;
+        } };
+    }
+  }
+  class Dir {
+    kind = 'directory';
+    all = new Map();
+    async get(name, create, make) {
+      if (!this.all.has(name) && !create) throw missing();
+      if (!this.all.has(name)) this.all.set(name, make());
+      return this.all.get(name);
+    }
+    getDirectoryHandle = (name, { create = false } = {}) => this.get(name, create, () => new Dir());
+    getFileHandle = (name, { create = false } = {}) => this.get(name, create, () => new File());
+    async removeEntry(name) {
+      if (!this.all.delete(name)) throw missing();
+    }
+    async *entries() {
+      yield* this.all.entries();
+    }
+    async *values() {
+      yield* this.all.values();
+    }
+  }
+  const root = new Dir();
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { storage: { getDirectory: async () => root } } });
+
+  const overlay = new Overlay(await SyncFiles.open('wasm-vm/disks/d0', ['index', 'data']), 512, 8);
+  const disk = { id: 'd0', overlay, flush: () => overlay.flush() };
+  const chunk = (n) => {
+    const out = new Uint8Array(512);
+    overlay.read(n, 0, out);
+    return out[0];
+  };
+  const files = await SyncFiles.open('wasm-vm/snapshots/s1', ['machine', 'disk0', 'meta.json']);
+  overlay.put(1, new Uint8Array(512).fill(0x11));
+  const old = { id: 's1', imageId: 'ab', created: 1, mem: '32', engine: 'cd', disks: [{ id: 'd0', instance: overlay.instance }] };
+  files.write('disk0', 0, new Uint8Array(overlay.freeze().buffer));
+  files.write('machine', 0, new Uint8Array(4096));
+  files.write('meta.json', 0, new TextEncoder().encode(JSON.stringify(old)));
+  files.close();
+  const later = () => {
+    overlay.put(1, new Uint8Array(512).fill(0x99));
+    overlay.put(3, new Uint8Array(512).fill(0x33));
+  };
+
+  // The engine doesn't take the machine: the disk stays as it is, and the error says it could go back.
+  const vm = (status) => ({ snapshotBuffer: () => new Uint8Array(8192), snapshotLoad: () => ({ status, text: 'why', extents: [] }), loaded: 0,
+    snapshotLoaded() {
+      this.loaded++;
+    } });
+  later();
+  await assert.rejects(resumeSnapshot({ vm: vm('snapshot_mismatch'), disks: [disk], meta: old }), (e) => /doesn't fit: why/.test(e.message) && e.disksFit === true);
+  assert.deepEqual([chunk(1), overlay.has(3)], [0x99, true]);
+  // The disk only, without a look at the machine.
+  await restoreDisks({ disks: [disk], meta: old });
+  assert.deepEqual([chunk(1), overlay.has(3)], [0x11, false]);
+  // With the machine.
+  later();
+  const engine = vm('ok');
+  await resumeSnapshot({ vm: engine, disks: [disk], meta: old });
+  assert.deepEqual([chunk(1), overlay.has(3), engine.loaded], [0x11, false, 1]);
+  // Writes that are in memory only wouldn't last: refused.
+  const memory = new Overlay(new MemoryStore(), 512, 8);
+  await assert.rejects(restoreDisks({ disks: [{ id: 'd0', overlay: memory, flush() {} }], meta: old }), /in memory only/);
+  await assert.rejects(restoreDisks({ disks: [{ ...disk, id: 'd1' }], meta: old }), /the image changed/);
+
+  // An export of a build that says nothing about its state: imported, and its disk goes in.
+  const pieces = [];
+  const w = new ExportWriter(async (b) => pieces.push(b.slice()));
+  await w.begin({ id: 's2', imageId: 'ab', created: 2, mem: '32', engine: 'ef', disks: [{ id: 'd0' }] }, ['machine', 'chunks0']);
+  await w.start('machine');
+  await w.write(new Uint8Array(100));
+  await w.start('chunks0');
+  const packed = await deflate(new Uint8Array(512).fill(0x77));
+  for (const b of [chunksHead(512), chunkHead(6, packed.length), packed]) await w.write(b);
+  await w.end();
+  const image = { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] };
+  const imported = await importSnapshot(new Blob([concat(pieces)]), image);
+  assert.deepEqual((await listSnapshots('ab')).map((m) => m.id), ['s2', 's1']);
+  await restoreDisks({ disks: [disk], meta: imported });
+  assert.deepEqual([overlay.has(1), chunk(6)], [false, 0x77]);
+  // Once: from now on its chunks are in the overlay, and it goes back to them again.
+  const [again] = await listSnapshots('ab');
+  assert.deepEqual(again.disks, [{ id: 'd0', instance: overlay.instance }]);
+  assert.deepEqual([...(await opfsDirectory('wasm-vm/snapshots/s2')).all.keys()].sort(), ['disk0', 'machine', 'meta.json']);
+  later();
+  await restoreDisks({ disks: [disk], meta: again });
+  assert.deepEqual([overlay.has(1), chunk(6)], [false, 0x77]);
+  await assert.rejects(importSnapshot(new Blob([concat(pieces)]), { ...image, imageId: 'ba' }), /of another image/);
 }
 
 console.log('snapshot.mjs: all passed');

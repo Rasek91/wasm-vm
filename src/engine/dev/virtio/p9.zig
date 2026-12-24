@@ -363,7 +363,7 @@ pub fn pathHash(path: []const u8) u64 {
 const none = std.math.maxInt(u32);
 
 /// A file or directory the guest has a fid for, or one of their ancestors.
-const Node = struct {
+pub const Node = struct {
     parent: u32,
     /// The next node in its hash bucket (or the free list).
     next: u32,
@@ -382,7 +382,7 @@ const Node = struct {
     }
 };
 
-const Fid = struct {
+pub const Fid = struct {
     fid: u32 = 0,
     node: u32 = 0,
     /// The user it was attached as (its walks' fids too): the owner of what it makes.
@@ -440,24 +440,19 @@ pub const Server = struct {
     pub fn save(s: *const Server, w: *snapshot.Writer) snapshot.Error!void {
         try w.value(s.msize);
         try w.value(s.stats);
-        try w.value(s.buckets);
         var n: u32 = 0;
         for (&s.nodes) |*node| n += @intFromBool(node.state != .free);
         try w.value(n);
         for (&s.nodes, 0..) |*node, i| {
             if (node.state == .free) continue;
             try w.value(@as(u32, @intCast(i)));
-            inline for (.{ "parent", "next", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
+            inline for (.{ "parent", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
                 try w.value(@field(node, f));
             }
             try w.bytes(node.nameOf());
         }
         try w.value(s.n_fids);
-        for (&s.fids, 0..) |*f, i| {
-            if (!f.used) continue;
-            try w.value(@as(u32, @intCast(i)));
-            try w.value(f.*);
-        }
+        for (&s.fids) |*f| if (f.used) try w.value(f.*);
     }
 
     pub fn load(s: *Server, r: *snapshot.Reader) snapshot.Error!void {
@@ -465,7 +460,6 @@ pub const Server = struct {
         s.msize = try r.value(u32);
         if (s.msize > max_msize) return error.Corrupt;
         s.stats = try r.value(Stats);
-        s.buckets = try r.value([node_max]u32);
         for (&s.nodes) |*node| node.state = .free;
         const n = try r.value(u32);
         if (n > node_max) return error.Corrupt;
@@ -473,29 +467,34 @@ pub const Server = struct {
             const i = try r.value(u32);
             if (i >= node_max) return error.Corrupt;
             const node = &s.nodes[i];
-            inline for (.{ "parent", "next", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
+            inline for (.{ "parent", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
                 @field(node, f) = try r.value(@TypeOf(@field(node, f)));
             }
             if (node.state == .free) return error.Corrupt;
             @memcpy(node.name[0..node.name_len], try r.bytes(node.name_len));
         }
-        // The free list, lowest first (as `init` makes it).
+        // The hash buckets, and the free list, lowest first (as `init` makes it).
         s.free_nodes = none;
         var i: u32 = node_max;
         while (i > 0) {
             i -= 1;
-            if (s.nodes[i].state != .free) continue;
-            s.nodes[i].next = s.free_nodes;
-            s.free_nodes = i;
+            s.nodes[i].next = none;
+            switch (s.nodes[i].state) {
+                .linked => if (i != 0) s.hash(i),
+                .detached => {},
+                .free => {
+                    s.nodes[i].next = s.free_nodes;
+                    s.free_nodes = i;
+                },
+            }
         }
         if (s.nodes[0].state == .free) return error.Corrupt;
         s.n_fids = try r.value(u32);
-        if (s.n_fids > fid_slots) return error.Corrupt;
+        if (s.n_fids > node_max) return error.Corrupt;
         for (0..s.n_fids) |_| {
-            const slot = try r.value(u32);
-            if (slot >= fid_slots) return error.Corrupt;
-            s.fids[slot] = try r.value(Fid);
-            if (!s.fids[slot].used or s.fids[slot].node >= node_max) return error.Corrupt;
+            const f = try r.value(Fid);
+            if (!f.used or f.node >= node_max) return error.Corrupt;
+            s.fids[s.freeSlot(f.fid)] = f;
         }
     }
 
@@ -1219,11 +1218,17 @@ pub const Server = struct {
         return s.findFid(fid) orelse error.BadFid;
     }
 
+    /// Where a new fid `fid` goes (they are never more than half the slots).
+    fn freeSlot(s: *const Server, fid: u32) usize {
+        var i = home(fid);
+        while (s.fids[i].used) i = (i + 1) % fid_slots;
+        return i;
+    }
+
     /// A new fid for `node` (which it retains), of user `uid`.
     fn putFid(s: *Server, fid: u32, node: u32, uid: u32) Error!*Fid {
         if (s.n_fids == node_max) return error.TooMany;
-        var i = home(fid);
-        while (s.fids[i].used) i = (i + 1) % fid_slots;
+        const i = s.freeSlot(fid);
         s.fids[i] = .{ .fid = fid, .node = node, .uid = uid, .used = true };
         s.n_fids += 1;
         s.retain(node);

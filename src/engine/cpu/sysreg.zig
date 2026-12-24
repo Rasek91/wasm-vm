@@ -192,7 +192,8 @@ pub fn info(e: Enc) ?Info {
     };
 }
 
-fn idRegister(crm: u4, op2: u3) u64 {
+/// The ID register op0 = 3, op1 = 0, CRn = 0, `crm`, `op2`.
+pub fn idRegister(crm: u4, op2: u3) u64 {
     return switch (crm) {
         4 => if (op2 == 0) id_aa64pfr0 else 0,
         5 => if (op2 == 0) id_aa64dfr0 else 0,
