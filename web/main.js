@@ -1414,7 +1414,7 @@ async function main() {
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, rtc, image, overlay, imageId, resume: snapshot, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
-      taken: network.mode === 'tailscale' }, fetchCa,
+      taken: network.mode !== 'fetch' }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };

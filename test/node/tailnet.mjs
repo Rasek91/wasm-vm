@@ -253,6 +253,30 @@ function tailNet() {
   return { net, delivered, posted, reported };
 }
 
+test('TailNet: a flood of datagrams while the worker is busy is bounded, TCP goes on, and on once it took them', () => {
+  const { net, delivered, posted } = tailNet();
+  net.open();
+  net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  const send = (...packets) => net.send(packets);
+  const inputs = () => posted.filter((m) => m.type === 'input').flatMap((m) => m.packets);
+  send(connect(1, TCP, '100.64.0.2', 80), connect(2, UDP, '100.64.0.2', 53));
+  for (let i = 0; i < 5000; i++) send(data(2, new Uint8Array(1200)), data(2, ''));
+  const bytes = inputs().reduce((sum, p) => sum + p.byteLength, 0);
+  assert.ok(bytes > 128 << 10 && bytes <= 256 << 10, `${bytes} bytes`);
+  const before = inputs().length;
+  // Another flow gets a CLOSE at once; TCP goes on.
+  send(connect(3, UDP, '100.64.0.2', 54), data(3, 'x'), data(1, 'tcp'));
+  assert.equal(inputs().length, before + 1);
+  assert.deepEqual([...new Uint8Array(delivered.at(-1).bytes)], [4, 3, 0, 0, 0, 0x49]);
+  // The worker took all of it (what it says of an earlier connection doesn't count).
+  net.message({ type: 'handled', generation: 0, bytes: net.sentBytes });
+  send(data(2, 'x'));
+  assert.equal(inputs().length, before + 1);
+  net.message({ type: 'handled', generation: 1, bytes: net.sentBytes });
+  send(data(2, 'x'));
+  assert.equal(inputs().length, before + 2);
+});
+
 test('TailNet: the engine connects once vCPU 0 and the node are ready, again on a new exit node', () => {
   const { net, delivered, posted, reported } = tailNet();
   net.message({ type: 'status', status: { state: 'NeedsLogin', loginURL: 'https://login.example/a' } });

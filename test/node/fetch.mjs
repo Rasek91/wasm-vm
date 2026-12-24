@@ -4,7 +4,8 @@
 // and TLS against node's own client (OpenSSL): TLS 1.3 with both
 // cipher suites, x25519, secp256r1 and a HelloRetryRequest, the certificate checked against the CA;
 // TLS 1.2 with each of its suites, with and without the extended master secret, and the clients it
-// refuses (CBC or RSA key exchange only, TLS 1.1, renegotiation).
+// refuses (CBC or RSA key exchange only, TLS 1.1, renegotiation). And FetchNet's bound on a guest's
+// flood of DNS requests, with a stand-in for its worker.
 //   node test/node/fetch.mjs <zig-out>
 import assert from 'node:assert/strict';
 import { createHash, X509Certificate } from 'node:crypto';
@@ -12,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import tls from 'node:tls';
-import { appendCpio, caCpio, FetchBackend, fetchOptions } from '../../web/fetchnet.js';
+import { appendCpio, caCpio, FetchBackend, FetchNet, fetchOptions } from '../../web/fetchnet.js';
 import { netOptions } from '../../web/net.js';
 
 const out = process.argv[2] ?? 'zig-out';
@@ -912,6 +913,32 @@ test('options, and the CA as a cpio archive after an initramfs', () => {
   const joined = appendCpio(new Uint8Array(5).fill(1), cpio);
   assert.equal(joined.length, 8 + cpio.length);
   assert.deepEqual([...joined.subarray(5, 8)], [0, 0, 0]);
+});
+
+test('FetchNet: a flood of DNS requests while the worker is busy is bounded, TCP goes on, and on once it took them', () => {
+  const delivered = [];
+  const posted = [];
+  const net = new FetchNet((m) => delivered.push(m), () => {});
+  net.worker = { postMessage: (m) => posted.push(m) };
+  net.open();
+  const inputs = () => posted.filter((m) => m.type === 'input').flatMap((m) => m.packets);
+  const connect = (id, kind, port) => packet(1, id, new Uint8Array([kind, port, 0, 0x31]));
+  net.send([connect(1, 1, 80), connect(2, 2, 53)]);
+  for (let i = 0; i < 5000; i++) net.send([packet(2, 2, new Uint8Array(1200)), packet(2, 2, new Uint8Array(0))]);
+  const bytes = inputs().reduce((sum, p) => sum + p.byteLength, 0);
+  assert.ok(bytes > 128 << 10 && bytes <= 256 << 10, `${bytes} bytes`);
+  const before = inputs().length;
+  // Another flow gets a CLOSE at once; TCP goes on.
+  net.send([connect(3, 2, 53), packet(2, 3, enc.encode('x')), packet(2, 1, enc.encode('tcp'))]);
+  assert.equal(inputs().length, before + 1);
+  assert.deepEqual([...new Uint8Array(delivered.at(-1).bytes)], [4, 3, 0, 0, 0, 0x49]);
+  net.message({ type: 'handled', generation: 1, bytes: net.sentBytes });
+  net.send([packet(2, 2, enc.encode('x'))]);
+  assert.equal(inputs().length, before + 2);
+  // The next engine starts with nothing waiting, whatever an earlier connection's worker still says.
+  net.open();
+  net.message({ type: 'handled', generation: 1, bytes: 1 << 20 });
+  assert.equal(net.handledBytes, 0);
 });
 
 let failed = 0;

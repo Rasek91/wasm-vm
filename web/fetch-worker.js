@@ -8,6 +8,9 @@ import { BOOT_PATIENCE_MS, fetchRetry } from './retry.js';
 const CA_FILE = 'fetch-ca.bin';
 const STATS_MS = 500;
 let backend = null;
+// The engine's connection, and how many bytes of its packets it handled (datagrams.js).
+let generation = 0;
+let handled = 0;
 
 async function caDir() {
   const root = await navigator.storage.getDirectory();
@@ -72,10 +75,14 @@ onmessage = async ({ data }) => {
       }
       break;
     case 'open':
+      generation = data.generation;
+      handled = 0;
       backend.open();
       break;
     case 'input':
       backend.input(data.packets);
+      for (const p of data.packets) handled += p.byteLength;
+      postMessage({ type: 'handled', generation, bytes: handled });
       break;
     case 'credit':
       backend.credit(data.list);
