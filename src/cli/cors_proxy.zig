@@ -20,9 +20,16 @@
 //!   every address a name resolves to is checked, and the proxy connects only to a checked one
 //!   (so a name pointed at a private address stays blocked);
 //! - only GET and HEAD; `--origin` limits the pages that may use it;
+//! - it answers fetch() only: a browser that opens or frames one of its URLs (Sec-Fetch-Mode and
+//!   -Dest say so) gets a 403, and every answer is sandboxed (Content-Security-Policy), so a
+//!   server's HTML never runs as a page of the proxy's own origin, which could use the proxy
+//!   without an Origin header;
+//! - for the same reason a request without an Origin must name the proxy by an address, as
+//!   localhost or by a `--public-host` (DNS rebinding: a page whose name now points here);
 //! - one request in is one request out: a URL (decoded, or a redirect's) with a space, a control
 //!   or a non-ASCII byte, or a header value with a line break, could end the request line or the
-//!   header early and start another request on the connection to the server, which is refused.
+//!   header early and start another request on the connection to the server, which is refused (and
+//!   so is a server's answer with a line break in a header).
 //!
 //! The proxy sees what the guest fetches in plain text: under #net=fetch TLS ends in the page
 //! anyway, and the proxy makes its own https connection to the server.
@@ -62,6 +69,9 @@ pub const usage =
     \\                      count: the ports are 80, 443 and the allowed ones anyway)
     \\  --origin <origin>   allowed page Origin (e.g. https://user.github.io); repeatable;
     \\                      default: any
+    \\  --public-host <name>  a name this proxy is reached by (behind a reverse proxy) for requests
+    \\                      without an Origin (curl, a page on the same name); repeatable.
+    \\                      Always: localhost, IP addresses and the names of --origin
     \\  --max-conns <n>     connections at once (default: 64)
     \\  --registry          also for the page's OCI pull (#oci=<ref>&proxy=...): pass the page's
     \\                      Authorization header on (to the URL asked for, never along a redirect
@@ -83,6 +93,7 @@ pub const Options = struct {
     deny: []const wisp.policy.Rule = &.{},
     allow_only: bool = false,
     origins: []const []const u8 = &.{},
+    public_hosts: []const []const u8 = &.{},
     max_connections: u32 = 64,
     registry: bool = false,
 };
@@ -92,6 +103,7 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
     var allow: std.ArrayList(wisp.policy.Rule) = .empty;
     var deny: std.ArrayList(wisp.policy.Rule) = .empty;
     var origins: std.ArrayList([]const u8) = .empty;
+    var public_hosts: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
@@ -122,6 +134,9 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
             try deny.append(arena, wisp.policy.Rule.parse(value) catch return error.InvalidArgs);
         } else if (std.mem.eql(u8, flag, "--origin")) {
             try origins.append(arena, value);
+        } else if (std.mem.eql(u8, flag, "--public-host")) {
+            net.HostName.validate(value) catch return error.InvalidArgs;
+            try public_hosts.append(arena, value);
         } else if (std.mem.eql(u8, flag, "--max-conns")) {
             options.max_connections = std.fmt.parseInt(u32, value, 10) catch return error.InvalidArgs;
             if (options.max_connections == 0) return error.InvalidArgs;
@@ -131,6 +146,7 @@ pub fn parseArgs(arena: std.mem.Allocator, args: []const [:0]const u8) error{ In
     options.allow = allow.items;
     options.deny = deny.items;
     options.origins = origins.items;
+    options.public_hosts = public_hosts.items;
     return options;
 }
 
@@ -182,6 +198,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, options: Options, env: *const std.pro
         .policy = policy,
         .token = token,
         .origins = options.origins,
+        .public_hosts = options.public_hosts,
         .max_connections = options.max_connections,
         .registry = options.registry,
     });
@@ -210,6 +227,8 @@ pub const Config = struct {
     /// Allowed `Origin` values; empty allows any. Requests without an Origin (not from a page)
     /// are allowed either way.
     origins: []const []const u8 = &.{},
+    /// Names the proxy is reached by, besides localhost and IP addresses (see `Proxy.knownHost`).
+    public_hosts: []const []const u8 = &.{},
     max_connections: u32 = 64,
     /// For the page's OCI pull too: Authorization passed on (not along redirects to another
     /// host), WWW-Authenticate and Docker-Content-Digest back.
@@ -246,6 +265,8 @@ pub const Proxy = struct {
     config: Config,
     client: http.Client,
     connections: std.atomic.Value(u32) = .init(0),
+    /// It listens on a loopback address (`serve`).
+    loopback: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, config: Config) !Proxy {
         var p: Proxy = .{
@@ -270,6 +291,7 @@ pub const Proxy = struct {
 
     pub fn serve(p: *Proxy, listener: *net.Server) Io.Cancelable!void {
         const io = p.io;
+        p.loopback = isLoopback(listener.socket.address);
         var group: Io.Group = .init;
         defer group.cancel(io);
         while (true) {
@@ -292,7 +314,9 @@ pub const Proxy = struct {
         var writer = stream.writer(io, &send_buffer);
         if (p.connections.fetchAdd(1, .monotonic) >= p.config.max_connections) {
             _ = p.connections.fetchSub(1, .monotonic);
-            writer.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") catch {};
+            writer.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n") catch {};
+            for (isolation) |h| writer.interface.print("{s}: {s}\r\n", .{ h.name, h.value }) catch {};
+            writer.interface.writeAll("\r\n") catch {};
             writer.interface.flush() catch {};
             return;
         }
@@ -310,6 +334,8 @@ pub const Proxy = struct {
     /// One request; an error closes the connection.
     fn handle(p: *Proxy, request: *http.Server.Request) !void {
         var origin: ?[]const u8 = null;
+        var host: ?[]const u8 = null;
+        var fetch: FetchMetadata = .{};
         var preflight_headers: ?[]const u8 = null;
         var private_network = false;
         var user_agent: []const u8 = "wasm-vm-cors-proxy";
@@ -320,6 +346,10 @@ pub const Proxy = struct {
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
                 origin = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                host = h.value;
+            } else if (startsWithIgnoreCase(h.name, "sec-fetch-")) {
+                fetch.add(h);
             } else if (std.ascii.eqlIgnoreCase(h.name, "access-control-request-headers")) {
                 preflight_headers = h.value;
             } else if (std.ascii.eqlIgnoreCase(h.name, "access-control-request-private-network")) {
@@ -349,6 +379,14 @@ pub const Proxy = struct {
 
         const target = request.head.target;
         if (std.mem.eql(u8, target, "/healthz")) return request.respond("ok\n", .{ .extra_headers = cors.headers() });
+        if (fetch.document) return fail(request, &cors, .forbidden, "wasm-vm cors-proxy: this proxy is for a page's fetch(), not for opening a URL in the browser\n", .{});
+        // Without an Origin: not from a page (curl), or from one that doesn't have to say which:
+        // an image or script of any page, or a fetch() of a page on the proxy's own origin.
+        if (origin == null) {
+            if (p.config.origins.len > 0 and fetch.present and !(fetch.same_origin and p.originHost(host)))
+                return fail(request, &cors, .forbidden, "wasm-vm cors-proxy: only the pages --origin lists may use this proxy, and this request doesn't say which it is from\n", .{});
+            if (!p.knownHost(host)) return fail(request, &cors, .forbidden, "wasm-vm cors-proxy: this proxy isn't known as {s} (--public-host adds a name)\n", .{host.?});
+        }
         var url_buffer: [max_url]u8 = undefined;
         const url = parseTarget(target, p.config.token, &url_buffer) catch |err| switch (err) {
             error.Unauthorized => return fail(request, &cors, .unauthorized, "wasm-vm cors-proxy: no token or a wrong one: requests are /<token>/<url>\n", .{}),
@@ -368,6 +406,33 @@ pub const Proxy = struct {
         } else safeValue(user_agent) and safeValue(authorization orelse "");
         if (!safe) return fail(request, &cors, .bad_request, "wasm-vm cors-proxy: a request header has a line break or a NUL in it\n", .{});
         return p.forward(request, &cors, url, headers, user_agent, authorization);
+    }
+
+    /// Whether a request without an Origin may name the proxy as `host` (its Host header). A page
+    /// on evil.test whose name then points to the proxy's address (DNS rebinding) is on the
+    /// proxy's origin for the browser, so it fetches without an Origin and reads the answers; over
+    /// http:// to such a name there is no Sec-Fetch-* either. Its Host is still evil.test. (An
+    /// address can't be rebound.) Not looked at where it protects nothing: with a token, which such
+    /// a page doesn't know, and on a network address that any page may use.
+    fn knownHost(p: *const Proxy, host: ?[]const u8) bool {
+        if (p.config.token != null or (!p.loopback and p.config.origins.len == 0)) return true;
+        // (Browsers always send one.)
+        const name = hostName(host orelse return true);
+        if (name.len > 2 and name[0] == '[' and name[name.len - 1] == ']') return if (net.IpAddress.parseIp6(name[1 .. name.len - 1], 0)) |_| true else |_| false;
+        if (net.IpAddress.parseIp4(name, 0)) |_| return true else |_| {}
+        if (std.ascii.eqlIgnoreCase(name, "localhost")) return true;
+        for (p.config.public_hosts) |known| if (std.ascii.eqlIgnoreCase(name, known)) return true;
+        return p.originHost(host);
+    }
+
+    /// Whether `host` is that of an `--origin`: the page and the proxy behind one reverse proxy.
+    fn originHost(p: *const Proxy, host: ?[]const u8) bool {
+        const h = host orelse return false;
+        for (p.config.origins) |origin| {
+            const at = std.mem.indexOf(u8, origin, "://") orelse continue;
+            if (std.ascii.eqlIgnoreCase(origin[at + 3 ..], h)) return true;
+        }
+        return false;
     }
 
     /// Fetches `url` (following redirects) and streams the response back. `authorization` (with
@@ -511,6 +576,7 @@ pub const Proxy = struct {
         while (it.next()) |h| {
             for (names) |name| {
                 if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
+                if (!safeValue(h.value)) return fail(request, cors, .bad_gateway, "wasm-vm cors-proxy: {s} answered with a line break or a NUL in a header\n", .{dest.host});
                 if (n == headers.len or h.value.len > copy.len - used) break;
                 @memcpy(copy[used..][0..h.value.len], h.value);
                 headers[n] = .{ .name = name, .value = copy[used..][0..h.value.len] };
@@ -568,7 +634,37 @@ const Origin = struct {
     }
 };
 
-/// The CORS headers of a response.
+/// What the browser says about a request (Sec-Fetch-*; only to https:// and to this machine).
+const FetchMetadata = struct {
+    present: bool = false,
+    same_origin: bool = false,
+    /// For a tab, a frame or a plugin, where the answer would run as a page.
+    document: bool = false,
+
+    fn add(f: *FetchMetadata, h: http.Header) void {
+        f.present = true;
+        if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site")) {
+            f.same_origin = std.mem.eql(u8, h.value, "same-origin");
+        } else if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-mode")) {
+            if (std.mem.eql(u8, h.value, "navigate")) f.document = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-dest")) {
+            for ([_][]const u8{ "document", "iframe", "frame", "object", "embed" }) |dest| {
+                if (std.mem.eql(u8, h.value, dest)) f.document = true;
+            }
+        }
+    }
+};
+
+/// On every response: opened as a page all the same (a browser that sends no Sec-Fetch-*), it
+/// gets an origin of its own and runs and loads nothing, and it isn't taken for another type than
+/// it says; a page with Cross-Origin-Embedder-Policy may still have it.
+const isolation = [_]http.Header{
+    .{ .name = "content-security-policy", .value = "sandbox; default-src 'none'" },
+    .{ .name = "x-content-type-options", .value = "nosniff" },
+    .{ .name = "cross-origin-resource-policy", .value = "cross-origin" },
+};
+
+/// The CORS headers of a response, and the `isolation` ones.
 const Cors = struct {
     /// The page's Origin, when `--origin` lists it; else any (`*`).
     origin: ?[]const u8 = null,
@@ -576,14 +672,15 @@ const Cors = struct {
     registry: bool = false,
     list: [max]http.Header = undefined,
 
-    const max = 3;
+    const max = 3 + isolation.len;
 
     fn headers(c: *Cors) []const http.Header {
         c.list[0] = .{ .name = "access-control-allow-origin", .value = c.origin orelse "*" };
         c.list[1] = .{ .name = "access-control-expose-headers", .value = if (c.registry) exposed_registry else exposed };
-        if (c.origin == null) return c.list[0..2];
-        c.list[2] = .{ .name = "vary", .value = "Origin" };
-        return c.list[0..3];
+        c.list[2..][0..isolation.len].* = isolation;
+        if (c.origin == null) return c.list[0 .. max - 1];
+        c.list[max - 1] = .{ .name = "vary", .value = "Origin" };
+        return &c.list;
     }
 };
 
@@ -678,6 +775,13 @@ fn escaped(url: []const u8) bool {
 /// it for the end of the line.
 fn safeValue(value: []const u8) bool {
     return std.mem.findAny(u8, value, "\r\n\x00") == null;
+}
+
+/// A Host header's value without the port.
+fn hostName(host: []const u8) []const u8 {
+    const colon = std.mem.lastIndexOfScalar(u8, host, ':') orelse return host;
+    if (host[0] == '[' and host[host.len - 1] == ']') return host;
+    return host[0..colon];
 }
 
 fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
@@ -797,9 +901,9 @@ test parseArgs {
     try testing.expect(!defaults.allow_only);
 
     const o = try parseArgs(arena, &.{
-        "--addr",  "0.0.0.0",   "--port",       "9000",   "--token-env", "T",        "--allow",     "deb.debian.org",
-        "--allow", "port:8080", "--allow-only", "--deny", "1.1.1.1",     "--origin", "https://a.b", "--max-conns",
-        "8",
+        "--addr",  "0.0.0.0",       "--port",       "9000",   "--token-env", "T",        "--allow",     "deb.debian.org",
+        "--allow", "port:8080",     "--allow-only", "--deny", "1.1.1.1",     "--origin", "https://a.b", "--max-conns",
+        "8",       "--public-host", "p.test",
     });
     try testing.expectEqualStrings("0.0.0.0", o.addr);
     try testing.expectEqual(9000, o.port);
@@ -809,6 +913,7 @@ test parseArgs {
     try testing.expect(o.allow_only);
     try testing.expectEqualStrings("https://a.b", o.origins[0]);
     try testing.expectEqual(8, o.max_connections);
+    try testing.expectEqualStrings("p.test", o.public_hosts[0]);
 
     const invalid = [_][]const []const u8{
         &.{ "--token-file", "t", "--token-env", "T" },
@@ -816,6 +921,7 @@ test parseArgs {
         &.{ "--addr", "localhost" },
         &.{ "--allow", "nope_" },
         &.{ "--max-conns", "0" },
+        &.{ "--public-host", "https://p.test" },
         &.{"--port"},
         &.{ "--bogus", "1" },
     };
@@ -978,7 +1084,7 @@ test ipText {
 /// /v2/x/manifests/latest (a 401 with a Bearer challenge without `Authorization: Bearer t`),
 /// /v2/x/blobs/away (a 307 to another host's /headers: localhost for 127.0.0.1, its CDN) and
 /// /v2/x/blobs/same (a 307 to its own /headers). /echo... answers with the target it got, and
-/// /to/<hex> is a 302 to these bytes.
+/// /to/<hex> is a 302 to these bytes, /etag/<hex> a 200 with them as its ETag.
 const Upstream = struct {
     listener: net.Server,
     /// The requests it got.
@@ -1063,6 +1169,10 @@ const Upstream = struct {
                 var location: [128]u8 = undefined;
                 const to = std.fmt.hexToBytes(&location, target["/to/".len..]) catch unreachable;
                 break :blk request.respond("", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = to }} });
+            } else if (std.mem.startsWith(u8, target, "/etag/")) blk: {
+                var etag: [128]u8 = undefined;
+                const value = std.fmt.hexToBytes(&etag, target["/etag/".len..]) catch unreachable;
+                break :blk request.respond("body", .{ .extra_headers = &.{.{ .name = "etag", .value = value }} });
             } else if (std.mem.eql(u8, target, "/headers")) blk: {
                 var out: [2048]u8 = undefined;
                 var ow: Io.Writer = .fixed(&out);
@@ -1100,13 +1210,15 @@ const Got = struct {
     }
 };
 
+/// (`headers` may start with a Host of its own.)
 fn ask(io: Io, port: u16, method: []const u8, target: []const u8, headers: []const u8) !Got {
     const address: net.IpAddress = .{ .ip4 = .loopback(port) };
     const stream = try address.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     var wb: [4096]u8 = undefined;
     var w = stream.writer(io, &wb);
-    try w.interface.print("{s} {s} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n{s}\r\n", .{ method, target, headers });
+    const host = if (std.mem.startsWith(u8, headers, "Host:")) "" else "Host: 127.0.0.1:8082\r\n";
+    try w.interface.print("{s} {s} HTTP/1.1\r\n{s}{s}Connection: close\r\n\r\n", .{ method, target, host, headers });
     try w.interface.flush();
     var rb: [16384]u8 = undefined;
     var r = stream.reader(io, &rb);
@@ -1342,6 +1454,131 @@ test "one request in is one request out: nothing smuggled in the URL, a redirect
     got = try ask(io, port, "GET", try std.fmt.bufPrint(&t, "/http://127.0.0.1:{d}/headers", .{up_port}), "Accept: a\tb, \xc3\xa9\r\nAuthorization: Bearer eyJ.a-b_c~+/==\r\n");
     try testing.expect(std.mem.indexOf(u8, got.bodyText(), "accept: a\tb, \xc3\xa9\n") != null);
     try testing.expect(std.mem.indexOf(u8, got.bodyText(), "authorization: Bearer eyJ.a-b_c~+/==\n") != null);
+}
+
+/// The headers that keep an answer from being a page of the proxy's origin, on every one of them.
+fn expectIsolated(got: *const Got) !void {
+    try testing.expectEqualStrings("sandbox; default-src 'none'", got.header("content-security-policy").?);
+    try testing.expectEqualStrings("nosniff", got.header("x-content-type-options").?);
+    try testing.expectEqualStrings("cross-origin", got.header("cross-origin-resource-policy").?);
+}
+
+test "fetch() only: no navigations, no pages of the proxy's own origin, no rebound names" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+
+    var upstream: Upstream = .{ .listener = try loopback.listen(io, .{}) };
+    defer upstream.listener.deinit(io);
+    var upstream_future = try io.concurrent(Upstream.run, .{ &upstream, io });
+    defer upstream_future.cancel(io) catch {};
+    const up_port = upstream.listener.socket.address.getPort();
+    var port_rule: [16]u8 = undefined;
+    const policy: Policy = .{ .allow = &.{ try .parse("127.0.0.1"), try .parse(try std.fmt.bufPrint(&port_rule, "port:{d}", .{up_port})) } };
+
+    // Without --origin, with it, with a token, and on a network address (as `serve` finds it).
+    const token = "test-token-0123456789";
+    const origins: []const []const u8 = &.{ "https://ok.test", "https://p.test:8443" };
+    var proxies: [5]Proxy = undefined;
+    for (&proxies, [_]Config{
+        .{ .policy = policy, .public_hosts = &.{"public.test"} },
+        .{ .policy = policy, .origins = origins },
+        .{ .policy = policy, .origins = origins, .token = token },
+        .{ .policy = policy },
+        .{ .policy = policy, .origins = origins },
+    }) |*p, config| p.* = try .init(testing.allocator, io, config);
+    defer for (&proxies) |*p| p.deinit();
+    var listeners: [5]net.Server = undefined;
+    for (&listeners, 0..) |*l, i| l.* = try (if (i < 3) loopback else net.IpAddress{ .ip4 = .unspecified(0) }).listen(io, .{});
+    defer for (&listeners) |*l| l.deinit(io);
+    var futures: [5]Io.Future(Io.Cancelable!void) = undefined;
+    for (&futures, &proxies, &listeners) |*f, *p, *l| f.* = try io.concurrent(Proxy.serve, .{ p, l });
+    defer for (&futures) |*f| f.cancel(io) catch {};
+    const any, const only, const with_token, const network, const network_only = .{ 0, 1, 2, 3, 4 };
+
+    var t: [128]u8 = undefined;
+    const file = try std.fmt.bufPrint(t[0..64], "/http://127.0.0.1:{d}/file", .{up_port});
+    const token_file = try std.fmt.bufPrint(t[64..], "/" ++ token ++ "{s}", .{file});
+
+    const cors = "Sec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n";
+    const Case = struct { proxy: usize, status: u16, headers: []const u8 };
+    for ([_]Case{
+        // Opened in a tab, framed, a plugin's: never, not even by a listed page.
+        .{ .proxy = any, .status = 403, .headers = "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n" },
+        .{ .proxy = any, .status = 403, .headers = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n" },
+        .{ .proxy = any, .status = 403, .headers = "Sec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: object\r\n" },
+        .{ .proxy = any, .status = 403, .headers = "Sec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: embed\r\n" },
+        .{ .proxy = only, .status = 403, .headers = "Origin: https://ok.test\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: frame\r\n" },
+        .{ .proxy = with_token, .status = 403, .headers = "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n" },
+        // A page's fetch(), with whatever name a reverse proxy passes on.
+        .{ .proxy = any, .status = 200, .headers = "Origin: https://page.test\r\nSec-Fetch-Site: cross-site\r\n" ++ cors },
+        .{ .proxy = any, .status = 200, .headers = "Host: proxy.test\r\nOrigin: https://page.test\r\n" ++ cors },
+        .{ .proxy = only, .status = 200, .headers = "Host: proxy.test\r\nOrigin: https://ok.test\r\nSec-Fetch-Site: cross-site\r\n" ++ cors },
+        .{ .proxy = only, .status = 403, .headers = "Origin: null\r\nSec-Fetch-Site: cross-site\r\n" ++ cors },
+        // From a page that doesn't say which: with --origin only one on the listed origin itself.
+        .{ .proxy = any, .status = 200, .headers = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n" },
+        .{ .proxy = only, .status = 403, .headers = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n" },
+        .{ .proxy = only, .status = 403, .headers = "Sec-Fetch-Site: same-origin\r\n" ++ cors },
+        .{ .proxy = only, .status = 200, .headers = "Host: p.test:8443\r\nSec-Fetch-Site: same-origin\r\n" ++ cors },
+        .{ .proxy = only, .status = 403, .headers = "Host: p.test\r\nSec-Fetch-Site: same-origin\r\n" ++ cors },
+        .{ .proxy = only, .status = 403, .headers = "Host: p.test:8443\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: script\r\n" },
+        // No browser: curl.
+        .{ .proxy = any, .status = 200, .headers = "" },
+        .{ .proxy = only, .status = 200, .headers = "" },
+        .{ .proxy = with_token, .status = 200, .headers = "" },
+        // A name that isn't the proxy's (DNS rebinding), and the ones that are.
+        .{ .proxy = any, .status = 403, .headers = "Host: evil.test:8082\r\n" },
+        .{ .proxy = any, .status = 403, .headers = "Host: 127.0.0.1.evil.test\r\n" },
+        .{ .proxy = any, .status = 403, .headers = "Host: [::1].evil.test:8082\r\n" },
+        .{ .proxy = any, .status = 403, .headers = "Host: \r\n" },
+        .{ .proxy = only, .status = 403, .headers = "Host: evil.test:8082\r\n" },
+        .{ .proxy = network_only, .status = 403, .headers = "Host: evil.test:8082\r\n" },
+        .{ .proxy = network, .status = 200, .headers = "Host: raspberrypi.local:8082\r\n" },
+        .{ .proxy = with_token, .status = 200, .headers = "Host: raspberrypi.local:8082\r\n" },
+        .{ .proxy = any, .status = 200, .headers = "Host: LOCALHOST:8082\r\n" },
+        .{ .proxy = any, .status = 200, .headers = "Host: [::1]:8082\r\n" },
+        .{ .proxy = any, .status = 200, .headers = "Host: [::1]\r\n" },
+        .{ .proxy = network_only, .status = 200, .headers = "Host: 192.168.1.2:8082\r\n" },
+        .{ .proxy = any, .status = 200, .headers = "Host: public.test\r\nSec-Fetch-Site: same-origin\r\n" ++ cors },
+        .{ .proxy = only, .status = 200, .headers = "Host: ok.test\r\n" },
+    }) |case| {
+        const target = if (case.proxy == with_token) token_file else file;
+        const got = try ask(io, listeners[case.proxy].socket.address.getPort(), "GET", target, case.headers);
+        testing.expectEqual(case.status, got.status) catch |err| {
+            std.debug.print("proxy {d}, {s}{s}\n", .{ case.proxy, case.headers, got.bodyText() });
+            return err;
+        };
+        if (case.status == 200) try testing.expectEqualStrings(Upstream.file, got.bodyText());
+        try expectIsolated(&got);
+    }
+
+    // The other answers: a preflight, a redirect followed, the server's error, the proxy's own,
+    // /healthz (which may be opened in a tab, and by any name: it says nothing).
+    const port = listeners[any].socket.address.getPort();
+    var t2: [64]u8 = undefined;
+    var got = try ask(io, port, "OPTIONS", file, "Origin: https://page.test\r\nAccess-Control-Request-Headers: range\r\nAccess-Control-Request-Private-Network: true\r\n" ++ cors);
+    try testing.expectEqual(204, got.status);
+    try testing.expectEqualStrings("true", got.header("access-control-allow-private-network").?);
+    try expectIsolated(&got);
+    for ([_]struct { []const u8, u16 }{ .{ "redirect", 200 }, .{ "away", 403 }, .{ "nothing", 404 }, .{ "notmodified", 304 } }) |case| {
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t2, "/http://127.0.0.1:{d}/{s}", .{ up_port, case[0] }), "");
+        try testing.expectEqual(case[1], got.status);
+        try expectIsolated(&got);
+    }
+    got = try ask(io, port, "GET", "/healthz", "Host: evil.test\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n");
+    try testing.expectEqualStrings("ok\n", got.bodyText());
+    try expectIsolated(&got);
+
+    // A line break in a header the server answers with doesn't get to the page as two headers.
+    for ([_][]const u8{ "a\nSet-Cookie: b=c", "a\rb", "a\x00b" }) |etag| {
+        got = try ask(io, port, "GET", try std.fmt.bufPrint(&t2, "/http://127.0.0.1:{d}/etag/{x}", .{ up_port, etag }), "");
+        try testing.expectEqual(502, got.status);
+        try testing.expectEqual(null, got.header("etag"));
+        try expectIsolated(&got);
+    }
+    got = try ask(io, port, "GET", try std.fmt.bufPrint(&t2, "/http://127.0.0.1:{d}/etag/{x}", .{ up_port, "\"a\tb\"" }), "");
+    try testing.expectEqualStrings("\"a\tb\"", got.header("etag").?);
 }
 
 test "--registry: Authorization to the URL asked for only, the challenge passed back" {

@@ -918,13 +918,26 @@ wget -qO- https://<a site that allows CORS>/        # in the guest
     `HEAD` only.
   - One request in is one request out: a URL that has a space, a line break or another control or
     non-ASCII character once it's decoded is refused (400; 502 for a redirect to one), as is a
-    line break in a header passed on. In a URL encoded as a whole, its own `%20` is `%2520`.
+    line break in a header passed on, either way. In a URL encoded as a whole, its own `%20` is
+    `%2520`.
   - The egress policy of `wasm-vm wisp` (`--allow`, `--deny`, `--allow-only`, above): private,
     loopback, link-local (cloud metadata), CGNAT and other non-public addresses are refused (403),
     also when a name resolves to one or a redirect leads there; the proxy checks every address a
     name resolves to and connects only to a checked one.
-  - `--origin https://<owner>.github.io` accepts only that page; `--max-conns` limits the
-    connections.
+  - `--origin https://<owner>.github.io` accepts only that page (and what isn't a browser, such as
+    `curl`); `--max-conns` limits the connections.
+  - It is for `fetch()` only: a URL of the proxy opened in a tab or a frame is refused (403), and
+    every response carries `Content-Security-Policy: sandbox; default-src 'none'` and
+    `X-Content-Type-Options: nosniff`, so a site's HTML can't run as a page of the proxy's own
+    origin, which could use the proxy past `--origin` (and `Cross-Origin-Resource-Policy:
+    cross-origin`, for pages with `Cross-Origin-Embedder-Policy`, as this one).
+  - Against DNS rebinding (a page's own name made to point to the proxy), a request without an
+    `Origin` header must name the proxy by an IP address, as `localhost` or as an `--origin`'s
+    host, else it's a 403; not with a token, nor on a network address without `--origin`. Behind a
+    reverse proxy with a public name, a page on another origin needs nothing (its requests have an
+    `Origin`). A page on that same name, whose requests have none, needs `--public-host <name>`,
+    or `--origin https://<name>` with the `Host` header passed on (nginx: `proxy_set_header Host
+    $http_host`); `curl` by that name needs either one.
 
   The trade-off: the proxy sees what the guest fetches through it in plain text (the URLs and the
   bodies): TLS ends in the page under `#net=fetch` anyway, and the proxy makes its own https
