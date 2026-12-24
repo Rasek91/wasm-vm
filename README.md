@@ -1417,7 +1417,9 @@ pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, 
 and Delete.
 `?resume=1` resumes the VM's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`
-and `?ram` default to the snapshot's, and the engine says what doesn't match. After a resume:
+and `?ram` default to the snapshot's, and the engine says what doesn't match. A snapshot file can come
+from anywhere, so the engine checks what it holds and refuses a state that no machine could have saved,
+such as a disk request outside the guest's RAM. After a resume:
 - The disks are back to what they were at the snapshot. Writes made after it are dropped.
 - The network starts over. TCP connections the guest had open get resets, and UDP flows are gone.
   The guest keeps its address and DHCP lease, since the network always hands out the same ones.

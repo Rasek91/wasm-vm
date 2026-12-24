@@ -174,7 +174,7 @@ pub const Console = struct {
 
     pub fn load(c: *Console, r: *snapshot.Reader) snapshot.Error!void {
         try c.transport.load(r);
-        c.stats = try r.value(Stats);
+        c.stats = try r.counters(Stats);
         const n = try r.value(u32);
         if (n > ctrl_capacity) return error.Corrupt;
         for (c.ctrl[0..n]) |*m| m.* = try r.value(Control);

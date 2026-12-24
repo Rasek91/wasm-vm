@@ -143,6 +143,8 @@ const v9fs_magic = 0x01021997;
 const header_len = 7;
 /// size, type, tag and the count of an Rread or Rreaddir.
 const io_header = header_len + 4;
+/// The smallest message size a session gets.
+const min_msize = io_header + 64;
 
 /// What a path is: `special` is a FIFO, socket or device node (its mode says which).
 pub const Kind = enum(u32) { none, file, dir, symlink, special };
@@ -458,21 +460,32 @@ pub const Server = struct {
     pub fn load(s: *Server, r: *snapshot.Reader) snapshot.Error!void {
         s.init();
         s.msize = try r.value(u32);
-        if (s.msize > max_msize) return error.Corrupt;
-        s.stats = try r.value(Stats);
+        if (s.msize < min_msize or s.msize > max_msize) return error.Corrupt;
+        s.stats = try r.counters(Stats);
         for (&s.nodes) |*node| node.state = .free;
         const n = try r.value(u32);
         if (n > node_max) return error.Corrupt;
         for (0..n) |_| {
             const i = try r.value(u32);
-            if (i >= node_max) return error.Corrupt;
+            if (i >= node_max or s.nodes[i].state != .free) return error.Corrupt;
             const node = &s.nodes[i];
             inline for (.{ "parent", "refs", "opens", "qid", "kind", "state", "name_len" }) |f| {
                 @field(node, f) = try r.value(@TypeOf(@field(node, f)));
             }
             if (node.state == .free) return error.Corrupt;
             @memcpy(node.name[0..node.name_len], try r.bytes(node.name_len));
+            const root = i == 0 and node.parent == 0 and node.name_len == 0 and node.kind == .dir and node.state == .linked;
+            if (!root and (i == 0 or !validName(node.nameOf()))) return error.Corrupt;
         }
+        if (!s.isTree()) return error.Corrupt;
+        s.n_fids = try r.value(u32);
+        if (s.n_fids > node_max) return error.Corrupt;
+        for (0..s.n_fids) |_| {
+            const f = try r.value(Fid);
+            if (!f.used or f.node >= node_max or s.nodes[f.node].state == .free or s.findFid(f.fid) != null) return error.Corrupt;
+            s.fids[s.freeSlot(f.fid)] = f;
+        }
+        if (!s.counted()) return error.Corrupt;
         // The hash buckets, and the free list, lowest first (as `init` makes it).
         s.free_nodes = none;
         var i: u32 = node_max;
@@ -488,14 +501,48 @@ pub const Server = struct {
                 },
             }
         }
-        if (s.nodes[0].state == .free) return error.Corrupt;
-        s.n_fids = try r.value(u32);
-        if (s.n_fids > node_max) return error.Corrupt;
-        for (0..s.n_fids) |_| {
-            const f = try r.value(Fid);
-            if (!f.used or f.node >= node_max) return error.Corrupt;
-            s.fids[s.freeSlot(f.fid)] = f;
+    }
+
+    /// Whether every node (of a snapshot) is below the root: its parents are nodes too, and lead there.
+    fn isTree(s: *const Server) bool {
+        if (s.nodes[0].state == .free) return false;
+        var below: std.StaticBitSet(node_max) = .initEmpty();
+        below.set(0);
+        for (&s.nodes, 0..) |*node, first| {
+            if (node.state == .free) continue;
+            // Up to a node known to be below the root (or in a loop, for as many steps as there are
+            // nodes), then the same way again to mark it.
+            var i = first;
+            var steps: u32 = 0;
+            while (!below.isSet(i)) : (steps += 1) {
+                i = s.nodes[i].parent;
+                if (steps == node_max or i >= node_max or s.nodes[i].state == .free) return false;
+            }
+            i = first;
+            while (!below.isSet(i)) : (i = s.nodes[i].parent) below.set(i);
         }
+        return true;
+    }
+
+    /// Whether every node (of a snapshot) counts the fids and the nodes that point to it (the root one
+    /// more), and its open fids, as they are: `release` lets go of it by them. (It counts in `next`,
+    /// before the nodes are in their buckets.)
+    fn counted(s: *Server) bool {
+        for (&s.nodes) |*n| n.next = 0;
+        for (s.nodes[1..]) |*n| if (n.state != .free) {
+            s.nodes[n.parent].next += 1;
+        };
+        for (&s.fids) |*f| if (f.used) {
+            s.nodes[f.node].next += 1;
+        };
+        s.nodes[0].next += 1;
+        for (&s.nodes) |*n| if (n.state != .free and n.refs != n.next) return false;
+        for (&s.nodes) |*n| n.next = 0;
+        for (&s.fids) |*f| if (f.used and f.open) {
+            s.nodes[f.node].next += 1;
+        };
+        for (&s.nodes) |*n| if (n.state != .free and n.opens != n.next) return false;
+        return true;
     }
 
     /// Clunks every fid (a new session, or the device was reset).
@@ -624,7 +671,7 @@ pub const Server = struct {
             s.reset();
             if (known) return s.call(.{ .kind = .forget });
         }
-        s.msize = std.math.clamp(msize, io_header + 64, max_msize);
+        s.msize = std.math.clamp(msize, min_msize, max_msize);
         try w.int(u32, s.msize);
         try w.str(if (known) "9P2000.L" else "unknown");
         return .{ .reply = T.version + 1 };
@@ -1392,7 +1439,7 @@ pub const Server = struct {
 
     /// The path of `name` in directory node `dir`, in path buffer `slot`.
     fn childPath(s: *Server, dir: u32, name: []const u8, slot: u1) Error![]const u8 {
-        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.indexOfAny(u8, name, "/\x00") != null) return error.Invalid;
+        if (!validName(name)) return error.Invalid;
         if (name.len > max_name) return error.NameTooLong;
         if (s.nodes[dir].kind != .dir) return error.NotDir;
         const base = try s.pathOf(dir, slot);
@@ -1402,6 +1449,11 @@ pub const Server = struct {
         return w.buf[0..w.at];
     }
 };
+
+/// Whether a file or directory can have this name.
+fn validName(name: []const u8) bool {
+    return name.len != 0 and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and std.mem.indexOfAny(u8, name, "/\x00") == null;
+}
 
 /// Called when the driver notified the queue.
 pub const Hook = struct {

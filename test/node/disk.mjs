@@ -57,6 +57,7 @@ async function write(d, pos, bytes) {
 // its own, taken in order; completions recorded with the boundary they came at and what the
 // request's buffer held then.
 const RAM = 0x10000;
+const RAM_BYTES = (1 << 20) - RAM;
 class FakeEngine {
   constructor() {
     this.memory = { buffer: new ArrayBuffer(1 << 20) };
@@ -435,7 +436,7 @@ const tests = {
 
   async 'ordered: a discard and a write zeroes complete in order with the reads around them'() {
     const engine = new FakeEngine();
-    const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, { ordered: true });
+    const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, RAM_BYTES, { ordered: true });
     const c = await boundaries(host, engine, [[[1, 0, CHUNK, 0, new Uint8Array(CHUNK).fill(3)], [11, 0, CHUNK, 0x1000], [0, 0, 512, 0x2000],
       [13, 2 * CHUNK + 512, 512, 0x3000], [0, 2 * CHUNK + 512, 512, 0x4000], [0, 2 * CHUNK + 1024, 512, 0x5000]]]);
     assert.deepEqual(c.map((x) => [x.id, x.status]), [[1, 0], [2, 0], [3, 0], [4, 0], [5, 0], [6, 0]]);
@@ -450,7 +451,7 @@ const tests = {
     try {
       const run = async (ordered) => {
         const engine = new FakeEngine();
-        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, { ordered });
+        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, RAM_BYTES, { ordered });
         return boundaries(host, engine, [[[1, 2 * CHUNK - 512, 1024, 0, new Uint8Array(1024).fill(9)], [0, 2 * CHUNK - 512, 512, 0x1000]]]);
       };
       // Unordered, the read comes first, with what was there before.
@@ -468,7 +469,7 @@ const tests = {
         const rand = jitter(seed);
         delay = () => rand();
         const engine = new FakeEngine();
-        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, { ordered: true });
+        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, RAM_BYTES, { ordered: true });
         runs.push(await boundaries(host, engine, SCRIPT));
         assert.equal(host.busy, false);
       }
@@ -487,7 +488,7 @@ const tests = {
   async 'ordered: chunks here complete at once, a failed fetch is an I/O error in its place'() {
     const engine = new FakeEngine();
     const d = disk(new MemoryStore());
-    const host = new DiskHost(engine, d, engine.memory, RAM, { ordered: true });
+    const host = new DiskHost(engine, d, engine.memory, RAM, RAM_BYTES, { ordered: true });
     await d.read(0, [new Uint8Array(1)]);
     engine.submit(0, 0, 512, 0);
     host.poll();
@@ -513,10 +514,36 @@ const tests = {
     assert.match(host.error, /chunk 6/);
   },
 
+  async 'a request outside guest RAM is refused before the disk sees it'() {
+    // (The engine refuses these itself, in a snapshot too: this is the second look.)
+    for (const kind of [0, 1]) {
+      for (const [offset, len] of [[RAM_BYTES, 512], [RAM_BYTES - 511, 512], [2 ** 32 - RAM, 512], [2 ** 60, 512], [0, RAM_BYTES + 1]]) {
+        const engine = new FakeEngine();
+        const d = { sectors: 1 << 20, read: () => assert.fail('read'), write: () => assert.fail('written') };
+        const host = new DiskHost(engine, d, engine.memory, RAM, RAM_BYTES);
+        engine.submit(kind, 0, 0, 0);
+        const view = new DataView(engine.memory.buffer, 0x100);
+        view.setUint32(16, len, true);
+        view.setUint32(20, 1, true);
+        view.setBigUint64(24, BigInt(offset), true);
+        view.setUint32(32, len, true);
+        assert.throws(() => host.poll(), /outside the guest's RAM/);
+        assert.equal(engine.completed.length, 0);
+      }
+    }
+    // Right up to the end is fine.
+    const engine = new FakeEngine();
+    const read = [];
+    const host = new DiskHost(engine, { sectors: 1, read: (pos, pieces) => void read.push(...pieces) }, engine.memory, RAM, RAM_BYTES);
+    engine.submit(0, 0, 512, RAM_BYTES - 512);
+    host.poll();
+    assert.deepEqual([read[0].byteOffset, read[0].length, engine.completed.length], [(1 << 20) - 512, 512, 1]);
+  },
+
   async 'an outage: the reads wait for the network, no I/O error, and get the right data'() {
     const engine = new FakeEngine();
     const d = disk(new MemoryStore());
-    const host = new DiskHost(engine, d, engine.memory, RAM);
+    const host = new DiskHost(engine, d, engine.memory, RAM, RAM_BYTES);
     // Every fetch fails for 60 ms (network errors, a proxy's 502 and 503s), then the network is back.
     const real = globalThis.fetch;
     const until = performance.now() + 60;
@@ -566,7 +593,7 @@ const tests = {
           return real(url);
         };
         const engine = new FakeEngine();
-        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, { ordered: true });
+        const host = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, RAM_BYTES, { ordered: true });
         runs.push(await boundaries(host, engine, SCRIPT));
         assert.equal(host.error, null);
       }
@@ -1009,7 +1036,7 @@ Object.assign(tests, {
   async 'the guest\'s disk wait: the time a request was in flight, not counting reads served at once'() {
     const engine = new FakeEngine();
     const d = disk(new MemoryStore());
-    const host = new DiskHost(engine, d, engine.memory, RAM);
+    const host = new DiskHost(engine, d, engine.memory, RAM, RAM_BYTES);
     delay = () => 20;
     try {
       engine.submit(0, 0, 512, 0);

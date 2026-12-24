@@ -417,7 +417,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
         load: d.pack ? await packLoader(d) : null, cacheBytes });
       disk.id = d.id;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
-      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, { ordered: check }));
+      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check }));
     }
     // The network card goes into the slot after the disks.
     if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));

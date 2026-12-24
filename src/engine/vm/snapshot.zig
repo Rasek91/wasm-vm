@@ -23,6 +23,13 @@
 //! snapshot: main.zig `Vm.snapshot` checks, and a load copies it again) and anything the page
 //! keeps.
 //!
+//! Where it's from: a snapshot may be a file from anywhere (an import, an image's prebuilt one), so a
+//! load trusts nothing in it. What later code relies on is checked first, and the snapshot refused
+//! (`Error.Corrupt`) if it isn't what a running machine could have saved: `Reader.value` checks that
+//! bools and enums are values of their type, each device's `load` its indexes, lengths and offsets
+//! into RAM. What the guest could have set itself needs no check: the devices expect anything there.
+//! The last thing from the file, the display's backing tables in the data, `Vm.restored` checks.
+//!
 //! Other builds: `layout` sees a change of the saved types, but not of what their values mean. A
 //! change of one of these must raise `format_version`, or a snapshot of the build before resumes
 //! into a wrong machine:
@@ -69,7 +76,7 @@ pub const data_align = 64 << 10;
 pub const Error = error{
     /// The buffer is too small for the sections.
     NoSpace,
-    /// The sections end early or don't parse.
+    /// The sections end early or don't parse, or hold what no machine saves.
     Corrupt,
 };
 
@@ -113,9 +120,20 @@ pub const Reader = struct {
         return r.buf[r.at..][0..n];
     }
 
+    /// The next value of type `T`, as `Writer.value` wrote it.
     pub fn value(r: *Reader, comptime T: type) Error!T {
+        const from = try r.bytes(@sizeOf(T));
+        if (!valid(T, from[0..@sizeOf(T)])) return error.Corrupt;
         var v: T = undefined;
-        @memcpy(std.mem.asBytes(&v), try r.bytes(@sizeOf(T)));
+        @memcpy(std.mem.asBytes(&v), from);
+        return v;
+    }
+
+    /// The next value of type `T`, a struct of statistics (u64s that only count up): none so high
+    /// that it could overflow as the machine goes on.
+    pub fn counters(r: *Reader, comptime T: type) Error!T {
+        const v = try r.value(T);
+        inline for (@typeInfo(T).@"struct".fields) |f| if (@field(v, f.name) >= max_count) return error.Corrupt;
         return v;
     }
 
@@ -131,6 +149,49 @@ pub const Reader = struct {
         if (r.at != r.buf.len) return error.Corrupt;
     }
 };
+
+/// More than a machine ever counts (instructions, bytes, ticks), with room to go on from there.
+pub const max_count = 1 << 62;
+
+/// Whether `bytes` are a value of type `T`: a bool that is 0 or 1, an enum with one of its values, all
+/// the way down (any other would be illegal behaviour as soon as it's a `T`). Every number is one.
+fn valid(comptime T: type, bytes: *const [@sizeOf(T)]u8) bool {
+    if (comptime anything(T)) return true;
+    switch (@typeInfo(T)) {
+        .bool => return bytes[0] <= 1,
+        .@"enum" => |e| {
+            const v = std.mem.readInt(std.meta.Int(.unsigned, 8 * @sizeOf(T)), bytes, .little);
+            inline for (e.fields) |f| if (v == f.value) return true;
+            return false;
+        },
+        .array => |a| {
+            for (0..a.len) |i| if (!valid(a.child, bytes[i * @sizeOf(a.child) ..][0..@sizeOf(a.child)])) return false;
+            return true;
+        },
+        .@"struct" => |s| {
+            inline for (s.fields) |f| if (!valid(f.type, bytes[@offsetOf(T, f.name)..][0..@sizeOf(f.type)])) return false;
+            return true;
+        },
+        else => comptime unreachable,
+    }
+}
+
+/// Whether any bytes are a value of type `T`.
+fn anything(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        // (One of fewer bits than its bytes have wouldn't be: none is saved.)
+        .int => |i| if (i.bits == 8 * @sizeOf(T)) true else @compileError("no " ++ @typeName(T) ++ " in snapshots"),
+        .float => true,
+        .array => |a| anything(a.child),
+        .vector => |v| anything(v.child),
+        .@"struct" => |s| for (s.fields) |f| {
+            if (!anything(f.type)) break false;
+        } else true,
+        // The GIC's connections, null in a snapshot: its `load` keeps its own and never looks at them.
+        .optional => |o| @typeInfo(o.child) == .pointer or o.child == gic.Gic.Wake,
+        else => false,
+    };
+}
 
 /// What sits in a virtio-mmio slot.
 pub const SlotKind = enum(u8) { none, blk, net, p9, gpu, keyboard, tablet, mouse, console };
@@ -528,14 +589,15 @@ fn loadCpu(s: *State, mb: *smp.Mailbox, r: *Reader, virtual_time: bool) Error!vo
     const mpidr = s.get(.mpidr_el1);
     s.regs = try r.value(@TypeOf(s.regs));
     if (s.get(.mpidr_el1) != mpidr) return error.Corrupt;
+    sysreg.normalize(s);
     s.pc = try r.value(u64);
     s.insns = try r.value(u64);
     s.el, s.spsel, s.il = try r.value([3]u8);
-    if (s.el > 1 or s.spsel > 1 or s.il > 1) return error.Corrupt;
+    if (s.el > 1 or s.spsel > s.el or s.il > 1) return error.Corrupt;
     s.v = try r.value(@TypeOf(s.v));
     s.timer = try r.value(timer.Timer);
+    if (s.insns >= max_count or !timer.valid(s)) return error.Corrupt;
     const power = try r.value(smp.Power);
-    if (@intFromEnum(power) > @intFromEnum(smp.Power.pending)) return error.Corrupt;
     mb.lock.acquire();
     defer mb.lock.release();
     mb.reset(power);
@@ -567,7 +629,7 @@ pub const LoadError = Error || error{
 pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) LoadError![]const Extent {
     const header = try readHeader(bytes, why);
     if (!Config.of(m, image).check(&header.config, why)) return error.Mismatch;
-    if (bytes.len < header_len + header.sections_len) return error.Corrupt;
+    if (bytes.len < header_len or bytes.len - header_len < header.sections_len) return error.Corrupt;
     const sections = bytes[header_len..][0..header.sections_len];
     if (crc(sections) != header.sections_crc) return error.Corrupt;
 
@@ -576,6 +638,7 @@ pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []
     m.psci = try sec.value(u8) != 0;
     @atomicStore(u32, &m.halted, try sec.value(u32), .seq_cst);
     m.counter_floor = try sec.value(u64);
+    if (m.counter_floor >= max_count) return error.Corrupt;
     try sec.done();
     if (parts.cpus.len != m.n_cpus) return error.Corrupt;
     for (parts.cpus, 0..) |cpu, i| {
@@ -629,17 +692,13 @@ pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []
         try sec.done();
     }
     sec = try r.section("ram ");
-    const n_ram = try sec.value(u32);
-    const ram_runs = std.mem.bytesAsSlice(Run, try sec.bytes(@as(usize, n_ram) * @sizeOf(Run)));
-    try sec.done();
+    const ram_runs = try loadRuns(&sec);
     const n_pages = m.bus.ram.len / page_size;
     for (ram_runs) |run| if (@as(u64, run.first) + run.n > n_pages) return error.Corrupt;
     var pool_runs: []align(1) const Run = &.{};
     if (m.has_gpu and m.gpu.host != null) {
         sec = try r.section("pool");
-        const n_pool = try sec.value(u32);
-        pool_runs = std.mem.bytesAsSlice(Run, try sec.bytes(@as(usize, n_pool) * @sizeOf(Run)));
-        try sec.done();
+        pool_runs = try loadRuns(&sec);
         for (pool_runs) |run| if (@as(u64, run.first) + run.n > m.gpu.units) return error.Corrupt;
     }
     try r.done();
@@ -648,6 +707,14 @@ pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []
     for (extents) |e| data_len += @intFromFloat(e.len);
     if (@as(f64, @floatFromInt(data_len)) != header.data_len) return error.Corrupt;
     return extents;
+}
+
+/// A page list, which is the rest of the section: how many runs, and the runs.
+fn loadRuns(r: *Reader) Error![]align(1) const Run {
+    const n = try r.value(u32);
+    const bytes = try r.bytes(r.buf.len - r.at);
+    if (bytes.len % @sizeOf(Run) != 0 or bytes.len / @sizeOf(Run) != n) return error.Corrupt;
+    return std.mem.bytesAsSlice(Run, bytes);
 }
 
 /// The header of a snapshot, if it is one of this engine's format and layout.
@@ -660,6 +727,7 @@ pub fn readHeader(bytes: []const u8, why: *std.Io.Writer) LoadError!Header {
         why.print("the snapshot is of an engine build that saves the machine another way (format {d}, layout {x:0>16}; this one: {d}, {x:0>16})", .{ header.format, header.layout, format_version, layout }) catch {};
         return error.Mismatch;
     }
+    if (!valid(Header, bytes[0..@sizeOf(Header)])) return error.Corrupt;
     return header;
 }
 
@@ -1009,6 +1077,364 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
     var one = [_]*State{&t.state};
     try std.testing.expectError(error.Mismatch, load(&t.machine, .{ .cpus = &one }, test_image, snap, buf, &why));
     try std.testing.expectEqualStrings("the snapshot has 2 vCPUs, this machine 1", why.buffered());
+}
+
+test "load refuses what no machine saves: requests outside RAM, loops, numbers later code trusts" {
+    const gpa = std.testing.allocator;
+    const a = try Rig.create(gpa, 2, true);
+    defer a.destroy(gpa);
+    std.debug.assert(a.t.machine.attachConsole());
+    const c = try Rig.create(gpa, 2, true);
+    defer c.destroy(gpa);
+    std.debug.assert(c.t.machine.attachConsole());
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+
+    const T = struct {
+        const ram_len = 1 << 20;
+        const max = std.math.maxInt(u64);
+
+        /// A machine with requests, a name tree and pictures, as `load` takes it.
+        fn set(r: Rig) void {
+            const m = &r.t.machine;
+            const s = &r.t.state;
+            s.insns = 1000;
+            s.timer = .{ .base = 5000, .base_insns = 400 };
+            m.halted = 0;
+            m.counter_floor = 0;
+            m.gic.cpus[0].n_running = 0;
+            m.rtc.offset = -42;
+            const b = &m.blks[0];
+            b.generation = 2;
+            b.transport.regs = .{};
+            b.transport.regs.queues[0] = .{ .num = blk.queue_max, .ready = true };
+            for (&b.requests) |*q| q.state = .free;
+            const two = [_]queue.Piece{ .{ .offset = 0x1000, .len = 512 }, .{ .offset = ram_len - 1536, .len = 1536 } };
+            b.requests[1] = .{ .id = 0x201, .kind = blk.t_in, .sector = 2048 - 4, .len = 2048, .n_pieces = 2, .pieces = undefined, .head = 1, .state = .pending, .status = ram_len - 1 };
+            b.requests[1].pieces[0..2].* = two;
+            b.requests[2] = b.requests[1];
+            b.requests[2].id = 0x202;
+            b.requests[2].kind = blk.t_out;
+            b.requests[2].state = .taken;
+            b.requests[3] = .{ .id = 0x203, .kind = blk.t_flush, .sector = max, .len = 0, .n_pieces = 0, .pieces = undefined, .head = 1, .state = .pending, .status = 0 };
+            b.requests[4] = .{ .id = 0x204, .kind = blk.t_discard, .sector = 0, .len = 2048 * 512, .n_pieces = 0, .pieces = undefined, .head = 1, .state = .pending, .status = 0 };
+            b.pending[0..3].* = .{ 3, 1, 4 };
+            b.pending_head = 0;
+            b.pending_len = 3;
+            // Fid 7 on "d/f" (nodes 5 and 9), fid 8 open on "g" (node 6), which is gone.
+            const v = r.server;
+            v.init();
+            node(v, 5, 0, .linked, "d", 1, 0);
+            node(v, 9, 5, .linked, "f", 1, 0);
+            node(v, 6, 0, .detached, "g", 1, 1);
+            v.nodes[0].refs = 3;
+            v.fids[0] = .{ .fid = 7, .node = 9, .used = true };
+            v.fids[1] = .{ .fid = 8, .node = 6, .used = true, .open = true };
+            v.n_fids = 2;
+            // Resource 7, 64 x 32 (2 units), with a backing (1 unit), shown; resource 8 without.
+            const g = &m.gpu;
+            g.mode = .{ 640, 480 };
+            g.resources[0] = .{ .id = 7, .width = 64, .height = 32, .pixels = 1, .pixel_units = 2, .has_backing = true, .entries = 7, .entry_units = 1, .n_entries = 256 };
+            g.resources[1] = .{ .id = 8, .width = 1, .height = 1, .pixels = 5, .pixel_units = 1 };
+            g.used[0] = 0b1010_0110;
+            g.scanout = .{ .resource = 7, .rect = .{ .x = 1, .y = 2, .w = 63, .h = 30 } };
+            m.console.ctrl_len = 0;
+        }
+
+        fn node(v: *p9.Server, i: u32, parent: u32, st: @FieldType(p9.Node, "state"), name: []const u8, refs: u32, opens: u32) void {
+            v.nodes[i] = .{ .parent = parent, .next = 0, .refs = refs, .opens = opens, .qid = i, .kind = .dir, .state = st, .name_len = @intCast(name.len), .name = undefined };
+            @memcpy(v.nodes[i].name[0..name.len], name);
+        }
+
+        fn request(r: Rig, i: usize) *blk.Request {
+            return &r.t.machine.blks[0].requests[i];
+        }
+
+        // The disk's requests.
+        fn pieceBeyondRam(r: Rig) void {
+            request(r, 1).pieces[1].offset += 1;
+        }
+        fn pieceFarAway(r: Rig) void {
+            request(r, 1).pieces[0].offset = 1 << 33;
+        }
+        fn pieceOverflows(r: Rig) void {
+            request(r, 1).pieces[0].offset = max - 511;
+        }
+        fn writeBeyondRam(r: Rig) void {
+            request(r, 2).pieces[0].offset = ram_len;
+        }
+        fn totalTooLong(r: Rig) void {
+            request(r, 1).len += 512;
+        }
+        fn totalTooShort(r: Rig) void {
+            request(r, 1).len -= 512;
+        }
+        fn halfSector(r: Rig) void {
+            request(r, 1).pieces[0].len -= 1;
+            request(r, 1).len -= 1;
+        }
+        fn beyondDisk(r: Rig) void {
+            request(r, 1).sector += 1;
+        }
+        fn sectorOverflows(r: Rig) void {
+            request(r, 1).sector = max;
+        }
+        fn tooManyPieces(r: Rig) void {
+            request(r, 1).n_pieces = blk.seg_max + 1;
+        }
+        fn flushWithData(r: Rig) void {
+            request(r, 3).n_pieces = 1;
+            request(r, 3).pieces[0] = .{ .offset = 0, .len = 0 };
+        }
+        fn discardBeyondDisk(r: Rig) void {
+            request(r, 4).sector = 1;
+        }
+        fn otherKind(r: Rig) void {
+            request(r, 1).kind = blk.t_get_id;
+        }
+        fn otherId(r: Rig) void {
+            request(r, 1).id = 0x202;
+        }
+        fn oldId(r: Rig) void {
+            request(r, 1).id = 0x101;
+        }
+        fn statusBeyondRam(r: Rig) void {
+            request(r, 1).status = ram_len;
+        }
+        fn waitsTwice(r: Rig) void {
+            r.t.machine.blks[0].pending[2] = 1;
+        }
+        fn neverWaits(r: Rig) void {
+            r.t.machine.blks[0].pending_len = 2;
+        }
+        // The queues.
+        fn oddQueue(r: Rig) void {
+            r.t.machine.net.transport.regs.queues[0].num = 100;
+        }
+        fn largeQueue(r: Rig) void {
+            r.t.machine.blks[0].transport.regs.queues[0].num = 2 * blk.queue_max;
+        }
+        fn readyWithoutSize(r: Rig) void {
+            r.t.machine.p9.transport.regs.queues[0] = .{ .ready = true };
+        }
+        fn ringWraps(r: Rig) void {
+            r.t.machine.gpu.transport.regs.queues[0] = .{ .num = 64, .device = max - 1 };
+        }
+        // The shared directory.
+        fn itsOwnParent(r: Rig) void {
+            // (Counted right: its own reference in place of the fid's.)
+            r.server.nodes[9].parent = 9;
+            r.server.nodes[9].refs = 2;
+            r.server.nodes[5].refs = 0;
+        }
+        fn parentsInALoop(r: Rig) void {
+            r.server.nodes[5].parent = 9;
+            r.server.nodes[9].refs = 2;
+            r.server.nodes[0].refs = 2;
+        }
+        fn noParent(r: Rig) void {
+            r.server.nodes[9].parent = 10;
+        }
+        fn parentOutside(r: Rig) void {
+            r.server.nodes[9].parent = p9.node_max;
+        }
+        fn parentFarOutside(r: Rig) void {
+            r.server.nodes[9].parent = std.math.maxInt(u32);
+        }
+        fn upwards(r: Rig) void {
+            node(r.server, 9, 5, .linked, "..", 1, 0);
+        }
+        fn aPath(r: Rig) void {
+            node(r.server, 9, 5, .linked, "a/b", 1, 0);
+        }
+        fn noName(r: Rig) void {
+            node(r.server, 9, 5, .linked, "", 1, 0);
+        }
+        fn rootNamed(r: Rig) void {
+            node(r.server, 0, 0, .linked, "r", 3, 0);
+        }
+        fn rootGone(r: Rig) void {
+            r.server.nodes[0].state = .detached;
+        }
+        fn tooFewRefs(r: Rig) void {
+            r.server.nodes[5].refs = 0;
+        }
+        fn tooManyRefs(r: Rig) void {
+            r.server.nodes[9].refs = 2;
+        }
+        fn notOpen(r: Rig) void {
+            r.server.nodes[6].opens = 0;
+        }
+        fn sameFid(r: Rig) void {
+            r.server.fids[1].fid = 7;
+        }
+        fn fidOfNothing(r: Rig) void {
+            r.server.fids[0].node = 3;
+        }
+        fn fidOutside(r: Rig) void {
+            r.server.fids[0].node = p9.node_max;
+        }
+        fn tinyMessages(r: Rig) void {
+            r.server.msize = 7;
+        }
+        // The display.
+        fn pixelsOutside(r: Rig) void {
+            r.t.machine.gpu.resources[0].pixels = std.math.maxInt(u32);
+        }
+        fn tooFewUnits(r: Rig) void {
+            r.t.machine.gpu.resources[0].height = 33;
+        }
+        fn huge(r: Rig) void {
+            r.t.machine.gpu.resources[0].width = std.math.maxInt(u32);
+        }
+        fn sharedUnits(r: Rig) void {
+            r.t.machine.gpu.resources[1].pixels = 2;
+        }
+        fn unitsNotInUse(r: Rig) void {
+            r.t.machine.gpu.used[0] = 0b1010_0010;
+        }
+        fn longTable(r: Rig) void {
+            r.t.machine.gpu.resources[0].n_entries = 257;
+        }
+        fn scanoutOutside(r: Rig) void {
+            r.t.machine.gpu.scanout.rect.x = 2;
+        }
+        fn scanoutOverflows(r: Rig) void {
+            r.t.machine.gpu.scanout.rect.y = std.math.maxInt(u32);
+        }
+        fn scanoutOfNothing(r: Rig) void {
+            r.t.machine.gpu.scanout.resource = 9;
+        }
+        fn hugeMode(r: Rig) void {
+            r.t.machine.gpu.mode[0] = std.math.maxInt(u32);
+        }
+        // The vCPUs, their timers, the GIC, the clock, counters.
+        fn el0OnItsOther(r: Rig) void {
+            r.t.state.el = 0;
+            r.t.state.spsel = 1;
+        }
+        fn noRate(r: Rig) void {
+            r.t.state.timer.rate = 0;
+        }
+        fn highSpeed(r: Rig) void {
+            r.t.state.timer.speed = max;
+        }
+        fn counterEnds(r: Rig) void {
+            r.t.state.timer.base = max - 10;
+        }
+        fn counterStartsLater(r: Rig) void {
+            r.t.state.timer.base_insns = 1001;
+        }
+        fn insnsEnd(r: Rig) void {
+            r.t.state.insns = max;
+            r.t.state.timer.base_insns = max;
+        }
+        fn floorEnds(r: Rig) void {
+            r.t.machine.counter_floor = max;
+        }
+        fn runningTooMany(r: Rig) void {
+            r.t.machine.gic.cpus[0].n_running = 17;
+        }
+        fn clockFarOff(r: Rig) void {
+            r.t.machine.rtc.offset = std.math.maxInt(i64) / 2;
+        }
+        fn countedAll(r: Rig) void {
+            r.t.machine.console.stats.kicks = max;
+        }
+    };
+    inline for (.{ "", "pieceBeyondRam", "pieceFarAway", "pieceOverflows", "writeBeyondRam", "totalTooLong", "totalTooShort", "halfSector", "beyondDisk", "sectorOverflows", "tooManyPieces", "flushWithData", "discardBeyondDisk", "otherKind", "otherId", "oldId", "statusBeyondRam", "waitsTwice", "neverWaits", "oddQueue", "largeQueue", "readyWithoutSize", "ringWraps", "itsOwnParent", "parentsInALoop", "noParent", "parentOutside", "parentFarOutside", "upwards", "aPath", "noName", "rootNamed", "rootGone", "tooFewRefs", "tooManyRefs", "notOpen", "sameFid", "fidOfNothing", "fidOutside", "tinyMessages", "pixelsOutside", "tooFewUnits", "huge", "sharedUnits", "unitsNotInUse", "longTable", "scanoutOutside", "scanoutOverflows", "scanoutOfNothing", "hugeMode", "el0OnItsOther", "noRate", "highSpeed", "counterEnds", "counterStartsLater", "insnsEnd", "floorEnds", "runningTooMany", "clockFarOff", "countedAll", "" }) |name| {
+        errdefer std.debug.print("case {s}\n", .{name});
+        const m = &a.t.machine;
+        m.resetDevices();
+        m.console.stats = .{};
+        a.t.state = .{};
+        T.set(a);
+        if (name.len > 0) @field(T, name)(a);
+        var states: [smp.max_cpus]*State = undefined;
+        const saved = try save(m, a.parts(&states), 0, test_image, 0, buf);
+        const snap = try gpa.dupe(u8, buf[0..saved.len]);
+        defer gpa.free(snap);
+        var why: std.Io.Writer = .fixed(&.{});
+        const loaded = load(&c.t.machine, c.parts(&states), test_image, snap, buf, &why);
+        if (name.len > 0) {
+            try std.testing.expectError(error.Corrupt, loaded);
+            continue;
+        }
+        _ = try loaded;
+        const b = &c.t.machine.blks[0];
+        for ([_]u32{ 0x203, 0x201, 0x204, 0x202 }) |id| try std.testing.expectEqual(id, b.take().?.id);
+        try std.testing.expectEqual(null, b.take());
+        try std.testing.expectEqual(4, c.server.nodeCount());
+        try std.testing.expectEqual(2, c.server.fidCount());
+    }
+}
+
+test "load masks the bits of system registers that a guest can't set" {
+    const gpa = std.testing.allocator;
+    const a = try Rig.create(gpa, 1, false);
+    defer a.destroy(gpa);
+    const s = &a.t.state;
+    const mpidr = s.get(.mpidr_el1);
+    for (&s.regs) |*r| r.* = std.math.maxInt(u64);
+    s.set(.mpidr_el1, mpidr);
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    var states: [smp.max_cpus]*State = undefined;
+    const saved = try save(&a.t.machine, a.parts(&states), 0, test_image, 0, buf);
+    const snap = try gpa.dupe(u8, buf[0..saved.len]);
+    defer gpa.free(snap);
+    var why: std.Io.Writer = .fixed(&.{});
+    _ = try load(&a.t.machine, a.parts(&states), test_image, snap, buf, &why);
+    try std.testing.expectEqual(~@as(u64, 0x7ff), s.get(.vbar_el1));
+    try std.testing.expectEqual(state.daif_all, s.get(.daif));
+    try std.testing.expectEqual(0xf000_0000, s.get(.nzcv));
+    try std.testing.expectEqual(std.math.maxInt(u64), s.get(.elr_el1));
+    try std.testing.expectEqual(mpidr, s.get(.mpidr_el1));
+}
+
+test "a value read from a snapshot is one of its type" {
+    var r: Reader = .{ .buf = &.{ 1, 2, 8, 9 } };
+    try std.testing.expectEqual(true, try r.value(bool));
+    try std.testing.expectError(error.Corrupt, r.value(bool));
+    try std.testing.expectEqual(.console, try r.value(SlotKind));
+    try std.testing.expectError(error.Corrupt, r.value(SlotKind));
+    // Inside structs and arrays, and an enum with gaps.
+    var res = std.mem.toBytes([2]gpu.Resource{ .{ .id = 1, .format = .r8g8b8x8 }, .{} });
+    r = .{ .buf = &res };
+    try std.testing.expectEqual(.r8g8b8x8, (try r.value([2]gpu.Resource))[0].format);
+    const second = @sizeOf(gpu.Resource);
+    res[second + @offsetOf(gpu.Resource, "format")] = 5;
+    r = .{ .buf = &res };
+    try std.testing.expectError(error.Corrupt, r.value([2]gpu.Resource));
+    res[second + @offsetOf(gpu.Resource, "format")] = 1;
+    res[second + @offsetOf(gpu.Resource, "has_backing")] = 0x80;
+    r = .{ .buf = &res };
+    try std.testing.expectError(error.Corrupt, r.value([2]gpu.Resource));
+}
+
+test "a header with an unknown device, and lists longer than their section" {
+    const gpa = std.testing.allocator;
+    const a = try Rig.create(gpa, 1, false);
+    defer a.destroy(gpa);
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    var states: [smp.max_cpus]*State = undefined;
+    const saved = try save(&a.t.machine, a.parts(&states), 0, test_image, 0, buf);
+    const snap = try gpa.dupe(u8, buf[0..saved.len]);
+    defer gpa.free(snap);
+    const kind = @offsetOf(Header, "config") + @offsetOf(Config, "slots") + 2 * @sizeOf(Slot);
+    // The last sections: the two page lists, both empty.
+    const pool = snap.len - 4;
+    for ([_][2]usize{ .{ kind, 0xee }, .{ pool, 1 }, .{ pool + 3, 0x20 } }) |change| {
+        const at, const v = change;
+        const bytes = try gpa.dupe(u8, snap);
+        defer gpa.free(bytes);
+        bytes[at] = @intCast(v);
+        std.mem.writeInt(u32, bytes[@offsetOf(Header, "sections_crc")..][0..4], crc(bytes[header_len..]), .little);
+        var why_buf: [256]u8 = undefined;
+        var why: std.Io.Writer = .fixed(&why_buf);
+        try std.testing.expectError(error.Corrupt, load(&a.t.machine, a.parts(&states), test_image, bytes, buf, &why));
+    }
 }
 
 test "save fails cleanly when the buffer is too small" {

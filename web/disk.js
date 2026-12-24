@@ -999,10 +999,10 @@ const S_IOERR = 1;
 // worker, which runs the vCPU again only when `idle` resolves, delivers every completion at the
 // instruction count where the request was taken (engine/vm/inorder.zig).
 export class DiskHost {
-  // vm: vm.js's instance of vCPU 0; ramAddress: where guest RAM starts in the memory. The disk
-  // goes into the next virtio-mmio slot.
-  constructor(vm, disk, memory, ramAddress, { ordered = false } = {}) {
-    Object.assign(this, { vm, disk, memory, ramAddress, ordered });
+  // vm: vm.js's instance of vCPU 0; ramAddress, ramBytes: where guest RAM is in the memory. The
+  // disk goes into the next virtio-mmio slot.
+  constructor(vm, disk, memory, ramAddress, ramBytes, { ordered = false } = {}) {
+    Object.assign(this, { vm, disk, memory, ramAddress, ramBytes, ordered });
     this.inFlight = 0;
     // How long the guest has had a request waiting for the disk (at least one in flight), in all,
     // and how many times it began to wait.
@@ -1035,7 +1035,8 @@ export class DiskHost {
   }
 
   // The request at `addr` (dev/virtio/blk.zig Request): its id, kind, byte position, length and
-  // the pieces of guest RAM its data goes to or comes from.
+  // the pieces of guest RAM its data goes to or comes from. The engine has checked them; what
+  // else is in the memory is none of the guest's, so they're checked here once more.
   request(addr) {
     const view = new DataView(this.memory.buffer, addr, 24);
     const n = view.getUint32(20, true);
@@ -1044,6 +1045,7 @@ export class DiskHost {
     for (let i = 0; i < n; i++) {
       const offset = Number(table.getBigUint64(16 * i, true));
       const len = table.getUint32(16 * i + 8, true);
+      if (offset + len > this.ramBytes) throw new Error('a disk request outside the guest\'s RAM');
       pieces.push(new Uint8Array(this.memory.buffer, this.ramAddress + offset, len));
     }
     return { id: view.getUint32(0, true), kind: view.getUint32(4, true), pos: Number(view.getBigUint64(8, true)) * SECTOR,

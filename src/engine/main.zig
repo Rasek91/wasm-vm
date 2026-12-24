@@ -643,6 +643,7 @@ pub const Vm = struct {
             vm.machine.bus.lock.acquire();
             defer vm.machine.bus.lock.release();
             vm.machine.gic.update();
+            if (vm.machine.has_gpu) vm.machine.gpu.loaded();
         }
         for (vm.machine.cpus[0..vm.n_cpus]) |*mb| mb.kick(smp.event_irq, true);
         if (vm.check) |c| c.reset(&vm.machine, vm.cpuState(0));
@@ -2399,6 +2400,394 @@ test "check mode snapshot: the run goes on in lockstep on a new machine, the sam
         try std.testing.expectEqual(timer.count(a.vm.cpuState(0)), timer.count(b.vm.cpuState(0)));
     }
 }
+
+/// A machine with every device in the middle of something, for the snapshot test below: the guest
+/// (ipi.elf on two vCPUs), requests the host has taken and ones it hasn't seen yet in every queue, a
+/// 9P session with files and directories open, a display with a scanout, a backing and a cursor.
+const BusyVm = struct {
+    tv: TestVm,
+    share: *ShareHost,
+    gpu: *GpuHost,
+
+    const tables = 0x100000;
+    const buffers = 0x140000;
+    /// The machine's virtio-mmio slots, in order.
+    const Slot = enum { blk, net, p9, gpu, keyboard, tablet, mouse, console };
+
+    fn create(gpa: std.mem.Allocator) !BusyVm {
+        const tv = try TestVm.create(gpa, 4 << 20, 2);
+        errdefer tv.destroy(gpa);
+        const share = try gpa.create(ShareHost);
+        errdefer gpa.destroy(share);
+        share.server.init();
+        share.current = null;
+        const g = try gpa.create(GpuHost);
+        errdefer gpa.destroy(g);
+        g.display = .{ .pool = 0x1000 };
+        const vm = tv.vm;
+        try std.testing.expectEqual(0, vm.attachDisk(2048, false));
+        try std.testing.expect(vm.machine.attachNet(.{ 2, 0, 0, 0, 0, 1 }));
+        try std.testing.expect(vm.attachShare(share, "share"));
+        try std.testing.expect(vm.attachGpu(g, 640, 480));
+        for (std.enums.values(input.Kind)) |k| _ = vm.attachInput(k).?;
+        try std.testing.expect(vm.attachConsole());
+        return .{ .tv = tv, .share = share, .gpu = g };
+    }
+
+    fn destroy(b: BusyVm, gpa: std.mem.Allocator) void {
+        gpa.destroy(b.gpu);
+        gpa.destroy(b.share);
+        b.tv.destroy(gpa);
+    }
+
+    fn transport(b: BusyVm, slot: Slot) *@import("dev/virtio/mmio.zig").Transport {
+        const m = &b.tv.vm.machine;
+        return switch (slot) {
+            .blk => &m.blks[0].transport,
+            .net => &m.net.transport,
+            .p9 => &m.p9.transport,
+            .gpu => &m.gpu.transport,
+            .keyboard, .tablet, .mouse => &m.inputs[@intFromEnum(slot) - @intFromEnum(Slot.keyboard)].transport,
+            .console => &m.console.transport,
+        };
+    }
+
+    /// Queue `i` of a device, in guest RAM.
+    fn queue(b: BusyVm, slot: Slot, i: u32) TestQueue {
+        return .{ .ram = b.tv.ram, .table = tables + 0x3000 * (8 * @as(usize, @intFromEnum(slot)) + i) };
+    }
+
+    /// The 4 KiB of guest RAM for the data of descriptor `i` of a queue.
+    fn buffer(b: BusyVm, slot: Slot, q: u32, i: u16) []u8 {
+        return b.tv.ram[at(slot, q, i)..][0..0x400];
+    }
+
+    fn at(slot: Slot, q: u32, i: u16) usize {
+        return buffers + 0x400 * (16 * (8 * @as(usize, @intFromEnum(slot)) + q) + i);
+    }
+
+    /// Makes a chain of the descriptors `head` and `head` + 1 available: `out` for the device to read
+    /// (in the first), and room for `in` bytes from it.
+    fn offer(b: BusyVm, slot: Slot, q: u32, head: u16, out: []const u8, in: u32) void {
+        const t = b.queue(slot, q);
+        const next = Queue.test_flags.next;
+        const write = Queue.test_flags.write;
+        @memcpy(b.buffer(slot, q, head)[0..out.len], out);
+        if (out.len > 0) t.desc(head, at(slot, q, head), @intCast(out.len), if (in > 0) next else 0, head + 1);
+        if (in > 0) t.desc(if (out.len > 0) head + 1 else head, at(slot, q, head + 1), in, write, 0);
+        t.offer(head);
+    }
+
+    /// The driver's notification of queue `q`.
+    fn notify(b: BusyVm, slot: Slot, q: u32) void {
+        const m = &b.tv.vm.machine;
+        const d = b.transport(slot).device(0);
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        d.write(d.ctx, 0, 0x050, .b32, q);
+    }
+
+    const Queue = @import("dev/virtio/queue.zig");
+
+    /// A 9P request in queue descriptors `head` and `head` + 1: its type and fields (integers and
+    /// strings).
+    fn ask(b: BusyVm, head: u16, kind: u8, fields: anytype) !void {
+        var buf: [256]u8 = undefined;
+        var w: p9.Writer = .{ .buf = &buf, .at = 4 };
+        try w.int(u8, kind);
+        try w.int(u16, head);
+        inline for (fields) |f| {
+            if (@typeInfo(@TypeOf(f)) == .pointer) try w.str(f) else try w.int(@TypeOf(f), f);
+        }
+        std.mem.writeInt(u32, buf[0..4], @intCast(w.at), .little);
+        b.offer(.p9, 0, head, buf[0..w.at], 0x400);
+    }
+
+    /// The host's side of the shared directory: every request succeeds, every name is a directory but
+    /// those that start with an "f".
+    fn serveShare(b: BusyVm) !void {
+        while (b.tv.vm.shareNext()) |op| {
+            for ([_][]const u8{ op.path, if (op.kind == .rename or op.kind == .link) op.path2 else "" }) |path| {
+                var names = std.mem.splitScalar(u8, path, '/');
+                while (names.next()) |name| {
+                    try std.testing.expect(path.len == 0 or name.len > 0);
+                    try std.testing.expect(!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, ".."));
+                }
+            }
+            op.err = 0;
+            op.n = 0;
+            op.attrs[0] = .{ .kind = .dir };
+            if (op.kind == .walk) {
+                var names = std.mem.splitScalar(u8, op.path2, '/');
+                while (names.next()) |name| : (op.n += 1) op.attrs[op.n].kind = if (name[0] == 'f') .file else .dir;
+            }
+            b.tv.vm.shareDone();
+        }
+    }
+
+    /// A display command: its type and fields after the header.
+    fn draw(b: BusyVm, q: u32, head: u16, kind: u32, fields: []const u32) void {
+        var buf: [128]u8 = @splat(0);
+        std.mem.writeInt(u32, buf[0..4], kind, .little);
+        for (fields, 0..) |f, i| std.mem.writeInt(u32, buf[gpu.hdr_len + 4 * i ..][0..4], f, .little);
+        b.offer(.gpu, q, head, buf[0 .. gpu.hdr_len + 4 * fields.len], if (q == 0) 0x400 else 0);
+    }
+
+    fn fill(b: BusyVm) !void {
+        const vm = b.tv.vm;
+        try vm.loadElf(@embedFile("ipi.elf"));
+        for (0..20) |_| for (0..2) |cpu| {
+            _ = vm.run(@intCast(cpu), 5000, 0);
+            _ = vm.takeUart(@intCast(cpu));
+        };
+        try std.testing.expect(vm.cpuState(1).insns > 1000);
+        for (std.enums.values(Slot)) |slot| {
+            const t = b.transport(slot);
+            for (0..t.backend.n_queues) |q| b.queue(slot, @intCast(q)).setUp(&t.regs.queues[q]);
+            t.regs.status = 0xf;
+            t.regs.driver_features = t.backend.features;
+        }
+        // The disk: a read taken, a write waiting, and a discard not seen yet.
+        for ([_]u32{ blk.t_in, blk.t_out, blk.t_discard }, 0..) |kind, i| {
+            const head: u16 = @intCast(2 * i);
+            var req: [16 + 512]u8 = @splat(0);
+            std.mem.writeInt(u32, req[0..4], kind, .little);
+            std.mem.writeInt(u64, req[8..16], 8 * i, .little);
+            if (kind == blk.t_discard) std.mem.writeInt(u32, req[24..28], 8, .little);
+            b.offer(.blk, 0, head, req[0..switch (kind) {
+                blk.t_in => 16,
+                blk.t_out => 16 + 512,
+                else => 32,
+            }], if (kind == blk.t_in) 512 + 1 else 1);
+            if (i < 2) b.notify(.blk, 0);
+            if (i == 0) try std.testing.expect(vm.blkTake(0) != null);
+        }
+        // The network: room for frames, and a frame to send.
+        for (0..4) |i| b.offer(.net, 0, @intCast(2 * i), "", 0x400);
+        b.offer(.net, 1, 0, &@as([100]u8, @splat(0)), 0);
+        // The shared directory: "d/f" open at fid 3, "g" at fid 4 removed, with "g/e" below it at fid 5.
+        try b.ask(0, p9.T.attach, .{ @as(u32, 1), @as(u32, 0), "", "", @as(u32, 7) });
+        try b.ask(2, p9.T.walk, .{ @as(u32, 1), @as(u32, 3), @as(u16, 2), "d", "f" });
+        try b.ask(4, p9.T.lopen, .{ @as(u32, 3), @as(u32, 0) });
+        try b.ask(6, p9.T.walk, .{ @as(u32, 1), @as(u32, 4), @as(u16, 1), "g" });
+        try b.ask(8, p9.T.walk, .{ @as(u32, 4), @as(u32, 5), @as(u16, 1), "e" });
+        try b.ask(10, p9.T.unlinkat, .{ @as(u32, 1), "g", @as(u32, 0x200) });
+        try b.serveShare();
+        try std.testing.expectEqual(4, b.share.server.fidCount());
+        try b.ask(0, p9.T.walk, .{ @as(u32, 3), @as(u32, 6), @as(u16, 3), "..", "x", "f" });
+        try b.ask(2, p9.T.renameat, .{ @as(u32, 1), "d", @as(u32, 1), "h" });
+        try b.ask(4, p9.T.getattr, .{ @as(u32, 3), @as(u64, 0x7ff) });
+        try b.ask(6, p9.T.remove, .{@as(u32, 3)});
+        try b.ask(8, p9.T.clunk, .{@as(u32, 5)});
+        try b.ask(10, p9.T.clunk, .{@as(u32, 4)});
+        try b.ask(12, p9.T.readdir, .{ @as(u32, 1), @as(u64, 0), @as(u32, 0x300) });
+        // The display: a 64 x 64 resource with its backing, shown, and a cursor.
+        const Cmd = gpu.Cmd;
+        const backing: u32 = @intCast(machine.ram_base + 0x300000);
+        b.draw(0, 0, Cmd.resource_create_2d, &.{ 1, 1, 64, 64 });
+        b.draw(0, 2, Cmd.resource_attach_backing, &.{ 1, 2, backing, 0, 0x1000, 0, backing + 0x2000, 0, 0x3000, 0 });
+        b.draw(0, 4, Cmd.set_scanout, &.{ 0, 0, 64, 64, 0, 1 });
+        b.draw(0, 6, Cmd.resource_create_2d, &.{ 2, 2, 64, 64 });
+        b.notify(.gpu, 0);
+        b.draw(1, 0, Cmd.update_cursor, &.{ 0, 5, 6, 0, 1, 0, 0, 0 });
+        b.notify(.gpu, 1);
+        try std.testing.expectEqual(1, b.gpu.display.enabled);
+        try std.testing.expectEqual(1, b.gpu.display.cursor_visible);
+        try std.testing.expectEqual(0, vm.machine.gpu.stats.errors);
+        b.draw(0, 0, Cmd.transfer_to_host_2d, &.{ 0, 0, 64, 64, 0, 0, 1, 0 });
+        b.draw(0, 2, Cmd.resource_flush, &.{ 0, 0, 64, 64, 1, 0 });
+        b.draw(0, 4, Cmd.resource_detach_backing, &.{ 1, 0 });
+        b.draw(0, 6, Cmd.resource_unref, &.{ 2, 0 });
+        b.draw(0, 8, Cmd.resource_create_2d, &.{ 3, 1, 640, 480 });
+        b.draw(0, 10, Cmd.resource_unref, &.{ 1, 0 });
+        b.draw(1, 2, Cmd.update_cursor, &.{ 0, 5, 6, 0, 1, 0, 0, 0 });
+        // Events, keystrokes and output on their way.
+        for ([_]Slot{ .keyboard, .tablet, .mouse }) |k| {
+            b.offer(k, 0, 0, "", 8);
+            b.offer(k, 0, 2, "", 8);
+        }
+        const key: input.Event = .{ .type = 1, .code = 30, .value = 1 };
+        try std.testing.expect(vm.inputSend(0, &.{ key, key, key, key }));
+        b.offer(.console, 1, 0, "output\n", 0);
+        b.offer(.console, 3, 0, &.{ 0, 0, 0, 0, 0, 0, 1, 0 }, 0);
+        b.notify(.console, 1);
+        b.notify(.console, 3);
+        _ = vm.consoleInput(0, "typed");
+        for (0..3) |q| b.offer(.console, 2 * @as(u32, @intCast(q)), 2, "", 0x10);
+        try std.testing.expectEqual(3, vm.uartInput("abc"));
+        vm.machine.rtc.epoch_ms = 1_800_000_000_000;
+        const rtc = vm.machine.rtc.device(0);
+        rtc.write(rtc.ctx, 0, 0x004, .b32, 1_800_000_001); // RTCMR: the alarm
+    }
+
+    /// Goes on after a load: the vCPUs run, the guest's drivers notify every queue and look at every
+    /// register, and the host does its part. Fails if the host is told to touch anything but the
+    /// machine's own.
+    fn goOn(b: BusyVm) !void {
+        const vm = b.tv.vm;
+        const m = &vm.machine;
+        const frame: [600]u8 = @splat(0x5a);
+        for (1..4) |round| {
+            for (0..2) |cpu| {
+                _ = vm.run(@intCast(cpu), 3000, round * 1_000_000);
+                _ = vm.takeUart(@intCast(cpu));
+                _ = m.idleTicks(vm.vcpu(@intCast(cpu)));
+            }
+            for (0..m.n_slots) |s| for (0..8) |q| b.notify(@enumFromInt(s), @intCast(q));
+            while (vm.blkTake(0)) |r| {
+                try std.testing.expect(r.sector <= 2048 or r.kind == blk.t_flush);
+                var len: usize = 0;
+                for (r.data()) |p| {
+                    @memset(b.tv.ram[@intCast(p.offset)..][0..p.len], 0x77);
+                    len += p.len;
+                }
+                if (r.data().len > 0) try std.testing.expectEqual(r.len, len);
+                vm.blkComplete(0, r.id, blk.s_ok);
+            }
+            try b.serveShare();
+            {
+                m.bus.lock.acquire();
+                defer m.bus.lock.release();
+                var out: [2048]u8 = undefined;
+                while (m.net.transmit(&out)) |_| {}
+                _ = m.net.rxRoom(100, 4096);
+                _ = m.net.deliver(&frame, .{});
+                for (m.devices[m.devices.len - machine.max_virtio ..][0..m.n_slots]) |d| for (0..0x60) |i| {
+                    _ = d.read(d.ctx, 0, 4 * i, .b32);
+                };
+                const rtc = m.rtc.device(0);
+                for (0..8) |i| _ = rtc.read(rtc.ctx, 0, 4 * i, .b32);
+                for (0..2) |cpu| {
+                    for (0..0x400) |i| _ = m.gic.distRead(@intCast(cpu), 4 * i, .b32);
+                    const id = m.gic.cpuRead(@intCast(cpu), 0x0c, .b32);
+                    m.gic.cpuWrite(@intCast(cpu), 0x10, .b32, id);
+                }
+            }
+            try b.checkDisplay();
+            const move: input.Event = .{ .type = 2, .code = 0, .value = 1 };
+            for (0..3) |i| _ = vm.inputSend(@intCast(i), &.{ move, move });
+            var out: [256]u8 = undefined;
+            for (0..console.n_ports) |p| {
+                _ = vm.consoleTake(@intCast(p), &out);
+                _ = vm.consoleInput(@intCast(p), "more");
+            }
+            _ = vm.uartInput("more");
+            _ = vm.gpuResize(800, 600);
+            _ = vm.gpuReconnect();
+        }
+    }
+
+    /// What the page reads of the display is in the pool.
+    fn checkDisplay(b: BusyVm) !void {
+        const d = &b.gpu.display;
+        try std.testing.expect(gpu.Gpu.validMode(d.mode_width, d.mode_height));
+        if (d.enabled == 0) return;
+        try std.testing.expect(d.width > 0 and d.height > 0 and @as(u64, d.width) * 4 <= d.stride);
+        try std.testing.expect(d.pixels + @as(u64, d.stride) * (d.height - 1) + d.width * 4 <= gpu.pool_bytes);
+        try std.testing.expect(d.dirty_x1 <= d.width and d.dirty_y1 <= d.height);
+    }
+};
+
+test "a snapshot with changed bytes is refused, or gives a machine that runs without a trap" {
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
+    defer gpa.free(buf);
+    const a = try BusyVm.create(gpa);
+    defer a.destroy(gpa);
+    try a.fill();
+    var why_buf: [512]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+    const good = try TestSnapshot.take(gpa, a.tv.vm, buf, &why);
+    defer good.free(gpa);
+
+    // As it is, it loads and goes on, and does something.
+    const b = try BusyVm.create(gpa);
+    defer b.destroy(gpa);
+    try good.load(b.tv.vm, buf);
+    try std.testing.expectEqual(1, b.tv.vm.machine.gpu.stats.cursor_updates);
+    try b.goOn();
+    try std.testing.expectEqual(0, b.tv.vm.machine.gpu.stats.errors);
+
+    // The sections: [start, end) in the snapshot, after their tag and length.
+    var sections: std.ArrayList([2]usize) = .empty;
+    defer sections.deinit(gpa);
+    const header = std.mem.alignForward(usize, @sizeOf(snap.Header), 16);
+    var next = header;
+    while (next < good.head.len) {
+        const len = std.mem.readInt(u32, good.head[next + 4 ..][0..4], .little);
+        try sections.append(gpa, .{ next + 8, next + 8 + len });
+        next += 8 + len;
+    }
+    const bad: TestSnapshot = .{ .head = try gpa.dupe(u8, good.head), .data = try gpa.dupe(u8, good.data) };
+    defer bad.free(gpa);
+
+    // The table of resource 1's backing is in the data, in the last unit before resource 2's pixels.
+    // One that points outside RAM is dropped with the backing: the guest's transfer from it fails.
+    const table = bad.data.len - 5 * gpu.unit;
+    try std.testing.expectEqual(0x300000, std.mem.readInt(u64, bad.data[table..][0..8], .little));
+    for ([_]u64{ 1 << 40, std.math.maxInt(u64) - 0xfff, (4 << 20) - 0xfff }) |offset| {
+        std.mem.writeInt(u64, bad.data[table..][0..8], offset, .little);
+        @memset(b.tv.ram, 0);
+        try bad.load(b.tv.vm, buf);
+        const g = &b.tv.vm.machine.gpu;
+        try std.testing.expect(!g.find(1).?.has_backing);
+        try std.testing.expectEqual(8, g.unitsUsed());
+        b.notify(.gpu, 0);
+        try std.testing.expectEqual(2, g.stats.errors); // the transfer, and its detach
+    }
+    var prng: std.Random.DefaultPrng = .init(fuzz_seed);
+    const random = prng.random();
+    var ran: u32 = 0;
+    for (0..fuzz_rounds) |_| {
+        @memcpy(bad.head, good.head);
+        for (0..random.intRangeAtMost(u32, 1, 2)) |_| {
+            // A number somewhere in a section (its list lengths too), or in the header.
+            const s = random.uintLessThan(usize, sections.items.len + 1);
+            const from, const to = if (s == sections.items.len) .{ 0, header } else sections.items[s];
+            // (Not only in the display's section's long tables: half of them near an end.)
+            var at = random.intRangeLessThan(usize, from, to);
+            if (random.boolean() and to - from > 512) at = if (random.boolean()) from + (at - from) % 256 else to - 1 - (at - from) % 256;
+            const n = @min(@as(usize, 1) << random.uintLessThan(u3, 4), to - at);
+            const v: u64 = switch (random.uintLessThan(u32, 6)) {
+                0 => random.int(u64),
+                1 => std.math.maxInt(u64),
+                2 => @as(u64, 1) << random.int(u6),
+                3 => random.uintLessThan(u64, 300),
+                4 => std.math.maxInt(u64) - random.uintLessThan(u64, 300),
+                else => std.mem.readVarInt(u64, bad.head[at..][0..n], .little) +% random.uintLessThan(u64, 3) -% 1,
+            };
+            @memcpy(bad.head[at..][0..n], std.mem.asBytes(&v)[0..n]);
+        }
+        // The checksum as a crafted file has it.
+        std.mem.writeInt(u32, bad.head[@offsetOf(snap.Header, "sections_crc")..][0..4], snap.crc(bad.head[header..]), .little);
+        // The data too: what the backing's table and the pictures around it hold.
+        @memcpy(bad.data, good.data);
+        if (random.uintLessThan(u32, 8) == 0) for (0..4) |_| {
+            const at = bad.data.len - random.intRangeAtMost(usize, 8, 6 * gpu.unit);
+            std.mem.writeInt(u64, bad.data[at..][0..8], random.int(u64), .little);
+        };
+        @memset(b.tv.ram, 0);
+        bad.load(b.tv.vm, buf) catch |err| {
+            try std.testing.expect(err == error.Corrupt or err == error.Mismatch);
+            continue;
+        };
+        ran += 1;
+        try b.goOn();
+        // What a machine got into, its own snapshot holds, and loads.
+        if (ran % resave_every == 0) {
+            const again = try TestSnapshot.take(gpa, b.tv.vm, buf, &why);
+            defer again.free(gpa);
+            try again.load(b.tv.vm, buf);
+        }
+        b.tv.vm.machine.resetDevices();
+    }
+    // Most changes are to what a guest could have set too.
+    try std.testing.expect(ran > fuzz_rounds / 4);
+}
+
+const fuzz_seed = 237;
+const fuzz_rounds = 1000;
+const resave_every = 4;
 
 test "check mode snapshot: refused while the reference differs, or the host owes a reply" {
     const gpa = std.testing.allocator;

@@ -45,6 +45,20 @@ export const RECORD_HEAD = 40;
 export const END = 0xffffffff;
 const PREFIX = 56; // MAGIC, version, manifest length, manifest hash
 const MAX_MANIFEST = 1 << 20;
+// The sizes a block may have (BLOCK_BYTES, or what another build of the page cuts the data into).
+const MIN_BLOCK = 4 << 10;
+const MAX_BLOCK = 256 << 20;
+
+// Checks the `pack` of a snapshot's meta.json (from an import, so anyone's): throws if its numbers
+// make no sense, before a loop or an allocation runs on them.
+export function checkPack({ format, blockBytes, blocks, tableOffset }) {
+  if (format !== FORMAT) throw new Error(`the snapshot is compressed with ${format}, which this page doesn't read`);
+  const whole = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+  if (!whole(blockBytes, MIN_BLOCK, MAX_BLOCK)) throw new Error(`the snapshot is damaged (blocks of ${blockBytes} bytes)`);
+  if (!whole(blocks, 0, END) || (tableOffset != null && !whole(tableOffset, 0, Number.MAX_SAFE_INTEGER))) {
+    throw new Error('the snapshot is damaged (its block table)');
+  }
+}
 
 // The blocks of a data stream made of `extents` ([address, length] in memory, in order): per block
 // the pieces of memory it covers, [[address, length], ...].

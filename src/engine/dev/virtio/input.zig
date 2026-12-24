@@ -144,7 +144,7 @@ pub const Input = struct {
         if (try r.value(Kind) != i.kind) return error.Corrupt;
         i.select = try r.value(u8);
         i.subsel = try r.value(u8);
-        i.stats = try r.value(Stats);
+        i.stats = try r.counters(Stats);
         const n = try r.value(u32);
         if (n > ring_capacity) return error.Corrupt;
         for (i.ring[0..n]) |*e| e.* = try r.value(Event);

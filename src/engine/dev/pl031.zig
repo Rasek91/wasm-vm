@@ -81,6 +81,8 @@ pub const Pl031 = struct {
 
     pub fn load(r: *Pl031, from: *snapshot.Reader) snapshot.Error!void {
         r.offset = try from.value(i64);
+        // At most what 32 bits of seconds are away from the host's time.
+        if (r.offset > max_offset or r.offset < -max_offset) return error.Corrupt;
         r.regs = try from.value(Regs);
     }
 
@@ -97,6 +99,7 @@ pub const Pl031 = struct {
         return @intCast(@max(0, @divFloor(ms, 1000) + r.offset));
     }
 
+    const max_offset = 1 << 33;
     const ticks_per_ms = timer.frequency / 1000;
 
     /// Fires the alarm if it is armed and vCPU `cpu`'s time has reached the match value (the

@@ -369,8 +369,9 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // The real-time clock: the epoch time (seconds, with a fraction) when the counter was zero.
     setRtc: (epochSeconds) => vm.vm_set_rtc(epochSeconds),
 
-    // Where guest RAM starts in the memory.
+    // Where guest RAM is in the memory.
     ramAddress: enginePages * WASM_PAGE,
+    ramBytes: ramPages * WASM_PAGE,
 
     // The PL011 output since the last take (of any vCPU), copied out of the shared memory, and
     // where it starts in the whole output: vCPUs take it in turns, so the host puts the chunks

@@ -452,6 +452,24 @@ function encodeExportV1(meta, parts) {
   const engine = vm('ok');
   await resumeSnapshot({ vm: engine, disks: [disk], place, meta: old });
   assert.deepEqual([chunk(1), overlay.has(3), engine.loaded], [0x11, false, 1]);
+  // Numbers of a meta.json that make no sense: refused before anything counts with them (blocks of no
+  // bytes would go on for ever), on a resume and on an import, which leaves nothing behind.
+  const packs = { format: 'deflate-raw', blockBytes: 1 << 20, blocks: 0, tableOffset: 0 };
+  const wrong = [{ blockBytes: 0 }, { blockBytes: -1 }, { blockBytes: 1 }, { blockBytes: 4096.5 }, { blockBytes: '1048576' }, { blockBytes: null }, { blockBytes: undefined },
+    { blockBytes: 2 ** 40 }, { blocks: -1 }, { blocks: 0.5 }, { blocks: 2 ** 40 }, { blocks: undefined }, { tableOffset: -(2 ** 40) }, { tableOffset: 'x' }, { format: 'zip' }]
+    .map((p) => ({ pack: { ...packs, ...p } }));
+  wrong.push({ nowMs: 'x' }, { nowMs: 1e300 }, { clockOrigin: {} });
+  const parts = [{ name: 'machine', data: new Uint8Array(100) }, { name: 'chunks0', data: encodeChunksV1([], 512) }];
+  for (const extra of wrong) {
+    const says = /the snapshot is (damaged|compressed with zip)/;
+    await assert.rejects(resumeSnapshot({ vm: vm('ok'), disks: [disk], meta: { ...old, ...extra } }), says, JSON.stringify(extra));
+    const file = encodeExportV1({ ...old, ...extra, id: 's3', disks: [{ id: 'd0' }] }, parts);
+    await assert.rejects(importSnapshot(new Blob([file]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] }), says, JSON.stringify(extra));
+  }
+  // More blocks than the machine file has room for.
+  const short = encodeExportV1({ ...old, pack: { ...packs, blocks: 1000, tableOffset: null }, id: 's3', disks: [{ id: 'd0' }] }, parts);
+  await assert.rejects(importSnapshot(new Blob([short]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }] }), /its machine's block table/);
+  assert.deepEqual((await listSnapshots('ab')).map((m) => m.id), ['s1']);
   // Writes that are in memory only wouldn't last: refused.
   const memory = new Overlay(new MemoryStore(), 512, 8);
   await assert.rejects(restoreDisks({ disks: [{ id: 'd0', overlay: memory, flush() {} }], place, meta: old }), /in memory only/);

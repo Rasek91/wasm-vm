@@ -212,21 +212,46 @@ pub const Blk = struct {
         if (n > queue_max) return error.Corrupt;
         for (0..n) |_| {
             const slot = try r.value(u8);
-            if (slot >= queue_max) return error.Corrupt;
-            b.requests[slot] = try r.value(Request);
-            if (b.requests[slot].state == .free or b.requests[slot].n_pieces > seg_max) return error.Corrupt;
+            if (slot >= queue_max or b.requests[slot].state != .free) return error.Corrupt;
+            const q = try r.value(Request);
+            if (!b.sound(&q, slot)) return error.Corrupt;
+            b.requests[slot] = q;
+        }
+        // Every request waits exactly once: the pending ones in their order, then the taken ones.
+        var waits: [queue_max]bool = @splat(false);
+        for (b.pending[0..n_pending]) |slot| {
+            if (slot >= queue_max or waits[slot] or b.requests[slot].state != .pending) return error.Corrupt;
+            waits[slot] = true;
         }
         b.pending_head = 0;
         b.pending_len = n_pending;
-        for (b.pending[0..n_pending]) |slot| {
-            if (slot >= queue_max or b.requests[slot].state != .pending) return error.Corrupt;
-        }
         for (&b.requests, 0..) |*q, slot| {
-            if (q.state != .taken) continue;
+            if (q.state == .free or waits[slot]) continue;
+            if (q.state != .taken) return error.Corrupt;
             q.state = .pending;
             b.pending[b.pending_len] = @intCast(slot);
             b.pending_len += 1;
         }
+    }
+
+    /// Whether a snapshot's request `q` for `slot` is one that `start` makes. The host moves its data
+    /// between the disk and the pieces without another look, so they must be in guest RAM.
+    fn sound(b: *const Blk, q: *const Request, slot: u8) bool {
+        const ram = b.transport.mem.ram.len;
+        if (q.state == .free or q.id != (b.generation << 8 | slot) or q.status >= ram or q.n_pieces > seg_max) return false;
+        var len: u64 = 0;
+        for (q.data()) |p| {
+            if (p.offset > ram or p.len > ram - p.offset) return false;
+            len += p.len;
+        }
+        switch (q.kind) {
+            t_in => if (len != q.len) return false,
+            t_out => if (len != q.len or b.read_only) return false,
+            t_flush => return q.n_pieces == 0 and q.len == 0,
+            t_discard, t_write_zeroes => if (q.n_pieces != 0 or q.len > max_zero_sectors * sector_size or b.read_only) return false,
+            else => return false,
+        }
+        return q.len % sector_size == 0 and q.sector <= b.sectors and q.len / sector_size <= b.sectors - q.sector;
     }
 
     /// The oldest request waiting for the host, now taken by it, or null.

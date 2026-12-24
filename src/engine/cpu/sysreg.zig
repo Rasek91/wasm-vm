@@ -290,6 +290,15 @@ pub fn write(s: *State, e: Enc, i: Info, v: u64) Error!Effect {
     return .none;
 }
 
+/// Leaves only the bits that `write` lets into the registers of `s` (a snapshot's, which may hold
+/// anything): the rest of the engine relies on that.
+pub fn normalize(s: *State) void {
+    for (0..std.math.maxInt(Enc) + 1) |e| {
+        const i = info(@intCast(e)) orelse continue;
+        if (i.write and i.storage == .reg) s.set(i.storage.reg, s.get(i.storage.reg) & i.mask | i.res1);
+    }
+}
+
 /// The ASID field of TTBR0/TTBR1.
 const ttbr_asid: u64 = 0xffff << 48;
 
