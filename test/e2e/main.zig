@@ -42,7 +42,8 @@
 //!             "display"): no desktop, and tty1 as above
 //!   link      a link that names another site's image and a folder of the visitor's: the page asks
 //!             first, with Cancel focused, having asked that site for nothing, and Cancel starts
-//!             nothing; the site's own image doesn't ask, nor does the start page's Start. (The
+//!             nothing; a link with #reset asks too, and Cancel keeps the disk writes and snapshots;
+//!             the site's own image doesn't ask, nor does the start page's Start. (The
 //!             other scenarios' pages have window.vmLinkAllowed, web/main.js: nobody is there to
 //!             answer about their Wisp server and folder.)
 //!   smp8      the most vCPUs, 8 (?smp=8, whatever --smp says), on each engine (?mem=32, then
@@ -1321,6 +1322,31 @@ fn link(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: Cancel starts nothing: {s}", .{p.stop_reason.items});
+
+    // #reset of the page's own machine: what it has in OPFS stays until the answer, and after a Cancel.
+    const stored =
+        \\(async () => { const root = await navigator.storage.getDirectory(); const out = [];
+        \\  const walk = async (dir, path) => { for await (const [n, h] of dir.entries()) { if (h.kind === 'directory') await walk(h, path + n + '/'); else out.push(path + n); } };
+        \\  await walk(root, ''); return out.sort().join('\n'); })()
+    ;
+    const before = try p.evaluate(arena, stored);
+    try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}#reset", .{run.page_url}));
+    const reset = try p.waitEvaluate(arena, state, 60) orelse "";
+    if (std.mem.find(u8, reset, "wrote to its disk in this browser and all its snapshots are deleted") == null or std.mem.find(u8, reset, "[\"Cancel\"") == null) {
+        run.log("FAIL: the question about a link with #reset: {s}", .{reset});
+        return error.CheckFailed;
+    }
+    try p.cdp.typeText(arena, p.session, "\n");
+    if (p.waitEvaluate(arena, "''", 30)) |_| {
+        run.log("FAIL: Enter (Cancel) didn't end it", .{});
+        return error.CheckFailed;
+    } else |err| if (err != error.PageStopped) return err;
+    const after = try p.evaluate(arena, stored);
+    if (!std.mem.eql(u8, before, after)) {
+        run.log("FAIL: the machine's files before #reset and after Cancel:\n{s}\n{s}", .{ before, after });
+        return error.CheckFailed;
+    }
+    run.log("ok: a link with #reset asks, and Cancel keeps the browser's {d} files", .{std.mem.countScalar(u8, after, '\n') + @intFromBool(after.len > 0)});
 
     // The page's own image: its vm.json is fetched, no question.
     const started = "document.getElementById('link')?.open ? 'asked' : performance.getEntriesByType('resource').some((e) => e.name.endsWith('vm.json')) ? 'started' : ''";

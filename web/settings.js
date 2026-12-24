@@ -25,7 +25,7 @@ import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.j
 import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
 import { controlUrlOf, keepTailscaleKey, tailscaleKey } from './tailnet.js';
-import { markOwn } from './trust.js';
+import { acceptedList, forget, markOwn } from './trust.js';
 import { readVm, updateVm } from './vms.js';
 
 const STORE = 'wasm-vm-settings';
@@ -512,10 +512,37 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   };
   dialog.addEventListener('close', onClose);
 
+  // What the visitor accepted from links (trust.js), to take back.
+  const showAccepted = () => {
+    const box = dialog.querySelector('#settings-accepted');
+    const list = acceptedList();
+    box.hidden = list.length === 0;
+    box.querySelector('summary').textContent = `Accepted from links (${list.length})`;
+    box.querySelector('ul').replaceChildren(...list.map(({ text, ids }) => {
+      const row = document.createElement('li');
+      const what = document.createElement('span');
+      what.textContent = text;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn';
+      remove.textContent = 'Remove';
+      remove.setAttribute('aria-label', `Remove ${text}`);
+      remove.onclick = () => {
+        forget(ids);
+        showAccepted();
+        // (The button is gone: the focus stays in the list, or goes back to the form.)
+        (box.querySelector('li button') ?? form.elements.cancel).focus();
+      };
+      row.append(what, remove);
+      return row;
+    }));
+  };
+
   button.onclick = () => {
     const s = withRemembered(settingsOf(location));
     if (vm) s.image = imageKey(vm.image.url);
     show(s);
+    showAccepted();
     probeImages();
     const resolved = current();
     const running = dialog.querySelector('#settings-running');

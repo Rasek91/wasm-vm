@@ -11,7 +11,7 @@
 //   #net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>
 // - The auth key (a Tailscale auth key, made in the tailnet's admin console, best reusable and
 //   ephemeral) is never in a URL: the start page and Settings keep it in this tab's
-//   sessionStorage (an old link's &authkey= is moved there at once, secrets.js; read
+//   sessionStorage (an old link's &authkey= too, once the link is accepted: secrets.js, trust.js; read
 //   from the fragment only if the tab couldn't keep it), with the coordination server it is for: a
 //   link with another &controlurl= doesn't get it. It goes only to that server, inside its
 //   encrypted control protocol (no URL, no log). Without it, the page shows a link to Tailscale's
@@ -40,7 +40,7 @@ const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 // How long packets for the engine collect before they go out together.
 const FLUSH_MS = 0;
 
-// Where the start page, Settings and secrets.js keep the auth key for the console (this tab only):
+// Where the start page, Settings and an accepted old link (trust.js keepLinkSecrets) keep the auth key for the console (this tab only):
 // { key, controlURL }, controlURL as in &controlurl= ('' is Tailscale's own). (A page from before
 // that kept the key alone: it is for Tailscale's.)
 export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';

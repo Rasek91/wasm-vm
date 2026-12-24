@@ -97,8 +97,8 @@
 //   #wisp=<url>&dns=<ip[:port]>&ipv6=0
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. Its token is never in the URL: the start
-//                    page and Settings keep it in this browser (an old link's &token= is moved
-//                    there at once, secrets.js). Without it (or #net=) the guest has no network card.
+//                    page and Settings keep it in this browser (an old link's &token= leaves
+//                    the URL at once, secrets.js). Without it (or #net=) the guest has no network card.
 //                    The guest gets IPv4 and IPv6 (SLAAC); ipv6=0 leaves it IPv4 only.
 //   #net=fetch&ports=<port,...>
 //                    networking without a server: the guest's HTTP and HTTPS requests are made with
@@ -112,7 +112,7 @@
 //                    (Tailscale's client in tailnet.wasm, loaded only then), the guest reaches its
 //                    machines, and the internet through the exit node if one is picked (also in the
 //                    bar). The auth key: the start page or Settings keep it in this tab (an old
-//                    link's &authkey= is moved there at once, secrets.js); without one the bar
+//                    link's &authkey= leaves the URL at once, secrets.js); without one the bar
 //                    shows Tailscale's login link. See tailnet.js.
 //   #share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>
 //                    a shared directory: virtio-9p with the mount tag <tag> (default share), serving
@@ -170,7 +170,8 @@
 //
 // A link that starts something of another site (an image, a kernel, a snapshot, an OCI image), a
 // command line, a server the visitor hasn't used or another shared folder is asked about first
-// (trust.js, askAboutLink), once per origin.
+// (trust.js, askAboutLink), once per origin. #reset, ?import=, ?resume= and ?restore= are each time, unless the
+// page's own buttons, the start page or Settings went there.
 //
 // Typing into the terminal sends the bytes to the guest's PL011. While it runs, `window.vmLive`
 // holds the output and progress (with each vCPU's JIT and block cache counters, vm.js `stats`, and
@@ -292,7 +293,7 @@ import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
-import { accept, accepted, linkQuestion, ownerOf, takeMark } from './trust.js';
+import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { createVm, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, readVm, removeVm, updateVm } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
@@ -307,7 +308,9 @@ const STATUS_MS = 250;
 const CHECK_RTC = 1767225600;
 
 // (Secrets are out of the address bar already: secrets.js, which console.html runs first, moved an
-// old link's Wisp token and Tailscale auth key into this tab's sessionStorage.)
+// old link's Wisp token and Tailscale auth key into this tab's sessionStorage. They're the link's until
+// it is accepted: askAboutLink.)
+const secrets = linkSecrets(location.href);
 
 // The VM of ?vm= (vms.js: its record), whose image this page runs; main says it if there's none.
 // (Without it, the image's default VM, once the image is known.)
@@ -398,6 +401,8 @@ addEventListener('beforeunload', (e) => {
 });
 function leaveFor(url) {
   leaving = true;
+  // (The visitor's own click, not a link to ask about: trust.js.)
+  if (url !== null) markOwn(url);
   if (url === null) location.reload();
   else location.assign(url);
 }
@@ -1008,16 +1013,25 @@ function summary({ insns, ms, stats }, cpus) {
 
 // What a link starts that isn't the site's own (trust.js: an image of another site, a server the
 // visitor hasn't used...; of ?vm=, what its record says too) is asked about, once, before anything
-// of it is fetched. Throws if the visitor says no. "Without my files" goes into the URL
+// of it is fetched; what it does to the visitor's machine (#reset, ?import=, ?resume=, ?restore=) each
+// time, before it does it. Throws if the visitor says no. "Without my files" goes into the URL
 // (#share=own), so it stays so. A test's page has window.vmLinkAllowed = true (set by a script: no
 // link can), and isn't asked.
 async function askAboutLink() {
   const question = () => linkQuestion({ search: params, hash: fragment(), accepted: accepted(),
-    used: usedBefore(params.get('image'), vm), token: (url) => wispToken(url) !== '' });
+    used: usedBefore(params.get('image'), vm), token: (url) => wispToken(url) !== '', secrets, again,
+    machine: vm && `your machine "${vm.name}"` });
+  // (Before anything changes the URL.)
+  const again = wasAnswered(location.href);
   let link = question();
   // (Read in any case: the mark is for one visit.)
   const own = takeMark(location.href);
-  if (link.ids.length === 0 || window.vmLinkAllowed === true) return link;
+  // (What the start page and Settings put into the tab goes before what an old link left.)
+  if (own) keepLinkSecrets(null);
+  if ((link.ids.length === 0 && link.once.length === 0) || window.vmLinkAllowed === true) {
+    if (!own) keepLinkSecrets(secrets);
+    return link;
+  }
   if (!own) {
     status('a link opened this page: start its machine?');
     const answer = await askStart(document.getElementById('link'), link);
@@ -1027,6 +1041,7 @@ async function askAboutLink() {
       history.replaceState(history.state, '', `${location.pathname}${location.search}#${[...rest, 'share=own'].join('&')}`);
       link = question();
     }
+    keepLinkSecrets(secrets);
   }
   accept(link);
   return link;
@@ -1340,6 +1355,7 @@ async function main() {
   if (!params.has('ram') && !check) ramMiB = defaultRam(ramMiB);
   let snapshot = null; // the meta.json of the snapshot to resume
   if (resume) {
+    keepAnswer(location.href);
     // Check mode resumes the snapshots taken in check mode, and only those.
     const all = await listSnapshots(imageHex, place.snapshots);
     snapshot = resume === '1' ? all.find((m) => !!m.check === check) : all.find((m) => m.id === resume);
@@ -2659,8 +2675,9 @@ settingsPanel(document.getElementById('settings'), document.getElementById('sett
 });
 if (remembered) console.info(`settings: the ones last applied for this image (Settings, Reset to defaults forgets them): ${location.href}`);
 
-// "Reset disk": the page again with #reset (and without ?resume=), once confirmed.
-document.getElementById('reset').onclick = () => {
+// "Reset disk": the page again with #reset (and without ?resume=), once confirmed. (Its id
+// isn't "reset": the browser would focus it for a URL with #reset, away from the question's Cancel.)
+document.getElementById('reset-disk').onclick = () => {
   if (!confirm('Discard this machine\'s disk writes and snapshots, and start over?')) return;
   const search = new URLSearchParams(location.search);
   search.delete('resume');
@@ -2668,6 +2685,7 @@ document.getElementById('reset').onclick = () => {
   hash.delete('reset');
   const rest = hash.toString();
   history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}#${rest ? `${rest}&` : ''}reset`);
+  markOwn(location.href);
   leaveFor(null);
 };
 

@@ -2,16 +2,19 @@
 // in its <head>, before the page draws or anything else reads or shows its URL. No secret is ever
 // in a URL the page makes (the start page and Settings hand them over in this tab's
 // sessionStorage), but an old link may have one in its fragment:
-// - a Wisp token: #wisp=<url>&token=<token>, or a ?token= in the #wisp= URL. It goes where the
-//   start page puts it (net.js WISP_SESSION: { url, token }, for that server only), and the #wisp=
-//   URL loses its ?token=;
-// - a Tailscale auth key: &authkey=<key>, where the start page puts it (tailnet.js
-//   AUTHKEY_SESSION: { key, controlURL }, for the link's &controlurl= only).
-// The address bar then has the URL without them (history.replaceState). If this tab can't keep
-// them (storage off), the URL keeps them, and the page reads them from it as before.
-// globalThis.vmTakeSecrets(hash, session): the fragment without the secrets (as it was otherwise),
-// or null if it has none or the tab can't keep them; for the tests too.
-globalThis.vmTakeSecrets = function takeSecrets(hash, session) {
+// - a Wisp token: #wisp=<url>&token=<token>, or a ?token= in the #wisp= URL, which loses it: `wisp`,
+//   { url, token }, for that server only;
+// - a Tailscale auth key: &authkey=<key>: `tailscale`, { key, controlURL }, for the link's
+//   &controlurl= only.
+// The address bar then has the URL without them (history.replaceState). They wait in this tab's
+// sessionStorage (wasm-vm-link-secrets: { href: that URL, wisp, tailscale }) until the visitor has
+// said yes to the link, if it asks (trust.js linkSecrets, keepLinkSecrets): only then they go where
+// the start page puts such secrets, which later starts in this tab use too. They are dropped when the
+// tab goes to another URL. If this tab can't keep them (storage off), the URL keeps them, and the page
+// reads them from it as before.
+// globalThis.vmTakeSecrets(hash): { rest: the fragment without the secrets (as it was otherwise), wisp,
+// tailscale }, or null if it has none; for the tests too.
+globalThis.vmTakeSecrets = function takeSecrets(hash) {
   const text = hash.replace(/^#/, '');
   const decode = (s) => {
     try {
@@ -43,26 +46,29 @@ globalThis.vmTakeSecrets = function takeSecrets(hash, session) {
     }
   }
   if (tokenPart === undefined && inUrl === null && keyPart === undefined) return null;
-  try {
-    // (A token without a server is dropped: there is nothing it is for.)
-    if (wisp !== null && (tokenPart !== undefined || inUrl !== null)) {
-      session.setItem('wasm-vm-wisp-token', JSON.stringify({ url: wisp, token: tokenPart !== undefined ? value(tokenPart) : inUrl }));
-    }
-    if (keyPart !== undefined && value(keyPart)) {
-      session.setItem('wasm-vm-tailscale-authkey', JSON.stringify({ key: value(keyPart), controlURL: controlPart === undefined ? '' : value(controlPart) }));
-    }
-  } catch {
-    return null;
-  }
+  const taken = {};
+  // (A token without a server is dropped: there is nothing it is for.)
+  if (wisp !== null && (tokenPart !== undefined || inUrl !== null)) taken.wisp = { url: wisp, token: tokenPart !== undefined ? value(tokenPart) : inUrl };
+  if (keyPart !== undefined && value(keyPart)) taken.tailscale = { key: value(keyPart), controlURL: controlPart === undefined ? '' : value(controlPart) };
   const readable = (url) => encodeURIComponent(url).replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%3F/gi, '?');
-  return parts.filter((p) => p !== tokenPart && p !== keyPart)
+  taken.rest = parts.filter((p) => p !== tokenPart && p !== keyPart)
     .map((p) => (p === wispPart && inUrl !== null ? `wisp=${readable(wisp)}` : p)).join('&');
+  return taken;
 };
 
 if (globalThis.location && globalThis.history) {
   try {
-    const rest = globalThis.vmTakeSecrets(location.hash, sessionStorage);
-    if (rest !== null) history.replaceState(history.state, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`);
+    const KEPT = 'wasm-vm-link-secrets';
+    const taken = globalThis.vmTakeSecrets(location.hash);
+    if (taken) {
+      const { rest, ...secrets } = taken;
+      const { href } = new URL(`${location.pathname}${location.search}${rest ? `#${rest}` : ''}`, location.href);
+      sessionStorage.setItem(KEPT, JSON.stringify({ ...secrets, href }));
+      history.replaceState(history.state, '', href);
+    } else if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') {
+      // (A reload is the same link: main.js reloads once for the service worker.)
+      sessionStorage.removeItem(KEPT);
+    }
   } catch {
     // (the URL stays as it was)
   }

@@ -72,7 +72,7 @@
       <input id="log-file" type="file" accept=".json,application/json" hidden>
       <button id="offline" class="btn" data-icon="offline" hidden title="Download the whole image into this browser's storage, so it boots without a network (Storage lists it, to remove)">Make available offline</button>
       <button id="storage-button" class="btn" data-icon="storage" title="What the page keeps in the browser's storage: pulled OCI images, disk writes, snapshots">Storage</button>
-      <button id="reset" class="btn" data-icon="undo" title="Reset disk: discard this machine's disk writes and snapshots, and start over">Reset disk</button>
+      <button id="reset-disk" class="btn" data-icon="undo" title="Reset disk: discard this machine's disk writes and snapshots, and start over">Reset disk</button>
       <button id="theme" class="btn" data-icon="sun" title="The light or the dark theme">Light theme</button>
     </div>
   </header>
@@ -171,6 +171,7 @@
       <h2 id="link-title">Start this machine?</h2>
       <p id="link-about">A link opened this page. Start it only if you trust where the link comes from.</p>
       <dl id="link-what">
+        <dt class="link-data">Your data</dt><dd class="link-data" data-link="data"></dd>
         <dt>It runs</dt><dd data-link="runs"></dd>
         <dt>Network</dt><dd data-link="network"></dd>
         <dt>Shared folder</dt><dd data-link="folder"></dd>
@@ -249,6 +250,11 @@
       <fieldset id="settings-opfs" hidden>
         <label>Folder <input name="share-dir" placeholder="share" spellcheck="false" autocapitalize="off"></label>
       </fieldset>
+      <details id="settings-accepted" hidden>
+        <summary>Accepted from links</summary>
+        <p>What you said yes to when a link asked. A link that needs one you remove asks again.</p>
+        <ul></ul>
+      </details>
       <div id="settings-problem" role="alert"></div>
       <div id="settings-note"></div>
       <label>URL <textarea id="settings-url" readonly></textarea></label>
