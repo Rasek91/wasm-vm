@@ -2222,8 +2222,8 @@ const Fn = struct {
 
     /// `address` through the fast TLB: an entry of the VA page's set (EL0's table: way 0, then
     /// way 1) must have the page as its read (write) tag; the access must not cross into the
-    /// next page, so the tag is compared with the page of its last byte (cpu/state.zig
-    /// `FastTlb.lookup`).
+    /// next page, so the tag is compared with the page of its last byte, which is never in the
+    /// set if it is the next page (cpu/state.zig `FastTlb.lookup`, `FastTlb.group`).
     fn tlbAddress(f: *Fn, addr: ir.Ref, bytes: u8, insn: u8, store: bool, unpriv: bool) void {
         const w = f.w;
         const l = f.layout;
@@ -2234,19 +2234,20 @@ const Fn = struct {
         const tag = table + @as(u64, if (store) @offsetOf(FastTlb.Entry, "write") else @offsetOf(FastTlb.Entry, "read"));
         const entry_bytes = @sizeOf(FastTlb.Entry);
         const ways = FastTlb.ways(el);
-        // The set's first entry: state + table + set * ways * 32 (the set: `FastTlb.group`).
+        // The set's first entry: state + table + the set's offset (`FastTlb.group`).
+        const index = FastTlb.index[el];
         f.push(addr);
         w.local(.local_tee, va);
-        w.i64Const(12);
+        w.i64Const(index.low.shift);
         w.op(.i64_shr_u);
-        w.local(.local_get, va);
-        w.i64Const(FastTlb.indexFold(el));
-        w.op(.i64_shr_u);
-        w.op(.i64_xor);
-        w.i64Const(FastTlb.sets(el) - 1);
+        w.i64Const(index.low.mask);
         w.op(.i64_and);
-        w.i64Const(@ctz(@as(u64, ways * entry_bytes)));
-        w.op(.i64_shl);
+        w.local(.local_get, va);
+        w.i64Const(index.high.shift);
+        w.op(.i64_shr_u);
+        w.i64Const(index.high.mask);
+        w.op(.i64_and);
+        w.op(.i64_xor);
         if (!l.memory64) w.op(.i32_wrap_i64);
         w.local(.local_get, l_state);
         w.op(addr_add);

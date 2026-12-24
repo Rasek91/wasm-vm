@@ -152,7 +152,7 @@ pub fn build(b: *std.Build) void {
     cli_tests.addAnonymousImport("init.elf", .{ .root_source_file = guest_init.getEmittedBin() });
     // The engine tests run the bare aarch64 programs on the interpreter (`@embedFile("hello.elf")`),
     // and they are installed as zig-out/bare/<name>.elf for `wasm-vm serve --bare`.
-    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig", "simd.zig", "uart.zig", "phys.zig", "chain.zig", "lse.zig" }) |source| {
+    for ([_][]const u8{ "hello.S", "arith.zig", "smc.S", "edge.S", "bench.zig", "mmu.zig", "faults.zig", "tlb.zig", "cross.zig", "benchmmu.zig", "excl.zig", "gic.zig", "timer.zig", "spin.zig", "ipi.zig", "simd.zig", "uart.zig", "phys.zig", "chain.zig", "lse.zig" }) |source| {
         const bare = addBare(b, source, "link.ld");
         const elf_name = b.fmt("{s}.elf", .{bare.name});
         engine_tests.addAnonymousImport(elf_name, .{ .root_source_file = bare.getEmittedBin() });
