@@ -6,29 +6,21 @@
 # (build/static-registry.sh) and ghcr.io/<owner>/wasm-vm/alpine (.github/workflows/pages.yml) agree.
 #   build/demo-oci.sh <out dir> [work dir]
 # The minirootfs comes from the Alpine mirror over HTTPS (ALPINE_MIRROR, default dl-cdn), checked
-# against its .sha256, and is kept in the work dir (default ${XDG_CACHE_HOME:-~/.cache}/wasm-vm/demo,
-# shared with build/demo-image.sh). OCI_SOURCE is the repository the image says it comes from (the
+# against its SHA-256 in build/alpine.sh, and is kept in the work dir (default
+# ${XDG_CACHE_HOME:-~/.cache}/wasm-vm/demo, shared with build/demo-image.sh). OCI_SOURCE is the repository the image says it comes from (the
 # org.opencontainers.image.source label and annotations; default https://github.com/Rasek91/wasm-vm).
 # Needs: curl, gzip, sha256sum.
 set -euo pipefail
 OUT=$(realpath -m "$1")
 WORK=$(realpath -m "${2:-${XDG_CACHE_HOME:-$HOME/.cache}/wasm-vm/demo}")
-BRANCH=v3.24
 VERSION=3.24.0
 MINIROOTFS=alpine-minirootfs-$VERSION-aarch64.tar.gz
-MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
+. "$(dirname "$0")/alpine.sh"
 SOURCE=${OCI_SOURCE:-https://github.com/Rasek91/wasm-vm}
 TAGS="3.24 latest"
 
 R=$WORK/release
-if [ ! -e "$R/.done" ]; then
-  rm -rf "$R" && mkdir -p "$R"
-  for u in "$MIRROR/$BRANCH/releases/aarch64/$MINIROOTFS" "$MIRROR/$BRANCH/releases/aarch64/$MINIROOTFS.sha256"; do
-    (cd "$R" && curl -fsSLO --retry 3 "$u")
-  done
-  touch "$R/.done"
-fi
-(cd "$R" && sha256sum -c --quiet "$MINIROOTFS.sha256")
+alpine_minirootfs "$VERSION" "$R"
 
 rm -rf "$OUT" && mkdir -p "$OUT/blobs/sha256"
 # blob <file>: into blobs/, prints "<digest> <size>".

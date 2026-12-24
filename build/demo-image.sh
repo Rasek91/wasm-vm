@@ -32,9 +32,11 @@
 # download (all-zero chunks aren't stored, the free inodes are zeros too) nor to keep (the page's
 # overlay holds only the chunks the guest writes).
 # Everything comes from the Alpine mirror over HTTPS (ALPINE_MIRROR, default dl-cdn): the
-# minirootfs release (checked against its .sha256) and the latest packages of the branch, resolved
-# with their dependencies from its APKINDEX (main; the desktop: main, then community, then
-# edge/testing). Downloads are kept in the work dir (default
+# minirootfs release and the latest packages of the branch, resolved with their dependencies from
+# its APKINDEX (main; the desktop: main, then community, then edge/testing). All of it is checked
+# before it is used (build/alpine.sh): the minirootfs against its SHA-256 there, the indexes'
+# signatures with Alpine's keys (build/alpine-keys), the packages against the indexes.
+# Downloads are kept in the work dir (default
 # ${XDG_CACHE_HOME:-~/.cache}/wasm-vm/demo); nothing from them runs on the host (the .apk files are
 # only extracted with tar). <out dir>/SOURCES.txt lists every file used, with its sha256, the
 # APKINDEX's too (and its version, e.g. v3.24.4-272-g271f7eddc5f), and <out dir>/APKINDEX.tar.gz is
@@ -53,8 +55,8 @@
 # The kernel: linux-virt's vmlinuz-virt is an EFI zboot file, its Image inside compressed with gzip;
 # the image gets that Image compressed with zstd instead, a sixth smaller, the most the page
 # downloads before it boots (the engine unpacks either, src/engine/boot/image.zig).
-# Needs: curl, tar (GNU), gzip, zstd, awk, sha1sum, sha256sum, base64, od, and zig-out/bin/wasm-vm
-# (`zig build`; or $WASM_VM); the desktop also zig ($ZIG), glib-compile-schemas,
+# Needs: curl, python3, openssl, tar (GNU), gzip, zstd, awk, sha1sum, sha256sum, base64, od, and
+# zig-out/bin/wasm-vm (`zig build`; or $WASM_VM); the desktop also zig ($ZIG), glib-compile-schemas,
 # update-mime-database and gtk-update-icon-cache (Debian: libglib2.0-bin, shared-mime-info,
 # gtk-update-icon-cache).
 set -euo pipefail
@@ -62,7 +64,8 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$(realpath -m "$1")
 DEMO=${DEMO:-alpine}
 WASM_VM=${WASM_VM:-$REPO/zig-out/bin/wasm-vm}
-MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
+# (MIRROR, and the functions that download and check.)
+. "$REPO/build/alpine.sh"
 PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt kbd-bkeymaps"
 # REPOS: <name>=<path under the mirror>, searched in this order (the first one with a package
 # wins); the first is the branch's main, the others are named in SOURCES.txt by their path
@@ -72,7 +75,7 @@ PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates
 case $DEMO in
   alpine)
     BRANCH=v3.24
-    MINIROOTFS=alpine-minirootfs-3.24.0-aarch64.tar.gz
+    ALPINE=3.24.0
     REPOS="main=$BRANCH/main"
     OPTIONAL=
     BUILD_PACKAGES=
@@ -81,10 +84,10 @@ case $DEMO in
     DISK=2048
     ;;
   desktop)
-    # To move to a newer stable branch: BRANCH and MINIROOTFS here (and if glmark2 reaches the
-    # branch's community, drop the testing repository and the @testing).
+    # To move to a newer stable branch: BRANCH and ALPINE here, its SHA-256 in
+    # build/alpine.sh (and if glmark2 reaches the branch's community, drop the testing repository and the @testing).
     BRANCH=v3.25
-    MINIROOTFS=alpine-minirootfs-3.25.0-aarch64.tar.gz
+    ALPINE=3.25.0
     REPOS="main=$BRANCH/main community=$BRANCH/community testing=edge/testing"
     PACKAGES="$PACKAGES eudev seatd seatd-launch weston weston-backend-drm weston-shell-desktop weston-terminal
       weston-clients font-dejavu xkeyboard-config libdisplay-info-tools mesa-dri-gallium mesa-egl mesa-gles
@@ -103,39 +106,26 @@ case $DEMO in
   *) echo "DEMO=$DEMO: alpine (the default) or desktop" >&2; exit 2 ;;
 esac
 DISK=${DISK_MIB:-$DISK}
+MINIROOTFS=alpine-minirootfs-$ALPINE-aarch64.tar.gz
 WORK=$(realpath -m "${2:-${XDG_CACHE_HOME:-$HOME/.cache}/wasm-vm/$([ "$DEMO" = alpine ] && echo demo || echo "$DEMO")}")
 B=$MIRROR/$BRANCH
 umask 022
 export LC_ALL=C
 mkdir -p "$WORK"
 
-# fetch <dir> <url>...: downloads into <dir> once (a fresh directory each time it isn't complete).
-fetch() {
-  local d=$1; shift
-  [ -e "$d/.done" ] && return
-  rm -rf "$d" && mkdir -p "$d"
-  for u in "$@"; do (cd "$d" && curl -fsSLO --retry 3 "$u"); done
-  touch "$d/.done"
-}
-
-fetch "$WORK/release" "$B/releases/aarch64/$MINIROOTFS" "$B/releases/aarch64/$MINIROOTFS.sha256"
-(cd "$WORK/release" && sha256sum -c --quiet "$MINIROOTFS.sha256")
+alpine_minirootfs "$ALPINE" "$WORK/release"
 # The indexes change as the branches get updates: fetched every time, unless given. Each in
 # index/<repository>/ (APKINDEX.tar.gz, APKINDEX, DESCRIPTION); REPO_PATH: the repositories' paths.
 declare -A REPO_PATH
-rm -rf "$WORK/index"
+rm -rf "$WORK/index" "$WORK/checked"
 for r in $REPOS; do
   name=${r%%=*}
   REPO_PATH[$name]=${r#*=}
-  mkdir -p "$WORK/index/$name"
+  given=
   if [ -n "${ALPINE_INDEX:-}" ]; then
     if [ "$name" = main ]; then given=$ALPINE_INDEX; else given=$(dirname "$ALPINE_INDEX")/APKINDEX-$name.tar.gz; fi
-    cp "$given" "$WORK/index/$name/APKINDEX.tar.gz.part"
-  else
-    curl -fsSL --retry 3 -o "$WORK/index/$name/APKINDEX.tar.gz.part" "$MIRROR/${REPO_PATH[$name]}/aarch64/APKINDEX.tar.gz"
   fi
-  mv "$WORK/index/$name/APKINDEX.tar.gz.part" "$WORK/index/$name/APKINDEX.tar.gz"
-  tar -xzf "$WORK/index/$name/APKINDEX.tar.gz" -C "$WORK/index/$name" APKINDEX DESCRIPTION
+  alpine_index "${REPO_PATH[$name]}" "$WORK/index/$name" "$given"
 done
 # label <repository>: its path without the branch, as SOURCES.txt names it (main, edge/testing).
 label() { local p=${REPO_PATH[$1]}; echo "${p#"$BRANCH"/}"; }
@@ -212,16 +202,9 @@ for o in $OPTIONAL; do
   fi
 done
 WORLD=$( (tar -xOzf "$WORK/release/$MINIROOTFS" ./etc/apk/world; printf '%s\n' $INSTALLED) | sort -u)
-mkdir -p "$WORK/apk"
-while IFS=$'\t' read -r repo apk _; do
-  [ -s "$WORK/apk/$apk" ] && continue
-  url=$MIRROR/${REPO_PATH[$repo]}/aarch64
-  if ! curl -fsSL --retry 3 -o "$WORK/apk/$apk.part" "$url/$apk"; then
-    echo "$apk is not on $url (any more): put it into $WORK/apk/" >&2
-    exit 1
-  fi
-  mv "$WORK/apk/$apk.part" "$WORK/apk/$apk"
-done < "$WORK/packages.txt"
+# apk/ keeps the packages as downloaded; what is unpacked is in checked/ (all of a package but its
+# signature, which nothing vouches for).
+alpine_packages "$WORK/packages.txt" "$WORK/index" "$WORK/apk" "$WORK/checked"
 # The packages only built with (BUILD_PACKAGES), in the same format, from the same repositories.
 : > "$WORK/build-packages.txt"
 for b in $BUILD_PACKAGES; do
@@ -234,11 +217,7 @@ for b in $BUILD_PACKAGES; do
   done
   [ -n "$found" ] || { echo "nothing provides $b (to build wasmvm-clipboard.so and wasmvm-x11-agent)" >&2; exit 1; }
 done
-while IFS=$'\t' read -r repo apk _; do
-  [ -s "$WORK/apk/$apk" ] && continue
-  curl -fsSL --retry 3 -o "$WORK/apk/$apk.part" "$MIRROR/${REPO_PATH[$repo]}/aarch64/$apk"
-  mv "$WORK/apk/$apk.part" "$WORK/apk/$apk"
-done < "$WORK/build-packages.txt"
+alpine_packages "$WORK/build-packages.txt" "$WORK/index" "$WORK/apk" "$WORK/checked"
 
 # The root filesystem: the minirootfs (its packages' scripts have run: busybox's links), then
 # every package on top, the kernel too (/boot, /lib/modules).
@@ -249,10 +228,9 @@ tar -xpzf "$WORK/release/$MINIROOTFS" -C "$R"
 : > "$WORK/db/installed"
 : > "$WORK/db/triggers"
 while IFS=$'\t' read -r repo apk _; do
-  # The package's signature, control files (.PKGINFO, its scripts) and files, in a directory of
-  # its own: its database entry is made from them, then its files go on top of the root.
+  # The package's control files (.PKGINFO, its scripts) and files, in a directory of its own: its database entry is made from them, then its files go on top of the root.
   rm -rf "$P" && mkdir -p "$P"
-  tar -xpzf "$WORK/apk/$apk" -C "$P" --warning=no-unknown-keyword
+  tar -xpzf "$WORK/checked/$apk" -C "$P" --warning=no-unknown-keyword
   pkginfo() { sed -n "s/^$1 = //p" "$P/.PKGINFO"; }
   name=$(pkginfo pkgname)
   # The identity apk knows the package by (the APKINDEX's C:, the SHA-1 of its control part), in hex.
@@ -267,8 +245,8 @@ while IFS=$'\t' read -r repo apk _; do
   if [ -e "$P/.trigger" ] && [ -n "$triggers" ]; then echo "$csum ${triggers% }" >> "$WORK/db/triggers"; fi
   # The SHA-1 of every file's data (from the archive: some files their owner may not read, such
   # as bin/bbsuid, 4111) and every symlink's target: "<hex> <path>". Hard links: their target's.
-  rm -f "$P"/.PKGINFO "$P"/.SIGN.* "$P"/.pre-* "$P"/.post-* "$P"/.trigger
-  tar -xzf "$WORK/apk/$apk" --warning=no-unknown-keyword \
+  rm -f "$P"/.PKGINFO "$P"/.pre-* "$P"/.post-* "$P"/.trigger
+  tar -xzf "$WORK/checked/$apk" --warning=no-unknown-keyword \
     --to-command='printf "%s %s\n" "$(sha1sum | cut -c1-40)" "$TAR_FILENAME"' > "$WORK/db/sums"
   (cd "$P" && find . -type l -printf '%P\0%l\0') | while IFS= read -r -d '' path && IFS= read -r -d '' target; do
     echo "$(printf '%s' "$target" | sha1sum | cut -d' ' -f1) $path"
@@ -276,7 +254,7 @@ while IFS=$'\t' read -r repo apk _; do
   # Its entry in /lib/apk/db/installed: the APKINDEX's lines, r: and q: from .PKGINFO, then its
   # directories (F:, with M:uid:gid:mode when not 0:0:755) in the archive's order, each with its
   # files (R:, a:uid:gid:mode when not 0:0:644, Z: the SHA-1 as Q1 and base64).
-  tar -tvzf "$WORK/apk/$apk" --numeric-owner --quoting-style=literal --warning=no-unknown-keyword |
+  tar -tvzf "$WORK/checked/$apk" --numeric-owner --quoting-style=literal --warning=no-unknown-keyword |
     awk -v p="$name" -v replaces="$replaces" -v priority="$priority" \
       -v index_file="$WORK/index/$repo/APKINDEX" -v sums="$WORK/db/sums" '
     function mode(perm,   m, i, c) {
@@ -339,8 +317,8 @@ while IFS=$'\t' read -r repo apk _; do
       }
       print ""
     }' >> "$WORK/db/installed"
-  tar -xpzf "$WORK/apk/$apk" -C "$R" --warning=no-unknown-keyword --anchored \
-    --exclude=.PKGINFO --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude=.trigger
+  tar -xpzf "$WORK/checked/$apk" -C "$R" --warning=no-unknown-keyword --anchored \
+    --exclude=.PKGINFO --exclude='.pre-*' --exclude='.post-*' --exclude=.trigger
 done < "$WORK/packages.txt"
 rm -rf "$P"
 # A directory of several packages has the mode of the first one (apk's owner of the directory,
@@ -709,7 +687,7 @@ EOT
   S=$WORK/build-sysroot
   rm -rf "$S" && mkdir -p "$S"
   while IFS=$'\t' read -r _ apk _; do
-    tar -xzf "$WORK/apk/$apk" -C "$S" --warning=no-unknown-keyword usr/include
+    tar -xzf "$WORK/checked/$apk" -C "$S" --warning=no-unknown-keyword usr/include
   done < "$WORK/build-packages.txt"
   I=$S/usr/include
   "${ZIG:-zig}" cc -target aarch64-linux-musl -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Werror \
