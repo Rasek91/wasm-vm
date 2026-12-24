@@ -13,6 +13,8 @@
 //   WebSocket), and as `Authorization: Bearer` on diagnoseWisp's GET; never in a query.
 //   An old link's &token= (or a ?token= in the Wisp URL) leaves the address bar at once (secrets.js),
 //   and goes there once the link is accepted (trust.js).
+// - &publish=<port>:<guest port>,...: ports of the server's machine that lead into the guest
+//   (forward.js), if the server was started with --publish for them.
 // - dns: where the guest's DNS requests (to 10.0.2.3) go, default 1.1.1.1:53.
 // Or #net=fetch: no server, HTTP(S) through the page's fetch() (fetchnet.js). Or #net=tailscale:
 // the page joins a tailnet, and the guest's traffic goes to its peers and through its exit node
@@ -30,6 +32,7 @@
 
 import { Datagrams } from './datagrams.js';
 import { fetchOptions } from './fetchnet.js';
+import { parseForwards, WispPorts } from './forward.js';
 import { lnaState, lnaTarget, lnaText, mixedContent } from './lna.js';
 import { logEvent } from './log.js';
 import { tailnetOptions } from './tailnet.js';
@@ -159,6 +162,8 @@ export async function diagnoseWisp(url, token, { origin = globalThis.location?.o
 // or null without #wisp= or #net=.
 export function netOptions(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
+  const publish = parseForwards(params.get('publish'));
+  if (publish.length > 0 && !params.has('wisp')) throw new Error('#publish= needs a Wisp server (#wisp=<url>): the page itself can\'t listen on a port');
   const fetchNet = fetchOptions(params);
   if (fetchNet) {
     if (params.has('wisp')) throw new Error('#net=fetch and #wisp= exclude each other: pick one');
@@ -184,14 +189,15 @@ export function netOptions(hash) {
   // storage before this, else what's kept for this server; the URL without it, always.)
   const clean = splitWispUrl(url);
   const token = params.get('token') ?? clean.token ?? (wispToken(clean.url) || null);
-  return { mode: 'wisp', url: clean.url, token, resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1' };
+  return { mode: 'wisp', url: clean.url, token, resolver: ip, resolverPort: Number(port), ipv6: ipv6 === '1', publish };
 }
 
 // The WebSocket on the main thread. `deliver(message)` posts to vCPU 0's worker; `onStatus(state)`
 // gets { state: 'connecting' | 'open' | 'closed', protocol, error, retryMs, ... } on every change.
+// `publish`: the ports that lead into the guest (forward.js), whose state is `ports` there.
 export class WispSocket {
-  constructor({ url, token }, { deliver, onStatus, diagnose = diagnoseWisp }) {
-    Object.assign(this, { url, token, deliver, onStatus, diagnose });
+  constructor({ url, token, publish = [] }, { deliver, onStatus, diagnose = diagnoseWisp }) {
+    Object.assign(this, { url, token, publish, deliver, onStatus, diagnose });
     this.ws = null;
     this.open = false;
     this.failures = 0;
@@ -231,6 +237,11 @@ export class WispSocket {
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     const datagrams = this.datagrams = new Datagrams((bytes) => this.deliver({ type: 'net-message', bytes, own: true }, [bytes]));
+    const ports = this.ports = this.publish.length === 0 ? null : new WispPorts(this.publish, {
+      deliver: (message) => this.deliver(message),
+      send: (packet) => ws.readyState === WebSocket.OPEN && ws.send(packet),
+      onChange: () => this.open && this.status({ state: 'open', protocol: ws.protocol, ports: ports.state() }),
+    });
     this.status({ state: 'connecting', error: this.reason });
     ws.onopen = () => {
       const failures = this.failures;
@@ -249,9 +260,11 @@ export class WispSocket {
       if (!(data instanceof ArrayBuffer)) return;
       this.counters.messagesIn++;
       this.counters.bytesIn += data.byteLength;
+      if (ports?.in(data)) return;
       if (datagrams.in(data)) this.deliver({ type: 'net-message', bytes: data }, [data]);
     };
     ws.onclose = (e) => {
+      ports?.stop();
       if (this.ws !== ws) return;
       this.ws = null;
       const wasOpen = this.open;
@@ -302,6 +315,7 @@ export class WispSocket {
   // Sends the engine's packets (ArrayBuffers), but for the datagrams that would wait behind too many.
   send(packets) {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
+    this.ports?.out(packets);
     for (const p of this.datagrams.out(packets, this.ws.bufferedAmount)) {
       this.ws.send(p);
       this.counters.messagesOut++;

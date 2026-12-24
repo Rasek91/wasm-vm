@@ -126,7 +126,7 @@ test {
 
 test parse {
     var out_buffer: [64]u8 = undefined;
-    var err_buffer: [4096]u8 = undefined;
+    var err_buffer: [8192]u8 = undefined;
 
     var out: Io.Writer = .fixed(&out_buffer);
     var err: Io.Writer = .fixed(&err_buffer);

@@ -149,6 +149,10 @@ aarch64
               <div class="field"><label for="f-hostname">Host name</label><input id="f-hostname" name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></div>
             </div>
           </div>
+          <div id="net-ports" class="sub" hidden>
+            <div class="field"><span class="label">Ports into the guest: <span class="muted">who connects to the port on the left, on the server's machine, gets the guest's on the right; the server must publish it (<code>wasm-vm wisp --publish 127.0.0.1:2222</code>)</span></span>
+              <div class="ports" id="f-ports"><input type="hidden" name="publish"></div></div>
+          </div>
         </fieldset>
 
         <fieldset class="card">

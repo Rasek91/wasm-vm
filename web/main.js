@@ -96,7 +96,7 @@
 //   ?fresh=1         boots instead of resuming the image's prebuilt boot snapshot (below)
 //   #reset           discards this VM's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
-//   #wisp=<url>&dns=<ip[:port]>&ipv6=0
+//   #wisp=<url>&dns=<ip[:port]>&ipv6=0&publish=<port>:<guest port>,...
 //                    networking: a virtio-net card whose traffic goes through the Wisp server at
 //                    <url> (`wasm-vm wisp`), see net.js. Its token is never in the URL: the start
 //                    page and Settings keep it in this browser (an old link's &token= leaves
@@ -823,7 +823,10 @@ watch((wait) => netWaitChanged('page', wait));
 // tailnet.js tailnetSummary does for Tailscale: { level, kind, short, text, key }.
 function wispSummary(s) {
   const say = (level, kind, short, text) => ({ level, kind, short, text, key: `${kind} ${text}` });
-  if (s.state === 'open') return say('info', 'open', 'net: wisp', `connected to the Wisp server ${shownUrl(s.url)}`);
+  if (s.state === 'open') {
+    const text = `connected to the Wisp server ${shownUrl(s.url)}${s.ports ? `; ${s.ports.text}` : ''}`;
+    return s.ports && !s.ports.ok ? say('warn', 'ports', 'net: port closed', text) : say('info', 'open', 'net: wisp', text);
+  }
   const short = { token: 'net: token refused', origin: 'net: origin refused', path: 'net: wrong path', unreachable: 'net: server unreachable',
     refused: 'net: refused', blocked: 'net: blocked', lna: 'net: blocked by Chrome', mixed: 'net: needs wss://', accepts: 'net: reconnecting' }[s.kind];
   if (!s.error) return say('info', 'connecting', 'net: connecting…', `connecting to the Wisp server ${shownUrl(s.url)}`);
@@ -866,7 +869,7 @@ function netBadge(summary) {
     statusLine.classList.add('full');
     window.vmEventLog?.open();
   };
-  if (summary.key !== netShown && summary.level === 'error') status(`net: ${summary.text}`, true, 10_000);
+  if (summary.key !== netShown && (summary.level === 'error' || summary.kind === 'ports')) status(`net: ${summary.text}`, true, 10_000);
   netShown = summary.key;
 }
 

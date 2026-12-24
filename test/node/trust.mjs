@@ -282,6 +282,35 @@ const tests = {
     assert.equal(takeMark(PAGE.href, none), false);
   },
 
+  'ports into the guest: only as the settings of that machine have them'() {
+    const net = '#wisp=wss://net.example/&publish=2222:22';
+    const used = { servers: ['wss://net.example/'], publish: '2222:22' };
+    assert.deepEqual(asks(net, { used }), []);
+    assert.deepEqual(asks(net, { used: { ...used, publish: undefined } }), ['net publish 2222:22']);
+    assert.deepEqual(asks(`${net},80:80`, { used }), ['net publish 2222:22,80:80']);
+    assert.deepEqual(asks(`?image=${EVIL}${net}`, { used }), ['run', 'net wisp wss://net.example/', 'net publish 2222:22']);
+    // Accepted for one machine, not for another of the same site.
+    const known = { used: { servers: used.servers } };
+    assert.deepEqual(asksAfter([net], net, known), []);
+    assert.deepEqual(asksAfter([net], `?image=desktop/${net}`, known), ['net publish 2222:22']);
+    // A VM's (?vm=, which main.js looks up): by its id, two of one image each have their own.
+    const vm = (id) => `?vm=${id}&image=image/${net}`;
+    assert.deepEqual(asks(vm('a'), { used }), []);
+    assert.deepEqual(asksAfter([vm('a')], vm('a'), known), []);
+    assert.deepEqual(asksAfter([vm('a')], vm('b'), known), ['net publish 2222:22']);
+    assert.deepEqual(asksAfter([vm('a')], net, known), ['net publish 2222:22']);
+    // In Settings' list, to take back.
+    const local = storage();
+    for (const url of [vm('a'), `?image=${EVIL}#wisp=wss://net.example/&publish=80:8000,81:81`]) accept(link(url, known), local);
+    assert.deepEqual(acceptedList(local).map((r) => r.text), [
+      'https://evil.example, with the Wisp server wss://net.example/, connections into a machine (port 80 of the server\'s machine is its port 8000, port 81 of the server\'s machine is its port 81)',
+      'connections into a machine (port 2222 of the server\'s machine is its port 22)']);
+    forget(acceptedList(local)[1].ids, local);
+    assert.deepEqual(asks(vm('a'), { ...known, accepted: accepted(local) }), ['net publish 2222:22']);
+    assert.match(link(net, { used }).network, /Others can connect to it: port 2222 of the server's machine is its port 22$/);
+    assert.match(link('#wisp=wss://net.example/&publish=<b>').network, /Others can connect to it: <b>$/);
+  },
+
   'the page\'s own navigation: its URL, once'() {
     const session = storage();
     const target = `https://site.example/wasm-vm/console.html?image=${EVIL}`;

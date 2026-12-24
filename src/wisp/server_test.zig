@@ -1096,3 +1096,235 @@ test "the probe limit: a rate, bursts of 4 s' worth" {
     var unlimited: server.ProbeLimiter = .init(0, 0);
     for (0..1000) |_| try testing.expect(unlimited.take(0));
 }
+
+/// A port of 127.0.0.1 that nothing has now.
+fn freeAddress(io: Io) !net.IpAddress {
+    const any: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+    return .{ .ip4 = .loopback(listener.socket.address.getPort()) };
+}
+
+/// Asks for `port` and gives what the server says.
+fn askFor(c: *Client, port: u16) !wisp.Listening {
+    try c.send(.{ .stream_id = 0, .payload = .{ .listen = port } });
+    const p = (try c.receive()) orelse return error.ConnectionClosed;
+    try testing.expectEqual(0, p.stream_id);
+    try testing.expectEqual(port, p.payload.listening.port);
+    return p.payload.listening;
+}
+
+/// The next packet, which must be an ACCEPT on `port`: its stream.
+fn cameIn(c: *Client, port: u16) !u32 {
+    const p = (try c.receive()) orelse return error.ConnectionClosed;
+    try testing.expectEqual(port, p.payload.accept.port);
+    try testing.expect(p.payload.accept.window > 0);
+    try testing.expect(std.mem.startsWith(u8, p.payload.accept.from, "127.0.0.1:"));
+    try testing.expect(p.stream_id & wisp.inbound_bit != 0 and p.stream_id <= wisp.max_accept_id);
+    return p.stream_id;
+}
+
+/// What reading from a peer's connection ends with: 0 for the end, or the error.
+fn endOf(stream: net.Stream, io: Io) !usize {
+    var buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &buffer);
+    var n: usize = 0;
+    while (true) {
+        const bytes = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return n,
+            error.ReadFailed => return reader.err.?,
+        };
+        n += bytes.len;
+        reader.interface.tossBuffered();
+    }
+}
+
+test "wasm-vm's extensions: published ports, for one client at a time" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const address = try freeAddress(io);
+    const port = address.getPort();
+    var f: Fixture = undefined;
+    // (No rule allows the published address: the egress policy has no say in what comes in.)
+    try f.start(io, .{ .token = token, .publish = &.{address} });
+    defer f.stop();
+    const headers = "Sec-WebSocket-Protocol: wisp-v2, wisp-token." ++ token ++ "\r\n";
+
+    // Without the token there is nobody to ask.
+    var stranger: Client = undefined;
+    try testing.expectEqual(401, try stranger.connect(io, f.port(), "/", "Sec-WebSocket-Protocol: wisp-v2\r\n"));
+    stranger.close();
+
+    var clients: [2]Client = undefined;
+    for (&clients) |*c| {
+        try testing.expectEqual(101, try c.connect(io, f.port(), "/", headers));
+        var it: wisp.ExtensionIterator = .{ .bytes = (try c.receive()).?.payload.info.extensions };
+        var listed = false;
+        while (try it.next()) |ext| listed = listed or ext.id == .publish;
+        try testing.expect(listed);
+        var exts: [8]u8 = undefined;
+        const n = try wisp.putExtension(&exts, 0, .publish, "");
+        try c.send(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = exts[0..n] } } });
+        try c.expectPacket(.{ .stream_id = 0, .payload = .{ .@"continue" = 128 } });
+    }
+    const a = &clients[0];
+    const b = &clients[1];
+    defer b.close();
+
+    // Nobody asked yet, and what isn't published isn't to be had: the port next to it, the server's own.
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+    try testing.expectEqual(.blocked, (try askFor(a, port ^ 1)).reason);
+    try testing.expectEqual(.blocked, (try askFor(a, f.port())).reason);
+    try testing.expectEqual(.blocked, (try askFor(a, 0)).reason);
+
+    for (0..2) |_| { // (asked again, it's still this client's)
+        const got = try askFor(a, port);
+        try testing.expectEqual(wisp.Listening.listens, got.reason);
+        var text: [32]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&text, "{f}", .{address}), got.text);
+    }
+    try testing.expectEqual(.port_taken, (try askFor(b, port)).reason);
+
+    // A connection: data and the ends both ways, without the half-close extensions.
+    {
+        const peer = try address.connect(io, .{ .mode = .stream });
+        defer peer.close(io);
+        const id = try cameIn(a, port);
+        var writer = peer.writer(io, &.{});
+        try writer.interface.writeAll("hello");
+        try a.expectPacket(.{ .stream_id = id, .payload = .{ .data = "hello" } });
+        try a.send(.{ .stream_id = id, .payload = .{ .@"continue" = wisp.inbound_window } });
+        try peer.shutdown(io, .send);
+        try a.expectPacket(.{ .stream_id = id, .payload = .shutdown });
+        try a.send(.{ .stream_id = id, .payload = .{ .data = "good" } });
+        try a.send(.{ .stream_id = id, .payload = .{ .data = "bye" } });
+        try a.send(.{ .stream_id = id, .payload = .shutdown });
+        try testing.expectEqual(7, try endOf(peer, io));
+        try a.expectPacket(.{ .stream_id = id, .payload = .{ .close = .voluntary } });
+    }
+    // One the guest refuses is reset, and so is one that is open when the client goes.
+    {
+        const peer = try address.connect(io, .{ .mode = .stream });
+        defer peer.close(io);
+        try a.send(.{ .stream_id = try cameIn(a, port), .payload = .{ .close = .connection_refused } });
+        try testing.expectError(error.ConnectionResetByPeer, endOf(peer, io));
+    }
+    const left = try address.connect(io, .{ .mode = .stream });
+    defer left.close(io);
+    _ = try cameIn(a, port);
+    a.close();
+    try testing.expectError(error.ConnectionResetByPeer, endOf(left, io));
+
+    // The port is free with its client's connection.
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+    try testing.expectEqual(wisp.Listening.listens, (try askFor(b, port)).reason);
+}
+
+test "published ports: what comes from outside is bounded" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const address = try freeAddress(io);
+    const busy = try freeAddress(io);
+    const port = address.getPort();
+    var f: Fixture = undefined;
+    try f.start(io, .{
+        .token = null,
+        .publish = &.{ address, busy },
+        .max_inbound = 2,
+        .session_buffer = 256 << 10,
+        .inbound_silent_timeout = .fromMilliseconds(700),
+    });
+    defer f.stop();
+    var c: Client = undefined;
+    try handshake(&c, io, f.port(), &.{.publish});
+    defer c.close();
+    // Another program has the port.
+    var program = try busy.listen(io, .{});
+    defer program.deinit(io);
+    try testing.expectEqual(.listen_failed, (try askFor(&c, busy.getPort())).reason);
+    try testing.expectEqual(wisp.Listening.listens, (try askFor(&c, port)).reason);
+
+    // One that floods and one that takes nothing; the third is one too many.
+    const flood = try address.connect(io, .{ .mode = .stream });
+    defer flood.close(io);
+    const flood_id = try cameIn(&c, port);
+    const stuck = try address.connect(io, .{ .mode = .stream });
+    var stuck_open = true;
+    defer if (stuck_open) stuck.close(io);
+    const stuck_id = try cameIn(&c, port);
+    const third = try address.connect(io, .{ .mode = .stream });
+    try testing.expectError(error.ConnectionResetByPeer, endOf(third, io));
+    third.close(io);
+
+    // The flood: the window, and no more until a CREDIT; the rest stays with the peer.
+    var writing = try io.concurrent(struct {
+        fn run(stream: net.Stream, io_: Io) void {
+            const chunk: [16 << 10]u8 = @splat('x');
+            var writer = stream.writer(io_, &.{});
+            for (0..4 * wisp.inbound_window / chunk.len) |_| writer.interface.writeAll(&chunk) catch return;
+        }
+    }.run, .{ flood, io });
+    defer writing.await(io);
+    var got: usize = 0;
+    while (got < wisp.inbound_window) {
+        const p = (try c.receive()).?;
+        try testing.expectEqual(flood_id, p.stream_id);
+        got += p.payload.data.len;
+    }
+    try testing.expectEqual(wisp.inbound_window, got);
+
+    // The one that takes nothing: what waits for it is more than the connection's own budget, and
+    // the client's other streams go on all the same.
+    const echo_port = f.echo.listener.socket.address.getPort();
+    try c.send(.{ .stream_id = 1, .payload = .{ .connect = .{ .stream_type = .tcp, .port = echo_port, .hostname = "127.0.0.1" } } });
+    try c.expectPacket(.{ .stream_id = 1, .payload = .{ .@"continue" = 128 } });
+    const chunk: [64 << 10]u8 = @splat('y');
+    var allowance: usize = 16;
+    var sent: usize = 0;
+    // (Until the server lets it have no more: the socket's buffers are full, and its own.)
+    while (true) {
+        while (allowance > 0) : (allowance -= 1) {
+            try c.send(.{ .stream_id = stuck_id, .payload = .{ .data = &chunk } });
+            sent += chunk.len;
+        }
+        try c.send(.{ .stream_id = 1, .payload = .{ .data = "ping" } });
+        var ping = false;
+        while (!ping) {
+            const p = (try c.receive()).?;
+            if (p.stream_id == stuck_id) allowance = p.payload.@"continue" else {
+                try testing.expectEqualDeep(wisp.Packet{ .stream_id = 1, .payload = .{ .data = "ping" } }, p);
+                ping = true;
+            }
+        }
+        if (allowance == 0) break;
+        try testing.expect(sent < 64 << 20);
+    }
+    // The client is done, the peer still takes nothing: it is reset, and its place is free.
+    try c.send(.{ .stream_id = stuck_id, .payload = .{ .close = .voluntary } });
+    try io.sleep(.fromMilliseconds(1800), .awake);
+    try testing.expectError(error.ConnectionResetByPeer, endOf(stuck, io));
+    stuck.close(io);
+    stuck_open = false;
+    // One that says nothing, and gets nothing, is reset after a while.
+    const silent = try address.connect(io, .{ .mode = .stream });
+    defer silent.close(io);
+    const silent_id = try cameIn(&c, port);
+    try testing.expectError(error.ConnectionResetByPeer, endOf(silent, io));
+    try c.expectPacket(.{ .stream_id = silent_id, .payload = .{ .close = .data_timeout } });
+
+    // A CREDIT lets the flood go on; a client that sends without a window is cut off.
+    try c.send(.{ .stream_id = flood_id, .payload = .{ .credit = 1000 } });
+    var more: usize = 0;
+    while (more < 1000) more += (try c.receive()).?.payload.data.len;
+    try testing.expectEqual(1000, more);
+    for (0..400) |_| c.send(.{ .stream_id = flood_id, .payload = .{ .data = &chunk } }) catch break;
+    while (true) {
+        const p = (try c.receive()).?;
+        if (p.payload == .close) {
+            try testing.expectEqualDeep(wisp.Packet{ .stream_id = flood_id, .payload = .{ .close = .throttled } }, p);
+            break;
+        }
+    }
+}

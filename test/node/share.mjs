@@ -612,12 +612,14 @@ const tests = {
     const from = new URL('http://localhost/console.html?image=image/#share=own');
     assert.equal(settingsOf(from).share, 'own');
     assert.equal(new URL(settingsUrl(settingsOf(from), from)).hash, '#share=own');
-    const stored = { wisp: { url: 'wss://a/' }, proxy: 'http://b/', images: { '': { share: 'opfs', shareDir: 'work' }, 'x/': { share: 'pick', shareDir: 'work' }, 'y/': { share: 'opfs', shareDir: '' } } };
+    const stored = { wisp: { url: 'wss://a/' }, proxy: 'http://b/', images: { '': { share: 'opfs', shareDir: 'work', net: 'wisp', publish: '2222:22' }, 'x/': { share: 'pick', shareDir: 'work' }, 'y/': { share: 'opfs', shareDir: '', net: 'none', publish: '2222:22' } } };
     globalThis.localStorage = { getItem: () => JSON.stringify(stored) };
     try {
-      assert.deepEqual(usedBefore(null), { servers: ['wss://a/', 'http://b/'], share: 'opfs:work' });
+      assert.deepEqual(usedBefore(null), { servers: ['wss://a/', 'http://b/'], share: 'opfs:work', publish: '2222:22' });
       assert.equal(usedBefore('image/').share, 'opfs:work');
       assert.equal(usedBefore('x/').share, 'pick');
+      // Another image's ports aren't its own, and those of a machine without its network are closed.
+      assert.deepEqual([usedBefore('x/').publish, usedBefore('y/').publish], ['', '']);
       assert.equal(usedBefore('y/').share, 'opfs');
       assert.equal(usedBefore('z/').share, undefined);
       globalThis.localStorage = { getItem: () => null };

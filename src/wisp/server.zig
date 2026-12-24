@@ -47,6 +47,17 @@
 //! kernel picks the echo identifier of a ping socket and passes it only its replies; with a raw
 //! socket the server picks one and filters the replies by it.
 //!
+//! Published ports (the extension, only with `Config.publish`): a client may ask the server to
+//! listen on a port, and gets the connections that come in on it as streams. The server listens on
+//! the addresses `publish` names and no others, only while a client asked for the port, and for one
+//! client at a time: the listening sockets close with its connection. The egress policy has no say
+//! in these: they come in. Each client has at most `Config.max_inbound` of them (more are reset),
+//! and what comes from outside can't hold up the rest of the connection: a stream reads at most
+//! `wisp.inbound_window` ahead of the client, and what waits for a slow or stuck peer is bounded on
+//! its own (`inbound_buffer`), not taken from the connection's `session_buffer`. One on which
+//! nothing has come from either side for `Config.inbound_silent_timeout` is reset, and keepalives
+//! find the peers that are gone.
+//!
 //! Threads: one event loop (epoll, edge-triggered, non-blocking sockets) runs every connection
 //! and every stream. Name lookups block in Zig 0.16's resolver, so they run on a small pool of
 //! `Config.dns_threads` threads at most, which exit when idle. So a server has two threads at
@@ -116,6 +127,14 @@ pub const Config = struct {
     idle_timeout: Io.Duration = .fromSeconds(90),
     /// Name lookups at once (each on a thread of its own while it runs).
     dns_threads: u32 = 8,
+    /// wasm-vm's published ports extension: where the server may listen for a client (none: not
+    /// offered). Every address once, with a port.
+    publish: []const net.IpAddress = &.{},
+    /// Connections into a client's side at once.
+    max_inbound: u32 = wisp.max_inbound,
+    /// One of them with no data yet, either way, is reset after this long, and so is one whose
+    /// client is done but whose peer has taken nothing of the rest for this long.
+    inbound_silent_timeout: Io.Duration = .fromSeconds(60),
 };
 
 /// How the server can send echo requests to one family.
@@ -181,6 +200,10 @@ const out_high = 256 << 10;
 const out_max = 1 << 20;
 /// The most read from a TCP destination at once.
 const down_chunk = 32 << 10;
+/// The window of a stream into the client's side, in packets, and the bytes it may buffer (what
+/// clients send is at most 64 KiB a packet; one that sends more than this ahead is cut off).
+const inbound_packets = 16;
+const inbound_buffer = 2 << 20;
 /// The largest HTTP request head (the old reader buffer).
 const max_head = 16 << 10;
 /// How often timeouts are checked and pings go out.
@@ -454,7 +477,7 @@ const Fd = linux.fd_t;
 /// What the loop knows about a socket: the part of a connection or stream that epoll events
 /// point to (edge-triggered: `readable` / `writable` stay set until a call would block).
 const Source = struct {
-    kind: enum { session, stream },
+    kind: enum { session, stream, port },
     /// In the run queue (or, once dead, the graveyard).
     node: Node = .{},
     /// The run-queue generation it is queued in, 0 if none (see `Loop.enqueue`).
@@ -500,6 +523,8 @@ const Loop = struct {
     /// Reads from destinations land here first.
     scratch: []u8,
     resolver: Resolver,
+    /// `Config.publish`.
+    ports: []Port,
 
     const InitError = error{ SystemResources, Unexpected, OutOfMemory };
 
@@ -510,6 +535,9 @@ const Loop = struct {
         errdefer _ = linux.close(wake);
         const scratch = try server.gpa.alloc(u8, max_datagram + 1);
         errdefer server.gpa.free(scratch);
+        const ports = try server.gpa.alloc(Port, server.config.publish.len);
+        errdefer server.gpa.free(ports);
+        for (ports, server.config.publish) |*p, address| p.* = .{ .loop = l, .address = address };
         l.* = .{
             .server = server,
             .gpa = server.gpa,
@@ -519,6 +547,7 @@ const Loop = struct {
             .wake = wake,
             .listener = listener,
             .scratch = scratch,
+            .ports = ports,
             .resolver = .{ .io = server.io, .wake = wake, .max = @max(1, server.config.dns_threads) },
         };
         const flags = linux.fcntl(listener, linux.F.GETFL, 0);
@@ -532,6 +561,7 @@ const Loop = struct {
         _ = linux.close(l.epoll);
         _ = linux.close(l.wake);
         l.gpa.free(l.scratch);
+        l.gpa.free(l.ports);
     }
 
     /// Asks `run` to end every connection and return (from any thread).
@@ -636,6 +666,7 @@ const Loop = struct {
             switch (src.kind) {
                 .session => @as(*Session, @fieldParentPtr("src", src)).process(),
                 .stream => @as(*Stream, @fieldParentPtr("src", src)).process(),
+                .port => @as(*Port, @fieldParentPtr("src", src)).process(),
             }
         }
     }
@@ -668,6 +699,8 @@ const Loop = struct {
                     l.gpa.free(st.ring);
                     l.gpa.destroy(st);
                 },
+                // (These live as long as the loop.)
+                .port => unreachable,
             }
         }
     }
@@ -762,6 +795,8 @@ const Loop = struct {
         }
         if (t < l.next_tick) return;
         l.next_tick = t + tick_interval;
+        // (Those whose last accept failed for want of a file descriptor or memory.)
+        for (l.ports) |*p| if (p.src.readable) l.enqueue(&p.src);
         var it = l.sessions.first;
         while (it) |node| {
             it = node.next;
@@ -770,6 +805,97 @@ const Loop = struct {
         }
     }
 };
+
+/// An address of `Config.publish`, and the client the server listens there for, if any.
+const Port = struct {
+    src: Source = .{ .kind = .port },
+    loop: *Loop,
+    address: net.IpAddress,
+    session: ?*Session = null,
+    fd: Fd = -1,
+
+    fn open(p: *Port, s: *Session) ListenError!void {
+        const fd = try listenOn(p.address);
+        errdefer _ = linux.close(fd);
+        p.src.readable = false;
+        p.loop.watch(fd, @intFromPtr(&p.src)) catch return error.SystemResources;
+        p.fd = fd;
+        p.session = s;
+    }
+
+    /// (Connections the server hasn't accepted yet are reset.)
+    fn close(p: *Port) void {
+        if (p.session == null) return;
+        _ = linux.close(p.fd);
+        p.fd = -1;
+        p.session = null;
+        p.loop.unqueue(&p.src);
+        p.src.readable = false;
+    }
+
+    /// Accepts what came in.
+    fn process(p: *Port) void {
+        const l = p.loop;
+        const s = p.session orelse return;
+        for (0..16) |_| {
+            if (!p.src.readable) return;
+            // The client is behind with what it has: the connections wait with the system.
+            if (s.ws.pending().len >= out_high) {
+                s.out_blocked = true;
+                return;
+            }
+            var address: Io.Threaded.PosixAddress = undefined;
+            var len: linux.socklen_t = @sizeOf(Io.Threaded.PosixAddress);
+            const rc = linux.accept4(p.fd, &address.any, &len, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+            switch (linux.errno(rc)) {
+                .SUCCESS => s.cameIn(p.address.getPort(), @intCast(rc), Io.Threaded.addressFromPosix(&address)),
+                .AGAIN => p.src.readable = false,
+                .INTR, .CONNABORTED, .PROTO, .PERM => {},
+                // Again at the next tick (`Loop.timers`).
+                else => |e| return log.err("accept on {f}: {t}", .{ p.address, e }),
+            }
+        }
+        l.enqueue(&p.src);
+    }
+};
+
+pub const ListenError = error{ AddressInUse, AddressUnavailable, AccessDenied, SystemResources, Unexpected };
+
+/// A non-blocking listening socket on `address`; [::] is IPv6 only, so 0.0.0.0 can have the same port.
+fn listenOn(address: net.IpAddress) ListenError!Fd {
+    const family: u32 = switch (address) {
+        .ip4 => linux.AF.INET,
+        .ip6 => linux.AF.INET6,
+    };
+    const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .AFNOSUPPORT => return error.AddressUnavailable,
+        else => return error.SystemResources,
+    }
+    const fd: Fd = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const one: c_int = 1;
+    // (A port whose last connections are still in TIME_WAIT.)
+    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int));
+    if (address == .ip6) _ = linux.setsockopt(fd, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&one), @sizeOf(c_int));
+    var storage: Io.Threaded.PosixAddress = undefined;
+    const len = Io.Threaded.addressToPosix(&address, &storage);
+    for ([_]usize{ linux.bind(fd, &storage.any, len), linux.listen(fd, 128) }) |result| switch (linux.errno(result)) {
+        .SUCCESS => {},
+        .ADDRINUSE => return error.AddressInUse,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => return error.Unexpected,
+    };
+    return fd;
+}
+
+/// Whether the server could listen on `address` now (`wasm-vm wisp` asks at its start, so that a
+/// wrong --publish shows at once and not when a client comes).
+pub fn tryListen(address: net.IpAddress) ListenError!void {
+    _ = linux.close(try listenOn(address));
+}
 
 const Session = struct {
     src: Source = .{ .kind = .session },
@@ -798,6 +924,7 @@ const Session = struct {
     downlink_half_close: bool = false,
     icmp_errors: bool = false,
     tcp_icmp_errors: bool = false,
+    publish: bool = false,
     /// The downlink window of every TCP stream (the downlink flow control extension), 0: none.
     credit_window: u32 = 0,
     started: i64,
@@ -814,7 +941,10 @@ const Session = struct {
     /// Every stream alive, including those the client closed that still flush.
     all: std.DoublyLinkedList = .{},
     live: u32 = 0,
-    /// Bytes waiting in the streams' buffers.
+    /// How many of them came in on a published port, and the id of the next.
+    inbound: u32 = 0,
+    next_inbound: u32 = wisp.inbound_bit,
+    /// Bytes waiting in the buffers of the client's own streams.
     buffered: usize = 0,
     /// A DATA packet waits (held by `ws`) for `buffered` to shrink.
     budget_blocked: bool = false,
@@ -913,6 +1043,7 @@ const Session = struct {
         if (s.config().icmp_errors) n = wisp.putExtension(&extensions, n, .icmp_errors, "") catch unreachable;
         if (s.config().downlink_credit) n = wisp.putExtension(&extensions, n, .downlink_credit, "") catch unreachable;
         if (s.config().tcp_icmp_errors) n = wisp.putExtension(&extensions, n, .tcp_icmp_errors, "") catch unreachable;
+        if (s.config().publish.len > 0) n = wisp.putExtension(&extensions, n, .publish, "") catch unreachable;
         s.sendPacket(.{ .stream_id = 0, .payload = .{ .info = .{ .major = 2, .minor = 0, .extensions = extensions[0..n] } } }) catch return s.end(false);
     }
 
@@ -943,6 +1074,7 @@ const Session = struct {
                     .downlink_half_close => s.downlink_half_close = s.config().downlink_half_close,
                     .icmp_errors => s.icmp_errors = s.config().icmp_errors,
                     .tcp_icmp_errors => s.tcp_icmp_errors = s.config().tcp_icmp_errors,
+                    .publish => s.publish = s.config().publish.len > 0,
                     .downlink_credit => if (s.config().downlink_credit and ext.payload.len >= 4) {
                         const window = std.mem.readInt(u32, ext.payload[0..4], .little);
                         if (window >= wisp.min_downlink_window) s.credit_window = window;
@@ -1011,8 +1143,14 @@ const Session = struct {
             .shutdown => s.clientShutdown(packet.stream_id),
             .hop_limit => |ttl| s.hopLimit(packet.stream_id, ttl),
             .credit => |n| s.credit(packet.stream_id, n),
-            // Servers only send CONTINUE and ICMP_ERROR; INFO belongs to the handshake.
-            .@"continue", .info, .icmp_error => {},
+            .listen => |port| s.listen(port),
+            // The client's end took a connection that came in (its window is a fixed one, see
+            // `Stream.allowance`).
+            .@"continue" => if (s.streams.get(packet.stream_id)) |st| if (st.inbound) {
+                log.debug("conn {d} stream {d}: the client took it", .{ s.id, st.id });
+            },
+            // Servers only send ICMP_ERROR, LISTENING and ACCEPT; INFO belongs to the handshake.
+            .info, .icmp_error, .listening, .accept => {},
         }
         return true;
     }
@@ -1035,7 +1173,7 @@ const Session = struct {
             // A duplicate id belongs to a stream that is still open: leave it alone.
             return log.debug("conn {d}: duplicate stream {d}", .{ s.id, id });
         }
-        if (s.live >= s.config().max_streams) return s.refuse(id, c, .throttled);
+        if (s.live - s.inbound >= s.config().max_streams) return s.refuse(id, c, .throttled);
         const t = now(s.loop.io);
         if (hop_limit != 0 and !s.probes.take(t)) return s.refuse(id, c, .throttled);
 
@@ -1066,6 +1204,103 @@ const Session = struct {
         st.start();
     }
 
+    /// A LISTEN: the server listens on the published addresses with that port for this client, if
+    /// no other has it, and says so or why not.
+    fn listen(s: *Session, port: u16) void {
+        if (!s.publish) return;
+        const ports = s.loop.ports;
+        var published = false;
+        for (ports) |*p| if (p.address.getPort() == port) {
+            published = true;
+            const other = p.session orelse continue;
+            if (other == s) continue;
+            log.info("conn {d}: can't have port {d}: conn {d} has it", .{ s.id, port, other.id });
+            return s.sendPacket(.{ .stream_id = 0, .payload = .{ .listening = .{ .port = port, .reason = .port_taken } } }) catch {};
+        };
+        if (!published) {
+            log.info("conn {d}: can't have port {d}: not published", .{ s.id, port });
+            return s.sendPacket(.{ .stream_id = 0, .payload = .{ .listening = .{ .port = port, .reason = .blocked } } }) catch {};
+        }
+        var buffer: [128]u8 = undefined;
+        var text: Io.Writer = .fixed(&buffer);
+        for (ports) |*p| if (p.address.getPort() == port) {
+            if (p.session == null) p.open(s) catch |err| {
+                log.warn("conn {d}: can't listen on {f}: {t}", .{ s.id, p.address, err });
+                for (ports) |*q| if (q.session == s and q.address.getPort() == port) q.close();
+                return s.sendPacket(.{ .stream_id = 0, .payload = .{ .listening = .{ .port = port, .reason = .listen_failed } } }) catch {};
+            };
+            // (As many as fit: it's for people.)
+            text.print("{s}{f}", .{ if (text.end == 0) "" else ", ", p.address }) catch {};
+        };
+        log.info("conn {d} {f}: listening on {s} for it", .{ s.id, s.peer, text.buffered() });
+        s.sendPacket(.{ .stream_id = 0, .payload = .{ .listening = .{ .port = port, .reason = wisp.Listening.listens, .text = text.buffered() } } }) catch {};
+    }
+
+    /// A connection from `peer` came in on the published `port`: a stream for the client, or an RST
+    /// if it has too many.
+    fn cameIn(s: *Session, port: u16, fd: Fd, peer: net.IpAddress) void {
+        const gpa = s.loop.gpa;
+        if (s.inbound >= s.config().max_inbound) {
+            log.info("conn {d}: reset {f} on port {d}: {d} connections are open", .{ s.id, peer, port, s.inbound });
+            return closeReset(fd);
+        }
+        var id = s.next_inbound;
+        while (s.streams.contains(id)) id = nextInbound(id);
+        s.next_inbound = nextInbound(id);
+        const t = now(s.loop.io);
+        const st = gpa.create(Stream) catch return closeReset(fd);
+        st.* = .{
+            .session = s,
+            .id = id,
+            .kind = .tcp,
+            .inbound = true,
+            .port = peer.getPort(),
+            .host_buffer = undefined,
+            .host_len = 0,
+            .window = .init(inbound_packets),
+            .credited = true,
+            .allowance = wisp.inbound_window,
+            .started = t,
+            .deadline = t,
+            .last_active = t,
+            .fd = fd,
+            .resolved = peer,
+            .phase = .connected,
+        };
+        var from_buffer: [80]u8 = undefined;
+        const from = std.fmt.bufPrint(&from_buffer, "{f}", .{peer}) catch "";
+        const host = from[0 .. std.mem.findScalarLast(u8, from, ':') orelse 0];
+        @memcpy(st.host_buffer[0..host.len], host);
+        st.host_len = @intCast(host.len);
+        s.streams.put(gpa, id, st) catch {
+            gpa.destroy(st);
+            return closeReset(fd);
+        };
+        s.loop.watch(fd, @intFromPtr(&st.src)) catch {
+            _ = s.streams.remove(id);
+            gpa.destroy(st);
+            return closeReset(fd);
+        };
+        s.live += 1;
+        s.inbound += 1;
+        s.opened += 1;
+        s.all.append(&st.node);
+        const options = [_]struct { i32, u32, c_int }{
+            .{ linux.IPPROTO.TCP, linux.TCP.NODELAY, 1 },
+            .{ linux.SOL.SOCKET, linux.SO.KEEPALIVE, 1 },
+            .{ linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, 60 },
+            .{ linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, 15 },
+            .{ linux.IPPROTO.TCP, linux.TCP.KEEPCNT, 4 },
+        };
+        for (options) |o| _ = linux.setsockopt(fd, o[0], o[1], std.mem.asBytes(&o[2]), @sizeOf(c_int));
+        log.info("conn {d} stream {d}: open tcp from {s} on port {d}", .{ s.id, id, from, port });
+        s.sendPacket(.{ .stream_id = id, .payload = .{ .accept = .{ .port = port, .window = inbound_packets, .from = from } } }) catch st.end(.network_error);
+    }
+
+    fn nextInbound(id: u32) u32 {
+        return if (id == wisp.max_accept_id) wisp.inbound_bit else id + 1;
+    }
+
     /// The client took `n` more bytes of the TCP stream (downlink flow control): it may send them.
     fn credit(s: *Session, id: u32, n: u32) void {
         const st = s.streams.get(id) orelse return;
@@ -1086,9 +1321,10 @@ const Session = struct {
     }
 
     fn data(s: *Session, id: u32, payload: []const u8) bool {
-        // The connection-wide budget: wait for the uplinks rather than buffer more.
-        if (s.buffered > 0 and s.buffered + payload.len > s.config().session_buffer) return false;
         const st = s.streams.get(id) orelse return true;
+        // The connection-wide budget: wait for the uplinks rather than buffer more. (Peers from
+        // outside that take nothing mustn't hold up the client's own streams.)
+        if (!st.inbound and s.buffered > 0 and s.buffered + payload.len > s.config().session_buffer) return false;
         // Nothing may follow a SHUTDOWN.
         if (st.state != .open or st.shutdown) return true;
         switch (st.kind) {
@@ -1100,6 +1336,11 @@ const Session = struct {
             },
             // UDP has no flow control: drop datagrams that don't fit.
             else => if (st.count == st.window.limit() or payload.len > max_datagram) return true,
+        }
+        if (st.inbound and st.waiting + payload.len > inbound_buffer) {
+            st.overrun = true;
+            s.loop.enqueue(&st.src);
+            return true;
         }
         var rest = payload;
         var reserved = false;
@@ -1132,13 +1373,16 @@ const Session = struct {
         };
         st.reserved = reserved;
         st.up += payload.len - rest.len;
-        s.buffered += copy.len;
+        st.waiting += copy.len;
+        if (!st.inbound) s.buffered += copy.len;
         if (st.phase == .connected) s.loop.enqueue(&st.src);
         return true;
     }
 
-    /// `n` buffered bytes went to a destination (or were dropped).
-    fn release(s: *Session, n: usize) void {
+    /// `n` bytes buffered for the stream went to its destination (or were dropped).
+    fn release(s: *Session, st: *Stream, n: usize) void {
+        st.waiting -= n;
+        if (st.inbound) return;
         s.buffered -= n;
         if (s.budget_blocked) {
             s.budget_blocked = false;
@@ -1156,14 +1400,17 @@ const Session = struct {
         st.close_sent = true;
         // Not connected yet: nothing buffered can go anywhere.
         if (st.phase != .connected) return st.finish();
+        // (The client's end refused the connection, or it broke: so does this one.)
+        if (st.inbound and reason != .voluntary) return st.finish();
+        st.last_active = now(s.loop.io);
         s.loop.enqueue(&st.src);
     }
 
     /// The client is done sending on a TCP stream (the half-close extension): once what is
     /// buffered went out, the socket's writing side is shut down (`Stream.uplink`).
     fn clientShutdown(s: *Session, id: u32) void {
-        if (!s.half_close) return;
         const st = s.streams.get(id) orelse return;
+        if (!s.half_close and !st.inbound) return;
         if (st.kind != .tcp or st.state != .open or st.shutdown) return;
         st.shutdown = true;
         if (st.phase == .connected) s.loop.enqueue(&st.src);
@@ -1180,7 +1427,7 @@ const Session = struct {
 
     /// Queues a packet on the connection (not for stream DATA/CLOSE: see `Stream.send`).
     fn sendPacket(s: *Session, packet: wisp.Packet) ws.Conn.WriteError!void {
-        var buffer: [64]u8 = undefined;
+        var buffer: [256]u8 = undefined;
         const bytes = packet.encode(&buffer) catch unreachable;
         try s.ws.writeMessage(.binary, &.{bytes});
         s.loop.markDirty(s);
@@ -1208,6 +1455,7 @@ const Session = struct {
         if (s.out_blocked) {
             s.out_blocked = false;
             s.wakeStreams(.down);
+            for (s.loop.ports) |*p| if (p.session == s) s.loop.enqueue(&p.src);
         }
         if (s.read_blocked) {
             s.read_blocked = false;
@@ -1311,6 +1559,7 @@ const Session = struct {
     /// Ends every stream (without CLOSE: the connection is going away) and logs the totals.
     fn teardown(s: *Session, log_totals: bool) void {
         const l = s.loop;
+        for (l.ports) |*p| if (p.session == s) p.close();
         while (s.all.first) |node| {
             const st: *Stream = @fieldParentPtr("node", node);
             if (st.state == .open) st.reason = .network_error;
@@ -1357,13 +1606,16 @@ const Stream = struct {
     node: Node = .{},
     id: u32,
     kind: wisp.StreamType,
+    /// A connection that came in on a published port: `host` and `port` are who connected.
+    inbound: bool = false,
     port: u16,
     host_buffer: [255]u8,
     host_len: u8,
     started: i64,
     /// The connect timeout (resolving and connecting).
     deadline: i64,
-    /// Awake ns of the last datagram either way (UDP idle timeout).
+    /// Awake ns of the last datagram either way (UDP idle timeout); of an inbound connection the
+    /// client closed, of the last bytes the peer took.
     last_active: i64,
     up: u64 = 0,
     down: u64 = 0,
@@ -1387,6 +1639,8 @@ const Stream = struct {
     ring: [][]u8 = &.{},
     head: usize = 0,
     count: usize = 0,
+    /// Their bytes.
+    waiting: usize = 0,
     /// Bytes of the head packet already sent.
     offset: usize = 0,
     /// The head packet's bandwidth was taken from the limiter.
@@ -1412,7 +1666,7 @@ const Stream = struct {
     /// UDP and ICMP: the TTL / hop limit of the datagrams (HOP_LIMIT); TCP: of the connection's
     /// packets (CONNECT_HOP_LIMIT). 0 for the default.
     ttl: u8 = 0,
-    /// TCP with the downlink flow control extension: the DATA bytes the client can still take
+    /// TCP with the downlink flow control extension, and inbound connections: the DATA bytes the client can still take
     /// (`allowance`); at 0 the destination isn't read (`credit_blocked`) until a CREDIT comes.
     credited: bool = false,
     allowance: u64 = 0,
@@ -1453,6 +1707,17 @@ const Stream = struct {
             .connected => if (st.kind != .tcp and st.state == .open and
                 t - st.last_active > nanoseconds(st.session.config().udp_idle_timeout)) st.end(.data_timeout),
         }
+        if (!st.inbound or st.src.dead) return;
+        // From outside comes also what only holds a place: nothing said since it connected, or
+        // nothing taken of what is left once the client is done.
+        const quiet = nanoseconds(st.session.config().inbound_silent_timeout);
+        switch (st.state) {
+            .open => if (st.up == 0 and st.down == 0 and st.count == 0 and t - st.started > quiet) st.end(.data_timeout),
+            .client_closed => if (t - st.last_active > quiet) {
+                st.reason = .data_timeout;
+                st.finish();
+            },
+        }
     }
 
     /// Ends the stream for `reason` (unless the client closed it) and sends CLOSE with the
@@ -1482,15 +1747,19 @@ const Stream = struct {
             dropped += packet.len;
             l.gpa.free(packet);
         }
-        s.release(dropped);
+        s.release(st, dropped);
         if (s.down_held) |held| if (held.stream == st) {
             l.gpa.free(held.data);
             s.down_held = null;
         };
         s.live -= 1;
+        if (st.inbound) s.inbound -= 1;
         if (st.job) |job| l.resolver.cancel(l.gpa, job);
         st.job = null;
-        if (st.fd) |fd| _ = linux.close(fd);
+        // (A peer that didn't get everything must not take the end for a clean one.)
+        if (st.fd) |fd| if (st.inbound and (st.reason != .voluntary or dropped > 0)) closeReset(fd) else {
+            _ = linux.close(fd);
+        };
         st.fd = null;
         if (st.phase == .connected) {
             const t = now(l.io);
@@ -1567,6 +1836,7 @@ const Stream = struct {
             if (!st.src.writable) return;
             const n = st.sendNow(packet[st.offset..]) orelse return;
             st.offset += n;
+            if (st.inbound and n > 0) st.last_active = now(l.io);
             if (st.offset < packet.len) {
                 if (st.src.writable) continue;
                 return;
@@ -1579,7 +1849,7 @@ const Stream = struct {
             sent += 1;
             const len = packet.len;
             l.gpa.free(packet);
-            s.release(len);
+            s.release(st, len);
             st.packetSent(len);
             if (st.src.dead) return;
         }
@@ -1965,7 +2235,7 @@ const Stream = struct {
     fn remoteDone(st: *Stream, reason: wisp.CloseReason) void {
         st.remote_done = true;
         if (st.state == .client_closed) return;
-        if (reason != .voluntary or st.kind != .tcp or !st.session.downlink_half_close or st.shut) return st.end(reason);
+        if (reason != .voluntary or st.kind != .tcp or !(st.session.downlink_half_close or st.inbound) or st.shut) return st.end(reason);
         st.send(.shutdown, "") catch |err| switch (err) {
             error.StreamClosed => return,
             error.SessionGone => return st.end(.network_error),
@@ -2177,6 +2447,13 @@ const Stream = struct {
         s.loop.enqueue(&st.src);
     }
 };
+
+/// Closes a TCP socket with an RST.
+fn closeReset(fd: Fd) void {
+    const linger: linux.linger = .{ .onoff = 1, .linger = 0 };
+    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.LINGER, std.mem.asBytes(&linger), @sizeOf(linux.linger));
+    _ = linux.close(fd);
+}
 
 fn connectError(e: linux.E) Stream.OpenError {
     return switch (e) {
@@ -2416,6 +2693,8 @@ pub fn reasonName(reason: wisp.CloseReason) []const u8 {
         .throttled => "throttled (0x49)",
         .client_error => "client error (0x81)",
         .auth_invalid_password, .auth_invalid_signature, .auth_required => "auth (0xc*)",
+        .port_taken => "port taken (0xe0)",
+        .listen_failed => "can't listen (0xe1)",
         _ => "other",
     };
 }

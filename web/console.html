@@ -241,6 +241,12 @@
         <label>Exit node <input name="exitnode" placeholder="optional: a machine's name, or auto" spellcheck="false" autocapitalize="off"></label>
         <label>Host name <input name="hostname" placeholder="wasm-vm" spellcheck="false" autocapitalize="off"></label>
       </fieldset>
+      <fieldset id="settings-ports" hidden>
+        <div class="ports" id="settings-ports-table">
+          <small>Ports into the guest: who connects to the port on the left, on the server's machine, gets the guest's on the right. The server must publish it (<code>wasm-vm wisp --publish 127.0.0.1:2222</code>).</small>
+          <input type="hidden" name="publish">
+        </div>
+      </fieldset>
       <label>Shared folder <select name="share">
         <option value="opfs">In the browser's storage (OPFS; /root/share in the demo)</option>
         <option value="own">This image's own, in the browser's storage</option>

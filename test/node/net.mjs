@@ -3,8 +3,8 @@
 // thread's end (WispSocket): when it falls back to Wisp v1 while reconnecting, and what it says
 // (diagnoseWisp, the event log) when the server refuses or is away. The token never in a URL:
 // not on the WebSocket's nor on diagnoseWisp's, and an old link's taken out of the page's. Floods of
-// datagrams either way (web/datagrams.js). The page's connections into the guest (web/inbound.js).
-// Part of `zig build test`:
+// datagrams either way (web/datagrams.js). The page's connections into the guest (web/inbound.js),
+// and those that come in on the server's ports (web/forward.js). Part of `zig build test`:
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,9 +12,10 @@ import { logEntries } from '../../web/log.js';
 import { AUTHKEY_SESSION, controlUrlOf, keepTailscaleKey, tailscaleKey } from '../../web/tailnet.js';
 import { diagnoseWisp, keepWispToken, netOptions, NetHost, shownUrl, splitWispUrl, WISP_SESSION, WispSocket, wispToken } from '../../web/net.js';
 import '../../web/secrets.js';
-import { keepSecrets, settingsOf, settingsUrl } from '../../web/settings.js';
+import { keepSecrets, problem, settingsOf, settingsUrl } from '../../web/settings.js';
 import { Inbound } from '../../web/inbound.js';
 import { keepLinkSecrets, linkSecrets } from '../../web/trust.js';
+import { parseForwards, WispPorts } from '../../web/forward.js';
 
 // A Storage for sessionStorage and localStorage.
 class MemoryStorage {
@@ -424,7 +425,7 @@ function other(type, id, ...payload) {
 }
 
 // A connected WispSocket: `socket.sent` what it sent, `socket.bufferedAmount` for the test to set.
-async function connected(fn) {
+async function connected(fn, options = {}) {
   let socket;
   const real = globalThis.WebSocket;
   globalThis.WebSocket = class {
@@ -443,7 +444,7 @@ async function connected(fn) {
   };
   try {
     const delivered = [];
-    const wisp = new WispSocket({ url: 'ws://s/', token: null }, { deliver: (m) => delivered.push(m), onStatus: () => {} });
+    const wisp = new WispSocket({ url: 'ws://s/', token: null, ...options }, { deliver: (m) => delivered.push(m), onStatus: options.onStatus ?? (() => {}) });
     socket.onopen();
     delivered.length = 0;
     await fn({ wisp, socket, delivered, send: (...packets) => wisp.send(packets.map((p) => p.buffer)) });
@@ -702,6 +703,104 @@ Object.assign(tests, {
     assert.equal(inputs, 65);
     host.handle({ type: 'net-connect', id: 1, port: 22, window: 32 });
     assert.ok(posted.some((m) => m.type === 'net-failed'));
+  },
+});
+
+// The published ports extension's packets, as `wasm-vm wisp` sends them.
+const text = (s) => [...new TextEncoder().encode(s)];
+const PUBLISH = 0xe6;
+const info = (...ids) => other(5, 0, 2, 0, ...ids.flatMap((id) => [id, 0, 0, 0, 0]));
+const go = () => other(3, 0, 128, 0, 0, 0);
+const listening = (port, reason, where = '') => other(0xe6, 0, port & 0xff, port >> 8, reason, ...text(where));
+const cameIn = (id, port, from) => other(0xe7, id, port & 0xff, port >> 8, 16, 0, 0, 0, ...text(from));
+
+Object.assign(tests, {
+  'the ports of #publish='() {
+    assert.deepEqual(parseForwards(null), []);
+    assert.deepEqual(parseForwards('2222:22,8080:80'), [{ port: 2222, guest: 22 }, { port: 8080, guest: 80 }]);
+    for (const bad of ['2222', '2222:', ':22', '0:22', '22:0', '65536:1', '1:65536', '-1:2', '1:2:3', '1:2,1:3', 'a:b', '1e3:1', Array.from({ length: 17 }, (_, i) => `${i + 1}:1`).join()]) {
+      assert.throws(() => parseForwards(bad), /the ports/, bad);
+    }
+    assert.deepEqual(netOptions('#wisp=ws://a/&publish=2222:22').publish, [{ port: 2222, guest: 22 }]);
+    assert.deepEqual(netOptions('#wisp=ws://a/').publish, []);
+    assert.throws(() => netOptions('#net=fetch&publish=2222:22'), /needs a Wisp server/);
+    assert.throws(() => netOptions('#publish=2222:22'), /needs a Wisp server/);
+    // Settings: in the URL for a Wisp server only, wrong ones said, and out of another machine's URL.
+    const from = new URL('https://page.example/console.html#wisp=ws://a/&publish=1:2');
+    const s = settingsOf(from);
+    assert.equal(s.publish, '1:2');
+    assert.equal(settingsUrl({ ...s, publish: '2222:22,8080:80' }, from), 'https://page.example/console.html#wisp=ws://a/&publish=2222:22,8080:80');
+    assert.equal(settingsUrl({ ...s, publish: '' }, from), 'https://page.example/console.html#wisp=ws://a/');
+    assert.equal(settingsUrl({ ...s, net: 'fetch' }, from), 'https://page.example/console.html#net=fetch');
+    assert.equal(problem(s), '');
+    assert.match(problem({ ...s, publish: '2222:' }), /the ports/);
+    assert.equal(problem({ ...s, net: 'none', publish: '2222:' }), '');
+  },
+
+  async 'a port of the server: asked for after the handshake, its connections into the guest, the log says who'() {
+    const statuses = [];
+    await connected(({ socket, delivered, send }) => {
+      const say = (p) => socket.onmessage({ data: p.buffer });
+      say(info(1, PUBLISH));
+      send(info(1, PUBLISH)); // (the engine's answer)
+      assert.equal(socket.sent.length, 1);
+      say(go());
+      assert.deepEqual(socket.sent.slice(1).map((p) => [...p]), [[0xe5, 0, 0, 0, 0, 2222 & 0xff, 2222 >> 8], [0xe5, 0, 0, 0, 0, 80, 0]]);
+      const handshake = delivered.length;
+      say(listening(2222, 0, '127.0.0.1:2222'));
+      assert.match(logEntries().at(-1).text, /^port 2222 of the Wisp server's machine \(127\.0\.0\.1:2222\) leads to the guest's port 22$/);
+      assert.equal(statuses.at(-1).ports.ok, true);
+      say(listening(80, 0x48));
+      assert.match(logEntries().at(-1).text, /start it with --publish 127\.0\.0\.1:80$/);
+      assert.deepEqual([statuses.at(-1).state, statuses.at(-1).ports.ok], ['open', false]);
+      // A connection: the page lets it in, to the port of its own list.
+      const id = 0x80000007;
+      say(cameIn(id, 2222, '203.0.113.7:50000'));
+      say(data(id, [1, 2]));
+      assert.deepEqual(delivered.slice(handshake).map((m) => (m.type === 'net-connect' ? m : [...new Uint8Array(m.bytes)])),
+        [{ type: 'net-connect', id, port: 22, window: 16 }, [...data(id, [1, 2])]]);
+      const accepted = other(3, id, 0, 0, 0x10, 0);
+      send(accepted, data(id, [3]));
+      assert.deepEqual(socket.sent.slice(-2).map((p) => [...p]), [[...accepted], [...data(id, [3])]]);
+      assert.equal(logEntries().at(-1).text, '203.0.113.7:50000 connected to port 2222, the guest\'s port 22');
+      // One the guest refuses.
+      say(cameIn(id + 1, 2222, 'x\u202ey'));
+      send(other(4, id + 1, 0x44));
+      assert.equal(logEntries().at(-1).text, 'x\ufffdy on port 2222, the guest\'s port 22: nothing listens on the port');
+      // What the page didn't ask for: another port, an id of its own streams or the guest's, one twice.
+      const n = delivered.length;
+      for (const [stream, port] of [[id + 2, 23], [0xc0000001, 2222], [5, 2222], [id, 2222]]) {
+        say(cameIn(stream, port, 'x'));
+        assert.deepEqual([...socket.sent.at(-1)], [...other(4, stream, 0x48)]);
+      }
+      assert.equal(delivered.length, n);
+    }, { publish: parseForwards('2222:22,80:8000'), onStatus: (s) => statuses.push(s) });
+  },
+
+  async 'a port somebody else has: said once, asked for again; a server that publishes none'() {
+    const sent = [];
+    const count = () => logEntries().filter((e) => e.source === 'ports').length;
+    const ports = new WispPorts(parseForwards('2222:22'), { deliver: () => {}, send: (p) => sent.push([...new Uint8Array(p)]), retryMs: 5 });
+    for (const p of [info(PUBLISH), go()]) assert.equal(ports.in(p.buffer), false);
+    const n = count();
+    for (let i = 1; i <= 3; i++) {
+      assert.equal(ports.in(listening(2222, 0xe0).buffer), true);
+      while (sent.length <= i) await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(count(), n + 1);
+    assert.match(ports.state().text, /^another page or client of the Wisp server has its port 2222/);
+    ports.in(listening(2222, 0, 'here').buffer);
+    assert.equal(ports.state().ok, true);
+    // Gone with the connection: nothing is asked any more.
+    ports.in(listening(2222, 0xe1).buffer);
+    ports.stop();
+    const asked = sent.length;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sent.length, asked);
+    // No --publish (or another Wisp server): said, and nothing sent that it doesn't know.
+    const none = new WispPorts(parseForwards('2222:22'), { deliver: () => {}, send: () => assert.fail('sent') });
+    for (const p of [info(1), go()]) none.in(p.buffer);
+    assert.match(none.state().text, /lets nothing in: start it with --publish/);
   },
 });
 

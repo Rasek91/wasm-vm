@@ -1,8 +1,8 @@
 // The settings, as the page's own URL options (main.js's list): the console's "Settings" panel
 // (the image, RAM, vCPUs, engine, JIT, display, GPU, keyboard layout, desktop, network and shared
 // directory, as a form that builds ?image=, ?ram=, ?smp=, ?mem=, ?jit=, #display=, &gpu=, &kbd=,
-// &desktop=, #net=, #wisp=, #share= and goes to that URL), and the start page's (landing.js:
-// all of them, and ?check=, ?background=, ?prefetch=, ?catchup=, ?fresh=, ?resume=, #reset too).
+// &desktop=, #net=, #wisp=, &publish=, #share= and goes to that URL), and the start
+// page's (landing.js: all of them, and ?check=, ?background=, ?prefetch=, ?catchup=, ?fresh=, ?resume=, #reset too).
 // An image with a display of its own (vm.json's "display": the desktop demo) gets it by default,
 // written into the URL; its "Off" is #display=0. The URL stays the configuration: it can
 // be bookmarked or shared, and options in it win.
@@ -21,6 +21,7 @@
 
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
+import { parseForwards, portsTable } from './forward.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
@@ -43,9 +44,11 @@ export const PHONE_RAM = 1024;
 export const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['vm', 'image', 'ram', 'smp'];
-const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share'];
+const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share', 'publish'];
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
+// The networks through which others can reach the guest (#publish=, forward.js).
+export const PORTS_NETS = ['wisp'];
 // One-shot search options: not carried into another configuration.
 const ONE_SHOT = ['resume', 'restore', 'import', 'replay'];
 // Search options set only when the settings have them (the console's panel has the first two, the
@@ -106,6 +109,7 @@ export function settingsOf(url) {
     hostname: hash.get('hostname') ?? '',
     exitnode: hash.get('exitnode') ?? '',
     authkey: hash.get('authkey') ?? '',
+    publish: hash.get('publish') ?? '',
     // (Without #share= the page shares OPFS's share, another site's image its own: main.js; #share=off
     // is none.)
     share: share === 'off' ? 'none' : share === 'own' ? 'own' : share?.startsWith('pick') ? 'pick' : 'opfs',
@@ -138,6 +142,13 @@ export function problem(s) {
     if (/[\s#&]/.test(s.authkey)) return 'the auth key must be a Tailscale auth key (tskey-...)';
     if (s.hostname && !/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(s.hostname)) return 'the host name: letters, digits and -, up to 63';
     if (/\s/.test(s.exitnode)) return 'the exit node: a name, a Tailscale IP or auto';
+  }
+  if (PORTS_NETS.includes(s.net)) {
+    try {
+      parseForwards(s.publish);
+    } catch (e) {
+      return e.message;
+    }
   }
   if (s.share === 'opfs' && /[#&]/.test(s.shareDir)) return 'the folder name has # or &';
   if (s.share === 'opfs' && shareProblem(s.shareDir)) return shareProblem(s.shareDir);
@@ -187,6 +198,7 @@ export function settingsUrl(s, from = location) {
     if (s.hostname) hash.set('hostname', s.hostname);
     if (s.exitnode) hash.set('exitnode', s.exitnode);
   }
+  if (PORTS_NETS.includes(s.net) && s.publish) hash.set('publish', s.publish);
   if (s.share === 'none') hash.set('share', 'off');
   else if (s.share === 'opfs' && s.shareDir) hash.set('share', `opfs:${s.shareDir}`);
   else if (s.share === 'pick' || s.share === 'own') hash.set('share', s.share);
@@ -237,19 +249,21 @@ export function applyRemembered(vm = null) {
 }
 
 // What the visitor's settings have used, which a link may use without a question (trust.js): the
-// servers, and the shared folder of `image`, or of the VM `vm` (its record), as #share= has it.
+// servers, and the shared folder of `image`, or of the VM `vm` (its record), as #share= has it, and its ports
+// into the guest as #publish= does.
 export function usedBefore(image, vm = null) {
   const stored = load();
-  const { share, shareDir } = (vm ? settingsOfVm(vm) : stored.images?.[imageKey(image)]) ?? {};
-  return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share };
+  const { net, share, shareDir, publish } = (vm ? settingsOfVm(vm) : stored.images?.[imageKey(image)]) ?? {};
+  return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share,
+    publish: PORTS_NETS.includes(net) ? publish ?? '' : '' };
 }
 
 // Remembers settings `s` for the image, or for the VM `s.vm`.
 export async function remember(s) {
   const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
   const image = vm ? imageKey(vm.image.url) : s.image;
-  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir } = s;
-  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir };
+  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, publish } = s;
+  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, publish };
   // (The start page's too, kept when the console's panel doesn't set them; check mode and the
   // one-shot ones aren't remembered.)
   const old = (vm ? settingsOfVm(vm) : load().images?.[image]) ?? {};
@@ -319,6 +333,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   const note = dialog.querySelector('#settings-note');
   const cores = navigator.hardwareConcurrency || 1;
   const imageDefaults = new Map();
+  const showPorts = portsTable(dialog.querySelector('#settings-ports-table'));
   // The Wisp server's or the CORS proxy's URL, and Chrome's Local Network Access permissions as
   // known now (lna.js): the hints again when they change.
   const netUrl = (s) => (s.net === 'wisp' ? s.wisp : s.net === 'fetch' ? s.proxy : '') || '';
@@ -346,6 +361,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     hostname: $('hostname').value.trim(),
     exitnode: $('exitnode').value.trim(),
     authkey: $('authkey').value.trim(),
+    publish: $('publish').value,
     share: $('share').value,
     shareDir: $('share-dir').value.trim(),
   });
@@ -371,7 +387,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     $('kbd').disabled = !on;
     $('desktop').disabled = !on;
     dialog.querySelector('#settings-scale').hidden = s.display !== 'auto';
-    for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs']]) {
+    for (const [name, on] of [['wisp', s.net === 'wisp'], ['fetch', s.net === 'fetch'], ['tailscale', s.net === 'tailscale'], ['opfs', s.share === 'opfs'], ['ports', PORTS_NETS.includes(s.net)]]) {
       dialog.querySelector(`#settings-${name}`).hidden = !on;
     }
     const bad = problem(s);
@@ -443,6 +459,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     $('hostname').value = s.hostname;
     $('exitnode').value = s.exitnode;
     $('authkey').value = s.authkey || tailscaleKey(controlUrlOf(location));
+    showPorts(s.publish);
     $('share').value = s.share;
     $('share-dir').value = s.shareDir;
     ramChoices(s.image, s.ram, s.display);

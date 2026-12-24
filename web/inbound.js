@@ -37,7 +37,7 @@ const UP_WINDOW = 32;
 const UP_WAITING = 512 << 10;
 const MAX_DATA = 64 << 10;
 
-const CODES = { closed: 0x02, reset: 0x03, unreachable: 0x42, timeout: 0x43, refused: 0x44, blocked: 0x48, busy: 0x49 };
+export const CODES = { closed: 0x02, reset: 0x03, unreachable: 0x42, timeout: 0x43, refused: 0x44, blocked: 0x48, busy: 0x49 };
 export const REASONS = {
   closed: 'both sides are done',
   reset: 'the connection was reset',

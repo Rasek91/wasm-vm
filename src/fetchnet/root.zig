@@ -283,9 +283,9 @@ pub const Net = struct {
     pub fn input(n: *Net, bytes: []const u8) !void {
         const p = frame.decode(bytes) catch return;
         switch (p.payload) {
-            // SHUTDOWN, HOP_LIMIT, CREDIT and CONNECT_HOP_LIMIT only come with wasm-vm's
+            // SHUTDOWN, HOP_LIMIT, CREDIT, CONNECT_HOP_LIMIT and LISTEN only come with wasm-vm's
             // extensions, which this server doesn't offer.
-            .info, .@"continue", .shutdown, .hop_limit, .icmp_error, .credit, .connect_hop_limit => {},
+            .info, .@"continue", .shutdown, .hop_limit, .icmp_error, .credit, .connect_hop_limit, .listen, .listening, .accept => {},
             .connect => |c| try n.connect(p.stream_id, c),
             .data => |d| {
                 const s = n.streams.get(p.stream_id) orelse return;
