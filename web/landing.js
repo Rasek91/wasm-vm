@@ -23,7 +23,7 @@
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start() }.
-import { AUTHKEY_SESSION, IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
+import { IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, imageKey, keepSecrets, load, phone, problem, remember, settingsOf,
   settingsUrl, virglLikely } from './settings.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
@@ -31,6 +31,7 @@ import { defaultRam } from './device.js';
 import { LAYOUT_NAMES } from './keymap.js';
 import { DISKS, diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 import { opfsDirectory } from './opfs.js';
+import { tailscaleKey } from './tailnet.js';
 import { themeButton } from './ui.js';
 
 const CONSOLE = new URL('console.html', location.href);
@@ -230,7 +231,7 @@ async function show(s) {
   $('desktop').value = desktopChoice(s.desktop);
   setRadio('net', ['none', 'fetch', 'wisp', 'tailscale'].includes(s.net) ? s.net : 'none');
   for (const k of ['wisp', 'token', 'proxy', 'hostname', 'exitnode']) $(k).value = s[k];
-  $('authkey').value = s.authkey || sessionStorage.getItem(AUTHKEY_SESSION) || '';
+  $('authkey').value = s.authkey || tailscaleKey(''); // (the form has no &controlurl=)
   $('share').value = s.share;
   $('share-dir').value = s.shareDir;
   $('background').checked = s.background === 'run';
@@ -393,7 +394,7 @@ async function start(s = read()) {
   }
   if (s.reset && !confirm('Discard this image\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
   remember(s);
-  keepSecrets(s);
+  keepSecrets(s, settingsUrl(s, CONSOLE));
   const url = netUrl(s);
   if (url && knownState(url, lnaStates) === 'prompt') {
     byId('notes').prepend(Object.assign(document.createElement('li'), { className: 'warn',

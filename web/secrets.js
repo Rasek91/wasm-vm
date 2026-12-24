@@ -5,8 +5,8 @@
 // - a Wisp token: #wisp=<url>&token=<token>, or a ?token= in the #wisp= URL. It goes where the
 //   start page puts it (net.js WISP_SESSION: { url, token }, for that server only), and the #wisp=
 //   URL loses its ?token=;
-// - a Tailscale auth key: &authkey=<key>, where the start page puts it (settings.js
-//   AUTHKEY_SESSION), which tailnet.js reads.
+// - a Tailscale auth key: &authkey=<key>, where the start page puts it (tailnet.js
+//   AUTHKEY_SESSION: { key, controlURL }, for the link's &controlurl= only).
 // The address bar then has the URL without them (history.replaceState). If this tab can't keep
 // them (storage off), the URL keeps them, and the page reads them from it as before.
 // globalThis.vmTakeSecrets(hash, session): the fragment without the secrets (as it was otherwise),
@@ -26,6 +26,7 @@ globalThis.vmTakeSecrets = function takeSecrets(hash, session) {
   const wispPart = parts.find((p) => name(p) === 'wisp');
   const tokenPart = parts.find((p) => name(p) === 'token');
   const keyPart = parts.find((p) => name(p) === 'authkey');
+  const controlPart = parts.find((p) => name(p) === 'controlurl');
   // The #wisp= URL without a ?token= (net.js splitWispUrl does the same).
   let wisp = wispPart === undefined ? null : value(wispPart);
   let inUrl = null;
@@ -47,7 +48,9 @@ globalThis.vmTakeSecrets = function takeSecrets(hash, session) {
     if (wisp !== null && (tokenPart !== undefined || inUrl !== null)) {
       session.setItem('wasm-vm-wisp-token', JSON.stringify({ url: wisp, token: tokenPart !== undefined ? value(tokenPart) : inUrl }));
     }
-    if (keyPart !== undefined && value(keyPart)) session.setItem('wasm-vm-tailscale-authkey', value(keyPart));
+    if (keyPart !== undefined && value(keyPart)) {
+      session.setItem('wasm-vm-tailscale-authkey', JSON.stringify({ key: value(keyPart), controlURL: controlPart === undefined ? '' : value(controlPart) }));
+    }
   } catch {
     return null;
   }

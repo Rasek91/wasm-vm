@@ -7,8 +7,10 @@
 //   node test/node/net.mjs
 import assert from 'node:assert/strict';
 import { logEntries } from '../../web/log.js';
+import { AUTHKEY_SESSION, controlUrlOf, keepTailscaleKey, tailscaleKey } from '../../web/tailnet.js';
 import { diagnoseWisp, keepWispToken, netOptions, NetHost, shownUrl, splitWispUrl, WISP_SESSION, WispSocket, wispToken } from '../../web/net.js';
 import '../../web/secrets.js';
+import { keepSecrets, settingsOf, settingsUrl } from '../../web/settings.js';
 
 // A Storage for sessionStorage and localStorage.
 class MemoryStorage {
@@ -288,7 +290,9 @@ Object.assign(tests, {
     assert.equal(take('#display=1&token=x', session), 'display=1');
     // And a Tailscale auth key (where tailnet.js reads it).
     assert.equal(take('#net=tailscale&authkey=tskey-auth-k0123-abcdef&hostname=n', session), 'net=tailscale&hostname=n');
-    assert.equal(session.getItem('wasm-vm-tailscale-authkey'), 'tskey-auth-k0123-abcdef');
+    assert.deepEqual(JSON.parse(session.getItem(AUTHKEY_SESSION)), { key: 'tskey-auth-k0123-abcdef', controlURL: '' });
+    assert.equal(take('#net=tailscale&controlurl=https%3A%2F%2Fhs.example&authkey=hskey', session), 'net=tailscale&controlurl=https%3A%2F%2Fhs.example');
+    assert.deepEqual(JSON.parse(session.getItem(AUTHKEY_SESSION)), { key: 'hskey', controlURL: 'https://hs.example' });
     // A tab that can't keep them: the URL keeps them.
     const full = { getItem: () => null, setItem: () => {
       throw new Error('QuotaExceededError');
@@ -315,6 +319,44 @@ Object.assign(tests, {
     } finally {
       globalThis.sessionStorage = real.s;
       globalThis.localStorage = real.l;
+    }
+  },
+});
+
+Object.assign(tests, {
+  'the Tailscale auth key: for its coordination server only, as the console, Settings and an old link keep it'() {
+    const session = new MemoryStorage();
+    const real = globalThis.sessionStorage;
+    try {
+      globalThis.sessionStorage = session;
+      const key = (hash) => netOptions(hash).authKey;
+      assert.equal(key('#net=tailscale'), '');
+      keepTailscaleKey('', 'tskey-auth-mine');
+      assert.equal(key('#net=tailscale'), 'tskey-auth-mine');
+      // A link to another server, in the same tab.
+      assert.equal(key('#net=tailscale&controlurl=https://evil.example'), '');
+      keepTailscaleKey('https://hs.example', 'hskey');
+      assert.equal(key('#net=tailscale&controlurl=https://hs.example'), 'hskey');
+      assert.equal(key('#net=tailscale&controlurl=https://hs.example.evil.example'), '');
+      assert.equal(key('#net=tailscale'), '');
+      // A key alone, as pages before kept it: for Tailscale's own server.
+      session.setItem(AUTHKEY_SESSION, 'tskey-auth-old');
+      assert.equal(key('#net=tailscale'), 'tskey-auth-old');
+      assert.equal(key('#net=tailscale&controlurl=https://evil.example'), '');
+      session.setItem(AUTHKEY_SESSION, '12345');
+      assert.equal(key('#net=tailscale'), '12345');
+      // The settings start a URL: the key is for that URL's server.
+      const evil = 'https://page.example/console.html#net=tailscale&controlurl=https://evil.example';
+      keepSecrets({ net: 'tailscale', authkey: 'typed' }, settingsUrl({ ...settingsOf(new URL(evil)) }, new URL(evil)));
+      assert.equal(tailscaleKey('https://evil.example'), 'typed');
+      assert.equal(tailscaleKey(''), '');
+      keepSecrets({ net: 'tailscale', authkey: 'typed' }, 'https://page.example/console.html#net=tailscale');
+      assert.equal(tailscaleKey(controlUrlOf(new URL('https://page.example/console.html#net=tailscale'))), 'typed');
+      // No key, or another network: forgotten.
+      keepSecrets({ net: 'none', authkey: 'typed' }, 'https://page.example/console.html');
+      assert.equal(session.getItem(AUTHKEY_SESSION), null);
+    } finally {
+      globalThis.sessionStorage = real;
     }
   },
 });

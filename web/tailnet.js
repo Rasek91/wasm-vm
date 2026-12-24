@@ -12,9 +12,10 @@
 // - The auth key (a Tailscale auth key, made in the tailnet's admin console, best reusable and
 //   ephemeral) is never in a URL: the start page and Settings keep it in this tab's
 //   sessionStorage (an old link's &authkey= is moved there at once, secrets.js; read
-//   from the fragment only if the tab couldn't keep it). It goes only to Tailscale's control
-//   server, inside its encrypted control protocol (no URL, no log). Without it, the page shows a
-//   link to Tailscale's login page instead, and the node joins as whoever logs in there.
+//   from the fragment only if the tab couldn't keep it), with the coordination server it is for: a
+//   link with another &controlurl= doesn't get it. It goes only to that server, inside its
+//   encrypted control protocol (no URL, no log). Without it, the page shows a link to Tailscale's
+//   login page instead, and the node joins as whoever logs in there.
 // - exitnode: the exit node for the internet: a node's name or Tailscale IP, or `auto` (the first
 //   online one). Opt-in: without it the guest reaches the tailnet only. The page has a picker too.
 //   The node must offer itself (`tailscale set --advertise-exit-node`) and the admin must have
@@ -38,19 +39,51 @@ const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 // How long packets for the engine collect before they go out together.
 const FLUSH_MS = 0;
 
+// Where the start page, Settings and secrets.js keep the auth key for the console (this tab only):
+// { key, controlURL }, controlURL as in &controlurl= ('' is Tailscale's own). (A page from before
+// that kept the key alone: it is for Tailscale's.)
+export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
+
+// The auth key kept for the coordination server at `controlURL`; '' for none.
+export function tailscaleKey(controlURL, session = globalThis.sessionStorage) {
+  let text;
+  try {
+    text = session.getItem(AUTHKEY_SESSION);
+  } catch {
+    return '';
+  }
+  if (!text) return '';
+  let kept = null;
+  try {
+    kept = JSON.parse(text);
+  } catch {}
+  if (kept === null || typeof kept !== 'object') kept = { key: text, controlURL: '' };
+  return kept.controlURL === controlURL ? kept.key ?? '' : '';
+}
+
+// Keeps `key` for the coordination server at `controlURL` in this tab (no key: forgets the one
+// it has).
+export function keepTailscaleKey(controlURL, key, session = globalThis.sessionStorage) {
+  if (key) session.setItem(AUTHKEY_SESSION, JSON.stringify({ key, controlURL }));
+  else session.removeItem(AUTHKEY_SESSION);
+}
+
+// The coordination server in a URL (a Location or URL): its &controlurl=, '' for Tailscale's.
+export const controlUrlOf = (url) => new URLSearchParams(url.hash.slice(1)).get('controlurl') ?? '';
+
 // The Tailscale network's options from the URL fragment's parameters, or null without
 // #net=tailscale.
 export function tailnetOptions(params) {
   if (params.get('net') !== 'tailscale') return null;
   if (params.has('wisp')) throw new Error('#net=tailscale and #wisp= exclude each other: pick one');
-  // (Or the key the Settings panel kept in this tab, settings.js: not in the URL nor stored.)
-  const authKey = params.get('authkey') ?? globalThis.sessionStorage?.getItem('wasm-vm-tailscale-authkey') ?? '';
+  const controlURL = params.get('controlurl') ?? '';
+  // (Or the key kept in this tab for this server: not in the URL nor stored.)
+  const authKey = params.get('authkey') ?? tailscaleKey(controlURL);
   if (/[\s#&]/.test(authKey)) throw new Error('#authkey= must be a Tailscale auth key (tskey-...)');
   const hostname = params.get('hostname') ?? 'wasm-vm';
   if (!/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(hostname)) {
     throw new Error(`#hostname= must be a host name (letters, digits and '-', up to 63), not ${hostname}`);
   }
-  const controlURL = params.get('controlurl') ?? '';
   if (controlURL && !/^https:\/\/[^/\s]+/.test(controlURL)) throw new Error(`#controlurl= must be an https:// URL, not ${controlURL}`);
   const exitNode = params.get('exitnode') ?? '';
   if (/\s/.test(exitNode)) throw new Error(`#exitnode= must be a node's name or Tailscale IP, or auto, not ${exitNode}`);

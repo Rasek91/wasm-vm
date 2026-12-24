@@ -189,7 +189,8 @@ the URL without one-shot options and secrets). The page's URL with any option (`
 working; the console's brand and its Settings' "Start page" go back to the start page with the
 console's settings. No secret is ever in a URL: a Wisp token stays in the browser's storage (the
 tab's sessionStorage, and with the remembered settings), for its server only, and goes to the
-server only in the WebSocket's handshake; a Tailscale auth key stays in the tab (sessionStorage).
+server only in the WebSocket's handshake; a Tailscale auth key stays in the tab (sessionStorage),
+for its coordination server only.
 An old link's `&token=` or `&authkey=` still works: the console moves it into the tab's storage
 and out of the address bar at once.
 
@@ -376,7 +377,8 @@ host name and exit node): a visit without any of these options (the page's plain
 `?image=`) starts with them, and "Reset to defaults" forgets them. The Wisp token isn't put into
 the URL: the console takes it from the tab or the remembered settings, for the same server's URL.
 A Tailscale auth key typed there is neither stored nor put into the URL: it stays in that tab only
-(sessionStorage), for its reloads. Without a network the status line says `no network`. The
+(sessionStorage), for its reloads and for the coordination server in the URL then (`&controlurl=`,
+else Tailscale's): a link to another one doesn't get it. Without a network the status line says `no network`. The
 number of CPUs defaults to the device's cores up to 4 (2 on a phone), one per worker; `?smp=1`
 runs one.
 

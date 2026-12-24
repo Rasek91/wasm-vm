@@ -15,17 +15,17 @@
 // Secrets are never in the URL. The Wisp token goes to the console in this tab's sessionStorage
 // (net.js keepWispToken, for that server's URL), and is remembered with the settings; the console
 // takes the tab's, else the remembered one, for the same server (net.js wispToken). A Tailscale
-// auth key is never put into localStorage: it stays in this tab's sessionStorage, which
-// tailnet.js reads.
+// auth key is never put into localStorage: it stays in this tab's sessionStorage, for its
+// coordination server only (tailnet.js tailscaleKey).
 
 import { defaultRam } from './device.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
+import { controlUrlOf, keepTailscaleKey, tailscaleKey } from './tailnet.js';
 
 const STORE = 'wasm-vm-settings';
-export const AUTHKEY_SESSION = 'wasm-vm-tailscale-authkey';
 // The site's images (build/site.sh): the default is image/.
 export const IMAGES = [
   { value: '', label: 'Demo: Alpine Linux, console (small)' },
@@ -233,13 +233,12 @@ export function remember(s) {
   save(stored);
 }
 
-// The secrets of settings `s`, for the console they start (this tab's sessionStorage, as net.js
-// and tailnet.js read them): the Wisp token for its server, the Tailscale auth key.
-export function keepSecrets(s) {
+// The secrets of settings `s`, for the console they start at `url` (this tab's sessionStorage, as
+// net.js and tailnet.js read them): the Wisp token and the Tailscale auth key, each for its server.
+export function keepSecrets(s, url) {
   try {
     if (s.net === 'wisp') keepWispToken(s.wisp, s.token);
-    if (s.net === 'tailscale' && s.authkey) sessionStorage.setItem(AUTHKEY_SESSION, s.authkey);
-    else sessionStorage.removeItem(AUTHKEY_SESSION);
+    keepTailscaleKey(controlUrlOf(new URL(url)), s.net === 'tailscale' ? s.authkey : '');
   } catch {
     // (storage off: the console goes without them)
   }
@@ -334,7 +333,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     out.value = bad ? '' : settingsUrl(s);
     const hints = [];
     if (phone() && Number(s.ram) > PHONE_RAM) hints.push(`more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`);
-    if (s.net === 'tailscale' && s.authkey) hints.push('the auth key stays in this tab only: it isn\'t in the URL above nor stored');
+    if (s.net === 'tailscale' && s.authkey) hints.push(`the auth key stays in this tab only, for ${controlUrlOf(location) || 'Tailscale\'s own server'}: it isn't in the URL above nor stored`);
     const url = netUrl(s);
     const lna = url && lnaHint(s.net === 'wisp' ? 'the Wisp server' : 'the CORS proxy', url, knownState(url, lnaStates), { button: 'Apply' });
     if (lna) hints.push(lna.text.replace(/^(The|This|An) /, (w) => w.toLowerCase()));
@@ -395,7 +394,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     $('proxy').value = s.proxy;
     $('hostname').value = s.hostname;
     $('exitnode').value = s.exitnode;
-    $('authkey').value = s.authkey || sessionStorage.getItem(AUTHKEY_SESSION) || '';
+    $('authkey').value = s.authkey || tailscaleKey(controlUrlOf(location));
     $('share').value = s.share;
     $('share-dir').value = s.shareDir;
     ramChoices(s.image, s.ram, s.display);
@@ -455,7 +454,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const s = read();
     if (problem(s)) return;
     remember(s);
-    keepSecrets(s);
+    keepSecrets(s, settingsUrl(s));
     // (A server on this device or the local network: Chrome's prompt for it now, lna.js.)
     const url = netUrl(s);
     if (url && knownState(url, lnaStates) === 'prompt') {
