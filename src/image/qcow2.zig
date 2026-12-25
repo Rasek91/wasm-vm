@@ -19,7 +19,7 @@ const zstd = std.compress.zstd;
 const Backing = @import("backing.zig").Backing;
 const Source = @import("source.zig").Source;
 const Tables = @import("source.zig").Tables;
-const deflate = @import("inflate.zig");
+const deflate = @import("deflate");
 
 pub const magic = "QFI\xfb";
 

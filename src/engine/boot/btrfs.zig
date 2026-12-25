@@ -20,6 +20,7 @@
 //! 128 KiB of a compressed extent. A malformed filesystem fails with `error.Corrupt`.
 
 const std = @import("std");
+const deflate = @import("deflate");
 const disk = @import("disk.zig");
 const lzo = @import("lzo.zig");
 const Part = disk.Part;
@@ -695,14 +696,17 @@ fn checksumOk(csum: Csum, block: []const u8) bool {
 
 // Static: the decompressors' tables are too large for the engine's stack.
 var flate: std.compress.flate.Decompress = undefined;
+var flate_in: [4096]u8 = undefined;
 var zstd: std.compress.zstd.Decompress = undefined;
 
 /// A zlib stream (one per extent).
 fn inflate(stored: []const u8, out: []u8) Error!usize {
-    var in: std.Io.Reader = .fixed(stored);
+    var extent: std.Io.Reader = .fixed(stored);
+    var in: deflate.Input = .init(&extent, &flate_in);
     var w: std.Io.Writer = .fixed(out);
-    flate = .init(&in, .zlib, &.{});
-    return flate.reader.streamRemaining(&w) catch error.Corrupt;
+    flate = .init(&in.reader, .zlib, &.{});
+    const n = flate.reader.streamRemaining(&w) catch return error.Corrupt;
+    return if (in.cutOff()) error.Corrupt else n;
 }
 
 /// A zstd frame (the extent's sectors are zeros after it). The output holds it whole, so any
@@ -747,6 +751,24 @@ fn unlzo(stored: []const u8, out: []u8, sectorsize: u32) Error!usize {
 test nameHash {
     // From a real filesystem's root tree: (ROOT_TREE_DIR DIR_ITEM 2378154706) "default".
     try std.testing.expectEqual(2378154706, nameHash("default"));
+}
+
+test "a compressed extent that is cut off anywhere" {
+    const text = deflate.sample.text ** 20;
+    var zlib_buffer: [2 * text.len]u8 = undefined;
+    var stored: std.Io.Writer = .fixed(&zlib_buffer);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var c: std.compress.flate.Compress = try .init(&stored, &window, .zlib, .default);
+    try c.writer.writeAll(text);
+    try c.finish();
+    const zlib = stored.buffered();
+    const out = try std.testing.allocator.alloc(u8, 2 * max_compressed);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(text, out[0..try inflate(zlib, out)]);
+    for (0..zlib.len) |n| try std.testing.expectError(error.Corrupt, inflate(zlib[0..n], out));
+    const zst = &deflate.sample.zstd;
+    try std.testing.expectEqualStrings(deflate.sample.text, out[0..try unzstd(zst, out)]);
+    for (0..zst.len) |n| try std.testing.expectError(error.Corrupt, unzstd(zst[0..n], out));
 }
 
 test {

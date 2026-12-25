@@ -14,6 +14,7 @@
 //! the kernel file to the top of RAM (`stageOffset`), from where it is unpacked.
 
 const std = @import("std");
+const deflate = @import("deflate");
 
 /// "ARM\x64", little-endian, at offset 0x38 of the Image.
 pub const magic = 0x644d_5241;
@@ -96,16 +97,20 @@ pub fn unpack(file: []const u8, dest: []u8) Error!usize {
 
 // Static: the decompressor's tables are too large for the engine's stack.
 var decompress: std.compress.flate.Decompress = undefined;
+var in_buffer: [4096]u8 = undefined;
 
 fn gunzip(data: []const u8, dest: []u8) Error!usize {
-    var in: std.Io.Reader = .fixed(data);
+    var file: std.Io.Reader = .fixed(data);
+    // (`data` is in the guest's RAM, so nothing is written after it.)
+    var in: deflate.Input = .init(&file, &in_buffer);
     var out: std.Io.Writer = .fixed(dest);
     // No buffer: it writes straight to `out`, whose contents are the history window.
-    decompress = .init(&in, .gzip, &.{});
-    return decompress.reader.streamRemaining(&out) catch |err| switch (err) {
-        error.WriteFailed => error.TooLarge,
-        error.ReadFailed => error.BadCompression,
+    decompress = .init(&in.reader, .gzip, &.{});
+    const n = decompress.reader.streamRemaining(&out) catch |err| switch (err) {
+        error.WriteFailed => return error.TooLarge,
+        error.ReadFailed => return error.BadCompression,
     };
+    return if (in.cutOff()) error.BadCompression else n;
 }
 
 var zstd: std.compress.zstd.Decompress = undefined;
@@ -302,4 +307,17 @@ test load {
     @memcpy(ram[at..][0..big.len], big);
     try std.testing.expectError(error.TooLarge, load(ram, at, big.len, true));
     try std.testing.expectEqual(null, stageOffset(ram.len, 7 << 20));
+}
+
+test "a compressed kernel that is cut off anywhere" {
+    const gpa = std.testing.allocator;
+    const text = deflate.sample.text ** 20;
+    const gz = try gzip(gpa, text);
+    defer gpa.free(gz);
+    var dest: [2 * text.len]u8 = undefined;
+    try std.testing.expectEqualStrings(text, dest[0..try unpack(gz, &dest)]);
+    for (4..gz.len) |n| try std.testing.expectError(error.BadCompression, unpack(gz[0..n], &dest));
+    const zst = &deflate.sample.zstd;
+    try std.testing.expectEqualStrings(deflate.sample.text, dest[0..try unpack(zst, &dest)]);
+    for (4..zst.len) |n| try std.testing.expectError(error.BadCompression, unpack(zst[0..n], &dest));
 }

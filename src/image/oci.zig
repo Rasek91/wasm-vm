@@ -13,6 +13,7 @@ const std = @import("std");
 const Io = std.Io;
 const flate = std.compress.flate;
 const zstd = std.compress.zstd;
+const deflate = @import("deflate");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const tree_mod = @import("tree.zig");
 const tar = @import("tar.zig");
@@ -517,19 +518,25 @@ pub fn windowLen(compression: Compression) usize {
 
 /// Decompresses a layer from `in` to `out` (at most `limit` bytes, else error.LayerTooLarge),
 /// hashing what comes out; returns its size. Several gzip members one after the other are one
-/// stream.
+/// stream; one that is cut off is error.EndOfStream. `in` may have been read past the last member.
 pub fn decompress(in: *Io.Reader, compression: Compression, window: []u8, out: *Io.Writer, diff_hash: *Sha256, limit: u64) !u64 {
     var size: u64 = 0;
     switch (compression) {
         .none => unreachable,
-        .gzip => while (true) {
-            var d: flate.Decompress = .init(in, .gzip, window);
-            size += try copy(&d.reader, out, diff_hash, &d.err, limit - size);
-            const more = in.peek(2) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => return err,
-            };
-            if (!std.mem.eql(u8, more, "\x1f\x8b")) break;
+        .gzip => {
+            var in_buffer: [4096]u8 = undefined;
+            var padded: deflate.Input = .init(in, &in_buffer);
+            while (true) {
+                var d: flate.Decompress = .init(&padded.reader, .gzip, window);
+                const got = copy(&d.reader, out, diff_hash, &d.err, limit - size) catch |err| switch (err) {
+                    error.LayerTooLarge, error.WriteFailed => return err,
+                    else => return if (padded.ended()) error.EndOfStream else err,
+                };
+                if (padded.cutOff()) return error.EndOfStream;
+                size += got;
+                // (The zeros after the end are no member.)
+                if (!std.mem.eql(u8, try padded.reader.peek(2), "\x1f\x8b")) break;
+            }
         },
         .zstd => {
             var d: zstd.Decompress = .init(in, window, .{});
@@ -1314,7 +1321,9 @@ test unpackLayer {
     var file: Io.Writer.Allocating = try .initCapacity(arena, 4096);
     try file.writer.writeAll("prefix..");
     const window = try arena.alloc(u8, flate.max_window_len);
+    var first_member: usize = 0;
     for ([_][]const u8{ tar_bytes[0..1000], tar_bytes[1000..] }) |part| {
+        first_member = file.written().len - 8;
         var compress: flate.Compress = try .init(&file.writer, window, .gzip, .default);
         try compress.writer.writeAll(part);
         try compress.finish();
@@ -1367,4 +1376,57 @@ test unpackLayer {
     try testing.expectError(error.DiffIdMismatch, unpackLayer(arena, io, g_layer, cache, 1 << 20));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "cache/layers/sha256/27fee734bb67b748e2fcbe552e5062f518a7ea9783122b0848b7d92145822446", .{}));
     try testing.expectError(error.DiffIdMismatch, unpackLayer(arena, io, .{ .blob = t_layer.blob, .digest = null, .diff_id = z_layer.diff_id, .media_type = "" }, cache, 1 << 20));
+
+    // Cut off, with a digest that says so: in a member, and between the two.
+    g_layer.diff_id = t_layer.diff_id;
+    for ([_]usize{ gz.len - 1, gz.len - 9, gz.len - 20, first_member, 40 }) |n| {
+        g_layer.blob.size = n;
+        g_layer.digest = try arena.dupe(u8, &digestOf(gz[0..n]));
+        try testing.expectError(if (n == first_member) error.DiffIdMismatch else error.EndOfStream, unpackLayer(arena, io, g_layer, cache, 1 << 20));
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, try std.fmt.allocPrint(arena, "cache/layers/sha256/{s}", .{g_layer.diff_id[7..]}), .{}));
+}
+
+test "a compressed layer that is cut off anywhere, read in pieces" {
+    const gpa = testing.allocator;
+    const text = deflate.sample.text ** 20;
+    const window = try gpa.alloc(u8, windowLen(.zstd));
+    defer gpa.free(window);
+    // Two gzip members.
+    var gz: Io.Writer.Allocating = try .initCapacity(gpa, 4096);
+    defer gz.deinit();
+    const first = 5000;
+    var first_end: usize = 0;
+    for ([_][]const u8{ text[0..first], text[first..] }) |part| {
+        first_end = gz.written().len;
+        var compress: flate.Compress = try .init(&gz.writer, window[0..flate.max_window_len], .gzip, .default);
+        try compress.writer.writeAll(part);
+        try compress.finish();
+    }
+    var out_buffer: [2 * text.len]u8 = undefined;
+    for ([_]struct { Compression, []const u8, []const u8 }{
+        .{ .gzip, gz.written(), text },
+        .{ .zstd, &deflate.sample.zstd, deflate.sample.text },
+    }) |case| {
+        const compression, const stored, const want = case;
+        for ([_]usize{ 1, 7, 64 << 10 }) |piece| {
+            // (Less than its magic doesn't get here as zstd: `sniff`.)
+            for (if (compression == .zstd) 4 else 0..stored.len + 1) |n| {
+                var in_buffer: [256]u8 = undefined;
+                var in: testing.Reader = .init(&in_buffer, &.{.{ .buffer = stored[0..n] }});
+                in.artificial_limit = .limited(piece);
+                var out: Io.Writer = .fixed(&out_buffer);
+                var hash = Sha256.init(.{});
+                const got = decompress(&in.interface, compression, window, &out, &hash, 1 << 20);
+                // (After the first member, or with a byte of the second one, there is no telling:
+                // what came out has another digest than the layer.)
+                const whole = if (n == stored.len) want else if (compression == .gzip and (n == first_end or n == first_end + 1)) text[0..first] else {
+                    try testing.expectError(error.EndOfStream, got);
+                    continue;
+                };
+                try testing.expectEqual(whole.len, try got);
+                try testing.expectEqualStrings(whole, out.buffered());
+            }
+        }
+    }
 }
