@@ -182,7 +182,7 @@ fn jump(target: u64) u32 {
     asm volatile ("blr %[t]"
         :
         : [t] "r" (target),
-        : .{ .memory = true, .x30 = true });
+        : .{ .memory = true, .lr = true });
     return before;
 }
 
