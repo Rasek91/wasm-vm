@@ -1743,7 +1743,8 @@ async function main() {
   });
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
-  const snapshots = { busy: false, paused: null, done: null };
+  // `stopped`: the machine stopped before that.
+  const snapshots = { busy: false, paused: null, done: null, stopped: () => {} };
   let clockMs = 0; // resuming: how long ago the snapshot was taken (the guest's clock catches up, unless ?catchup=0)
   const takeSnapshot = async (extra = {}) => {
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
@@ -1752,15 +1753,17 @@ async function main() {
     if (full.open) throw new Error('the browser\'s storage is full');
     snapshots.busy = true;
     const t0 = performance.now();
+    const stopped = new Promise((_, reject) => (snapshots.stopped = () => reject(new Error('the machine stopped meanwhile'))));
+    stopped.catch(() => {});
     try {
-      await new Promise((resolve) => {
+      await Promise.race([stopped, new Promise((resolve) => {
         const paused = new Set();
         snapshots.paused = (cpu) => {
           paused.add(cpu);
           if (paused.size === nCpus) resolve();
         };
         for (const w of workers) w.postMessage({ type: 'pause' });
-      });
+      })]);
       const pauseMs = performance.now() - t0;
       // The vCPUs go on once the state is saved (its data copied aside), before it's all written.
       let pausedMs = null;
@@ -1775,10 +1778,10 @@ async function main() {
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...extra,
         devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
-        const done = await new Promise((resolve, reject) => {
+        const done = await Promise.race([stopped, new Promise((resolve, reject) => {
           snapshots.done = { resolve, reject, saved: release };
           workers[0].postMessage({ type: 'snapshot', meta });
-        });
+        })]);
         return { ...done, pauseMs, pausedMs, ms: performance.now() - t0 };
       } finally {
         release();
@@ -2091,6 +2094,7 @@ async function main() {
   let finishing = false;
   const settle = (result, then = finish, deadline = performance.now() + 1000) => {
     finishing = true;
+    snapshots.stopped();
     full.close();
     pauses.stopped();
     clearTimeout(ranTimer);
@@ -2334,6 +2338,7 @@ async function main() {
         // A replay that went wrong: how far its output was the same.
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
+        snapshots.stopped();
         full.close();
         clearTimeout(ranTimer);
         ranTimer = null;
@@ -2351,6 +2356,7 @@ async function main() {
     const boot = boots;
     worker.onmessage = (e) => boot === boots && onmessage(e);
     worker.onerror = (e) => {
+      snapshots.stopped();
       status(`worker ${cpu}: ${e.message}`, true);
       logEvent('boot', 'error', `worker ${cpu}: ${e.message}`);
       finish({ error: e.message });

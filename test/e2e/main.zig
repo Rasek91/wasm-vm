@@ -34,7 +34,8 @@
 //!   pause     "Pause": the vCPUs' instruction count stands still, also once the tab was hidden and shown
 //!             again, "Resume": it grows. Then a shell variable and "Suspend": the machine is off, the
 //!             page reloaded, with nothing in its URL about it, has the same shell, and the saved state
-//!             is gone once it ran on
+//!             is gone once it ran on. Force off while a snapshot is taken: that ends, and the
+//!             machine takes another after "Power on"
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
@@ -1248,7 +1249,6 @@ fn reboot(p: *Page, arena: std.mem.Allocator) !void {
 /// page.
 fn startAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u32) !void {
     const run = p.run;
-    const origin = p.origin;
     _ = try p.evaluate(arena, "document.querySelector('.xterm-helper-textarea')?.focus(), ''");
     try p.cdp.typeText(arena, p.session, try std.fmt.allocPrint(arena, "{s}\n", .{command}));
     if (std.mem.eql(u8, command, "poweroff")) {
@@ -1267,6 +1267,13 @@ fn startAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u3
         run.log("ok: powered off: {s}", .{try p.evaluate(arena, "document.getElementById('status').textContent")});
         _ = try p.evaluate(arena, "document.getElementById('power-on').click(), ''");
     }
+    try startedAgain(p, arena, command, boots);
+}
+
+/// The machine's start number `boots` at its shell prompt, in the same page, after `command`.
+fn startedAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u32) !void {
+    const run = p.run;
+    const origin = p.origin;
     const started = try std.fmt.allocPrint(arena, "window.vmBoots === {d} ? 'yes' : ''", .{boots});
     if (try p.waitEvaluate(arena, started, 120) == null) {
         run.log("FAIL: the machine didn't start again within 120 s after `{s}`", .{command});
@@ -1415,6 +1422,25 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: the saved state is gone, the machine ran on from it", .{});
+
+    // The machine stops while a snapshot is taken: that ends, finished or not, and the next one after
+    // Power on isn't refused for it.
+    const take = "window.vmSnapshot.take().then((m) => `taken ${m.id}`, (e) => e.message)";
+    const stopped = try p.evaluate(arena, "(() => { window.confirm = () => true; const t = " ++ take ++ "; window.vmPowerControls.forceOff(); " ++
+        "return Promise.race([t, new Promise((r) => setTimeout(() => r('it hangs'), 60000))]); })()");
+    const off = try p.soon(arena, "window.vmPower.state === 'off' ? 'off' : ''", 60);
+    if (off == null or std.mem.eql(u8, stopped, "it hangs")) {
+        run.log("FAIL: Force off while a snapshot is taken: {s}; the machine is {s}", .{ stopped, off orelse "still on" });
+        return error.CheckFailed;
+    }
+    _ = try p.evaluate(arena, "document.getElementById('power-on').click(), ''");
+    try startedAgain(p, arena, "Power on", 2);
+    const taken = try p.evaluate(arena, take);
+    if (!std.mem.startsWith(u8, taken, "taken ")) {
+        run.log("FAIL: a snapshot after Power on: {s}", .{taken});
+        return error.CheckFailed;
+    }
+    run.log("ok: Force off while a snapshot is taken: {s}; after Power on: {s}", .{ stopped, taken });
 }
 
 /// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.
