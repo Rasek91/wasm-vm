@@ -505,6 +505,8 @@ let runs = null;
 const poweredOn = (state) => ['starting', 'on', 'paused', 'suspending', 'stopping', 'rebooting'].includes(state);
 // Why the machine can't be suspended, null if it can (set by main).
 let noSuspend = () => 'the machine is still starting';
+// The buttons that ask the guest, with their titles (console.html).
+const asking = ['power-off', 'power-reboot'].map((id) => [document.getElementById(id), document.getElementById(id).title]);
 function setPower(state) {
   if (state === powerState) return;
   powerState = state;
@@ -527,8 +529,10 @@ function setPower(state) {
   suspend.disabled = !up || why !== null;
   suspend.title = `Suspend: saves the machine as it is and powers it off; its next start goes on from there${why ? `. Not here: ${why}` : ''}`;
   for (const id of ['power-pause', 'power-suspend', 'power-off', 'power-reboot', 'power-reset', 'power-force']) document.getElementById(id).hidden = !running;
-  document.getElementById('power-off').disabled = state !== 'on';
-  document.getElementById('power-reboot').disabled = state !== 'on';
+  for (const [button, title] of asking) {
+    button.disabled = state !== 'on';
+    button.title = `${title}${state === 'paused' ? '. Not while the machine is paused: Resume first' : ''}`;
+  }
   document.getElementById('power-reset').disabled = state === 'starting' && workers.length === 0;
   document.getElementById('power-force').disabled = state === 'starting' && workers.length === 0;
   window.vmPower = { state, at: Date.now() };

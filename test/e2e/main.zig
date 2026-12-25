@@ -32,11 +32,12 @@
 //!             as another engine build's; and as one's with another layout, which the page refuses,
 //!             offering "Restore the disk only": a boot with the disk as it was
 //!   pause     "Pause": the vCPUs' instruction count stands still, also once the tab was hidden and shown
-//!             again, "Resume": it grows. Then a shell variable and "Suspend": the machine is off, the
-//!             page reloaded, with nothing in its URL about it, has the same shell, and the saved state
-//!             is gone once it ran on. Force off while a snapshot is taken: that ends, and the
-//!             machine takes another after "Power on". Off, it takes one of the disk only, which gets a
-//!             name in the Snapshots panel; "Restore disk only" there brings a file back as it was
+//!             again ("Power off" and "Reboot" say why they can't), "Resume": it grows. Then a shell
+//!             variable and "Suspend": the machine is off, the page reloaded, with nothing in its URL
+//!             about it, has the same shell, and the saved state is gone once it ran on. Force off while
+//!             a snapshot is taken: that ends, and the machine takes another after "Power on". Off, it
+//!             takes one of the disk only, which gets a name in the Snapshots panel; "Restore disk only"
+//!             there brings a file back as it was
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
@@ -1381,7 +1382,9 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
     // The instruction count after a second, in which the last reports have come, and three more on.
     const counts =
         \\(async () => { const wait = (ms) => new Promise((r) => setTimeout(r, ms)); const count = () => window.vmLive.cpus.reduce((n, c) => n + (c.insns ?? 0), 0);
-        \\  await wait(1000); const n = count(); await wait(3000); return `${window.vmPower.state} ${count() === n ? 'stands still' : 'goes on'}`; })()
+        \\  await wait(1000); const n = count(); await wait(3000); const { state } = window.vmPower;
+        \\  const says = ['power-off', 'power-reboot'].map((id) => document.getElementById(id)).every((b) => [b.disabled, /Resume first/.test(b.title)].every((x) => x === (state === 'paused')));
+        \\  return `${state} ${count() === n ? 'stands still' : 'goes on'}${says ? '' : ', but Power off and Reboot do not say so'}`; })()
     ;
     const see = "Object.defineProperty(document, 'visibilityState', {{ configurable: true, get: () => '{s}' }}), document.dispatchEvent(new Event('visibilitychange')), ''";
     const Step = struct { what: []const u8, do: []const u8, state: []const u8 };
