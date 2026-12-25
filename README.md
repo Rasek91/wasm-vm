@@ -675,7 +675,8 @@ guest becomes a Wisp stream to its destination, and DNS requests to 10.0.2.3 go 
 (default 1.1.1.1:53) through the server. The page reconnects when the WebSocket closes (the guest's connections are reset);
 the status line and the console say how it's going.
 
-Connections into the guest: a port of the Wisp server's machine can lead to one of the guest's. The
+Connections into the guest: a port of the Wisp server's machine can lead to one of the guest's (one of
+the page's own node in a tailnet can too, below). The
 server allows the port (`--publish <ip:port>`, more than once for more), and the machine's
 settings say where it goes ("Ports into the guest" in Settings and on the start page, or
 `&publish=<port>:<guest port>,...` after `#wisp=`):
@@ -1160,7 +1161,17 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
   the page (`&dns=` changes that): MagicDNS names (`<machine>.<tailnet>.ts.net`), and the rest as
   the tailnet's DNS settings say, through the exit node's resolver when there is one. IPv6: the
   guest gets it (as with a Wisp server, above) if the exit node has it; `&ipv6=0` keeps it IPv4
-  only. No traceroute (ICMP errors), and nothing in the tailnet reaches the guest.
+  only. No traceroute (ICMP errors).
+- Connections into the guest: off, unless the machine's settings name ports ("Ports into the
+  guest", or `&publish=2222:22,8000:8000`): the tailnet's machines then reach the guest's port 22 at
+  the node's port 2222, by its name or address, IPv4 or IPv6 (`ssh -p 2222 root@wasm-vm`; the name
+  is on the status line, and changes when another node has it). Who may is up to the tailnet's access
+  rules (unless you changed them: every machine of every user of it), and nothing comes in from the
+  internet, with an exit node either. Every other port of the node refuses. The way there is
+  encrypted by Tailscale, but the guest's service sees all of them coming from 10.0.2.2, so it
+  should ask for a login of its own if not everybody in the tailnet may use it; the event log has
+  the address and name of the machine that connected. TCP only, at most 32 at once, and one on
+  which nobody sends a byte for the first minute is closed.
 - The tailnet's access rules apply to the node as to any (with a tagged key, its tag's).
 - `tailnet.wasm` (about 6.5 MB to download) loads only for `#net=tailscale`; `&tsverbose=1` puts
   Tailscale's own logs on the console. Tailscale's log upload is left out of it.
@@ -1679,9 +1690,9 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   WebSocketStream or WebSocket); `ports` are the TCP ports that take HTTP or TLS (default
   80,443,8080,8443); `proxy` a CORS proxy for the URLs of all hosts or of `proxyhosts` (e.g.
   `wasm-vm cors-proxy`, above)
-- `#net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&dns=<ip[:port]>&ipv6=0&tsverbose=1`:
+- `#net=tailscale&exitnode=<name|ip|auto>&hostname=<name>&controlurl=<url>&dns=<ip[:port]>&publish=<port>:<guest port>,...&ipv6=0&tsverbose=1`:
   the guest's network through the page's own node in your tailnet (above): its machines, and the
-  internet through the exit node; the auth key from the start page or Settings (the tab keeps it;
+  internet through the exit node, and ports of the node that lead into the guest; the auth key from the start page or Settings (the tab keeps it;
   an old link's `&authkey=` is taken out of the address bar at once), without one the page shows
   Tailscale's login link
 - `#share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p

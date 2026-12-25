@@ -3,7 +3,7 @@
 // inside the wasm on 127.0.0.1, ICMP echo answered in memory, 192.0.2.0/24 without a route): the
 // Wisp handshake and its extensions, TCP with both half-closes, HTTP, UDP, ping over IPv4 and IPv6,
 // refused and unreachable destinations, a protocol error, a new connection after a reset, the end of
-// the Go program; and TailNet's connection to the engine (it opens once vCPU 0 and the node are both
+// the Go program, connections into the guest (#publish=); and TailNet's connection to the engine (it opens once vCPU 0 and the node are both
 // ready, starts over on a new exit node, drops the packets of an earlier connection, ends with
 // tailnet.wasm and comes back with a relaunch), what the page says about each
 // state and failure (tailnetSummary, the event log), and the options.
@@ -133,7 +133,7 @@ test('the handshake: INFO with UDP, stream confirmation and wasm-vm\'s extension
   const [info, window] = engine.packets;
   assert.equal(info.type, 5);
   assert.deepEqual([...info.payload.subarray(0, 2)], [2, 0]);
-  assert.deepEqual(extensions(info.payload), [[1, []], [5, []], [0xe0, []], [0xe2, []], [0xe4, []], [0xe1, [3]]]);
+  assert.deepEqual(extensions(info.payload), [[1, []], [5, []], [0xe0, []], [0xe2, []], [0xe4, []], [0xe6, []], [0xe1, [3]]]);
   assert.equal(window.type, 3);
   assert.equal(window.id, 0);
   assert.equal(new DataView(window.payload.buffer, window.payload.byteOffset).getUint32(0, true), 128);
@@ -229,6 +229,34 @@ test('refused, unreachable and invalid destinations get the CLOSE reason the eng
   assert.equal(c.icmp, 3);
 });
 
+test('a port that leads into the guest: refused until it is asked for, then who connects, data and both ends', async () => {
+  const port = 2222;
+  const number = [port & 0xff, port >> 8];
+  // (With the loopback network the guest itself is the one who connects.)
+  engine.send(connect(100, TCP, '127.0.0.1', port));
+  assert.equal(await engine.closed(100), 0x44);
+  engine.send(packet(0xe5, 0, new Uint8Array(number)));
+  await until(() => engine.of(0, 0xe6).length === 1, 'the answer');
+  assert.deepEqual([...engine.of(0, 0xe6)[0].payload], [...number, 0, ...enc.encode(`127.0.0.1:${port}`)]);
+  engine.send(connect(101, TCP, '127.0.0.1', port));
+  await until(() => engine.packets.some((p) => p.type === 0xe7) && engine.of(101, 3).length === 1, 'the connection');
+  const accept = engine.packets.find((p) => p.type === 0xe7);
+  const id = 0x80000000;
+  assert.equal(accept.id, id);
+  assert.deepEqual([...accept.payload.subarray(0, 6)], [...number, 16, 0, 0, 0]);
+  assert.match(dec.decode(accept.payload.subarray(6)), /^127\.0\.0\.1:\d+$/);
+  // The guest takes it: its credit window, then data both ways, and the FINs.
+  engine.send(packet(3, id, new Uint8Array([0, 0, 0x10, 0])), data(id, 'banner'), data(101, 'hello'));
+  await until(() => engine.text(101) === 'banner' && engine.text(id) === 'hello', 'the data');
+  engine.send(shutdown(101));
+  await until(() => engine.of(id, 0xe0).length === 1, 'the end of what the other side sends');
+  engine.send(data(id, ' bye'), shutdown(id));
+  await until(() => engine.of(101, 0xe0).length === 1, 'the end of what the guest sends');
+  assert.equal(engine.text(101), 'banner bye');
+  assert.equal(await engine.closed(id), 0x02);
+  assert.equal(await engine.closed(101), 0x02);
+});
+
 test('a protocol error, a reset that cuts the streams, and a new connection', async () => {
   assert.match(backend.input([new Uint8Array([2, 1]).buffer]), /truncated/);
   engine.send(connect(12, TCP, '127.0.0.1', 7));
@@ -320,6 +348,53 @@ test('TailNet: the engine connects once vCPU 0 and the node are ready, again on 
   net.message({ type: 'error', message: 'tailnet.wasm: 404 Not Found' });
   assert.equal(reported.at(-1).state, 'closed');
   assert.equal(reported.at(-1).error, 'tailnet.wasm: 404 Not Found');
+});
+
+test('TailNet: the ports of #publish= are asked for on each connection, what comes in goes to the engine, the log says who', () => {
+  const { net, delivered, posted, reported } = tailNet();
+  net.options = { publish: [{ port: 2222, guest: 22 }] };
+  const before = logEntries().length;
+  const log = () => logEntries().slice(before).filter((e) => e.source === 'ports').map((e) => e.text);
+  net.open();
+  net.message({ type: 'status', status: { state: 'Running', self: 'vm', peers: 1, exitNode: '' } });
+  const say = (generation, ...packets) => net.message({ type: 'packets', packets, generation });
+  const sent = () => posted.filter((m) => m.type === 'input').flatMap((m) => m.packets).map((p) => [...new Uint8Array(p)]);
+  const info = packet(5, 0, new Uint8Array([2, 0, ...extension(1), ...extension(0xe6)]));
+  const window = packet(3, 0, new Uint8Array([128, 0, 0, 0]));
+  say(1, info, window);
+  assert.deepEqual(delivered.slice(1).map((m) => m.type), ['net-message', 'net-message']);
+  assert.deepEqual(sent(), [[0xe5, 0, 0, 0, 0, 0xae, 0x08]]);
+  // (What the worker says it handled has it too.)
+  assert.equal(net.sentBytes, 7);
+  const listening = (...rest) => packet(0xe6, 0, new Uint8Array([0xae, 0x08, ...rest]));
+  say(1, listening(0, ...enc.encode('100.64.0.5:2222')));
+  assert.equal(delivered.length, 3);
+  assert.deepEqual(log(), ['port 2222 of the page\'s node in the tailnet (100.64.0.5:2222) leads to the guest\'s port 22']);
+  assert.match(reported.at(-1).summary.text, /^joined the tailnet as vm, .*; port 2222 of the page's node/);
+  const id = 0x80000000;
+  const from = '100.64.0.9:50000 (laptop)';
+  const accept = (stream) => packet(0xe7, stream, new Uint8Array([0xae, 0x08, 16, 0, 0, 0, ...enc.encode(from)]));
+  say(1, accept(id));
+  assert.deepEqual(delivered.at(-1), { type: 'net-connect', id, port: 22, window: 16 });
+  net.send([packet(3, id, new Uint8Array([0, 0, 0x10, 0]))]);
+  assert.equal(sent().at(-1)[0], 3);
+  say(1, accept(id + 1));
+  net.send([packet(4, id + 1, new Uint8Array([0x44]))]);
+  assert.deepEqual(log().slice(1), [`${from} connected to port 2222, the guest's port 22`, `${from} on port 2222, the guest's port 22: nothing listens on the port`]);
+  // The connection starts over: what was asked for on the last one is asked for again.
+  net.restart('a test');
+  say(1, accept(id));
+  assert.equal(delivered.at(-1).type, 'net-open');
+  say(2, packet(5, 0, new Uint8Array([2, 0, ...extension(0xe6)])), packet(3, 0, new Uint8Array([128, 0, 0, 0])));
+  assert.equal(sent().filter((p) => p[0] === 0xe5).length, 2);
+  say(2, listening(0x48));
+  assert.equal(log().at(-1), 'the page\'s node in the tailnet doesn\'t take port 2222');
+  // Without the option nothing is asked for.
+  const other = tailNet();
+  other.net.open();
+  other.net.message({ type: 'status', status: { state: 'Running', exitNode: '' } });
+  other.net.message({ type: 'packets', packets: [info.slice(0), window.slice(0)], generation: 1 });
+  assert.deepEqual(other.posted.map((m) => m.type), ['open']);
 });
 
 test('TailNet: the engine gone (a reboot) disconnects it, the next one connects again', () => {
@@ -488,7 +563,7 @@ test('options', () => {
     verbose: false, resolver: '100.100.100.100', resolverPort: 53, ipv6: true });
   assert.deepEqual(netOptions('#net=tailscale&authkey=tskey-auth-abc-def&exitnode=pi&hostname=vm-1&dns=1.1.1.1&ipv6=0&tsverbose=1&controlurl=https://hs.example'),
     { mode: 'tailscale', authKey: 'tskey-auth-abc-def', hostname: 'vm-1', controlURL: 'https://hs.example', exitNode: 'pi', verbose: true,
-      resolver: '1.1.1.1', resolverPort: 53, ipv6: false });
+      resolver: '1.1.1.1', resolverPort: 53, ipv6: false, publish: [] });
   assert.throws(() => netOptions('#net=tailscale&wisp=ws://x/'), /exclude each other/);
   assert.throws(() => netOptions('#net=tailscale&hostname=a_b'), /#hostname=/);
   assert.throws(() => netOptions('#net=tailscale&controlurl=http://hs.example'), /#controlurl=/);

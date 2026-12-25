@@ -243,7 +243,8 @@
       </fieldset>
       <fieldset id="settings-ports" hidden>
         <div class="ports" id="settings-ports-table">
-          <small>Ports into the guest: who connects to the port on the left, on the server's machine, gets the guest's on the right. The server must publish it (<code>wasm-vm wisp --publish 127.0.0.1:2222</code>).</small>
+          <small id="settings-ports-tailscale" hidden>Ports into the guest: machines of your tailnet that connect to the port on the left, at this node's name or address, get the guest's on the right. Your tailnet's access rules say which may.</small>
+          <small id="settings-ports-wisp">Ports into the guest: who connects to the port on the left, on the server's machine, gets the guest's on the right. The server must publish it (<code>wasm-vm wisp --publish 127.0.0.1:2222</code>).</small>
           <input type="hidden" name="publish">
         </div>
       </fieldset>

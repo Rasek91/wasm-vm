@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/Rasek91/wasm-vm/src/tailnet/pkg/internal/wisp"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/tstun"
@@ -91,6 +92,15 @@ type Node struct {
 	// ICMP echo identifier -> its stream's conn
 	pingers   map[uint16]*pingConn
 	nextIdent uint16
+	// who gets the connections from the tailnet
+	ports *Ports
+}
+
+// Ports has who gets the connections that come in on each port of the node.
+type Ports struct {
+	mutex    *sync.Mutex
+	incoming map[uint16]wisp.Incoming
+	name     func(address netip.Addr) string
 }
 
 // pingConn is an ICMP echo "socket": requests go into the tailnet as packets from the node's

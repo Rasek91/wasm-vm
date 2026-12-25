@@ -163,14 +163,16 @@ export async function diagnoseWisp(url, token, { origin = globalThis.location?.o
 export function netOptions(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const publish = parseForwards(params.get('publish'));
-  if (publish.length > 0 && !params.has('wisp')) throw new Error('#publish= needs a Wisp server (#wisp=<url>): the page itself can\'t listen on a port');
+  if (publish.length > 0 && !params.has('wisp') && params.get('net') !== 'tailscale') {
+    throw new Error('#publish= needs a Wisp server (#wisp=<url>) or Tailscale (#net=tailscale): the page itself can\'t listen on a port');
+  }
   const fetchNet = fetchOptions(params);
   if (fetchNet) {
     if (params.has('wisp')) throw new Error('#net=fetch and #wisp= exclude each other: pick one');
     return fetchNet;
   }
   const tailnet = tailnetOptions(params);
-  if (tailnet) return tailnet;
+  if (tailnet) return { ...tailnet, publish };
   if (params.has('net') && params.get('net') !== 'wisp') throw new Error(`#net= is fetch, tailscale, or wisp (with #wisp=), not ${params.get('net')}`);
   const url = params.get('wisp');
   if (!url) {

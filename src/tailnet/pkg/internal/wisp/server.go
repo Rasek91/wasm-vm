@@ -12,18 +12,27 @@ import (
 	"time"
 )
 
-// how long a TCP connect may take, as `wasm-vm wisp`'s default
-const ConnectTimeout = 10 * time.Second
+const (
+	// how long a TCP connect may take, as `wasm-vm wisp`'s default
+	ConnectTimeout = 10 * time.Second
+	// A connection into the client's side that has no data yet, either way, ends after this long: it
+	// only holds a place. (As `wasm-vm wisp`'s.)
+	SilentTimeout = time.Minute
+	// how long a connection the client is done with may take none of what is left for it
+	DrainTimeout = time.Minute
+)
 
 // New is a server whose streams go to `network`; `send` gets every packet for the client, in
 // order (it is called with the server's lock held, so it must not call back into the server).
 func New(network Network, send func(packet []byte), logger *slog.Logger) (server *Server) {
 	server = &Server{
-		mutex:   &sync.Mutex{},
-		network: network,
-		send:    send,
-		logger:  logger,
-		streams: map[uint32]*stream{},
+		mutex:       &sync.Mutex{},
+		network:     network,
+		send:        send,
+		logger:      logger,
+		streams:     map[uint32]*stream{},
+		listening:   map[uint16]func(){},
+		nextInbound: FirstInboundID,
 	}
 	server.ctx, server.cancel = context.WithCancel(context.Background())
 	return
@@ -41,6 +50,7 @@ func (server *Server) Open() {
 		{ID: HalfCloseExtensionID, Payload: nil},
 		{ID: DownlinkHalfCloseExtensionID, Payload: nil},
 		{ID: DownlinkCreditExtensionID, Payload: nil},
+		{ID: PublishExtensionID, Payload: nil},
 	}
 	if families := server.network.ICMPFamilies(); families != 0 {
 		extensions = append(extensions, Extension{ID: ICMPExtensionID, Payload: []byte{families}})
@@ -49,14 +59,18 @@ func (server *Server) Open() {
 	server.emit(Continue(0, WindowPackets))
 }
 
-// Reset ends the connection: every stream is closed, and what the client's INFO said is
-// forgotten.
+// Reset ends the connection: every stream is closed, no port is listened on, and what the client's
+// INFO said is forgotten.
 func (server *Server) Reset() {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 	server.cancel()
 	for _, stream := range server.streams {
 		server.finish(stream, 0, false)
+	}
+	for port, stop := range server.listening {
+		delete(server.listening, port)
+		stop()
 	}
 	server.ctx, server.cancel = context.WithCancel(context.Background())
 	server.halfClose, server.downlinkHalfClose, server.creditWindow, server.icmpFamilies = false, false, 0, 0
@@ -119,6 +133,10 @@ func (server *Server) Input(bytes []byte) (err error) {
 		server.connect(packet)
 		return
 	}
+	if packet.Type == ListenPacketType {
+		server.listen(packet.Port)
+		return
+	}
 	stream := server.streams[packet.StreamID]
 	if stream == nil {
 		return
@@ -127,14 +145,23 @@ func (server *Server) Input(bytes []byte) (err error) {
 	case DataPacketType:
 		server.counters.BytesUp += uint64(len(packet.Data))
 		server.data(stream, packet.Data)
+	case ContinuePacketType:
+		// the guest took the connection: it gets what the peer sends, this far ahead of its CREDITs
+		if !stream.inbound || stream.accepted {
+			return
+		}
+		stream.accepted = true
+		stream.allowance = int64(packet.Value)
+		// reader
+		go server.read(stream, stream.conn)
 	case ShutdownPacketType:
-		if stream.kind != TCPStreamType || !server.halfClose || stream.shutdownReceived {
+		if stream.kind != TCPStreamType || !(server.halfClose || stream.inbound) || stream.shutdownReceived {
 			return
 		}
 		stream.shutdownReceived = true
 		stream.queue <- item{shutdown: true}
 	case CreditPacketType:
-		if stream.kind != TCPStreamType || server.creditWindow == 0 {
+		if !stream.credit {
 			return
 		}
 		stream.allowance += int64(packet.Value)
@@ -143,6 +170,10 @@ func (server *Server) Input(bytes []byte) (err error) {
 		default:
 		}
 	case ClosePacketType:
+		if packet.Reason == VoluntaryCloseReason && stream.conn != nil && stream.kind == TCPStreamType {
+			server.drain(stream)
+			return
+		}
 		server.finish(stream, 0, false)
 	}
 	return
@@ -221,7 +252,8 @@ func (server *Server) connect(packet Packet) {
 	stream := &stream{
 		id:            packet.StreamID,
 		kind:          packet.StreamType,
-		queue:         make(chan item, 2*WindowPackets+1),
+		window:        WindowPackets,
+		queue:         make(chan item, 2*WindowPackets+2),
 		outstanding:   WindowPackets,
 		allowance:     int64(server.creditWindow),
 		credit:        server.creditWindow > 0 && packet.StreamType == TCPStreamType,
@@ -243,6 +275,96 @@ func (server *Server) connect(packet Packet) {
 	go server.run(stream, netip.AddrPortFrom(address, packet.Port))
 }
 
+// listen gets the client the connections that come in on a port of the network's end. The lock is
+// held.
+func (server *Server) listen(port uint16) {
+	// (Not `emit`: the page takes these two kinds of packets out, the engine never counts them.)
+	if port == 0 || (server.listening[port] == nil && len(server.listening) >= MaxPorts) {
+		server.send(Listening(port, BlockedCloseReason, ""))
+		return
+	}
+	if server.listening[port] != nil {
+		return
+	}
+	ctx := server.ctx
+	where, stop, err := server.network.Listen(port, func(from string) (take func(conn TCPConn)) {
+		server.mutex.Lock()
+		defer server.mutex.Unlock()
+		if ctx.Err() != nil || server.inbound >= MaxInbound {
+			server.counters.Refused++
+			return
+		}
+		take = func(conn TCPConn) {
+			server.accept(ctx, port, from, conn)
+		}
+		return
+	})
+
+	if err != nil {
+		server.logger.Warn("Could not listen", "error", err, "port", port)
+		server.send(Listening(port, ListenFailedCloseReason, ""))
+		return
+	}
+	server.listening[port] = stop
+	server.send(Listening(port, Listens, where))
+}
+
+// accept makes a connection that came in a stream into the client's side. Nothing is read from it
+// before the client's CONTINUE says that the guest took it. `ctx`: the server's connection that the
+// port was asked for on.
+func (server *Server) accept(ctx context.Context, port uint16, from string, conn TCPConn) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+	if ctx.Err() != nil || server.inbound >= MaxInbound {
+		if err := conn.Close(); err != nil {
+			server.logger.Debug("Could not close connection", "error", err, "port", port)
+		}
+		return
+	}
+	for server.streams[server.nextInbound] != nil {
+		server.nextInbound = nextInbound(server.nextInbound)
+	}
+	stream := &stream{
+		id:            server.nextInbound,
+		kind:          TCPStreamType,
+		conn:          conn,
+		queue:         make(chan item, 2*InboundPackets+2),
+		window:        InboundPackets,
+		outstanding:   InboundPackets,
+		credit:        true,
+		creditChannel: make(chan struct{}, 1),
+		inbound:       true,
+	}
+	server.nextInbound = nextInbound(server.nextInbound)
+	stream.ctx, stream.cancel = context.WithCancel(ctx)
+	server.streams[stream.id] = stream
+	server.inbound++
+	server.counters.Streams++
+	server.counters.Active++
+	server.counters.TCP++
+	server.send(Accept(stream.id, port, stream.window, from))
+	// writer
+	go server.write(stream, conn)
+	silence := time.AfterFunc(SilentTimeout, func() {
+		server.mutex.Lock()
+		defer server.mutex.Unlock()
+		if !stream.active {
+			server.finish(stream, DataTimeoutCloseReason, true)
+		}
+	})
+	context.AfterFunc(stream.ctx, func() {
+		silence.Stop()
+	})
+}
+
+func nextInbound(id uint32) (next uint32) {
+	next = id + 1
+	if next >= EndInboundID {
+		next = FirstInboundID
+	}
+	return
+}
+
 // the client's DATA for the stream's writer
 func (server *Server) data(stream *stream, data []byte) {
 	if stream.kind == ICMPStreamType && len(data) < echoHeaderLength {
@@ -261,11 +383,12 @@ func (server *Server) data(stream *stream, data []byte) {
 	if stream.shutdownReceived {
 		return
 	}
-	if stream.queued >= 2*WindowPackets {
+	if stream.queued >= 2*stream.window {
 		server.logger.Warn("Client overran its window", "stream", stream.id)
 		server.finish(stream, ThrottledCloseReason, true)
 		return
 	}
+	stream.active = true
 	stream.queued++
 	if stream.outstanding > 0 {
 		stream.outstanding--
@@ -281,6 +404,9 @@ func (server *Server) finish(stream *stream, reason CloseReason, notify bool) {
 	stream.closed = true
 	delete(server.streams, stream.id)
 	server.counters.Active--
+	if stream.inbound {
+		server.inbound--
+	}
 	if notify {
 		server.emit(Close(stream.id, reason))
 	}
@@ -289,6 +415,28 @@ func (server *Server) finish(stream *stream, reason CloseReason, notify bool) {
 		if err := stream.conn.Close(); err != nil {
 			server.logger.Debug("Could not close connection", "error", err, "stream", stream.id)
 		}
+	}
+}
+
+// drain ends a TCP stream the client is done with: what it sent before still goes out, as long as
+// the peer takes it (and holds its place among those that came in until then). The lock is held.
+func (server *Server) drain(stream *stream) {
+	if stream.queued == 0 && (!stream.shutdownReceived || stream.shutdownSent) {
+		server.finish(stream, 0, false)
+		return
+	}
+	stream.closed = true
+	delete(server.streams, stream.id)
+	server.counters.Active--
+	stream.draining = true
+	server.extend(stream)
+	stream.queue <- item{last: true}
+}
+
+// extend gives the peer DrainTimeout more to take something.
+func (server *Server) extend(stream *stream) {
+	if err := stream.conn.SetWriteDeadline(time.Now().Add(DrainTimeout)); err != nil {
+		server.logger.Debug("Could not set a deadline", "error", err, "stream", stream.id)
 	}
 }
 
@@ -343,16 +491,36 @@ func (server *Server) run(stream *stream, address netip.AddrPort) {
 	server.mutex.Unlock()
 	// reader
 	go server.read(stream, conn)
+	server.write(stream, conn)
+}
+
+// write sends what the client sends, in order, until the stream ends
+func (server *Server) write(stream *stream, conn net.Conn) {
+	defer stream.cancel()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			server.logger.Debug("Could not close connection", "error", closeErr, "stream", stream.id)
+		}
+		server.mutex.Lock()
+		defer server.mutex.Unlock()
+		if stream.draining && stream.inbound {
+			server.inbound--
+		}
+	}()
 	for {
 		select {
 		case <-stream.ctx.Done():
 			return
 		case next := <-stream.queue:
+			if next.last {
+				return
+			}
 			if next.shutdown {
 				server.shutdown(stream, conn)
 				continue
 			}
 			// an empty TCP packet only counts for the window
+			var err error
 			if stream.kind != TCPStreamType || len(next.data) > 0 {
 				_, err = conn.Write(next.data)
 			}
@@ -375,10 +543,14 @@ func (server *Server) written(stream *stream) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 	stream.queued--
-	if stream.closed || stream.outstanding != 0 || stream.queued > WindowPackets/2 {
+	if stream.closed {
+		server.extend(stream)
 		return
 	}
-	stream.outstanding = WindowPackets - stream.queued
+	if stream.outstanding != 0 || stream.queued > stream.window/2 {
+		return
+	}
+	stream.outstanding = stream.window - stream.queued
 	server.emit(Continue(stream.id, stream.outstanding))
 }
 
@@ -431,6 +603,7 @@ func (server *Server) read(stream *stream, conn net.Conn) {
 				server.datagram(stream, buffer[:n])
 			}
 		case n > 0:
+			stream.active = true
 			stream.allowance -= int64(n)
 			server.counters.BytesDown += uint64(n)
 			server.emit(Data(stream.id, buffer[:n]))
@@ -440,7 +613,7 @@ func (server *Server) read(stream *stream, conn net.Conn) {
 			continue
 		}
 		switch {
-		case stream.kind == TCPStreamType && errors.Is(err, io.EOF) && server.downlinkHalfClose:
+		case stream.kind == TCPStreamType && errors.Is(err, io.EOF) && (server.downlinkHalfClose || stream.inbound):
 			stream.shutdownDown = true
 			server.emit(Shutdown(stream.id))
 			if stream.shutdownSent {

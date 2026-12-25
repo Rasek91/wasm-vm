@@ -43,6 +43,26 @@ func Connect(streamID uint32, streamType StreamType, host string, port uint16) (
 	return
 }
 
+// Listen asks for the connections that come in on a port.
+func Listen(port uint16) (packet []byte) {
+	packet = binary.LittleEndian.AppendUint16(Header(ListenPacketType, 0, 2), port)
+	return
+}
+
+// Listening answers Listen: Listens and where others reach the port, or why the client doesn't get it.
+func Listening(port uint16, reason CloseReason, where string) (packet []byte) {
+	packet = binary.LittleEndian.AppendUint16(Header(ListeningPacketType, 0, 3+len(where)), port)
+	packet = append(append(packet, byte(reason)), where...)
+	return
+}
+
+// Accept opens the stream of a connection that `from` made to a port.
+func Accept(streamID uint32, port uint16, window uint32, from string) (packet []byte) {
+	packet = binary.LittleEndian.AppendUint16(Header(AcceptPacketType, streamID, 6+len(from)), port)
+	packet = append(binary.LittleEndian.AppendUint32(packet, window), from...)
+	return
+}
+
 // Info is a v2 INFO packet on stream 0 with these extension records.
 func Info(extensions []Extension) (packet []byte) {
 	packet = append(Header(InfoPacketType, 0, 2), 2, 0)
@@ -96,6 +116,24 @@ func Decode(bytes []byte) (packet Packet, err error) {
 		packet.Major, packet.Minor = body[0], body[1]
 		packet.Data = body[2:]
 	case ShutdownPacketType:
+	case ListenPacketType:
+		if len(body) < 2 {
+			err = ErrTruncated
+			return
+		}
+		packet.Port = binary.LittleEndian.Uint16(body)
+	case ListeningPacketType:
+		if len(body) < 3 {
+			err = ErrTruncated
+			return
+		}
+		packet.Port, packet.Reason, packet.Text = binary.LittleEndian.Uint16(body), CloseReason(body[2]), string(body[3:])
+	case AcceptPacketType:
+		if len(body) < 6 {
+			err = ErrTruncated
+			return
+		}
+		packet.Port, packet.Value, packet.Text = binary.LittleEndian.Uint16(body), binary.LittleEndian.Uint32(body[2:]), string(body[6:])
 	default:
 		// HOP_LIMIT, CONNECT_HOP_LIMIT and ICMP_ERROR belong to extensions this server doesn't offer
 		err = ErrUnknownType

@@ -723,15 +723,18 @@ Object.assign(tests, {
     }
     assert.deepEqual(netOptions('#wisp=ws://a/&publish=2222:22').publish, [{ port: 2222, guest: 22 }]);
     assert.deepEqual(netOptions('#wisp=ws://a/').publish, []);
+    assert.deepEqual(netOptions('#net=tailscale&publish=2222:22').publish, [{ port: 2222, guest: 22 }]);
+    assert.throws(() => netOptions('#net=tailscale&publish=22'), /the ports/);
     assert.throws(() => netOptions('#net=fetch&publish=2222:22'), /needs a Wisp server/);
     assert.throws(() => netOptions('#publish=2222:22'), /needs a Wisp server/);
-    // Settings: in the URL for a Wisp server only, wrong ones said, and out of another machine's URL.
+    // Settings: in the URL for a Wisp server or Tailscale only, wrong ones said, and out of another machine's URL.
     const from = new URL('https://page.example/console.html#wisp=ws://a/&publish=1:2');
     const s = settingsOf(from);
     assert.equal(s.publish, '1:2');
     assert.equal(settingsUrl({ ...s, publish: '2222:22,8080:80' }, from), 'https://page.example/console.html#wisp=ws://a/&publish=2222:22,8080:80');
     assert.equal(settingsUrl({ ...s, publish: '' }, from), 'https://page.example/console.html#wisp=ws://a/');
     assert.equal(settingsUrl({ ...s, net: 'fetch' }, from), 'https://page.example/console.html#net=fetch');
+    assert.equal(settingsUrl({ ...s, net: 'tailscale' }, from), 'https://page.example/console.html#net=tailscale&publish=1:2');
     assert.equal(problem(s), '');
     assert.match(problem({ ...s, publish: '2222:' }), /the ports/);
     assert.equal(problem({ ...s, net: 'none', publish: '2222:' }), '');

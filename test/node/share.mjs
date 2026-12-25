@@ -615,7 +615,7 @@ const tests = {
     const stored = { wisp: { url: 'wss://a/' }, proxy: 'http://b/', images: { '': { share: 'opfs', shareDir: 'work', net: 'wisp', publish: '2222:22' }, 'x/': { share: 'pick', shareDir: 'work' }, 'y/': { share: 'opfs', shareDir: '', net: 'none', publish: '2222:22' } } };
     globalThis.localStorage = { getItem: () => JSON.stringify(stored) };
     try {
-      assert.deepEqual(usedBefore(null), { servers: ['wss://a/', 'http://b/'], share: 'opfs:work', publish: '2222:22' });
+      assert.deepEqual(usedBefore(null), { servers: ['wss://a/', 'http://b/'], share: 'opfs:work', publish: '2222:22', publishNet: 'wisp' });
       assert.equal(usedBefore('image/').share, 'opfs:work');
       assert.equal(usedBefore('x/').share, 'pick');
       // Another image's ports aren't its own, and those of a machine without its network are closed.
