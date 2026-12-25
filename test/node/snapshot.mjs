@@ -1,15 +1,17 @@
 // Snapshot compression and the export file (web/pack.js), and an import's chunks going into a disk
 // overlay (web/disk.js Overlay.append, seal): the blocks a data stream makes, its blocks compressed
-// and back, the block table, the incremental SHA-256, the chunks parts (both layouts), and the export
-// file (version 2 streamed, and version 1) read back with every way it can be wrong (magic,
-// version, truncated, too long, damaged manifest, damaged part, missing part, records moved). And
+// and back (one that decompresses to far more refused early, web/inflate.js), the block table, the
+// incremental SHA-256, the chunks parts (both layouts), and the export file (version 2 streamed, and
+// version 1) read back with every way it can be wrong (magic, version, truncated, too long, damaged
+// manifest, damaged part, missing part, records moved). And
 // which engine builds read a snapshot, and one put back on a file system in memory: the machine and
 // the disks, or (from a build that saves the machine another way) the disks only, an import's too.
 // Part of `zig build test`:
 //   node test/node/snapshot.mjs
 import assert from 'node:assert/strict';
-import { MemoryStore, Overlay } from '../../web/disk.js';
+import { Disk, MemoryStore, Overlay } from '../../web/disk.js';
 import { createHash, randomBytes } from 'node:crypto';
+import { deflateRawSync } from 'node:zlib';
 import { ChunksCheck, ExportWriter, MAGIC, RECORD_BYTES, Sha256, TABLE_ENTRY, blocksOf, chunkHead, chunksHead, decodeTable, deflate, encodeTable,
   inflate, piecesBytes, readChunks, readExport } from '../../web/pack.js';
 import { SyncFiles, opfsDirectory } from '../../web/opfs.js';
@@ -105,6 +107,45 @@ function encodeExportV1(meta, parts) {
   await assert.rejects(inflate(damaged, first.length, 'block 0'), /block 0 is damaged/);
   await assert.rejects(inflate(image.subarray(first.at, first.at + first.size), first.length + 1, 'block 0'), /block 0 is damaged \(\d+ bytes, not/);
   await assert.rejects(inflate(new Uint8Array([1, 2, 3]), 10), /is damaged/);
+  await assert.rejects(inflate(new Uint8Array(0), 10), /is damaged/);
+  // Data that doesn't compress, and one that ends early.
+  const noise = randomBytes(100_000);
+  const packed = await deflate(noise);
+  assert.deepEqual(await inflate(packed, noise.length), new Uint8Array(noise));
+  await assert.rejects(inflate(packed.subarray(0, 60_000), noise.length), /is damaged/);
+}
+
+// Data that decompresses to far more than its length: refused as soon as it's longer, with little made
+// of it. As a block, a chunk and a disk's chunk (a server's).
+{
+  const bomb = new Uint8Array(deflateRawSync(new Uint8Array(256 << 20)));
+  assert.ok(bomb.length < 300_000);
+  let made = 0;
+  const { read } = ReadableStreamDefaultReader.prototype;
+  ReadableStreamDefaultReader.prototype.read = async function () {
+    const r = await read.call(this);
+    made += r.value?.length ?? 0;
+    return r;
+  };
+  const refused = async (f, says) => {
+    made = 0;
+    const before = process.memoryUsage();
+    await assert.rejects(f, says);
+    const after = process.memoryUsage();
+    assert.ok(made <= (1 << 20) + (64 << 10), `${made} bytes made`);
+    assert.ok(after.rss - before.rss < 100 << 20, `${after.rss - before.rss} bytes more memory`);
+  };
+  await refused(inflate(bomb, 1 << 20, 'block 3'), /^Error: block 3 is damaged \(more than 1048576 bytes\)$/);
+  await refused(inflate(bomb, 0), /more than 0 bytes/);
+  const size = 128 << 10;
+  const part = concat([chunksHead(size), chunkHead(1, bomb.length), bomb]);
+  const overlay = new Overlay(new MemoryStore(), size, 4);
+  await refused(chunksInto(async (at, n) => part.slice(at, at + n), part.length, 2, overlay, 'the disk'), /the disk chunk 1 is damaged \(more than 131072 bytes\)/);
+  const d = new Disk({ base: '', size: 4 * size, chunk_size: size, compression: 'deflate-raw', chunks: ['c0', 'c1', null, null] },
+    { load: async (i) => (i === 0 ? bomb : await deflate(new Uint8Array(size).fill(i))), verify: false });
+  await refused(d.chunk(0), /chunk 0 \(c0\) is damaged \(more than 131072 bytes\)/);
+  assert.deepEqual(await d.chunk(1), new Uint8Array(size).fill(1));
+  ReadableStreamDefaultReader.prototype.read = read;
 }
 
 // Incremental SHA-256 against node's, for lengths around the block and padding edges, fed in

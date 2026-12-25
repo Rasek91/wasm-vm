@@ -87,31 +87,17 @@ export function piecesBytes(pieces) {
   return pieces.reduce((n, [, len]) => n + len, 0);
 }
 
-// `bytes` (not a view of shared memory) through a compression stream, written to it as they are
-// (no copy of them on the way: a snapshot's worth of blocks is a lot of garbage otherwise).
-async function through(bytes, stream) {
+// `bytes` (not a view of shared memory) compressed. They're written to the stream as they are (no copy
+// of them on the way: a snapshot's worth of blocks is a lot of garbage otherwise).
+export async function deflate(bytes) {
+  const stream = new CompressionStream(FORMAT);
   const writer = stream.writable.getWriter();
   writer.write(bytes).catch(() => {});
   writer.close().catch(() => {});
   return new Uint8Array(await new Response(stream.readable).arrayBuffer());
 }
 
-// `bytes` (not a view of shared memory) compressed.
-export function deflate(bytes) {
-  return through(bytes, new CompressionStream(FORMAT));
-}
-
-// `bytes` decompressed; throws (saying so) if that isn't `length` bytes or the data is damaged.
-export async function inflate(bytes, length, what = 'the data') {
-  let out;
-  try {
-    out = await through(bytes, new DecompressionStream(FORMAT));
-  } catch {
-    throw new Error(`${what} is damaged (it doesn't decompress)`);
-  }
-  if (out.length !== length) throw new Error(`${what} is damaged (${out.length} bytes, not ${length})`);
-  return out;
-}
+export { inflate } from './inflate.js';
 
 // The block table: [{ at, size, length }] to bytes and back.
 export function encodeTable(table) {
