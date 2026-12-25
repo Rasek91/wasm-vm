@@ -13,7 +13,8 @@
 // - statusChips(element, facts): the chips, every half a second, from facts() (main.js:
 //   the engine, vCPUs, RAM, MIPS, disk, uptime).
 // - askStart(dialog, question): the question before a link's machine starts (trust.js).
-// - dismissable(panel, toggles): `panel` hides at a click outside it and outside its `toggles`.
+// - dismissable(panel, toggles): `panel` hides at a click outside it and outside its `toggles`, but
+//   not at one the page makes itself (a file input's click() for a panel's button, a download's link).
 import { logEntries } from './log.js';
 
 const THEME_KEY = 'wasm-vm-theme';
@@ -272,10 +273,10 @@ export function askStart(dialog, { runs, network, folder, data, start, files, re
   return new Promise((resolve) => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }));
 }
 
-// `panel` hides at a click (or tap) outside it and outside the buttons that toggle it.
+// `panel` hides at a visitor's click (or tap) outside it and outside the buttons that toggle it.
 export function dismissable(panel, toggles = [], hide = () => (panel.hidden = true)) {
   document.addEventListener('click', (e) => {
-    if (panel.hidden || !panel.isConnected) return;
+    if (!e.isTrusted || panel.hidden || !panel.isConnected) return;
     const path = e.composedPath();
     if (path.includes(panel) || toggles.some((t) => t && path.includes(t))) return;
     hide();

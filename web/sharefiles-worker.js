@@ -1,110 +1,104 @@
-// Puts a file from the page (a File: dropped on it or picked with "Add files") into the shared
-// directory, for sharefiles.js. A worker, so that an OPFS directory is written through a sync
-// access handle, which every browser with OPFS has (Safari has no createWritable on older
-// versions); a picked folder through a writable stream. The file is read piece by piece
-// (File.stream), never whole: it can be larger than the memory.
+// The work on the shared directory's files for the page (sharefiles.js), in a worker of its own for
+// each job, so that OPFS files are written through sync access handles, which every browser with OPFS
+// has, and so that the page isn't held up.
 //
-// It's written under a hidden name next to its own (.<name>.part) and moved to its name when
-// complete, so the guest doesn't see half a file (where the browser can't move a file, it's
-// written under its name at once). A file already there by that name is replaced.
-//
-// Message: { root (a FileSystemDirectoryHandle) or opfs (an OPFS path), path (the folder's names
-// under it), name, file }; answers { progress: bytes } as it goes, then { done: bytes } or
-// { error, busy }.
+// Messages: the job first,
+//   { add: { root, opfs, path, items, confirm } }  puts `items` (sharetree.js gather) into a folder; with
+//                            `confirm` it asks about files that are there, else it replaces them;
+//   { save: { root, opfs, path, names, top, to } }  makes a tar of `names` in a folder (sharetar.js):
+//                            into the file `to` (a save picker's handle), or without one as a Blob,
+// where the folder is `path` (names) under root (a FileSystemDirectoryHandle) or opfs (an OPFS path);
+// then { answer } to a question, and { cancel: true }. Answers: { progress }, { ask } (a question), and
+// at the end { done } or { error, name }.
 import { guestDirectory } from './opfs.js';
+import { KIND, Meta } from './sharemeta.js';
+import { listTree, pourTar, tarBlob } from './sharetar.js';
+import { Cancelled, addTree } from './sharetree.js';
 
-const PROGRESS_MS = 250;
+const cancel = new AbortController();
+let answered = () => {};
 
 onmessage = async ({ data }) => {
+  if (data.cancel) {
+    cancel.abort();
+    answered(null);
+    return;
+  }
+  if ('answer' in data) {
+    answered(data.answer);
+    return;
+  }
   try {
-    let dir = data.root ?? (await guestDirectory(data.opfs));
-    for (const name of data.path) dir = await dir.getDirectoryHandle(name);
-    let moved = false;
-    if (typeof FileSystemHandle !== 'undefined' && typeof FileSystemHandle.prototype.move === 'function') {
-      const temp = `.${data.name}.part`;
-      const handle = await dir.getFileHandle(temp, { create: true });
-      try {
-        await write(handle, data.file);
-        await replace(dir, data.name);
-        await handle.move(data.name);
-        moved = true;
-      } catch (e) {
-        await dir.removeEntry(temp).catch(() => {});
-        // (A folder whose files the browser can't move: written under its name below.)
-        if (e?.name !== 'NotSupportedError' && e?.name !== 'NotAllowedError') throw e;
-      }
-    }
-    if (!moved) await write(await dir.getFileHandle(data.name, { create: true }), data.file);
-    postMessage({ done: data.file.size });
+    postMessage({ done: await (data.add ? add(data.add) : save(data.save)) });
   } catch (e) {
-    // (A file with a handle open elsewhere, the guest's: NoModificationAllowedError or
-    // InvalidModificationError.)
-    const busy = e?.name === 'NoModificationAllowedError' || e?.name === 'InvalidModificationError';
-    postMessage({ error: e?.message ?? String(e), name: e?.name, busy });
+    postMessage({ error: e?.message ?? String(e), name: e?.name });
   }
 };
 
-// The file's bytes into `handle`, replacing what it held.
-async function write(handle, file) {
-  let last = performance.now();
-  let at = 0;
-  const progress = () => {
-    const now = performance.now();
-    if (now - last < PROGRESS_MS) return;
-    last = now;
-    postMessage({ progress: at });
+const progress = (p) => postMessage({ progress: p });
+
+async function open({ root, opfs, path }) {
+  const top = root ?? (await guestDirectory(opfs));
+  let dir = top;
+  for (const name of path) dir = await dir.getDirectoryHandle(name);
+  // What the guest gave its files (vCPU 0's worker writes it a second after a change).
+  const meta = await Meta.open(top).catch(() => new Meta(top));
+  return { top, dir, meta };
+}
+
+async function add(job) {
+  const { dir, meta } = await open(job);
+  // On the host a link and a device are plain files, but writing to one wouldn't make it one for the
+  // guest, and a hard link's data may be in another file.
+  const kept = (path) => {
+    const p = [...job.path, path].join('/');
+    const plain = meta.kind(p, 'file') === KIND.file && meta.resolve(p) === p;
+    return plain ? null : 'it is a link or a device of the guest\'s: remove it there first';
   };
-  const reader = file.stream().getReader();
-  if (typeof handle.createSyncAccessHandle === 'function') {
-    let access;
-    try {
-      access = await handle.createSyncAccessHandle();
-    } catch (e) {
-      // (Not OPFS: a picked folder's file has no sync access.)
-      if (e?.name !== 'InvalidStateError' && e?.name !== 'NotSupportedError') throw e;
-    }
-    if (access) {
-      try {
-        access.truncate(0);
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          for (let off = 0; off < value.length; ) off += access.write(value.subarray(off), { at: at + off });
-          at += value.length;
-          progress();
-        }
-        access.flush();
-      } finally {
-        access.close();
-      }
-      return;
-    }
-  }
-  const w = await handle.createWritable();
+  return addTree(dir, job.items, {
+    kept,
+    ask: job.confirm ? (question) => new Promise((resolve) => {
+      answered = resolve;
+      postMessage({ ask: question });
+    }) : undefined,
+    // (The browser's limit says nothing about a picked folder's disk.)
+    room: async () => {
+      if (job.root) return null;
+      const { quota, usage = 0 } = (await navigator.storage.estimate?.()) ?? {};
+      return quota ? Math.max(quota - usage, 0) : null;
+    },
+    onprogress: progress,
+    signal: cancel.signal,
+  });
+}
+
+async function save(job) {
+  const { signal } = cancel;
+  const { top, meta } = await open(job);
+  let out = null;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      await w.write(value);
-      at += value.length;
-      progress();
+    const { entries, bytes, special, problems } = await listTree(top, job.path, job.names, meta, { top: job.top, signal, onprogress: (listed) => every(() => progress({ listed })) });
+    if (!job.to) {
+      const made = await tarBlob(entries, { signal });
+      return { ...made, bytes: made.blob.size, special, problems: [...problems, ...made.problems] };
     }
-    await w.close();
+    out = await job.to.createWritable();
+    const poured = await pourTar(entries, (b) => out.write(b), { signal, onprogress: (done) => progress({ bytes: done, total: bytes }) });
+    if (signal.aborted) throw new Cancelled();
+    await out.close();
+    return { ...poured, special, problems: [...problems, ...poured.problems] };
   } catch (e) {
-    await w.abort().catch(() => {});
+    await out?.abort().catch(() => {});
+    // (The picker has made the file, or emptied it.)
+    if (job.to && (await job.to.getFile().catch(() => null))?.size === 0) await job.to.remove?.().catch(() => {});
     throw e;
   }
 }
 
-// Removes the file `name` in `dir` if there is one (not a directory: that's an error).
-async function replace(dir, name) {
-  let old;
-  try {
-    old = await dir.getFileHandle(name);
-  } catch (e) {
-    if (e?.name === 'NotFoundError') return;
-    if (e?.name === 'TypeMismatchError') throw new Error(`${name} is a directory in the shared folder`);
-    throw e;
-  }
-  if (old) await dir.removeEntry(name);
+let last = 0;
+function every(f) {
+  const now = performance.now();
+  if (now - last < 250) return;
+  last = now;
+  f();
 }

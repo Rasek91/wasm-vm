@@ -55,7 +55,10 @@
 //!             the filesystem on it. (mkfs.ext4 and resize2fs come with apk unless the image has them.)
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
-//!             (9p, /root/share) and writes one, which the page then lists and reads
+//!             (9p, /root/share) and writes one, which the page then lists and reads. A folder dropped
+//!             on the page is in the guest with the same hashes; dropped again the page asks about
+//!             the files that are there; and its download, a tar, is unpacked by the guest's own tar,
+//!             with the mode and the link the guest gave it
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
 //!             On an image with a desktop (the desktop demo's /etc/init.d/desktop): the desktop
@@ -1992,6 +1995,104 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: the page listed and read guest.txt from OPFS: {s}", .{std.mem.trimEnd(u8, got, "\n")});
+
+    // The panel stays open while the visitor picks files ("Add files" clicks an input outside it), and
+    // closes with a click elsewhere.
+    const added_open = try p.waitEvaluate(arena,
+        \\(() => { const panel = document.getElementById('files'); if (panel.hidden) document.getElementById('files-button').click();
+        \\  const add = [...panel.querySelectorAll('button')].find((b) => b.textContent === 'Add files'); if (!add) return '';
+        \\  add.click(); return panel.hidden ? 'closed' : 'open'; })()
+    , 30) orelse "no button";
+    if (!std.mem.eql(u8, added_open, "open")) {
+        run.log("FAIL: \"Add files\" in the panel: {s}", .{added_open});
+        return error.CheckFailed;
+    }
+    for ([_][]const u8{ "mousePressed", "mouseReleased" }) |event| {
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchMouseEvent", .{ .type = event, .x = 100, .y = 700, .button = "left", .clickCount = 1 });
+    }
+    _ = try p.waitEvaluate(arena, "document.getElementById('files').hidden ? 'closed' : ''", 10) orelse {
+        run.log("FAIL: a click elsewhere didn't close the Files panel", .{});
+        return error.CheckFailed;
+    };
+    run.log("ok: the Files panel stays open for \"Add files\", and closes with a click elsewhere", .{});
+    try shareFolder(p, arena);
+}
+
+/// A folder dropped on the page, and the same folder downloaded.
+fn shareFolder(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    const io = run.io;
+    var buffer: [4096]u8 = undefined;
+    const root = try arena.dupe(u8, run.path(&buffer, "proj"));
+    var dir = try Io.Dir.cwd().createDirPathOpen(io, root, .{});
+    defer dir.close(io);
+    for ([_][]const u8{ "empty", "src/deep er" }) |name| try dir.createDirPath(io, name);
+    // Read in more than one piece; nothing; and names with a space and a dot.
+    const big = try arena.alloc(u8, 3 << 20);
+    io.random(big);
+    const files = [_]struct { []const u8, []const u8 }{ .{ "big.bin", big }, .{ "zero", "" }, .{ ".hidden", "a dot\n" }, .{ "src/run.sh", "#!/bin/sh\necho it-runs\n" }, .{ "src/deep er/a file", "deep\n" } };
+    var hashes: [files.len][]const u8 = undefined;
+    for (files, &hashes) |file, *hash| {
+        try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(file[1], &digest, .{});
+        hash.* = try std.fmt.allocPrint(arena, "{x}  ./{s}", .{ &digest, file[0] });
+    }
+
+    const said = "((s) => (/share: (?!adding|downloading \\S+:)/.test(s) ? s : ''))(document.getElementById('status').textContent)";
+    _ = try p.evaluate(arena, "document.getElementById('status').textContent = '', ''");
+    try dropFile(p, arena, root);
+    const added = try p.waitEvaluate(arena, said, 60) orelse "nothing";
+    if (std.mem.find(u8, added, "added proj (5 files, 3.15 MB); in the guest: /root/share") == null) {
+        run.log("FAIL: a dropped folder: {s}", .{added});
+        return error.CheckFailed;
+    }
+    run.log("ok: dropped a folder: {s}", .{added});
+    _ = try p.check(arena, .{
+        .command = "cd /root/share/proj && find . -type f -exec sha256sum {} + && find . -type d -empty && ls -A .. src; cd",
+        .expect = &(hashes ++ [_][]const u8{"./empty"}),
+        .reject = &.{".part"},
+        .show = true,
+    });
+
+    // Again: asked once, and with "Keep them" what the guest changed stays.
+    _ = try p.check(arena, .{ .command = "cd /root/share/proj && echo mine > zero && rm .hidden && chmod 750 src/run.sh && ln -s src/run.sh link && readlink link; cd", .expect = &.{"src/run.sh"} });
+    try dropFile(p, arena, root);
+    const question = try p.waitEvaluate(arena, "document.getElementById('files-ask').open ? document.getElementById('files-ask').innerText : ''", 60) orelse "none";
+    if (std.mem.find(u8, question, "4 of the 5 files are in /root/share already") == null) {
+        run.log("FAIL: the question about a folder that is there: {s}", .{question});
+        return error.CheckFailed;
+    }
+    _ = try p.evaluate(arena, "document.getElementById('status').textContent = '', document.querySelector('#files-ask [value=skip]').click(), ''");
+    const again = try p.waitEvaluate(arena, said, 60) orelse "nothing";
+    if (std.mem.find(u8, again, "added 1 of 5 files (6 B), 4 left as they were") == null) {
+        run.log("FAIL: the folder dropped again: {s}", .{again});
+        return error.CheckFailed;
+    }
+    run.log("ok: dropped again, the page asked: {s}", .{again});
+
+    // Its download, into a file of the shared folder (nobody picks one here), for the guest's tar. (The
+    // guest's modes and links are written a second after a change.)
+    _ = try p.check(arena, .{ .command = "sleep 3; cat /root/share/proj/zero /root/share/proj/.hidden", .expect = &.{ "mine", "a dot" } });
+    const save =
+        \\(async () => { document.getElementById('status').textContent = '';
+        \\  const to = await (await window.vmShare.root()).getFileHandle('proj.tar', { create: true });
+        \\  window.showSaveFilePicker = async () => to;
+        \\  const row = [...document.querySelectorAll('#files tr')].find((r) => r.querySelector('.name')?.textContent === 'proj/');
+        \\  [...row.querySelectorAll('button')].find((b) => b.textContent === 'Download').click(); return ''; })()
+    ;
+    _ = try p.evaluate(arena, save);
+    const saved = try p.waitEvaluate(arena, said, 60) orelse "nothing";
+    if (std.mem.find(u8, saved, "downloaded proj.tar (6 files, 3.") == null) {
+        run.log("FAIL: the folder's download: {s}", .{saved});
+        return error.CheckFailed;
+    }
+    run.log("ok: downloaded the folder: {s}", .{saved});
+    _ = try p.check(arena, .{
+        .command = "rm -rf /tmp/t && mkdir /tmp/t && tar -xf /root/share/proj.tar -C /tmp/t && diff -r /root/share/proj /tmp/t/proj && echo the-$((1 + 1))-are-the-same; stat -c '%a %n' /tmp/t/proj/src/run.sh; readlink /tmp/t/proj/link; /tmp/t/proj/link; ls -d /tmp/t/proj/empty",
+        .expect = &.{ "the-2-are-the-same", "750 /tmp/t/proj/src/run.sh", "src/run.sh", "it-runs", "/tmp/t/proj/empty" },
+        .show = true,
+    });
 }
 
 /// Links and the question before what they start (web/trust.js). The other site's name is one no

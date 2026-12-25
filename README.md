@@ -129,7 +129,9 @@ boots):
   VM's first disk, and `resize2fs` grows the filesystem on it.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
-  the page lists and reads that.
+  the page lists and reads that. Then a folder is dropped on the page: the guest finds the same
+  SHA-256 hashes; dropped again, the page asks about the files that are there; and the guest's tar
+  unpacks its download to the same tree, with the mode and the link the guest gave it.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
   redraws the canvas. On the desktop demo the desktop comes up by itself instead (the page's
@@ -1235,18 +1237,39 @@ ping <a machine's 100.x.y.z>; wget -qO- http://<machine>.<tailnet>.ts.net:8080/ 
 - Check mode records the network's messages as with the other networks: `?check=1#net=tailscale`
   replays with `?replay=` and `#net=tailscale` (no key, no tailnet then).
 
-Move files between your device and the guest: drop files on the page (or tap "Files", then "Add
-files", on a phone too) and they are in the guest's `/root/share`; copy a file into `/root/share`
-in the guest and "Files" lists it with a "Download" button. The page shares the OPFS directory
+Move files between your device and the guest: drop files and folders on the page (or tap "Files", then
+"Add files", on a phone too) and they are in the guest's `/root/share`; copy a file or a folder into
+`/root/share` in the guest and "Files" lists it with a "Download" button. The page shares the OPFS directory
 `share` with a Linux guest by default (not in check mode, and resuming a snapshot only if it had
 one; `#share=off` turns it off), but an image of another site gets a directory of its own
 (`#share=own`, in `shares/`; to give it yours, name it in Settings: `share`), and the demo images
 mount it at `/root/share` at boot (with the tag `share`, without the guest's page cache, so each side sees the other's files at once). An
 added file is read and written piece by piece (never whole in memory), under a hidden name
-(`.<name>.part`) until it is complete, and replaces a file of that name, unless the guest has that
-one open; "Files" opens folders but downloads only files (tar a folder in the guest). Dropping one
+(`.wasm-vm-<random>.part`) until it is complete, and replaces a file of that name, unless the guest has that
+one open or made it a link or a device. Dropping one
 `.snapshot` export still imports it, and one `wasm-vm-input-log*.json` replays it. In check mode
 "Files" only downloads (the guest's files must stay those of the recording).
+
+A dropped folder goes in with everything in it, empty folders too, and into a folder of its name that is
+there. "Files" shows its progress, with Cancel. If files of it are there already, the page asks once
+whether to replace or keep them all, before it writes anything. Cancelled, or with the browser's storage
+full, the files that are complete stay, and there is no half one. What can't go in is listed with the
+reason, and the rest goes in: a name the guest or the browser doesn't take (over 255 bytes, one with `/`,
+in Chrome one with `\`), a file where there is a folder or the other way round, folders over 200 deep, and
+on a picked folder's disk that doesn't tell upper and lower case, a name that differs from another only in
+that. Browsers don't say what is executable, so every file is mode 0644, and Chrome leaves symbolic links
+out. (Where the browser can't rename the files of a picked folder, a new one is there but empty until it
+is complete.)
+
+A folder's "Download", and "Download selected" for the ones ticked, make one tar archive, with the modes
+(without set-user-ID and set-group-ID), owners, times, symbolic and hard links the guest gave them; FIFOs,
+sockets and device nodes are left out, and the page says how many. A symbolic link is kept as a link, never
+followed, and all of them come last in the archive. Chrome and Edge ask where to save it and write it
+there as it is read. Other browsers get it as a download that refers to the files, so it isn't built in
+memory either, but if the guest changes a file before the browser has read it, that download may fail or
+have a mix of both. Written as it is read, a file that changes meanwhile is cut or filled with zeros to
+the size it had, and the page names it. In Chrome and Edge a file can also be dragged by its name out of
+"Files" onto the desktop or into a folder.
 
 Share another directory: with `#share=` in the page's URL the guest gets a virtio-9p device for
 it, and mounts it with 9P2000.L (the demo images at `/root/share` themselves):

@@ -86,7 +86,7 @@ const SITE_DIRS = ['wasm-vm', 'replay-logs', 'shares'];
 
 // `name` as a file system may take it: some don't tell the case, ignore invisible characters or
 // drop spaces and dots at the end.
-const fold = (name) => name.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase().trim().replace(/[\s.]+$/, '');
+export const fold = (name) => name.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase().trim().replace(/[\s.]+$/, '');
 
 // The OPFS directory a guest may get as its shared directory: `path` (a link's #share=opfs:, a
 // form's or a snapshot's) without its empty and '.' components. Throws for what no guest may read or

@@ -64,7 +64,7 @@
     <div id="actions">
       <button id="settings-button" class="btn" data-icon="settings" title="Settings: the image, RAM, CPUs, engine, display, GPU, keyboard layout, network and shared folder: the machine starts again with them">Settings</button>
       <button id="fullscreen" class="btn" data-icon="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
-      <button id="files-button" class="btn" data-icon="folder" title="The shared folder (/root/share in the demo): add files to it from this device (or drop them on the page), download its files">Files</button>
+      <button id="files-button" class="btn" data-icon="folder" title="The shared folder (/root/share in the demo): add files to it from this device (or drop files and folders on the page), download its files and folders">Files</button>
       <button id="snap" class="btn" data-icon="camera" disabled title="Snapshot: save the running machine (pauses it briefly), or its disk while it's off">Snapshot</button>
       <button id="snaps" class="btn" data-icon="layers" title="Snapshots: this machine's snapshots, to resume, name, export or delete">Snapshots</button>
       <button id="import" class="btn" data-icon="upload" title="Import a snapshot file exported from a page of this image, and resume it (or drop the file on the page)">Import</button>
@@ -164,6 +164,19 @@
   <div id="storage" class="panel" hidden></div>
   <div id="files" class="panel" hidden></div>
   <input id="files-pick" type="file" multiple hidden>
+  <!-- A dropped folder has files that are in the shared folder already (sharefiles.js) -->
+  <dialog id="files-ask" class="sheet" aria-labelledby="files-ask-title" aria-describedby="files-ask-what">
+    <form method="dialog">
+      <h2 id="files-ask-title">Replace files in the shared folder?</h2>
+      <p id="files-ask-what" data-ask="what"></p>
+      <pre data-ask="names"></pre>
+      <div class="row">
+        <button value="replace" type="submit" class="btn">Replace them</button>
+        <button value="skip" type="submit" class="btn">Keep them, add the others</button>
+        <button value="" type="submit" class="btn primary" autofocus>Cancel</button>
+      </div>
+    </form>
+  </dialog>
   <form id="auth" class="panel" hidden>
     <div id="auth-what"></div>
     <input id="auth-user" autocomplete="username" placeholder="user name" spellcheck="false">

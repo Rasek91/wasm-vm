@@ -126,8 +126,8 @@
 //                    owners, times and symbolic links are kept in the directory's .wasm-vm-meta.json
 //                    (sharemeta.js). Without it a Linux guest (not check mode's) shares the OPFS
 //                    directory share, an image of another site one of its own (own: any image's
-//                    own); off: no shared directory. "Files" and files dropped on the page
-//                    add files to it and download its files (sharefiles.js).
+//                    own); off: no shared directory. "Files", and files and folders dropped on the
+//                    page, add files to it and download its files and folders (sharefiles.js).
 //   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>:<token>
 //                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
 //                    layers made into the disk `wasm-vm image --oci` would make, booted on the kernel
@@ -292,7 +292,8 @@ import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { Inbound } from './inbound.js';
 import { pickFolder, shareOptions } from './share.js';
-import { ShareFiles, filesPanel } from './sharefiles.js';
+import { ShareFiles, askExisting, filesPanel } from './sharefiles.js';
+import { droppedItems } from './sharetree.js';
 import { imageDisks } from './disk.js';
 import { guestDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
@@ -558,7 +559,7 @@ eventLog({ panel: document.getElementById('log-panel'), list: document.getElemen
   button: document.getElementById('log-button'), copy: document.getElementById('log-copy'), save: document.getElementById('log-save'),
   close: document.getElementById('log-close'), onToggle: () => requestAnimationFrame(fitTerminal) });
 for (const [panel, button] of [['snapshots', 'snaps'], ['storage', 'storage-button'], ['files', 'files-button']]) {
-  dismissable(document.getElementById(panel), [document.getElementById(button), document.getElementById('toasts')]);
+  dismissable(document.getElementById(panel), [button, 'toasts', 'files-ask'].map((id) => document.getElementById(id)));
 }
 
 // The start page (index.html), from the brand or the Settings panel's link: it opens with this
@@ -1364,20 +1365,26 @@ async function main() {
       status(`import: ${e.message}`, true);
       logEvent('snapshot', 'error', `import ${name}: ${e.message}`);
     });
-  // Files dropped on the page go into the shared directory (sharefiles.js), but for one snapshot
-  // export (.snapshot), imported, or one input log, replayed; without a shared directory one file
-  // is either.
+  // Files and folders dropped on the page go into the shared directory (sharefiles.js), but for one
+  // snapshot export (.snapshot), imported, or one input log, replayed; without a shared directory one
+  // file is either.
   let shareFiles = null;
+  let filesOpen = () => {};
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => {
     e.preventDefault();
-    const dropped = [...(e.dataTransfer?.files ?? [])];
-    const file = dropped.length === 1 ? dropped[0] : null;
+    const dropped = droppedItems(e.dataTransfer);
+    const folder = dropped.some((d) => d.isDirectory);
+    const file = dropped.length === 1 && !folder ? dropped[0] : null;
     const log = file && (shareFiles ? /^wasm-vm-input-log.*\.json$/i : /\.json$/i).test(file.name);
     // (An input log goes where "Replay log" takes it.)
     if (log) replayFile(file);
     else if (file && (!shareFiles || /\.snapshot$/i.test(file.name))) importAndResume(file, file.name);
-    else if (shareFiles && dropped.length > 0) shareFiles.add(dropped);
+    else if (shareFiles && dropped.length > 0) {
+      // (With the panel, for its progress and Cancel.)
+      if (folder) filesOpen();
+      shareFiles.add(dropped);
+    } else if (folder) status('there is no shared folder to put a folder in (Files says why)', true, 15_000);
   });
   const picker = document.getElementById('import-file');
   document.getElementById('import').onclick = () => picker.click();
@@ -1638,7 +1645,7 @@ async function main() {
     share.name = picked.remembered ? `${picked.handle.name} (remembered; #share=pick:new picks another)` : picked.handle.name;
   }
   // "Files": the shared directory's files, to add and download (check mode: download only).
-  shareFiles = share && new ShareFiles(share, { status, readOnly: check });
+  shareFiles = share && new ShareFiles(share, { status, readOnly: check, ask: (question) => askExisting(document.getElementById('files-ask'), question) });
   const noShare = remembered?.refused ? `no shared folder: ${remembered.refused}` :
     bare ? 'no shared folder: a bare program has none' :
     check ? 'no shared folder: check mode has one only with #share= in the URL' :
@@ -1647,6 +1654,7 @@ async function main() {
     'no shared folder: this browser keeps no files for the page (OPFS)';
   const files = filesPanel(document.getElementById('files'), document.getElementById('files-pick'), shareFiles, noShare);
   document.getElementById('files-button').onclick = files.toggle;
+  filesOpen = files.open;
   window.vmShare = shareFiles; // (tests)
   // vmConnect(port, { from }): a TCP connection into the guest (inbound.js).
   window.vmConnect = (port, options) => {
