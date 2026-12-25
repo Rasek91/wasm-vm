@@ -50,7 +50,7 @@ jobs:
       pull-requests: read
     steps:
       # The full history: a sha-<commit> tag counts as a build of main only if the commit is on main.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -66,7 +66,7 @@ jobs:
           [ -z "$PR" ] || args+=(--pr "$PR")
           build/ghcr-cleanup.sh "${args[@]}" $PACKAGES | tee plan.txt
           { echo '```'; grep '^==' plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ghcr-cleanup-plan
           path: |
@@ -87,7 +87,7 @@ jobs:
       pull-requests: read
     steps:
       # main's script, whatever branch the run came from.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
