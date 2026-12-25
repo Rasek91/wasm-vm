@@ -23,7 +23,7 @@
 // meta.json: { id, created (epoch ms), imageId (hex), image (what the page ran), search (its
 // ?query), engine (the SHA-256 of the engine's wasm), state: { version, format, layout } (how that
 // build saves a machine, from the machine file's header; missing in older ones), mem, smp, ram (MiB),
-// devices: { net, share, display }, disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
+// devices: { net, share, display }, mac (the network card's MAC address, if it isn't vm.js's default), disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
 // in memory: { id, pending: true, layout: 2 }), nowMs (the page's clock then), clockOrigin (the
 // host's time when the guest's clock was 0), check (taken in check mode), bytes (the machine
@@ -142,12 +142,12 @@ export async function removeSnapshot(id, root = SNAPSHOTS) {
 }
 
 // The disk overlays' compaction (disk.js Overlay.compact) moves and frees slots that an export may
-// be reading: it takes this lock (Web Locks, every tab of the origin) or waits for the next time,
-// and an export holds it shared.
+// be reading, or a clone (clone.js): it takes this lock (Web Locks, every tab of the origin) or waits
+// for the next time, and those hold it shared.
 const OVERLAY_LOCK = 'wasm-vm disk overlays';
 export const CHANNEL = 'wasm-vm snapshots';
 
-function shared(f) {
+export function overlaysStay(f) {
   const locks = globalThis.navigator?.locks;
   return locks ? locks.request(OVERLAY_LOCK, { mode: 'shared' }, f) : f();
 }
@@ -686,7 +686,7 @@ async function mergeImport(files, disks, meta, inMemory) {
   return merged;
 }
 
-async function fileOf(path) {
+export async function fileOf(path) {
   const names = path.split('/');
   const name = names.pop();
   return (await (await opfsDirectory(names.join('/'), false)).getFileHandle(name)).getFile();
@@ -694,7 +694,7 @@ async function fileOf(path) {
 
 // Reads of the OPFS file at `path` that look at it again if it changed meanwhile (a running
 // machine's overlay grows while they read: its frozen slots stay as they are).
-function stableReader(path) {
+export function stableReader(path) {
   let file = null;
   // Bytes [at, at + n), zeros past the end (disk.js Overlay.read).
   return async (at, n) => {
@@ -774,7 +774,7 @@ async function inOrder(count, make, use, ahead) {
 // compressed on the way) and the chunks of the disks' overlays it points to, compressed. Returns
 // the file's length.
 export function exportSnapshot(meta, place, sink) {
-  return shared(() => exportNow(meta, place, sink));
+  return overlaysStay(() => exportNow(meta, place, sink));
 }
 
 async function exportNow(meta, place, sink) {

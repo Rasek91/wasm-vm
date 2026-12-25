@@ -1,14 +1,15 @@
 // The start page's list of the VMs in this browser (landing.js, vms.js): a card each, with its name,
 // what it's doing (from the locks its tab holds and its snapshots: vms.js vmState), its image and
 // whose that is, how much of the browser's storage it takes and when it last ran; Start (Resume, if
-// it's suspended), Settings, Rename and Delete, which says what goes, and which a VM that is open in a
-// tab refuses. The list follows what other tabs do.
+// it's suspended), Settings, Clone (clone.js), Rename and Delete, which says what goes, and which a VM
+// that is open in a tab refuses, as it does a clone of its disk as it is. The list follows what other tabs do.
 //
 // Names and URLs can come from a link: they're only ever text (textContent).
+import { cloneVm, cloneable } from './clone.js';
 import { errorCode } from './opfs.js';
-import { sharesSettings } from './settings.js';
+import { settingsOfVm, sharesSettings } from './settings.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
-import { heldLocks, listVms, nameText, removeVm, suspendedAs, updateVm, usageOf, vmState } from './vms.js';
+import { freeName, heldLocks, listVms, nameText, removeVm, suspendedAs, updateVm, usageOf, vmState } from './vms.js';
 
 const POLL_MS = 2000;
 const STATES = {
@@ -36,40 +37,58 @@ export function agoText(at, now = Date.now()) {
 export const vmName = (vm) => nameText(vm.name) || 'No name';
 
 // A question in the page's dialog (index.html #ask): `title`, `lines` of text, a name to change
-// (`name`), the button `ok` (`danger`: a red one, and Enter is Cancel); without `ok` only a message.
-// `act(name)` runs on it; what it throws is shown, and the dialog stays. Returns whether it ran.
-export function ask({ title, lines = [], name = null, ok = null, danger = false, act = async () => {} }) {
+// (`name`), `more` elements under it, the button `ok` (`danger`: a red one, and Enter is Cancel); without
+// `ok` only a message. `act(name, { say, signal })` runs on it, `say(text)` shows how far it is, and Cancel
+// aborts `signal`, if it's `stoppable`; what it throws is shown, and the dialog stays. Returns whether it ran.
+export function ask({ title, lines = [], name = null, more = [], ok = null, danger = false, stoppable = false, act = async () => {} }) {
   const dialog = byId('ask');
   const okButton = byId('ask-ok');
   const cancel = byId('ask-cancel');
   const input = byId('ask-name');
   const problem = byId('ask-problem');
+  const progress = byId('ask-progress');
   byId('ask-title').textContent = title;
   byId('ask-text').replaceChildren(...lines.map((text) => el('p', { textContent: text })));
   byId('ask-name-box').hidden = name === null;
   input.value = name ?? '';
+  byId('ask-more').replaceChildren(...more);
+  progress.textContent = '';
   problem.hidden = true;
   okButton.hidden = !ok;
   okButton.textContent = ok ?? '';
   okButton.className = `btn ${danger ? 'danger' : 'primary'}`;
   cancel.textContent = ok ? 'Cancel' : 'Close';
   let done = false;
-  const busy = (on) => (okButton.disabled = cancel.disabled = on);
+  let running = null; // (an AbortController)
+  const busy = (on) => {
+    running = on ? new AbortController() : null;
+    okButton.disabled = on;
+    cancel.disabled = on && !stoppable;
+    for (const field of dialog.querySelectorAll('input, select')) field.disabled = on;
+    if (!on) progress.textContent = '';
+  };
   busy(false);
-  cancel.onclick = () => dialog.close();
+  cancel.onclick = () => (running ? running.abort() : dialog.close());
   dialog.oncancel = (e) => {
-    if (cancel.disabled) e.preventDefault();
+    if (!running) return;
+    e.preventDefault();
+    if (stoppable) running.abort();
   };
   dialog.querySelector('form').onsubmit = async (e) => {
     e.preventDefault();
     if (!ok || okButton.disabled) return;
     busy(true);
     problem.hidden = true;
+    const { signal } = running;
     try {
-      await act(input.value);
+      await act(input.value, { say: (text) => (progress.textContent = text), signal });
       done = true;
       dialog.close();
     } catch (err) {
+      if (signal.aborted) {
+        dialog.close();
+        return;
+      }
       problem.textContent = err.message;
       problem.hidden = false;
       busy(false);
@@ -131,10 +150,12 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     const button = (text, cls, icon, f) => {
       const b = el('button', { type: 'button', className: `btn ${cls}`, textContent: text, onclick: f });
       if (icon) b.dataset.icon = icon;
+      b.title = cls === 'danger' ? text : '';
       return b;
     };
     const go = button('Start', 'primary', 'play', () => start(now().vm, now().suspended));
-    const buttons = [go, button('Settings', '', '', () => settings(now().vm)), button('Rename', '', '', () => rename(now().vm)),
+    const clone = button('Clone', '', '', () => cloneOf(id));
+    const buttons = [go, button('Settings', '', '', () => settings(now().vm)), clone, button('Rename', '', '', () => rename(now().vm)),
       button('Delete', 'danger', 'trash', () => remove(id))];
     const li = el('li', { className: 'card vm' }, el('div', { className: 'vm-top' }, name, state), image, from, facts, why, el('div', { className: 'row vm-actions' }, ...buttons));
     li.dataset.vm = id;
@@ -153,6 +174,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       why.hidden = !v.stale;
       go.textContent = v.suspended ? 'Resume' : 'Start';
       go.disabled = v.stale || v.state === 'running' || v.state === 'open';
+      clone.disabled = v.stale; // (its clone couldn't start either)
       for (const b of buttons) b.setAttribute('aria-label', `${b.textContent} ${v.name}`);
     } };
   };
@@ -190,6 +212,44 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     if (!(await updateVm(vm.id, (r) => ({ ...r, name })))) throw new Error('This machine was deleted in another tab.');
     await refresh();
   } });
+
+  // Clone: a copy of the VM's disk writes as they are now (not while a tab has it open) or as a
+  // snapshot has them, with its snapshots if asked.
+  async function cloneOf(id) {
+    await refresh();
+    const v = cards.get(id)?.view;
+    if (!v) return;
+    const { vm, name, state } = v;
+    const open = state === 'running' || state === 'open';
+    const { writes, snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ writes: 0, snapshots: [], snapshotBytes: 0 }));
+    const from = cloneable(snapshots);
+    if (open && from.length === 0) {
+      await ask({ title: `Clone "${name}"`, lines: ['It\'s open in another tab: close that tab first. Or take a snapshot there: a clone can start from one while the machine runs.'] });
+      return;
+    }
+    const pick = el('select', { id: 'ask-from' }, ...(open ? [] : [new Option('As it is now', '')]),
+      ...from.map((m) => new Option(`From the snapshot of ${new Date(m.created).toLocaleString()}${m.auto ? ' (automatic)' : ''}`, m.id)));
+    const all = el('input', { type: 'checkbox', id: 'ask-snapshots' });
+    const allBox = el('label', { className: 'ask-check' }, all, el('span', { textContent: `Copy its ${count(snapshots.length, 'snapshot')} too (${sizeText(snapshotBytes)})` }));
+    pick.onchange = () => (allBox.hidden = snapshots.length === 0 || pick.value !== '');
+    pick.onchange();
+    const more = from.length > 0 ? [el('div', { className: 'field' }, el('label', { htmlFor: 'ask-from', textContent: 'Its disk' }), pick), allBox] : [allBox];
+    let made = null;
+    await ask({ title: `Clone "${name}"`, name: freeName(nameText(`${name} copy`), vms), more, ok: 'Clone', stoppable: true,
+      lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. They share the image.`,
+        ...(open ? [`"${name}" is open in another tab, so the clone starts from a snapshot of it.`] : []),
+        ...(state === 'suspended' ? ['It\'s suspended: the clone boots, unless you copy the snapshots too.'] : [])],
+      act: async (text, { say, signal }) => {
+        const cloneName = nameText(text);
+        if (!cloneName) throw new Error('A machine needs a name.');
+        const settings = settingsOfVm(vm);
+        // (The ports into the guest stay with the machine they were chosen for: two can't have one.)
+        made = await cloneVm(id, { name: cloneName, settings: settings ? { ...settings, publish: '' } : null, from: from.find((m) => m.id === pick.value) ?? null,
+          snapshots: all.checked && !allBox.hidden, signal, say: (share) => say(`Copying: ${Math.floor(100 * share)}%`) });
+        await refresh();
+      } });
+    if (made) cards.get(made.id)?.go.focus();
+  }
 
   async function remove(id) {
     await refresh();
