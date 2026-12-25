@@ -39,7 +39,7 @@
 //                    mode); window.vmBootChunks() gives what this run read so far, as that file has it
 //   ?smp=<n>         vCPUs, 1 to 8 (default: the host's cores, at most 4, 2 on a phone; 1 in check
 //                    mode and for ?bare=), each on a worker of its own
-//   ?mem=32|64       the engine build (default 32)
+//   ?mem=32|64       the engine build (default 32; 64 for more than 3072 MiB of RAM)
 //   ?jit=0|1         the wasm JIT (default 1); 0 runs everything on the interpreter
 //   ?check=1         check mode: a reference interpreter runs in lockstep and the run stops at the
 //                    first divergence (one vCPU only). The guest's clock follows the instructions,
@@ -302,7 +302,7 @@ import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnaps
 import { cleaned, linesOf, nextName, pictureFrom, titleOf } from './snapinfo.js';
 import { showSnapshotList } from './snaplist.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
-import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
+import { MAX_RAM, chunkCacheBytes, defaultRam, deviceGb, engineFor, hasMemory64 } from './device.js';
 import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
 import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
@@ -1484,7 +1484,14 @@ async function main() {
     if (!restored) throw new Error(`no snapshot ${restore} of this machine`);
     if (restored.check) throw new Error(`snapshot ${restore} was taken in check mode: only check mode has its disk`);
   }
+  if (!snapshot && !params.has('mem') && engineFor(ramMiB) === '64') {
+    mem = '64';
+    build = buildName();
+  }
   if (!(mem in MAX_PAGES)) throw new Error(`?mem must be 32 or 64, not ${mem}`);
+  if (mem === '64' && !hasMemory64()) {
+    throw new Error(`this browser can't run engine64 (it has no Memory64): ${snapshot ? `snapshot ${snapshot.id} needs it` : `leave out ?mem=64 and use at most ${MAX_RAM[32]} MiB of RAM`}`);
+  }
   if (!(nCpus >= 1 && nCpus <= MAX_CPUS && nCpus % 1 === 0)) throw new Error(`?smp must be 1 to ${MAX_CPUS}, not ${nCpus}`);
   if (check && nCpus > 1) throw new Error('check mode runs one vCPU only: ?check=1 needs ?smp=1');
   // A log replays the way its run started: from boot, or from the snapshot it resumed.
@@ -1493,7 +1500,9 @@ async function main() {
       'the input log is of a run from boot: it replays without ?resume=');
   }
   const ramPages = ramMiB * 16;
-  if (!(ramMiB >= 16 && ramMiB <= 3072 && ramMiB % 1 === 0)) throw new Error(`?ram must be 16 to 3072 MiB, not ${ramMiB}`);
+  if (!(ramMiB >= 16 && ramMiB <= MAX_RAM[mem] && ramMiB % 1 === 0)) {
+    throw new Error(`?ram must be 16 to ${MAX_RAM[mem]} MiB${mem === '32' ? ` (${MAX_RAM[64]} with ?mem=64)` : ''}, not ${ramMiB}`);
+  }
   const cacheMiB = params.has('cache') ? Number(params.get('cache')) : chunkCacheBytes() / 1048576;
   if (!(cacheMiB >= 1 && cacheMiB <= 4096 && cacheMiB % 1 === 0)) throw new Error(`?cache must be 1 to 4096 MiB, not ${params.get('cache')}`);
   window.vmDevice = { gb: deviceGb(), ram: ramMiB, cache: cacheMiB };

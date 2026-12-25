@@ -44,13 +44,19 @@ const ENGINE_SHARE_PAGES = 128;
 const ENGINE_GPU_PAGES = 1025;
 const ENGINE_VIRGL_PAGES = 144;
 export const VENUS_WINDOW_PAGES = 2048; // 128 MiB
+// The base part has room for the code maps (vm/machine.zig CodeMap: a byte per 4 KiB of RAM, another
+// one in check mode and with the window) of this much RAM: a wasm page more for every MAPPED_PAGES
+// above it.
+const BASE_RAM_PAGES = 3072 * 16;
+const MAPPED_PAGES = 4096;
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
 // reference interpreter's copy of it, or (gpu=venus, never in check mode) the 3D display's window.
 export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false, virgl = false, venus = false) {
-  const enginePages = ENGINE_BASE_PAGES + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) +
-    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0) + (display && (virgl || venus) ? ENGINE_VIRGL_PAGES : 0);
   const windowPages = display && venus && !check ? VENUS_WINDOW_PAGES : 0;
+  const mapPages = Math.ceil(Math.max(0, ramPages - BASE_RAM_PAGES) / MAPPED_PAGES) * (check || windowPages > 0 ? 2 : 1);
+  const enginePages = ENGINE_BASE_PAGES + mapPages + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) +
+    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0) + (display && (virgl || venus) ? ENGINE_VIRGL_PAGES : 0);
   return { enginePages, ramPages, windowPages, pages: enginePages + ramPages * (check ? 2 : 1) + windowPages };
 }
 

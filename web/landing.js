@@ -31,12 +31,12 @@
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start(), openFile(file, handle), ready }.
-import { IMAGES, MAX_CPUS, PHONE_RAM, RAM_CHOICES, defaultCpus, desktopChoice, fileKey, forgetSettings, imageKey, imageOfVm, isFile, keepSecrets, load, phone, problem,
+import { IMAGES, MAX_CPUS, defaultCpus, desktopChoice, fileKey, forgetSettings, imageKey, imageOfVm, isFile, keepSecrets, load, phone, problem, ramItems, ramNote,
   remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, shortImage, virglLikely, PORTS_NETS } from './settings.js';
 import { portsTable } from './forward.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
-import { defaultRam } from './device.js';
+import { defaultRam, engineFor } from './device.js';
 import { DiskFile, FILE_CHUNK, FILE_RAM, canKeep, dropFile, fileLock, keepHandle, newFileId } from './diskfile.js';
 import { LAYOUT_NAMES } from './keymap.js';
 import { imageDisks } from './disk.js';
@@ -190,10 +190,7 @@ async function imageChoices(image, s) {
   fill($('display'), items);
   $('display').value = display;
   const def = info ? defaultRam(info.ram) : null;
-  const ram = [['', `The image's default${def ? ` (${def} MiB)` : ''}`]];
-  for (const r of RAM_CHOICES) ram.push([String(r), `${r} MiB${phone() && r > PHONE_RAM ? ' (may not fit on a phone)' : ''}`]);
-  if (s.ram && !RAM_CHOICES.includes(Number(s.ram))) ram.push([s.ram, `${s.ram} MiB`]);
-  fill($('ram'), ram);
+  fill($('ram'), [['', `The image's default${def ? ` (${def} MiB)` : ''}`], ...ramItems(s.ram)]);
   $('ram').value = s.ram;
   const disk = info?.disks[0];
   fill($('disk'), [['', `The image's${disk ? ` (${gib(disk.size)})` : ''}`],
@@ -488,7 +485,7 @@ async function update() {
     const p = prebuiltNote(s, url, info);
     if (p) notes.push(p);
   }
-  if (phone() && Number(s.ram) > PHONE_RAM) notes.push(['warn', `more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`]);
+  if (ramNote(s.ram)) notes.push(['warn', ramNote(s.ram)]);
   if (s.net === 'tailscale') notes.push(['', s.authkey ? 'The auth key stays in this tab only: it isn\'t in the link nor stored' : 'Without an auth key the console shows Tailscale\'s login']);
   const lna = netHint(s);
   if (lna) notes.push([lna.level, lna.text]);
@@ -993,6 +990,8 @@ async function main() {
       return;
     }
     if (name === 'vm-name') named = e.target.value.trim() !== '';
+    // More RAM than engine32 takes: engine64.
+    if (name === 'ram' && engineFor(e.target.value) === '64') setRadio('mem', '64');
     if (name === 'check' && e.target.checked) {
       $('smp').value = '1';
       setRadio('gpu', '2d');

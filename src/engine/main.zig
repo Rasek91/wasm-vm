@@ -1860,9 +1860,8 @@ const TestVm = struct {
     fn create(gpa: std.mem.Allocator, ram_size: usize, n_cpus: u32) !TestVm {
         const vm = try gpa.create(Vm);
         errdefer gpa.destroy(vm);
-        const ram = try gpa.alloc(u8, ram_size);
-        errdefer gpa.free(ram);
-        @memset(ram, 0);
+        const ram = try createRam(gpa, ram_size);
+        errdefer freeRam(gpa, ram);
         const code_pages = try gpa.alloc(u8, machine.CodeMap.len(ram.len));
         errdefer gpa.free(code_pages);
         const cpus = try gpa.alloc(*Cpu, n_cpus);
@@ -1899,9 +1898,25 @@ const TestVm = struct {
         for (t.cpus) |c| gpa.destroy(c);
         gpa.free(t.cpus);
         gpa.free(t.code_pages);
-        gpa.free(t.ram);
+        freeRam(gpa, t.ram);
         gpa.destroy(t.vm);
     }
+
+    /// Zeroed. Gigabytes come straight from the system: only the pages that a test touches cost
+    /// memory (`Allocator.alloc` writes to all of them).
+    fn createRam(gpa: std.mem.Allocator, len: usize) ![]u8 {
+        if (len >= big) return (std.heap.page_allocator.rawAlloc(len, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse return error.OutOfMemory)[0..len];
+        const ram = try gpa.alloc(u8, len);
+        @memset(ram, 0);
+        return ram;
+    }
+
+    fn freeRam(gpa: std.mem.Allocator, ram: []u8) void {
+        if (ram.len < big) return gpa.free(ram);
+        std.heap.page_allocator.rawFree(ram, .fromByteUnits(std.heap.page_size_min), @returnAddress());
+    }
+
+    const big = 1 << 30;
 };
 
 test Vm {
@@ -2425,14 +2440,19 @@ const BusyVm = struct {
     tv: TestVm,
     share: *ShareHost,
     gpu: *GpuHost,
+    /// Where in RAM the queues, their buffers and the backing are: `tables`, `buffers` and `backing`
+    /// after this offset.
+    base: usize,
 
     const tables = 0x100000;
     const buffers = 0x140000;
+    const backing = 0x300000;
+    const size = 4 << 20;
     /// The machine's virtio-mmio slots, in order.
     const Slot = enum { blk, net, p9, gpu, keyboard, tablet, mouse, console };
 
-    fn create(gpa: std.mem.Allocator) !BusyVm {
-        const tv = try TestVm.create(gpa, 4 << 20, 2);
+    fn create(gpa: std.mem.Allocator, base: usize) !BusyVm {
+        const tv = try TestVm.create(gpa, base + size, 2);
         errdefer tv.destroy(gpa);
         const share = try gpa.create(ShareHost);
         errdefer gpa.destroy(share);
@@ -2448,7 +2468,7 @@ const BusyVm = struct {
         try std.testing.expect(vm.attachGpu(g, 640, 480));
         for (std.enums.values(input.Kind)) |k| _ = vm.attachInput(k).?;
         try std.testing.expect(vm.attachConsole());
-        return .{ .tv = tv, .share = share, .gpu = g };
+        return .{ .tv = tv, .share = share, .gpu = g, .base = base };
     }
 
     fn destroy(b: BusyVm, gpa: std.mem.Allocator) void {
@@ -2471,16 +2491,16 @@ const BusyVm = struct {
 
     /// Queue `i` of a device, in guest RAM.
     fn queue(b: BusyVm, slot: Slot, i: u32) TestQueue {
-        return .{ .ram = b.tv.ram, .table = tables + 0x3000 * (8 * @as(usize, @intFromEnum(slot)) + i) };
+        return .{ .ram = b.tv.ram, .table = b.base + tables + 0x3000 * (8 * @as(usize, @intFromEnum(slot)) + i) };
     }
 
     /// The 4 KiB of guest RAM for the data of descriptor `i` of a queue.
     fn buffer(b: BusyVm, slot: Slot, q: u32, i: u16) []u8 {
-        return b.tv.ram[at(slot, q, i)..][0..0x400];
+        return b.tv.ram[b.at(slot, q, i)..][0..0x400];
     }
 
-    fn at(slot: Slot, q: u32, i: u16) usize {
-        return buffers + 0x400 * (16 * (8 * @as(usize, @intFromEnum(slot)) + q) + i);
+    fn at(b: BusyVm, slot: Slot, q: u32, i: u16) usize {
+        return b.base + buffers + 0x400 * (16 * (8 * @as(usize, @intFromEnum(slot)) + q) + i);
     }
 
     /// Makes a chain of the descriptors `head` and `head` + 1 available: `out` for the device to read
@@ -2490,8 +2510,8 @@ const BusyVm = struct {
         const next = Queue.test_flags.next;
         const write = Queue.test_flags.write;
         @memcpy(b.buffer(slot, q, head)[0..out.len], out);
-        if (out.len > 0) t.desc(head, at(slot, q, head), @intCast(out.len), if (in > 0) next else 0, head + 1);
-        if (in > 0) t.desc(if (out.len > 0) head + 1 else head, at(slot, q, head + 1), in, write, 0);
+        if (out.len > 0) t.desc(head, b.at(slot, q, head), @intCast(out.len), if (in > 0) next else 0, head + 1);
+        if (in > 0) t.desc(if (out.len > 0) head + 1 else head, b.at(slot, q, head + 1), in, write, 0);
         t.offer(head);
     }
 
@@ -2600,9 +2620,11 @@ const BusyVm = struct {
         try b.ask(12, p9.T.readdir, .{ @as(u32, 1), @as(u64, 0), @as(u32, 0x300) });
         // The display: a 64 x 64 resource with its backing, shown, and a cursor.
         const Cmd = gpu.Cmd;
-        const backing: u32 = @intCast(machine.ram_base + 0x300000);
+        const pixels = machine.ram_base + b.base + backing;
+        const low: u32 = @truncate(pixels);
+        const high: u32 = @intCast(pixels >> 32);
         b.draw(0, 0, Cmd.resource_create_2d, &.{ 1, 1, 64, 64 });
-        b.draw(0, 2, Cmd.resource_attach_backing, &.{ 1, 2, backing, 0, 0x1000, 0, backing + 0x2000, 0, 0x3000, 0 });
+        b.draw(0, 2, Cmd.resource_attach_backing, &.{ 1, 2, low, high, 0x1000, 0, low + 0x2000, high, 0x3000, 0 });
         b.draw(0, 4, Cmd.set_scanout, &.{ 0, 0, 64, 64, 0, 1 });
         b.draw(0, 6, Cmd.resource_create_2d, &.{ 2, 2, 64, 64 });
         b.notify(.gpu, 0);
@@ -2705,11 +2727,59 @@ const BusyVm = struct {
     }
 };
 
+test "more than 4 GiB of RAM: every device's queues, buffers and data past 4 GiB, and a snapshot of them" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
+    defer gpa.free(buf);
+    const base = 4 << 30;
+    const a = try BusyVm.create(gpa, base);
+    defer a.destroy(gpa);
+    // The backing's pixels (its first page, and the rest a page further), and the same 4 GiB below,
+    // where an address cut to 32 bits ends up.
+    @memset(a.tv.ram[base + BusyVm.backing ..][0..0x5000], 0x33);
+    @memset(a.tv.ram[BusyVm.backing..][0..0x5000], 0x44);
+    try a.fill();
+    var why_buf: [512]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+    const saved = try TestSnapshot.take(gpa, a.tv.vm, buf, &why);
+    defer saved.free(gpa);
+    const b = try BusyVm.create(gpa, base);
+    defer b.destroy(gpa);
+    try saved.load(b.tv.vm, buf);
+    try std.testing.expectEqualSlices(u8, a.tv.ram[base..], b.tv.ram[base..]);
+
+    const low = try gpa.dupe(u8, b.tv.ram[BusyVm.tables..BusyVm.size]);
+    defer gpa.free(low);
+    try b.goOn();
+    try std.testing.expectEqualSlices(u8, low, b.tv.ram[BusyVm.tables..BusyVm.size]);
+    // The disk: all three requests, the read's sector where the driver wanted it.
+    const m = &b.tv.vm.machine;
+    try std.testing.expectEqual(3, b.queue(.blk, 0).used());
+    try std.testing.expect(std.mem.allEqual(u8, b.buffer(.blk, 0, 1)[0..512], 0x77));
+    // The network: a frame received, one sent.
+    try std.testing.expect(b.queue(.net, 0).used() > 0);
+    try std.testing.expectEqual(0x5a, b.buffer(.net, 0, 1)[virtio_net.header_len]);
+    try std.testing.expectEqual(1, b.queue(.net, 1).used());
+    // The shared directory: what was asked before the snapshot and after it.
+    try std.testing.expectEqual(13, b.queue(.p9, 0).used());
+    try std.testing.expectEqual(p9.T.readdir + 1, b.buffer(.p9, 0, 13)[4]);
+    // The display: the backing's pixels in the resource, no command refused.
+    try std.testing.expectEqual(0, m.gpu.stats.errors);
+    try std.testing.expectEqual(10, b.queue(.gpu, 0).used());
+    try std.testing.expect(std.mem.findScalar(u8, &b.gpu.pool, 0x33) != null);
+    try std.testing.expect(std.mem.findScalar(u8, &b.gpu.pool, 0x44) == null);
+    // The keyboard, the pointers, and the console's ports: what came in and what went out.
+    for ([_]BusyVm.Slot{ .keyboard, .tablet, .mouse }) |k| try std.testing.expect(b.queue(k, 0).used() > 0);
+    try std.testing.expectEqualStrings("typed", b.buffer(.console, 0, 3)[0..5]);
+    try std.testing.expectEqual(1, b.queue(.console, 1).used());
+}
+
 test "a snapshot with changed bytes is refused, or gives a machine that runs without a trap" {
     const gpa = std.testing.allocator;
     const buf = try gpa.alignedAlloc(u8, .@"16", 8 << 20);
     defer gpa.free(buf);
-    const a = try BusyVm.create(gpa);
+    const a = try BusyVm.create(gpa, 0);
     defer a.destroy(gpa);
     try a.fill();
     var why_buf: [512]u8 = undefined;
@@ -2718,7 +2788,7 @@ test "a snapshot with changed bytes is refused, or gives a machine that runs wit
     defer good.free(gpa);
 
     // As it is, it loads and goes on, and does something.
-    const b = try BusyVm.create(gpa);
+    const b = try BusyVm.create(gpa, 0);
     defer b.destroy(gpa);
     try good.load(b.tv.vm, buf);
     try std.testing.expectEqual(1, b.tv.vm.machine.gpu.stats.cursor_updates);

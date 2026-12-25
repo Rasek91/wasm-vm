@@ -197,7 +197,7 @@
       <label id="settings-image-url" hidden><span></span><input name="image-url" placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off"></label>
       <label>RAM <select name="ram"></select></label>
       <label>CPUs <select name="smp"></select></label>
-      <label title="The engine build: engine32 (wasm32, 4 GiB of memory at most) or engine64 (Memory64, 16 GiB) (?mem=)">Engine <select name="mem">
+      <label title="The engine build: engine32 (wasm32, up to 3 GiB of guest RAM) or engine64 (Memory64, up to 15 GiB) (?mem=)">Engine <select name="mem">
         <option value="">engine32 (default)</option>
         <option value="64">engine64 (Memory64)</option>
       </select></label>

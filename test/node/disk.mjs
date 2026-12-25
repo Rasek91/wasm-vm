@@ -21,8 +21,9 @@
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay, imageDisks } from '../../web/disk.js';
-import { chunkCacheBytes, defaultRam } from '../../web/device.js';
+import { MAX_RAM, chunkCacheBytes, defaultRam, engineFor, ramWarning } from '../../web/device.js';
 import { crc32, growGpt } from '../../web/gpt.js';
+import { layout } from '../../web/vm.js';
 import { packPath } from '../../web/opfs.js';
 import { lowSpace, watchSpace } from '../../web/space.js';
 import { BOOT_PATIENCE_MS, fetchRetry, networkBack, readProgress, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
@@ -1213,6 +1214,29 @@ Object.assign(tests, {
     }
     assert.equal(defaultRam(64, 0.5), 64); // an image asking for less keeps it
     assert.equal(defaultRam(3072, 8), 2048);
+    assert.equal(defaultRam(8192, 32), 3072); // a default never needs engine64
+    // The warning: more than half of the device's memory.
+    assert.equal(ramWarning('4096', 8, true), '');
+    assert.match(ramWarning('6144', 8, true), /6144 MiB of RAM is more than half of this device's memory \(8 GB/);
+    assert.match(ramWarning('6144', 8, false), /doesn't say how much memory/);
+    assert.equal(ramWarning('', 0.25, true), '');
+  },
+
+  async 'the most RAM of each engine fits into its memory, the code maps into the engine\'s part'() {
+    assert.deepEqual(MAX_RAM, { 32: 3072, 64: 15360 });
+    assert.deepEqual(['', 256, '3072', 3073, '15360'].map(engineFor), ['32', '32', '32', '64', '64']);
+    // Every device, 8 vCPUs: at most 65536 pages (4 GiB) in engine32, 262144 (16 GiB) in engine64.
+    const most = (ram) => layout(ram * 16, false, 8, true, true, true, true, true);
+    assert.ok(most(MAX_RAM[32]).pages <= 65536, String(most(MAX_RAM[32]).pages));
+    assert.ok(most(MAX_RAM[64]).pages <= 262144, String(most(MAX_RAM[64]).pages));
+    assert.ok(layout(7168 * 16, true, 1, true, true, true).pages <= 262144);
+    // Past 3 GiB the engine's part grows by the code map: a byte per 4 KiB of RAM, twice in check mode
+    // and with the 3D display's window.
+    const engine = (ram, ...rest) => layout(ram * 16, ...rest).enginePages;
+    assert.equal(engine(3072, false), engine(256, false));
+    assert.equal(engine(12288, false) - engine(3072, false), (9 * 2 ** 30) / 4096 / 65536);
+    assert.equal(engine(6144, true) - engine(3072, true), 2 * (3 * 2 ** 30) / 4096 / 65536);
+    assert.equal(most(12288).enginePages - most(3072).enginePages, 2 * (9 * 2 ** 30) / 4096 / 65536);
   },
 
   async "a vm.json's disks: only what an image says of one, never a file of the page's"() {
