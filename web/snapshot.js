@@ -605,11 +605,14 @@ export function copyBudget() {
 // vCPU 0's worker, the machine set up (devices attached) but not booted: loads snapshot `meta` (of
 // `place`) into it, the disks' overlays back to what they were then (an imported snapshot's chunks moved
 // into them first; an overlay in memory gets the snapshot's chunks, every time). A compressed one
-// is decompressed by `pool()`'s workers. Throws (saying why) if it doesn't fit.
+// is decompressed by `pool()`'s workers. The disks are durable then: the page forgets that it was to go back.
+// Throws (saying why) if it doesn't fit.
 export async function resumeSnapshot({ vm, memory, imageId, disks, place, meta, pool: getPool }) {
   await pack();
   checkMeta(meta);
-  return goBack({ disks, place, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
+  const r = await goBack({ disks, place, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
+  for (const d of disks) d.flush();
+  return r;
 }
 
 // vCPU 0's worker, before the boot: only the disks' overlays back to what they were at snapshot

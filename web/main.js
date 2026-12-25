@@ -83,7 +83,9 @@
 //                    else it offers ?restore=; the disks go back to what they were then. With
 //                    ?check=1 it resumes a snapshot taken in check mode (only those, and only by the
 //                    same engine build), and the run goes on in lockstep; with ?replay= too, the
-//                    log of a run resumed from that snapshot.
+//                    log of a run resumed from that snapshot. The URL loses the ?resume= once the machine
+//                    is back, so a reload, the Back button or the same URL again keep the writes since
+//                    (in check mode it stays, as the run's start: its writes are in memory only).
 //   ?restore=<id>    puts only the disks back to what they were at snapshot <id>, and boots, as after
 //                    a power cut: for a snapshot of any engine build, and any devices (the URL loses
 //                    the ?restore= again, so a reload keeps the writes since; not in check mode).
@@ -92,7 +94,7 @@
 //                    in check mode).
 //   ?background=run  the vCPUs keep running while the page is hidden (by default they pause, below)
 //   ?import=<url>    imports the snapshot export file at <url> (fetched: same origin, or CORS) as a
-//                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead).
+//                    snapshot of this image and resumes it (the URL gets ?resume=<id> instead, until it's back).
 //   ?fresh=1         boots instead of resuming the image's prebuilt boot snapshot (below)
 //   #reset           discards this VM's disk overlays and snapshots before starting (the URL loses
 //                    the #reset again); the "Reset disk" button does this
@@ -378,12 +380,16 @@ let resume = params.get('resume');
 // up as any resume's does), unless the VM ran elsewhere since (main).
 const AUTO_SNAPSHOT_KEY = 'wasm-vm-auto-snapshot';
 const AUTO_SNAPSHOT_MS = 5000;
+// (So often: a snapshot whose resume makes the browser discard the tab again doesn't do it for ever.)
+const AUTO_TRIES = 3;
 // A snapshot that was the machine's state goes once the machine ran on from it for so long.
 const RAN_ON_MS = 5000;
 let autoResumed = (() => {
   try {
     const a = JSON.parse(sessionStorage.getItem(AUTO_SNAPSHOT_KEY));
-    return a?.href === location.href && !check ? a.id : null;
+    if (a?.href !== location.href || check || a.tries >= AUTO_TRIES) return null;
+    sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ ...a, tries: (a.tries ?? 0) + 1 }));
+    return a.id;
   } catch {
     return null;
   }
@@ -1349,6 +1355,18 @@ async function main() {
     const rest = search.toString();
     return `${location.pathname}${rest ? `?${rest}` : ''}${location.hash}`;
   };
+  // The machine is back at the snapshot the URL named: that was for once, and a reload goes on with the disk
+  // as it is then (another site's: with its own share). Not in check mode with its disk writes in memory: the URL is
+  // how its run starts.
+  const wentBack = () => {
+    const search = new URLSearchParams(location.search);
+    if ((check && !overlay) || !(search.has('resume') || search.has('restore'))) return;
+    // (The rest stays as it's written.)
+    const rest = location.search.slice(1).split('&').filter((p) => p && !/^(import|resume|restore|replay|fresh)(=|$)/.test(p)).join('&');
+    const hash = share?.kind === 'opfs' && share.dir === ownDir ?
+      `#${[...location.hash.slice(1).split('&').filter((p) => p && !/^share(=|$)/.test(p)), 'share=own'].join('&')}` : location.hash;
+    history.replaceState(null, '', `${location.pathname}${rest ? `?${rest}` : ''}${hash}`);
+  };
   // Snapshot `m` doesn't resume here: the panel offers its disks alone, and a boot.
   const offerDisks = (m) => {
     // (A page that resumed it by itself boots next time.)
@@ -2048,7 +2066,6 @@ async function main() {
       try {
         sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
       } catch {}
-      if (gone.includes(new URLSearchParams(location.search).get('resume'))) history.replaceState(null, '', bootHere(null));
     }
     const noted = vm && !vm.unsaved && !check && !window.vmNotSaved ? updateVm(vm.id, (v) => ({ ...v, lastRun: Math.max(v.lastRun ?? 0, at) })) : Promise.resolve();
     noted.catch((e) => console.warn(`vms: ${e.message}`)).then(() => {
@@ -2231,17 +2248,17 @@ async function main() {
         logEvent('boot', 'info', `${why}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
         if (prebuilt) window.vmPrebuilt = { ...prebuilt.prebuilt, state: 'resumed', output: undefined };
         stateFrom(snapshot);
+        wentBack();
         // The automatic snapshot it came from is still the machine's state, until it ran on.
-        if (autoResumed) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
+        if (saved && snapshot.auto) {
+          try {
+            sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: saved, href: location.href }));
+          } catch {}
+        }
         break;
       case 'disks-restored':
-        // Done once: a reload goes on with the disk as it is then (another site's: with its own share).
-        if (share?.kind === 'opfs' && share.dir === ownDir) {
-          const rest = location.hash.slice(1).split('&').filter((p) => p && !/^share(=|$)/.test(p));
-          history.replaceState(null, '', `${location.pathname}${location.search}#${[...rest, 'share=own'].join('&')}`);
-        }
-        history.replaceState(null, '', bootHere(null));
         stateFrom(restored);
+        wentBack();
         window.vmRestored = { id: restored.id, ms: data.ms };
         logEvent('boot', 'info', `the disk restored to snapshot ${restored.id}`);
         break;
@@ -2415,6 +2432,8 @@ async function main() {
           bootFresh();
           break;
         }
+        // (A page that resumed one by itself, and can't, boots next time.)
+        if (autoResumed && !window.vmResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
         if (data.disksFit && hasDisks(snapshot)) offerDisks(snapshot);
         // A replay that went wrong: how far its output was the same.
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
@@ -2735,8 +2754,6 @@ async function main() {
     logEvent('boot', 'info', `the machine restarted${boots - 1 === 1 ? '' : ` (${boots - 1} times)`}`);
     spawn(0);
   };
-  // (Named again once it's resumed while hidden: a page that fails to resume it boots next time.)
-  if (autoResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
   if (leftOff && !snapshot && !restored) {
     toast('ok', 'Resume where you left off', `This machine's tab closed while it was hidden, ${new Date(leftOff.created).toLocaleString()}. ` +
       'Resume goes on from there; what this start writes to the disk is dropped then.', [['Resume', () => leaveFor(resumeHere(leftOff.id))]], 60_000);
@@ -2762,15 +2779,15 @@ async function main() {
 // The page's web app manifest, for this page's URL: installed (Install app, Add to Home Screen) it
 // starts the same image with the same devices, not the default demo. manifest.webmanifest has the
 // rest (standalone, the icons); this one replaces it as a data: URL. One-shot parts of the URL stay
-// out (?import=, ?replay=, ?resume=<id>, ?restore=, #reset), and so do the secrets (never in the URL anyway:
+// out (?import=, ?replay=, ?resume=, ?restore=, #reset), and so do the secrets (never in the URL anyway:
 // secrets.js): a Tailscale auth key (the app's page shows Tailscale's login link instead) and a
 // Wisp token (the app's page has the one this browser remembers for the server). `what`: the
 // image, for the app's name.
 async function linkManifest(what) {
   const link = document.querySelector('link[rel="manifest"]');
   // The parts of a query or fragment, as written, without those `drop` names.
-  const keep = (text, drop) => text.split('&').filter((p) => p && !drop(p.split('=')[0], p)).join('&');
-  const search = keep(location.search.slice(1), (k, p) => ['import', 'replay', 'restore'].includes(k) || (k === 'resume' && p !== 'resume=1'));
+  const keep = (text, drop) => text.split('&').filter((p) => p && !drop(p.split('=')[0])).join('&');
+  const search = keep(location.search.slice(1), (k) => ['import', 'replay', 'resume', 'restore'].includes(k));
   const hash = keep(location.hash.slice(1), (k) => ['reset', 'auth', 'authkey', 'token'].includes(k));
   if (!link || (!search && !hash)) return;
   try {

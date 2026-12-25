@@ -27,7 +27,8 @@
 //!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
 //!             again; `poweroff`, then the "Power on" button: the same
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
-//!             after it; `?resume=1`: the variable is back, the later file is gone, the guest's clock
+//!             after it; `?resume=1`: the variable is back, the later file is gone, and a file written
+//!             then is there after a reload; the guest's clock
 //!             catches up with the time the snapshot sat (`date` is the host's again); the same
 //!             as another engine build's; and as one's with another layout, which the page refuses,
 //!             offering "Restore the disk only": a boot with the disk as it was
@@ -1357,6 +1358,15 @@ fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
     p.kind = .resumed;
     _ = try p.check(arena, .{ .command = "echo \"variable: $E2E_SNAP\"; echo later > /root/e2e-snap-after; sync", .expect = &.{try std.fmt.allocPrint(arena, "variable: {s}", .{token})} });
     p.run.log("ok: another engine build's snapshot resumed", .{});
+
+    // The URL named the snapshot for once: loaded again, the machine has what was written since.
+    try p.reload(arena);
+    try p.prompt();
+    _ = try p.check(arena, .{
+        .command = "echo \"variable: $E2E_SNAP.\"; cat /root/e2e-snap-before /root/e2e-snap-after",
+        .expect = &.{ "variable: .", token, "later" },
+    });
+    p.run.log("ok: a reload after the resume keeps the writes since: {s}", .{try p.evaluate(arena, "location.search")});
 
     // Of a build that saves it another way: refused, but the page offers the disk, which goes back
     // to the snapshot under a fresh boot. Once: the URL loses the ?restore=.
