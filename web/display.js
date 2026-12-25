@@ -282,7 +282,9 @@ export class Screen {
   constructor({ memory, address, canvas, render, counts }) {
     this.u32 = new Uint32Array(memory.buffer, address, CURSOR_IMAGE / 4);
     this.i32 = new Int32Array(memory.buffer, address, CURSOR_IMAGE / 4);
-    this.bytes = new Uint8Array(memory.buffer);
+    // (The resources' pixels are in the engine's part, which comes first: no view of the guest's RAM,
+    // which may be longer than WebGL and typed arrays take.)
+    this.bytes = new Uint8Array(memory.buffer, 0, Math.min(memory.buffer.byteLength, 2 ** 30));
     this.canvas = canvas;
     this.counts = counts;
     this.serial = -1;

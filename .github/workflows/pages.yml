@@ -73,10 +73,11 @@ jobs:
           zig build e2e -- --url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24
           zig build e2e -- --url "http://127.0.0.1:8000/?image=desktop/" --only boot,apk,display
           zig build e2e -- --url "http://127.0.0.1:8000/?image=desktop/" --only display --desktop xfce
+      # (Its bigram scenario fills and saves 5 GiB of guest RAM.)
       - name: e2e from wasm-vm serve, engine64, 2 vCPUs
         env:
           CHROME_FLAGS: --no-sandbox
-        run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2
+        run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2 --timeout 1800
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: zig-out/site

@@ -19,7 +19,7 @@
 // auth key is never put into localStorage: it stays in this tab's sessionStorage, for its
 // coordination server only (tailnet.js tailscaleKey).
 
-import { defaultRam } from './device.js';
+import { MAX_RAM, defaultRam, engineFor, hasMemory64, ramWarning } from './device.js';
 import { FILE_RAM } from './diskfile.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
 import { parseForwards, portsTable } from './forward.js';
@@ -38,10 +38,21 @@ export const IMAGES = [
 ];
 // An image's short name, from its URL (as ?image= has it).
 export const shortImage = (image) => (image === '' ? 'Terminal' : image === 'desktop/' ? 'Desktop' : image.replace(/\/?vm\.json$|\/$/, '').split('/').pop() || image);
-export const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072];
-const MAX_RAM = 3072;
+const RAM_CHOICES = [128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288];
 // Phones: more than this rarely fits (the browser's memory for a tab); the page says so if it doesn't.
-export const PHONE_RAM = 1024;
+const PHONE_RAM = 1024;
+
+// The RAM select's options ([value, label]) after the image's default, with `value` among them.
+export function ramItems(value) {
+  const label = (r) => `${r} MiB${phone() && r > PHONE_RAM ? ' (may not fit on a phone)' : engineFor(r) === '64' ? ' (engine64)' : ''}`;
+  const items = RAM_CHOICES.map((r) => [String(r), label(r)]);
+  if (value && !RAM_CHOICES.includes(Number(value))) items.push([value, `${value} MiB`]);
+  return items;
+}
+
+// What to say about that much RAM on this device, or ''.
+export const ramNote = (ram) => (phone() && Number(ram) > PHONE_RAM ? `more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser` : ramWarning(ram));
+
 export const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['vm', 'image', 'ram', 'smp'];
@@ -99,7 +110,7 @@ export function settingsOf(url) {
   const hash = new URLSearchParams(url.hash.slice(1));
   const net = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
   const share = hash.get('share');
-  return {
+  const s = {
     // (?vm=: the VM's id; its image is in its record, not in the URL.)
     vm: search.get('vm') ?? '',
     image: imageKey(search.get('image')),
@@ -126,6 +137,9 @@ export function settingsOf(url) {
     ...Object.fromEntries(Object.entries(EXTRA).map(([k, def]) => [k, search.has(k) && search.get(k) !== def ? search.get(k) : ''])),
     reset: hash.has('reset'),
   };
+  // (As the console picks it: main.js.)
+  if (!search.has('mem') && !s.resume && engineFor(s.ram) === '64') s.mem = '64';
+  return s;
 }
 
 // Why no guest gets the OPFS directory `dir` (the form's: '' is the default one), or ''.
@@ -138,9 +152,9 @@ function shareProblem(dir) {
   }
 }
 
-// What's wrong with these settings (in the page's own limits), or ''.
-export function problem(s) {
-  if (s.ram !== '' && !(/^\d+$/.test(s.ram) && Number(s.ram) >= 16 && Number(s.ram) <= MAX_RAM)) return `RAM must be 16 to ${MAX_RAM} MiB`;
+// What's wrong with these settings (in the page's own limits), or ''. (memory64: device.js.)
+export function problem(s, memory64 = hasMemory64()) {
+  if (s.ram !== '' && !(/^\d+$/.test(s.ram) && Number(s.ram) >= 16 && Number(s.ram) <= MAX_RAM[64])) return `RAM must be 16 to ${MAX_RAM[64]} MiB`;
   if (s.smp !== '' && !(/^\d+$/.test(s.smp) && Number(s.smp) >= 1 && Number(s.smp) <= MAX_CPUS)) return `CPUs must be 1 to ${MAX_CPUS}`;
   if (s.kbd && !validKbd(s.kbd)) return 'the keyboard layout: an xkb layout name (us, de, hu, de-nodeadkeys, ...)';
   if (s.image !== '' && /^\s|\s$/.test(s.image)) return 'the image URL has spaces around it';
@@ -161,6 +175,8 @@ export function problem(s) {
   if (s.share === 'opfs' && /[#&]/.test(s.shareDir)) return 'the folder name has # or &';
   if (s.share === 'opfs' && shareProblem(s.shareDir)) return shareProblem(s.shareDir);
   if (s.mem && !['32', '64'].includes(s.mem)) return 'the engine is engine32 or engine64';
+  if (s.mem === '64' && !memory64) return `this browser can't run engine64 (it has no Memory64): pick engine32${Number(s.ram) > MAX_RAM[32] ? ` and at most ${MAX_RAM[32]} MiB of RAM` : ''}`;
+  if (s.mem !== '64' && Number(s.ram) > MAX_RAM[32]) return `more than ${MAX_RAM[32]} MiB of RAM needs engine64`;
   const gpu3d = !!s.display && s.display !== '0' && s.gpu && s.gpu !== '2d';
   if (s.check === '1') {
     if (s.smp && s.smp !== '1') return 'check mode runs one vCPU: CPUs must be 1';
@@ -411,7 +427,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     form.elements.apply.disabled = !!bad;
     out.value = bad ? '' : settingsUrl(s);
     const hints = [];
-    if (phone() && Number(s.ram) > PHONE_RAM) hints.push(`more than ${PHONE_RAM} MiB of RAM may not fit into a phone's browser`);
+    if (ramNote(s.ram)) hints.push(ramNote(s.ram));
     if (s.net === 'tailscale' && s.authkey) hints.push(`the auth key stays in this tab only, for ${controlUrlOf(location) || 'Tailscale\'s own server'}: it isn't in the URL above nor stored`);
     const url = netUrl(s);
     const lna = url && lnaHint(s.net === 'wisp' ? 'the Wisp server' : 'the CORS proxy', url, knownState(url, lnaStates), { button: 'Apply' });
@@ -441,10 +457,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const spec = await imageSpec(image);
     displayChoices(spec?.display ?? null, display);
     const def = spec?.ram ?? null;
-    const items = [['', `The image's default${def ? ` (${def} MiB)` : ''}`]];
-    for (const r of RAM_CHOICES) items.push([String(r), `${r} MiB${phone() && r > PHONE_RAM ? ' (may not fit on a phone)' : ''}`]);
-    if (value && !RAM_CHOICES.includes(Number(value))) items.push([value, `${value} MiB`]);
-    fill($('ram'), items);
+    fill($('ram'), [['', `The image's default${def ? ` (${def} MiB)` : ''}`], ...ramItems(value)]);
     $('ram').value = value;
     update();
   };
@@ -508,6 +521,11 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
 
   form.addEventListener('input', update);
   form.addEventListener('change', (e) => {
+    // More RAM than engine32 takes: engine64.
+    if (e.target.name === 'ram' && engineFor(e.target.value) === '64') {
+      $('mem').value = '64';
+      update();
+    }
     // Another image: its remembered settings, if any.
     if (e.target.name !== 'image' && e.target.name !== 'image-url') return;
     const image = read().image;

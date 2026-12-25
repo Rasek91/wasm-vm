@@ -107,8 +107,8 @@ aarch64
           <div class="field">
             <span class="label">Engine</span>
             <div class="choices" role="radiogroup" aria-label="Engine">
-              <label class="choice"><input type="radio" name="mem" value=""><span><b>engine32</b><small>wasm32: 4 GiB of memory at most, the default</small></span></label>
-              <label class="choice"><input type="radio" name="mem" value="64"><span><b>engine64</b><small>Memory64: up to 16 GiB (?mem=64)</small></span></label>
+              <label class="choice"><input type="radio" name="mem" value=""><span><b>engine32</b><small>wasm32: up to 3 GiB of guest RAM, the default</small></span></label>
+              <label class="choice"><input type="radio" name="mem" value="64"><span><b>engine64</b><small>Memory64: up to 15 GiB of guest RAM (?mem=64)</small></span></label>
             </div>
           </div>
           <label class="switch"><input type="checkbox" name="jit"><span class="track"></span><span><b>JIT</b><small>Compiles the guest's code to wasm; off runs the interpreter only (slow, ?jit=0)</small></span></label>

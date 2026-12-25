@@ -491,6 +491,12 @@ test generate {
     try std.testing.expectEqual(null, property(smp, "/chosen", "wasm-vm,fetch-ca"));
     try std.testing.expectEqual(null, property(smp, "/virtio_mmio@a000000", "reg"));
 
+    // Sizes and addresses past 32 bits: 12 GiB of RAM, with the initrd above 4 GiB.
+    const big = try generate(b, .{ .ram_size = 12 << 30, .initrd = .{ 0x3_1000_0000, 0x3_2000_0000 } }, &out2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0x4000_0000, 3, 0 }, cellsOf(property(big, "/memory@40000000", "reg").?)[0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 0x1000_0000 }, cellsOf(property(big, "/chosen", "linux,initrd-start").?)[0..2]);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 0x2000_0000 }, cellsOf(property(big, "/chosen", "linux,initrd-end").?)[0..2]);
+
     // A disk: virtio-mmio slot 0 with SPI 16.
     const disk = try generate(b, .{ .ram_size = 1 << 30, .virtio_slots = 1 }, &out2);
     try std.testing.expectEqualStrings("virtio,mmio\x00", property(disk, "/virtio_mmio@a000000", "compatible").?);

@@ -21,7 +21,7 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
   `fetchnet.wasm` (the fetch network's end in the page, below), `ocipull.wasm` (the page's OCI
   pull, below), `diskfile.wasm` (its reader of qcow2, VMDK, VDI, VHD and VHDX files, below) and the
   two engine builds: `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and
-  `engine64.wasm` (Memory64, up to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
+  `engine64.wasm` (Memory64, up to 15 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
   picks one with `?mem=`. The engines are about 1.6 MB each, and reproducible: the same commit and
   Zig version give the same engines, byte for byte, in any checkout's directory, on any machine
   and on CI, so snapshots move between them. They go out without their DWARF debug info (it has
@@ -139,6 +139,9 @@ boots):
   keys reach xfce4-terminal's shell.
 - `link`: a link with another site's image asks first, with nothing fetched from that site, and
   Cancel starts nothing; the site's own image and the start page's Start don't ask.
+- `bigram`: a machine with 6 GiB of RAM (`?ram=6144`, so engine64) fills 5 GiB of it with files,
+  their checksum is right, and right again from a snapshot of it. Without `--only` it runs with
+  `--mem 64` only, and where 12 GiB of memory are free.
 
 It waits for what it checks (the prompt, a marker after each command, the page's state), with
 no fixed sleeps, and exits 1 on a failure, with the guest's output and the servers' and the
@@ -380,8 +383,9 @@ twice, until tapped again), the arrows, `|`, `~`, `/`, `-` and Paste (the clipbo
 paste into). With the keyboard open the page shrinks to what it leaves free, so the prompt stays in
 sight. The shared memory's maximum is what the machine needs, not the engine build's 4 or 16 GiB:
 Safari (every browser on an iPhone or iPad) reserves all of it up front. If the browser can't give
-the page that much, the page says so and to try less RAM (`?ram=256`). The default RAM is scaled
-to the device's memory (below, `?ram=`): an iPhone gets the desktop demo with 512 MiB.
+the page that much, the page says so and to try less RAM (`?ram=256`); the start page and the
+Settings warn before that when the RAM chosen is more than half of the device's memory. The default
+RAM is scaled to the device's memory (below, `?ram=`): an iPhone gets the desktop demo with 512 MiB.
 
 The machine is hard to lose by mistake:
 - Leaving the page while the machine runs (closing the tab, reloading, another URL) asks first: its
@@ -1783,14 +1787,16 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   config's default) and the arguments added to its command line (default: the image's)
 - `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:
   `navigator.deviceMemory`, an iPhone or iPad counting as 2 GB and a phone as 4 GB at most, so
-  512 MiB there for the desktop demo; not in check mode)
+  512 MiB there for the desktop demo; not in check mode). At most 3072 with engine32 and 15360
+  with engine64 (half of that in check mode, whose reference interpreter has a RAM of its own); more
+  than 3072 selects engine64 unless `?mem=` says otherwise
 - `?prefetch=0`: no prefetch of the image's boot set (`boot-chunks.json`; never in check mode, which
   stays exact); `window.vmBootChunks()` gives the chunks this run read so far, as that file has
   them, and `window.vmLive.disk.waitMs` how long the guest waited for the disk
 - `?cache=<MiB>`: the disk chunks kept in memory (default 32 MiB per GB of the device's memory, 16
   to 256 MiB; the one used longest ago goes first, a chunk fetched again mostly comes from the HTTP
   cache, and the guest's writes are never evicted)
-- `?mem=64`: the Memory64 engine
+- `?mem=64`: the Memory64 engine, for a browser with Memory64 (the page says so where there is none)
 - `?smp=<n>`: vCPUs, 1 to 8 (default: the device's cores up to 4, 2 on a phone; 1 in check mode and for `?bare=`), each on a Web Worker of its own
 - `?jit=0`: interpreter only, no wasm JIT
 - `?check=1`: check mode; a reference interpreter runs in lockstep and the page shows the first

@@ -74,6 +74,10 @@
 //!             ?mem=64): the prompt, `nproc` and the online CPUs, CPU 7 offline and back, then 8
 //!             shell loops at once, one pinned to each CPU (a cgroup's cpuset): every loop ends on
 //!             its CPU, every CPU's time in /proc/stat and every vCPU worker's instruction count grows
+//!   bigram    6 GiB of RAM (?ram=6144, whatever --mem says: that takes engine64): 5 GiB of files in
+//!             a tmpfs, no two pages at the same place in two of them alike, have the checksum they
+//!             should; a snapshot, and with ?resume=1 they have it again. Without `--only` it runs
+//!             with --mem 64 only, and where 12 GiB of memory are free
 //! In all of them, whatever the page's Content-Security-Policy blocks in the page or a worker (a
 //! securitypolicyviolation event) is a failure.
 //! A failure exits 1, after the guest's output, the page's status line and the servers' and the
@@ -120,7 +124,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8,bigram] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -129,7 +133,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, share, display, link, smp8, bigram };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -493,6 +497,7 @@ fn e2e(run: *Run) !void {
                 .display => display(&page, arena),
                 .link => link(&page, arena),
                 .smp8 => smp8(&page, arena),
+                .bigram => bigRam(&page, arena),
             };
             if (if (result) page.checkPolicy(arena) else |err| err) {
                 run.log("ok: scenario {t} in {d:.1} s", .{ scenario, run.seconds() - t0 });
@@ -517,7 +522,7 @@ fn e2e(run: *Run) !void {
 
 /// What a page was opened for: the network (#wisp=), a shared directory, a display, a resumed
 /// snapshot, an OCI image, 8 vCPUs.
-const Kind = enum { net, share, display, desktop_off, resumed, oci, plain, smp8 };
+const Kind = enum { net, share, display, desktop_off, resumed, oci, plain, smp8, bigram };
 
 /// A command for the guest's shell and what its output must (and must not) have.
 const Check = struct {
@@ -573,7 +578,7 @@ const Page = struct {
             // (The image's own display, vm.json's "display", without its desktop.)
             .desktop_off => "#desktop=0",
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
-            .plain, .smp8 => "",
+            .plain, .smp8, .bigram => "",
         };
         return std.fmt.allocPrint(arena, "{s}{s}mem={s}&smp={d}&fresh=1{s}{s}", .{ run.page_url, sep, run.options.mem, run.options.smp, extra, hash });
     }
@@ -2315,6 +2320,64 @@ fn smp8(p: *Page, arena: std.mem.Allocator) !void {
         };
         run.log("ok: engine{s} with 8 vCPUs, instructions per vCPU during the loops: {s} -> {s}", .{ mem, before, after });
     }
+}
+
+/// More RAM than a 32-bit address reaches, nearly all of it used, and a snapshot of it.
+fn bigRam(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    if (!run.options.only_given) {
+        if (!std.mem.eql(u8, run.options.mem, "64")) return run.log("skipped: it runs with --mem 64", .{});
+        const free = try availableMemory(run, arena);
+        if (free < 12 << 30) return run.log("skipped: it needs 12 GiB of free memory, this machine has {d} MiB", .{free >> 20});
+    }
+    const sep: []const u8 = if (std.mem.findScalar(u8, run.page_url, '?') != null) "&" else "?";
+    try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}{s}ram=6144&smp=4&fresh=1", .{ run.page_url, sep }));
+    try p.prompt();
+    p.kind = .bigram;
+    if (std.mem.find(u8, p.status_text, "engine64") == null) {
+        run.log("FAIL: the status line doesn't say engine64: {s}", .{p.status_text});
+        return error.CheckFailed;
+    }
+    // 8 MiB of numbers, and 640 files that each have them from another page on: 4 GiB apart are
+    // two that differ in every page.
+    _ = try p.check(arena, .{
+        .command = "mkdir -p /tmp/big && mount -t tmpfs -o size=5300m none /tmp/big && seq 1 1210000 | head -c 8388608 > /tmp/big/base && awk '/MemTotal/ { print ($2 > 5 * 1024 * 1024) ? \"over-5-GiB\" : $0 }' /proc/meminfo",
+        .expect = &.{"over-5-GiB"},
+    });
+    _ = try p.check(arena, .{
+        .command = "cd /tmp/big; (for j in 0 1 2 3; do for k in $(seq $j 4 639); do { dd if=base bs=1M iflag=skip_bytes skip=$((k*4096)) 2>/dev/null; head -c $((k*4096)) base; } > f$k || break; done & done; wait); ls f* | wc -l; du -m .",
+        .expect = &.{ "640", "5128" },
+        .timeout_s = 900,
+    });
+    // (The checksum of the files' checksums, worked out without a guest.)
+    const sums: Check = .{ .command = "md5sum f* | sort | md5sum", .expect = &.{"175cfe46d3c4e273b43a4667e0b4c051"}, .timeout_s = 900 };
+    _ = try p.check(arena, sums);
+    const meta = try p.evaluate(arena, "window.vmSnapshot.take().then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, ms: Math.round(m.ms), pauseMs: Math.round(m.pauseMs) }))");
+    run.log("ok: snapshot {s}", .{meta});
+    _ = try p.check(arena, .{ .command = "echo later > later; ls later", .expect = &.{"later"} });
+
+    const t0 = run.seconds();
+    try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}{s}resume=1", .{ run.page_url, sep }));
+    const resumed_s = try p.waitFor(.resumed, 0, 400);
+    run.log("resumed {d:.1} s after the navigation: {s}", .{ resumed_s - t0, try p.evaluate(arena, "JSON.stringify(window.vmResumed)") });
+    p.kind = .bigram;
+    _ = try p.check(arena, .{ .command = "test -e later || echo later-gone", .expect = &.{"later-gone"} });
+    _ = try p.check(arena, sums);
+}
+
+/// The memory this machine has free (0 if it doesn't say: only Linux does).
+fn availableMemory(run: *Run, arena: std.mem.Allocator) !u64 {
+    // (Read to its end: its size says 0, and readFileAlloc believes that.)
+    const file = Io.Dir.cwd().openFile(run.io, "/proc/meminfo", .{}) catch return 0;
+    defer file.close(run.io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(run.io, &buffer);
+    const text = reader.interface.allocRemaining(arena, .limited(64 << 10)) catch return 0;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.cutPrefix(u8, line, "MemAvailable:")) |rest| {
+        return (std.fmt.parseInt(u64, std.mem.trim(u8, rest, " kB"), 10) catch return 0) << 10;
+    };
+    return 0;
 }
 
 /// Types `text` on the display's canvas, a key at a time as a US keyboard has them (with Shift

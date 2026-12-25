@@ -708,7 +708,9 @@ export class Renderer {
     this.capacity = this.u32[R_CAPACITY];
     this.words = new Uint32Array(memory.buffer, ring + RING_DATA, this.capacity / 4);
     this.wake = new Int32Array(memory.buffer, wake, 1);
-    this.bytes = new Uint8Array(memory.buffer);
+    // (Not a view of all of it: over a machine with gigabytes of RAM it may be longer than a browser's
+    // typed arrays go.)
+    this.buffer = memory.buffer;
     this.ram = ram;
     this.ramBytes = ramBytes;
     this.screen = screen;
@@ -1228,7 +1230,7 @@ export class Renderer {
       const n = t.w;
       if (t.x + n > res.width) fail('outside the buffer');
       if (backing) {
-        backing.each(t.offset, n, (ram, k, at) => res.data.set(this.bytes.subarray(ram, ram + k), t.x + at));
+        backing.each(t.offset, n, (ram, k, at) => res.data.set(new Uint8Array(this.buffer, ram, k), t.x + at));
       } else {
         if (data.length < n) fail('too little data');
         res.data.set(data.subarray(0, n), t.x);
@@ -1247,7 +1249,7 @@ export class Renderer {
         const from = t.offset + layer * b.layerStride + row * b.stride;
         const to = (layer * b.h + row) * b.rowBytes;
         if (backing) {
-          backing.each(from, b.rowBytes, (ram, k, at) => out.set(this.bytes.subarray(ram, ram + k), to + at));
+          backing.each(from, b.rowBytes, (ram, k, at) => out.set(new Uint8Array(this.buffer, ram, k), to + at));
         } else {
           if (from + b.rowBytes > data.length) fail('too little data');
           out.set(data.subarray(from, from + b.rowBytes), to);
@@ -1281,7 +1283,7 @@ export class Renderer {
     if (res.target === T.buffer) {
       if (!res.data) return;
       if (t.x + t.w > res.width) fail('outside the buffer');
-      backing.each(t.offset, t.w, (ram, k, at) => this.bytes.set(res.data.subarray(t.x + at, t.x + at + k), ram));
+      backing.each(t.offset, t.w, (ram, k, at) => new Uint8Array(this.buffer, ram, k).set(res.data.subarray(t.x + at, t.x + at + k)));
       return;
     }
     if (!res.tex || res.fmt.depth) return;
@@ -1313,7 +1315,7 @@ export class Renderer {
       for (let row = 0; row < b.h; row++) {
         const from = t.offset + layer * b.layerStride + row * b.stride;
         const src = out.subarray(row * b.rowBytes, (row + 1) * b.rowBytes);
-        backing.each(from, b.rowBytes, (ram, k, at) => this.bytes.set(src.subarray(at, at + k), ram));
+        backing.each(from, b.rowBytes, (ram, k, at) => new Uint8Array(this.buffer, ram, k).set(src.subarray(at, at + k)));
       }
     }
     this.attach(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0);
@@ -1380,7 +1382,7 @@ export class Renderer {
     const bytes = new Uint8Array(v.buffer);
     res.data.set(bytes, q.offset);
     res.stale(q.offset, q.offset + 16);
-    res.backing?.each(q.offset, 16, (ram, k, at) => this.bytes.set(bytes.subarray(at, at + k), ram));
+    res.backing?.each(q.offset, 16, (ram, k, at) => new Uint8Array(this.buffer, ram, k).set(bytes.subarray(at, at + k)));
   }
 
   // Samplers and framebuffers.

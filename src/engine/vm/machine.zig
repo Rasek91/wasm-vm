@@ -145,8 +145,9 @@ pub const CodeMap = struct {
 /// The RAM pages written through a bus, for check mode (vm/check.zig): each page once, in the
 /// order of their first write since the last `clear`.
 pub const PageLog = struct {
-    /// Pages of RAM it can tell apart (4 GiB); writes above make it overflow.
-    const max_pages = 1 << 20;
+    /// Pages of RAM it can tell apart (8 GiB: two RAMs, the reference's too, fit into engine64's
+    /// 16 GiB); writes above make it overflow.
+    const max_pages = 2 << 20;
     /// RAM page numbers.
     pages: [16 << 10]u32 = undefined,
     n: u32 = 0,
@@ -190,6 +191,22 @@ pub const PageLog = struct {
         log.overflow = false;
     }
 };
+
+test PageLog {
+    const gpa = std.testing.allocator;
+    const log = try gpa.create(PageLog);
+    defer gpa.destroy(log);
+    log.* = .{};
+    // The last page of a reference machine's largest RAM is one it can tell apart, one more isn't.
+    log.note(100, 1);
+    log.note((8 << 30) - 1, 1);
+    log.note(200, 1);
+    try std.testing.expect(!log.overflow);
+    try std.testing.expectEqual(2, log.n);
+    try std.testing.expectEqual((8 << 30) - 4096, log.offset(1));
+    log.note(8 << 30, 1);
+    try std.testing.expect(log.overflow);
+}
 
 /// Flat guest-physical address space: RAM plus MMIO dispatch. RAM accesses may be unaligned.
 pub const Bus = struct {

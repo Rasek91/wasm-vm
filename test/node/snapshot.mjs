@@ -61,6 +61,21 @@ function encodeExportV1(meta, parts) {
   assert.deepEqual(blocksOf([[0, 16]], 8), [[[0, 8]], [[8, 8]]]);
 }
 
+// Past 4 GiB (a machine with 12 GiB of RAM): the addresses in memory, and the file's offsets in the
+// table, stay whole.
+{
+  const G = 2 ** 30;
+  const blocks = blocksOf([[5 * G - 4, 8], [13 * G, 6 * G]], G);
+  assert.equal(blocks.length, 7);
+  assert.deepEqual(blocks[0], [[5 * G - 4, 8], [13 * G, G - 8]]);
+  assert.deepEqual(blocks[6], [[19 * G - 8, 8]]);
+  const table = blocks.map((pieces, i) => ({ at: 4096 + i * 0.75 * G, size: 0.75 * G, length: piecesBytes(pieces) }));
+  const tableOffset = 4096 + 7 * 0.75 * G;
+  const bytes = encodeTable(table);
+  const back = decodeTable(bytes, { blocks, dataOffset: 4096, tableOffset, fileBytes: tableOffset + bytes.length });
+  assert.deepEqual(back.map(({ at, size, length }) => ({ at, size, length })), table);
+}
+
 // A "memory" with a data stream in extents: compressed block by block, out of order into a file,
 // then decompressed through the table into a fresh memory.
 {

@@ -183,7 +183,7 @@ const { nextName, noteOf, titleOf } = await import('../../web/snapinfo.js');
 const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { addDisk, enlargeDisk, finishMove, finishMoves, removeDisk, snapshotsWith } = await import('../../web/vmdisks.js');
 const { ownerOf } = await import('../../web/trust.js');
-const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
+const { applyRemembered, forgetSettings, problem, ramItems, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
 
 // Every file, { path: its contents }.
 function files(dir = root, at = '', out = {}) {
@@ -541,6 +541,23 @@ const oldData = async (place) => {
   await remember({ ...settingsOf(location), vm: 'gone', ram: '64' });
   await forgetSettings({ vm: 'gone', image: '' });
   assert.equal(JSON.parse(local.get('wasm-vm-settings')).images[''].ram, '640');
+
+  // RAM: up to 3072 MiB with engine32, 15360 with engine64, which a URL with more RAM and no engine
+  // of its own gets.
+  const page = (query) => settingsOf(new URL(`http://page.test/console.html${query}`));
+  assert.deepEqual([page('?ram=3072').mem, page('?ram=6144').mem, page('?ram=6144&mem=32').mem], ['', '64', '']);
+  assert.equal(new URL(settingsUrl({ ...page(''), ram: '6144', mem: '64' }, new URL('http://page.test/console.html'))).search, '?ram=6144&mem=64');
+  assert.deepEqual(['?ram=3072&mem=32', '?ram=3073', '?ram=15360'].map((q) => problem(page(q), true)), ['', '', '']);
+  assert.match(problem(page('?ram=3073&mem=32'), true), /more than 3072 MiB of RAM needs engine64/);
+  assert.match(problem({ ...page(''), ram: '4096' }, true), /needs engine64/);
+  for (const q of ['?ram=15361', '?ram=15', '?ram=6g']) assert.match(problem(page(q), true), /RAM must be 16 to 15360 MiB/);
+  // Without Memory64 (this browser: node here) engine64 can't run.
+  assert.match(problem(page('?ram=6144'), false), /no Memory64.*at most 3072 MiB of RAM/);
+  assert.match(problem(page('?mem=64'), false), /no Memory64/);
+  assert.equal(problem(page('?ram=3072'), false), '');
+  globalThis.window = { screen: { width: 1920, height: 1080 } }; // (not a phone)
+  assert.deepEqual(ramItems('5000').filter(([v]) => Number(v) > 2048),
+    [['3072', '3072 MiB'], ...['4096', '6144', '8192', '12288'].map((v) => [v, `${v} MiB (engine64)`]), ['5000', '5000 MiB']]);
 
   // #reset of one leaves the other. (The default VM's: only its image's snapshots, as before.)
   await snapshot(legacy, 'snap-of-another-image', { imageId: 'ff' });
