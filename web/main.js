@@ -20,8 +20,8 @@
 //                    the defaults; its disks are attached as virtio-blk and their chunks load lazily.
 //                    A full disk image (`wasm-vm image --disk`) has no kernel: the direct loader
 //                    boots the kernel, initrd and command line of the disk's boot configuration
-//                    (extlinux.conf, loader entries or grub.cfg; without one the newest kernel in
-//                    /boot or /), with the image's extra arguments.
+//                    (extlinux.conf, loader entries, unified kernel images or grub.cfg; without one
+//                    the newest kernel in /boot or /), with the image's extra arguments.
 //   ?vm=<id>         a VM of this browser (vms.js): its image, disks, snapshots and settings, instead
 //                    of ?image= (which opens the image's default VM, made the first time).
 //                    window.vmVms: { current, list(), create(name, { settings }) (another VM of this
