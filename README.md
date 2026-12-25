@@ -122,6 +122,9 @@ boots):
   dropped on the start page: it boots, a file written there is there after a reload, and the image on
   disk is as it was; with one byte more in it the page refuses it. Then the image copied into the
   browser, and the copy gone with its machine.
+- `disks`: the start page adds a blank disk of 1 GiB to a VM that is off: the guest makes a
+  filesystem on `/dev/vdb`, and a file on it is there after a reload; then the start page enlarges the
+  VM's first disk, and `resize2fs` grows the filesystem on it.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that.
@@ -205,11 +208,12 @@ with OpenGL, the full desktop with XFCE, a build box: engine64, 4 CPUs and 2 GiB
 hidden, check mode, which makes no machine of its own), another image by its URL, and a disk file of
 your computer (below), each to start at once or to name and change first. The first machine of an
 image is its default one, which its link opens too; the next ones have a disk of their own beside
-it, and so has one with a bigger disk.
+it, and so has one with a bigger disk or one more.
 "Create without starting" only puts it into the list. The settings are in groups: the machine (for a
 new one its name, the image: the demo, the desktop demo or another image's URL, and the disk's size;
-RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display (off or on, its
-size, its 3D, the keyboard layout, the desktop at boot: Weston, XFCE or none), the network (none,
+its disks: Add disk, Enlarge, Remove; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and
+the JIT), the display (off or on, its size, its 3D, the keyboard layout, the desktop at boot:
+Weston, XFCE or none), the network (none,
 the web only, a Wisp server's URL and token and the ports that lead into the guest, Tailscale with
 an auth key or its login, exit node and host name), storage (the shared folder, Reset disk), how it
 starts (as usual, which is the prebuilt boot snapshot where it applies, the page says whether; boot
@@ -1444,6 +1448,23 @@ image's data, which take no room. The filesystem on it is still the image's size
 the distributions grow it at boot, in the demo `apk add e2fsprogs-extra && resize2fs /dev/vda` does.
 A machine with a bigger disk boots instead of resuming the prebuilt boot snapshot.
 
+"Disks" in a machine's settings changes its disks (web/vmdisks.js), only while it's off: not open in a
+tab, nor suspended. A machine has up to 4:
+- Add disk: a blank one of 1 to 64 GiB, the last in the guest (`/dev/vdb`, ...). It takes storage only
+  as it's written. The guest formats it: `mkfs.ext4 /dev/vdb`.
+- Enlarge: up to 64 GiB, never smaller; the rest reads as zeros. The page moves a GPT's second header
+  to the new end at the next boot (web/gpt.js, as `sgdisk -e` does), the partition and the filesystem
+  are the guest's to grow, as above (`growpart` first if there is a partition). A default VM's
+  overlay moves into the VM's own directory: an older version of the page would start one of another
+  size over.
+- Remove: a disk that was added, with everything on it. Those after it move up a letter.
+
+Each disk has a serial number (`/dev/disk/by-id/virtio-<serial>` with udev, `/sys/block/vdb/serial`):
+`wasm-vm` for the first, `wasm-vm-2` ... for the image's others, and for an added one
+`wasm-vm-<8 digits of its own>`, which stays when another disk is removed. Snapshots are of the disks
+the machine had: those of a disk that is enlarged or removed are deleted with it (the page asks
+first), and one from before a disk was added can be resumed again once that disk is removed.
+
 A VM can also start from a disk file of your computer: "A disk file" on the start page, or drop the
 file there. It has to be a raw disk image (`.img`, `.raw`; not compressed, up to 256 GiB) of an arm64
 Linux: the direct loader (below) finds the kernel on it, and says why if there is none it can start,
@@ -1460,7 +1481,6 @@ in the browser. There are two ways to have it, chosen when the VM is made:
 
 A clone shares the file or the copy, and the copy goes with the last VM that has it. There's no link to
 such a VM for others, and its RAM is 1 GiB unless you choose another.
-
 A clone (web/clone.js) has a copy of what the other VM wrote to its disks, as they are now (while no
 tab has the VM open) or as one of its snapshots has them, and of its snapshots if you ask for them.
 The image stays shared, so a clone takes only the room of the writes in use; the page checks first

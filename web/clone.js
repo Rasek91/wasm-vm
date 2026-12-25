@@ -18,7 +18,7 @@
 import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
 import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
 import { fileOf, hex, overlaysStay, stableReader } from './snapshot.js';
-import { ROOT, VMS, leftOffAs, locked, newMac, readVm, snapshotsOf, storesOfVm, stored, suspendedAs, vmLock, vmSnapshots, write } from './vms.js';
+import { ROOT, VMS, fitsDisks, leftOffAs, locked, newMac, readVm, snapshotsOf, storesOfVm, stored, suspendedAs, vmLock, vmSnapshots, write } from './vms.js';
 
 const COPYING = 'copying';
 const PIECE = 4 << 20; // copied at a time
@@ -27,7 +27,7 @@ const SPARE = 4 << 20; // left free, for the record and what the browser itself 
 const bytesText = (n) => `${Math.ceil(n / 1e6).toLocaleString()} MB`;
 
 // Runs `f` with lock `name`, if it's free now; else throws `why`.
-function withLock(name, mode, why, f) {
+export function withLock(name, mode, why, f) {
   const locks = globalThis.navigator?.locks;
   if (!locks) return f();
   return locks.request(name, { mode, ifAvailable: true }, (lock) => {
@@ -37,7 +37,7 @@ function withLock(name, mode, why, f) {
 }
 
 // Whether the file `path` is there.
-async function exists(path) {
+export async function exists(path) {
   try {
     await fileOf(path);
     return true;
@@ -66,8 +66,9 @@ export async function removeHalfCopies() {
 }
 
 // Which snapshots of VM `vm` (`all`: its vmSnapshots) a clone can start from: those whose disk writes
-// are in its overlays (an import's are once it was resumed, check mode's never).
-export const cloneable = (all) => all.filter((m) => !m.check && m.disks?.length > 0 && m.disks.every((d) => !d.pending));
+// are in its overlays (an import's are once it was resumed, check mode's never), and which have the disks
+// it has now.
+export const cloneable = (vm, all) => all.filter((m) => !m.check && m.disks?.length > 0 && fitsDisks(vm, m) && m.disks.every((d) => !d.pending));
 
 const table = async (path, nChunks) => {
   const bytes = new Uint8Array(await (await fileOf(path)).arrayBuffer());
@@ -89,7 +90,8 @@ async function planDisk(vm, k, from, snapshots) {
   const readIndex = stableReader(`${store}/index`);
   const header = readIndexHeader(await readIndex(0, INDEX_HEADER));
   // (An index that doesn't fit is an empty file, or damaged: the VM would start it over.)
-  if (header?.chunkSize !== chunkSize || header.nChunks !== nChunks) {
+  // (A smaller one is of before the disk was enlarged: the VM didn't run since.)
+  if (header?.chunkSize !== chunkSize || header.nChunks > nChunks) {
     if (from) throw new Error('the snapshot\'s disk isn\'t there any more');
     return null;
   }
@@ -97,7 +99,8 @@ async function planDisk(vm, k, from, snapshots) {
     if (m.disks[k].instance !== header.instance) throw new Error(`the disk was reset since snapshot ${m.id} was taken`);
     return table(`${snapshotsOf(vm)}/${m.id}/disk${k}`, nChunks);
   };
-  const live = from ? await tableOf(from) : new Uint32Array((await readIndex(INDEX_HEADER, 4 * nChunks)).buffer);
+  const live = from ? await tableOf(from) : new Uint32Array(nChunks);
+  if (!from) live.set(new Uint32Array((await readIndex(INDEX_HEADER, 4 * header.nChunks)).buffer));
   const tables = new Map();
   for (const m of snapshots) if (!m.disks[k].pending) tables.set(m.id, await tableOf(m));
   // The slots any of them points to, numbered anew: the snapshots' first (the index's `frozen`), each
@@ -125,6 +128,7 @@ export async function cloneVm(id, { name, settings = null, from = null, snapshot
   await removeHalfCopies();
   const vm = await readVm(id);
   if (!vm) throw new Error('this machine was deleted in another tab');
+  if (vm.disks.some((d) => d.from)) throw new Error('its disk is being enlarged: reload the page'); // (vmdisks.js)
   const cloneId = crypto.randomUUID();
   const { default: _, ...rest } = vm;
   const record = { ...rest, id: cloneId, name, disks: vm.disks.map((d, k) => ({ ...d, store: `vms/${cloneId}/disks/${k}` })), mac: newMac(), settings,
@@ -147,7 +151,7 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
         }));
       }
     }
-    // (The snapshots of a disk that was reset since can't be resumed: they stay behind.)
+    // (The snapshots of a disk that was reset since, or of other disks, can't be resumed: they stay behind.)
     const metas = [];
     if (snapshots) {
       const instances = await Promise.all(storesOfVm(vm).map(async (store) => ((await exists(`${store}/index`)) ?
@@ -155,7 +159,7 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
       const all = await vmSnapshots(vm);
       const state = suspendedAs(vm, all) ?? leftOffAs(vm, all);
       // (The clone hasn't run yet, so nothing would say that a state from before the VM ran on isn't its state.)
-      metas.push(...all.filter((m) => (m.disks ?? []).every((d, k) => d.pending || d.instance === instances[k]))
+      metas.push(...all.filter((m) => fitsDisks(vm, m) && m.disks.every((d, k) => d.pending || d.instance === instances[k]))
         .map((m) => (m === state ? m : { ...m, suspended: undefined, auto: undefined })));
     }
     const disks = [];

@@ -98,6 +98,12 @@ aarch64
             <div class="field"><label for="f-smp">CPUs</label><select id="f-smp" name="smp"></select></div>
           </div>
           <div class="field" id="f-disk-box"><label for="f-disk">Disk</label><select id="f-disk" name="disk"></select></div>
+          <div class="field" id="f-disks-box">
+            <span class="label" id="disks-label">Disks</span>
+            <ul id="disks" class="disks" aria-labelledby="disks-label"></ul>
+            <div id="disks-why" class="muted small" hidden></div>
+            <button id="disk-add" class="btn" data-icon="plus" type="button">Add disk</button>
+          </div>
           <div class="field">
             <span class="label">Engine</span>
             <div class="choices" role="radiogroup" aria-label="Engine">

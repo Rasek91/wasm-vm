@@ -309,8 +309,9 @@ import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecret
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, defaultPlace, fileOfVm, hasWrites, heldLocks, holdVm, isBigger, leftOffAs, listVms, openDefault, placeOf, readVm, removeVm, showRunning, suspendedAs, updateVm,
-  vmDisks, vmLock, vmSnapshots } from './vms.js';
+import { createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
+  updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
+import { finishMove } from './vmdisks.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -980,7 +981,7 @@ const CLEAN_STOPS = ['self_loop', 'poweroff', 'reset'];
 // else null. Throws if the download or the import fails.
 // `window.vmPrebuilt.state` says what became of it: none (the image has none), not taken (`why`),
 // failed, resumed.
-async function prebuiltSnapshot(image, imageHex, place, imageRam, biggerDisk) {
+async function prebuiltSnapshot(image, imageHex, place, imageRam, changedDisks) {
   const json = new URL('boot-snapshot.json', image.base).href;
   // (Past the service worker: not kept in its caches, and streamed.)
   const response = await fetch(json, { cache: 'no-store' }).catch(() => null);
@@ -998,7 +999,7 @@ async function prebuiltSnapshot(image, imageHex, place, imageRam, biggerDisk) {
   if (!want('mem', j.mem, true)) return notTaken(`?mem=${params.get('mem')}, the snapshot's is ${j.mem}`);
   if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
   if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
-  if (biggerDisk) return notTaken('this VM\'s disk is bigger than the image\'s');
+  if (changedDisks) return notTaken('this VM has a bigger disk than the image\'s, or one more');
   if ((await listSnapshots(imageHex, place.snapshots)).length > 0) return notTaken('this browser has snapshots of the image');
   try {
     if (await hasWrites(place.disks)) return notTaken('this browser has disk writes of the image');
@@ -1280,15 +1281,17 @@ async function main() {
   // a bare program without an image has none, only snapshots).
   let place = { snapshots: SNAPSHOTS, disks: [] };
   let openElsewhere = false; // (in another tab)
-  let biggerDisk = false;
+  let changedDisks = false;
   if (image) {
     const of = { image: ownFile ? null : { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
     vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
-    place = placeOf(vm, image.disks);
-    biggerDisk = isBigger(vm, image.disks);
-    image.disks = vmDisks(vm, image.disks);
     openElsewhere = (await heldLocks()).has(vmLock(vm.id));
-    holdVm(vm.id);
+    // (Held first: from then on no other tab changes its disks. One that does is done in a moment.)
+    await Promise.race([holdVm(vm.id), new Promise((resolve) => setTimeout(resolve, 5000))]);
+    vm = (await finishMove(vm.id)) ?? vm;
+    place = placeOf(vm, image.disks);
+    changedDisks = otherDisks(vm, image.disks);
+    image.disks = vmDisks(vm, image.disks);
     runs = showRunning(vm.id);
     runs(poweredOn(powerState));
     // (What it wrote before images of other sites had disks of their own could be the site's.)
@@ -1298,7 +1301,7 @@ async function main() {
     }
     window.vmVms = { current: vm, list: listVms, remove: removeVm, create: (name, more = {}) => createVm({ ...of, name, ...more }) };
   }
-  if (diskIds.length > 0 && !overlay && !check) notSaved('?overlay=0: the disk\'s writes are kept in memory only', 'Without ?overlay=0 they\'re kept.');
+  if (image?.disks.length > 0 && !overlay && !check) notSaved('?overlay=0: the disk\'s writes are kept in memory only', 'Without ?overlay=0 they\'re kept.');
   const hashParams = new URLSearchParams(location.hash.slice(1));
   if (hashParams.has('reset')) {
     status('discarding the disk overlays and snapshots of this machine');
@@ -1425,7 +1428,7 @@ async function main() {
     [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k));
   if (prebuiltWanted) {
     try {
-      prebuilt = await prebuiltSnapshot(image, imageHex, place, ramMiB, biggerDisk);
+      prebuilt = await prebuiltSnapshot(image, imageHex, place, ramMiB, changedDisks);
     } catch (e) {
       window.vmPrebuilt = { state: 'failed', error: e.message };
       console.warn(`prebuilt boot snapshot: ${e.message}`);
@@ -1652,7 +1655,7 @@ async function main() {
   const engine = { hash: engineHash, state: engineState(module) };
   // (Check mode's: by the same build only, so that a replay is of the recorded run.)
   const resumes = (m) => m.engine === engineHash || (!m.check && readsMachine(engine, m));
-  const hasDisks = (m) => !m.check && m.disks.length > 0;
+  const hasDisks = (m) => !m.check && m.disks.length > 0 && (!vm || fitsDisks(vm, m));
   if (snapshot && !resumes(snapshot)) {
     if (hasDisks(snapshot)) offerDisks(snapshot);
     throw new Error(`snapshot ${snapshot.id} is of another engine build${check ? '' : ' that saves the machine another way (the page was updated since)'}`);
@@ -1770,7 +1773,7 @@ async function main() {
       // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...extra,
-        devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
+        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
         const done = await new Promise((resolve, reject) => {
           snapshots.done = { resolve, reject, saved: release };

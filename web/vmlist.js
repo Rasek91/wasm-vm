@@ -234,7 +234,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     const { vm, name, state } = v;
     const open = state === 'running' || state === 'open';
     const { writes, snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ writes: 0, snapshots: [], snapshotBytes: 0 }));
-    const from = cloneable(snapshots);
+    const from = cloneable(vm, snapshots);
     if (open && from.length === 0) {
       await ask({ title: `Clone "${name}"`, lines: ['It\'s open in another tab: close that tab first. Or take a snapshot there: a clone can start from one while the machine runs.'] });
       return;

@@ -47,6 +47,7 @@
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { fileLoader } from './diskfile.js';
+import { growGpt } from './gpt.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, watch } from './retry.js';
 import { SyncFiles, opfsDirectory, packPath, syncAccess } from './opfs.js';
 import { NetHost } from './net.js';
@@ -458,6 +459,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay, kept.find((k) => k.id === d.id)?.files),
         load: d.pack ? await packLoader(d) : d.of ? await fileLoader(d) : null, verify: !d.of, cacheBytes, readAhead: !check });
       disk.id = d.id;
+      disk.serial = d.serial;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check, onFull: diskFull,
         onError: (message) => postMessage({ type: 'disk-error', message }) }));
@@ -477,6 +479,11 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     }
     machine = { vm, memory, imageId, now, check, place };
     if (restore) postMessage({ type: 'disks-restored', ...(await (await snapshots()).restoreDisks({ disks: disks.map((d) => d.disk), place, meta: restore })) });
+    // A disk that got bigger since (the machine is off: a resumed one's kernel has its partitions).
+    for (const [k, d] of (resume ? [] : image?.disks ?? []).entries()) {
+      if (!d.resized) continue;
+      await growGpt(disks[k].disk).catch((e) => postMessage({ type: 'warning', message: `the partition table of disk ${k + 1} doesn't know its new size yet: ${e.message}` }));
+    }
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), place, meta: resume, pool: getPool });
       // Two machines resumed from one snapshot draw different random numbers (not in check mode,

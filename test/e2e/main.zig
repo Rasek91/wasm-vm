@@ -45,6 +45,10 @@
 //!             reads the file: a file written there is there after a reload, and the image is as it
 //!             was; one byte more in it, and the page refuses it. Picked with the file input, it is
 //!             copied into the browser, and deleting the VM removes the copy
+//!   disks     the start page adds a blank disk of 1 GiB to a VM that is off: in the guest it's
+//!             /dev/vdb, with a serial number of its own, and a filesystem and a file on it are there
+//!             after a reload; then the start page enlarges the VM's first disk, and resize2fs grows
+//!             the filesystem on it. (mkfs.ext4 and resize2fs come with apk unless the image has them.)
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
@@ -121,7 +125,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -401,7 +405,7 @@ fn e2e(run: *Run) !void {
     // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init
     // configures none).
     const only = run.options.only;
-    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.full) or only.contains(.reboot) or only.contains(.snapshot))) {
+    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.full) or only.contains(.reboot) or only.contains(.snapshot) or only.contains(.disks))) {
         run.wisp_port = if (run.options.wisp_port != 0) run.options.wisp_port else try freePort(io);
         const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{run.wisp_port});
         run.guest_port = try freePort(io);
@@ -480,6 +484,7 @@ fn e2e(run: *Run) !void {
                 .pause => pauseSuspend(&page, arena),
                 .vms => vms(&page, arena),
                 .file => diskFile(&page, arena),
+                .disks => disks(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
@@ -1471,6 +1476,73 @@ fn vms(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: the second VM is removed, the default one is listed", .{});
+}
+
+/// A VM of the image with a blank disk more, then with its first disk enlarged, both on the start
+/// page: what the guest writes to them stays, and its filesystem grows into the room.
+fn disks(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .plain);
+    const id = try p.evaluate(arena, "window.vmVms.create('e2e disks').then((vm) => vm.id)");
+    const settings = try std.fmt.allocPrint(arena, "button('{s}', 'Settings').click(), ''", .{id});
+    const pick = "document.getElementById('ask-size').value = String({d}), document.getElementById('ask-ok').click(), ''";
+    const listed = "!document.getElementById('ask').open && /{s}/.test(document.getElementById('disks').innerText) ? document.getElementById('disks').innerText : ''";
+    _ = try listSteps(p, arena, &.{
+        .{ .what = "a VM's disks in its settings", .do = settings, .until = "document.getElementById('disks').children.length === 1 && !document.getElementById('disk-add').disabled ? document.getElementById('disks').innerText : ''" },
+        .{ .what = "Add disk asks for a size", .do = "document.getElementById('disk-add').click(), ''", .until = "document.getElementById('ask').open ? document.getElementById('ask-text').innerText : ''" },
+        .{ .what = "added", .do = try std.fmt.allocPrint(arena, pick, .{1 << 30}), .until = try std.fmt.allocPrint(arena, listed, .{"1 GiB[^]*vdb, added"}) },
+    }) orelse {
+        run.log("skipped: the page has no start page", .{});
+        return;
+    };
+
+    const base = run.page_url[0 .. std.mem.findScalar(u8, run.page_url, '?') orelse run.page_url.len];
+    const net = try p.url(arena, .net, "");
+    const url = try std.fmt.allocPrint(arena, "{s}?vm={s}&mem={s}&smp={d}&fresh=1{s}", .{ base, id, run.options.mem, run.options.smp, net[std.mem.findScalar(u8, net, '#') orelse net.len ..] });
+    const file = try randomName(run, arena, "on-vdb-");
+    try p.navigate(arena, url);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "echo $(cat /sys/block/vda/serial) $(cat /sys/block/vdb/serial) $(cat /sys/block/vdb/size)", .expect = &.{ "wasm-vm wasm-vm-", " 2097152" } });
+    _ = try p.check(arena, .{ .command = "command -v mkfs.ext4 && command -v resize2fs || apk add e2fsprogs e2fsprogs-extra; mkfs.ext4 -V; resize2fs -V; echo", .expect = &.{ "mke2fs 1.", "resize2fs 1." }, .timeout_s = 240 });
+    _ = try p.check(arena, .{
+        .command = try std.fmt.allocPrint(arena, "mkfs.ext4 -q /dev/vdb && mount /dev/vdb /mnt && echo {s} > /mnt/e2e-disk && umount /mnt && sync && echo mkfs-$((40 + 2))", .{file}),
+        .expect = &.{"mkfs-42"},
+        .timeout_s = 120,
+    });
+    try p.reload(arena);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "mount /dev/vdb /mnt && cat /mnt/e2e-disk && df -m /mnt", .expect = &.{file} });
+    const before = try p.check(arena, .{ .command = "echo vda=$(cat /sys/block/vda/size)=", .expect = &.{"vda="} });
+    const sectors = try std.fmt.parseInt(u64, sectorsOf(before), 10);
+
+    // Off (this tab has the default VM again): its first disk to 8 GiB.
+    try p.open(arena, .plain);
+    const bigger: u64 = 8 << 30;
+    if (sectors * 512 >= bigger) return error.CheckFailed;
+    _ = try listSteps(p, arena, &.{
+        .{ .what = "both disks in its settings", .do = settings, .until = "document.getElementById('disks').children.length === 2 && !document.getElementById('disk-add').disabled ? document.getElementById('disks').innerText : ''" },
+        .{ .what = "Enlarge asks for a size", .do = "document.querySelector('#disks button[aria-label=\"Enlarge disk 1\"]').click(), ''", .until = "document.getElementById('ask').open ? document.getElementById('ask-text').innerText : ''" },
+        .{ .what = "enlarged", .do = try std.fmt.allocPrint(arena, pick, .{bigger}), .until = try std.fmt.allocPrint(arena, listed, .{"8 GiB[^]*vda[^]*vdb"}) },
+    });
+    try p.navigate(arena, url);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "echo vda=$(cat /sys/block/vda/size)=", .expect = &.{"vda=16777216="} });
+    _ = try p.check(arena, .{
+        .command = "resize2fs /dev/vda; [ $(df -m / | awk 'NR == 2 { print $2 }') -gt 7000 ] && echo grown-$((40 + 2)); df -h /",
+        .expect = &.{"grown-42"},
+        .timeout_s = 240,
+        .show = true,
+    });
+    _ = try p.check(arena, .{ .command = "mount /dev/vdb /mnt && cat /mnt/e2e-disk", .expect = &.{file} });
+    try p.open(arena, .plain);
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena, "window.vmVms.remove('{s}').then(() => '')", .{id}));
+}
+
+/// The number in "vda=<number>=".
+fn sectorsOf(text: []const u8) []const u8 {
+    var parts = std.mem.splitScalar(u8, text[std.mem.find(u8, text, "vda=").?..], '=');
+    _ = parts.first();
+    return parts.next() orelse "";
 }
 
 /// What tells a machine from its clone: its network card's MAC address and its random numbers.

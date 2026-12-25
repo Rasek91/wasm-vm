@@ -15,12 +15,14 @@
 // guest's own, several sequences at once, not after random reads, zeros, or in check mode.
 // The browser's storage full (a store without room, then with it): the requests held and carried out
 // in order later, nothing lost meanwhile, and the warning before that (web/space.js).
+// A disk that was enlarged: its overlay grows, its GPT's copy moves (web/gpt.js).
 // And what a disk of somebody's vm.json may say: never where the page keeps its data.
 // Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
 import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay, imageDisks } from '../../web/disk.js';
 import { chunkCacheBytes, defaultRam } from '../../web/device.js';
+import { crc32, growGpt } from '../../web/gpt.js';
 import { packPath } from '../../web/opfs.js';
 import { lowSpace, watchSpace } from '../../web/space.js';
 import { BOOT_PATIENCE_MS, fetchRetry, networkBack, readProgress, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
@@ -372,6 +374,125 @@ const tests = {
     o.put(1, new Uint8Array(CHUNK));
     bad.write('index', 64 + 4 * 2, new Uint8Array(Uint32Array.of(7).buffer));
     assert.throws(() => new Overlay(bad, CHUNK, N), /damaged/);
+  },
+
+  // A disk that was enlarged (web/vmdisks.js): the same overlay with more chunks, zeros past the old end.
+  async 'an enlarged disk keeps its writes and reads zeros after them, whatever write the growing stopped at'() {
+    const big = (store) => {
+      const s = spec();
+      return new Disk({ ...s, size: 3 * s.size, chunks: [...s.chunks, ...new Array(2 * N).fill(null)] }, { verify: false, overlay: new Overlay(store, CHUNK, 3 * N) });
+    };
+    let interrupted = 0;
+    for (let k = 0; ; k++) {
+      const store = new MemoryStore();
+      const old = disk(store);
+      const { instance } = old.overlay;
+      await write(old, 7 * CHUNK + 100, Uint8Array.of(42, 43));
+      old.zeroes(2 * CHUNK, CHUNK);
+      old.flush();
+      let left = k;
+      const real = store.write;
+      store.write = (...args) => {
+        if (left-- === 0) throw new Error('crash');
+        return real.apply(store, args);
+      };
+      let whole = true;
+      try {
+        big(store);
+      } catch {
+        whole = false;
+      }
+      store.write = real;
+      const d = big(store);
+      assert.ok(d.overlay.reopened);
+      assert.equal(d.overlay.instance, instance);
+      assert.deepEqual([...(await read(d, 7 * CHUNK + 99, 4))], [8, 42, 43, 8]);
+      assert.deepEqual([(await read(d, 2 * CHUNK, 1))[0], (await read(d, 6 * CHUNK, 1))[0]], [0, 7]);
+      assert.ok((await read(d, 8 * CHUNK, 16 * CHUNK)).every((b) => b === 0));
+      await write(d, 23 * CHUNK, Uint8Array.of(9));
+      d.flush();
+      assert.equal((await read(big(store), 23 * CHUNK, 1))[0], 9);
+      // Never the other way: the smaller disk doesn't start it over.
+      assert.throws(() => disk(store), /bigger disk's/);
+      if (whole) break;
+      interrupted++;
+    }
+    assert.ok(interrupted >= 2); // (the entries, the header)
+  },
+
+  // A GPT after the disk grew (web/gpt.js).
+  async 'the copy of a GPT moves to the end of a bigger disk, and an interrupted move leaves a valid one'() {
+    const SECTORS = (N * CHUNK) / 512;
+    const table = (last) => {
+      const out = new Uint8Array((last + 1) * 512);
+      const v = new DataView(out.buffer);
+      out.set([0, 2, 0, 0xee, 255, 255, 255], 446 + 1);
+      v.setUint32(446 + 8, 1, true);
+      v.setUint32(446 + 12, last, true);
+      out.set([0x55, 0xaa], 510);
+      const entries = new Uint8Array(4 * 128);
+      entries.fill(0x77, 0, 48);
+      const header = (at, other, entriesAt) => {
+        out.set(new TextEncoder().encode('EFI PART'), at);
+        v.setUint32(at + 8, 0x10000, true);
+        v.setUint32(at + 12, 92, true);
+        for (const [o, n] of [[24, at / 512], [32, other], [40, 3], [48, last - 2], [72, entriesAt]]) v.setBigUint64(at + o, BigInt(n), true);
+        out.fill(0xab, at + 56, at + 72);
+        v.setUint32(at + 80, 4, true);
+        v.setUint32(at + 84, 128, true);
+        v.setUint32(at + 88, crc32(entries), true);
+        v.setUint32(at + 16, crc32(out.subarray(at, at + 92)), true);
+      };
+      out.set(entries, 2 * 512);
+      out.set(entries, (last - 1) * 512);
+      header(512, last, 2);
+      header(last * 512, 1, last - 1);
+      return out;
+    };
+    assert.equal(crc32(new TextEncoder().encode('123456789')), 0xcbf43926);
+    const grown = async (bytes) => {
+      const d = new Disk({ base: null, size: 2 * N * CHUNK, chunk_size: CHUNK, chunks: new Array(2 * N).fill(null) }, { verify: false, overlay: new Overlay(new MemoryStore(), CHUNK, 2 * N) });
+      await d.write(0, [bytes]);
+      return d;
+    };
+    const last = 2 * SECTORS - 1;
+    const want = table(last);
+    const d = await grown(table(SECTORS - 1));
+    assert.equal(await growGpt(d), true);
+    const all = await read(d, 0, d.size);
+    assert.deepEqual(all.subarray(0, 3 * 512), want.subarray(0, 3 * 512));
+    assert.deepEqual(all.subarray((last - 1) * 512), want.subarray((last - 1) * 512));
+    // Once is enough, and nothing is touched without a GPT, or with a damaged one.
+    assert.equal(await growGpt(d), false);
+    const bad = table(SECTORS - 1);
+    bad[512 + 60] ^= 1;
+    const entry = table(SECTORS - 1);
+    entry[2 * 512] ^= 1;
+    for (const bytes of [new Uint8Array(512), bad, entry]) {
+      const x = await grown(bytes);
+      const before = await read(x, 0, x.size);
+      assert.equal(await growGpt(x), false);
+      assert.deepEqual(await read(x, 0, x.size), before);
+    }
+    // Stopped before any of its writes: the first header is the old one or the new one, with its copy in place.
+    for (let k = 0; k < 3; k++) {
+      const x = await grown(table(SECTORS - 1));
+      const real = x.write;
+      let left = k;
+      x.write = (...args) => {
+        if (left-- === 0) throw new Error('crash');
+        return real.apply(x, args);
+      };
+      await assert.rejects(growGpt(x), /crash/);
+      const now = await read(x, 0, x.size);
+      const copy = Number(new DataView(now.buffer).getBigUint64(512 + 32, true));
+      assert.equal(copy, k < 2 ? SECTORS - 1 : last);
+      const whole = table(copy);
+      assert.deepEqual(now.subarray(copy * 512, copy * 512 + 512), whole.subarray(copy * 512));
+      assert.deepEqual(now.subarray(512, 1024), whole.subarray(512, 1024));
+      x.write = real;
+      assert.equal(await growGpt(x), k < 2);
+    }
   },
 
   async 'after a freeze writes copy the chunk, and adopt goes back to the frozen state'() {
