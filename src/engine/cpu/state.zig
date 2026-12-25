@@ -131,6 +131,9 @@ pub const FastTlb = extern struct {
     /// log2 of the largest mapping a page was filled from, per VA half (0 lower, 1 upper),
     /// since that half was last dropped: 12 (or less) if all were 4 KiB pages.
     shift: [2]u8 = .{ 0, 0 },
+    /// Whether EL1's table may have pages that EL0 may access too, per VA half: `dropUser` drops
+    /// them.
+    user: [2]bool = .{ false, false },
 
     /// The ways per set of `el`'s table.
     pub fn ways(el: u1) usize {
@@ -242,6 +245,7 @@ pub const FastTlb = extern struct {
         t.el = @splat(@splat(.{}));
         t.n_lower = 0;
         t.shift = .{ 0, 0 };
+        t.user = .{ false, false };
     }
 
     /// Drops the lower half (TTBR0) pages.
@@ -254,6 +258,34 @@ pub const FastTlb = extern struct {
         } else for (&t.el) |*table| for (table) |*e| dropLower(e);
         t.n_lower = 0;
         t.shift[0] = 0;
+        t.user[0] = false;
+    }
+
+    /// Drops the pages that EL0 may access from EL1's table, when PSTATE.PAN gets set (and those of
+    /// EL1 alone in the same half: nothing here tells them apart, and the kernel has its own in the
+    /// other). EL1's table gets no more of them until PAN is clear again (vm/machine.zig
+    /// `translateData`). Every exception from EL0 comes here: mostly there is nothing to drop.
+    pub inline fn dropUser(t: *FastTlb) void {
+        if (t.user[0] or t.user[1]) t.dropUserPages();
+    }
+
+    noinline fn dropUserPages(t: *FastTlb) void {
+        if (t.user[0] and t.n_lower <= max_lower) {
+            // Off the list too: it would only grow while the kernel sets and clears PAN.
+            var n: u32 = 0;
+            for (t.lower[0..t.n_lower]) |k| {
+                if (k >= entries) dropLower(&t.el[1][k - entries]) else {
+                    t.lower[n] = k;
+                    n += 1;
+                }
+            }
+            t.n_lower = n;
+        } else if (t.user[0]) for (&t.el[1]) |*e| dropLower(e);
+        if (t.user[1]) for (&t.el[1]) |*e| {
+            const page = e.page() orelse continue;
+            if (page >> 55 & 1 != 0) e.* = .{};
+        };
+        t.user = .{ false, false };
     }
 
     fn dropLower(e: *Entry) void {
@@ -292,7 +324,9 @@ pub const State = extern struct {
     /// PSTATE.IL: the last exception return was illegal, so the next instruction takes an
     /// Illegal State exception.
     il: u8 = 0,
-    _pad: u8 = 0,
+    /// PSTATE.PAN: EL1's loads and stores fault on pages that EL0 may access (LDTR and STTR
+    /// don't). Set it with `exception.setPan`.
+    pan: u8 = 0,
     /// Pending interrupt lines (bit 0 IRQ, bit 1 FIQ), raised by the interrupt controller
     /// (dev/gic.zig) and checked between dispatch steps. May be written by other threads.
     irq: u32 = 0,
@@ -325,7 +359,7 @@ pub const State = extern struct {
 const reset_regs = blk: {
     var r: [Reg.count]u64 = @splat(0);
     r[@intFromEnum(Reg.daif)] = daif_all;
-    r[@intFromEnum(Reg.sctlr_el1)] = @import("sysreg.zig").sctlr_res1;
+    r[@intFromEnum(Reg.sctlr_el1)] = @import("sysreg.zig").sctlr_reset;
     r[@intFromEnum(Reg.excl_addr)] = excl_none;
     r[@intFromEnum(Reg.mpidr_el1)] = 1 << 31;
     break :blk r;
@@ -371,6 +405,22 @@ test FastTlb {
     try std.testing.expect(t.lookup(1, user + 0x7000, user + 0x7000, false) == null);
     try std.testing.expect(t.lookup(1, kernel, kernel, false) != null);
 
+    // PAN set: EL1's lower half goes, and its upper half only if EL0 may access a page there.
+    t.fill(0, user, .{ .read = user, .span = ~@as(u64, 0xfff) });
+    t.fill(1, user, .{ .read = user, .span = ~@as(u64, 0xfff) });
+    t.dropUser();
+    try std.testing.expect(t.lookup(1, user, user, false) != null);
+    t.user[0] = true;
+    t.dropUser();
+    try std.testing.expect(t.lookup(1, user, user, false) == null);
+    try std.testing.expect(t.lookup(0, user, user, false) != null);
+    try std.testing.expect(t.lookup(1, kernel, kernel, false) != null);
+    try std.testing.expectEqual(1, t.n_lower);
+    t.user[1] = true;
+    t.dropUser();
+    try std.testing.expect(t.lookup(1, kernel, kernel, false) == null);
+    try std.testing.expectEqual(.{ false, false }, .{ t.user[0], t.user[1] });
+
     // Upper-half pages stay; more fills than `lower` holds: everything is scanned.
     t.fill(0, user, .{ .read = user, .span = ~@as(u64, 0xfff) });
     t.fill(0, kernel, .{ .read = kernel, .span = ~@as(u64, 0xfff) });
@@ -378,6 +428,10 @@ test FastTlb {
         const va = 0x1080_0000 + k * 0x1000;
         t.fill(0, va, .{ .read = va, .span = ~@as(u64, 0xfff) });
     }
+    t.fill(1, user, .{ .read = user, .span = ~@as(u64, 0xfff) });
+    t.user[0] = true;
+    t.dropUser();
+    try std.testing.expect(t.lookup(1, user, user, false) == null);
     t.flushLower();
     for (&t.el) |*table| for (table) |*e| {
         if (e.read != FastTlb.invalid) try std.testing.expect(e.read >> 55 & 1 != 0);

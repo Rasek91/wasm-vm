@@ -71,10 +71,14 @@ pub const sctlr_dze = 1 << 14;
 pub const sctlr_uct = 1 << 15;
 pub const sctlr_wxn = 1 << 19;
 pub const sctlr_uci = 1 << 26;
-/// RES1 in ARMv8.0: bits 29, 28, 23, 22, 20 and 11.
-pub const sctlr_res1 = 0x30d0_0800;
-/// M, A, C, SA, SA0, CP15BEN, ITD, SED, UMA, I, DZE, UCT, nTWI, nTWE, WXN, UCI. No big-endian.
-const sctlr_mask = 0x040d_d3bf;
+/// Exceptions to EL1 leave PSTATE.PAN as it is (0: they set it).
+pub const sctlr_span = 1 << 23;
+/// RES1 in ARMv8.1: bits 29, 28, 22, 20 and 11.
+pub const sctlr_res1 = 0x3050_0800;
+/// SPAN was RES1 in ARMv8.0: a guest that doesn't know of PAN leaves it set.
+pub const sctlr_reset = sctlr_res1 | sctlr_span;
+/// M, A, C, SA, SA0, CP15BEN, ITD, SED, UMA, I, DZE, UCT, nTWI, nTWE, WXN, SPAN, UCI. No big-endian.
+const sctlr_mask = 0x048d_d3bf;
 
 // TCR_EL1 fields.
 pub const tcr_epd0 = 1 << 7;
@@ -89,7 +93,7 @@ pub const tcr_e0pd1 = 1 << 56;
 /// T0SZ, EPD0, IRGN0, ORGN0, SH0, TG0, T1SZ, A1, EPD1, IRGN1, ORGN1, SH1, TG1, IPS, AS, TBI0/1.
 const tcr_mask = 0x77_ffff_ffbf | tcr_e0pd0 | tcr_e0pd1;
 
-const spsr_mask = 0xf030_03df;
+const spsr_mask = 0xf070_03df;
 
 // The guest CPU, as the ID registers describe it: ARMv8.0-A, AArch64 only at EL0 and EL1 (no
 // EL2/EL3), 4K granule only, 48-bit PA, 16-bit ASIDs, no PMU, two breakpoints and watchpoints
@@ -112,6 +116,9 @@ const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
 pub const id_aa64isar0 = 0x0010_1001_1021_2120;
 /// DPB (1: DC CVAP), LRCPC (2: LDAPR, LDAPUR and STLUR): `dcpop lrcpc ilrcpc`.
 pub const id_aa64isar1 = 0x0020_0001;
+/// PAN (2: with AT S1E1RP and S1E1WP): else kernels with CONFIG_ARM64_SW_TTBR0_PAN switch TTBR0 on
+/// every entry, exit and access to user memory instead (cpu/exception.zig `setPan`).
+const id_aa64mmfr1 = 2 << 20;
 /// E0PD: with KASLR, Linux then keeps the kernel's mappings global instead of turning on KPTI.
 const id_aa64mmfr2 = 1 << 60;
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
@@ -141,6 +148,7 @@ pub fn info(e: Enc) ?Info {
         enc(3, 0, 4, 1, 0) => .{ .storage = .special }, // SP_EL0
         enc(3, 0, 4, 2, 0) => .{ .storage = .special, .engine_write = true }, // SPSel
         enc(3, 0, 4, 2, 2) => .{ .storage = .special, .write = false }, // CurrentEL
+        enc(3, 0, 4, 2, 3) => .{ .storage = .special, .engine_write = true }, // PAN
         enc(3, 3, 4, 2, 0) => .{ .storage = .{ .reg = .nzcv }, .el0 = .rw, .mask = 0xf000_0000 },
         // Unmasking may make a pending interrupt deliverable, so writes end the block.
         enc(3, 3, 4, 2, 1) => .{ .storage = .{ .reg = .daif }, .el0 = .uma, .mask = state.daif_all, .engine_write = true },
@@ -209,6 +217,7 @@ pub fn idRegister(crm: u4, op2: u3) u64 {
         },
         7 => switch (op2) {
             0 => id_aa64mmfr0,
+            1 => id_aa64mmfr1,
             2 => id_aa64mmfr2,
             else => 0,
         },
@@ -247,6 +256,7 @@ pub fn read(s: *const State, e: Enc, i: Info) Error!u64 {
             enc(3, 0, 4, 1, 0) => if (s.spsel == 0) error.Undefined else s.get(.sp_el0),
             enc(3, 0, 4, 2, 0) => s.spsel,
             enc(3, 0, 4, 2, 2) => @as(u64, s.el) << 2,
+            enc(3, 0, 4, 2, 3) => @as(u64, s.pan) << 22,
             enc(3, 0, 12, 1, 0) => blk: {
                 const lines = @atomicLoad(u32, &s.irq, .monotonic);
                 break :blk @as(u64, lines & 1) << 7 | @as(u64, lines >> 1 & 1) << 6;
@@ -290,6 +300,7 @@ pub fn write(s: *State, e: Enc, i: Info, v: u64) Error!Effect {
                 s.set(.sp_el0, v);
             },
             enc(3, 0, 4, 2, 0) => exception.selectSp(s, @intCast(s.el), @intCast(v & 1)),
+            enc(3, 0, 4, 2, 3) => exception.setPan(s, @truncate(v >> 22)),
             else => {
                 timer.write(s, e, v);
                 return .timer;

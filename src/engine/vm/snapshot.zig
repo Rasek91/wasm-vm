@@ -50,6 +50,7 @@ const Machine = machine.Machine;
 const state = @import("../cpu/state.zig");
 const State = state.State;
 const smp = @import("../cpu/smp.zig");
+const exception = @import("../cpu/exception.zig");
 const sysreg = @import("../cpu/sysreg.zig");
 const timer = @import("../dev/timer.zig");
 const gic = @import("../dev/gic.zig");
@@ -575,7 +576,8 @@ fn saveCpu(s: *const State, mb: *smp.Mailbox, w: *Writer) Error!void {
     try w.value(s.regs);
     try w.value(s.pc);
     try w.value(s.insns);
-    try w.value([3]u8{ s.el, s.spsel, s.il });
+    // (PAN came later: snapshots from before have it clear, as those guests' kernels expect.)
+    try w.value([3]u8{ s.el, s.spsel, s.il | s.pan << 1 });
     try w.value(s.v);
     try w.value(s.timer);
     mb.lock.acquire();
@@ -592,8 +594,10 @@ fn loadCpu(s: *State, mb: *smp.Mailbox, r: *Reader, virtual_time: bool) Error!vo
     sysreg.normalize(s);
     s.pc = try r.value(u64);
     s.insns = try r.value(u64);
-    s.el, s.spsel, s.il = try r.value([3]u8);
-    if (s.el > 1 or s.spsel > s.el or s.il > 1) return error.Corrupt;
+    s.el, s.spsel, const bits = try r.value([3]u8);
+    if (s.el > 1 or s.spsel > s.el or bits > 3) return error.Corrupt;
+    s.il = bits & 1;
+    s.pan = bits >> 1;
     s.v = try r.value(@TypeOf(s.v));
     s.timer = try r.value(timer.Timer);
     if (s.insns >= max_count or !timer.valid(s)) return error.Corrupt;
@@ -847,6 +851,7 @@ test "save and load a machine: vCPUs, devices, RAM and the display pool" {
     s.insns = 123_456;
     s.el = 0;
     s.spsel = 0;
+    s.pan = 1;
     s.timer.cval = .{ 5000, 6000 };
     s.timer.ctl = .{ timer.ctl_enable, 0 };
     s.fast_tlb.el[0][3].read = 0x3000;
@@ -946,6 +951,7 @@ test "save and load a machine: vCPUs, devices, RAM and the display pool" {
     try std.testing.expectEqual(state.excl_none, t.get(.excl_addr));
     try std.testing.expectEqual(s.v[7], t.v[7]);
     try std.testing.expectEqual(.{ s.pc, s.insns, @as(u8, 0), @as(u8, 0) }, .{ t.pc, t.insns, t.el, t.spsel });
+    try std.testing.expectEqual(.{ 0, 1 }, .{ t.il, t.pan });
     try std.testing.expectEqual(s.timer.cval, t.timer.cval);
     try std.testing.expectEqual(s.timer.ctl, t.timer.ctl);
     try std.testing.expectEqual(1, t.timer.idled);
@@ -1307,6 +1313,9 @@ test "load refuses what no machine saves: requests outside RAM, loops, numbers l
             r.t.machine.gpu.mode[0] = std.math.maxInt(u32);
         }
         // The vCPUs, their timers, the GIC, the clock, counters.
+        fn morePstate(r: Rig) void {
+            r.t.state.il = 4;
+        }
         fn el0OnItsOther(r: Rig) void {
             r.t.state.el = 0;
             r.t.state.spsel = 1;
@@ -1340,7 +1349,7 @@ test "load refuses what no machine saves: requests outside RAM, loops, numbers l
             r.t.machine.console.stats.kicks = max;
         }
     };
-    inline for (.{ "", "pieceBeyondRam", "pieceFarAway", "pieceOverflows", "writeBeyondRam", "totalTooLong", "totalTooShort", "halfSector", "beyondDisk", "sectorOverflows", "tooManyPieces", "flushWithData", "discardBeyondDisk", "otherKind", "otherId", "oldId", "statusBeyondRam", "waitsTwice", "neverWaits", "oddQueue", "largeQueue", "readyWithoutSize", "itsOwnParent", "parentsInALoop", "noParent", "parentOutside", "parentFarOutside", "upwards", "aPath", "noName", "rootNamed", "rootGone", "tooFewRefs", "tooManyRefs", "notOpen", "sameFid", "fidOfNothing", "fidOutside", "tinyMessages", "pixelsOutside", "tooFewUnits", "huge", "sharedUnits", "unitsNotInUse", "longTable", "scanoutOutside", "scanoutOverflows", "scanoutOfNothing", "hugeMode", "el0OnItsOther", "noRate", "highSpeed", "counterEnds", "counterStartsLater", "insnsEnd", "floorEnds", "runningTooMany", "clockFarOff", "countedAll", "" }) |name| {
+    inline for (.{ "", "pieceBeyondRam", "pieceFarAway", "pieceOverflows", "writeBeyondRam", "totalTooLong", "totalTooShort", "halfSector", "beyondDisk", "sectorOverflows", "tooManyPieces", "flushWithData", "discardBeyondDisk", "otherKind", "otherId", "oldId", "statusBeyondRam", "waitsTwice", "neverWaits", "oddQueue", "largeQueue", "readyWithoutSize", "itsOwnParent", "parentsInALoop", "noParent", "parentOutside", "parentFarOutside", "upwards", "aPath", "noName", "rootNamed", "rootGone", "tooFewRefs", "tooManyRefs", "notOpen", "sameFid", "fidOfNothing", "fidOutside", "tinyMessages", "pixelsOutside", "tooFewUnits", "huge", "sharedUnits", "unitsNotInUse", "longTable", "scanoutOutside", "scanoutOverflows", "scanoutOfNothing", "hugeMode", "morePstate", "el0OnItsOther", "noRate", "highSpeed", "counterEnds", "counterStartsLater", "insnsEnd", "floorEnds", "runningTooMany", "clockFarOff", "countedAll", "" }) |name| {
         errdefer std.debug.print("case {s}\n", .{name});
         const m = &a.t.machine;
         m.resetDevices();
@@ -1365,6 +1374,30 @@ test "load refuses what no machine saves: requests outside RAM, loops, numbers l
         try std.testing.expectEqual(4, c.server.nodeCount());
         try std.testing.expectEqual(2, c.server.fidCount());
     }
+}
+
+test "a guest from a snapshot older than PAN stays without it" {
+    const gpa = std.testing.allocator;
+    const a = try Rig.create(gpa, 1, false);
+    defer a.destroy(gpa);
+    const s = &a.t.state;
+    // As an older build saved it: PSTATE.PAN and SPSR_EL1.PAN 0, SCTLR_EL1.SPAN (RES1) always set.
+    s.el = 0;
+    s.spsel = 0;
+    s.set(.sctlr_el1, 0x30d0_0800);
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    var states: [smp.max_cpus]*State = undefined;
+    const saved = try save(&a.t.machine, a.parts(&states), 0, test_image, 0, buf);
+    const snap = try gpa.dupe(u8, buf[0..saved.len]);
+    defer gpa.free(snap);
+    s.pan = 1;
+    s.set(.sctlr_el1, sysreg.sctlr_res1);
+    var why: std.Io.Writer = .fixed(&.{});
+    _ = try load(&a.t.machine, a.parts(&states), test_image, snap, buf, &why);
+    try std.testing.expectEqual(0, s.pan);
+    exception.takeSync(s, .svc, 0, s.pc);
+    try std.testing.expectEqual(.{ 1, 0 }, .{ s.el, s.pan });
 }
 
 test "load masks the bits of system registers that a guest can't set" {
@@ -1485,7 +1518,7 @@ test "what snapshots hold and what a resumed guest relies on: raise format_versi
         \\format 1, layout 350be5cc991befa4
         \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 354 ram 4 pool 4
         \\map: 8000000 8010000 9020000 a000000 40000000 35 48
-        \\cpu: f0570 b444c004 4 62500000 4.0=1100000000000011 5.0=101006 6.0=10100110212120 6.1=200001 7.0=f000025 7.2=1000000000000000
+        \\cpu: f0570 b444c004 4 62500000 4.0=1100000000000011 5.0=101006 6.0=10100110212120 6.1=200001 7.0=f000025 7.1=200000 7.2=1000000000000000
         \\features: 2:110006246 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002
     , text.written());
 }

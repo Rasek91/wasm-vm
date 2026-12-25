@@ -215,9 +215,9 @@ pub const Check = struct {
             w.print("v{d} = 0x{x:0>32}, the interpreter has 0x{x:0>32}", .{ r, got, want }) catch {};
             return false;
         }
-        if (s.pc != ref.pc or s.insns != ref.insns or s.el != ref.el or s.spsel != ref.spsel or s.il != ref.il) {
-            w.print("pc 0x{x} at EL{d}{s} after {d} instructions, the interpreter is at 0x{x} at EL{d}{s} after {d}", .{
-                s.pc, s.el, if (s.spsel == 1) "h" else "t", s.insns, ref.pc, ref.el, if (ref.spsel == 1) "h" else "t", ref.insns,
+        if (s.pc != ref.pc or s.insns != ref.insns or s.el != ref.el or s.spsel != ref.spsel or s.il != ref.il or s.pan != ref.pan) {
+            w.print("pc 0x{x} at EL{d}{s} with PAN {d} after {d} instructions, the interpreter is at 0x{x} at EL{d}{s} with PAN {d} after {d}", .{
+                s.pc, s.el, if (s.spsel == 1) "h" else "t", s.pan, s.insns, ref.pc, ref.el, if (ref.spsel == 1) "h" else "t", ref.pan, ref.insns,
             }) catch {};
             return false;
         }

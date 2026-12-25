@@ -1109,17 +1109,17 @@ pub const Machine = struct {
     /// after: a TLBI ...IS that didn't see it published came before (the store and the
     /// sender's read of it are seq_cst, and the sender's DSB and the fence here order the
     /// descriptor's write and the walk), so the walk sees the tables as that TLBI left them.
-    fn translate(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, el: u1) mmu.Result {
+    fn translate(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, as: mmu.As) mmu.Result {
         const s = cpu.state;
-        const result = mmu.translate(&m.bus, s, cpu.tlb, va, kind, el);
+        const result = mmu.translate(&m.bus, s, cpu.tlb, va, kind, as);
         switch (result) {
-            .ok => |map| if (map.global and va >> 55 & 1 == 0 and !cpu.cache.low_global) return m.lowGlobal(cpu, va, kind, el, result),
+            .ok => |map| if (map.global and va >> 55 & 1 == 0 and !cpu.cache.low_global) return m.lowGlobal(cpu, va, kind, as, result),
             .fault => {},
         }
         return result;
     }
 
-    noinline fn lowGlobal(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, el: u1, result: mmu.Result) mmu.Result {
+    noinline fn lowGlobal(m: *Machine, cpu: Vcpu, va: u64, kind: mmu.Access, as: mmu.As, result: mmu.Result) mmu.Result {
         const s = cpu.state;
         // (With the MMU off nothing is cached that TLB maintenance reaches.)
         if (s.get(.sctlr_el1) & sysreg.sctlr_m == 0) return result;
@@ -1130,12 +1130,13 @@ pub const Machine = struct {
         m.publishLowGlobal(cpu, true);
         smp.fence();
         cpu.tlb.flushVa(tlb.normalize(va), null);
-        return mmu.translate(&m.bus, s, cpu.tlb, va, kind, el);
+        return mmu.translate(&m.bus, s, cpu.tlb, va, kind, as);
     }
 
-    /// AT S1E1R/W and S1E0R/W: the PAR_EL1 value for translating `va` (through `translate`).
-    pub fn translateAt(m: *Machine, cpu: Vcpu, va: u64, write: bool, el: u1) u64 {
-        return mmu.par(m.translate(cpu, va, if (write) .write else .read, el));
+    /// AT S1E1R/W, S1E1RP/WP and S1E0R/W: the PAR_EL1 value for translating `va` (through
+    /// `translate`).
+    pub fn translateAt(m: *Machine, cpu: Vcpu, va: u64, write: bool, as: mmu.As) u64 {
+        return mmu.par(m.translate(cpu, va, if (write) .write else .read, as));
     }
 
     /// Sets the instruction count at which JIT regions leave, unless that would hide a kick.
@@ -1437,7 +1438,7 @@ pub const Machine = struct {
     /// page.
     fn fetch(m: *Machine, cpu: Vcpu, pc: u64) Fetch {
         const s = cpu.state;
-        const map = switch (m.translate(cpu, pc, .fetch, @intCast(s.el))) {
+        const map = switch (m.translate(cpu, pc, .fetch, .of(s))) {
             .ok => |map| map,
             .fault => |f| return .{ .abort = f },
         };
@@ -1495,7 +1496,7 @@ pub const Machine = struct {
                 const va = (vpage << block_cache.page_shift) +% delta;
                 // (Regions don't span the VA halves: see jit/module.zig.)
                 if ((va ^ pc) >> 55 & 1 != 0) continue;
-                const map = switch (m.translate(cpu, va, .fetch, @intCast(s.el))) {
+                const map = switch (m.translate(cpu, va, .fetch, .of(s))) {
                     .ok => |map| map,
                     .fault => continue,
                 };
@@ -1694,16 +1695,17 @@ pub const Machine = struct {
         const s = cpu.state;
         const sctlr = s.get(.sctlr_el1);
         const el: u1 = if (unpriv) 0 else @intCast(s.el);
+        const as: mmu.As = if (unpriv) .el0 else .of(s);
         const n = size.bytes();
         const aligned = va % n == 0;
         if (sctlr & sysreg.sctlr_a != 0 and !aligned) return .{ .fault = .{ .kind = .alignment } };
-        const map = switch (m.translate(cpu, va, kind, el)) {
+        const map = switch (m.translate(cpu, va, kind, as)) {
             .ok => |map| map,
             .fault => |f| return .{ .fault = f },
         };
         if (map.device() and !aligned) return .{ .fault = .{ .kind = .alignment } };
         if (va % page_size + n > page_size) {
-            const next = switch (m.translate(cpu, va +% (n - 1), kind, el)) {
+            const next = switch (m.translate(cpu, va +% (n - 1), kind, as)) {
                 .ok => |next| next,
                 .fault => |f| return .{ .fault = .{ .kind = f.kind, .level = f.level, .next_page = true } },
             };
@@ -1713,6 +1715,8 @@ pub const Machine = struct {
         const fast = sctlr & (sysreg.sctlr_m | sysreg.sctlr_a) == sysreg.sctlr_m and (map.global or va >> 55 & 1 == 0);
         if (fast and !map.device() and m.bus.isRam(map.pa)) {
             const page = va & ~@as(u64, page_size - 1);
+            // (Not with PAN set, which would have been a fault.)
+            if (el == 1 and map.user) s.fast_tlb.user[@intCast(va >> 55 & 1)] = true;
             s.fast_tlb.fill(el, va, .{
                 .read = if (map.readable) page else FastTlb.invalid,
                 .write = if (map.writable) page else FastTlb.invalid,
@@ -1952,6 +1956,12 @@ test "cross.elf: an access into the next page uses each page's translation" {
     const t = try runBare(@embedFile("cross.elf"));
     defer t.destroy(std.testing.allocator);
     try std.testing.expectEqualStrings("cross ok\n", t.out.buffered());
+}
+
+test "pan.elf: with PAN set, EL1 gets faults on EL0's pages" {
+    const t = try runBare(@embedFile("pan.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("pan ok\n", t.out.buffered());
 }
 
 test "phys.elf runs the right code after ASID switches and remappings" {
@@ -2368,7 +2378,7 @@ test "TLB broadcasts: a vCPU with a global lower half translation, from AT too, 
     try std.testing.expect(!mb.mustWait(other));
 
     // AT caches the translation, so vCPU 1 must be waited for by TLBI by VA with another ASID.
-    try std.testing.expectEqual(old, t.machine.translateAt(b, va, false, 1) & 0xffff_ffff_f000);
+    try std.testing.expectEqual(old, t.machine.translateAt(b, va, false, .el1) & 0xffff_ffff_f000);
     try std.testing.expect(b.cache.low_global);
     try std.testing.expect(mb.mustWait(other));
     try std.testing.expect(!mb.mustWait(.{ .asid = 7 }));
@@ -2376,10 +2386,10 @@ test "TLB broadcasts: a vCPU with a global lower half translation, from AT too, 
     // The table moves (the old one stays in RAM, so the cached entry still matches it): after
     // the TLBI reaches vCPU 1, AT sees the new page.
     put(t, l2 + 8 * 2, l3_new | 3);
-    try std.testing.expectEqual(old, t.machine.translateAt(b, va, false, 1) & 0xffff_ffff_f000);
+    try std.testing.expectEqual(old, t.machine.translateAt(b, va, false, .el1) & 0xffff_ffff_f000);
     _ = mb.postFlush(other);
     t.machine.catchUp(b);
-    try std.testing.expectEqual(new, t.machine.translateAt(b, va, false, 1) & 0xffff_ffff_f000);
+    try std.testing.expectEqual(new, t.machine.translateAt(b, va, false, .el1) & 0xffff_ffff_f000);
 
     // TLBI of everything drops it all: not waited for again until it translates one again.
     t.machine.flush(b, .all);

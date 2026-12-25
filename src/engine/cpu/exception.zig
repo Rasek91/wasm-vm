@@ -13,6 +13,7 @@
 const std = @import("std");
 const state = @import("state.zig");
 const State = state.State;
+const sysreg = @import("sysreg.zig");
 const Fault = @import("mmu.zig").Fault;
 
 /// Exception classes (ESR_ELx.EC).
@@ -42,10 +43,17 @@ pub fn syndrome(ec: Class, iss: u25) u32 {
     return @as(u32, @intFromEnum(ec)) << 26 | 1 << 25 | iss;
 }
 
-/// PSTATE in the SPSR format: NZCV, IL, DAIF and M (EL and SP; M[4] = 0 for AArch64).
+/// PSTATE in the SPSR format: NZCV, PAN, IL, DAIF and M (EL and SP; M[4] = 0 for AArch64).
 pub fn pstate(s: *const State) u64 {
-    return (s.get(.nzcv) & 0xf000_0000) | @as(u64, s.il) << 20 | (s.get(.daif) & state.daif_all) |
+    return (s.get(.nzcv) & 0xf000_0000) | @as(u64, s.pan) << 22 | @as(u64, s.il) << 20 | (s.get(.daif) & state.daif_all) |
         @as(u64, s.el) << 2 | s.spsel;
+}
+
+/// Sets PSTATE.PAN. JIT code and the interpreter don't look at it: with PAN set, the fast TLB of EL1
+/// has no page that EL0 may access, so an access to one gets to `mmu.translate`, which does.
+pub fn setPan(s: *State, pan: u1) void {
+    if (pan == 1 and s.pan == 0) s.fast_tlb.dropUser();
+    s.pan = pan;
 }
 
 /// Switches PSTATE.EL and PSTATE.SP, banking the stack pointer: the current one lives in
@@ -62,8 +70,9 @@ fn bank(el: u8, spsel: u8) state.Reg {
     return if (el == 0 or spsel == 0) .sp_el0 else .sp_el1;
 }
 
-/// Takes an exception of `kind` to EL1, returning to `return_pc` later. It clears the exclusive
-/// monitor, as an implementation may.
+/// Takes an exception of `kind` to EL1, returning to `return_pc` later. It sets PAN if
+/// SCTLR_EL1.SPAN is 0 (else PAN stays as it is) and clears the exclusive monitor, as an
+/// implementation may.
 pub fn enter(s: *State, kind: Kind, return_pc: u64) void {
     const offset: u64 = if (s.el == 0) 0x400 else if (s.spsel == 1) 0x200 else 0;
     s.set(.spsr_el1, pstate(s));
@@ -72,6 +81,7 @@ pub fn enter(s: *State, kind: Kind, return_pc: u64) void {
     s.set(.daif, state.daif_all);
     s.set(.excl_addr, state.excl_none);
     s.il = 0;
+    if (s.get(.sctlr_el1) & sysreg.sctlr_span == 0) setPan(s, 1);
     s.pc = s.get(.vbar_el1) + offset + 0x80 * @as(u64, @intFromEnum(kind));
 }
 
@@ -129,6 +139,7 @@ pub fn eret(s: *State) void {
     const illegal = m >> 4 != 0 or el > 1 or (el == 0 and m & 1 != 0) or m & 2 != 0;
     s.set(.nzcv, spsr & 0xf000_0000);
     s.set(.daif, spsr & state.daif_all);
+    setPan(s, @truncate(spsr >> 22));
     // An exception return clears the exclusive monitor (cpu/exclusive.zig).
     s.set(.excl_addr, state.excl_none);
     if (illegal) {
@@ -174,6 +185,33 @@ test "exception entry from EL0 and return" {
     try std.testing.expectEqual(0, s.el);
     try std.testing.expectEqual(0x7000, s.get(.sp));
     try std.testing.expectEqual(0x1000, s.get(.sp_el1));
+}
+
+test "PAN: exceptions set it unless SCTLR_EL1.SPAN is set, and ERET restores it" {
+    var s: State = .{};
+    s.el = 0;
+    s.spsel = 0;
+    // SPAN is set at reset: PAN stays as it is.
+    takeSync(&s, .svc, 0, 0x100);
+    try std.testing.expectEqual(0, s.pan);
+    eret(&s);
+    s.set(.sctlr_el1, s.get(.sctlr_el1) & ~@as(u64, sysreg.sctlr_span));
+    takeSync(&s, .svc, 0, 0x100);
+    try std.testing.expectEqual(1, s.pan);
+    try std.testing.expectEqual(0, s.get(.spsr_el1) >> 22 & 1);
+    // An interrupt while the kernel has it off (or on): back to that after it.
+    for ([_]u1{ 0, 1 }) |pan| {
+        setPan(&s, pan);
+        takeInterrupt(&s, .irq);
+        try std.testing.expectEqual(1, s.pan);
+        try std.testing.expectEqual(pan, s.get(.spsr_el1) >> 22 & 1);
+        eret(&s);
+        try std.testing.expectEqual(pan, s.pan);
+    }
+    // An illegal return restores it too.
+    s.set(.spsr_el1, 0b01001);
+    eret(&s);
+    try std.testing.expectEqual(.{ 1, 0 }, .{ s.il, s.pan });
 }
 
 test "exceptions from EL1 use the current-EL vectors" {

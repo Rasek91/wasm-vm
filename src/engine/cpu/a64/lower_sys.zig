@@ -103,10 +103,10 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
     }
 }
 
-/// MSR (immediate) to SPSel, DAIFSet and DAIFClr.
+/// MSR (immediate) to SPSel, PAN, DAIFSet and DAIFClr.
 fn pstateField(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!void {
     switch (pstateOp(i) orelse return error.Undefined) {
-        .spsel => if (ctx.el == 0) return error.Undefined else engine(b, insn, pc),
+        .spsel, .pan => if (ctx.el == 0) return error.Undefined else engine(b, insn, pc),
         // Masking more can't make an interrupt deliverable, so it stays inline.
         .daif_set => if (ctx.el == 0 and !ctx.uma) engine(b, insn, pc) else {
             b.set(.daif, b.bin(.@"or", b.get(.daif), b.imm(@as(u64, i.crm) << 6), .x));
@@ -124,7 +124,7 @@ fn writeDaif(b: *ir.Builder, v: ir.Ref, pc: u64) void {
     b.exit = .{ .indirect = b.pcRel(pc +% 4) };
 }
 
-const PstateOp = enum { spsel, daif_set, daif_clr };
+const PstateOp = enum { spsel, pan, daif_set, daif_clr };
 
 /// WFI (HINT #3; also accepts any Rt, which the encoding ignores).
 fn isWfi(insn: u32) bool {
@@ -134,10 +134,11 @@ fn isWfi(insn: u32) bool {
 fn pstateOp(i: Sys) ?PstateOp {
     if (i.rt != 31) return null;
     return switch (@as(u6, i.op1) << 3 | i.op2) {
+        0o04 => .pan,
         0o05 => .spsel,
         0o36 => .daif_set,
         0o37 => .daif_clr,
-        else => null, // UAO, PAN, SSBS, DIT, TCO: not in ARMv8.0
+        else => null, // UAO, SSBS, DIT, TCO: not there
     };
 }
 
@@ -149,6 +150,8 @@ const SysOp = enum {
     tlbi_va_all_asids,
     at_s1e1r,
     at_s1e1w,
+    at_s1e1rp,
+    at_s1e1wp,
     at_s1e0r,
     at_s1e0w,
     /// IC IALLU(IS), DC IVAC/ISW/CSW/CISW: no-ops, EL1 only.
@@ -172,6 +175,8 @@ fn sysOp(i: Sys) ?SysOp {
         k(0, 8, 3, 3), k(0, 8, 7, 3), k(0, 8, 3, 7), k(0, 8, 7, 7) => .tlbi_va_all_asids, // VAAE1(IS), VAALE1(IS)
         k(0, 7, 8, 0) => .at_s1e1r,
         k(0, 7, 8, 1) => .at_s1e1w,
+        k(0, 7, 9, 0) => .at_s1e1rp,
+        k(0, 7, 9, 1) => .at_s1e1wp,
         k(0, 7, 8, 2) => .at_s1e0r,
         k(0, 7, 8, 3) => .at_s1e0w,
         k(0, 7, 1, 0), k(0, 7, 5, 0), k(0, 7, 6, 1), k(0, 7, 6, 2), k(0, 7, 10, 2), k(0, 7, 14, 2) => .maintenance_el1,
@@ -329,13 +334,15 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
             if (isWfi(insn)) return wait(m, cpu);
             const op = pstateOp(i) orelse return undo(s, pc, undefinedInstruction);
             if (i.crn != 4 or i.l) return undo(s, pc, undefinedInstruction);
-            if (s.el == 0 and (op == .spsel or sctlr & sysreg.sctlr_uma == 0)) {
+            const el1_only = op == .spsel or op == .pan;
+            if (s.el == 0 and (el1_only or sctlr & sysreg.sctlr_uma == 0)) {
                 s.pc = pc;
-                return if (op == .spsel) undefinedInstruction(s) else trap(s, i);
+                return if (el1_only) undefinedInstruction(s) else trap(s, i);
             }
             const bits = @as(u64, i.crm) << 6;
             switch (op) {
                 .spsel => exception.selectSp(s, @intCast(s.el), @intCast(i.crm & 1)),
+                .pan => exception.setPan(s, @intCast(i.crm & 1)),
                 .daif_set => s.set(.daif, s.get(.daif) | bits),
                 .daif_clr => s.set(.daif, s.get(.daif) & ~bits),
             }
@@ -420,10 +427,14 @@ fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc:
         .tlbi_va => .{ .va = .{ .va = va, .asid = asid } },
         .tlbi_asid => .{ .asid = asid },
         .tlbi_va_all_asids => .{ .va = .{ .va = va, .asid = null } },
-        .at_s1e1r, .at_s1e1w, .at_s1e0r, .at_s1e0w => {
-            const write = op == .at_s1e1w or op == .at_s1e0w;
-            const el: u1 = if (op == .at_s1e0r or op == .at_s1e0w) 0 else 1;
-            s.set(.par_el1, m.translateAt(cpu, arg, write, el));
+        .at_s1e1r, .at_s1e1w, .at_s1e1rp, .at_s1e1wp, .at_s1e0r, .at_s1e0w => {
+            const write = op == .at_s1e1w or op == .at_s1e1wp or op == .at_s1e0w;
+            const as: mmu.As = switch (op) {
+                .at_s1e0r, .at_s1e0w => .el0,
+                .at_s1e1rp, .at_s1e1wp => .of(s),
+                else => .el1,
+            };
+            s.set(.par_el1, m.translateAt(cpu, arg, write, as));
             return null;
         },
         .maintenance_el1, .maintenance_uci => return null,
@@ -458,6 +469,8 @@ test sysOp {
         .{ 0xd508_8740, .tlbi_asid }, // tlbi aside1, x0
         .{ 0xd508_87e0, .tlbi_va_all_asids }, // tlbi vaale1, x0
         .{ 0xd508_7860, .at_s1e0w }, // at s1e0w, x0
+        .{ 0xd508_7900, .at_s1e1rp }, // at s1e1rp, x0 (FEAT_PAN2)
+        .{ 0xd508_7920, .at_s1e1wp }, // at s1e1wp, x0
         .{ 0xd508_751f, .maintenance_el1 }, // ic iallu
         .{ 0xd508_7640, .maintenance_el1 }, // dc isw, x0
         .{ 0xd50b_7b20, .maintenance_uci }, // dc cvau, x0
