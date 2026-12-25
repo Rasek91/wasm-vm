@@ -201,8 +201,10 @@
 // between slices and saves the machine (CPU state, the RAM that isn't zeros, compressed, every
 // device) and the disks' overlay indexes to OPFS: the vCPUs go on once the RAM is copied aside,
 // while it's compressed and written (vmSnapshot.take() resolves then, `pausedMs` saying how long
-// they were paused); "Snapshots" lists them, to resume, export or delete, or to put only the disks
-// back, ?restore= (vmSnapshot.list(), .exportBlob(id), .download(id, handle), .remove(id)). An export
+// they were paused); "Snapshots" lists them, each after the one the machine came from (snaptree.js), to
+// resume, export or delete, or to put only the disks back, ?restore=; before the machine goes back to one, the
+// page asks whether to take one of its present state, but not for a URL that says so (vmSnapshot.list(),
+// .exportBlob(id), .download(id, handle), .remove(id)). An export
 // is one file (pack.js) with the disks' chunks the snapshot needs, written as it's made: to the file the
 // save picker gives (showSaveFilePicker, where the browser has it), else as a download of a Blob;
 // "Import" (or dropping the file on the page, or ?import=<url>; vmSnapshot.import(blob)) reads it
@@ -301,7 +303,8 @@ import { detectKbd } from './keymap.js';
 import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetPlace,
   labelSnapshot, saveDisks, sha256 } from './snapshot.js';
 import { cleaned, linesOf, nextName, pictureFrom, titleOf } from './snapinfo.js';
-import { showSnapshotList } from './snaplist.js';
+import { askBack, showSnapshotList } from './snaplist.js';
+import { known, pathFrom, pathOf } from './snaptree.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { MAX_RAM, chunkCacheBytes, defaultRam, deviceGb, engineFor, hasMemory64 } from './device.js';
 import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
@@ -312,7 +315,7 @@ import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecret
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { cdsOf, createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
+import { cameFrom, cdsOf, createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
   updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { finishMove } from './vmdisks.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
@@ -1360,11 +1363,18 @@ async function main() {
     box.hidden = false;
     document.getElementById('snaps').onclick ??= () => (box.hidden = !box.hidden);
   };
+  // Going back to snapshot `m`, at `url`: asks first if that loses the machine's state (below, once there's one).
+  let mayGoBack = async () => true;
+  const goBack = async (m, url) => {
+    const go = await mayGoBack(m);
+    if (go) leaveFor(url);
+    return go;
+  };
   const importAndResume = (blob, name) =>
-    importFile(blob, name).then((m) => {
-      logEvent('snapshot', 'info', `imported snapshot ${m.id} from ${name}: ${m.disksOnly ? 'booting with its disk' : 'resuming it'}`);
-      leaveFor(m.disksOnly ? bootHere(m.id) : resumeHere(m.id));
-    }, (e) => {
+    importFile(blob, name).then(async (m) => {
+      logEvent('snapshot', 'info', `imported snapshot ${m.id} from ${name}`);
+      if (!(await goBack(m, m.disksOnly ? bootHere(m.id) : resumeHere(m.id)))) status(`imported snapshot ${m.id}: Snapshots lists it`);
+    }).catch((e) => {
       status(`import: ${e.message}`, true);
       logEvent('snapshot', 'error', `import ${name}: ${e.message}`);
     });
@@ -1433,6 +1443,12 @@ async function main() {
     }
     if (suspended && !resume && !restore && !fresh) resume = suspended.id;
   }
+  // The snapshots the machine's state comes from (snaptree.js), in its record too, unless the state is only this tab's.
+  let at = check ? [] : pathOf({ parents: vm?.at });
+  const stateFrom = async (m) => {
+    at = pathFrom(m);
+    if (vm && !vm.unsaved && !check && !window.vmNotSaved) await cameFrom(vm.id, m).catch((e) => console.warn(`vms: ${e.message}`));
+  };
   // The prebuilt boot snapshot, on a visit with the image's defaults (above). `bootFresh`: this
   // page booting instead.
   let prebuilt = null;
@@ -1781,13 +1797,14 @@ async function main() {
   // the display shows, or the terminal's last lines. (A picture is no reason for a snapshot to fail or wait.)
   const aboutNow = async ({ name = '', note = '', auto, suspended }) => {
     const all = await listSnapshots(imageHex, place.snapshots);
-    const about = { name: name || (auto || suspended ? '' : nextName(all)), note };
+    const about = { name: name || (auto || suspended ? '' : nextName(all)), note, parents: known(at, all) };
     if (!display) return cleaned({ ...about, text: workers.length > 0 ? linesOf(activeTerm()) : '' });
     const picture = Promise.resolve(display.capture()).then((image) => image && pictureFrom(image));
     const shown = await Promise.race([picture, wait(1000)]).catch((e) => console.info(`snapshot: no picture (${e.message})`));
     return cleaned({ ...about, ...(shown ? { picture: shown } : { text: linesOf(activeTerm()) }) });
   };
   // The machine is off (in this page), and its disks' overlays are in OPFS: a snapshot of them alone.
+  let savedOff = null; // the id of the one taken since it's off
   const canSaveDisks = () => powerState === 'off' && workers.length === 0 && image?.disks.length > 0 && overlay && !check && !window.vmNotSaved;
   // A snapshot of the machine, or of its disks if it's off. `extra`: name, note, and what else its meta.json has.
   const takeSnapshot = async (extra = {}) => {
@@ -1796,7 +1813,10 @@ async function main() {
       const t0 = performance.now();
       try {
         const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? ownFile?.name, search: location.search, ...(await aboutNow(extra)), devices: { disks: image.disks.length } };
-        return { ...(await saveDisks({ disks: image.disks, place, meta })), ms: performance.now() - t0, pausedMs: 0 };
+        const done = await saveDisks({ disks: image.disks, place, meta });
+        savedOff = done.id;
+        await stateFrom(done);
+        return { ...done, ms: performance.now() - t0, pausedMs: 0 };
       } finally {
         snapshots.busy = false;
       }
@@ -1840,6 +1860,8 @@ async function main() {
           snapshots.done = { resolve, reject, saved: release };
           workers[0].postMessage({ type: 'snapshot', meta });
         })]);
+        // (The other two are the machine's state itself, and go once it ran on.)
+        if (!marks.auto && !marks.suspended) await stateFrom(meta);
         return { ...done, pauseMs, pausedMs, ms: performance.now() - t0 };
       } finally {
         release();
@@ -1865,6 +1887,15 @@ async function main() {
     const m = (await listSnapshots(imageHex, place.snapshots)).find((s) => s.id === id);
     if (!m) throw new Error(`no snapshot ${id} of this machine`);
     return m;
+  };
+  // Nothing is lost by it from a suspended machine, or one without disks that is off.
+  mayGoBack = async (m) => {
+    if (powerState === 'suspended' || (workers.length === 0 && !(image?.disks.length > 0 && overlay))) return true;
+    if (powerState === 'off' && savedOff && (await listSnapshots(imageHex, place.snapshots)).some((s) => s.id === savedOff)) return true;
+    return askBack(m, workers.length > 0 || canSaveDisks() ? async () => {
+      const taken = await takeSnapshot();
+      logEvent('snapshot', 'info', `snapshot ${taken.id} taken, before going back to ${m.id}`);
+    } : null);
   };
   const exportBlob = async (id) => snapshotBlob(await metaOf(id), place);
   const dropSnapshot = (id) => removeSnapshot(id, place.snapshots);
@@ -1928,12 +1959,12 @@ async function main() {
     // (The other engine's snapshots: the page that resumes one finds out.)
     const stuck = (m) => String(m.mem) === String(mem) && !resumes(m);
     const buttons = (m) => [
-      ...(m.disksOnly ? [] : [{ text: 'Resume', disabled: stuck(m), run: () => leaveFor(resumeUrl(m.id, m.check)),
+      ...(m.disksOnly ? [] : [{ text: 'Resume', disabled: stuck(m), run: () => goBack(m, resumeUrl(m.id, m.check)),
         title: stuck(m) ? 'It is of another engine build that saves the machine another way (the page was updated since)' : '' }]),
-      ...(hasDisks(m) ? [{ text: 'Restore disk only', title: 'Put only the disk back to this snapshot, and boot', run: () => leaveFor(bootHere(m.id)) }] : []),
+      ...(hasDisks(m) ? [{ text: 'Restore disk only', title: 'Put only the disk back to this snapshot, and boot', run: () => goBack(m, bootHere(m.id)) }] : []),
       { text: 'Export', title: 'Save it as one file, to import into another browser', run: () => exportOne(m) },
     ];
-    showSnapshotList(panel, list, { buttons, edit, label: (m, about) => labelSnapshot(m.id, about, place.snapshots), changed: () => showSnapshots(), remove: async (m) => {
+    showSnapshotList(panel, list, { at: saved ? [saved, ...at] : at, buttons, edit, label: (m, about) => labelSnapshot(m.id, about, place.snapshots), changed: () => showSnapshots(), remove: async (m) => {
       await dropSnapshot(m.id);
       logEvent('snapshot', 'info', `deleted snapshot ${m.id}`);
     } });
@@ -2199,6 +2230,7 @@ async function main() {
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
         logEvent('boot', 'info', `${why}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
         if (prebuilt) window.vmPrebuilt = { ...prebuilt.prebuilt, state: 'resumed', output: undefined };
+        stateFrom(snapshot);
         // The automatic snapshot it came from is still the machine's state, until it ran on.
         if (autoResumed) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
         break;
@@ -2209,6 +2241,7 @@ async function main() {
           history.replaceState(null, '', `${location.pathname}${location.search}#${[...rest, 'share=own'].join('&')}`);
         }
         history.replaceState(null, '', bootHere(null));
+        stateFrom(restored);
         window.vmRestored = { id: restored.id, ms: data.ms };
         logEvent('boot', 'info', `the disk restored to snapshot ${restored.id}`);
         break;
@@ -2686,7 +2719,7 @@ async function main() {
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
-    snapshot = restored = null;
+    snapshot = restored = savedOff = null;
     clockMs = 0;
     if (!check) options.clockJump = newClockJump(0);
     Object.assign(options, { memory, resume: null, restore: null, timeOrigin: performance.timeOrigin + performance.now() });

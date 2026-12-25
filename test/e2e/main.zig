@@ -37,7 +37,8 @@
 //!             about it, has the same shell, and the saved state is gone once it ran on. Force off while
 //!             a snapshot is taken: that ends, and the machine takes another after "Power on". Off, it
 //!             takes one of the disk only, which gets a name in the Snapshots panel; "Restore disk only"
-//!             there brings a file back as it was
+//!             there brings a file back as it was, saving the state before that when asked; and back and
+//!             forth between that one and another branch, each with its own files
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
@@ -1497,18 +1498,56 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: Force off while a snapshot is taken: {s}; after Power on: {s}", .{ stopped, taken });
 
     _ = try p.check(arena, .{ .command = "echo after > /root/e2e-off && sync && cat /root/e2e-off", .expect = &.{"after"} });
-    const old_page = try p.soon(arena,
-        \\(() => { const item = [...document.querySelectorAll('#snapshots .snap-item')].find((i) => i.querySelector('b').textContent === 'e2e <b>off</b>');
+    const newest = "window.vmSnapshot.list().then((l) => l[0].name)";
+    try diskBackTo(p, arena, "e2e <b>off</b>");
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off", .expect = &.{"before"}, .reject = &.{"after"} });
+    run.log("ok: the disk of the snapshot taken while the machine was off", .{});
+
+    // What it was before that is a branch now, and what it is becomes another.
+    const branch = try p.evaluate(arena, newest);
+    _ = try p.check(arena, .{ .command = "echo other > /root/e2e-other && sync && cat /root/e2e-other", .expect = &.{"other"} });
+    try diskBackTo(p, arena, branch);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off; test -e /root/e2e-other || echo not-there", .expect = &.{ "after", "not-there" } });
+    const other = try p.evaluate(arena, newest);
+    try diskBackTo(p, arena, other);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off /root/e2e-other", .expect = &.{ "before", "other" }, .reject = &.{"after"} });
+    // (In the list: the present state, its line, and the other one in the item where they parted.)
+    _ = try p.evaluate(arena, "document.getElementById('snaps').click(), ''");
+    const list = try p.soon(arena,
+        \\(() => { const name = (li) => li.querySelector('b').textContent; const top = [...document.querySelectorAll('#snapshots > ul > li')].map(name);
+        \\  const off = [...document.querySelectorAll('#snapshots li')].find((li) => name(li) === 'e2e <b>off</b>');
+        \\  return top.length ? `${top.slice(0, 3).join(', ')}; ${[...off.querySelectorAll('li')].map(name).join(', ')}` : ''; })()
+    , 30) orelse "";
+    if (!std.mem.startsWith(u8, list, try std.fmt.allocPrint(arena, "Current state, {s}, e2e <b>off</b>; ", .{other})) or std.mem.find(u8, list, branch) == null) {
+        run.log("FAIL: the snapshots' tree: {s}", .{list});
+        return error.CheckFailed;
+    }
+    run.log("ok: back and forth between two branches, each with its own files: {s}", .{list});
+}
+
+/// "Restore disk only" of snapshot `name` in the Snapshots panel, the present state saved first when the page
+/// asks, and the prompt after it.
+fn diskBackTo(p: *Page, arena: std.mem.Allocator, name: []const u8) !void {
+    const click = try std.fmt.allocPrint(arena,
+        \\(() => {{ const item = [...document.querySelectorAll('#snapshots .snap-item')].find((i) => i.querySelector('b').textContent === '{s}');
         \\  const button = [...(item?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Restore disk only');
-        \\  if (!button) { document.getElementById('snaps').click(); return ''; }
-        \\  button.click(); return String(performance.timeOrigin); })()
-    , 30) orelse return error.CheckFailed;
+        \\  if (!button) {{ document.getElementById('snaps').click(); return ''; }}
+        \\  button.click(); return 'clicked'; }})()
+    , .{name});
+    _ = try p.soon(arena, click, 30) orelse return error.CheckFailed;
+    // (The page is gone once it's saved: this answers first.)
+    const old_page = try p.soon(arena,
+        \\(() => { const save = document.querySelector('dialog[open] .btn.primary');
+        \\  if (save?.textContent !== 'Save and go back' || document.activeElement !== save) return '';
+        \\  save.click(); return String(performance.timeOrigin); })()
+    , 30) orelse {
+        p.run.log("FAIL: the page doesn't ask before going back to \"{s}\"", .{name});
+        return error.CheckFailed;
+    };
     p.origin = std.fmt.parseFloat(f64, old_page) catch return error.BadAnswer;
     p.kind = .plain;
     p.restart();
     try p.prompt();
-    _ = try p.check(arena, .{ .command = "cat /root/e2e-off", .expect = &.{"before"}, .reject = &.{"after"} });
-    run.log("ok: the disk of the snapshot taken while the machine was off", .{});
 }
 
 /// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.

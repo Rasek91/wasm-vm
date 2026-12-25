@@ -115,7 +115,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
 - `pause`: "Pause", and the instruction count stands still, also once the tab was hidden and shown
   again; then "Suspend" and a reload: the same shell process goes on, and the saved state is gone;
   then "Force off" while a snapshot is taken, a snapshot of the machine that is off, which gets a name
-  in "Snapshots", "Power on", and "Restore disk only": the disk is as it was in the named one.
+  in "Snapshots", "Power on", and "Restore disk only": the disk is as it was in the named one. What was
+  there before is saved first, and the disk goes back and forth between the two.
 - `vms`: a file in the image's default VM and another in a second VM of the same image
   (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
   first one as running, clones the second and renames it, and the clone, started, has its file, but
@@ -1627,6 +1628,16 @@ and a small picture of what the display showed, or without a display the termina
 along with an export. While the machine is off, a snapshot has only its disks (it takes no room of its
 own until the disk changes); the start page takes one too. It can't resume: "Restore disk only" puts the
 disk back and boots.
+
+The list is a tree: "Current state" and under it the snapshots it comes from, the newest first; what was
+taken after one of them on another branch is indented below it. Before the machine goes back to a snapshot,
+the page asks whether to take one of the current state first ("Save and go back", the default), so you can go
+back and forth between branches; it doesn't ask when nothing would be lost, nor for `?resume=` and
+`?restore=` in the URL. Snapshots share the disk chunks they have in common, and one you delete takes only its
+own along: those after it stay, after the one before it. Each has the ids of the ones it comes from
+(`parents` in its meta.json); one from before that has none and stands by itself, and so does an imported one
+unless a snapshot it comes from is here too.
+
 `?resume=1` resumes the VM's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`
 and `?ram` default to the snapshot's, and the engine says what doesn't match. A snapshot file can come

@@ -7,7 +7,8 @@
 // a VM's removal, which frees its files and nobody else's, clones (of the disks as they are or as a
 // snapshot has them, with the snapshots or without, interrupted at every step, stopped, without room,
 // of a VM that is open), the names and notes of snapshots, snapshots of a VM that is off (interrupted at
-// every step too), VMs with a disk bigger than the image's or with blank ones (added, enlarged,
+// every step too), which snapshot comes from which (branches, one deleted with another on the same chunks,
+// interrupted at every step; what a file says of it: cycles, too deep a tree), VMs with a disk bigger than the image's or with blank ones (added, enlarged,
 // removed: interrupted at every step), and what the start page's list says of each: its state (from
 // the locks and the records), its size, its name. And VMs of a disk file (web/diskfile.js, its
 // worker): read in place or copied, one that changed, what goes with them.
@@ -26,7 +27,8 @@ import { join } from 'node:path';
 const fail = (name) => new DOMException(name, name);
 // Every change of the file system: `limit` of them go through, then they fail (a crash: as if the
 // page were gone from there on) or, with `quota`, only the ones that need room.
-const disk = { steps: 0, limit: Infinity, quota: false };
+// (`sync`: the workers' writes count too.)
+const disk = { steps: 0, limit: Infinity, quota: false, sync: false };
 const step = (needsRoom = false) => {
   if (disk.quota) {
     if (needsRoom) throw fail('QuotaExceededError');
@@ -76,11 +78,15 @@ class FakeFile {
         return src.length;
       },
       write: (src, { at }) => {
+        if (disk.sync) step();
         if (this.data.length < at + src.length) this.truncate(at + src.length);
         this.data.set(src, at);
         return src.length;
       },
-      truncate: (n) => this.truncate(n),
+      truncate: (n) => {
+        if (disk.sync) step();
+        this.truncate(n);
+      },
       flush: () => {},
       close: () => (this.open = false),
     };
@@ -178,8 +184,9 @@ globalThis.Worker = PackWorker;
 const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, labelSnapshot, listSnapshots, otherCds, readsMachine, removeSnapshot, resetPlace, restoreDisks, saveDisks, sha256, hex } =
   await import('../../web/snapshot.js');
 const { MAX_NAME, nameText } = await import('../../web/text.js');
-const { cdId, cdsOf, createVm, fileOfVm, defaultId, defaultPlace, fitsDisks, freeName, hasWrites, heldLocks, holdVm, listVms, openDefault, otherDisks, placeOf, placesOf, readVm, removeVm, showRunning,
-  leftOffAs, storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
+const { cameFrom, cdId, cdsOf, createVm, fileOfVm, defaultId, defaultPlace, fitsDisks, freeName, hasWrites, heldLocks, holdVm, listVms, openDefault, otherDisks, placeOf, placesOf, readVm, removeVm, showRunning,
+  leftOffAs, pathOfVm, savedDisks, storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
+const { known, pathFrom, pathOf, treeOf } = await import('../../web/snaptree.js');
 const { nextName, noteOf, titleOf } = await import('../../web/snapinfo.js');
 const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { addDisk, ejectCd, enlargeDisk, finishMove, finishMoves, insertCd, removeDisk, snapshotsWith } = await import('../../web/vmdisks.js');
@@ -801,6 +808,161 @@ const oldData = async (place) => {
   }
   await write(place, 0, 1, 0x47);
   assert.equal(await inSnapshot(place, 'snap-cut', 1), 0x33);
+}
+
+// --- Which snapshot comes from which. ---
+
+// A tree in short: each line from its newest back, a snapshot's branches in brackets after it.
+const lineOf = (lines) => lines.map((e) => `${e.m.id}${e.branches.length ? `(${lineOf(e.branches)})` : ''}`).join(' ');
+const treeText = (list, at) => lineOf(treeOf(list, at).lines);
+{
+  const s = (id, created, ...parents) => ({ id, created, parents });
+  // a - b - d - e, with c after b too; z is from before they had parents.
+  const list = [s('a', 1), s('b', 2, 'a'), s('c', 3, 'b', 'a'), s('d', 4, 'b', 'a'), s('e', 5, 'd', 'b', 'a'), { id: 'z', created: 9 }];
+  assert.equal(treeText(list), 'z e d b(c) a');
+  assert.equal(treeText(list, ['c', 'b', 'a']), 'c b(e d) a z');
+  assert.equal(treeText(list, ['b', 'a']), 'b(e d c) a z');
+  assert.deepEqual([treeOf(list, ['gone', 'd']).current.id, treeOf(list, ['gone']).current, treeOf([], ['a']).lines], ['d', null, []]);
+  // Without the one in the middle, those after it come from the one before it.
+  assert.equal(treeText(list.filter((m) => m.id !== 'b'), ['b', 'a']), 'a(e d c) z');
+  assert.deepEqual([pathFrom(list[4]), known(['x', 'b', 'a'], list)], [['e', 'd', 'b', 'a'], ['b', 'a']]);
+
+  // Whatever a file says: every one is there once, and the branches aren't nested without end.
+  const wild = [s('a', 1, 'b'), s('b', 2, 'c'), s('c', 3, 'a'), s('d', 4, 'a'), s('x', 1, 'x', '../y', 7, null), { id: 'y', created: 'now', parents: 'a' }, { id: 'w', created: NaN, parents: { length: 1e9 } }];
+  for (const at of [[], ['a'], ['d', 'x']]) assert.equal(treeText(wild, at).match(/\w/g).sort().join(''), 'abcdwxy');
+  assert.deepEqual([pathOf(wild[4]), pathOf(wild[5]), pathOf({ parents: Array(1e5).fill('a') }).length], [['x'], [], 100]);
+  const N = 20_000;
+  const chain = Array.from({ length: N }, (_, i) => s(`n${i}`, i, `n${i - 1}`));
+  assert.equal(treeOf(chain, ['n7']).lines.length, 8);
+  const loop = chain.map((m, i) => s(m.id, i, `n${(i + 1) % N}`));
+  assert.equal(treeOf(loop).lines.length, N);
+  // Each a branch of the one before it.
+  const deep = Array.from({ length: N }, (_, i) => [s(`a${i}`, N - i, `a${i - 1}`), s(`b${i}`, 2 * N + i, `a${i}`)]).flat();
+  let count = 0;
+  const depth = (lines) => lines.reduce((most, e) => (count++, Math.max(most, 1 + depth(e.branches))), 0);
+  assert.ok(depth(treeOf(deep, ['a0']).lines) <= 4);
+  assert.equal(count, 2 * N);
+  const comb = Array.from({ length: 50 }, (_, i) => [s(`a${i}`, 100 - i, ...(i ? [`b${i - 1}`] : [])), s(`b${i}`, 0, `a${i}`), s(`c${i}`, 1000, `a${i}`)]).flat();
+  count = 0;
+  assert.ok(depth(treeOf(comb).lines) <= 4);
+  assert.equal(count, 150);
+}
+
+// Two branches on one disk, as the page makes them: they share the chunks from before they parted, and one
+// deleted, interrupted at any step, takes only its own along. Then an import of it, and clones.
+{
+  await oldPage();
+  const { id } = await openDefault(of);
+  const place = placeOf(await readVm(id), disks);
+  const list = () => listSnapshots(imageId, place.snapshots);
+  let time = Date.now() + 1000;
+  const take = async (name) => {
+    const vm = await readVm(id);
+    const m = await saveDisks({ disks: vmDisks(vm, disks), place, meta: { id: name, created: time++, imageId, parents: known(vm.at, await list()) } });
+    await cameFrom(id, m);
+    return m;
+  };
+  const back = async (m) => {
+    await on(place, (all) => {
+      for (const x of all) x.overlay.store.persistent = true;
+      return restoreDisks({ disks: all, place, meta: m });
+    });
+    await cameFrom(id, m);
+  };
+  const tree = async () => treeText(await list(), pathOfVm(await readVm(id), await list()));
+  assert.equal(await tree(), 'snap-old');
+  await write(place, 0, 0, 0x50);
+  await take('first');
+  await write(place, 0, 1, 0x51);
+  const one = await take('one');
+  assert.equal(savedDisks(await readVm(id), await list()), true);
+  await updateVm(id, (vm) => ({ ...vm, lastRun: time++ }));
+  assert.equal(savedDisks(await readVm(id), await list()), false);
+  await write(place, 0, 2, 0x52);
+  await write(place, 0, 3, 0x53);
+  const left = await take('left');
+  await back(one);
+  assert.equal(await read(place, 0, 2), 0xa2);
+  await write(place, 0, 2, 0x62);
+  await take('right');
+  assert.equal(await tree(), 'right one(left) first snap-old');
+  // (0, 2) and (0, 3) go back and forth.
+  await back(left);
+  assert.equal(await tree(), 'left one(right) first snap-old');
+  assert.deepEqual([await read(place, 0, 1), await read(place, 0, 2), await read(place, 0, 3)], [0x51, 0x52, 0x53]);
+  await back((await list()).find((m) => m.id === 'right'));
+  assert.deepEqual([await read(place, 0, 1), await read(place, 0, 2), await read(place, 0, 3)], [0x51, 0x62, 0xa3]);
+  await updateMeta(place, 'left', (m) => ({ ...m, parents: ['../one', ...m.parents, 5] }));
+  const file = await exportBlob((await list()).find((m) => m.id === 'left'), place);
+
+  const data = async () => (await SyncFiles.open(place.disks[0], ['data'])).close() ?? files()[`${place.disks[0]}/data`].length / 2 / CHUNK;
+  // The slots something refers to.
+  const used = async () => {
+    const tables = [await on(place, ([x]) => x.overlay.slots.slice())];
+    for (const m of await list()) tables.push(new Uint32Array(Uint8Array.from(Buffer.from(files()[`${place.snapshots}/${m.id}/disk0`], 'hex')).buffer));
+    return new Set(tables.flatMap((slots) => [...slots]).filter((s) => s > 0)).size;
+  };
+  const compact = () => on(place, ([x]) => compactOverlay(x.id, x.overlay, place.snapshots));
+  await compact();
+  // Chunk 0 once for the three that have it, chunk 1 as snap-old, first and one do, and each branch's own.
+  assert.equal(await data(), 7);
+  const kept = root;
+  const copyOf = (dir) => {
+    const to = new FakeDir(dir.name);
+    for (const [name, h] of dir.children) to.children.set(name, h.kind === 'directory' ? copyOf(h) : Object.assign(new FakeFile(name), { data: h.data.slice() }));
+    return to;
+  };
+  let cut = 0;
+  for (let k = 0; ; k++) {
+    root = copyOf(kept);
+    Object.assign(disk, { steps: 0, limit: k, sync: true });
+    const done = await removeSnapshot('left', place.snapshots).then(compact).then(() => true, () => false);
+    // (The page is gone, its files with it, and another one goes on.)
+    const closed = (dir) => dir.children.forEach((h) => (h.kind === 'directory' ? closed(h) : Object.assign(h, { open: false, writers: 0 })));
+    closed(root);
+    Object.assign(disk, { limit: Infinity, sync: false });
+    const ids = (await list()).map((m) => m.id);
+    assert.deepEqual(ids, k === 0 ? ['right', 'left', 'one', 'first', 'snap-old'] : ['right', 'one', 'first', 'snap-old'], `step ${k}`);
+    const whole = async () => {
+      assert.deepEqual([await read(place, 0, 0), await read(place, 0, 1), await read(place, 0, 2), await read(place, 0, 3)], [0x50, 0x51, 0x62, 0xa3], `step ${k}`);
+      for (const [name, ...chunks] of [['snap-old', [1, 0x11]], ['first', [0, 0x50], [1, 0x33]], ['one', [0, 0x50], [1, 0x51]], ['right', [0, 0x50], [1, 0x51], [2, 0x62]]]) {
+        for (const [i, byte] of chunks) assert.equal(await inSnapshot(place, name, i), byte, `step ${k}, ${name}`);
+      }
+      if (k === 0) assert.equal(await inSnapshot(place, 'left', 2), 0x52);
+    };
+    await whole();
+    await compact();
+    await whole();
+    // (Cut between the snapshots' tables and the live one, a chunk both have is there twice. More is never left.)
+    assert.equal(await data(), await used(), `step ${k}`);
+    assert.ok((await data()) <= (k === 0 ? 7 : 6), `step ${k}`);
+    if (done) {
+      assert.equal(await data(), 5);
+      break;
+    }
+    cut++;
+  }
+  assert.ok(cut >= 5, `${cut} steps interrupted`);
+  assert.equal(await tree(), 'right one first snap-old');
+
+  // Imported again, it's where it was; into a VM without the others, it's on its own.
+  const again = await importSnapshot(file, { imageId, disks, place, name: 'f' });
+  assert.deepEqual(again.parents, ['one', 'first']);
+  assert.equal(await tree(), 'right one(left) first snap-old');
+  // The one in the middle deleted: both come from the one before.
+  await removeSnapshot('one', place.snapshots);
+  assert.equal(await tree(), 'right first(left) snap-old');
+  // A clone has the tree of the ones it gets, or comes from the one it was made of.
+  const c = await cloneVm(id, { name: 'c', snapshots: true });
+  assert.equal(treeText(await vmSnapshots(c), pathOfVm(c, await vmSnapshots(c))), 'right first(left) snap-old');
+  const d = await cloneVm(id, { name: 'd', from: (await list()).find((m) => m.id === 'right') });
+  assert.deepEqual([d.at, await vmSnapshots(d)], [['right', 'one', 'first'], []]);
+  // A suspended VM's state is the snapshot of it, until it ran on.
+  await snapshot(place, 'state', { created: time++, suspended: true, parents: ['right', 'first'] });
+  assert.equal(await tree(), 'state right first(left) snap-old');
+  await updateVm(id, (vm) => ({ ...vm, lastRun: time++ }));
+  await removeSnapshot('state', place.snapshots);
+  assert.equal(await tree(), 'right first(left) snap-old');
 }
 
 // A VM that never ran, with a disk bigger than the image's: its first start finds the snapshot's overlay.

@@ -41,10 +41,12 @@ import { DiskFile, FILE_CHUNK, FILE_RAM, canKeep, copyIn, fileLock, keepHandle, 
 import { LAYOUT_NAMES } from './keymap.js';
 import { imageDisks } from './disk.js';
 import { diskId, hex, listSnapshots, newId, removeSnapshot, saveDisks, sha256 } from './snapshot.js';
-import { titleOf } from './snapinfo.js';
-import { factsOf } from './snaplist.js';
+import { nextName, titleOf } from './snapinfo.js';
+import { askBack, factsOf } from './snaplist.js';
+import { known } from './snaptree.js';
 import { nameText } from './text.js';
-import { createVm, defaultId, defaultPlace, fileOfVm, freeName, hasWrites, imageDisksOf, listVms, openDefault, otherDisks, placeOf, removeLostFiles, sameImageDisks, snapshotsOf, storesOfVm, suspendedAs, vmDisks, vmLock, vmSnapshots } from './vms.js';
+import { cameFrom, createVm, defaultId, defaultPlace, fileOfVm, freeName, hasWrites, heldLocks, imageDisksOf, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeLostFiles,
+  sameImageDisks, savedDisks, snapshotsOf, storesOfVm, suspendedAs, vmDisks, vmLock, vmSnapshots, vmState } from './vms.js';
 import { removeHalfCopies } from './clone.js';
 import { diskList, gib, sizesAbove } from './disklist.js';
 import { finishMove, finishMoves } from './vmdisks.js';
@@ -589,7 +591,7 @@ async function leftOf(base) {
 // the console (`restore`: the id of a snapshot whose disk goes back first). A server on this device or the local network, from a page on the web: Chrome's
 // prompt for it now (lna.js askLocalNetwork), while the user is here, and the console after the answer.
 let starting = false;
-async function start(s = read(), { keep = true, restore = null } = {}) {
+async function start(s = read(), { keep = true, restore = null, asked = false } = {}) {
   if (starting) return;
   const bad = problem(s);
   if (bad || byId('start').disabled || ($('boot').value === 'resume' && !s.resume)) {
@@ -599,6 +601,7 @@ async function start(s = read(), { keep = true, restore = null } = {}) {
   if (s.reset && !confirm('Discard this machine\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
   starting = true;
   try {
+    if (openVm && (restore || s.resume) && !asked && !(await mayGoBack(openVm, restore ?? s.resume))) return;
     await startNow(s, keep, restore);
   } catch (e) {
     byId('problem').hidden = false;
@@ -608,6 +611,37 @@ async function start(s = read(), { keep = true, restore = null } = {}) {
     starting = false;
   }
 }
+// VM `vm` going back to snapshot `id`: asks first if that loses what's on its disks now. Returns whether to go on.
+async function mayGoBack({ id: vmId }, id) {
+  const vm = await readVm(vmId);
+  if (!vm) return true;
+  const list = await vmSnapshots(vm);
+  const m = list.find((x) => x.id === id);
+  // (Suspended, it's in a snapshot; running in another tab, it stays there.)
+  if (!m || vmState(vm, await heldLocks(), list) !== 'off' || leftOffAs(vm, list) === m || savedDisks(vm, list)) return true;
+  if (!(await hasWrites(storesOfVm(vm)).catch(() => true))) return true;
+  return askBack(m, () => takeOff(vmId, { name: nextName(list) }));
+}
+
+// A snapshot of the disks of VM `id`, which is off, named and noted as `about` says.
+async function takeOff(id, about) {
+  const save = async () => {
+    const vm = await finishMove(id);
+    if (!vm) throw new Error('This machine was deleted in another tab');
+    const list = await vmSnapshots(vm);
+    if (suspendedAs(vm, list)) throw new Error('The machine is suspended: resume it first');
+    const disks = await imageDisksNow(vm);
+    // (Without an image: as main.js names it, by the disk under its own.)
+    const imageId = vm.image?.id ?? hex(await sha256(`image ${vm.disks[0].base.id}`));
+    const m = await saveDisks({ disks: vmDisks(vm, disks), place: placeOf(vm, disks), meta: { id: newId(), created: Date.now(), imageId,
+      image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name, parents: known(vm.at, list), ...about, devices: { disks: vm.disks.length } } });
+    await cameFrom(id, m);
+    return m;
+  };
+  // (It isn't deleted meanwhile, nor do its disks change.)
+  return navigator.locks ? navigator.locks.request(vmLock(id), { mode: 'shared' }, save) : save();
+}
+
 // The form's new VM made: settings `s` and the form are its from now on. Returns whether there is one.
 async function madeVm(s) {
   const vm = await makeVm(s);
@@ -820,29 +854,18 @@ const list = vmList(byId('vm-list'), {
     if (starting) return;
     await show({ ...settingsFor(vm), resume: snapshot.id });
     if (read().resume !== snapshot.id) throw new Error('It can\'t resume: it was taken with the image from before an update of the site');
+    if (!(await mayGoBack(vm, snapshot.id))) return;
     byId('snaps').close();
-    await start();
+    await start(read(), { asked: true });
   },
   restore: async (vm, snapshot) => {
     if (starting) return;
     await show(settingsFor(vm));
+    if (!(await mayGoBack(vm, snapshot.id))) return;
     byId('snaps').close();
-    await start(read(), { restore: snapshot.id });
+    await start(read(), { restore: snapshot.id, asked: true });
   },
-  take: async ({ id }, about) => {
-    const save = async () => {
-      const vm = await finishMove(id);
-      if (!vm) throw new Error('This machine was deleted in another tab');
-      if (suspendedAs(vm, await vmSnapshots(vm))) throw new Error('The machine is suspended: resume it first');
-      const disks = await imageDisksNow(vm);
-      // (Without an image: as main.js names it, by the disk under its own.)
-      const imageId = vm.image?.id ?? hex(await sha256(`image ${vm.disks[0].base.id}`));
-      return saveDisks({ disks: vmDisks(vm, disks), place: placeOf(vm, disks), meta: { id: newId(), created: Date.now(), imageId,
-        image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name, ...about, devices: { disks: vm.disks.length } } });
-    };
-    // (It isn't deleted meanwhile, nor do its disks change.)
-    return navigator.locks ? navigator.locks.request(vmLock(id), { mode: 'shared' }, save) : save();
-  },
+  take: ({ id }, about) => takeOff(id, about),
   settings: async (vm) => {
     await show(settingsFor(vm));
     showForm();

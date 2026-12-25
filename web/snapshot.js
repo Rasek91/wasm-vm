@@ -31,7 +31,8 @@
 // pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for
 // it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
 // workers, imported: { name, at } (an import), name, note, picture, text (snapinfo.js: what they are, for a
-// person; none in older ones), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
+// person; none in older ones), parents (the ids of the snapshot the machine came from then, of the one that one came
+// from, and so on: snaptree.js; none in older ones), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
 // machine file, and mem, smp, ram and bytes are only there for a page that doesn't know of these: it finds
 // that it can't resume it, and offers its disks) }.
 //
@@ -48,6 +49,7 @@
 import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
 import { errorCode, opfsDirectory, opfsRemove, SyncFiles } from './opfs.js';
 import { cleaned } from './snapinfo.js';
+import { pathOf } from './snaptree.js';
 
 // pack.js, loaded the first time it's needed (the vCPUs' workers and a page that takes no
 // snapshot don't).
@@ -1049,8 +1051,8 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       await w.write(data);
       await w.close();
     };
-    // (What it says of itself is only for the visitor to read, and checked.)
-    const imported = { ...cleaned(meta), id, disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
+    // (What it says of itself is only for the visitor to read, and checked. The ones it came from may be here too.)
+    const imported = { ...cleaned(meta), id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
     if (disksOnly) {
       delete imported.pack;
     } else if (meta.pack) {

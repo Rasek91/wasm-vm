@@ -60,6 +60,8 @@
 //   settings         the settings last applied (settings.js), null: none
 //   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
+//   at               the snapshot its present state comes from, the one that one came from, and so on: their ids
+//                    (snaptree.js; one from before that has none)
 // }
 // What's to come needs a page that knows it: `placeOf` refuses a `base` it doesn't. (A VM generation ID isn't
 // kept: every boot and every resume gets a new one, worker.js.)
@@ -70,6 +72,7 @@
 // disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
 import { FILES, FILE_CHUNK, dropFile, fileIds, fileLock } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove, usage } from './opfs.js';
+import { pathFrom, pathOf } from './snaptree.js';
 import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 
 export const ROOT = 'wasm-vm';
@@ -172,6 +175,18 @@ export function updateVm(id, change) {
     return r && write({ ...change(r), format: r.format, id });
   });
 }
+
+// VM `id`'s present state comes from snapshot `m` (its meta.json) from now on: that was taken, or it went back to it.
+export const cameFrom = (id, m) => updateVm(id, (r) => ({ ...r, at: pathFrom(m) }));
+
+// The path (snaptree.js) of the state VM `vm` is in, with snapshots `list`: a suspended one's is its snapshot.
+export function pathOfVm(vm, list) {
+  const state = suspendedAs(vm, list);
+  return state ? pathFrom(state) : pathOf({ parents: vm.at });
+}
+
+// Whether the disks of VM `vm`, which is off, are as one of `list` has them: taken since its last start.
+export const savedDisks = (vm, list) => list.some((m) => m.disksOnly && !m.imported && m.created >= (vm.lastRun ?? 0) && fitsDisks(vm, m));
 
 // Whether VM `r`'s data is where it was before there were VMs, by content.
 const byContent = (r) => !!r.default && !r.owner;

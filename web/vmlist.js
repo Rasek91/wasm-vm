@@ -15,7 +15,7 @@ import { showSnapshotList } from './snaplist.js';
 import { labelSnapshot, otherCds, removeSnapshot } from './snapshot.js';
 import { nameText } from './text.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
-import { fileOfVm, fitsDisks, freeName, heldLocks, leftOffAs, listVms, removeVm, snapshotsOf, updateVm, usageOf, vmSnapshots, vmState } from './vms.js';
+import { fileOfVm, fitsDisks, freeName, heldLocks, leftOffAs, listVms, removeVm, snapshotsOf, updateVm, pathOfVm, usageOf, vmSnapshots, vmState } from './vms.js';
 
 const POLL_MS = 2000;
 const STATES = {
@@ -275,7 +275,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     byId('snaps-close').onclick = () => dialog.close();
     problem.hidden = true;
     if (!dialog.open) dialog.showModal();
-    showSnapshotList(byId('snaps-list'), list, { edit, changed: () => snapshotsOfVm(id),
+    showSnapshotList(byId('snaps-list'), list, { at: pathOfVm(vm, list), edit, changed: () => snapshotsOfVm(id),
       label: (m, about) => labelSnapshot(m.id, about, snapshotsOf(vm)), remove: (m) => removeSnapshot(m.id, snapshotsOf(vm)),
       buttons: (m) => [...(m.disksOnly ? [] : [button('Resume', 'The machine goes on from there, with its disk as it was', m, resume)]),
         ...(m.check || !(m.disks?.length > 0) ? [] : [button('Restore disk only', 'Put only the disk back to this snapshot, and boot', m, restore)])] });
