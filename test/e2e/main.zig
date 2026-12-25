@@ -1987,6 +1987,26 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: the page listed and read guest.txt from OPFS: {s}", .{std.mem.trimEnd(u8, got, "\n")});
+
+    // The panel stays open while the visitor picks files ("Add files" clicks an input outside it), and
+    // closes with a click elsewhere.
+    const added_open = try p.waitEvaluate(arena,
+        \\(() => { const panel = document.getElementById('files'); if (panel.hidden) document.getElementById('files-button').click();
+        \\  const add = [...panel.querySelectorAll('button')].find((b) => b.textContent === 'Add files'); if (!add) return '';
+        \\  add.click(); return panel.hidden ? 'closed' : 'open'; })()
+    , 30) orelse "no button";
+    if (!std.mem.eql(u8, added_open, "open")) {
+        run.log("FAIL: \"Add files\" in the panel: {s}", .{added_open});
+        return error.CheckFailed;
+    }
+    for ([_][]const u8{ "mousePressed", "mouseReleased" }) |event| {
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchMouseEvent", .{ .type = event, .x = 100, .y = 700, .button = "left", .clickCount = 1 });
+    }
+    _ = try p.waitEvaluate(arena, "document.getElementById('files').hidden ? 'closed' : ''", 10) orelse {
+        run.log("FAIL: a click elsewhere didn't close the Files panel", .{});
+        return error.CheckFailed;
+    };
+    run.log("ok: the Files panel stays open for \"Add files\", and closes with a click elsewhere", .{});
 }
 
 /// Links and the question before what they start (web/trust.js). The other site's name is one no
