@@ -699,10 +699,12 @@ export class Disk {
   // in memory).
   // `load(i)`: chunk `i`'s stored bytes (a promise of an ArrayBuffer), instead of fetching them.
   // `cacheBytes`: the most the cache keeps. `readAhead`: fetch ahead of what is read in sequence.
-  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks },
+  // `readOnly`: a CD image: nothing is written, and the guest sees its `bytes` (`size` is a multiple of
+  // the chunk size), in whole sectors.
+  constructor({ base, size, chunk_size: chunkSize, compression = 'none', chunks, readOnly = false, bytes = size },
     { verify = true, overlay = null, load = null, cacheBytes = DEFAULT_CACHE_BYTES, readAhead = false } = {}) {
     if (chunks.length * chunkSize !== size) throw new Error(`the disk index has ${chunks.length} chunks of ${chunkSize} bytes for ${size} bytes`);
-    Object.assign(this, { base, size, chunkSize, compression, chunks, verify, load, cacheBytes });
+    Object.assign(this, { base, size, chunkSize, compression, chunks, readOnly, bytes, verify, load, cacheBytes });
     this.cache = new Map(); // chunk index -> Uint8Array (insertion order: the one used longest ago first)
     this.cached = 0;
     this.holding = false;
@@ -772,7 +774,7 @@ export class Disk {
   }
 
   get sectors() {
-    return this.size / SECTOR;
+    return Math.ceil(this.bytes / SECTOR);
   }
 
   // Whether chunk `i` is here (overlay, cache or zero).
@@ -985,6 +987,7 @@ export class Disk {
 
   // Copies `sources` (Uint8Arrays, in order) to [pos, ...). Returns null when done, or a Promise.
   write(pos, sources) {
+    this.checkWritable();
     const total = sources.reduce((n, s) => n + s.length, 0);
     this.counters.writes++;
     this.counters.writtenBytes += total;
@@ -1068,10 +1071,16 @@ export class Disk {
     }
   }
 
+  // (The engine doesn't pass a read-only disk's writes on.)
+  checkWritable() {
+    if (this.readOnly) throw new Error('the disk is read-only');
+  }
+
   // The guest's DISCARD and WRITE ZEROES: [pos, pos + total) reads as zeros from now on. The chunks
   // it covers whole hold no data (Overlay.clear); zeros are written into the others where they
   // don't read as zeros yet. Returns null when done, or a Promise (a chunk had to be fetched).
   zeroes(pos, total) {
+    this.checkWritable();
     const c = this.counters;
     c.zeroes = (c.zeroes ?? 0) + 1;
     c.zeroedBytes = (c.zeroedBytes ?? 0) + total;
@@ -1157,7 +1166,7 @@ export class DiskHost {
     this.error = null;
     this.waiters = [];
     this.batches = Promise.resolve(); // ordered: the batches, one after the other
-    this.index = vm.attachDisk(disk.sectors, false, disk.serial);
+    this.index = vm.attachDisk(disk.sectors, disk.readOnly, disk.serial);
   }
 
   get busy() {

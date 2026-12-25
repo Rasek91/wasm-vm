@@ -5,8 +5,8 @@
 // made, and one that is smaller than its disk gets longer, when the machine starts.
 //
 // Snapshots are of the disks the machine had. One from before a disk was added resumes again once that disk
-// is removed; those of a disk that is enlarged or removed have nothing left to go back to, and go with
-// it (`snapshotsWith`: the page asks first). Nothing changes while the VM is open or suspended: a
+// is removed, one with a CD in the machine once that CD is in it again; those of a disk that is enlarged or
+// removed have nothing left to go back to, and go with it (`snapshotsWith`: the page asks first). Nothing changes while the VM is open or suspended: a
 // suspended machine is a snapshot too.
 //
 // An image's default VM has its overlay by content (`disks/<content id>`), where a page from before there
@@ -14,9 +14,10 @@
 // the VM's own directory. The record says so first (the disk's `from`), and `finishMove` does it, or goes
 // on with it after a page that closed: whoever opens the VM next, and the start page, call it.
 import { exists, withLock } from './clone.js';
+import { letCdGo } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
 import { removeSnapshot } from './snapshot.js';
-import { MAX_DISKS, MAX_DISK_BYTES, ROOT, blankDisk, listVms, locked, readVm, sameDisk, snapshotsOf, suspendedAs, updateVm, vmLock, vmSnapshots, write } from './vms.js';
+import { MAX_DISKS, MAX_DISK_BYTES, ROOT, blankDisk, cdDisk, listVms, locked, readVm, removeLostFiles, sameDisk, snapshotsOf, suspendedAs, updateVm, vmLock, vmSnapshots, write } from './vms.js';
 
 const FILES = ['data', 'index']; // moved in this order: an index is never without its data
 const PIECE = 4 << 20; // copied at a time
@@ -40,13 +41,33 @@ const checkSize = (size, chunkSize) => {
 // The snapshots of VM `vm` that have its disk `k`.
 export const snapshotsWith = async (vm, k) => (await vmSnapshots(vm)).filter((m) => (m.disks ?? []).some((d) => sameDisk(d.id, vm.disks[k])));
 
-// A blank disk of `size` bytes more, the guest's last. All three return the VM's new record.
+// A blank disk of `size` bytes more, the guest's last but for CDs. All of these return the VM's new record.
 export const addDisk = (id, size) => change(id, (vm) => {
   if (vm.disks.length >= MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
   const disk = blankDisk(id, size);
   checkSize(size, disk.chunkSize);
-  return [...vm.disks, disk];
+  return [...vm.disks.filter((d) => !d.readOnly), disk, ...vm.disks.filter((d) => d.readOnly)];
 });
+
+// A CD image more, the last disk: `base` { file, id, size } as cdDisk's (its file is kept: diskfile.js keepCd).
+export const insertCd = (id, base) => change(id, (vm) => {
+  if (vm.disks.length >= MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
+  if (vm.disks.some((d) => d.base?.id === base.id)) throw new Error('it\'s in the machine already');
+  return [...vm.disks, cdDisk(id, base)];
+});
+
+// CD image `k` out of the machine.
+export async function ejectCd(id, k) {
+  let gone;
+  const vm = await change(id, (vm) => {
+    gone = vm.disks[k];
+    if (!gone?.readOnly) throw new Error('only a CD/DVD image can be ejected');
+    return vm.disks.toSpliced(k, 1);
+  });
+  await letCdGo(gone.base.id);
+  await removeLostFiles().catch((e) => console.warn(`vms: ${e.message}`));
+  return vm;
+}
 
 // Disk `k` (a blank one: the image's stay) and what's on it removed.
 export async function removeDisk(id, k) {
@@ -65,6 +86,7 @@ export async function removeDisk(id, k) {
 export const enlargeDisk = (id, k, size) => change(id, async (vm) => {
   const d = vm.disks[k];
   if (!d) throw new Error('there is no such disk');
+  if (d.readOnly) throw new Error('a CD/DVD image can\'t be enlarged');
   checkSize(size, d.chunkSize);
   if (size <= d.size) throw new Error('a disk can only get bigger');
   // (What's under the overlay keeps its size: the start page can't ask a pulled image for it.)

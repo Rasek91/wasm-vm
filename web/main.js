@@ -312,7 +312,7 @@ import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecret
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
+import { cdsOf, createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
   updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { finishMove } from './vmdisks.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
@@ -1176,6 +1176,8 @@ async function main() {
   let imageUrl = params.get('image');
   // (A VM of a disk file has no image: diskfile.js.)
   const ownFile = vm && fileOfVm(vm);
+  const openDisk = async (d, cd = false) => fileDisk(d, d.base.file.copy ? null :
+    await askFile(d.base, { pick: document.getElementById('pick'), again: document.getElementById('pick-again'), status, cd }));
   if (!bare && !kernel && !imageUrl && !ownFile) {
     if (await exists('image/vm.json')) imageUrl = 'image/';
     else if (await exists('kernel')) kernel = 'kernel';
@@ -1230,9 +1232,8 @@ async function main() {
     imageText = vm.disks[0].base.id;
     const disks = [];
     for (const d of vm.disks) {
-      const { file } = d.base;
-      if (!file) continue; // (placeOf says whether this page knows it.)
-      disks.push(await fileDisk(d, file.copy ? null : await askFile(d.base, { pick: document.getElementById('pick'), again: document.getElementById('pick-again'), status })));
+      if (!d.base.file || d.readOnly) continue; // (placeOf says whether this page knows it.)
+      disks.push(await openDisk(d));
     }
     image = { base: null, disks, boot: 'disk', extra: params.get('extra') ?? '' };
     if (!params.has('ram')) ramMiB = FILE_RAM;
@@ -1298,7 +1299,9 @@ async function main() {
     vm = (await finishMove(vm.id)) ?? vm;
     place = placeOf(vm, image.disks);
     changedDisks = otherDisks(vm, image.disks);
-    image.disks = vmDisks(vm, image.disks);
+    const cds = [];
+    for (const d of cdsOf(vm)) cds.push(await openDisk(d, true));
+    image.disks = vmDisks(vm, image.disks, cds);
     runs = showRunning(vm.id);
     runs(poweredOn(powerState));
     // (What it wrote before images of other sites had disks of their own could be the site's.)

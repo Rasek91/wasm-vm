@@ -2,7 +2,7 @@
 // anything, so nothing else of the page looks into it.
 //
 // Messages, each answered with { id, result } or { id, error: { message, code } }:
-//   { id, type: 'open', file, name }   first: { format, size } of the disk in it
+//   { id, type: 'open', file, name }   first: { format, size, cd } of the disk in it
 //   { id, type: 'read', i }            chunk i of the disk, an ArrayBuffer of FILE_CHUNK bytes
 //   { id, type: 'copy', dir }          the whole disk into the OPFS directory `dir` (diskfile.js says how
 //                                      it looks there), with { id, progress } (0 to 1) meanwhile
@@ -97,6 +97,13 @@ class Image {
     if (this.call(() => this.wasm.read(at, len)) === 0) return null;
     return new Uint8Array(this.wasm.memory.buffer, this.wasm.buffer(), Math.min(len, this.size - at)).slice().buffer;
   }
+}
+
+// Whether `file` is a CD or DVD image: its volume descriptors, from sector 16 on, are ISO 9660's or start as
+// UDF's do.
+async function isCd(file) {
+  const id = new TextDecoder('latin1').decode(await file.slice(16 * 2048 + 1, 16 * 2048 + 6).arrayBuffer());
+  return id === 'CD001' || id === 'BEA01';
 }
 
 async function open(file, name) {
@@ -205,7 +212,7 @@ onmessage = async ({ data: m }) => {
     if (m.type === 'open') {
       name = m.name;
       disk = await open(m.file, m.name);
-      postMessage({ id: m.id, result: { format: disk.format, size: Math.ceil(disk.size / FILE_CHUNK) * FILE_CHUNK } });
+      postMessage({ id: m.id, result: { format: disk.format, size: Math.ceil(disk.size / FILE_CHUNK) * FILE_CHUNK, cd: disk.format === 'raw' && (await isCd(m.file)) } });
     } else if (m.type === 'read') {
       const bytes = await chunk(m.i);
       postMessage({ id: m.id, result: bytes }, [bytes]);

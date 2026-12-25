@@ -414,7 +414,7 @@ async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }
 async function snapshot(meta) {
   if (!machine) throw new Error('the machine is still starting');
   if (ended) throw new Error('the machine stopped meanwhile');
-  const volatile = disks.find((d) => !d.disk.overlay.store.persistent);
+  const volatile = disks.find((d) => !d.disk.readOnly && !d.disk.overlay.store.persistent);
   if (volatile && !machine.check) throw new Error("a disk's overlay is in memory (?overlay=0, or OPFS was busy): the snapshot couldn't go back to its writes");
   // The shared directory's host finishes what it's doing first (with no vCPU running, nothing new
   // comes in), and in check mode the disks' too: their replies reach the guest at fixed points.
@@ -461,10 +461,11 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // resuming, minus the catch-up, which the counter gets later).
     vm.setRtc(rtc ?? (timeOrigin - (clockShared?.f[1] ?? 0)) / 1000);
     for (const [k, d] of (image?.disks ?? []).entries()) {
-      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay, kept.find((k) => k.id === d.id)?.files),
+      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay && !d.readOnly, kept.find((k) => k.id === d.id)?.files),
         load: d.pack ? await packLoader(d) : d.of ? await fileLoader(d) : null, verify: !d.of, cacheBytes, readAhead: !check });
       disk.id = d.id;
       disk.serial = d.serial;
+      disk.name = d.name;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check, onFull: diskFull,
         onError: (message) => postMessage({ type: 'disk-error', message }) }));

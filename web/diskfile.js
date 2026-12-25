@@ -12,6 +12,9 @@
 //   one after the other, and `index`, a Uint32 (little-endian) for each chunk of the disk: 0 for zeros,
 //   else its place in `data`, from 1.
 //
+// CD and DVD images (vms.js cdDisk) are such files too, with nothing written at all. Their `id` is made from
+// what the file is (vms.js cdId), so every machine that has one has the same handle and copy.
+//
 // Clones of a VM have the same `id`, so the same file or copy. What no VM has any more goes with
 // vms.js removeLostFiles; a file that is being made into a VM is locked meanwhile (`fileLock`).
 //
@@ -27,8 +30,8 @@ export const fileLock = (id) => `wasm-vm file ${id}`;
 export const newFileId = () => `file-${crypto.randomUUID()}`;
 const ID = /^file-[0-9a-f-]{36}$/;
 
-// The worker that reads `file` (a File). `opened` resolves to { format, size } (the disk's size, a
-// multiple of FILE_CHUNK), or rejects with why it can't be a disk.
+// The worker that reads `file` (a File). `opened` resolves to { format, size, cd } (the disk's size, a
+// multiple of FILE_CHUNK; whether it's a CD or DVD image), or rejects with why it can't be a disk.
 export class DiskFile {
   constructor(file, { worker = new Worker(new URL('./diskfile-worker.js', import.meta.url), { type: 'module' }) } = {}) {
     this.worker = worker;
@@ -174,13 +177,60 @@ export async function dropFile(id) {
   await opfsRemove(`${FILES}/${id}`);
 }
 
+// Copies the raw disk in `file` (a File) into the browser as `id`, unless it's there. `say(share)` hears how
+// far it is, `signal` (an AbortSignal) stops it. Leaves nothing of it if it fails.
+export async function copyIn(file, id, { say = () => {}, signal }) {
+  if (await copyIndex(id, Math.ceil(file.size / FILE_CHUNK)).catch(() => null)) return;
+  const reader = new DiskFile(file);
+  signal.addEventListener('abort', () => reader.close());
+  try {
+    await reader.opened;
+    await reader.copy(id, say);
+    signal.throwIfAborted();
+  } catch (e) {
+    await opfsRemove(copyPath(id)).catch(() => {});
+    throw e;
+  } finally {
+    reader.close();
+  }
+}
+
+// The file of a CD image is here from now on, as `id` (vms.js cdId): its `handle` kept, or, without one,
+// the file copied (`say`, `signal`: copyIn's). While the page lives no tab takes it for a lost one, though
+// no machine's record may have it yet, until `letCdGo`.
+const holding = new Map(); // id -> ends it
+export async function keepCd(file, id, handle, { say, signal }) {
+  const locks = globalThis.navigator?.locks;
+  if (locks && !holding.has(id)) {
+    await new Promise((resolve) => {
+      let end;
+      const ended = locks.request(fileLock(id), { mode: 'shared' }, () => {
+        resolve();
+        return new Promise((r) => (end = r));
+      });
+      holding.set(id, () => (end(), ended));
+    });
+  }
+  if (handle) return keepHandle(id, handle);
+  // (Two tabs may copy the same one at once.)
+  const copy = () => copyIn(file, id, { say, signal });
+  return locks ? locks.request(`${fileLock(id)} copy`, copy) : copy();
+}
+
+export async function letCdGo(id) {
+  await holding.get(id)?.();
+  holding.delete(id);
+}
+
 // Whether the visitor can pick a file that the browser keeps a handle of.
 export const canKeep = () => typeof showOpenFilePicker === 'function';
 
 // The console page: the File a record's disk `base` is of, as it was. Asks with the buttons `again` (may the
 // page read it again) and `pick` (it isn't where it was) if it has to, `status(text)` saying so. Throws
-// if it changed.
-export async function askFile({ file: was, id }, { pick, again, status = () => {} }) {
+// if it changed. `cd`: it's a CD image.
+export async function askFile({ file: was, id }, { pick, again, status = () => {}, cd = false }) {
+  const is = cd ? `the CD/DVD image in this machine is the file ${was.name}` : `this machine's disk is the file ${was.name}`;
+  const eject = cd ? '. Or eject it in the machine\'s settings on the start page' : '';
   let handle = await stored('readonly', (s) => s.get(id));
   // (One click on `button`: `f` runs in it, as the browser wants for its questions. Null: not done.)
   const clicked = (button, text, f) => new Promise((resolve) => {
@@ -199,7 +249,7 @@ export async function askFile({ file: was, id }, { pick, again, status = () => {
   });
   for (;;) {
     if (handle && (await handle.queryPermission?.({ mode: 'read' }) ?? 'granted') !== 'granted') {
-      status(`this machine's disk is the file ${was.name}: may the page read it again?`);
+      status(`${is}: may the page read it again?`);
       await clicked(again, `Read ${was.name}`, async () => (await handle.requestPermission({ mode: 'read' })) === 'granted');
     }
     const file = handle && (await handle.getFile().catch((e) => {
@@ -209,16 +259,17 @@ export async function askFile({ file: was, id }, { pick, again, status = () => {
     if (file) {
       const why = sameFile(was, file);
       if (!why) return file;
+      if (cd) throw new Error(`${was.name} changed since it was inserted into this machine: ${why}. Eject it in the machine's settings on the start page and insert it again, or put the old one back`);
       throw new Error(`${was.name} changed since this machine was made from it: ${why}. What the machine wrote to its disk doesn't fit it any more. ` +
         'Open the file again on the start page for a new machine, or put the old one back');
     }
-    if (!canKeep()) throw new Error(`${was.name} isn't where it was, and this browser can't open it again`);
-    status(`this machine's disk is the file ${was.name}, which isn't where it was: where is it now?`);
+    if (!canKeep()) throw new Error(`${was.name} isn't where it was, and this browser can't open it again${eject}`);
+    status(`${is}, which isn't where it was: where is it now?${eject && ` (${eject.slice(2)})`}`);
     handle = await clicked(pick, `Find ${was.name}`, async () => {
       const [h] = await showOpenFilePicker({ id: 'wasm-vm-disk' });
       const why = sameFile(was, await h.getFile());
       if (why) {
-        status(`${h.name} isn't the file this machine was made from: ${why}`, true);
+        status(`${h.name} isn't the file ${cd ? 'that was inserted' : 'this machine was made from'}: ${why}`, true);
         return null;
       }
       await keepHandle(id, h);

@@ -159,11 +159,11 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
       const all = await vmSnapshots(vm);
       const state = suspendedAs(vm, all) ?? leftOffAs(vm, all);
       // (The clone hasn't run yet, so nothing would say that a state from before the VM ran on isn't its state.)
-      metas.push(...all.filter((m) => fitsDisks(vm, m) && m.disks.every((d, k) => d.pending || d.instance === instances[k]))
+      metas.push(...all.filter((m) => fitsDisks(vm, m) && m.disks.every((d, k) => d.pending || d.readOnly || d.instance === instances[k]))
         .map((m) => (m === state ? m : { ...m, suspended: undefined, auto: undefined })));
     }
     const disks = [];
-    for (const k of vm.disks.keys()) disks.push(await planDisk(vm, k, from, metas));
+    for (const k of vm.disks.keys()) disks.push(vm.disks[k].readOnly ? null : await planDisk(vm, k, from, metas));
     // Every file to write: [path, bytes, how to read them].
     const files = [];
     const blob = (path, b) => files.push([path, b.size, async (at, n) => new Uint8Array(await b.slice(at, at + n).arrayBuffer())]);
@@ -184,10 +184,11 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
       const dir = `snapshots/${m.id}`;
       if (!m.disksOnly) blob(`${dir}/machine`, await fileOf(`${snapshotsOf(vm)}/${m.id}/machine`));
       for (const [k, d] of m.disks.entries()) {
+        if (d.readOnly) continue; // (A CD image: the clone has the same file.)
         blob(`${dir}/disk${k}`, new Blob(d.pending ? [] : [disks[k].tables.get(m.id)]));
         if (d.pending) blob(`${dir}/import${k}`, await fileOf(`${snapshotsOf(vm)}/${m.id}/import${k}`));
       }
-      blob(`${dir}/meta.json`, new Blob([JSON.stringify({ ...m, disks: m.disks.map((d, k) => (d.pending ? d : { ...d, instance: disks[k].instance })) })]));
+      blob(`${dir}/meta.json`, new Blob([JSON.stringify({ ...m, disks: m.disks.map((d, k) => (d.pending || d.readOnly ? d : { ...d, instance: disks[k].instance })) })]));
     }
     const total = files.reduce((sum, [, size]) => sum + size, 0);
     const { quota, usage } = (await navigator.storage.estimate?.()) ?? {};
