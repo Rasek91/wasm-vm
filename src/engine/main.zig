@@ -591,6 +591,11 @@ pub const Vm = struct {
         return locked(&vm.machine, console.Console.receive, .{ &vm.machine.console, port, bytes });
     }
 
+    /// Whether a program in the guest has plain port `port` open (the clipboard's or the guest agent's).
+    pub fn consoleOpen(vm: *Vm, port: u32) bool {
+        return vm.machine.has_console and locked(&vm.machine, console.Console.isOpen, .{ &vm.machine.console, port });
+    }
+
     pub const SnapshotError = snap.Error || error{ Diverged, Busy };
 
     /// Saves the machine into `buf` (vm/snapshot.zig `save`), with the image id `image` and the
@@ -1726,6 +1731,12 @@ export fn vm_console_input(port: u32, len: u32) u32 {
     return @intCast(instance.consoleInput(port, console_buffer[0..@min(len, console_buffer.len)]));
 }
 
+/// Whether a program in the guest has port `port` open, one that isn't a terminal's (its input waits
+/// until one does).
+export fn vm_console_open(port: u32) u32 {
+    return @intFromBool(instance.consoleOpen(port));
+}
+
 /// Where JS puts terminal input for `vm_uart_input`.
 var input_buffer: [Pl011.rx_capacity]u8 = undefined;
 
@@ -2549,7 +2560,7 @@ const BusyVm = struct {
         try std.testing.expect(vm.cpuState(1).insns > 1000);
         for (std.enums.values(Slot)) |slot| {
             const t = b.transport(slot);
-            for (0..t.backend.n_queues) |q| b.queue(slot, @intCast(q)).setUp(&t.regs.queues[q]);
+            for (0..t.backend.n_queues) |q| b.queue(slot, @intCast(q)).setUp(t.queueOf(@intCast(q)).?);
             t.regs.status = 0xf;
             t.regs.driver_features = t.backend.features;
         }

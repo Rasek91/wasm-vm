@@ -217,8 +217,8 @@
 //     what is left 10 s after the resume in one step (worker.js catchUp). Its wall clock is the
 //     host's again, timers that came due fire (each step's before the next: systemd's watchdogs
 //     see their pings), uptime counts the time too. With ?catchup=0 (and in check mode) the clock
-//     goes on from the snapshot's time instead: its wall clock lags by the time it sat (hwclock -s
-//     or NTP fixes it; the RTC reads the real time);
+//     goes on from the snapshot's time instead: its wall clock lags by the time it sat (hwclock -s,
+//     NTP or the QEMU guest agent, agent.js, fixes it; the RTC reads the real time);
 //   - the disks go back to the snapshot (the writes since are discarded);
 //   - check mode's snapshots also have the disks' writes (in memory there); a resumed run's input
 //     log (window.vmInputLog()) names the snapshot (`resumed`), and replays onto it.
@@ -284,6 +284,7 @@
 import { Terminal } from './vendor/xterm.mjs';
 import { Terminals, clipboardKeys, fitXterm } from './terms.js';
 import { GuestClipboard } from './clipboard.js';
+import { GuestAgent } from './agent.js';
 import { layout, memoryDescriptor } from './vm.js';
 import { logEvent } from './log.js';
 import { askLocalNetwork, lnaTarget, lnaText } from './lna.js';
@@ -729,6 +730,9 @@ const guestClipboard = new GuestClipboard({ button: document.getElementById('cli
     window.dispatchEvent(new CustomEvent('vm-desktop', { detail: window.vmDesktop }));
   } });
 let clipboardPort = null;
+// The guest agent (agent.js), on the same device's port `agentPort`.
+let agentPort = null;
+const agent = new GuestAgent({ log: (level, text) => logEvent('agent', level, text) });
 const ARROWS = { up: 'A', down: 'B', right: 'C', left: 'D' };
 async function extraKey(key) {
   if (key === 'ctrl' || key === 'alt') {
@@ -2022,8 +2026,10 @@ async function main() {
     goesOn: (ms) => {
       holdClock(ms);
       goesOn();
+      agent.goesOn();
     },
   });
+  agent.paused = () => pauses.reasons.length > 0;
   // The browser's storage is full (space.js), or runs low.
   const full = fullCard(document.getElementById('full'), {
     retry: () => workers[0]?.postMessage({ type: 'disk-retry', giveUp: false }),
@@ -2116,7 +2122,11 @@ async function main() {
         break;
       case 'console':
         if (data.port === clipboardPort) guestClipboard.output(data.bytes);
+        else if (data.port === agentPort) agent.output(data.bytes);
         else terms.output(data.port, data.bytes);
+        break;
+      case 'agent-port':
+        agent.opened(data.open);
         break;
       case 'download':
         downloading(data.url, data);
@@ -2164,7 +2174,10 @@ async function main() {
       case 'caught-up': {
         // (After a resume or a hidden pause, or both.)
         const caught = { ms: data.ms, afterMs: data.afterMs, steps: data.steps, lastMs: data.lastMs };
-        if (window.vmResumed?.catchUp && clockMs > 0 && !window.vmResumed.caughtUp) window.vmResumed.caughtUp = caught;
+        if (window.vmResumed?.catchUp && clockMs > 0 && !window.vmResumed.caughtUp) {
+          window.vmResumed.caughtUp = caught;
+          agent.resumed();
+        }
         if (window.vmHidden && !window.vmHidden.paused && !window.vmHidden.caughtUp) window.vmHidden.caughtUp = { afterMs: data.afterMs, lastMs: data.lastMs };
         break;
       }
@@ -2229,6 +2242,10 @@ async function main() {
         machineStartedAt = performance.now();
         window.vmDesktop = { up: false, ms: null, at: null, name: null };
         guestClipboard.ready(clipboardPort, (message) => workers[0]?.postMessage(message));
+        agentPort = data.agent ?? null;
+        agent.start(agentPort, (message) => workers[0]?.postMessage(message));
+        // (A clock that catches up is set after that, if it is still off: 'caught-up'.)
+        if (window.vmResumed && boots === 1 && clockMs > 0 && !catchUp) agent.resumed();
         if (data.display) {
           display = new Display({ memory, address: data.display.address, area: displayArea,
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
@@ -2416,7 +2433,8 @@ async function main() {
     }
     if (net) net = { socket: network.mode === 'wisp' ? { state: 'connecting' } : net.socket, engine: null };
     guestClipboard.stop();
-    clipboardPort = null;
+    clipboardPort = agentPort = null;
+    agent.start(null, null);
     if (display) {
       display.close();
       display = null;
@@ -2470,14 +2488,14 @@ async function main() {
     });
   };
   // The power controls (console.html's header). Power off and Reboot ask the guest, which then shuts
-  // down and powers off (Power on starts it again) or restarts in this tab. Power off presses the
-  // machine's power button (worker.js pressPower: KEY_POWER), which systemd-logind, elogind and acpid
-  // listen to without anything set up in the guest, and gives it BUTTON_WAIT_S. A guest that doesn't
-  // power off by then, or has no driver for the button, is asked with a command, as Reboot does (no
-  // button says that): the page runs `poweroff` or `reboot` in a shell of its own on a terminal port
-  // nobody opened (the demos' getty logs root in there, hvc-getty), else on the console if it shows
-  // a shell prompt. With no shell either, or if that didn't do it within 90 s, the page says so and
-  // offers Force off or Reset.
+  // down and powers off (Power on starts it again) or restarts in this tab. In this order, each with
+  // GUEST_WAIT_S: the QEMU guest agent, if one runs (agent.js); for Power off the machine's power button
+  // (worker.js pressPower: KEY_POWER), which systemd-logind, elogind and acpid listen to without anything
+  // set up in the guest. A guest that is still on then, or has neither, is asked with a command: the
+  // page runs `poweroff` or `reboot` in a shell of its own on a terminal port nobody opened (the
+  // demos' getty logs root in there, hvc-getty), else on the console if it shows a shell prompt. With
+  // no shell either, or if that didn't do it within 90 s, the page says so and offers Force off or
+  // Reset.
   // Reset and Force off are the machine's own: vCPU 0 stops at once (worker.js `halt`) as at a
   // PSCI SYSTEM_RESET or SYSTEM_OFF, the disks' writes made durable, and the machine starts again,
   // or is off. Check mode's run ends at any of them (so it replays).
@@ -2524,7 +2542,7 @@ async function main() {
     }
     return null;
   };
-  const BUTTON_WAIT_S = 30;
+  const GUEST_WAIT_S = 30;
   // Presses the power button; false if no driver in the guest took it (or the worker, busy or
   // replaying a log, didn't answer).
   const pressPowerButton = () => Promise.race([wait(5000).then(() => false), new Promise((resolve) => {
@@ -2553,28 +2571,47 @@ async function main() {
       status(why, true, 10_000);
       toast('warn', name, text, [off ? ['Force off', () => halt('poweroff')] : ['Reset', () => halt('reset')]], 30_000);
     };
-    let pressed = false;
-    if (off) {
-      pressed = await pressPowerButton();
-      if (done()) return;
-      if (pressed) logEvent('power', 'info', `${name}: pressed the machine's power button`);
-      const until = performance.now() + BUTTON_WAIT_S * 1000;
-      for (let left; pressed && (left = Math.ceil((until - performance.now()) / 1000)) > 0;) {
-        status(`${name}: pressed the power button, waiting for the guest to shut down (${left} s)`, false, 1500);
+    // Each way the guest was asked, and how the page waits for it to do it.
+    const asked = [];
+    const waitFor = async (what) => {
+      asked.push(what);
+      const until = performance.now() + GUEST_WAIT_S * 1000;
+      for (let left; (left = Math.ceil((until - performance.now()) / 1000)) > 0;) {
+        status(`${name}: ${what}, waiting for the guest to shut down (${left} s)`, false, 1500);
         await wait(Math.min(1000, until - performance.now()));
         if (done()) return;
       }
-      logEvent('power', 'info', `${name}: ${pressed ? `the guest is still on after ${BUTTON_WAIT_S} s` : 'no driver in the guest took the power button'}: ` +
-        'trying a shell');
+      logEvent('power', 'info', `${name}: the guest is still on after ${GUEST_WAIT_S} s`);
+    };
+    if (agent.open) {
+      status(`${name}: asking the guest's agent`, false, 20_000);
+      const took = await agent.shutdown(off ? 'powerdown' : 'reboot').then(() => true, (e) => {
+        if (!done()) logEvent('power', 'info', `${name}: ${e.message}`);
+        return false;
+      });
+      if (done()) return;
+      if (took) {
+        logEvent('power', 'info', `${name}: asked the guest's agent`);
+        await waitFor('asked the guest\'s agent');
+        if (done()) return;
+      }
     }
+    if (off) {
+      const pressed = await pressPowerButton();
+      if (done()) return;
+      logEvent('power', 'info', `${name}: ${pressed ? 'pressed the machine\'s power button' : 'no driver in the guest took the power button'}`);
+      if (pressed) await waitFor('pressed the power button');
+      if (done()) return;
+    }
+    if (asked.length || off) logEvent('power', 'info', `${name}: trying a shell`);
     status(`${name}: looking for a shell in the guest to run ${command} in`, false, 20_000);
     const where = await guestCommand(command);
     if (done()) return;
     if (!where) {
       const noShell = `the page has no shell in the guest to run ${command} in (no free terminal, and the console shows no prompt)`;
-      if (pressed) logEvent('power', 'info', `${name}: ${noShell}`);
-      giveUp(pressed ? `the guest is still on ${BUTTON_WAIT_S} s after its power button was pressed. It may be shutting down slowly, or nothing in it listens to the button ` +
-        `(systemd and acpid do): then run ${command} in the guest, or use Force off` :
+      if (asked.length) logEvent('power', 'info', `${name}: ${noShell}`);
+      giveUp(asked.length ? `the page ${asked.join(' and ')}, but the guest is still on. It may be shutting down slowly` +
+        `${off ? ', or nothing in it listens to the button (systemd and acpid do)' : ''}: then run ${command} in the guest, or use ${off ? 'Force off' : 'Reset'}` :
         `${off ? 'the guest has no driver for the power button (yet), and ' : ''}${noShell}: run ${command} in the guest, or use ${off ? 'Force off' : 'Reset'}`);
       return;
     }
@@ -2697,6 +2734,12 @@ async function main() {
       [null, 'MiB', String(ramMiB), 'The guest\'s RAM (?ram=)']];
     if (l && powerState === 'on') chips.push(['bolt', 'MIPS', (l.mips ?? 0).toLocaleString(), 'Millions of guest instructions a second, all vCPUs']);
     if (l?.disk) chips.push(['storage', 'MB', mb(l.disk.fetchedBytes ?? 0), 'The disk: what was fetched so far']);
+    const guest = agent.info;
+    if (guest?.addresses.length) {
+      chips.push(['globe', guest.addresses.length > 1 ? `+${guest.addresses.length - 1}` : '', guest.addresses[0],
+        ['The guest, as its agent says:', guest.system, guest.kernel && `kernel ${guest.kernel}`, guest.host && `host ${guest.host}`,
+          ...guest.interfaces.filter((i) => i.name !== 'lo').map((i) => `${i.name}: ${i.addresses.join(', ') || 'no address'}`)].filter(Boolean).join('\n')]);
+    }
     if (c && powerState === 'on') chips.push(['clock', '', duration(c.wallMs), 'How long this machine has run']);
     return chips;
   });

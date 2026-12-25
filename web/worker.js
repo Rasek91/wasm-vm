@@ -73,12 +73,14 @@ const STEPS_MS = 10_000;
 let input = new Uint8Array(0);
 let feed = () => {};
 // vCPU 0's worker: the extra terminals (virtio-console's ports, the guest's hvc0 and hvc1) and the
-// clipboard's port (the desktop's Weston module: web/clipboard.js), not in check mode or for a
-// bare program, and per port the input waiting for the guest to take it.
-const CONSOLE_PORTS = 3; // engine/dev/virtio/console.zig n_ports
+// clipboard's port (the desktop's Weston module: web/clipboard.js) and the guest agent's (web/agent.js),
+// not in check mode or for a bare program, and per port the input waiting for the guest to take it.
+const CONSOLE_PORTS = 4; // engine/dev/virtio/console.zig n_ports
 const TERMINAL_PORTS = 2; // n_consoles
 const CLIPBOARD_PORT = 2; // clipboard_port
+const AGENT_PORT = 3; // agent_port
 let consoles = null;
+let agentOpen = false; // a program in the guest has the agent's port open, as the page knows it
 // vCPU 0's worker's network, shared directory and display, if the page has them.
 let net = null;
 let share = null;
@@ -183,7 +185,8 @@ onmessage = ({ data }) => {
       for (const reason of [...pauses]) if (reason !== 'snapshot') unpause(reason);
       return;
     case 'console-input':
-      if (!consoles?.[data.port]) return;
+      // (What the page asks an agent that is gone isn't for the next one.)
+      if (!consoles?.[data.port] || (data.port === AGENT_PORT && !agentOpen)) return;
       consoles[data.port] = joinBytes(consoles[data.port], data.bytes);
       feedConsoles();
       return;
@@ -237,9 +240,15 @@ function feedConsoles() {
   }
 }
 
-// What the guest wrote to the extra terminals since the last slice, to the page.
+// What the guest wrote to the extra terminals since the last slice, to the page, and whether an agent
+// has its port open (said before what it wrote).
 function drainConsoles(vm) {
   if (!consoles) return;
+  if (vm.consoleOpen(AGENT_PORT) !== agentOpen) {
+    agentOpen = !agentOpen;
+    consoles[AGENT_PORT] = new Uint8Array(0);
+    postMessage({ type: 'agent-port', open: agentOpen });
+  }
   for (let p = 0; p < consoles.length; p++) {
     for (let bytes; (bytes = vm.consoleTake(p)) !== null;) postMessage({ type: 'console', port: p, bytes }, [bytes.buffer]);
   }
@@ -538,7 +547,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     }
   }
   postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
-    consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null });
+    consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null, agent: consoles ? AGENT_PORT : null });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
   clock.insns0 = vm.insns();

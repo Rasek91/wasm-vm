@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the demo image: Alpine Linux for aarch64 (busybox, OpenRC, bash, curl, ssh) with its
+# Builds the demo image: Alpine Linux for aarch64 (busybox, OpenRC, bash, curl, ssh, the QEMU guest
+# agent, which the page asks for the guest's address and to shut down: web/agent.js) with its
 # linux-virt kernel, root logged in on the console, eth0 on DHCP (with #wisp=), as an image
 # directory for ?image= (`wasm-vm image`: vm.json, kernel, initrd, chunks/).
 #   build/demo-image.sh <out dir> [work dir]
@@ -33,14 +34,14 @@
 # overlay holds only the chunks the guest writes).
 # Everything comes from the Alpine mirror over HTTPS (ALPINE_MIRROR, default dl-cdn): the
 # minirootfs release and the latest packages of the branch, resolved with their dependencies from
-# its APKINDEX (main; the desktop: main, then community, then edge/testing). All of it is checked
+# its APKINDEX (main, then community; the desktop: then edge/testing). All of it is checked
 # before it is used (build/alpine.sh): the minirootfs against its SHA-256 there, the indexes'
 # signatures with Alpine's keys (build/alpine-keys), the packages against the indexes.
 # Downloads are kept in the work dir (default
 # ${XDG_CACHE_HOME:-~/.cache}/wasm-vm/demo); nothing from them runs on the host (the .apk files are
 # only extracted with tar). <out dir>/SOURCES.txt lists every file used, with its sha256, the
 # APKINDEX's too (and its version, e.g. v3.24.4-272-g271f7eddc5f), and <out dir>/APKINDEX.tar.gz is
-# that index (the desktop's other repositories': APKINDEX-community.tar.gz, APKINDEX-testing.tar.gz).
+# that index (the other repositories': APKINDEX-community.tar.gz, the desktop's APKINDEX-testing.tar.gz).
 # ALPINE_INDEX=<an APKINDEX.tar.gz> builds from that index instead of the branch's current one, and
 # from the APKINDEX-<repository>.tar.gz next to it for the others (an image's own APKINDEX.tar.gz
 # rebuilds it exactly, with this script as it was): its packages come from the work dir's apk/ if
@@ -66,7 +67,7 @@ DEMO=${DEMO:-alpine}
 WASM_VM=${WASM_VM:-$REPO/zig-out/bin/wasm-vm}
 # (MIRROR, and the functions that download and check.)
 . "$REPO/build/alpine.sh"
-PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt kbd-bkeymaps"
+PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt kbd-bkeymaps qemu-guest-agent"
 # REPOS: <name>=<path under the mirror>, searched in this order (the first one with a package
 # wins); the first is the branch's main, the others are named in SOURCES.txt by their path
 # without the branch (community, edge/testing). A package wanted as <name>@<repository> may come
@@ -76,7 +77,7 @@ case $DEMO in
   alpine)
     BRANCH=v3.24
     ALPINE=3.24.0
-    REPOS="main=$BRANCH/main"
+    REPOS="main=$BRANCH/main community=$BRANCH/community"
     OPTIONAL=
     BUILD_PACKAGES=
     RAM=
@@ -353,6 +354,7 @@ cat > "$R/etc/inittab" <<'EOT'
 ttyAMA0::respawn:/sbin/getty -L -n -l /usr/local/sbin/autologin 0 ttyAMA0 xterm-256color
 tty1::respawn:/sbin/getty -n -l /usr/local/sbin/autologin 38400 tty1 linux
 ::once:/sbin/acpid -f
+::once:/usr/local/sbin/guest-agent
 hvc0::respawn:/usr/local/sbin/hvc-getty hvc0
 hvc1::respawn:/usr/local/sbin/hvc-getty hvc1
 ::ctrlaltdel:/sbin/reboot
@@ -365,6 +367,18 @@ printf '#!/bin/sh\nexec /bin/login -f root\n' > "$R/usr/local/sbin/autologin"
 # From inittab, not its OpenRC service, which would cost the boot more; wasmvm-boot has loaded the
 # drivers by then.
 [ -x "$R/etc/acpi/PWRF/00000080" ] || { echo "no /etc/acpi/PWRF/00000080 for the power button" >&2; exit 1; }
+# The QEMU guest agent on the page's port for it (virtio-console's, engine/dev/virtio/console.zig
+# agent_port), from inittab too. The port is /dev/virtio-ports/org.qemu.guest_agent.0 only with udev's
+# rules, which this image doesn't have, so it is found by its name in /sys. A machine without it
+# (check mode, other hosts) runs no agent.
+cat > "$R/usr/local/sbin/guest-agent" <<'EOT'
+#!/bin/sh
+for port in /sys/class/virtio-ports/*; do
+	read -r name < "$port/name" && [ "$name" = org.qemu.guest_agent.0 ] || continue
+	exec /usr/bin/qemu-ga -m virtio-serial -p "/dev/${port##*/}" -t /run
+done 2>/dev/null
+EOT
+chmod 755 "$R/usr/local/sbin/guest-agent"
 # The page's extra terminals ("+ Terminal": virtio-console's ports, hvc0 and hvc1): a getty on each
 # that logs root in at the first Enter (-w; the page types one when it opens the terminal), so
 # nothing runs for a terminal nobody opened. A machine without them (check mode, other hosts) gets

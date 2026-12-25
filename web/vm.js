@@ -323,6 +323,8 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       new Uint8Array(memory.buffer, vm.vm_console_buffer() >>> 0, n).set(bytes.subarray(0, n));
       return vm.vm_console_input(port, n) >>> 0;
     },
+    // Whether a program in the guest has port `port` open (the clipboard's or the guest agent's).
+    consoleOpen: (port) => vm.vm_console_open(port) === 1,
 
     // Saves the machine (no vCPU may run meanwhile) with the image id `imageId` (32 bytes) and the
     // page's clock `nowMs`. Returns { status, head, extents }: on 'ok', `head` is the snapshot's

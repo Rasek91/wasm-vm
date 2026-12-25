@@ -26,7 +26,10 @@
 //!   reboot    a file written and synced, `reboot`: the machine starts again in the same tab
 //!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
 //!             again; `poweroff`, then the "Power on" button: the same
-//!   power     the "Power off" button while a command runs in the shell: the machine's power button
+//!   agent     the image's QEMU guest agent: the page shows the address the guest has (window.vmAgent,
+//!             the bar), and "Power off" while a command runs in the shell shuts the guest down through
+//!             the agent alone; after "Power on" the agent answers again
+//!   power     the "Power off" button while a command runs in the shell and no agent does: the power button
 //!             alone shuts the guest down (no command from the page), and after "Power on" a file
 //!             written just before, not synced, is there
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
@@ -115,7 +118,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,power,snapshot,pause,vms,file,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -124,7 +127,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, power, snapshot, pause, vms, file, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -404,7 +407,7 @@ fn e2e(run: *Run) !void {
     // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init
     // configures none).
     const only = run.options.only;
-    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.full) or only.contains(.reboot) or only.contains(.snapshot))) {
+    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.full) or only.contains(.reboot) or only.contains(.agent) or only.contains(.snapshot))) {
         run.wisp_port = if (run.options.wisp_port != 0) run.options.wisp_port else try freePort(io);
         const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{run.wisp_port});
         run.guest_port = try freePort(io);
@@ -479,6 +482,7 @@ fn e2e(run: *Run) !void {
                 .overlay => overlay(&page, arena),
                 .full => storageFull(&page, arena),
                 .reboot => reboot(&page, arena),
+                .agent => agent(&page, arena),
                 .power => power(&page, arena),
                 .snapshot => snapshot(&page, arena),
                 .pause => pauseSuspend(&page, arena),
@@ -1242,8 +1246,40 @@ fn reboot(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.check(arena, .{ .command = "cat /root/e2e-reboot", .expect = &.{token} });
 }
 
-/// The page's Power off with the shell busy: the machine's power button, which the image's acpid
-/// listens to, shuts the guest down cleanly, without the page's fallback (its `poweroff` in a shell).
+/// The image's QEMU guest agent: the page shows the guest's address, and its Power off asks the agent,
+/// which shuts the guest down with the shell busy, without the power button and a shell.
+fn agent(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .net);
+    const shown =
+        \\(() => {
+        \\  const ip = window.vmAgent.info?.addresses[0];
+        \\  return ip && document.getElementById('chips').textContent.includes(ip) ? ip : '';
+        \\})()
+    ;
+    const address = try p.waitEvaluate(arena, shown, 120) orelse {
+        run.log("FAIL: the page shows no address of the guest's agent: {s}", .{try p.evaluate(arena, "JSON.stringify([window.vmAgent.ready, window.vmAgent.info])")});
+        return error.CheckFailed;
+    };
+    _ = try p.check(arena, .{ .command = "ip -4 addr show eth0", .expect = &.{try std.fmt.allocPrint(arena, "inet {s}/", .{address})} });
+    run.log("ok: the page shows the guest's address, {s}: {s}", .{ address, try p.evaluate(arena, "JSON.stringify(window.vmAgent.info)") });
+    const boots = try std.fmt.parseInt(u32, try p.evaluate(arena, "String(window.vmBoots)"), 10);
+    const t0 = run.seconds();
+    try startAgain(p, arena, "sleep 1000", boots + 1);
+    const log = try p.evaluate(arena, "JSON.stringify(window.vmLog().filter((e) => e.source === 'power').map((e) => e.text))");
+    if (std.mem.find(u8, log, "asked the guest's agent") == null or std.mem.find(u8, log, "power button") != null or std.mem.find(u8, log, "poweroff runs in the guest") != null) {
+        run.log("FAIL: the agent alone didn't power the guest off: {s}", .{log});
+        return error.CheckFailed;
+    }
+    run.log("ok: the agent shut the guest down, and it is back {d:.1} s after the press: {s}", .{ run.seconds() - t0, log });
+    if (try p.waitEvaluate(arena, shown, 120) == null) {
+        run.log("FAIL: no address after Power on", .{});
+        return error.CheckFailed;
+    }
+}
+
+/// The page's Power off with the shell busy and no agent: the machine's power button, which the image's
+/// acpid listens to, shuts the guest down cleanly, without the page's fallback (its `poweroff` in a shell).
 fn power(p: *Page, arena: std.mem.Allocator) !void {
     const run = p.run;
     try p.open(arena, .plain);
@@ -1251,6 +1287,8 @@ fn power(p: *Page, arena: std.mem.Allocator) !void {
     // (acpid starts with the shell: the button's driver is there, its reader maybe not yet.)
     _ = try p.check(arena, .{ .command = "until pidof acpid; do sleep 1; done; sleep 1; echo listening-$((40 + 2))", .expect = &.{"listening-42"} });
     _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-power", .{token}) });
+    // (The agent's end: the page then sees its port closed.)
+    _ = try p.check(arena, .{ .command = "killall qemu-ga; sleep 2; pidof qemu-ga || echo stopped-$((40 + 2))", .expect = &.{"stopped-42"} });
     const boots = try std.fmt.parseInt(u32, try p.evaluate(arena, "String(window.vmBoots)"), 10);
     const t0 = run.seconds();
     try startAgain(p, arena, "sleep 1000", boots + 1);
