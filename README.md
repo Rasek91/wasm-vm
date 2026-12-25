@@ -112,6 +112,8 @@ boots):
   after it; `?resume=1`: the variable is back and the later file gone. Then as if the page had been
   updated since: the snapshot of another engine build resumes too, and from one with another layout
   "Restore the disk only" boots with the disk as it was.
+- `pause`: "Pause", and the instruction count stands still, also once the tab was hidden and shown
+  again; then "Suspend" and a reload: the same shell process goes on, and the saved state is gone.
 - `vms`: a file in the image's default VM and another in a second VM of the same image
   (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
   first one as running, clones the second and renames it, and the clone, started, has its file, but
@@ -184,14 +186,15 @@ openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
 # http://localhost:8080/: Network: Wisp, ws://127.0.0.1:8081/ and the token    with a network
 ```
 The start page lists the machines, the one that ran last first, each with its state (off; running,
-or open but powered off, in another tab; suspended: its tab closed while it was hidden, and Resume
-goes on from the automatic snapshot of then), its image, and the site or registry it's from if that
-isn't this site, the storage it takes in the browser and when it last ran. Start opens it with its
-settings, Settings shows them below, Clone makes a copy of it under another name, Rename changes its
-name, and Delete removes it after a question that says what goes: what it wrote to its disk, its
-snapshots and its settings. A machine that is open in a tab can't be deleted, and only be cloned
-from one of its snapshots. When the site has another image than the one a machine was made from, the
-list says so: what it wrote doesn't fit the new disk, so it can't start or be cloned.
+or open but not running, in another tab; suspended: Resume goes on from there), its image, and the
+site or registry it's from if that isn't this site, the storage it takes in the browser and when it
+last ran. Start opens it with its settings (if its tab closed while it was hidden, "Resume where you
+left off" beside it goes on from the automatic snapshot of then), Settings shows them below, Clone
+makes a copy of it under another name, Rename changes its name, and Delete removes it after a
+question that says what goes: what it wrote to its disk, its snapshots and its settings. A machine
+that is open in a tab can't be deleted, and only be cloned from one of its snapshots. When the site
+has another image than the one a machine was made from, the list says so: what it wrote doesn't fit
+the new disk, so it can't start or be cloned.
 
 "New VM" (open by itself while there is none) has presets (the terminal, the desktop, the desktop
 with OpenGL, the full desktop with XFCE, a build box: engine64, 4 CPUs and 2 GiB running while
@@ -235,12 +238,13 @@ own buttons don't ask again, nor does loading a resumed page again. (A test that
 sets `window.vmLinkAllowed = true` with a script before the page loads: nothing in a URL can.)
 
 The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
-header has the machine's power state (starting, running, stopping, rebooting, off) and its power
-controls: "Power off" and "Reboot" ask the guest (the page runs `poweroff` or `reboot` in a shell
-of its own on a terminal port nobody opened, else on the console at a prompt, and the guest shuts
-down cleanly), "Reset" restarts the machine at once and "Force off" turns it off at once (both as a
-PSCI reset or power off would: the disks keep what was written, nothing is lost but what the
-guest hadn't written yet; they ask first), and "Power on" starts it again, all in the same tab.
+header has the machine's power state (starting, running, paused, suspended, stopping, rebooting,
+off) and its power controls: "Pause" and "Suspend" (below); "Power off" and "Reboot" ask the guest
+(the page runs `poweroff` or `reboot` in a shell of its own on a terminal port nobody opened, else
+on the console at a prompt, and the guest shuts down cleanly), "Reset" restarts the machine at once
+and "Force off" turns it off at once (both as a PSCI reset or power off would: the disks keep what
+was written, nothing is lost but what the guest hadn't written yet; they ask first), and "Power on"
+starts it again, all in the same tab.
 The bar at the bottom shows the engine, vCPUs, RAM, MIPS, the disk's downloads, the time since the
 start and the status line; the network's badge is in the header. "Log" opens the event log: the
 boot's milestones, power, snapshots and the network's connects, disconnects and errors (a Wisp
@@ -368,10 +372,11 @@ the page that much, the page says so and to try less RAM (`?ram=256`). The defau
 to the device's memory (below, `?ram=`): an iPhone gets the desktop demo with 512 MiB.
 
 The machine is hard to lose by mistake:
-- Leaving the page while the machine runs (closing the tab, reloading, another URL) asks first:
-  its RAM goes with the page (the disk writes and the snapshots stay). Browsers ask only once the
-  page had a click or a key, in their own words. The page's own Resume, Import and Replay log
-  don't ask; "Reset disk" asks whether to discard the disk writes and snapshots.
+- Leaving the page while the machine runs (closing the tab, reloading, another URL) asks first: its
+  RAM goes with the page (the disk writes and the snapshots stay). Browsers ask only once the page had
+  a click or a key, in their own words; once you stay, a notice offers "Suspend", which keeps the
+  machine (a page can't save it while it closes). The page's own Resume, Import and Replay log don't
+  ask; "Reset disk" asks whether to discard the disk writes and snapshots.
 - "Fullscreen" (in the bar; in the menu on a phone) puts the page on the whole screen and, where
   the browser allows it (`navigator.keyboard.lock`: Chrome and Edge on a computer), sends Esc,
   Ctrl-W (delete a word in bash and vi) and the other keys the browser would take to the guest;
@@ -1565,19 +1570,31 @@ such as a disk request outside the guest's RAM. After a resume:
 - In check mode (`?check=1`) the clock follows the instructions, as always there: it doesn't catch
   up, so a resumed run and its replays stay the same.
 
-A hidden page (another tab in front, a minimized window, a phone's home screen) pauses its vCPUs,
-so an idle or busy guest costs no CPU there, and they go on when it's shown again. Back in sight
-the guest's clock goes on from where it paused and then catches up with the time it was hidden
-the way a resumed snapshot's does: in steps of at most 30 s while the guest is idle, the rest in
-one step after 10 s, as if the guest had slept. So `date` is right again and the timers that came
-due fire, without systemd's watchdogs or the kernel's hung-task check seeing one long stall
-(`?catchup=0` doesn't change this; it is about snapshots). `?background=run` keeps the vCPUs
-running while hidden (a build or a server that should go on). Phones (and Chrome under memory
-pressure) discard background tabs and load them again when they're shown: so a page that stays
-hidden for 5 s takes an automatic snapshot (if it can: a disk in OPFS, no 3D renderer, not check
-mode). A page loaded again in that tab before its vCPUs ran again resumes it instead of booting
-(its clock catches up as any resume's does) and the status line says so. The snapshot is deleted once the vCPUs go on, since the disk moves on from it then: an older state is
-never resumed over newer disk writes. The Snapshots list marks it "automatic" while it's there.
+A hidden page (another tab in front, a minimized window, a phone's home screen) pauses its vCPUs, so
+an idle or busy guest costs no CPU there, and they go on when it's shown again. Back in sight the
+guest's clock goes on from where it paused and then catches up with the time it was hidden the way a
+resumed snapshot's does: in steps of at most 30 s while the guest is idle, the rest in one step
+after 10 s, as if the guest had slept. So `date` is right again and the timers that came due fire,
+without systemd's watchdogs or the kernel's hung-task check seeing one long stall (`?catchup=0`
+doesn't change this; it is about snapshots). `?background=run` keeps the vCPUs running while hidden
+(a build or a server that should go on). Phones (and Chrome under memory pressure) discard
+background tabs and load them again when they're shown: so a page that stays hidden for 5 s takes an
+automatic snapshot (if it can: a disk in OPFS, no 3D renderer, not check mode). A page loaded again
+in that tab before its vCPUs ran again resumes it instead of booting (its clock catches up as any
+resume's does) and the status line says so. If the tab closed or crashed instead, the start page and
+the machine's next page offer it: "Resume where you left off". The snapshot is deleted once the
+vCPUs went on for 5 s, since the disk moves on from it then: an older state is never resumed over
+newer disk writes by itself. The Snapshots list marks it "automatic" while it's there.
+
+"Pause" stops the vCPUs until "Resume", in sight too, with a badge over the screen; the clock
+catches up as after a hidden page. (The guest can't shut down meanwhile: "Reset" and "Force off"
+work.) "Suspend" saves the machine as a snapshot marked "suspended" and powers it off, and the tab
+can be closed. The next start of the machine, in this tab or from the start page or its link,
+resumes it by itself, with the RAM, CPUs and engine it had, whatever the settings are by then. The
+snapshot is deleted like an automatic one, once the machine ran on for 5 s: a page that closes or
+fails before resumes it again. `?fresh=1` boots instead, and the state is then an ordinary snapshot.
+It isn't there for a machine with a 3D renderer, in check mode, or in a tab whose disk writes aren't
+kept; if the state can't be saved (the storage is full, say), the machine goes on.
 
 An update of the page usually brings another engine build. Snapshots taken before it go on working if
 both builds save the machine the same way: each snapshot records the engine's version, format and layout, and

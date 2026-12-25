@@ -31,6 +31,10 @@
 //!             catches up with the time the snapshot sat (`date` is the host's again); the same
 //!             as another engine build's; and as one's with another layout, which the page refuses,
 //!             offering "Restore the disk only": a boot with the disk as it was
+//!   pause     "Pause": the vCPUs' instruction count stands still, also once the tab was hidden and shown
+//!             again, "Resume": it grows. Then a shell variable and "Suspend": the machine is off, the
+//!             page reloaded, with nothing in its URL about it, has the same shell, and the saved state
+//!             is gone once it ran on
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
@@ -102,7 +106,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,vms,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -111,7 +115,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, vms, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -467,6 +471,7 @@ fn e2e(run: *Run) !void {
                 .full => storageFull(&page, arena),
                 .reboot => reboot(&page, arena),
                 .snapshot => snapshot(&page, arena),
+                .pause => pauseSuspend(&page, arena),
                 .vms => vms(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
@@ -1347,6 +1352,57 @@ fn editSnapshot(p: *Page, arena: std.mem.Allocator, js: []const u8) !void {
         \\  if (machine) await write('machine', machine[0], new Uint8Array(machine.slice(1)), true);
         \\  await write('meta.json', 0, JSON.stringify(m), false); return ''; }})()
     , .{js}));
+}
+
+/// Pause, with the tab hidden and shown again meanwhile; then Suspend, and the page loaded again.
+fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .plain);
+    // The instruction count after a second, in which the last reports have come, and three more on.
+    const counts =
+        \\(async () => { const wait = (ms) => new Promise((r) => setTimeout(r, ms)); const count = () => window.vmLive.cpus.reduce((n, c) => n + (c.insns ?? 0), 0);
+        \\  await wait(1000); const n = count(); await wait(3000); return `${window.vmPower.state} ${count() === n ? 'stands still' : 'goes on'}`; })()
+    ;
+    const see = "Object.defineProperty(document, 'visibilityState', {{ configurable: true, get: () => '{s}' }}), document.dispatchEvent(new Event('visibilitychange')), ''";
+    const Step = struct { what: []const u8, do: []const u8, state: []const u8 };
+    for ([_]Step{
+        .{ .what = "Pause", .do = "document.getElementById('power-pause').click(), ''", .state = "paused stands still" },
+        .{ .what = "paused, the tab hidden", .do = std.fmt.comptimePrint(see, .{"hidden"}), .state = "paused stands still" },
+        .{ .what = "paused, the tab shown again", .do = std.fmt.comptimePrint(see, .{"visible"}), .state = "paused stands still" },
+        .{ .what = "Resume", .do = "document.getElementById('paused-resume').click(), ''", .state = "on goes on" },
+    }) |step| {
+        _ = try p.evaluate(arena, step.do);
+        const state = try p.evaluate(arena, counts);
+        if (!std.mem.eql(u8, state, step.state)) {
+            run.log("FAIL: {s}: {s}, not {s}", .{ step.what, state, step.state });
+            return error.CheckFailed;
+        }
+        run.log("ok: {s}: {s}", .{ step.what, state });
+    }
+
+    const token = try randomName(run, arena, "suspend-");
+    const shell, _ = try p.command(arena, try std.fmt.allocPrint(arena, "E2E_SUSPEND={s}; echo pid-$$-", .{token}), 60);
+    const pid = shell[std.mem.find(u8, shell, "pid-") orelse return error.CheckFailed ..];
+    // Not polled meanwhile: the machine is off then, which `poll` takes for the end of the run.
+    _ = try p.evaluate(arena, "document.getElementById('power-suspend').click(), ''");
+    const saved = try p.soon(arena, "window.vmPower.state === 'suspended' ? window.vmSnapshot.list().then((l) => l.filter((m) => m.suspended).map((m) => `${m.id}, ${m.bytes} bytes`).join()) : ''", 120) orelse {
+        run.log("FAIL: Suspend: the page says {s}", .{try p.evaluate(arena, "document.getElementById('status').textContent")});
+        return error.CheckFailed;
+    };
+    run.log("ok: suspended: {s}", .{saved});
+    try p.reload(arena);
+    _ = try p.waitFor(.resumed, 0, 120);
+    p.kind = .resumed;
+    _ = try p.check(arena, .{
+        .command = "echo \"variable: $E2E_SUSPEND\"; echo pid-$$-",
+        .expect = &.{ try std.fmt.allocPrint(arena, "variable: {s}", .{token}), pid[0 .. (std.mem.findScalarPos(u8, pid, 4, '-') orelse return error.CheckFailed) + 1] },
+        .show = true,
+    });
+    if (try p.waitEvaluate(arena, "window.vmSnapshot.list().then((l) => (l.some((m) => m.suspended) ? '' : 'gone'))", 60) == null) {
+        run.log("FAIL: the saved state is still there after the machine ran on from it", .{});
+        return error.CheckFailed;
+    }
+    run.log("ok: the saved state is gone, the machine ran on from it", .{});
 }
 
 /// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.

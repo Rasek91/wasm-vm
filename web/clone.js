@@ -18,7 +18,7 @@
 import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
 import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
 import { fileOf, hex, overlaysStay, stableReader } from './snapshot.js';
-import { ROOT, VMS, locked, newMac, readVm, snapshotsOf, storesOfVm, stored, vmLock, vmSnapshots, write } from './vms.js';
+import { ROOT, VMS, leftOffAs, locked, newMac, readVm, snapshotsOf, storesOfVm, stored, suspendedAs, vmLock, vmSnapshots, write } from './vms.js';
 
 const COPYING = 'copying';
 const PIECE = 4 << 20; // copied at a time
@@ -152,7 +152,11 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
     if (snapshots) {
       const instances = await Promise.all(storesOfVm(vm).map(async (store) => ((await exists(`${store}/index`)) ?
         readIndexHeader(await stableReader(`${store}/index`)(0, INDEX_HEADER))?.instance : null)));
-      metas.push(...(await vmSnapshots(vm)).filter((m) => (m.disks ?? []).every((d, k) => d.pending || d.instance === instances[k])));
+      const all = await vmSnapshots(vm);
+      const state = suspendedAs(vm, all) ?? leftOffAs(vm, all);
+      // (The clone hasn't run yet, so nothing would say that a state from before the VM ran on isn't its state.)
+      metas.push(...all.filter((m) => (m.disks ?? []).every((d, k) => d.pending || d.instance === instances[k]))
+        .map((m) => (m === state ? m : { ...m, suspended: undefined, auto: undefined })));
     }
     const disks = [];
     for (const k of vm.disks.keys()) disks.push(await planDisk(vm, k, from, metas));
