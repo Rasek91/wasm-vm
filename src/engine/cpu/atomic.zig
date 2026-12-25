@@ -36,7 +36,14 @@ const Excl = packed struct(u32) { rt: u5, rn: u5, rt2: u5, o0: bool, rs: u5, o1:
 pub fn lowerMemOp(b: *ir.Builder, insn: u32) decode.Error!void {
     const i: MemOp = @bitCast(insn);
     std.debug.assert(i.fixed == 0b111000 and i.fixed1 == 1 and i.fixed2 == 0);
-    // With o3 set only SWP (opc 0); LDAPR (FEAT_LRCPC) and ST64B are not implemented.
+    if (i.o3 and i.opc == 0b100 and i.a and !i.r and i.rs == 31) {
+        // LDAPR (FEAT_LRCPC) shares the space: a load-acquire that an earlier store-release may
+        // be reordered after. It gets the full barrier of LDAR (cpu/exclusive.zig).
+        decode.setX(b, i.rt, b.load(decode.getXSp(b, i.rn), @enumFromInt(i.size), false, .x));
+        b.fence();
+        return;
+    }
+    // With o3 set else only SWP (opc 0); ST64B and the others are not implemented.
     const op: ir.AtomicOp = if (i.o3) (if (i.opc == 0) .swp else return error.Undefined) else @enumFromInt(i.opc);
     const old = b.atomic(op, decode.getXSp(b, i.rn), decode.getX(b, i.rs), @enumFromInt(i.size));
     decode.setX(b, i.rt, old);

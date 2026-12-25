@@ -90,7 +90,10 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
                         else => return error.Undefined,
                     }
                 },
-                4 => try pstateField(b, i, insn, pc, ctx),
+                4 => if (insn & 0xffff_f0ff == 0xd500_401f)
+                    b.set(.nzcv, b.bin(.xor, b.get(.nzcv), b.imm(1 << 29), .x)) // CFINV (FEAT_FlagM)
+                else
+                    try pstateField(b, i, insn, pc, ctx),
                 else => return error.Undefined,
             }
         },
@@ -149,7 +152,7 @@ const SysOp = enum {
     at_s1e0w,
     /// IC IALLU(IS), DC IVAC/ISW/CSW/CISW: no-ops, EL1 only.
     maintenance_el1,
-    /// IC IVAU, DC CVAC/CVAU/CIVAC: no-ops, at EL0 only with SCTLR_EL1.UCI.
+    /// IC IVAU, DC CVAC/CVAU/CVAP/CIVAC: no-ops, at EL0 only with SCTLR_EL1.UCI.
     maintenance_uci,
     dc_zva,
 };
@@ -171,7 +174,7 @@ fn sysOp(i: Sys) ?SysOp {
         k(0, 7, 8, 2) => .at_s1e0r,
         k(0, 7, 8, 3) => .at_s1e0w,
         k(0, 7, 1, 0), k(0, 7, 5, 0), k(0, 7, 6, 1), k(0, 7, 6, 2), k(0, 7, 10, 2), k(0, 7, 14, 2) => .maintenance_el1,
-        k(3, 7, 5, 1), k(3, 7, 10, 1), k(3, 7, 11, 1), k(3, 7, 14, 1) => .maintenance_uci,
+        k(3, 7, 5, 1), k(3, 7, 10, 1), k(3, 7, 11, 1), k(3, 7, 12, 1), k(3, 7, 14, 1) => .maintenance_uci,
         k(3, 7, 4, 1) => .dc_zva,
         else => null,
     };
@@ -458,6 +461,8 @@ test sysOp {
         .{ 0xd508_7640, .maintenance_el1 }, // dc isw, x0
         .{ 0xd50b_7b20, .maintenance_uci }, // dc cvau, x0
         .{ 0xd50b_7520, .maintenance_uci }, // ic ivau, x0
+        .{ 0xd50b_7c20, .maintenance_uci }, // dc cvap, x0 (FEAT_DPB)
+        .{ 0xd50b_7d20, null }, // dc cvadp, x0 (FEAT_DPB2)
         .{ 0xd50b_7420, .dc_zva }, // dc zva, x0
         .{ 0xd50c_879f, null }, // tlbi alle1: EL2
     }) |c| {

@@ -2039,6 +2039,14 @@ test "wrap.elf: what follows the last instruction of the address space is addres
     }
 }
 
+test "armv84.elf: RDM, DotProd, FlagM, LRCPC2 and DC CVAP against a model, on 1 and 2 vCPUs" {
+    for ([_]u32{ 1, 2 }) |n| {
+        const t = try runSmp(@embedFile("armv84.elf"), n, 0);
+        defer t.destroy(std.testing.allocator);
+        try std.testing.expectEqualStrings("armv84 ok\n", t.out.buffered());
+    }
+}
+
 test "ipi.elf: PSCI, SGIs, code and TLB invalidation across vCPUs" {
     for ([_]u32{ 1, 4 }) |n| {
         const t = try runSmp(@embedFile("ipi.elf"), n, 0);

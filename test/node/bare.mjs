@@ -51,11 +51,12 @@ async function main() {
     ipi: 'ipi ok\n',
     lse: 'lse ok\n',
     wrap: 'wrap ok\n',
+    armv84: 'armv84 ok\n',
     boot: 'boot ok console=ttyAMA0 boot-test\n',
   };
   // Typed into the PL011 once the program waits in WFI.
   const inputs = { uart: 'hello\n' };
-  const smp = { spin: 'spin ok\n', ipi: 'ipi ok\n', chain: 'chain ok\n', lse: 'lse ok\n', wrap: 'wrap ok\n' };
+  const smp = { spin: 'spin ok\n', ipi: 'ipi ok\n', chain: 'chain ok\n', lse: 'lse ok\n', wrap: 'wrap ok\n', armv84: 'armv84 ok\n' };
   const modes = {
     interpreter: { jit: false, check: false, threshold: 0 },
     jit: { jit: true, check: false, threshold: 32 },
