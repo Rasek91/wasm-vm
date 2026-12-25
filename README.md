@@ -58,10 +58,10 @@ limits: every file under 100 MB and the site under 1 GB (it is about 470 MB, 750
 branch's packages at the time) gives the same image, byte for byte, on any machine (times are
 clamped to the newest package's build time). The image keeps the index it was built
 from, `image/APKINDEX.tar.gz`, and `image/SOURCES.txt` has its sha256 and version (e.g.
-`v3.24.4-272-g271f7eddc5f`); the desktop demo also keeps those of its other repositories,
-`APKINDEX-community.tar.gz` and `APKINDEX-testing.tar.gz`. To build an older demo again exactly
+`v3.24.4-272-g271f7eddc5f`); those of its other repositories are next to it,
+`APKINDEX-community.tar.gz` and the desktop demo's `APKINDEX-testing.tar.gz`. To build an older demo again exactly
 (the site's, or one pulled from ghcr.io, below), give build/demo-image.sh (or build/site.sh) its
-index, with the commit of wasm-vm it was built with (`DEMO=desktop` for the desktop demo: the
+index, with the commit of wasm-vm it was built with (`DEMO=desktop` for the desktop demo; the
 other indexes are taken from next to the first):
 ```sh
 ALPINE_INDEX=<image dir>/APKINDEX.tar.gz build/demo-image.sh <out dir> [work dir]
@@ -108,8 +108,11 @@ boots):
 - `reboot`: a file written and synced, `reboot`: the machine starts again in the same tab, back
   at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
   and the "Power on" button: the same.
-- `power`: the "Power off" button while a command runs in the shell: the power button alone shuts
-  the guest down, and after "Power on" a file written just before, not synced, is there.
+- `agent`: the page shows the address the guest has, which the image's QEMU guest agent told it, and
+  "Power off" while a command runs in the shell shuts the guest down through the agent alone.
+- `power`: the "Power off" button while a command runs in the shell and the agent is stopped: the
+  power button alone shuts the guest down, and after "Power on" a file written just before, not
+  synced, is there.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
   after it; `?resume=1`: the variable is back and the later file gone. Then as if the page had been
   updated since: the snapshot of another engine build resumes too, and from one with another layout
@@ -251,13 +254,28 @@ which shuts down cleanly (below), "Reset" restarts the machine at once and "Forc
 at once (both as a PSCI reset or power off would: the disks keep what was written, nothing is lost
 but what the guest hadn't written yet; they ask first), and "Power on" starts it again, all in the
 same tab.
-"Power off" presses the machine's power button: the `KEY_POWER` of a virtio-input keyboard, which
+"Power off" and "Reboot" ask the QEMU guest agent first, if it runs in the guest (below). Without
+one, or if the guest is still on 30 s later, "Power off" presses the machine's power button: the
+`KEY_POWER` of a virtio-input keyboard, which
 every machine has, also without a display. systemd-logind powers the guest off at it without any
 setup, and so does busybox's `acpid` (on Alpine `rc-update add acpid`; the demos run it). The guest
 gets 30 s, counted down in the status line. If it is still on then, or has no `virtio_input` driver,
-the page does what "Reboot", which has no button, always does: it runs `poweroff` in a shell of its
+the page runs `poweroff` in a shell (`reboot` for "Reboot", which has no button): one of its
 own on a terminal port nobody opened, else on the console at a prompt. Without a shell to run it in
 it says so and offers "Force off".
+
+A guest with the QEMU guest agent (the package `qemu-guest-agent` of Alpine, Debian, Ubuntu, Fedora
+and others; the demos have it) tells the page about itself: the bar at the bottom shows its IP address
+(its title: the system, the kernel, the host name and every interface). The agent shuts the guest
+down or reboots it cleanly, and after a resume the page sets the guest's clock through it, if that is
+still more than 2 s off. The agent finds its port, `org.qemu.guest_agent.0` on the machine's
+virtio-console, by itself where udev runs; on Alpine without udev, name it in
+`/etc/conf.d/qemu-guest-agent`: `GA_PATH=/dev/vport<n>p3` (`ls /dev/vport*`). It runs as root in the
+guest and does what the page asks, as on any host. What it answers is only shown as text
+(web/agent.js; `window.vmAgent` for scripts: `.ready`, `.info`, `.refresh()`,
+`.shutdown('powerdown')`). A machine that resumes a snapshot from before it had this port gets it at
+its next boot; check mode has none.
+
 The bar at the bottom shows the engine, vCPUs, RAM, MIPS, the disk's downloads, the time since the
 start and the status line; the network's badge is in the header. "Log" opens the event log: the
 boot's milestones, power, snapshots and the network's connects, disconnects and errors (a Wisp
@@ -1595,8 +1613,9 @@ such as a disk request outside the guest's RAM. After a resume:
   - `?catchup=0` turns this off: the guest's clock then continues from the snapshot's time, so its
     wall clock lags behind by however long the snapshot sat. The RTC reads the real time, so
     `hwclock -s` in the guest fixes this (Debian has it in util-linux-extra; without it,
-    `date -s @$(cat /sys/class/rtc/rtc0/since_epoch)` does the same), and so does NTP (chrony,
-    systemd-timesyncd, busybox `ntpd`) if the guest has network.
+    `date -s @$(cat /sys/class/rtc/rtc0/since_epoch)` does the same), and so do the QEMU guest
+    agent (the page then sets the time, above) and NTP (chrony, systemd-timesyncd, busybox `ntpd`)
+    if the guest has them.
 - In check mode (`?check=1`) the clock follows the instructions, as always there: it doesn't catch
   up, so a resumed run and its replays stay the same.
 

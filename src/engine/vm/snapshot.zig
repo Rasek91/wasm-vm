@@ -1543,7 +1543,7 @@ test "what snapshots hold and what a resumed guest relies on: raise format_versi
     }) |t| try w.print(" {d}:{x}", .{ t.backend.device_id, t.backend.features });
     try std.testing.expectEqualStrings(
         \\format 1, layout 350be5cc991befa4
-        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 354 ram 4 pool 4
+        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 426 ram 4 pool 4
         \\map: 8000000 8010000 9020000 a000000 40000000 35 48
         \\cpu: f0570 b444c004 4 62500000 4.0=1100000000000011 5.0=101006 6.0=10100110212120 6.1=200001 7.0=f000025 7.2=1000000000000000
         \\features: 2:110006246 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002
