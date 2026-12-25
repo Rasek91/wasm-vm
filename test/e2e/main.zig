@@ -98,7 +98,7 @@
 //! ?ram=, engine build, size and the boot's last output (build/site.sh makes the demos' with it).
 //!
 //!   e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>] [--only <list>]
-//!       [--record <file> [--record-display]] [--desktop weston|xfce] [--boot-snapshot <dir>]
+//!       [--part <n>/<m>] [--record <file> [--record-display]] [--desktop weston|xfce] [--boot-snapshot <dir>]
 //!       [--mem 32|64] [--smp <n>] [--chrome <file>] [--timeout <s>] [--keep]
 //!       [--serve-port <n>] [--wisp-port <n>] [--devtools-port <n>]
 //!   --root     the page's directory for `wasm-vm serve` (default zig-out/web)
@@ -108,6 +108,7 @@
 //!   --oci      boot this OCI image (`#oci=<ref>`, e.g. the site's own static registry) instead,
 //!              with no network: `uname -a` and /etc/os-release are checked (no other scenario)
 //!   --only     the scenarios to run, comma-separated (default: all of them)
+//!   --part     the n-th of m parts of them (1/2 and 2/2 are all), for CI's parallel jobs
 //!   --desktop  the desktop the display scenario (and --record-display) asks an image with
 //!              desktops for (`&desktop=`; default: the image's, the desktop demo's Weston)
 //!   --mem, --smp   ?mem= and ?smp= (default 32, 1)
@@ -127,7 +128,8 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8,bigram] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8,bigram] [--part <n>/<m>]
+    \\           [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -167,6 +169,8 @@ const Options = struct {
     oci: ?[]const u8 = null,
     only: std.EnumSet(Scenario) = .initFull(),
     only_given: bool = false,
+    /// This part, counted from 0, of so many.
+    part: struct { u8, u8 } = .{ 0, 1 },
     record: ?[]const u8 = null,
     record_display: bool = false,
     /// The display's desktop (`&desktop=`): Weston, the default, or XFCE.
@@ -220,6 +224,12 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
             var it = std.mem.tokenizeScalar(u8, value, ',');
             while (it.next()) |name| o.only.insert(std.meta.stringToEnum(Scenario, name) orelse return error.InvalidArgs);
             if (o.only.count() == 0) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, flag, "--part")) {
+            const n, const m = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidArgs;
+            const part = std.fmt.parseInt(u8, n, 10) catch return error.InvalidArgs;
+            const parts = std.fmt.parseInt(u8, m, 10) catch return error.InvalidArgs;
+            if (part < 1 or part > parts) return error.InvalidArgs;
+            o.part = .{ part - 1, parts };
         } else if (std.mem.eql(u8, flag, "--mem")) {
             if (!std.mem.eql(u8, value, "32") and !std.mem.eql(u8, value, "64")) return error.InvalidArgs;
             o.mem = value;
@@ -240,13 +250,20 @@ fn parseArgs(args: []const [:0]const u8) error{InvalidArgs}!Options {
     }
     if (o.wasm_vm.len == 0) return error.InvalidArgs;
     // An OCI image has its own checks, and no network.
-    if (o.oci != null and o.only_given) return error.InvalidArgs;
+    if (o.oci != null and (o.only_given or o.part[1] > 1)) return error.InvalidArgs;
     // A recording runs no scenario (and needs no network).
     if (o.record != null or o.boot_snapshot != null) {
-        if (o.oci != null or o.only_given or (o.record != null and o.boot_snapshot != null)) return error.InvalidArgs;
+        if (o.oci != null or o.only_given or o.part[1] > 1 or (o.record != null and o.boot_snapshot != null)) return error.InvalidArgs;
         o.only = .initEmpty();
     }
     if (o.record_display and o.record == null) return error.InvalidArgs;
+    // Each part takes every m-th scenario: long ones next to each other go to different parts.
+    var k: usize = 0;
+    var it = o.only.iterator();
+    while (it.next()) |scenario| : (k += 1) {
+        if (k % o.part[1] != o.part[0]) o.only.remove(scenario);
+    }
+    if (o.part[1] > 1 and o.only.count() == 0) return error.InvalidArgs;
     return o;
 }
 
@@ -2735,6 +2752,17 @@ test parseArgs {
     try std.testing.expectEqual(std.enums.values(Scenario).len, o.only.count());
     const some = try parseArgs(&.{ "--wasm-vm", "w", "--only", "display,boot" });
     try std.testing.expect(some.only.contains(.boot) and some.only.contains(.display) and !some.only.contains(.apk));
+    // The parts have every scenario once.
+    var all: std.EnumSet(Scenario) = .initEmpty();
+    for ([_][:0]const u8{ "1/3", "2/3", "3/3" }) |part| {
+        const third = (try parseArgs(&.{ "--wasm-vm", "w", "--part", part })).only;
+        try std.testing.expect(third.count() >= std.enums.values(Scenario).len / 3 and third.intersectWith(all).count() == 0);
+        all.setUnion(third);
+    }
+    try std.testing.expectEqual(std.enums.values(Scenario).len, all.count());
+    for ([_][:0]const u8{ "0/2", "3/2", "1", "1/0", "a/b" }) |part| try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--part", part }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--only", "boot", "--part", "2/2" }));
+    try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--record", "f", "--part", "1/2" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{}));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--mem", "16" }));
     try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "--wasm-vm", "w", "--smp", "9" }));
