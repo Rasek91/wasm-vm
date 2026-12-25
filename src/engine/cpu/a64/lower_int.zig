@@ -155,15 +155,38 @@ fn addSubExtended(b: *ir.Builder, i: AddSubExtended) Error!void {
     if (i.s) setX(b, i.rd, r) else setXSp(b, i.rd, r);
 }
 
-/// ADC, ADCS, SBC, SBCS.
+/// ADC, ADCS, SBC, SBCS, and FEAT_FlagM's RMIF, SETF8 and SETF16.
 fn carry(b: *ir.Builder, i: RegReg) Error!void {
-    if (i.opcode != 0) return error.Undefined;
+    if (i.opcode != 0) return flagM(b, i);
     const width = widthOf(i.sf);
     const n = getX(b, i.rn);
     const m = if (i.op) b.un(.not, getX(b, i.rm), .x) else getX(b, i.rm);
     const c = b.cond(b.get(.nzcv), .hs);
     if (i.s) b.set(.nzcv, b.tri(.nzcv_adc, n, m, c, width));
     setX(b, i.rd, b.tri(.adc, n, m, c, width));
+}
+
+/// RMIF, SETF8, SETF16 (FEAT_FlagM). The low bits of Rd are a mask of the flags.
+fn flagM(b: *ir.Builder, i: RegReg) Error!void {
+    if (i.op or !i.s or i.rd >> 4 != 0) return error.Undefined;
+    const x = getX(b, i.rn);
+    const old = b.get(.nzcv);
+    if (i.sf and i.opcode & 0x1f == 0b00001) { // RMIF
+        // The flags in the mask from bits 3:0 of Xn rotated right by imm6 (bits 20:15).
+        const by = @as(u6, i.rm) << 1 | @as(u6, @intCast(i.opcode >> 5));
+        const mask = @as(u64, i.rd) << 28;
+        const new = b.bin(.@"and", b.bin(.ror, x, b.imm(by -% 28), .x), b.imm(mask), .x);
+        b.set(.nzcv, b.bin(.@"or", b.bin(.@"and", old, b.imm(~mask), .x), new, .x));
+    } else if (!i.sf and i.rm == 0 and i.opcode & 0b101111 == 0b000010 and i.rd == 0b01101) { // SETF8, SETF16
+        // N and Z of the low byte (halfword), V if the bit above it differs from its sign (the
+        // signed result doesn't fit); C stays.
+        const bits: u64 = if (i.opcode & 0b010000 != 0) 16 else 8;
+        const nz = b.un(.nzcv_logic, b.bin(.shl, x, b.imm(32 - bits), .w), .w);
+        const differ = b.bin(.xor, x, b.bin(.lshr, x, b.imm(1), .x), .x);
+        const v = b.bin(.@"and", b.bin(.shl, differ, b.imm(29 - bits), .x), b.imm(1 << 28), .x);
+        const c = b.bin(.@"and", old, b.imm(1 << 29), .x);
+        b.set(.nzcv, b.bin(.@"or", nz, b.bin(.@"or", v, c, .x), .x));
+    } else return error.Undefined;
 }
 
 /// CCMN, CCMP: flags = cond ? flags of (Rn + or - op) : the immediate nzcv.

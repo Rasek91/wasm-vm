@@ -430,6 +430,15 @@ zig build && zig-out/bin/wasm-vm serve --kernel vmlinuz-virt [--initrd initramfs
 With Alpine's `netboot/initramfs-virt` it ends at a shell (after looking for boot media for a
 while): the terminal takes keyboard input, which goes to the guest's PL011.
 
+The guest's CPU runs programs built for ARMv8.2 and older (`-march=armv8.2-a`), also with the
+options `crypto`, `sha3`, `dotprod`, `rcpc` and `flagm`, and those of `rcpc-immo` (ARMv8.4's LDAPUR
+and STLUR). `/proc/cpuinfo` lists `fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics cpuid
+asimdrdm lrcpc dcpop sha3 asimddp sha512 ilrcpc flagm`. Not there: half-precision arithmetic
+(`fp16`) and SVE, which are optional in ARMv8.2, the rest of ARMv8.3 and later (complex numbers,
+JSCVT, memory tagging), and pointer authentication and BTI, whose hints do nothing. For the kernel
+it's ARMv8.0 (no PAN, VHE or hardware access flag) with 4K pages. A guest resumed from an older
+build's snapshot sees the new features once it boots again.
+
 Or boot a whole system from a disk image: `wasm-vm image` turns a root filesystem (a directory,
 e.g. an extracted Alpine minirootfs with packages, or a disk image) into an ext4 disk cut into
 compressed, content-addressed chunks, plus `vm.json` with the kernel, a small initramfs (an `/init`
@@ -1629,8 +1638,9 @@ The bare test programs in `test/bare` are installed in `zig-out/bare`: `mmu.elf`
 `timer.elf` the exclusives, the GIC and the timers, `spin.elf` (an atomics and spinlock stress
 test) and `ipi.elf` (PSCI CPU_ON, IPIs, cross-vCPU code and TLB invalidation) are for `?smp=4`,
 `boot.img` boots like a kernel and tests the boot protocol and PSCI, `simd.elf` tests FP and
-AdvSIMD, `wrap.elf` runs instructions at the end of the address space, `uart.elf` echoes a line
-typed into the terminal, and `bench.elf` and `benchmmu.elf` measure speed with the MMU off and on.
+AdvSIMD, `armv84.elf` the later instructions from ARMv8.1 to ARMv8.4, `wrap.elf` runs instructions
+at the end of the address space, `uart.elf` echoes a line typed into the terminal, and `bench.elf`
+and `benchmmu.elf` measure speed with the MMU off and on.
 Then open http://localhost:8080.
 A bare program ends by spinning on a branch to itself (`b .`), and the run stops there, when
 nothing can interrupt it: IRQs masked, or no timer armed. With IRQs unmasked and a timer armed, a

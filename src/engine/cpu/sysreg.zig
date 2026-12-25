@@ -94,8 +94,10 @@ const spsr_mask = 0xf030_03df;
 // The guest CPU, as the ID registers describe it: ARMv8.0-A, AArch64 only at EL0 and EL1 (no
 // EL2/EL3), 4K granule only, 48-bit PA, 16-bit ASIDs, no PMU, two breakpoints and watchpoints
 // (the debug registers read as zero and ignore writes). FP and AdvSIMD without the
-// half-precision arithmetic (FEAT_FP16) (cpu/a64/simd.zig); of the optional instructions of
-// ISAR0/ISAR1 only those of `id_aa64isar0`.
+// half-precision arithmetic (FEAT_FP16) (cpu/a64/simd.zig); of the later and optional
+// instructions only those of `id_aa64isar0` and `id_aa64isar1`. A guest that boots reads these
+// once, and may be resumed from a snapshot by another build: features may only be added
+// (vm/snapshot.zig "Other builds").
 /// Implementer 0 (software), architecture "see the ID registers", part 0x057.
 pub const midr = 0x000f_0570;
 /// EL0 and EL1 AArch64 only; FP and AdvSIMD implemented (0); CSV2 and CSV3: no speculation
@@ -103,10 +105,13 @@ pub const midr = 0x000f_0570;
 const id_aa64pfr0 = 0x1100_0000_0000_0011;
 const id_aa64dfr0 = 0x0010_1006; // ARMv8 debug, no PMU, 2 BRPs, 2 WRPs, 1 context comparator
 const id_aa64mmfr0 = 0x0f00_0025; // PARange 48 bits, 16-bit ASIDs, TGran4 only
-/// AES with PMULL (2), SHA1 (1), SHA2 with SHA-512 (2), CRC32 (1), LSE atomics (2), SHA3 (1):
-/// cpu/a64/crypto.zig, cpu/crc32.zig, cpu/atomic.zig. Linux's HWCAPs then show `aes pmull sha1
-/// sha2 crc32 atomics sha3 sha512`.
-pub const id_aa64isar0 = 0x0000_0001_0021_2120;
+/// AES with PMULL (2), SHA1 (1), SHA2 with SHA-512 (2), CRC32 (1), LSE atomics (2), RDM (1),
+/// SHA3 (1), DP (1: SDOT and UDOT), TS (1: FlagM): cpu/a64/crypto.zig, cpu/crc32.zig,
+/// cpu/atomic.zig, cpu/a64/simd.zig, cpu/a64/lower_int.zig. Linux's HWCAPs then show `aes pmull
+/// sha1 sha2 crc32 atomics asimdrdm sha3 asimddp sha512 flagm`.
+pub const id_aa64isar0 = 0x0010_1001_1021_2120;
+/// DPB (1: DC CVAP), LRCPC (2: LDAPR, LDAPUR and STLUR): `dcpop lrcpc ilrcpc`.
+pub const id_aa64isar1 = 0x0020_0001;
 /// E0PD: with KASLR, Linux then keeps the kernel's mappings global instead of turning on KPTI.
 const id_aa64mmfr2 = 1 << 60;
 /// I/D minimum line 64 bytes, PIPT I-cache, IDC and DIC (no maintenance needed for coherence).
@@ -197,13 +202,17 @@ pub fn idRegister(crm: u4, op2: u3) u64 {
     return switch (crm) {
         4 => if (op2 == 0) id_aa64pfr0 else 0,
         5 => if (op2 == 0) id_aa64dfr0 else 0,
-        6 => if (op2 == 0) id_aa64isar0 else 0,
+        6 => switch (op2) {
+            0 => id_aa64isar0,
+            1 => id_aa64isar1,
+            else => 0,
+        },
         7 => switch (op2) {
             0 => id_aa64mmfr0,
             2 => id_aa64mmfr2,
             else => 0,
         },
-        else => 0, // AArch32 ID registers (no AArch32), ISAR1 (none of its instructions)
+        else => 0, // AArch32 ID registers (no AArch32)
     };
 }
 
@@ -318,8 +327,11 @@ test enc {
     // mrs x0, id_aa64mmfr0_el1 = 0xd5380700; mrs x0, midr_el1 = 0xd5380000
     try std.testing.expectEqual(0x0f00_0025, info(encOf(0xd538_0700)).?.storage.constant);
     try std.testing.expectEqual(midr, info(encOf(0xd538_0000)).?.storage.constant);
-    // mrs x0, id_aa64isar0_el1 = 0xd5380600: AES 2, SHA1 1, SHA2 2, CRC32 1, Atomic 2, SHA3 1.
-    try std.testing.expectEqual(0x0000_0001_0021_2120, info(encOf(0xd538_0600)).?.storage.constant);
+    // mrs x0, id_aa64isar0_el1 = 0xd5380600: AES 2, SHA1 1, SHA2 2, CRC32 1, Atomic 2, RDM 1,
+    // SHA3 1, DP 1, TS 1.
+    try std.testing.expectEqual(0x0010_1001_1021_2120, info(encOf(0xd538_0600)).?.storage.constant);
+    // mrs x0, id_aa64isar1_el1 = 0xd5380620: DPB 1, LRCPC 2.
+    try std.testing.expectEqual(0x0020_0001, info(encOf(0xd538_0620)).?.storage.constant);
     // An unassigned ID register reads as zero; an unknown register doesn't exist.
     try std.testing.expectEqual(0, info(enc(3, 0, 0, 3, 7)).?.storage.constant);
     try std.testing.expectEqual(null, info(enc(3, 4, 1, 0, 0))); // SCTLR_EL2

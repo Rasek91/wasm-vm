@@ -1,6 +1,8 @@
-//! The FP and AdvSIMD instructions of ARMv8.0-A (without the optional FP16, dot product and RDM
-//! extensions), and the Cryptographic Extension's (AES, PMULL, SHA-1, SHA-256, SHA-512, SHA-3:
-//! cpu/a64/crypto.zig): their decoding and their reference semantics on the vCPU state.
+//! The FP and AdvSIMD instructions of ARMv8.0-A, the rounding doubling multiply-accumulates
+//! (FEAT_RDM) and the dot products (FEAT_DotProd) of later versions (not the half-precision
+//! arithmetic, FEAT_FP16, or anything newer), and the Cryptographic Extension's (AES, PMULL,
+//! SHA-1, SHA-256, SHA-512, SHA-3: cpu/a64/crypto.zig): their decoding and their reference
+//! semantics on the vCPU state.
 //!
 //! The decoder (a64/lower_fp.zig) lowers each instruction to one IR `simd` op that names it by
 //! its encoding, plus the general-purpose register reads and writes it needs, and loads and
@@ -263,7 +265,7 @@ fn advsimdVector(c: *Ctx) Error!void {
         return shiftImmediate(c, false);
     }
     if (!c.bit(21)) {
-        if (c.bit(15)) return undef(); // three-register extension, FP16
+        if (c.bit(15)) return if (c.bit(10)) threeSameExtra(c, false) else undef();
         if (c.field(23, 21) == 0 and c.bit(10)) return copy(c);
         if (c.bit(29)) {
             if (c.field(23, 22) == 0 and !c.bit(10)) return extract(c);
@@ -296,7 +298,8 @@ fn advsimdScalar(c: *Ctx) Error!void {
     if (!c.bit(21)) {
         if (c.field(23, 21) == 0 and !c.bit(15) and c.bit(10)) return scalarCopy(c);
         if (c.field(23, 22) == 0 and !c.bit(15) and c.field(11, 10) == 0) return shaThree(c);
-        return undef(); // three same extra, FP16
+        if (c.bit(15) and c.bit(10)) return threeSameExtra(c, true);
+        return undef(); // FP16
     }
     if (c.field(11, 10) == 0) return threeDifferent(c, true);
     if (c.bit(10)) return threeSame(c, true);
@@ -732,6 +735,55 @@ fn threeSame(c: *Ctx, scalar: bool) Error!void {
         putInt(&r, esize, i, v);
     }
     vset(s, c.rd(), r, bits);
+}
+
+/// Three same extra: SQRDMLAH, SQRDMLSH (FEAT_RDM), SDOT, UDOT (FEAT_DotProd). (FCMLA, FCADD,
+/// USDOT and the matrix products are not implemented.)
+fn threeSameExtra(c: *Ctx, scalar: bool) Error!void {
+    const u = c.bit(29);
+    const size = c.field(23, 22);
+    const opcode = c.field(14, 11);
+    switch (opcode) {
+        0b0000, 0b0001 => if (!u or size == 0 or size == 3) return undef(),
+        0b0010 => if (scalar or size != 2) return undef(),
+        else => return undef(),
+    }
+    const s = c.s orelse return;
+    const x = vget(s, c.rn());
+    const y = vget(s, c.rm());
+    const d = vget(s, c.rd());
+    const esize = esizeOf(size);
+    const bits: u32 = if (scalar) esize else vsize(c);
+    var r: u128 = 0;
+    for (0..bits / esize) |k| {
+        const i: u32 = @intCast(k);
+        const v = if (opcode == 0b0010)
+            dot(d, x, i, elem(y, 32, i), !u)
+        else
+            roundingMulAcc(c, lane(d, esize, i, true), lane(x, esize, i, true), lane(y, esize, i, true), esize, opcode == 0b0001);
+        putInt(&r, esize, i, v);
+    }
+    vset(s, c.rd(), r, bits);
+}
+
+/// SQRDMLAH (SQRDMLSH with `sub`) of one lane: the high half of the accumulator above the
+/// doubled product, rounded, and saturated once at the end.
+fn roundingMulAcc(c: *Ctx, acc: i128, a: i128, b: i128, esize: u32, sub: bool) i128 {
+    const product = 2 * a * b;
+    const round_const = @as(i128, 1) << @intCast(esize - 1);
+    const sum = (acc << @intCast(esize)) + (if (sub) -product else product) + round_const;
+    return sat(c, sum >> @intCast(esize), esize, true);
+}
+
+/// SDOT, UDOT: the 32-bit lane `i` of the accumulator plus the products of the four bytes of
+/// that lane of `x` with those of `group` (modulo 2^32).
+fn dot(acc: u128, x: u128, i: u32, group: u64, is_signed: bool) i128 {
+    var v = lane(acc, 32, i, false);
+    for (0..4) |k| {
+        const j: u32 = @intCast(k);
+        v += lane(x, 8, 4 * i + j, is_signed) * lane(group, 8, j, is_signed);
+    }
+    return v;
 }
 
 /// Carry-less multiplication of two bytes (PMUL, PMULL).
@@ -1719,13 +1771,14 @@ fn shiftImmediate(c: *Ctx, scalar: bool) Error!void {
 }
 
 /// Vector and scalar by element: MUL, MLA, MLS, SMULL, UMULL, SMLAL, UMLAL, SMLSL, UMLSL,
-/// SQDMULL, SQDMLAL, SQDMLSL, SQDMULH, SQRDMULH, FMUL, FMLA, FMLS, FMULX.
+/// SQDMULL, SQDMLAL, SQDMLSL, SQDMULH, SQRDMULH, SQRDMLAH, SQRDMLSH, SDOT, UDOT, FMUL, FMLA,
+/// FMLS, FMULX.
 fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
     const u = c.bit(29);
     const q = c.bit(30);
     const size = c.field(23, 22);
     const opcode = c.field(15, 12);
-    const Op = enum { mla, mls, mul, mlal, mlsl, mull, sqdmlal, sqdmlsl, sqdmull, sqdmulh, sqrdmulh, fmla, fmls, fmul, fmulx };
+    const Op = enum { mla, mls, mul, mlal, mlsl, mull, sqdmlal, sqdmlsl, sqdmull, sqdmulh, sqrdmulh, sqrdmlah, sqrdmlsh, dot, fmla, fmls, fmul, fmulx };
     const op: Op = switch (@as(u32, @intFromBool(u)) << 4 | opcode) {
         0b1_0000 => .mla,
         0b1_0100 => .mls,
@@ -1738,6 +1791,9 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
         0b0_1011 => .sqdmull,
         0b0_1100 => .sqdmulh,
         0b0_1101 => .sqrdmulh,
+        0b1_1101 => .sqrdmlah,
+        0b1_1111 => .sqrdmlsh,
+        0b0_1110, 0b1_1110 => .dot,
         0b0_0001 => .fmla,
         0b0_0101 => .fmls,
         0b0_1001 => .fmul,
@@ -1782,8 +1838,10 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
             },
             else => return undef(),
         }
+        // An element of the dot products is a group of four bytes.
+        if (op == .dot and esize != 32) return undef();
         if (scalar) switch (op) {
-            .sqdmlal, .sqdmlsl, .sqdmull, .sqdmulh, .sqrdmulh => {},
+            .sqdmlal, .sqdmlsl, .sqdmull, .sqdmulh, .sqrdmulh, .sqrdmlah, .sqrdmlsh => {},
             else => return undef(),
         };
     }
@@ -1819,7 +1877,7 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
     }
     const sgn = !u;
     switch (op) {
-        .mla, .mls, .mul, .sqdmulh, .sqrdmulh => {
+        .mla, .mls, .mul, .sqdmulh, .sqrdmulh, .sqrdmlah, .sqrdmlsh, .dot => {
             const bits: u32 = if (scalar) esize else vsize(c);
             var r: u128 = 0;
             for (0..bits / esize) |k| {
@@ -1828,6 +1886,8 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
                     .mla => lane(d, esize, i, false) + lane(x, esize, i, false) * ev,
                     .mls => lane(d, esize, i, false) - lane(x, esize, i, false) * ev,
                     .mul => lane(x, esize, i, false) * ev,
+                    .dot => dot(d, x, i, ev, sgn),
+                    .sqrdmlah, .sqrdmlsh => roundingMulAcc(c, lane(d, esize, i, true), lane(x, esize, i, true), lane(@as(u128, ev), esize, 0, true), esize, op == .sqrdmlsh),
                     else => blk: {
                         const b = lane(@as(u128, ev), esize, 0, true);
                         const round_const: i128 = if (op == .sqrdmulh) @as(i128, 1) << @intCast(esize - 1) else 0;
@@ -2030,10 +2090,13 @@ test "classify finds the general-purpose operands" {
     try t.expectEqual(Io{ .out = .{ .x = 0 } }, try classify(0x0e07_3c20));
     try t.expectEqual(Io{ .in = .{ .x = 1 } }, try classify(0x4e04_0c20));
     try t.expectEqual(Io{}, try classify(0x4ea2_8420));
-    // sm4e v0.4s, v1.4s (SM4) / fadd h0, h1, h2 (FP16) / sdot (v8.2)
+    // sm4e v0.4s, v1.4s (SM4) / fadd h0, h1, h2 (FP16) / usdot (I8MM) /
+    // fcmla v0.4s, v1.4s, v2.4s, #0 (FCMA) / sdot with 16-bit groups
     try t.expectError(error.Undefined, classify(0xcec0_8420));
     try t.expectError(error.Undefined, classify(0x1ee2_2820));
-    try t.expectError(error.Undefined, classify(0x4e82_9420));
+    try t.expectError(error.Undefined, classify(0x4e82_9c20));
+    try t.expectError(error.Undefined, classify(0x6e82_c420));
+    try t.expectError(error.Undefined, classify(0x4e42_9420));
 }
 
 test "writes covers what exec writes" {

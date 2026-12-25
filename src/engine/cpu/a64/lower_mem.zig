@@ -29,7 +29,11 @@ pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64) Error!void {
     std.debug.assert(insn >> 26 & 1 == 0); // SIMD&FP registers: lower_fp.zig
     return switch (insn >> 27 & 7) {
         0b001 => if (insn >> 24 & 7 == 0) exclusive.lower(b, insn, pc) else error.Undefined,
-        0b011 => if (insn >> 24 & 3 == 0) literal(b, @bitCast(insn), pc) else error.Undefined,
+        0b011 => switch (insn >> 24 & 3) {
+            0b00 => literal(b, @bitCast(insn), pc),
+            0b01 => if (insn >> 21 & 1 == 0 and insn >> 10 & 3 == 0) orderedUnscaled(b, @bitCast(insn)) else error.Undefined, // memory tags
+            else => error.Undefined,
+        },
         0b101 => pair(b, @bitCast(insn)),
         0b111 => if (insn >> 24 & 1 == 1)
             unsignedImm(b, @bitCast(insn))
@@ -41,7 +45,7 @@ pub fn loadStore(b: *ir.Builder, insn: u32, pc: u64) Error!void {
             atomic.lowerMemOp(b, insn)
         else
             error.Undefined, // PAC loads
-        else => error.Undefined, // LDAPR/STLUR, memory tags, ...
+        else => error.Undefined,
     };
 }
 
@@ -146,6 +150,25 @@ fn imm9(b: *ir.Builder, i: Imm9) Error!void {
             if (a.kind == .prefetch) return error.Undefined;
             transferAs(b, a, i.rt, plus(b, base, offset), true);
         },
+    }
+}
+
+/// LDAPUR(S) and STLUR (FEAT_LRCPC2): LDUR and STUR with the ordering of LDAPR and STLR, as
+/// cpu/exclusive.zig orders LDAR and STLR.
+fn orderedUnscaled(b: *ir.Builder, i: Imm9) Error!void {
+    const a = access(i.size, i.opc) orelse return error.Undefined;
+    const addr = plus(b, getXSp(b, i.rn), @bitCast(@as(i64, @as(i9, @bitCast(i.imm9)))));
+    switch (a.kind) {
+        .load => {
+            transfer(b, a, i.rt, addr);
+            b.fence();
+        },
+        .store => {
+            b.fence();
+            transfer(b, a, i.rt, addr);
+            b.fence();
+        },
+        .prefetch => return error.Undefined,
     }
 }
 

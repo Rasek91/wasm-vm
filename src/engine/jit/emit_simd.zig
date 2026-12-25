@@ -1527,7 +1527,7 @@ fn programOf(insn: u32) ?Program {
         return shiftImmediate(insn);
     }
     if (insn >> 21 & 1 == 0) {
-        if (insn >> 15 & 1 == 1) return null;
+        if (insn >> 15 & 1 == 1) return if (insn >> 10 & 0x1f == 0b00101) dot(q, u, n, m, null, d) else null;
         if (insn >> 21 & 7 == 0 and insn >> 10 & 1 == 1) return copy(insn, q, n, d);
         var p: Program = .init(keepOf(q));
         if (u) {
@@ -1917,9 +1917,10 @@ fn scalarCopy(insn: u32) ?Program {
 }
 
 /// MUL, MLA, MLS, SMULL, UMULL, SMLAL, UMLAL, SMLSL, UMLSL (by element; 16 and 32 bits, the
-/// long forms on the lower or, for the "2" forms, the upper half of Vn).
+/// long forms on the lower or, for the "2" forms, the upper half of Vn), SDOT, UDOT.
 fn indexed(insn: u32, q: bool, u: bool, size: u2, n: u5, d: u5) ?Program {
     const opcode = insn >> 12 & 0xf;
+    if (opcode == 0b1110) return dot(q, u, n, @truncate(insn >> 16), (insn >> 10 & 2) | (insn >> 21 & 1), d);
     const kind: enum { mul, mla, mls, mull, mlal, mlsl } = switch (@as(u32, @intFromBool(u)) << 4 | opcode) {
         0b0_1000 => .mul,
         0b1_0000 => .mla,
@@ -1961,6 +1962,42 @@ fn indexed(insn: u32, q: bool, u: bool, size: u2, n: u5, d: u5) ?Program {
         .mlal => p.op(add[@as(u3, size) + 1].?),
         .mlsl => p.op(sub[@as(u3, size) + 1].?),
     }
+    return p;
+}
+
+/// SDOT, UDOT, with the 32-bit element `element` of Vm for every lane if given (by element):
+/// the products in 16-bit lanes, added up by pairs twice.
+fn dot(q: bool, u: bool, n: u5, m: u5, element: ?u32, d: u5) Program {
+    const lo = 0;
+    const hi = 1;
+    const y = 2;
+    const pairwise: Op = if (u) .i32x4_extadd_pairwise_i16x8_u else .i32x4_extadd_pairwise_i16x8_s;
+    var p: Program = .init(keepOf(q));
+    p.reg(d);
+    p.reg(n);
+    p.reg(m);
+    if (element) |index| {
+        var lanes: [16]u8 = undefined;
+        for (&lanes, 0..) |*x, k| x.* = @intCast(4 * index + k % 4);
+        p.reg(m);
+        p.shuffle(lanes);
+        p.step(.{ .tee = y });
+    }
+    p.op((if (u) extmul_low_u else extmul_low_s)[0]);
+    p.op(pairwise);
+    p.step(.{ .tee = lo });
+    p.reg(n);
+    if (element == null) p.reg(m) else p.step(.{ .get = y });
+    p.op((if (u) extmul_high_u else extmul_high_s)[0]);
+    p.op(pairwise);
+    p.step(.{ .tee = hi });
+    const evens, const odds = pairs(true, 2);
+    p.shuffle(evens);
+    p.step(.{ .get = lo });
+    p.step(.{ .get = hi });
+    p.shuffle(odds);
+    p.op(.i32x4_add);
+    p.op(.i32x4_add);
     return p;
 }
 
@@ -2173,6 +2210,10 @@ test "inlining covers the common vector instructions" {
         0x6e22_9c20, // pmul v0.16b, v1.16b, v2.16b
         0x0e22_e020, // pmull v0.8h, v1.8b, v2.8b
         0x4e22_e020, // pmull2 v0.8h, v1.16b, v2.16b
+        0x4e82_9420, // sdot v0.4s, v1.16b, v2.16b
+        0x2e82_9420, // udot v0.2s, v1.8b, v2.8b
+        0x4fa2_e820, // sdot v0.4s, v1.16b, v2.4b[3]
+        0x6f9f_e020, // udot v0.4s, v1.16b, v31.4b[0]
     }) |insn| {
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
         _ = try simd.classify(insn);
@@ -2216,10 +2257,12 @@ test "inlining covers the common vector instructions" {
         _ = try simd.classify(insn);
         try std.testing.expect(inlined(insn));
     }
-    // Not inlined: SQSHL (register), and the SHA-512 and SHA-3 instructions (the helper does
-    // them).
+    // Not inlined: SQSHL (register), SQRDMLAH and SQRDMLSH, and the SHA-512 and SHA-3
+    // instructions (the helper does them).
     for ([_]u32{
         0x4ea2_4c20, // sqshl v0.4s, v1.4s, v2.4s
+        0x6e82_8420, // sqrdmlah v0.4s, v1.4s, v2.4s
+        0x7f42_f020, // sqrdmlsh h0, h1, v2.h[0]
         0xce62_8020, // sha512h q0, q1, v2.2d
         0xcec0_8020, // sha512su0 v0.2d, v1.2d
         0xce02_0c20, // eor3 v0.16b, v1.16b, v2.16b, v3.16b
