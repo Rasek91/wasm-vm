@@ -1,10 +1,14 @@
 //! The direct loader: boots a full disk image without firmware. It reads the partition table
 //! (GPT, else MBR, else the whole disk is one filesystem) and the LVM volumes on the partitions
 //! (boot/lvm.zig), finds the filesystems it can read (ext2/3/4, FAT, btrfs, XFS), looks for a boot
-//! configuration on them (extlinux.conf, then Boot Loader Specification entries, then grub.cfg;
-//! boot/bootcfg.zig), and picks an entry: its kernel, initrds and command line. The engine then
-//! reads the kernel and the initrds into RAM and boots the kernel as boot/image.zig does (raw,
-//! gzip, zstd or EFI zboot).
+//! configuration on them (`ConfigKind`; boot/bootcfg.zig), and picks an entry: its kernel, initrds
+//! and command line. The engine then reads the kernel and the initrds into RAM and boots the
+//! kernel as boot/image.zig does (raw, gzip, zstd or EFI zboot).
+//!
+//! What disks made for UEFI have on their EFI system partition is read, not run: GRUB's grub.cfg
+//! there, which leads to the real one, systemd-boot's menu (with the entries of the extended boot
+//! loader partition, if there is one), and unified kernel images, whose kernel, initrd and command
+//! line are sections of the file (boot/uki.zig).
 //!
 //! Without a configuration the entries are the kernels in /boot and / (boot/kernels.zig), the
 //! newest first, each with its own initrd; the root filesystem is the one with that kernel's
@@ -32,6 +36,7 @@ const xfs = @import("xfs.zig");
 const lvm = @import("lvm.zig");
 const bootcfg = @import("bootcfg.zig");
 const kernels = @import("kernels.zig");
+const uki = @import("uki.zig");
 const image = @import("image.zig");
 
 pub const Error = disk.Error || error{
@@ -58,6 +63,9 @@ pub const Volume = struct {
     /// btrfs: the subvolume with the root filesystem, if that isn't the default one
     /// (`findSubvolume`).
     subvolume: []const u8 = "",
+    /// What the partition's type says it is for: the EFI system partition, or the "extended boot
+    /// loader partition" next to it.
+    role: enum { other, esp, xbootldr } = .other,
 
     pub const File = union(enum) { ext4: ext4.Inode, fat: fat.Node, btrfs: btrfs.Inode, xfs: xfs.Inode };
 
@@ -132,7 +140,7 @@ pub const Volume = struct {
             .fat => |*f| {
                 const dir = try f.lookup(path) orelse return null;
                 if (!dir.dir) return null;
-                for (try f.list(dir, null)) |e| if (!e.node.dir) try names.append(gpa, e.name);
+                for (try f.list(dir, null)) |e| try names.append(gpa, e.name);
             },
             .btrfs => |*f| {
                 const dir = try f.lookup(path) orelse return null;
@@ -172,7 +180,10 @@ pub fn volumes(gpa: std.mem.Allocator, d: *Disk, skipped: *std.Io.Writer) Error!
         };
         switch (found) {
             .nothing => {},
-            .filesystem => |v| try out.append(gpa, v),
+            .filesystem => |v| {
+                try out.append(gpa, v);
+                out.items[out.items.len - 1].role = if (p.mbr_type == 0xef or p.isType("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")) .esp else if (p.mbr_type == 0xea or p.isType("bc13c2ff-59e6-4262-a352-b275fd6f7172")) .xbootldr else .other;
+            },
             .lvm => |pv| try pvs.append(gpa, pv),
             .encrypted => skip(skipped, name, "encrypted"),
         }
@@ -278,14 +289,16 @@ pub const Located = struct {
     volume: *Volume,
     file: Volume.File,
     path: []const u8,
+    /// The part of it that counts (null: all of it): a unified kernel image's section.
+    section: ?uki.Section = null,
 
     pub fn size(l: Located) u64 {
-        return Volume.size(l.file);
+        return if (l.section) |s| s.size else Volume.size(l.file);
     }
 
-    /// Reads the whole file into `dst` (file data reads), or prefetches it if `dst` is null.
+    /// Reads all of it into `dst` (file data reads), or prefetches it if `dst` is null.
     pub fn read(l: Located, dst: ?[]u8) Error!void {
-        try l.volume.read(l.file, 0, dst, l.size(), true);
+        try l.volume.read(l.file, if (l.section) |s| s.offset else 0, dst, l.size(), true);
     }
 };
 
@@ -299,15 +312,20 @@ pub const Plan = struct {
     /// kernel's.
     config: ?[]const u8,
     volume: *Volume,
-    /// Without a configuration: the root filesystem, how many kernels there are, and whether
-    /// this is the first of them.
+    /// The root filesystem, if the loader had to find it: without a configuration, or for an
+    /// entry whose command line has none.
     root: ?*Volume = null,
+    /// Without a configuration: how many kernels there are, and whether this is the first.
     kernels: usize = 0,
     newest: bool = true,
 
     /// What boots, for the page to show.
     pub fn format(p: Plan, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (p.config) |config| return w.print("\"{s}\" from {s} on {f} ({s})", .{ p.title, config, p.volume.name, p.volume.kind() });
+        if (p.config) |config| {
+            try w.print("\"{s}\" from {s} on {f} ({s})", .{ p.title, config, p.volume.name, p.volume.kind() });
+            if (p.root) |r| try w.print(", root on {f} ({s}): its command line names none", .{ r.name, r.kind() });
+            return;
+        }
         try w.print("{s} on {f} ({s}), ", .{ p.title, p.volume.name, p.volume.kind() });
         if (p.initrds.len > 0) try w.print("initrd {s}, ", .{p.initrds[0].path}) else try w.writeAll("no initrd, ");
         if (p.root) |r| try w.print("root on {f} ({s})", .{ r.name, r.kind() }) else try w.writeAll("no root filesystem found");
@@ -317,23 +335,51 @@ pub const Plan = struct {
     }
 };
 
-const ConfigKind = enum { extlinux, bls, grub };
+/// The kinds of boot configuration, in the order they are looked for.
+const ConfigKind = enum {
+    extlinux,
+    /// systemd-boot's menu: Boot Loader Specification entries and unified kernel images
+    /// (`uki_dir`). Fedora's GRUB shows such entries too.
+    bls,
+    /// The grub.cfg of a distribution in its directory on the EFI system partition. It names the
+    /// filesystem with the real one: on a disk with several, that is the one GRUB would show.
+    grub_esp,
+    grub,
+    /// A unified kernel image as the program UEFI starts from a disk by itself.
+    removable,
+};
 
+const uki_dir = "/EFI/Linux";
+const removable_path = "/EFI/BOOT/BOOTAA64.EFI";
+/// Unified kernel images, or distributions' directories, looked at on a filesystem.
+const max_ukis = 64;
 const extlinux_paths = [_][]const u8{ "/extlinux/extlinux.conf", "/boot/extlinux/extlinux.conf" };
 const bls_dirs = [_][]const u8{ "/loader/entries", "/boot/loader/entries" };
 const grub_paths = [_][]const u8{ "/boot/grub/grub.cfg", "/grub/grub.cfg", "/boot/grub2/grub.cfg", "/grub2/grub.cfg" };
 /// Boot configurations are read up to this size.
 const max_config = 1 << 20;
 
-const FoundConfig = struct { config: bootcfg.Config, path: []const u8, volume: *Volume };
+const FoundConfig = struct { kind: ConfigKind, config: bootcfg.Config, path: []const u8, volume: *Volume };
 
-/// The first boot configuration with an entry: extlinux.conf on any volume, else BLS entries,
-/// else grub.cfg.
-fn findConfig(gpa: std.mem.Allocator, vols: []Volume) Error!?FoundConfig {
+/// The first boot configuration with an entry: of the first kind there is on any volume. `other`
+/// gets the path of a unified kernel image that can't be used.
+fn findConfig(gpa: std.mem.Allocator, vols: []Volume, other: *?[]const u8) Error!?FoundConfig {
+    // Each volume by itself, but for systemd-boot, whose menu is of both of its partitions.
+    var each: std.ArrayList([]const *Volume) = .empty;
+    var menus: std.ArrayList([]const *Volume) = .empty;
+    var both: std.ArrayList(*Volume) = .empty;
+    for (vols) |*v| if (v.role == .esp) try both.append(gpa, v);
+    for (vols) |*v| if (v.role == .xbootldr) try both.append(gpa, v);
+    if (both.items.len > 0) try menus.append(gpa, both.items);
+    for (vols) |*v| {
+        const alone = try gpa.dupe(*Volume, &.{v});
+        try each.append(gpa, alone);
+        if (v.role == .other) try menus.append(gpa, alone);
+    }
     for (std.enums.values(ConfigKind)) |k| {
         var missing = false;
-        for (vols) |*v| {
-            const found = configOn(gpa, v, k) catch |err| switch (err) {
+        for (if (k == .bls) menus.items else each.items) |on| {
+            const found = configOn(gpa, vols, on, k, other) catch |err| switch (err) {
                 error.Missing => {
                     missing = true;
                     continue;
@@ -349,34 +395,155 @@ fn findConfig(gpa: std.mem.Allocator, vols: []Volume) Error!?FoundConfig {
     return null;
 }
 
-fn configOn(gpa: std.mem.Allocator, v: *Volume, k: ConfigKind) Error!?FoundConfig {
+fn configOn(gpa: std.mem.Allocator, vols: []Volume, on: []const *Volume, k: ConfigKind, other: *?[]const u8) Error!?FoundConfig {
+    const v = on[0];
     switch (k) {
         .extlinux => for (extlinux_paths) |path| {
             const text = try v.readAll(gpa, path, max_config) orelse continue;
             const c = try bootcfg.extlinux(gpa, text, std.fs.path.dirnamePosix(path) orelse "/");
-            if (c.entries.len > 0) return .{ .config = c, .path = path, .volume = v };
+            if (c.entries.len > 0) return .{ .kind = k, .config = c, .path = path, .volume = v };
         },
-        .bls => for (bls_dirs) |dir| {
-            const names = try v.list(gpa, dir) orelse continue;
-            var files: std.ArrayList(bootcfg.BlsFile) = .empty;
-            for (names) |name| {
-                if (!std.mem.endsWith(u8, name, ".conf")) continue;
-                const path = try std.mem.concat(gpa, u8, &.{ dir, "/", name });
-                const text = try v.readAll(gpa, path, max_config) orelse continue;
-                try files.append(gpa, .{ .name = name, .text = text });
-            }
-            const loader_conf = try std.mem.concat(gpa, u8, &.{ std.fs.path.dirnamePosix(dir).?, "/loader.conf" });
-            const conf = try v.readAll(gpa, loader_conf, 64 << 10) orelse "";
-            const c = try bootcfg.bls(gpa, files.items, conf);
-            if (c.entries.len > 0) return .{ .config = c, .path = dir, .volume = v };
+        .bls => return menuOn(gpa, on, other),
+        .grub_esp => {
+            if (v.fs != .fat) return null;
+            const names = try v.list(gpa, "/EFI") orelse return null;
+            // The distributions' directories, then the one for removable disks.
+            for ([_]bool{ false, true }) |boot| for (names[0..@min(names.len, max_ukis)]) |name| {
+                if (std.ascii.eqlIgnoreCase(name, "BOOT") != boot) continue;
+                const path = try std.mem.concat(gpa, u8, &.{ "/EFI/", name, "/grub.cfg" });
+                if (try grubOn(gpa, vols, v, path, k)) |f| return f;
+            };
         },
-        .grub => for (grub_paths) |path| {
-            const text = try v.readAll(gpa, path, max_config) orelse continue;
-            const c = try bootcfg.grub(gpa, text);
-            if (c.entries.len > 0) return .{ .config = c, .path = path, .volume = v };
+        .grub => for (grub_paths) |path| if (try grubOn(gpa, vols, v, path, k)) |f| return f,
+        .removable => {
+            if (v.fs != .fat) return null;
+            const file = try ukiFile(gpa, v, removable_path, other) orelse return null;
+            const c = try bootcfg.bls(gpa, &.{file}, "");
+            return .{ .kind = k, .config = c, .path = removable_path, .volume = v };
         },
     }
     return null;
+}
+
+/// systemd-boot's menu on the volumes `on`: the entries and unified kernel images of all of them.
+fn menuOn(gpa: std.mem.Allocator, on: []const *Volume, other: *?[]const u8) Error!?FoundConfig {
+    var menu: Menu = .{ .gpa = gpa, .other = other };
+    var missing = false;
+    for (on) |v| menu.add(v, if (on.len > 1) .{ .partition = v.name.number } else null) catch |err| switch (err) {
+        error.Missing => missing = true,
+        error.Corrupt, error.Unsupported, error.OutOfRange => {},
+        else => return err,
+    };
+    if (missing) return error.Missing;
+    const c = try bootcfg.bls(gpa, menu.files.items, menu.loader_conf orelse "");
+    if (c.entries.len == 0) return null;
+    return .{ .kind = .bls, .config = c, .path = menu.path, .volume = menu.volume.? };
+}
+
+const Menu = struct {
+    gpa: std.mem.Allocator,
+    other: *?[]const u8,
+    files: std.ArrayList(bootcfg.BlsFile) = .empty,
+    /// The first loader.conf.
+    loader_conf: ?[]const u8 = null,
+    /// Where the first entries are.
+    path: []const u8 = uki_dir,
+    volume: ?*Volume = null,
+
+    fn add(m: *Menu, v: *Volume, device: ?bootcfg.Device) Error!void {
+        const gpa = m.gpa;
+        const before = m.files.items.len;
+        for (bls_dirs) |dir| {
+            if (m.loader_conf == null) m.loader_conf = try v.readAll(gpa, try std.mem.concat(gpa, u8, &.{ std.fs.path.dirnamePosix(dir).?, "/loader.conf" }), 64 << 10);
+            const names = try v.list(gpa, dir) orelse continue;
+            for (names) |name| {
+                if (!std.mem.endsWith(u8, name, ".conf")) continue;
+                const text = try v.readAll(gpa, try std.mem.concat(gpa, u8, &.{ dir, "/", name }), max_config) orelse continue;
+                try m.files.append(gpa, .{ .name = name, .text = text, .device = device, .dir = dir });
+            }
+            if (m.files.items.len == before) continue;
+            if (m.volume == null) m.path = dir;
+            break;
+        }
+        var missing = false;
+        const names = try v.list(gpa, uki_dir) orelse &.{};
+        for (names[0..@min(names.len, max_ukis)]) |name| {
+            if (!uki.isEfi(name)) continue;
+            const found = ukiFile(gpa, v, try std.mem.concat(gpa, u8, &.{ uki_dir, "/", name }), m.other) catch |err| switch (err) {
+                error.Missing => {
+                    missing = true;
+                    continue;
+                },
+                else => return err,
+            };
+            var file = found orelse continue;
+            file.device = device;
+            file.dir = uki_dir;
+            try m.files.append(gpa, file);
+        }
+        if (m.volume == null and m.files.items.len > 0) m.volume = v;
+        if (missing) return error.Missing;
+    }
+};
+
+/// The unified kernel image at `path`, as an entry of systemd-boot's menu. Null if there is none;
+/// `other` gets the path if it is one that can't be used.
+fn ukiFile(gpa: std.mem.Allocator, v: *Volume, path: []const u8, other: *?[]const u8) Error!?bootcfg.BlsFile {
+    const file = try v.find(path) orelse return null;
+    const u = readUki(v, file) catch |err| switch (err) {
+        error.Corrupt => {
+            other.* = path;
+            return null;
+        },
+        else => return err,
+    } orelse return null;
+    if (!u.arm64) {
+        other.* = path;
+        return null;
+    }
+    return .{ .name = std.fs.path.basenamePosix(path), .uki = .{ .path = path, .version = try sectionText(gpa, v, file, u.uname, 256) } };
+}
+
+/// The unified kernel image `file` is, or null if it is something else.
+fn readUki(v: *Volume, file: Volume.File) Error!?uki.Image {
+    var head: [uki.head_size]u8 = undefined;
+    const n: usize = @intCast(@min(head.len, Volume.size(file)));
+    try v.read(file, 0, head[0..n], n, false);
+    return uki.parse(head[0..n], Volume.size(file));
+}
+
+/// A section's text, or "" if there is none or it is longer than `max`.
+fn sectionText(gpa: std.mem.Allocator, v: *Volume, file: Volume.File, section: ?uki.Section, max: usize) Error![]const u8 {
+    const s = section orelse return "";
+    if (s.size > max) return "";
+    const text = try gpa.alloc(u8, @intCast(s.size));
+    try v.read(file, s.offset, text, text.len, false);
+    return uki.oneLine(text);
+}
+
+/// The grub.cfg at `path` on `v`, or the one it leads to, if that has an entry.
+fn grubOn(gpa: std.mem.Allocator, vols: []Volume, v: *Volume, path: []const u8, k: ConfigKind) Error!?FoundConfig {
+    const text = try v.readAll(gpa, path, max_config) orelse return null;
+    const Reader = struct {
+        gpa: std.mem.Allocator,
+        vols: []Volume,
+        start: *Volume,
+
+        fn read(ctx: *anyopaque, device: ?bootcfg.Device, file: []const u8) bootcfg.FileError!?[]const u8 {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            const on = (volumeOf(r.gpa, r.vols, device, r.start) catch |err| return @errorCast(err)) orelse return null;
+            return on.readAll(r.gpa, file, max_config) catch |err| switch (err) {
+                // What GRUB couldn't read either.
+                error.Corrupt, error.Unsupported, error.OutOfRange => null,
+                else => @errorCast(err),
+            };
+        }
+    };
+    var reader: Reader = .{ .gpa = gpa, .vols = vols, .start = v };
+    const c = try bootcfg.grub(gpa, text, path, .{ .ctx = &reader, .readFn = Reader.read });
+    if (c.entries.len == 0) return null;
+    const origin = c.origin.?;
+    return .{ .kind = k, .config = c, .path = origin.path, .volume = try volumeOf(gpa, vols, origin.device, v) orelse v };
 }
 
 /// The volume an entry's device names (null: the configuration's).
@@ -424,7 +591,8 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
         return error.NoFilesystem;
     }
     try findSubvolumes(vols);
-    const found = try findConfig(gpa, vols) orelse return planKernel(gpa, vols, selector, skipped.buffered(), why);
+    var other: ?[]const u8 = null;
+    const found = try findConfig(gpa, vols, &other) orelse return planKernel(gpa, vols, selector, skipped.buffered(), other, why);
     const index = bootcfg.select(found.config, selector) orelse {
         why.print("no entry \"{s}\" in {s} on {f}; there are:", .{ selector, found.path, found.volume.name }) catch {};
         for (found.config.entries, 0..) |e, i| why.print(" {d} \"{s}\"", .{ i, e.title }) catch {};
@@ -440,21 +608,60 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
         why.print("entry \"{s}\" of {s}: no kernel {s}", .{ e.title, found.path, e.kernel }) catch {};
         return error.FileNotFound;
     };
+    var out: Plan = .{
+        .kernel = kernel,
+        .initrds = undefined,
+        .cmdline = e.cmdline,
+        .title = e.title,
+        // (systemd-boot's menu may be in several places.)
+        .config = if (e.dir.len > 0) e.dir else found.path,
+        .volume = if (found.kind == .bls) try volumeOf(gpa, vols, e.device, found.volume) orelse found.volume else found.volume,
+    };
     var initrds: std.ArrayList(Located) = .empty;
+    var version = if (kernels.kernel(std.fs.path.basenamePosix(kernel.path))) |k| k.version else "";
+    if (uki.isEfi(kernel.path)) if (try readUki(kernel.volume, kernel.file)) |u| {
+        if (!u.arm64) {
+            why.print("entry \"{s}\" of {s}: {s} isn't for arm64", .{ e.title, found.path, kernel.path }) catch {};
+            return error.Unsupported;
+        }
+        out.kernel.section = u.linux;
+        if (u.initrd) |s| try initrds.append(gpa, .{ .volume = kernel.volume, .file = kernel.file, .path = kernel.path, .section = s });
+        // (As the stub does: its own command line, unless it is given one.)
+        if (e.cmdline.len == 0) out.cmdline = try sectionText(gpa, kernel.volume, kernel.file, u.cmdline, max_cmdline);
+        const uname = try sectionText(gpa, kernel.volume, kernel.file, u.uname, 256);
+        if (uname.len > 0) version = uname;
+        out.config = kernel.path;
+        out.volume = kernel.volume;
+    };
     for (e.initrds) |path| {
         try initrds.append(gpa, try locate(gpa, vols, found, e.device, path) orelse {
             why.print("entry \"{s}\" of {s}: no initrd {s}", .{ e.title, found.path, path }) catch {};
             return error.FileNotFound;
         });
     }
-    return .{
-        .kernel = kernel,
-        .initrds = initrds.items,
-        .cmdline = e.cmdline,
-        .title = e.title,
-        .config = found.path,
-        .volume = found.volume,
+    out.initrds = initrds.items;
+    // systemd finds its root filesystem by the partitions' types if the command line names none,
+    // but only on the disk that UEFI says it was started from.
+    if ((found.kind == .bls or found.kind == .removable) and !namesRoot(out.cmdline)) {
+        if (try rootOf(gpa, vols, kernel.volume, version)) |root| if (initrds.items.len > 0 or root.name.lv == null) {
+            const args = try rootCmdline(gpa, root, initrds.items.len > 0);
+            out.cmdline = if (out.cmdline.len > 0) try std.mem.concat(gpa, u8, &.{ out.cmdline, " ", args }) else args;
+            out.root = root;
+        };
+    }
+    return out;
+}
+
+/// The kernel takes no more (arm64's COMMAND_LINE_SIZE).
+const max_cmdline = 2048;
+
+/// Whether a command line says where the root filesystem is, or that the initrd knows.
+fn namesRoot(cmdline: []const u8) bool {
+    var args = std.mem.tokenizeAny(u8, cmdline, " \t");
+    while (args.next()) |arg| for ([_][]const u8{ "root=", "roothash=", "usrhash=", "mount.usr=", "boot=", "init=", "rdinit=" }) |name| {
+        if (std.mem.startsWith(u8, arg, name)) return true;
     };
+    return false;
 }
 
 // Without a configuration
@@ -540,19 +747,19 @@ fn kernelsIn(gpa: std.mem.Allocator, v: *Volume, dir: []const u8, out: *std.Arra
     if (missing) return error.Missing;
 }
 
-/// The volume with the root filesystem for `choice`: one with that kernel's modules, else the
-/// first that looks like one, the kernel's own before the others.
-fn rootOf(gpa: std.mem.Allocator, vols: []Volume, choice: Choice) Error!?*Volume {
+/// The volume with the root filesystem for a kernel of `version` on `kernel`: one with its
+/// modules, else the first that looks like one, the kernel's own before the others.
+fn rootOf(gpa: std.mem.Allocator, vols: []Volume, kernel: *Volume, version: []const u8) Error!?*Volume {
     var order: std.ArrayList(*Volume) = .empty;
-    try order.append(gpa, choice.volume);
-    for (vols) |*v| if (v != choice.volume) try order.append(gpa, v);
+    try order.append(gpa, kernel);
+    for (vols) |*v| if (v != kernel) try order.append(gpa, v);
     var first: ?*Volume = null;
     for (order.items) |v| {
         if (v.fs == .fat) continue;
         if (!try has(v, gpa, "/etc/fstab") and !try has(v, gpa, "/etc/os-release")) continue;
         if (first == null) first = v;
         for ([_][]const u8{ "/lib/modules/", "/usr/lib/modules/" }) |modules| {
-            if (try has(v, gpa, try std.mem.concat(gpa, u8, &.{ modules, choice.kernel.version }))) return v;
+            if (try has(v, gpa, try std.mem.concat(gpa, u8, &.{ modules, version }))) return v;
         }
     }
     return first;
@@ -585,9 +792,9 @@ fn rootCmdline(gpa: std.mem.Allocator, v: *Volume, with_initrd: bool) Error![]co
 
 /// Plans a boot without a configuration: of the kernels there are, the one `selector` picks (as
 /// an entry whose title is its path), by default the newest.
-fn planKernel(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skipped: []const u8, why: *std.Io.Writer) Error!Plan {
+fn planKernel(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skipped: []const u8, not_usable: ?[]const u8, why: *std.Io.Writer) Error!Plan {
     var choices: std.ArrayList(Choice) = .empty;
-    var other: ?[]const u8 = null;
+    var other = not_usable;
     var missing = false;
     for (vols) |*v| for (kernel_dirs) |dir| kernelsIn(gpa, v, dir, &choices, &other) catch |err| switch (err) {
         error.Missing => missing = true,
@@ -596,7 +803,7 @@ fn planKernel(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skip
     };
     if (missing) return error.Missing;
     if (choices.items.len == 0) {
-        why.writeAll("no extlinux.conf, loader entries or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on ") catch {};
+        why.writeAll("no extlinux.conf, loader entries, unified kernel image or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on ") catch {};
         for (vols, 0..) |v, i| why.print("{s}{f} ({s})", .{ if (i > 0) ", " else "", v.name, v.kind() }) catch {};
         if (other) |path| why.print("; {s} isn't one", .{path}) catch {};
         if (skipped.len > 0) why.print("; can't read {s}", .{skipped}) catch {};
@@ -618,7 +825,7 @@ fn planKernel(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skip
         return error.NoEntry;
     };
     const c = choices.items[index];
-    const root = try rootOf(gpa, vols, c);
+    const root = try rootOf(gpa, vols, c.volume, c.kernel.version);
     // (An initrd may be a whole system; but not if there is something that may be the root.)
     if (root == null and (c.initrd == null or skipped.len > 0)) {
         why.print("no root filesystem for {s} on {f}: none has an /etc/fstab or /etc/os-release", .{ c.path, c.volume.name }) catch {};
@@ -663,6 +870,14 @@ fn rootSubvol(cmdline: []const u8) ?Subvol {
 
 test {
     _ = kernels;
+    _ = uki;
+}
+
+test namesRoot {
+    try std.testing.expect(namesRoot("quiet root=UUID=1 ro"));
+    try std.testing.expect(namesRoot("roothash=ab"));
+    try std.testing.expect(!namesRoot("rootfstype=ext4 rootflags=subvol=@ console=ttyAMA0"));
+    try std.testing.expect(!namesRoot(""));
 }
 
 test rootSubvol {

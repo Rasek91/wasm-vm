@@ -179,8 +179,9 @@ pub const Fs = struct {
         if (u64le(&sb, 0x30) != super_offset) return error.Corrupt;
         const sectorsize = u32le(&sb, 0x90);
         const nodesize = u32le(&sb, 0x94);
-        if (!std.math.isPowerOfTwo(sectorsize) or sectorsize < 4096 or sectorsize > 65536 or
-            !std.math.isPowerOfTwo(nodesize) or nodesize < sectorsize or nodesize > 65536) return error.Corrupt;
+        // (The bounds first: isPowerOfTwo takes no 0.)
+        if (sectorsize < 4096 or sectorsize > 65536 or !std.math.isPowerOfTwo(sectorsize) or
+            nodesize < sectorsize or nodesize > 65536 or !std.math.isPowerOfTwo(nodesize)) return error.Corrupt;
         const incompat = u64le(&sb, 0xbc);
         if (incompat & ~@as(u64, incompat_known) != 0) return error.Unsupported;
         if (u64le(&sb, 0x88) != 1) return error.Unsupported; // several devices

@@ -4,14 +4,20 @@
 //! - extlinux.conf (syslinux, U-Boot's distro boot): LABEL, MENU LABEL, KERNEL/LINUX, INITRD
 //!   (comma-separated), APPEND (its initrd= too), DEFAULT and MENU DEFAULT. Relative paths are
 //!   relative to the file's directory.
-//! - Boot Loader Specification entries (`/loader/entries/*.conf`): title, version, linux,
-//!   initrd, options, sort-key; sorted the way systemd-boot does, with loader.conf's default.
+//! - Boot Loader Specification entries (`/loader/entries/*.conf`): title, version, linux (or
+//!   uki), initrd, options, sort-key, architecture; and the unified kernel images systemd-boot
+//!   lists with them. Sorted the way it does, with loader.conf's default; entries that used up
+//!   their boot attempts (`name+0-3.conf`) go last.
 //! - grub.cfg, as grub-mkconfig writes it (Debian, Ubuntu): menuentry and submenu, linux and
 //!   initrd (and their 16/efi forms), `set root=`, search (--fs-uuid, --label, --file and the
-//!   search.* forms) and `set default=`. Variables set with `set` are expanded; conditionals
-//!   aren't evaluated (both branches run, in order), functions are skipped. Not a GRUB shell.
+//!   search.* forms) and `set default=`. `configfile` and `source` are followed, so that the few
+//!   lines on an EFI system partition lead to the configuration they are about. Variables are
+//!   expanded; conditions aren't evaluated but for "is this text empty" (else all branches run,
+//!   in order, each with the variables from before the `if`), functions are skipped. Not a GRUB
+//!   shell.
 
 const std = @import("std");
+pub const FileError = @import("disk.zig").Error || error{Unsupported};
 
 /// Where an entry's files are: a partition GRUB names (`hd0,gpt1`: its number), or a
 /// filesystem found by UUID, label or a file on it. Null in `Entry.device`: where the
@@ -31,6 +37,8 @@ pub const Entry = struct {
     initrds: []const []const u8 = &.{},
     cmdline: []const u8 = "",
     device: ?Device = null,
+    /// BLS: the directory it was in.
+    dir: []const u8 = "",
     /// grub: its place in the menu ("0", "1>2").
     path: []const u8 = "",
 };
@@ -38,6 +46,8 @@ pub const Entry = struct {
 pub const Config = struct {
     entries: []Entry,
     default: usize = 0,
+    /// grub: the file with the first entry, if the configuration led to others.
+    origin: ?Place = null,
 };
 
 fn isSpace(c: u8) bool {
@@ -119,16 +129,56 @@ fn splitPaths(gpa: std.mem.Allocator, value: []const u8, dir: []const u8) ![]con
 
 // Boot Loader Specification entries
 
-pub const BlsFile = struct { name: []const u8, text: []const u8 };
+/// An entry of systemd-boot's menu: a file in loader/entries (type 1), or a unified kernel image
+/// in EFI/Linux (type 2).
+pub const BlsFile = struct {
+    /// Without the directory.
+    name: []const u8,
+    /// The entry file's contents.
+    text: []const u8 = "",
+    /// A unified kernel image: its path and its kernel's version (or "").
+    uki: ?struct { path: []const u8, version: []const u8 } = null,
+    /// Where it is (`Entry.device`, `Entry.dir`).
+    device: ?Device = null,
+    dir: []const u8 = "",
+};
 
-/// Parses BLS entry files (their names without the directory) and loader.conf (empty if none).
+/// Takes the boot counter off an entry's name (without its suffix): `name+<tries left>` or
+/// `name+<tries left>-<tries done>`. Returns the name, and whether no tries are left.
+fn uncounted(name: []const u8) struct { []const u8, bool } {
+    const plus = std.mem.lastIndexOfScalar(u8, name, '+') orelse return .{ name, false };
+    const counter = name[plus + 1 ..];
+    const dash = std.mem.indexOfScalar(u8, counter, '-') orelse counter.len;
+    const left = counter[0..dash];
+    const done = if (dash < counter.len) counter[dash + 1 ..] else "0";
+    for ([_][]const u8{ left, done }) |digits| {
+        if (digits.len == 0) return .{ name, false };
+        for (digits) |c| if (!std.ascii.isDigit(c)) return .{ name, false };
+    }
+    return .{ name[0..plus], std.mem.allEqual(u8, left, '0') };
+}
+
+/// Parses BLS entry files, with the unified kernel images next to them, and loader.conf (empty if
+/// none).
 pub fn bls(gpa: std.mem.Allocator, files: []const BlsFile, loader_conf: []const u8) !Config {
-    const Parsed = struct { entry: Entry, version: []const u8, sort_key: []const u8, machine_id: []const u8 };
+    const Parsed = struct { entry: Entry, version: []const u8 = "", sort_key: []const u8 = "", machine_id: []const u8 = "", bad: bool };
     var parsed: std.ArrayList(Parsed) = .empty;
     for (files) |f| {
+        if (f.uki) |u| {
+            const name, const bad = uncounted(f.name[0 .. f.name.len - @min(f.name.len, ".efi".len)]);
+            try parsed.append(gpa, .{ .bad = bad, .entry = .{
+                .title = if (u.version.len == 0 or std.mem.indexOf(u8, name, u.version) != null) name else try std.fmt.allocPrint(gpa, "{s} ({s})", .{ name, u.version }),
+                .id = try std.mem.concat(gpa, u8, &.{ name, ".efi" }),
+                .kernel = u.path,
+                .device = f.device,
+                .dir = f.dir,
+            } });
+            continue;
+        }
         if (!std.mem.endsWith(u8, f.name, ".conf")) continue;
-        const id = f.name[0 .. f.name.len - ".conf".len];
-        var p: Parsed = .{ .entry = .{ .title = id, .id = id }, .version = "", .sort_key = "", .machine_id = "" };
+        const id, const bad = uncounted(f.name[0 .. f.name.len - ".conf".len]);
+        var p: Parsed = .{ .entry = .{ .title = id, .id = id, .device = f.device, .dir = f.dir }, .bad = bad };
+        var other_arch = false;
         var initrds: std.ArrayList([]const u8) = .empty;
         var options: std.ArrayList(u8) = .empty;
         var it = std.mem.splitScalar(u8, f.text, '\n');
@@ -146,8 +196,10 @@ pub fn bls(gpa: std.mem.Allocator, files: []const BlsFile, loader_conf: []const 
                 p.sort_key = value;
             } else if (std.mem.eql(u8, key, "machine-id")) {
                 p.machine_id = value;
-            } else if (std.mem.eql(u8, key, "linux")) {
+            } else if (std.mem.eql(u8, key, "linux") or std.mem.eql(u8, key, "uki")) {
                 p.entry.kernel = value;
+            } else if (std.mem.eql(u8, key, "architecture")) {
+                other_arch = !std.ascii.eqlIgnoreCase(value, "aa64") and !std.ascii.eqlIgnoreCase(value, "arm64");
             } else if (std.mem.eql(u8, key, "initrd")) {
                 var words = std.mem.tokenizeAny(u8, value, " \t");
                 while (words.next()) |w| try initrds.append(gpa, w);
@@ -156,7 +208,7 @@ pub fn bls(gpa: std.mem.Allocator, files: []const BlsFile, loader_conf: []const 
                 try options.appendSlice(gpa, value);
             }
         }
-        if (p.entry.kernel.len == 0) continue; // an EFI program, or broken
+        if (p.entry.kernel.len == 0 or other_arch) continue; // an EFI program, or broken
         p.entry.initrds = initrds.items;
         p.entry.cmdline = options.items;
         try parsed.append(gpa, p);
@@ -165,6 +217,7 @@ pub fn bls(gpa: std.mem.Allocator, files: []const BlsFile, loader_conf: []const 
     // (newest first); the others by their id, newest version first.
     std.mem.sort(Parsed, parsed.items, {}, struct {
         fn lt(_: void, a: Parsed, b: Parsed) bool {
+            if (a.bad != b.bad) return b.bad;
             const ak = a.sort_key.len > 0;
             const bk = b.sort_key.len > 0;
             if (ak != bk) return ak;
@@ -186,7 +239,8 @@ pub fn bls(gpa: std.mem.Allocator, files: []const BlsFile, loader_conf: []const 
         if (!std.mem.startsWith(u8, line, "default") or line.len == "default".len or !isSpace(line["default".len])) continue;
         const pattern = std.mem.trim(u8, line["default".len..], " \t");
         const want = if (std.mem.endsWith(u8, pattern, ".conf")) pattern[0 .. pattern.len - 5] else pattern;
-        for (entries, 0..) |e, i| if (glob(want, e.id)) {
+        // (*.conf doesn't mean the unified kernel images.)
+        for (entries, 0..) |e, i| if (glob(want, e.id) and (want.len == pattern.len or !std.mem.endsWith(u8, e.id, ".efi"))) {
             config.default = i;
             break;
         };
@@ -196,15 +250,26 @@ pub fn bls(gpa: std.mem.Allocator, files: []const BlsFile, loader_conf: []const 
 
 /// `*` and `?` globbing (loader.conf's default).
 fn glob(pattern: []const u8, name: []const u8) bool {
-    if (pattern.len == 0) return name.len == 0;
-    if (pattern[0] == '*') {
-        var i: usize = 0;
-        while (i <= name.len) : (i += 1) if (glob(pattern[1..], name[i..])) return true;
-        return false;
+    var p: usize = 0;
+    var n: usize = 0;
+    // The last * and how much of the name it takes: more, if what follows doesn't match.
+    var star: ?usize = null;
+    var taken: usize = 0;
+    while (n < name.len) {
+        if (p < pattern.len and pattern[p] == '*') {
+            star = p;
+            taken = n;
+            p += 1;
+        } else if (p < pattern.len and (pattern[p] == '?' or std.ascii.toLower(pattern[p]) == std.ascii.toLower(name[n]))) {
+            p += 1;
+            n += 1;
+        } else if (star) |s| {
+            taken += 1;
+            p = s + 1;
+            n = taken;
+        } else return false;
     }
-    if (name.len == 0) return false;
-    if (pattern[0] != '?' and pattern[0] != name[0]) return false;
-    return glob(pattern[1..], name[1..]);
+    return std.mem.allEqual(u8, pattern[p..], '*');
 }
 
 /// Compares versions the way strverscmp-like sorts do: runs of digits as numbers, the rest
@@ -234,9 +299,31 @@ pub fn versionOrder(a: []const u8, b: []const u8) std.math.Order {
 
 // grub.cfg
 
+/// How `configfile` and `source` read a file: null if there is none. A null device is where the
+/// configuration parsed is.
+pub const Files = struct {
+    ctx: *anyopaque,
+    readFn: *const fn (ctx: *anyopaque, device: ?Device, path: []const u8) FileError!?[]const u8,
+};
+
+/// A file: `Entry.device`'s meaning of a device.
+pub const Place = struct { device: ?Device = null, path: []const u8 };
+
+/// Files a configuration may lead to.
+const max_files = 16;
+
 const Grub = struct {
     gpa: std.mem.Allocator,
-    vars: std.StringHashMapUnmanaged([]const u8) = .empty,
+    files: ?Files = null,
+    /// The files read so far, the one being read, and the one the first entry is in.
+    seen: std.ArrayList([]const u8) = .empty,
+    place: Place,
+    origin: ?Place = null,
+    /// A `configfile` brought its menu: the rest of the files that led to it doesn't count.
+    done: bool = false,
+    vars: Vars = .empty,
+    /// The open `if`s.
+    ifs: std.ArrayList(If) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     default: []const u8 = "",
     /// The menu entry being read, and the submenu path to it.
@@ -248,6 +335,106 @@ const Grub = struct {
     counts: std.ArrayList(u32) = .empty,
     /// What each open brace is.
     blocks: std.ArrayList(enum { entry, submenu, function, other }) = .empty,
+
+    const Vars = std.StringHashMapUnmanaged([]const u8);
+    /// An `if`: the variables before it, and those its branches so far have set. `taken`: a
+    /// branch's condition is known to be true, so the ones after it are skipped (`skip`).
+    const If = struct { before: Vars, set: Vars = .empty, taken: bool, skip: bool };
+
+    /// Runs the lines of the configuration at `place`.
+    fn run(g: *Grub, text: []const u8, place: Place) FileError!void {
+        const outer = g.place;
+        g.place = place;
+        defer g.place = outer;
+        var key: std.ArrayList(u8) = .empty;
+        if (place.device) |d| try key.print(g.gpa, "({s})", .{try deviceName(g.gpa, d)});
+        try key.appendSlice(g.gpa, place.path);
+        try g.seen.append(g.gpa, key.items);
+        const outer_directory = g.vars.get("config_directory");
+        const directory = key.items[0 .. std.mem.lastIndexOfScalar(u8, key.items, '/') orelse 0];
+        try g.vars.put(g.gpa, "config_directory", directory);
+        // (Where GRUB itself was told to look: the first configuration's directory.)
+        if (g.seen.items.len == 1) try g.vars.put(g.gpa, "prefix", directory);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var pending: std.ArrayList(u8) = .empty;
+        while (lines.next()) |raw| {
+            if (g.done) return;
+            // A backslash at the end joins the next line.
+            if (std.mem.endsWith(u8, std.mem.trimEnd(u8, raw, "\r"), "\\")) {
+                const l = std.mem.trimEnd(u8, raw, "\r");
+                try pending.appendSlice(g.gpa, l[0 .. l.len - 1]);
+                continue;
+            }
+            try pending.appendSlice(g.gpa, raw);
+            const line = try pending.toOwnedSlice(g.gpa);
+            const ws = try g.words(line);
+            // Commands are separated by ; and braces.
+            var start: usize = 0;
+            for (ws, 0..) |w, k| {
+                if (std.mem.eql(u8, w, ";")) {
+                    try g.command(ws[start..k]);
+                    start = k + 1;
+                } else if (std.mem.eql(u8, w, "{")) {
+                    // The brace belongs to the command it opens.
+                    try g.command(ws[start .. k + 1]);
+                    start = k + 1;
+                } else if (std.mem.eql(u8, w, "}")) {
+                    try g.command(ws[start..k]);
+                    try g.command(ws[k .. k + 1]);
+                    start = k + 1;
+                }
+            }
+            try g.command(ws[start..]);
+        }
+        if (outer_directory) |v| try g.vars.put(g.gpa, "config_directory", v);
+    }
+
+    /// Runs the configuration at `path`, if there is one and it hasn't run. Returns whether it
+    /// has entries.
+    fn include(g: *Grub, path: []const u8) FileError!bool {
+        const files = g.files orelse return false;
+        const path_device, const rest = grubPath(path);
+        if (rest.len == 0 or rest[0] != '/') return false;
+        const place: Place = .{ .device = path_device orelse g.global_device, .path = rest };
+        var key: std.ArrayList(u8) = .empty;
+        if (place.device) |d| try key.print(g.gpa, "({s})", .{try deviceName(g.gpa, d)});
+        try key.appendSlice(g.gpa, rest);
+        for (g.seen.items) |s| if (std.mem.eql(u8, s, key.items)) return false;
+        if (g.seen.items.len == max_files) return false;
+        const text = try files.readFn(files.ctx, place.device, rest) orelse return false;
+        const before = g.entries.items.len;
+        try g.run(text, place);
+        return g.entries.items.len > before;
+    }
+
+    /// Whether what follows an `if` or `elif` is a condition known to be true: `[ text ]` or
+    /// `[ -n text ]` with some text.
+    fn isTrue(condition: []const []const u8) bool {
+        if (condition.len < 3 or !std.mem.eql(u8, condition[0], "[") or !std.mem.eql(u8, condition[condition.len - 1], "]")) return false;
+        const text = if (condition.len == 4 and std.mem.eql(u8, condition[1], "-n")) condition[2] else if (condition.len == 3) condition[1] else return false;
+        return text.len > 0;
+    }
+
+    fn skipping(g: *const Grub) bool {
+        return g.ifs.items.len > 0 and g.ifs.items[g.ifs.items.len - 1].skip;
+    }
+
+    /// The next branch of the innermost `if`, or its end.
+    fn branch(g: *Grub, end: bool) !void {
+        if (g.ifs.items.len == 0) return;
+        const f = &g.ifs.items[g.ifs.items.len - 1];
+        if (f.taken) f.skip = true;
+        var it = g.vars.iterator();
+        while (it.next()) |v| {
+            const old = f.before.get(v.key_ptr.*);
+            if (old == null or !std.mem.eql(u8, old.?, v.value_ptr.*)) try f.set.put(g.gpa, v.key_ptr.*, v.value_ptr.*);
+        }
+        g.vars = try f.before.clone(g.gpa);
+        if (!end) return;
+        it = f.set.iterator();
+        while (it.next()) |v| try g.vars.put(g.gpa, v.key_ptr.*, v.value_ptr.*);
+        _ = g.ifs.pop();
+    }
 
     /// Splits a line into words, expanding variables and removing quotes. Unquoted `;`, `{` and
     /// `}` are words of their own.
@@ -333,10 +520,23 @@ const Grub = struct {
         return false;
     }
 
-    fn command(g: *Grub, args: []const []const u8) !void {
-        if (args.len == 0) return;
-        const cmd = args[0];
+    fn command(g: *Grub, words_: []const []const u8) FileError!void {
         const eql = std.mem.eql;
+        var args = words_;
+        // The words of an `if` before a command.
+        while (args.len > 0 and !g.inFunction()) : (args = args[1..]) {
+            if (eql(u8, args[0], "if")) {
+                const skip = g.skipping();
+                try g.ifs.append(g.gpa, .{ .before = try g.vars.clone(g.gpa), .taken = skip or isTrue(args[1..]), .skip = skip });
+            } else if (eql(u8, args[0], "elif") or eql(u8, args[0], "else")) {
+                try g.branch(false);
+                if (g.ifs.items.len > 0 and isTrue(args[1..])) g.ifs.items[g.ifs.items.len - 1].taken = true;
+            } else if (eql(u8, args[0], "fi")) {
+                try g.branch(true);
+            } else if (!eql(u8, args[0], "then")) break;
+        }
+        if (args.len == 0 or g.done or g.skipping()) return;
+        const cmd = args[0];
         if (eql(u8, cmd, "}")) {
             const b = g.blocks.pop() orelse return;
             switch (b) {
@@ -393,10 +593,11 @@ const Grub = struct {
             }
         } else if (opens) {
             try g.blocks.append(g.gpa, .other);
-        } else if (eql(u8, cmd, "set") and args.len > 1) {
-            const eq = std.mem.indexOfScalar(u8, args[1], '=') orelse return;
-            const name = args[1][0..eq];
-            const value = args[1][eq + 1 ..];
+        } else if ((eql(u8, cmd, "set") and args.len > 1) or isAssignment(cmd)) {
+            const assignment = if (eql(u8, cmd, "set")) args[1] else cmd;
+            const eq = std.mem.indexOfScalar(u8, assignment, '=') orelse return;
+            const name = assignment[0..eq];
+            const value = assignment[eq + 1 ..];
             try g.vars.put(g.gpa, name, value);
             if (eql(u8, name, "root")) try g.setRoot(value);
             if (eql(u8, name, "default") and g.current == null and value.len > 0) g.default = value;
@@ -407,11 +608,24 @@ const Grub = struct {
                 if (args.len < 2) return;
                 e.kernel = args[1];
                 e.cmdline = try std.mem.join(g.gpa, " ", args[2..]);
-                e.device = g.entry_device orelse g.global_device;
+                e.device = g.entry_device orelse g.global_device orelse g.place.device;
+                if (g.origin == null) g.origin = g.place;
             } else if (eql(u8, cmd, "initrd") or eql(u8, cmd, "initrd16") or eql(u8, cmd, "initrdefi")) {
                 e.initrds = try g.gpa.dupe([]const u8, args[1..]);
             }
+        } else if ((eql(u8, cmd, "source") or eql(u8, cmd, ".")) and args.len > 1) {
+            _ = try g.include(args[1]);
+        } else if (eql(u8, cmd, "configfile") and args.len > 1 and g.menu.items.len == 0) {
+            // (Not one that a submenu opens.)
+            if (try g.include(args[1])) g.done = true;
         }
+    }
+
+    /// `name=value`, as good as `set name=value`.
+    fn isAssignment(word: []const u8) bool {
+        const eq = std.mem.indexOfScalar(u8, word, '=') orelse return false;
+        for (word[0..eq]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        return eq > 0;
     }
 
     fn setDevice(g: *Grub, d: ?Device) void {
@@ -420,7 +634,7 @@ const Grub = struct {
 
     /// `set root=hd0,gpt1` (or msdos1, or (hd0,1)).
     fn setRoot(g: *Grub, value: []const u8) !void {
-        g.setDevice(partitionOf(value));
+        g.setDevice(deviceOf(value));
     }
 
     fn search(g: *Grub, args: []const []const u8) !void {
@@ -442,7 +656,7 @@ const Grub = struct {
                 kind = .file;
             } else if (std.mem.startsWith(u8, a, "--set=")) {
                 variable = a["--set=".len..];
-            } else if ((eql(u8, a, "--set") or eql(u8, a, "-s")) and k + 1 < args.len) {
+            } else if ((eql(u8, a, "--set") or eql(u8, a, "-s")) and k + 1 < args.len and !std.mem.startsWith(u8, args[k + 1], "-")) {
                 k += 1;
                 variable = args[k];
             } else if (std.mem.startsWith(u8, a, "-")) {
@@ -451,22 +665,45 @@ const Grub = struct {
                 try positional.append(g.gpa, a);
             }
         }
+        // (`--set` without a variable, followed by what to search for.)
+        if (positional.items.len == 0 and !eql(u8, variable, "root")) {
+            try positional.append(g.gpa, variable);
+            variable = "root";
+        }
         if (positional.items.len == 0) return;
         value = positional.items[0];
         // search.fs_uuid <uuid> [variable]
         if (std.mem.startsWith(u8, args[0], "search.") and positional.items.len > 1) variable = positional.items[1];
-        if (!eql(u8, variable, "root")) return;
-        g.setDevice(switch (kind) {
+        if (value.?.len == 0) return;
+        const device: Device = switch (kind) {
             .fs_uuid => .{ .fs_uuid = value.? },
             .label => .{ .label = value.? },
             .file => .{ .file = value.? },
-        });
+        };
+        try g.vars.put(g.gpa, variable, try deviceName(g.gpa, device));
+        if (eql(u8, variable, "root")) g.setDevice(device);
     }
 };
 
-/// The partition number in a GRUB device name: `hd0,gpt1`, `(hd0,msdos2)`, `hd0,1`.
-fn partitionOf(name: []const u8) ?Device {
+/// What `search` puts in its variable: GRUB's name of the partition isn't known here, so names of
+/// our own that `deviceOf` understands.
+fn deviceName(gpa: std.mem.Allocator, d: Device) ![]const u8 {
+    return switch (d) {
+        .partition => |n| std.fmt.allocPrint(gpa, "hd0,gpt{d}", .{n}),
+        inline else => |s, tag| std.mem.concat(gpa, u8, &.{ @tagName(tag), ":", s }),
+    };
+}
+
+/// The device a name means: `hd0,gpt1`, `(hd0,msdos2)`, `hd0,1` (the partition's number), or one
+/// of `deviceName`'s.
+fn deviceOf(name: []const u8) ?Device {
     const s = std.mem.trim(u8, name, "()");
+    if (std.mem.indexOfScalar(u8, s, ':')) |colon| {
+        const rest = s[colon + 1 ..];
+        if (std.mem.eql(u8, s[0..colon], "fs_uuid")) return .{ .fs_uuid = rest };
+        if (std.mem.eql(u8, s[0..colon], "label")) return .{ .label = rest };
+        if (std.mem.eql(u8, s[0..colon], "file")) return .{ .file = rest };
+    }
     const comma = std.mem.lastIndexOfScalar(u8, s, ',') orelse return null;
     var p = s[comma + 1 ..];
     for ([_][]const u8{ "gpt", "msdos" }) |prefix| {
@@ -480,46 +717,17 @@ fn partitionOf(name: []const u8) ?Device {
 pub fn grubPath(path: []const u8) struct { ?Device, []const u8 } {
     if (path.len == 0 or path[0] != '(') return .{ null, path };
     const close = std.mem.indexOfScalar(u8, path, ')') orelse return .{ null, path };
-    return .{ partitionOf(path[0 .. close + 1]), path[close + 1 ..] };
+    return .{ deviceOf(path[0 .. close + 1]), path[close + 1 ..] };
 }
 
-/// Parses a grub.cfg.
-pub fn grub(gpa: std.mem.Allocator, text: []const u8) !Config {
-    var g: Grub = .{ .gpa = gpa };
+/// Parses the grub.cfg at `path`, with those it leads to if `files` reads them.
+pub fn grub(gpa: std.mem.Allocator, text: []const u8, path: []const u8, files: ?Files) FileError!Config {
+    var g: Grub = .{ .gpa = gpa, .files = files, .place = .{ .path = path } };
     try g.counts.append(gpa, 0);
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var pending: std.ArrayList(u8) = .empty;
-    while (lines.next()) |raw| {
-        // A backslash at the end joins the next line.
-        if (std.mem.endsWith(u8, std.mem.trimEnd(u8, raw, "\r"), "\\")) {
-            const l = std.mem.trimEnd(u8, raw, "\r");
-            try pending.appendSlice(gpa, l[0 .. l.len - 1]);
-            continue;
-        }
-        try pending.appendSlice(gpa, raw);
-        const line = try pending.toOwnedSlice(gpa);
-        const ws = try g.words(line);
-        // Commands are separated by ; and braces.
-        var start: usize = 0;
-        for (ws, 0..) |w, k| {
-            if (std.mem.eql(u8, w, ";")) {
-                try g.command(ws[start..k]);
-                start = k + 1;
-            } else if (std.mem.eql(u8, w, "{")) {
-                // The brace belongs to the command it opens.
-                try g.command(ws[start .. k + 1]);
-                start = k + 1;
-            } else if (std.mem.eql(u8, w, "}")) {
-                try g.command(ws[start..k]);
-                try g.command(ws[k .. k + 1]);
-                start = k + 1;
-            }
-        }
-        try g.command(ws[start..]);
-    }
+    try g.run(text, g.place);
     var entries: std.ArrayList(Entry) = .empty;
     for (g.entries.items) |e| if (e.kernel.len > 0) try entries.append(gpa, e);
-    var config: Config = .{ .entries = entries.items };
+    var config: Config = .{ .entries = entries.items, .origin = g.origin };
     if (g.default.len > 0) {
         for (entries.items, 0..) |e, i| {
             if (std.mem.eql(u8, e.path, g.default) or std.mem.eql(u8, e.id, g.default) or std.mem.eql(u8, e.title, g.default)) {
@@ -607,12 +815,197 @@ test bls {
     try testing.expectEqual(.eq, versionOrder("x01", "x1"));
 }
 
+test "BLS: unified kernel images, boot counters, architectures" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]BlsFile{
+        .{ .name = "arch-linux-lts.efi", .uki = .{ .path = "/EFI/Linux/arch-linux-lts.efi", .version = "6.6.1-lts" }, .device = .{ .partition = 1 } },
+        .{ .name = "arch-linux-fallback.efi", .uki = .{ .path = "/EFI/Linux/arch-linux-fallback.efi", .version = "" } },
+        .{ .name = "arch-linux.efi", .uki = .{ .path = "/EFI/Linux/arch-linux.efi", .version = "6.12.1" } },
+        .{ .name = "os-6.14+0-3.efi", .uki = .{ .path = "/EFI/Linux/os-6.14+0-3.efi", .version = "6.14" } },
+        .{ .name = "x.conf", .text = "title X\narchitecture x64\nlinux /x\n" },
+        .{ .name = "abc+3.conf", .text = "title A\nsort-key a\narchitecture AA64\nuki /a.efi\n", .device = .{ .partition = 2 } },
+    };
+    const c = try bls(arena, &files, "");
+    const want = [_]struct { []const u8, []const u8 }{ .{ "A", "abc" }, .{ "arch-linux (6.12.1)", "arch-linux.efi" }, .{ "arch-linux-lts (6.6.1-lts)", "arch-linux-lts.efi" }, .{ "arch-linux-fallback", "arch-linux-fallback.efi" }, .{ "os-6.14", "os-6.14.efi" } };
+    try testing.expectEqual(want.len, c.entries.len);
+    for (want, c.entries) |w, e| {
+        try testing.expectEqualStrings(w[0], e.title);
+        try testing.expectEqualStrings(w[1], e.id);
+    }
+    try testing.expectEqual(1, c.entries[2].device.?.partition);
+    try testing.expectEqualStrings("/a.efi", c.entries[0].kernel);
+    try testing.expectEqual(3, (try bls(arena, &files, "default arch-linux-f*\n")).default);
+    try testing.expectEqual(4, (try bls(arena, &files, "default OS-*.efi\n")).default);
+    try testing.expectEqual(0, (try bls(arena, &files, "default *.conf\n")).default);
+    try testing.expectEqual(1, (try bls(arena, &files, "default *.efi\n")).default);
+}
+
+test "grub.cfg: random changes" {
+    var prng: std.Random.DefaultPrng = .init(264);
+    const r = prng.random();
+    const heap = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(heap);
+    const text = bootupd ++ "\nset default=\"1>0\"\nsubmenu s { menuentry 'b' --id x { search --label l --set=root ; linux ($root)/b $a \"${c}\" ; initrd /bi } }\n";
+    const words = [_][]const u8{ "if ", "fi", "else ", "then ", "{", "}", ";", "\n", "'", "\"", "$", "${", "(", ")", "set ", "=", "search ", "configfile ", "source ", "menuentry ", "submenu ", "function f {", "\\\n", "--set " };
+    for (0..5000) |_| {
+        var fixed: std.heap.FixedBufferAllocator = .init(heap);
+        var copy: std.ArrayList(u8) = .empty;
+        try copy.appendSlice(fixed.allocator(), text);
+        for (0..r.intRangeAtMost(usize, 1, 8)) |_| {
+            const at = r.uintLessThan(usize, copy.items.len);
+            if (r.boolean()) {
+                try copy.insertSlice(fixed.allocator(), at, words[r.uintLessThan(usize, words.len)]);
+            } else copy.replaceRangeAssumeCapacity(at, @min(r.uintLessThan(usize, 20), copy.items.len - at), "");
+        }
+        var files: TestFiles = .{ .files = &.{ .{ "label:boot/grub2/grub.cfg", copy.items }, .{ "/g/bootuuid.cfg", copy.items } } };
+        const c = grub(fixed.allocator(), copy.items, "/g/grub.cfg", .{ .ctx = &files, .readFn = TestFiles.read }) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try testing.expect(c.entries.len == 0 or c.default < c.entries.len);
+        try testing.expect(files.reads < 200);
+    }
+}
+
+test glob {
+    for ([_]struct { []const u8, []const u8, bool }{ .{ "", "", true }, .{ "", "a", false }, .{ "*", "", true }, .{ "a*c", "abcbc", true }, .{ "a*b?", "aXbYbZ", true }, .{ "a*b", "abc", false }, .{ "a", "ab", false }, .{ "ab**", "ab", true } }) |c| {
+        try testing.expectEqual(c[2], glob(c[0], c[1]));
+    }
+    // (Not in exponential time.)
+    try testing.expect(!glob("a*" ** 1000 ++ "b", "a" ** 5000));
+}
+
+/// A grub.cfg alone.
+fn grubText(gpa: std.mem.Allocator, text: []const u8) !Config {
+    return grub(gpa, text, "/boot/grub/grub.cfg", null);
+}
+
+/// Files for the tests, as "<device>:<path>" (deviceName's names) and their text.
+const TestFiles = struct {
+    files: []const struct { []const u8, []const u8 },
+    reads: u32 = 0,
+
+    fn read(ctx: *anyopaque, device: ?Device, path: []const u8) FileError!?[]const u8 {
+        const t: *TestFiles = @ptrCast(@alignCast(ctx));
+        t.reads += 1;
+        var buffer: [256]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const name = if (device) |d| try deviceName(fixed.allocator(), d) else "";
+        for (t.files) |f| if (std.mem.startsWith(u8, f[0], name) and std.mem.eql(u8, f[0][name.len..], path)) return f[1];
+        return null;
+    }
+};
+
+test "grub.cfg on an EFI system partition" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const menu = "menuentry a { linux /vmlinuz ro ; initrd /initrd }\n";
+    const Case = struct { stub: []const u8, at: []const u8, more: []const u8 = "x" };
+    const cases = [_]Case{
+        // Debian, Ubuntu
+        .{ .stub = "search.fs_uuid 1234-ab root hd0,gpt1 \nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n", .at = "fs_uuid:1234-ab/boot/grub/grub.cfg" },
+        // Fedora
+        .{ .stub = "search --no-floppy --root-dev-only --fs-uuid --set=dev 1234-ab\nset prefix=($dev)/grub2\nexport $prefix\nconfigfile $prefix/grub.cfg\n", .at = "fs_uuid:1234-ab/grub2/grub.cfg" },
+        // openSUSE
+        .{ .stub = "set btrfs_relative_path=\"yes\"\nsearch --fs-uuid --set=root 1234-ab\nset prefix=(${root})/boot/grub2\nsource \"${prefix}/grub.cfg\"\n", .at = "fs_uuid:1234-ab/boot/grub2/grub.cfg" },
+        // bootupd's, with /boot on its own partition, in the root filesystem, and with a UUID.
+        .{ .stub = bootupd, .at = "label:boot/grub2/grub.cfg" },
+        .{ .stub = bootupd, .at = "label:boot/boot/grub2/grub.cfg" },
+        .{ .stub = bootupd, .at = "fs_uuid:1234-ab/grub2/grub.cfg", .more = "set BOOT_UUID=\"1234-ab\"\n" },
+        // By the partition, a file on it; in the same filesystem.
+        .{ .stub = "set root='hd0,gpt2'\nconfigfile /grub/grub.cfg\n", .at = "hd0,gpt2/grub/grub.cfg" },
+        .{ .stub = "search --file --set /.disk-id\nconfigfile /grub/grub.cfg\n", .at = "file:/.disk-id/grub/grub.cfg" },
+        .{ .stub = "configfile ${prefix}/x/grub.cfg\n", .at = "/EFI/debian/x/grub.cfg" },
+        .{ .stub = "source $config_directory/custom.cfg", .at = "/EFI/debian/custom.cfg" },
+    };
+    for (cases) |c| {
+        var files: TestFiles = .{ .files = &.{ .{ c.at, menu }, .{ "/EFI/debian/bootuuid.cfg", c.more } } };
+        const config = try grub(arena, c.stub, "/EFI/debian/grub.cfg", .{ .ctx = &files, .readFn = TestFiles.read });
+        try testing.expectEqual(1, config.entries.len);
+        // The file's device: where it is, or GRUB's root if that was set.
+        const slash = std.mem.indexOfScalar(u8, c.at, '/').?;
+        const colon = std.mem.indexOfScalar(u8, c.at, ':');
+        const path = c.at[if (colon != null and slash == colon.? + 1) std.mem.indexOfScalarPos(u8, c.at, slash + 1, '/').? else slash..];
+        const name = c.at[0 .. c.at.len - path.len];
+        try testing.expectEqualStrings(path, config.origin.?.path);
+        if (config.entries[0].device) |d| try testing.expectEqualStrings(name, try deviceName(arena, d)) else try testing.expectEqualStrings("", name);
+    }
+
+    // The menu that `configfile` brings replaces what follows, `source` doesn't; a file that isn't
+    // there changes nothing; no file runs twice, so none forever.
+    var files: TestFiles = .{ .files = &.{ .{ "/a.cfg", menu }, .{ "/loop.cfg", "source /loop.cfg\nsource /loop2.cfg\nmenuentry l { linux /l }" }, .{ "/loop2.cfg", "configfile /loop.cfg\n" } } };
+    const f: Files = .{ .ctx = &files, .readFn = TestFiles.read };
+    const own = "\nmenuentry b { linux /b }";
+    try testing.expectEqual(1, (try grub(arena, "configfile /a.cfg" ++ own, "/g.cfg", f)).entries.len);
+    try testing.expectEqual(2, (try grub(arena, "source /a.cfg" ++ own, "/g.cfg", f)).entries.len);
+    // One that an item of the menu opens isn't part of it.
+    try testing.expectEqualStrings("b", (try grub(arena, "menuentry other { configfile /a.cfg }\nsubmenu s { configfile /a.cfg }" ++ own, "/g.cfg", f)).entries[0].title);
+    try testing.expectEqualStrings("b", (try grub(arena, "configfile /none.cfg" ++ own, "/g.cfg", f)).entries[0].title);
+    files.reads = 0;
+    try testing.expectEqual(2, (try grub(arena, "source /loop.cfg\n" ** 100 ++ own, "/g.cfg", f)).entries.len);
+    try testing.expectEqual(2, files.reads);
+    // A chain without an end.
+    const Endless = struct {
+        n: u32 = 0,
+        fn read(ctx: *anyopaque, _: ?Device, _: []const u8) FileError!?[]const u8 {
+            const e: *@This() = @ptrCast(@alignCast(ctx));
+            e.n += 1;
+            return "source ${config_directory}/x/grub.cfg";
+        }
+    };
+    var endless: Endless = .{};
+    try testing.expectEqual(0, (try grub(arena, "source /x.cfg", "/g.cfg", .{ .ctx = &endless, .readFn = Endless.read })).entries.len);
+    try testing.expectEqual(max_files - 1, endless.n);
+}
+
+/// What bootupd puts on the EFI system partition (Fedora's image-based systems).
+const bootupd =
+    \\if [ -e (md/md-boot) ]; then
+    \\  set prefix=md/md-boot
+    \\else
+    \\  if [ -f ${config_directory}/bootuuid.cfg ]; then
+    \\    source ${config_directory}/bootuuid.cfg
+    \\  fi
+    \\  if [ -n "${BOOT_UUID}" ]; then
+    \\    search --fs-uuid "${BOOT_UUID}" --set prefix --no-floppy
+    \\  else
+    \\    search --label boot --set prefix --no-floppy
+    \\  fi
+    \\fi
+    \\if [ -d ($prefix)/grub2 ]; then
+    \\  set prefix=($prefix)/grub2
+    \\  configfile $prefix/grub.cfg
+    \\else
+    \\  set prefix=($prefix)/boot/grub2
+    \\  configfile $prefix/grub.cfg
+    \\fi
+    \\boot
+;
+
+test "grub.cfg: conditions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = try grubText(arena,
+        \\a=1
+        \\if [ "$a" ]; then b=yes; if [ -n "" ]; then c=n; else c=m; fi; else b=no; if [ "$a" ]; then c=wrong; fi; fi
+        \\if [ x$unknown = xy ]; then d=1; e="$a"; elif [ -z "$a" ]; then d="$d-2"; else d="$d-3"; fi
+        \\fi
+        \\else
+        \\menuentry 'x' { linux /k $a $b $c $d $e }
+    );
+    try testing.expectEqualStrings("1 yes m -3 1", c.entries[0].cmdline);
+}
+
 test grub {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // The shape Debian's grub-mkconfig writes.
-    const c = try grub(arena,
+    const c = try grubText(arena,
         \\if [ "${next_entry}" ] ; then
         \\   set default="${next_entry}"
         \\else
@@ -678,7 +1071,7 @@ test grub {
     try testing.expectEqualStrings("/extra.img", p);
 
     // A default by title or path, and the search.fs_uuid form.
-    const d = try grub(arena,
+    const d = try grubText(arena,
         \\set default="1>0"
         \\search.fs_uuid 1234-ABCD root hd0,gpt15
         \\menuentry a { linux /a }

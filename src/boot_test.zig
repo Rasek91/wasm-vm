@@ -11,6 +11,7 @@ const fat = @import("engine/boot/fat.zig");
 const btrfs = @import("engine/boot/btrfs.zig");
 const xfs = @import("engine/boot/xfs.zig");
 const lvm = @import("engine/boot/lvm.zig");
+const uki = @import("engine/boot/uki.zig");
 const gpt = @import("engine/boot/gpt.zig");
 const loader = @import("engine/boot/loader.zig");
 const ext4_writer = @import("image/ext4_writer.zig");
@@ -382,7 +383,7 @@ test "loader: BLS entries on a FAT ESP, extlinux.conf on an MBR disk, a bare fil
     var nd = disk.memory(&none_slice);
     why = .fixed(&why_buffer);
     try testing.expectError(error.NoBootConfig, loader.plan(arena, &nd, "", &why));
-    try testing.expectEqualStrings("no extlinux.conf, loader entries or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on the disk (ext4)", why.buffered());
+    try testing.expectEqualStrings("no extlinux.conf, loader entries, unified kernel image or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on the disk (ext4)", why.buffered());
 }
 
 // btrfs: filesystems mkfs.btrfs made (src/engine/boot/testdata/btrfs.sh, which says what is on
@@ -640,6 +641,23 @@ test "loader: a btrfs it can't read says so" {
     var why: Io.Writer = .fixed(&why_buffer);
     try testing.expectError(error.NoFilesystem, loader.plan(arena, &d, "", &why));
     try testing.expectEqualStrings("no partition with an ext2/3/4, btrfs, XFS or FAT filesystem; can't read the disk (unsupported)", why.buffered());
+}
+
+test "btrfs reader: sizes of 0 in the superblock" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try btrfsFixture(arena, "ubuntu");
+    var d = disk.memory(&@as([]const u8, bytes));
+    const sb = bytes[0x10000..][0..4096];
+    // The sector size and the node size.
+    for ([_]usize{ 0x90, 0x94 }) |field| {
+        const saved = sb[field..][0..4].*;
+        sb[field..][0..4].* = @splat(0);
+        std.mem.writeInt(u32, sb[0..4], std.hash.crc.Crc32Iscsi.hash(sb[32..]), .little);
+        try testing.expectError(error.Corrupt, btrfs.Fs.probe(arena, .whole(&d)));
+        sb[field..][0..4].* = saved;
+    }
 }
 
 // XFS: filesystems mkfs.xfs made and the kernel filled (testdata/xfs.sh).
@@ -1097,7 +1115,7 @@ test "loader: without a configuration, the entry chosen, no initrd, no root" {
     const luks = try arena.alloc(u8, 1 << 20);
     @memset(luks, 0);
     luks[0..6].* = "LUKS\xba\xbe".*;
-    try expectNoPlan(try gptDisk(arena, try ext4Image(arena, &t), luks), "", error.NoBootConfig, "no extlinux.conf, loader entries or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on partition 15 (ext4); " ++
+    try expectNoPlan(try gptDisk(arena, try ext4Image(arena, &t), luks), "", error.NoBootConfig, "no extlinux.conf, loader entries, unified kernel image or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on partition 15 (ext4); " ++
         "/boot/vmlinuz-6.1.0-amd64 isn't one; can't read partition 1 (encrypted)");
 }
 
@@ -1117,27 +1135,177 @@ test "loader: without a configuration, /boot of its own, XFS, LVM and btrfs root
     try expectPlan(try fixture(arena, "btrfs-ubuntu"), "", "root=UUID=22222222-3333-4444-5555-666666666666 rootfstype=btrfs rootflags=subvol=@ ro", "/boot/vmlinuz-6.14.0-27-generic on the disk (btrfs), initrd /boot/initrd.img-6.14.0-27-generic, root on the disk (btrfs); no boot configuration on the disk, so took the only kernel");
     // An LVM root of two physical volumes, with the kernel on a partition of its own.
     const pvs = try fixture(arena, "lvm");
-    const three = struct {
-        fn disk(a: std.mem.Allocator, parts: []const []const u8) ![]u8 {
-            var size: usize = 2048 * 512;
-            for (parts) |p| size += p.len;
-            const bytes = try a.alloc(u8, size + 64 * 512);
-            @memset(bytes, 0);
-            var entries: std.ArrayList(struct { u64, u64, u32 }) = .empty;
-            var at: usize = 2048 * 512;
-            for (parts, 0..) |p, i| {
-                try entries.append(a, .{ at / 512, (at + p.len) / 512 - 1, @intCast(i) });
-                @memcpy(bytes[at..][0..p.len], p);
-                at += p.len;
-            }
-            gpt.testTable(bytes, entries.items);
-            return bytes;
-        }
-    }.disk;
     const lvm_cmdline = "root=/dev/mapper/vg--0-root rd.lvm.lv=vg-0/root rootfstype=ext4 ro";
     const with_initrd = try rootImage(arena, &.{ "vmlinuz-6.12", "initrd.img-6.12" });
     try expectNoPlan(try gptDisk(arena, with_initrd, pvs[0..pv_size]), "", error.NoBootConfig, "no root filesystem for /vmlinuz-6.12 on partition 15: none has an /etc/fstab or /etc/os-release; can't read volume vg-0/mirrored (raid1 LVM volume), " ++
         "volume vg-0/pool (thin-pool LVM volume), volume vg-0/thin (thin LVM volume), volume vg-0/root (LVM volume, partly on another disk), volume vg-0/striped (striped LVM volume)");
-    try expectPlan(try three(arena, &.{ with_initrd, pvs[0..pv_size], pvs[pv_size..] }), "", lvm_cmdline, "/vmlinuz-6.12 on partition 1 (ext4), initrd /initrd.img-6.12, root on volume vg-0/root (ext4); no boot configuration on the disk, so took the only kernel");
-    try expectNoPlan(try three(arena, &.{ try rootImage(arena, &.{"vmlinuz-6.12"}), pvs[0..pv_size], pvs[pv_size..] }), "", error.NoBootConfig, "/vmlinuz-6.12 on partition 1 has no initrd, which a root filesystem on an LVM volume (volume vg-0/root) needs");
+    try expectPlan(try disks(arena, &.{ with_initrd, pvs[0..pv_size], pvs[pv_size..] }), "", lvm_cmdline, "/vmlinuz-6.12 on partition 1 (ext4), initrd /initrd.img-6.12, root on volume vg-0/root (ext4); no boot configuration on the disk, so took the only kernel");
+    try expectNoPlan(try disks(arena, &.{ try rootImage(arena, &.{"vmlinuz-6.12"}), pvs[0..pv_size], pvs[pv_size..] }), "", error.NoBootConfig, "/vmlinuz-6.12 on partition 1 has no initrd, which a root filesystem on an LVM volume (volume vg-0/root) needs");
+}
+
+// Disks made for UEFI: what is on the EFI system partition.
+
+/// Makes partition `number` of a `gptDisk` an EFI system partition, or the extended boot loader
+/// partition.
+fn setType(bytes: []u8, number: usize, kind: enum { esp, xbootldr }) void {
+    bytes[1024 + 128 * (number - 1) ..][0..16].* = switch (kind) {
+        .esp => .{ 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b },
+        .xbootldr => .{ 0xff, 0xc2, 0x13, 0xbc, 0xe6, 0x59, 0x62, 0x42, 0xa3, 0x52, 0xb2, 0x75, 0xfd, 0x6f, 0x71, 0x72 },
+    };
+}
+
+/// A disk with these filesystems as partitions 1, 2...
+fn disks(arena: std.mem.Allocator, parts: []const []const u8) ![]u8 {
+    var size: usize = 2048 * 512;
+    for (parts) |p| size += p.len;
+    const bytes = try arena.alloc(u8, size + 64 * 512);
+    @memset(bytes, 0);
+    var entries: std.ArrayList(struct { u64, u64, u32 }) = .empty;
+    var at: usize = 2048 * 512;
+    for (parts, 0..) |p, i| {
+        try entries.append(arena, .{ at / 512, (at + p.len) / 512 - 1, @intCast(i) });
+        @memcpy(bytes[at..][0..p.len], p);
+        at += p.len;
+    }
+    gpt.testTable(bytes, entries.items);
+    return bytes;
+}
+
+fn espImage(arena: std.mem.Allocator, files: []const fat_writer.File) ![]u8 {
+    return fat_writer.build(arena, files, .{ .size = 4 << 20, .type = .fat16 });
+}
+
+test "loader: grub.cfg on the EFI system partition leads to the right filesystem" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var roots: [2][]u8 = undefined;
+    for (&roots, 1..) |*root, n| {
+        var t: tree.Tree = try .init(arena);
+        try add(&t, "boot/vmlinuz", try kernelBytes(arena, 5000), 0o644);
+        try add(&t, "boot/grub/grub.cfg", try std.fmt.allocPrint(arena, "menuentry 'System {d}' {{ linux /boot/vmlinuz root=/dev/vda{d} ro }}\n", .{ n, n }), 0o644);
+        root.* = try ext4Image(arena, &t);
+        // (The writer's UUID is the same for both. The superblock has no checksum.)
+        root.*[1024 + 0x68] = @intCast(n);
+    }
+    const uuid = try uuidOf(arena, roots[1]);
+    const stub = try std.fmt.allocPrint(arena, "search.fs_uuid {s} root hd0,gpt2 \nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n", .{uuid});
+    const boot = "\"System 2\" from /boot/grub/grub.cfg on partition 2 (ext4)";
+    var bytes = try disks(arena, &.{ roots[0], roots[1], try espImage(arena, &.{ .{ .name = "EFI/debian/grub.cfg", .data = stub }, .{ .name = "EFI/BOOT/grub.cfg", .data = "configfile (hd0,gpt1)/boot/grub/grub.cfg" } }) });
+    try expectPlan(bytes, "", "root=/dev/vda2 ro", boot);
+    // Only the directory for removable disks; its own menu; and leading nowhere: the first one.
+    bytes = try disks(arena, &.{ roots[0], roots[1], try espImage(arena, &.{.{ .name = "EFI/BOOT/GRUB.CFG", .data = stub }}) });
+    try expectPlan(bytes, "", "root=/dev/vda2 ro", boot);
+    bytes = try disks(arena, &.{ roots[0], roots[1], try espImage(arena, &.{.{ .name = "EFI/BOOT/grub.cfg", .data = "set root=hd0,gpt2\nmenuentry Live { linux /boot/vmlinuz quiet }" }}) });
+    try expectPlan(bytes, "", "quiet", "\"Live\" from /EFI/BOOT/grub.cfg on partition 3 (fat16)");
+    bytes = try disks(arena, &.{ roots[0], roots[1], try espImage(arena, &.{.{ .name = "EFI/debian/grub.cfg", .data = "search.fs_uuid 1234 root\nset prefix=($root)/grub\nconfigfile $prefix/grub.cfg\n" }}) });
+    try expectPlan(bytes, "", "root=/dev/vda1 ro", "\"System 1\" from /boot/grub/grub.cfg on partition 1 (ext4)");
+}
+
+test "loader: systemd-boot's menu on the EFI system partition and the one next to it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kernel = try kernelBytes(arena, 5000);
+    const image = try uki.testImage(arena, &.{ .{ ".text", "stub" }, .{ ".cmdline", "root=LABEL=x ro\n" }, .{ ".uname", "6.12.1" }, .{ ".linux", kernel }, .{ ".initrd", "cpio" ** 200 } });
+    const esp = try espImage(arena, &.{
+        .{ .name = "loader/loader.conf", .data = "timeout 3\ndefault fedora-*\n" },
+        .{ .name = "loader/entries/arch.conf", .data = "title Arch\nlinux /vmlinuz-linux\noptions root=LABEL=arch\n" },
+        .{ .name = "vmlinuz-linux", .data = kernel },
+        .{ .name = "EFI/Linux/none.efi", .data = image },
+    });
+    const boot = try espImage(arena, &.{
+        .{ .name = "loader/entries/fedora-6.11.conf", .data = "title Fedora\nversion 6.11\nlinux /vmlinuz-6.11\ninitrd /initrd-6.11\noptions root=LABEL=fedora ro\n" },
+        .{ .name = "vmlinuz-6.11", .data = kernel },
+        .{ .name = "initrd-6.11", .data = "cpio" },
+        .{ .name = "EFI/Linux/os-6.12.1.efi", .data = image },
+        .{ .name = "EFI/Linux/readme.txt", .data = "x" },
+    });
+    const root = try rootImage(arena, &.{ "etc/fstab", "usr/lib/modules/6.12.1/modules.dep" });
+    const bytes = try disks(arena, &.{ boot, root, esp });
+    setType(bytes, 1, .xbootldr);
+    setType(bytes, 3, .esp);
+    try expectPlan(bytes, "", "root=LABEL=fedora ro", "\"Fedora\" from /loader/entries on partition 1 (fat16)");
+    try expectPlan(bytes, "Arch", "root=LABEL=arch", "\"Arch\" from /loader/entries on partition 3 (fat16)");
+    try expectPlan(bytes, "os-6.12.1", "root=LABEL=x ro", "\"os-6.12.1\" from /EFI/Linux/os-6.12.1.efi on partition 1 (fat16)");
+    try expectNoPlan(bytes, "9", error.NoEntry, "no entry \"9\" in /loader/entries on partition 3; there are: 0 \"os-6.12.1\" 1 \"none (6.12.1)\" 2 \"Fedora\" 3 \"Arch\"");
+    // Without the types each partition has its own menu.
+    try expectPlan(try disks(arena, &.{ boot, root, esp }), "", "root=LABEL=x ro", "\"os-6.12.1\" from /EFI/Linux/os-6.12.1.efi on partition 1 (fat16)");
+}
+
+test "loader: unified kernel images" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kernel = try kernelBytes(arena, 300000);
+    const initrd = try numbered(arena, 200000);
+    const image = try uki.testImage(arena, &.{ .{ ".text", "stub" }, .{ ".cmdline", "root=LABEL=x ro\n" }, .{ ".uname", "6.12.1" }, .{ ".linux", kernel }, .{ ".initrd", initrd } });
+    const root = try rootImage(arena, &.{ "etc/fstab", "usr/lib/modules/6.12.1/modules.dep" });
+    const uuid = try uuidOf(arena, root);
+
+    // The bytes of the sections.
+    var bytes = try gptDisk(arena, try espImage(arena, &.{.{ .name = "EFI/Linux/arch-linux.efi", .data = image }}), root);
+    try expectPlan(bytes, "", "root=LABEL=x ro", "\"arch-linux (6.12.1)\" from /EFI/Linux/arch-linux.efi on partition 15 (fat16)");
+    var d = disk.memory(&@as([]const u8, bytes));
+    var why_buffer: [1024]u8 = undefined;
+    var why: Io.Writer = .fixed(&why_buffer);
+    const p = try loader.plan(arena, &d, "", &why);
+    const k = try arena.alloc(u8, @intCast(p.kernel.size()));
+    try p.kernel.read(k);
+    try testing.expectEqualSlices(u8, kernel, k);
+    try testing.expectEqual(1, p.initrds.len);
+    const i = try arena.alloc(u8, @intCast(p.initrds[0].size()));
+    try p.initrds[0].read(i);
+    try testing.expectEqualSlices(u8, initrd, i);
+
+    // Without a command line, or one without root=: the root filesystem is found by the modules.
+    const with_root = try std.fmt.allocPrint(arena, "root=UUID={s} rootfstype=ext4 ro", .{uuid});
+    const bare = try uki.testImage(arena, &.{ .{ ".linux", kernel }, .{ ".initrd", initrd }, .{ ".uname", "6.12.1" } });
+    const quiet = try uki.testImage(arena, &.{ .{ ".cmdline", "quiet" }, .{ ".linux", kernel }, .{ ".initrd", initrd }, .{ ".uname", "6.12.1" } });
+    bytes = try gptDisk(arena, try espImage(arena, &.{ .{ .name = "EFI/Linux/a.efi", .data = bare }, .{ .name = "EFI/Linux/b.efi", .data = quiet } }), root);
+    try expectPlan(bytes, "a", with_root, "\"a (6.12.1)\" from /EFI/Linux/a.efi on partition 15 (fat16), root on partition 1 (ext4): its command line names none");
+    try expectPlan(bytes, "b", try std.mem.concat(arena, u8, &.{ "quiet ", with_root }), "\"b (6.12.1)\" from /EFI/Linux/b.efi on partition 15 (fat16), root on partition 1 (ext4): its command line names none");
+
+    // As the only program of the disk; and named by an entry, which has its own command line.
+    bytes = try gptDisk(arena, try espImage(arena, &.{.{ .name = "EFI/BOOT/BOOTAA64.EFI", .data = image }}), root);
+    try expectPlan(bytes, "", "root=LABEL=x ro", "\"BOOTAA64 (6.12.1)\" from /EFI/BOOT/BOOTAA64.EFI on partition 15 (fat16)");
+    bytes = try gptDisk(arena, try espImage(arena, &.{ .{ .name = "a.efi", .data = image }, .{ .name = "loader/entries/a.conf", .data = "title A\nlinux /a.efi\noptions root=/dev/vda1\n" } }), root);
+    try expectPlan(bytes, "", "root=/dev/vda1", "\"A\" from /a.efi on partition 15 (fat16)");
+
+    // For another machine, and broken: named in the error.
+    const other = try arena.dupe(u8, image);
+    std.mem.writeInt(u16, other[0x44..0x46], 0x8664, .little);
+    bytes = try gptDisk(arena, try espImage(arena, &.{.{ .name = "EFI/Linux/x64.efi", .data = other }}), root);
+    const none = "no extlinux.conf, loader entries, unified kernel image or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on partition 1 (ext4), partition 15 (fat16); ";
+    try expectNoPlan(bytes, "", error.NoBootConfig, none ++ "/EFI/Linux/x64.efi isn't one");
+    bytes = try gptDisk(arena, try espImage(arena, &.{.{ .name = "EFI/Linux/cut.efi", .data = image[0..10000] }}), root);
+    try expectNoPlan(bytes, "", error.NoBootConfig, none ++ "/EFI/Linux/cut.efi isn't one");
+    bytes = try gptDisk(arena, try espImage(arena, &.{ .{ .name = "x64.efi", .data = other }, .{ .name = "loader/entries/a.conf", .data = "title A\nlinux /x64.efi\n" } }), root);
+    try expectNoPlan(bytes, "", error.Unsupported, "entry \"A\" of /loader/entries: /x64.efi isn't for arm64");
+}
+
+test "loader: a corrupt unified kernel image fails cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const heap = try arena.alloc(u8, 4 << 20);
+    const image = try uki.testImage(arena, &.{ .{ ".cmdline", "root=LABEL=x ro\n" }, .{ ".uname", "6.12.1" }, .{ ".linux", try kernelBytes(arena, 300000) }, .{ ".initrd", try numbered(arena, 200000) } });
+    const bytes = try gptDisk(arena, try espImage(arena, &.{.{ .name = "EFI/Linux/a.efi", .data = image }}), try rootImage(arena, &.{"etc/fstab"}));
+    try testing.expect(loadsCleanly(heap, bytes));
+    // Its headers: 64 bytes, then 24, 240 and 40 for each section.
+    const at = std.mem.indexOf(u8, bytes, image[0..64]).?;
+    const head = bytes[at..][0 .. 0x40 + 24 + 240 + 160];
+    const saved = try arena.dupe(u8, head);
+    var prng: std.Random.DefaultPrng = .init(264);
+    const r = prng.random();
+    var good: u32 = 0;
+    for (0..3000) |_| {
+        for (0..r.intRangeAtMost(usize, 1, 3)) |_| {
+            const where = if (r.boolean()) r.uintLessThan(usize, 0x58) else r.uintLessThan(usize, head.len - 3);
+            if (r.boolean()) head[where] = r.int(u8) else std.mem.writeInt(u32, head[where..][0..4], r.int(u32) >> r.int(u5), .little);
+        }
+        if (loadsCleanly(heap, bytes)) good += 1;
+        @memcpy(head, saved);
+    }
+    try testing.expect(good > 0 and good < 3000);
 }

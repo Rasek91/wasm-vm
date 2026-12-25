@@ -618,8 +618,8 @@ Or boot a distribution's own disk image (a cloud image: GPT or MBR, raw or qcow2
 kernel, initrd and init system. The CLI converts it to chunks (qcow2 v2/v3 with compressed
 clusters and backing files; all-zero clusters aren't stored), and the page's direct loader reads
 the partitions and LVM volumes (ext4, FAT, btrfs or XFS, read-only) through the chunks, finds the
-boot entry in `extlinux.conf`, systemd-boot loader entries or `grub.cfg`, and boots its kernel (`Image`,
-`Image.gz`, `Image.zst` or EFI zboot with gzip or zstd), initrd and command line, plus
+boot entry in `extlinux.conf`, systemd-boot's menu (loader entries and unified kernel images) or
+`grub.cfg`, and boots its kernel (`Image`, `Image.gz`, `Image.zst` or EFI zboot with gzip or zstd), initrd and command line, plus
 `console=ttyAMA0 systemd.default_device_timeout_sec=600` (under emulation udev can take longer
 than systemd's default 45 s to bring up a device, and a system that waits for one, as Fedora does
 for its partitions, would end in emergency mode):
@@ -639,6 +639,16 @@ only regular files in the directory of the image given to `--disk`, or below it,
 one rule for the whole chain. A backing file anywhere else is refused, with its path, unless
 `--allow-backing <file>` names it (repeatable: each such file of a chain has to be named). Names that
 aren't plain files (`json:{...}`, `nbd://...`) and external data files are refused in any case.
+
+There is no UEFI firmware: of what a disk made for UEFI has on its EFI system partition, the loader
+reads the parts that lead to a kernel. GRUB's few lines there (`EFI/<distribution>/grub.cfg`) are
+followed to the configuration on the filesystem they name. systemd-boot's menu is made of the
+entries in `loader/entries` and the unified kernel images in `EFI/Linux` on that partition and the
+extended boot loader partition, if there is one, with `loader.conf`'s default. Of a unified kernel
+image (a `.efi` file with the kernel, the initrd and the command line in it) only the arm64 kernel
+is started, not the program around it, and signatures aren't checked. An entry of that menu without
+`root=` relies on systemd finding the root partition through UEFI, so the loader finds it as below and
+adds it to the command line; the status line says so.
 
 A disk without a boot configuration (an installer that found no UEFI leaves one, or a bare root
 filesystem) boots too: the loader takes the newest arm64 kernel in `/boot` or `/` (`vmlinuz*`,

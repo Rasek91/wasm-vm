@@ -223,6 +223,12 @@ pub const Partition = struct {
     /// MBR: the partition type.
     mbr_type: u8 = 0,
 
+    /// Whether a GPT partition has this type.
+    pub fn isType(p: Partition, guid: *const [36]u8) bool {
+        var text: [36]u8 = undefined;
+        return std.mem.eql(u8, formatGuid(p.type_guid, &text), guid);
+    }
+
     pub fn part(p: Partition, d: *Disk) Part {
         return .{ .disk = d, .start = p.start, .size = p.size };
     }
