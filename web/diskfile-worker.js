@@ -8,9 +8,11 @@
 //                                      it looks there), with { id, progress } (0 to 1) meanwhile
 //
 // A format is an object with the disk's `size` (bytes) and `read(at, len)`: a promise of those bytes (fewer at the
-// disk's end), which may come from anywhere in the file. A raw image is the disk itself.
+// disk's end), or of null if they are all zeros. A raw image is the disk itself. The others (qcow2, VMDK, VDI, VHD,
+// VHDX) are read by diskfile.wasm (src/diskfile/), which this worker loads for them alone.
 import { FILE_CHUNK } from './diskfile.js';
 import { errorCode, opfsDirectory } from './opfs.js';
+import { BOOT_PATIENCE_MS, fetchRetry } from './retry.js';
 
 const MOST = 256 * 2 ** 30; // the biggest disk
 const PIECE = 32 * FILE_CHUNK; // copied at a time
@@ -18,15 +20,17 @@ const PROGRESS_MS = 200;
 
 const raw = (file) => ({ format: 'raw', size: file.size, read: (at, len) => file.slice(at, at + len).arrayBuffer() });
 
-// What a file is that isn't a raw image, by its first bytes: [offset, bytes, name].
 const text = (s) => [...s].map((c) => c.charCodeAt(0));
+// The formats' first bytes, where a file has them: [offset, bytes]. A fixed VHD image has only a footer.
+const VHD = text('conectix');
+const VHD_FOOTER = 512;
 const IMAGES = [
-  [0, [...text('QFI'), 0xfb], 'a qcow2 image'],
-  [0, text('KDMV'), 'a VMDK image'],
-  [0, text('# Disk DescriptorFile'), 'the description of a VMDK image'],
-  [64, [0x7f, 0x10, 0xda, 0xbe], 'a VDI image'],
-  [0, text('vhdxfile'), 'a VHDX image'],
-  [0, text('conectix'), 'a VHD image'],
+  [0, [...text('QFI'), 0xfb]],
+  [0, text('KDMV')],
+  [0, text('# Disk DescriptorFile')],
+  [64, [0x7f, 0x10, 0xda, 0xbe]],
+  [0, text('vhdxfile')],
+  [0, VHD],
 ];
 const PACKED = [
   [0, [0x1f, 0x8b], 'gzip'],
@@ -37,15 +41,79 @@ const PACKED = [
   [0, [...text('7z'), 0xbc, 0xaf, 0x27, 0x1c], '7z'],
 ];
 
+const FORMATS = ['qcow2', 'vmdk', 'vdi', 'vhd', 'vhdx']; // by diskfile.wasm's number
+
+// An image that diskfile.wasm reads. It gets the file's bytes when it asks for them (FileReaderSync), and has no
+// other import. If an image makes it trap, that read fails, and the next one has a new instance: the old one's memory
+// is in no known state.
+class Image {
+  constructor(module, file, name) {
+    this.module = module;
+    this.file = file;
+    this.name = name;
+    this.reader = new FileReaderSync();
+    this.start();
+    this.format = FORMATS[this.wasm.format()];
+    this.size = this.wasm.size();
+  }
+
+  start() {
+    const env = {
+      file_read: (ptr, len, at) => {
+        try {
+          const bytes = this.reader.readAsArrayBuffer(this.file.slice(at, at + len));
+          if (bytes.byteLength !== len) throw new DOMException('the file ended early', 'NotReadableError');
+          new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len).set(new Uint8Array(bytes));
+          return 1;
+        } catch (e) {
+          this.error = e;
+          return 0;
+        }
+      },
+    };
+    this.wasm = new WebAssembly.Instance(this.module, { env }).exports;
+    this.call(() => this.wasm.open(this.file.size));
+  }
+
+  // What `f`, a call into the module, returns, or throws why it failed.
+  call(f) {
+    this.error = null;
+    let status;
+    try {
+      status = f();
+    } catch (e) {
+      if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+      this.wasm = null;
+      throw new Error(`${this.name} is a damaged disk image`);
+    }
+    if (status >= 0) return status;
+    if (this.error) throw this.error;
+    const { memory, message_ptr, message_len } = this.wasm;
+    throw new Error(`${this.name} ${new TextDecoder().decode(new Uint8Array(memory.buffer, message_ptr(), message_len()))}`);
+  }
+
+  async read(at, len) {
+    if (!this.wasm) this.start();
+    if (this.call(() => this.wasm.read(at, len)) === 0) return null;
+    return new Uint8Array(this.wasm.memory.buffer, this.wasm.buffer(), Math.min(len, this.size - at)).slice().buffer;
+  }
+}
+
 async function open(file, name) {
   if (file.size === 0) throw new Error(`${name} is empty`);
-  const head = new Uint8Array(await file.slice(0, 512).arrayBuffer());
-  const is = ([at, bytes]) => bytes.every((b, k) => head[at + k] === b);
-  const image = IMAGES.find(is);
-  if (image) throw new Error(`${name} is ${image[2]}, and this page opens raw disk images only. "qemu-img convert -O raw" makes one of it`);
-  const packed = PACKED.find(is);
+  const bytesAt = async (at) => new Uint8Array(await file.slice(at, at + 512).arrayBuffer());
+  const has = (bytes, [at, want]) => want.every((b, k) => bytes[at + k] === b);
+  const head = await bytesAt(0);
+  const packed = PACKED.find((p) => has(head, p));
   if (packed) throw new Error(`${name} is compressed (${packed[2]}): unpack it first`);
-  const disk = raw(file);
+  let disk;
+  if (IMAGES.some((i) => has(head, i)) || (file.size >= VHD_FOOTER && has(await bytesAt(file.size - VHD_FOOTER), [0, VHD]))) {
+    const wasm = await fetchRetry(new URL('./diskfile.wasm', import.meta.url), { what: 'diskfile.wasm', patience: BOOT_PATIENCE_MS });
+    disk = new Image(await WebAssembly.compile(wasm), file, name);
+    if (disk.size === 0) throw new Error(`the disk in ${name} is empty`);
+  } else {
+    disk = raw(file);
+  }
   if (disk.size > MOST) throw new Error(`the disk in ${name} has ${Math.round(disk.size / 2 ** 30)} GiB, and this page takes at most ${MOST / 2 ** 30}`);
   return disk;
 }
@@ -61,6 +129,7 @@ async function chunk(i) {
   const at = i * FILE_CHUNK;
   if (!(Number.isInteger(i) && i >= 0 && at < disk.size)) throw new Error(`${name} has no chunk ${i}`);
   const bytes = await disk.read(at, FILE_CHUNK);
+  if (!bytes) return new ArrayBuffer(FILE_CHUNK);
   if (bytes.byteLength < Math.min(FILE_CHUNK, disk.size - at)) throw new Error(`${name} ended early`);
   if (bytes.byteLength === FILE_CHUNK) return bytes;
   // (The disk's end isn't a chunk's: zeros after it.)
@@ -91,9 +160,9 @@ async function copy(dir, say) {
     for (let i = 0; i < n; i += PIECE / FILE_CHUNK) {
       const at = i * FILE_CHUNK;
       const want = Math.min(PIECE, disk.size - at);
-      const bytes = new Uint8Array(await disk.read(at, want));
-      if (bytes.length !== want) throw new Error(`${name} ended early`);
-      piece.set(bytes);
+      const got = await disk.read(at, want);
+      if (got && got.byteLength !== want) throw new Error(`${name} ended early`);
+      if (got) piece.set(new Uint8Array(got));
       piece.fill(0, want);
       // (Chunks that follow each other are written at once.)
       let from = 0;
@@ -101,7 +170,7 @@ async function copy(dir, say) {
       const flush = () => {
         if (end > from) write(data, piece.subarray(from, end), used * FILE_CHUNK - (end - from));
       };
-      for (let k = 0; k < Math.ceil(want / FILE_CHUNK); k++) {
+      for (let k = 0; got && k < Math.ceil(want / FILE_CHUNK); k++) {
         const c = k * FILE_CHUNK;
         if (zeros(piece.subarray(c, c + FILE_CHUNK))) continue;
         if (end !== c) {

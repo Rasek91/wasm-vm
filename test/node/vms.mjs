@@ -1236,15 +1236,14 @@ const all = async (d, n = d.size) => {
   assert.deepEqual(under('wasm-vm/files/'), []);
 }
 
-// What isn't a raw disk image says what it is.
+// What isn't a disk image says what it is. (The formats that diskfile.wasm reads: diskfile.mjs.)
 {
   const head = (at, ...bytes) => {
     const b = new Uint8Array(1024);
     b.set(bytes.flatMap((x) => (typeof x === 'string' ? [...x].map((c) => c.charCodeAt(0)) : [x])), at);
     return b;
   };
-  for (const [name, bytes, why] of [['q', head(0, 'QFI', 0xfb), /q is a qcow2 image, and this page opens raw disk images only/], ['v', head(64, 0x7f, 0x10, 0xda, 0xbe), /VDI/], ['k', head(0, 'KDMV'), /VMDK/],
-    ['x', head(0, 0xfd, '7zXZ', 0), /x is compressed \(xz\): unpack it first/], ['z', head(0, 0x1f, 0x8b), /gzip/], ['e', new Uint8Array(0), /e is empty/]]) {
+  for (const [name, bytes, why] of [['x', head(0, 0xfd, '7zXZ', 0), /x is compressed \(xz\): unpack it first/], ['z', head(0, 0x1f, 0x8b), /gzip/], ['e', new Uint8Array(0), /e is empty/]]) {
     const reader = new DiskFile(Object.assign(new Blob([bytes]), { name }));
     await assert.rejects(reader.opened, why);
     reader.close();

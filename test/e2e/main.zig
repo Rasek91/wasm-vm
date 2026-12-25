@@ -43,7 +43,8 @@
 //!   file      a raw disk image of this machine (made from the image: a FAT partition with its
 //!             kernel and initrd, and its disk), dropped on the start page, which makes a VM that
 //!             reads the file: a file written there is there after a reload, and the image is as it
-//!             was; one byte more in it, and the page refuses it. Picked with the file input, it is
+//!             was; one byte more in it, and the page refuses it. The same disk as a qcow2 image
+//!             boots too. Picked with the file input, it is
 //!             copied into the browser, and deleting the VM removes the copy
 //!   disks     the start page adds a blank disk of 1 GiB to a VM that is off: in the guest it's
 //!             /dev/vdb, with a serial number of its own, and a filesystem and a file on it are there
@@ -1662,22 +1663,7 @@ fn diskFile(p: *Page, arena: std.mem.Allocator) !void {
     };
     const before = try hashFile(io, arena, raw);
 
-    // Dropped: the page gets a handle of the file, as Chrome gives it for a drop by hand.
-    try p.navigate(arena, start_page);
-    _ = try p.soon(arena, "window.vmLanding.ready.then(() => 'ready')", 60) orelse return error.Timeout;
-    try dropFile(p, arena, raw);
-    const shown = "((text) => (/disk\\.raw \\(a disk file\\)/.test(text) ? text : ''))(document.getElementById('summary').innerText)";
-    const summary = try p.soon(arena, shown, 30) orelse {
-        run.log("FAIL: the start page didn't take the file: {s}", .{try p.evaluate(arena, "document.getElementById('ask').innerText")});
-        return error.CheckFailed;
-    };
-    run.log("ok: the start page has the file: {s}", .{try oneLine(arena, summary)});
-    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena,
-        \\(() => {{ const f = document.getElementById('setup').elements; if (f['file-mode'].value !== 'use') throw new Error('not in place');
-        \\  f.smp.value = '{d}'; f.mem.value = '{s}'; document.getElementById('start').click(); return ''; }})()
-    , .{ run.options.smp, if (std.mem.eql(u8, run.options.mem, "64")) "64" else "" }));
-    try readAgain(p, arena, raw);
-    try p.prompt();
+    try startFile(p, arena, start_page, raw);
     const token = try randomName(run, arena, "file-");
     _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-file && sync && cat /root/e2e-file; grep ' / ' /proc/mounts", .{token}), .expect = &.{ token, "/dev/vda2 / ext4 rw" } });
     try overlayInOpfs(p, arena);
@@ -1711,13 +1697,19 @@ fn diskFile(p: *Page, arena: std.mem.Allocator) !void {
     }
     run.log("ok: refused: {s}", .{p.stop_reason.items});
 
+    // The same disk as a qcow2 image, whose reader is diskfile.wasm.
+    const qcow2 = try arena.dupe(u8, run.path(&buffer, "disk.qcow2"));
+    try writeQcow2(run, arena, raw, qcow2);
+    try startFile(p, arena, start_page, qcow2);
+    _ = try p.check(arena, .{ .command = "ls /root/e2e-file; grep ' / ' /proc/mounts; echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/vda of=/dev/null bs=1M skip=100 count=100 && echo read-$((40 + 2)); dmesg | grep -i 'i/o'", .expect = &.{ "/dev/vda2 / ext4 rw", "No such file", "read-42" }, .reject = &.{"I/O error"}, .timeout_s = 120 });
+
     // Copied, without a machine that runs.
     try p.navigate(arena, start_page);
     _ = try p.soon(arena, "window.vmLanding.ready.then(() => 'ready')", 60) orelse return error.Timeout;
     const input = try p.cdp.call(arena, p.session, "Runtime.evaluate", .{ .expression = "document.getElementById('disk-file')" });
     const object = getString(input.object.get("result") orelse return error.BadAnswer, "objectId") orelse return error.BadAnswer;
     _ = try p.cdp.call(arena, p.session, "DOM.setFileInputFiles", .{ .files = [_][]const u8{raw}, .objectId = object });
-    _ = try p.soon(arena, shown, 30) orelse return error.Timeout;
+    _ = try p.soon(arena, inForm, 30) orelse return error.Timeout;
     _ = try p.evaluate(arena, "document.getElementById('setup').elements['vm-name'].value = 'Copied', document.getElementById('create').click(), ''");
     const copies =
         \\(async () => { const out = []; const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm');
@@ -1735,6 +1727,67 @@ fn diskFile(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.soon(arena, copies ++ "return !document.getElementById('ask').open && !card && out.length === 0 ? 'gone' : ''; })()", 30) orelse return error.Timeout;
     run.log("ok: deleted, the copy too: {s}", .{try oneLine(arena, asked)});
     try Io.Dir.cwd().deleteFile(io, raw);
+    try Io.Dir.cwd().deleteFile(io, qcow2);
+}
+
+/// The start page's summary once its form has a disk file (disk.raw, disk.qcow2).
+const inForm = "((text) => (/disk\\.\\w+ \\(a disk file\\)/.test(text) ? text : ''))(document.getElementById('summary').innerText)";
+
+/// The file dropped on the start page (the page gets a handle of it, as Chrome gives it for a drop by
+/// hand), used in place by a new machine, which boots to its prompt.
+fn startFile(p: *Page, arena: std.mem.Allocator, start_page: []const u8, path: []const u8) !void {
+    const run = p.run;
+    try p.navigate(arena, start_page);
+    _ = try p.soon(arena, "window.vmLanding.ready.then(() => 'ready')", 60) orelse return error.Timeout;
+    try dropFile(p, arena, path);
+    const summary = try p.soon(arena, inForm, 30) orelse {
+        run.log("FAIL: the start page didn't take the file: {s}", .{try p.evaluate(arena, "document.getElementById('ask').innerText")});
+        return error.CheckFailed;
+    };
+    run.log("ok: the start page has the file: {s}", .{try oneLine(arena, summary)});
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(() => {{ const f = document.getElementById('setup').elements; if (f['file-mode'].value !== 'use') throw new Error('not in place');
+        \\  f.smp.value = '{d}'; f.mem.value = '{s}'; document.getElementById('start').click(); return ''; }})()
+    , .{ run.options.smp, if (std.mem.eql(u8, run.options.mem, "64")) "64" else "" }));
+    try readAgain(p, arena, path);
+    try p.prompt();
+}
+
+/// Writes the raw image `raw` as a qcow2 one (version 3, clusters of 64 KiB, those that are all zeros
+/// left out): the header, the L1 table and the L2 tables, then the data.
+fn writeQcow2(run: *Run, arena: std.mem.Allocator, raw: []const u8, path: []const u8) !void {
+    const io = run.io;
+    const from = try Io.Dir.cwd().openFile(io, raw, .{});
+    defer from.close(io);
+    const to = try Io.Dir.cwd().createFile(io, path, .{});
+    defer to.close(io);
+    const cluster_size = 64 << 10;
+    const size = (try from.stat(io)).size & ~@as(u64, 511);
+    const clusters: usize = @intCast(std.math.divCeil(u64, size, cluster_size) catch unreachable);
+    const tables = std.math.divCeil(usize, clusters, cluster_size / 8) catch unreachable;
+    // The header's and the L1 table's cluster, then the L2 tables.
+    const head = try arena.alloc(u8, (2 + tables) * cluster_size);
+    @memset(head, 0);
+    @memcpy(head[0..4], "QFI\xfb");
+    std.mem.writeInt(u32, head[4..8], 3, .big);
+    std.mem.writeInt(u32, head[20..24], 16, .big);
+    std.mem.writeInt(u64, head[24..32], size, .big);
+    std.mem.writeInt(u32, head[36..40], @intCast(tables), .big);
+    std.mem.writeInt(u64, head[40..48], cluster_size, .big);
+    std.mem.writeInt(u32, head[100..104], 104, .big);
+    for (0..tables) |k| std.mem.writeInt(u64, head[cluster_size + 8 * k ..][0..8], (2 + k) * cluster_size, .big);
+    const cluster = try arena.alloc(u8, cluster_size);
+    var end: u64 = head.len;
+    for (0..clusters) |k| {
+        const n = try from.readPositionalAll(io, cluster, k * cluster_size);
+        @memset(cluster[n..], 0);
+        if (std.mem.allEqual(u8, cluster, 0)) continue;
+        try to.writePositionalAll(io, cluster, end);
+        std.mem.writeInt(u64, head[2 * cluster_size + 8 * k ..][0..8], end, .big);
+        end += cluster_size;
+    }
+    try to.writePositionalAll(io, head, 0);
+    run.log("the same as a qcow2 image of {d} MiB: {s}", .{ end >> 20, path });
 }
 
 /// Drops the file on the page.
