@@ -225,34 +225,36 @@ pub const Config = extern struct {
             .n_slots = m.n_slots,
             .slots = @splat(.{}),
         };
-        // Slots are taken in this order (Machine.attachDisk ...).
-        var i: usize = 0;
-        for (m.blks[0..m.n_disks]) |*b| {
-            c.slots[i] = .{ .kind = .blk, .size = b.sectors };
-            i += 1;
-        }
-        if (m.has_net) {
-            c.slots[i] = .{ .kind = .net };
-            i += 1;
-        }
-        if (m.has_p9) {
-            c.slots[i] = .{ .kind = .p9 };
-            i += 1;
-        }
-        if (m.has_gpu) {
-            c.slots[i] = .{ .kind = .gpu, .size = m.gpu.units };
-            i += 1;
-        }
-        for (m.inputs[0..m.n_inputs]) |*d| {
-            c.slots[i] = .{ .kind = switch (d.kind) {
-                .keyboard => .keyboard,
-                .tablet => .tablet,
-                .mouse => .mouse,
-            } };
-            i += 1;
-        }
-        if (m.has_console) c.slots[i] = .{ .kind = .console };
+        for (m.blks[0..m.n_disks]) |*b| c.slots[slotOf(&b.transport)] = .{ .kind = .blk, .size = b.sectors };
+        if (m.has_net) c.slots[slotOf(&m.net.transport)] = .{ .kind = .net };
+        if (m.has_p9) c.slots[slotOf(&m.p9.transport)] = .{ .kind = .p9 };
+        if (m.has_gpu) c.slots[slotOf(&m.gpu.transport)] = .{ .kind = .gpu, .size = m.gpu.units };
+        for (m.inputs[0..m.n_inputs]) |*d| c.slots[slotOf(&d.transport)] = .{ .kind = switch (d.kind) {
+            .keyboard => .keyboard,
+            .tablet => .tablet,
+            .mouse => .mouse,
+        } };
+        if (m.has_console) c.slots[slotOf(&m.console.transport)] = .{ .kind = .console };
         return c;
+    }
+
+    /// The virtio-mmio slot a device took when it was attached: its interrupt says which.
+    fn slotOf(t: *const mmio.Transport) usize {
+        return t.irq - machine.virtio_irq;
+    }
+
+    /// Whether the machine has a keyboard for its power button (its last device, and its only input
+    /// device: it has no display) that `saved` doesn't: machines without a display had none before
+    /// #259. The guest of such a snapshot doesn't know of it (its device tree has the slots of its
+    /// boot), so it stays as it is after a reset: `load` leaves it so.
+    fn newPowerButton(c: *const Config, saved: *const Config) bool {
+        if (c.n_slots == 0 or saved.n_slots != c.n_slots - 1) return false;
+        for (c.slots[0..c.n_slots], 0..) |s, i| {
+            const last = i == c.n_slots - 1;
+            if (last != (s.kind == .keyboard)) return false;
+            if (!last and !std.meta.eql(s, saved.slots[i])) return false;
+        }
+        return true;
     }
 
     /// Whether a snapshot of `saved` loads into a machine of `c`; if not, `why` says why.
@@ -265,7 +267,7 @@ pub const Config = extern struct {
             why.print("the snapshot has {d} MiB of RAM, this machine {d} MiB", .{ saved.ram_bytes >> 20, c.ram_bytes >> 20 }) catch {};
         } else if (!std.mem.eql(u8, &saved.image, &c.image)) {
             why.print("the snapshot is of another image", .{}) catch {};
-        } else if (saved.n_slots != c.n_slots or !std.mem.eql(u8, std.mem.asBytes(&saved.slots), std.mem.asBytes(&c.slots))) {
+        } else if (!c.newPowerButton(saved) and (saved.n_slots != c.n_slots or !std.mem.eql(u8, std.mem.asBytes(&saved.slots), std.mem.asBytes(&c.slots)))) {
             why.print("the snapshot's devices are {f}, this machine's {f}", .{ saved.devices(), c.devices() }) catch {};
         } else return true;
         return false;
@@ -628,7 +630,8 @@ pub const LoadError = Error || error{
 /// caller loads the data and drops the translations (`Vm.restored` in main.zig).
 pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) LoadError![]const Extent {
     const header = try readHeader(bytes, why);
-    if (!Config.of(m, image).check(&header.config, why)) return error.Mismatch;
+    const config = Config.of(m, image);
+    if (!config.check(&header.config, why)) return error.Mismatch;
     if (bytes.len < header_len or bytes.len - header_len < header.sections_len) return error.Corrupt;
     const sections = bytes[header_len..][0..header.sections_len];
     if (crc(sections) != header.sections_crc) return error.Corrupt;
@@ -681,7 +684,7 @@ pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []
         try m.gpu.load(&sec);
         try sec.done();
     }
-    for (m.inputs[0..m.n_inputs]) |*d| {
+    if (config.newPowerButton(&header.config)) m.inputs[0].reset() else for (m.inputs[0..m.n_inputs]) |*d| {
         sec = try r.section("inpt");
         try d.load(&sec);
         try sec.done();
@@ -1069,6 +1072,14 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
         try std.testing.expectError(case.err, load(&c.t.machine, c.parts(&c_states), case.image, bytes, buf, &why));
         try std.testing.expect(std.mem.startsWith(u8, why.buffered(), case.why));
     }
+    // Another device is one too many; only the power button's keyboard may be new (below).
+    const extra = try Rig.create(gpa, 2, true);
+    defer extra.destroy(gpa);
+    try std.testing.expect(extra.t.machine.attachConsole());
+    var extra_buf: [256]u8 = undefined;
+    var extra_why: std.Io.Writer = .fixed(&extra_buf);
+    var extra_states: [smp.max_cpus]*State = undefined;
+    try std.testing.expectError(error.Mismatch, load(&extra.t.machine, extra.parts(&extra_states), test_image, snap, buf, &extra_why));
     // A machine with other RAM.
     const t = try machine.TestMachine.create(gpa, 2 << 20);
     defer t.destroy(gpa);
@@ -1433,6 +1444,55 @@ test "a header with an unknown device, and lists longer than their section" {
         var why: std.Io.Writer = .fixed(&why_buf);
         try std.testing.expectError(error.Corrupt, load(&a.t.machine, a.parts(&states), test_image, bytes, buf, &why));
     }
+}
+
+test "a machine with a power button resumes a snapshot from before it had one" {
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    // As worker.js sets a machine without a display up: a disk, the terminals, then the keyboard.
+    const create = struct {
+        fn f(a: std.mem.Allocator, button: bool) !*machine.TestMachine {
+            const t = try machine.TestMachine.create(a, 1 << 20);
+            errdefer t.destroy(a);
+            try std.testing.expect(t.machine.attachDisk(2048, false) != null);
+            try std.testing.expect(t.machine.attachConsole());
+            if (button) try std.testing.expectEqual(0, t.machine.attachInput(.keyboard));
+            return t;
+        }
+    }.f;
+    const before = try create(gpa, false);
+    defer before.destroy(gpa);
+    before.machine.console.transport.regs.status = 7;
+    var states = [_]*State{&before.state};
+    const old = try gpa.dupe(u8, buf[0..(try save(&before.machine, .{ .cpus = &states }, 1, test_image, 0, buf)).len]);
+    defer gpa.free(old);
+
+    const now = try create(gpa, true);
+    defer now.destroy(gpa);
+    const button = &now.machine.inputs[0];
+    try std.testing.expectEqual(machine.virtio_irq + 2, button.transport.irq);
+    button.transport.regs.status = mmio.status_driver_ok;
+    var why_buf: [256]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+    var now_states = [_]*State{&now.state};
+    _ = try load(&now.machine, .{ .cpus = &now_states }, test_image, old, buf, &why);
+    try std.testing.expectEqual(7, now.machine.console.transport.regs.status);
+    // No driver there: a press doesn't arrive, and the page asks the guest another way.
+    const press = [_]input.Event{ .{ .type = input.ev_key, .code = input.key_power, .value = 1 }, .{ .type = input.ev_syn, .code = input.syn_report, .value = 0 } };
+    try std.testing.expect(!button.send(&press));
+
+    // Its own snapshots hold the button; a machine without one doesn't load them.
+    button.transport.regs.status = mmio.status_driver_ok;
+    const new = try gpa.dupe(u8, buf[0..(try save(&now.machine, .{ .cpus = &now_states }, 1, test_image, 0, buf)).len]);
+    defer gpa.free(new);
+    const again = try create(gpa, true);
+    defer again.destroy(gpa);
+    var again_states = [_]*State{&again.state};
+    _ = try load(&again.machine, .{ .cpus = &again_states }, test_image, new, buf, &why);
+    try std.testing.expect(again.machine.inputs[0].send(&press));
+    try std.testing.expectError(error.Mismatch, load(&before.machine, .{ .cpus = &states }, test_image, new, buf, &why));
+    try std.testing.expectEqualStrings("the snapshot's devices are blk(2048 sectors) console keyboard, this machine's blk(2048 sectors) console", why.buffered());
 }
 
 test "save fails cleanly when the buffer is too small" {

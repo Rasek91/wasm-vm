@@ -352,6 +352,7 @@ cat > "$R/etc/inittab" <<'EOT'
 ::wait:/sbin/openrc default
 ttyAMA0::respawn:/sbin/getty -L -n -l /usr/local/sbin/autologin 0 ttyAMA0 xterm-256color
 tty1::respawn:/sbin/getty -n -l /usr/local/sbin/autologin 38400 tty1 linux
+::once:/sbin/acpid -f
 hvc0::respawn:/usr/local/sbin/hvc-getty hvc0
 hvc1::respawn:/usr/local/sbin/hvc-getty hvc1
 ::ctrlaltdel:/sbin/reboot
@@ -359,6 +360,11 @@ hvc1::respawn:/usr/local/sbin/hvc-getty hvc1
 EOT
 mkdir -p "$R/usr/local/sbin"
 printf '#!/bin/sh\nexec /bin/login -f root\n' > "$R/usr/local/sbin/autologin"
+# acpid (busybox's) listens to the machine's power button, which the page's Power off presses (a
+# virtio-input keyboard's KEY_POWER): it runs /etc/acpi/PWRF/00000080 (busybox-openrc's: poweroff).
+# From inittab, not its OpenRC service, which would cost the boot more; wasmvm-boot has loaded the
+# drivers by then.
+[ -x "$R/etc/acpi/PWRF/00000080" ] || { echo "no /etc/acpi/PWRF/00000080 for the power button" >&2; exit 1; }
 # The page's extra terminals ("+ Terminal": virtio-console's ports, hvc0 and hvc1): a getty on each
 # that logs root in at the first Enter (-w; the page types one when it opens the terminal), so
 # nothing runs for a terminal nobody opened. A machine without them (check mode, other hosts) gets

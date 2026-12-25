@@ -2104,9 +2104,13 @@ async function main() {
     uartPending.clear();
     then({ ...result, output });
   };
+  let powerPressed = null; // pressPowerButton's, below
   const onmessage = ({ data }) => {
     if (finishing && data.type !== 'uart') return;
     switch (data.type) {
+      case 'power-button':
+        powerPressed?.(data.taken);
+        break;
       case 'uart':
         uart(data.bytes, data.at, data.insns);
         break;
@@ -2304,6 +2308,7 @@ async function main() {
           const e = data.exception;
           where += ` (PSTATE ${e.pstate} ELR ${e.elr} ESR ${e.esr} FAR ${e.far})`;
         }
+        heldUntil = 0; // (said now, not held back by the power button's countdown)
         if (data.reason === 'divergence') {
           status(`divergence: ${data.report} · ${summary(data, cpus)}`, true);
         } else {
@@ -2464,11 +2469,15 @@ async function main() {
       finish({ error: e.message });
     });
   };
-  // The power controls (console.html's header). Power off and Reboot ask the guest, as a power
-  // button would: the page runs its `poweroff` or `reboot` in a shell of its own on a terminal port
+  // The power controls (console.html's header). Power off and Reboot ask the guest, which then shuts
+  // down and powers off (Power on starts it again) or restarts in this tab. Power off presses the
+  // machine's power button (worker.js pressPower: KEY_POWER), which systemd-logind, elogind and acpid
+  // listen to without anything set up in the guest, and gives it BUTTON_WAIT_S. A guest that doesn't
+  // power off by then, or has no driver for the button, is asked with a command, as Reboot does (no
+  // button says that): the page runs `poweroff` or `reboot` in a shell of its own on a terminal port
   // nobody opened (the demos' getty logs root in there, hvc-getty), else on the console if it shows
-  // a shell prompt; the guest then shuts down and powers off (Power on starts it again) or restarts
-  // in this tab. A guest that doesn't within 90 s is said so (Force off and Reset still work).
+  // a shell prompt. With no shell either, or if that didn't do it within 90 s, the page says so and
+  // offers Force off or Reset.
   // Reset and Force off are the machine's own: vCPU 0 stops at once (worker.js `halt`) as at a
   // PSCI SYSTEM_RESET or SYSTEM_OFF, the disks' writes made durable, and the machine starts again,
   // or is off. Check mode's run ends at any of them (so it replays).
@@ -2515,37 +2524,64 @@ async function main() {
     }
     return null;
   };
+  const BUTTON_WAIT_S = 30;
+  // Presses the power button; false if no driver in the guest took it (or the worker, busy or
+  // replaying a log, didn't answer).
+  const pressPowerButton = () => Promise.race([wait(5000).then(() => false), new Promise((resolve) => {
+    powerPressed = resolve;
+    workers[0].postMessage({ type: 'power-button' });
+  })]);
   const askGuest = async (command) => {
     if (workers.length === 0 || powerState !== 'on') return;
+    const off = command === 'poweroff';
     // (Paused, the storage full: the guest can't shut down.)
     if (full.open) {
-      halt(command === 'poweroff' ? 'poweroff' : 'reset');
+      halt(off ? 'poweroff' : 'reset');
       return;
     }
-    const name = command === 'poweroff' ? 'Power off' : 'Reboot';
-    const pending = command === 'poweroff' ? 'stopping' : 'rebooting';
+    const name = off ? 'Power off' : 'Reboot';
+    const pending = off ? 'stopping' : 'rebooting';
     setPower(pending);
-    logEvent('power', 'info', `${name}: asking the guest to ${command === 'poweroff' ? 'shut down and power off' : 'restart'}`);
+    logEvent('power', 'info', `${name}: asking the guest to ${off ? 'shut down and power off' : 'restart'}`);
     const boot = boots;
-    const where = await guestCommand(command);
-    if (boots !== boot || powerState !== pending) return;
-    if (!where) {
+    const done = () => boots !== boot || powerState !== pending;
+    // The guest didn't do it: says why, and offers the way that doesn't ask it.
+    const giveUp = (text) => {
       setPower('on');
-      const why = `${name}: the page has no shell in the guest to run ${command} in (no free terminal, and the console shows no prompt): ` +
-        `run ${command} in the guest, or use ${command === 'poweroff' ? 'Force off' : 'Reset'}`;
+      const why = `${name}: ${text}`;
       logEvent('power', 'warn', why);
       status(why, true, 10_000);
-      toast('warn', name, why);
+      toast('warn', name, text, [off ? ['Force off', () => halt('poweroff')] : ['Reset', () => halt('reset')]], 30_000);
+    };
+    let pressed = false;
+    if (off) {
+      pressed = await pressPowerButton();
+      if (done()) return;
+      if (pressed) logEvent('power', 'info', `${name}: pressed the machine's power button`);
+      const until = performance.now() + BUTTON_WAIT_S * 1000;
+      for (let left; pressed && (left = Math.ceil((until - performance.now()) / 1000)) > 0;) {
+        status(`${name}: pressed the power button, waiting for the guest to shut down (${left} s)`, false, 1500);
+        await wait(Math.min(1000, until - performance.now()));
+        if (done()) return;
+      }
+      logEvent('power', 'info', `${name}: ${pressed ? `the guest is still on after ${BUTTON_WAIT_S} s` : 'no driver in the guest took the power button'}: ` +
+        'trying a shell');
+    }
+    status(`${name}: looking for a shell in the guest to run ${command} in`, false, 20_000);
+    const where = await guestCommand(command);
+    if (done()) return;
+    if (!where) {
+      const noShell = `the page has no shell in the guest to run ${command} in (no free terminal, and the console shows no prompt)`;
+      if (pressed) logEvent('power', 'info', `${name}: ${noShell}`);
+      giveUp(pressed ? `the guest is still on ${BUTTON_WAIT_S} s after its power button was pressed. It may be shutting down slowly, or nothing in it listens to the button ` +
+        `(systemd and acpid do): then run ${command} in the guest, or use Force off` :
+        `${off ? 'the guest has no driver for the power button (yet), and ' : ''}${noShell}: run ${command} in the guest, or use ${off ? 'Force off' : 'Reset'}`);
       return;
     }
     logEvent('power', 'info', `${name}: ${command} runs in the guest, on ${where}`);
     status(`${name}: ${command} runs in the guest (on ${where})`, false, 5000);
     setTimeout(() => {
-      if (boots !== boot || powerState !== pending) return;
-      setPower('on');
-      const why = `${name}: the guest didn't ${command === 'poweroff' ? 'power off' : 'restart'} within 90 s: ${command === 'poweroff' ? 'Force off' : 'Reset'} does it at once`;
-      logEvent('power', 'warn', why);
-      toast('warn', name, why);
+      if (!done()) giveUp(`the guest didn't ${off ? 'power off' : 'restart'} within 90 s: ${off ? 'Force off' : 'Reset'} does it at once`);
     }, 90_000);
   };
   const pause = (on) => {

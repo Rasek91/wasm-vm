@@ -26,6 +26,9 @@
 //!   reboot    a file written and synced, `reboot`: the machine starts again in the same tab
 //!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
 //!             again; `poweroff`, then the "Power on" button: the same
+//!   power     the "Power off" button while a command runs in the shell: the machine's power button
+//!             alone shuts the guest down (no command from the page), and after "Power on" a file
+//!             written just before, not synced, is there
 //!   snapshot  a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
 //!             after it; `?resume=1`: the variable is back, the later file is gone, the guest's clock
 //!             catches up with the time the snapshot sat (`date` is the host's again); the same
@@ -112,7 +115,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,power,snapshot,pause,vms,file,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -121,7 +124,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, power, snapshot, pause, vms, file, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -476,6 +479,7 @@ fn e2e(run: *Run) !void {
                 .overlay => overlay(&page, arena),
                 .full => storageFull(&page, arena),
                 .reboot => reboot(&page, arena),
+                .power => power(&page, arena),
                 .snapshot => snapshot(&page, arena),
                 .pause => pauseSuspend(&page, arena),
                 .vms => vms(&page, arena),
@@ -1238,15 +1242,37 @@ fn reboot(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.check(arena, .{ .command = "cat /root/e2e-reboot", .expect = &.{token} });
 }
 
-/// Types `command` (`reboot`, or `poweroff`, after which the "Power on" button is clicked), then
-/// waits for the machine's start number `boots` (window.vmBoots) at its shell prompt, in the same
-/// page.
+/// The page's Power off with the shell busy: the machine's power button, which the image's acpid
+/// listens to, shuts the guest down cleanly, without the page's fallback (its `poweroff` in a shell).
+fn power(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .plain);
+    const token = try randomName(run, arena, "power-");
+    // (acpid starts with the shell: the button's driver is there, its reader maybe not yet.)
+    _ = try p.check(arena, .{ .command = "until pidof acpid; do sleep 1; done; sleep 1; echo listening-$((40 + 2))", .expect = &.{"listening-42"} });
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-power", .{token}) });
+    const boots = try std.fmt.parseInt(u32, try p.evaluate(arena, "String(window.vmBoots)"), 10);
+    const t0 = run.seconds();
+    try startAgain(p, arena, "sleep 1000", boots + 1);
+    const log = try p.evaluate(arena, "JSON.stringify(window.vmLog().filter((e) => e.source === 'power').map((e) => e.text))");
+    if (std.mem.find(u8, log, "pressed the machine's power button") == null or std.mem.find(u8, log, "poweroff runs in the guest") != null) {
+        run.log("FAIL: the power button alone didn't power the guest off: {s}", .{log});
+        return error.CheckFailed;
+    }
+    run.log("ok: the power button shut the guest down, and it is back {d:.1} s after the press: {s}", .{ run.seconds() - t0, log });
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-power", .expect = &.{token} });
+}
+
+/// Types `command` (`reboot`, `poweroff`, or one that keeps the shell busy, after which the "Power
+/// off" button is clicked) and clicks "Power on" once the machine is off, then waits for the
+/// machine's start number `boots` (window.vmBoots) at its shell prompt, in the same page.
 fn startAgain(p: *Page, arena: std.mem.Allocator, command: []const u8, boots: u32) !void {
     const run = p.run;
     const origin = p.origin;
     _ = try p.evaluate(arena, "document.querySelector('.xterm-helper-textarea')?.focus(), ''");
     try p.cdp.typeText(arena, p.session, try std.fmt.allocPrint(arena, "{s}\n", .{command}));
-    if (std.mem.eql(u8, command, "poweroff")) {
+    if (!std.mem.eql(u8, command, "reboot")) {
+        if (!std.mem.eql(u8, command, "poweroff")) _ = try p.evaluate(arena, "document.getElementById('power-off').click(), ''");
         // Not polled meanwhile: the page's vmResult says the guest stopped, which `poll` takes
         // for the end of the run.
         const deadline = run.seconds() + 120;

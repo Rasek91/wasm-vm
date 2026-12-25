@@ -8,7 +8,9 @@
 //! events to evdev codes); they wait in the device's ring until the driver has buffers posted, and
 //! a notification of the event queue (new buffers) delivers more. A batch that doesn't fit the
 //! ring, or comes before the driver is ready, is dropped whole. The status queue (LEDs) is
-//! consumed and ignored. Both with the bus's device lock held. Check mode's reference device gets
+//! consumed and ignored. The keyboard has a power key (KEY_POWER), the machine's power button: the
+//! page's Power off presses it, no key of the display does (web/keymap.js has none), so a machine
+//! without a display has a keyboard too. Both with the bus's device lock held. Check mode's reference device gets
 //! the same batches at the same points, so it delivers the same events.
 
 const std = @import("std");
@@ -271,7 +273,7 @@ pub const Input = struct {
             .keyboard => switch (ev) {
                 ev_key => {
                     var c: u16 = 1;
-                    while (c < 128) : (c += 1) if (c != key_power) set(out, &size, c);
+                    while (c < 128) : (c += 1) set(out, &size, c);
                     c = key_f13;
                     while (c <= key_f24) : (c += 1) set(out, &size, c);
                 },
@@ -366,11 +368,13 @@ test "Input: configuration space" {
     try std.testing.expectEqualStrings("wasm-vm keyboard", rd(kbd, Select.id_name, 0).data);
     try std.testing.expectEqualStrings("wasm-vm tablet", rd(&devs[1], Select.id_name, 0).data);
     try std.testing.expectEqualSlices(u8, &.{ bus_virtual, 0, 0, 0, 1, 0, 1, 0 }, rd(kbd, Select.id_devids, 0).data);
-    // Keys (KEY_A, KEY_LEFTSHIFT, KEY_F24, not KEY_POWER), autorepeat, no other event types.
+    // Keys (KEY_A, KEY_LEFTSHIFT, KEY_F24), the power button, autorepeat, no other event types. (udev
+    // takes a device with keys below 0x100 for a "power-switch", and systemd-logind then listens to
+    // it if it has KEY_POWER; it is a keyboard to udev if it has all of 1 to 31.)
     const keys = rd(kbd, Select.ev_bits, ev_key).data;
     try std.testing.expectEqual(key_f24 / 8 + 1, keys.len);
-    for ([_]u16{ 1, 30, 42, 127, key_f13, key_f24 }) |c| try std.testing.expect(has(keys, c));
-    for ([_]u16{ 0, key_power, 128, btn_left }) |c| try std.testing.expect(!has(keys, c));
+    for ([_]u16{ 1, 30, 42, key_power, 127, key_f13, key_f24 }) |c| try std.testing.expect(has(keys, c));
+    for ([_]u16{ 0, 128, btn_left }) |c| try std.testing.expect(!has(keys, c));
     try std.testing.expectEqual(1, rd(kbd, Select.ev_bits, ev_rep).size);
     try std.testing.expectEqual(0, rd(kbd, Select.ev_bits, ev_rel).size);
     try std.testing.expectEqual(0, rd(kbd, Select.ev_bits, ev_abs).size);

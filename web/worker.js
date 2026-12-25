@@ -142,6 +142,9 @@ let inputs = null;
 // as if the guest had asked the PSCI for that ('reset' or 'poweroff'), so the page starts the
 // machine again or waits for Power on, the disks' writes made durable first.
 let halting = null;
+// The input device with the power button (the keyboard's index): the display's keyboard, or a
+// machine without a display has one for it alone. Null: a bare program's machine.
+let powerKeyboard = null;
 
 onmessage = ({ data }) => {
   switch (data.type) {
@@ -185,7 +188,7 @@ onmessage = ({ data }) => {
       feedConsoles();
       return;
   }
-  if (data.type === 'input' || data.type?.startsWith('net-') || data.type?.startsWith('display-')) {
+  if (data.type === 'input' || data.type === 'power-button' || data.type?.startsWith('net-') || data.type?.startsWith('display-')) {
     if (inputs) inputs.add(data);
     else deliver(data);
     return;
@@ -194,9 +197,12 @@ onmessage = ({ data }) => {
 };
 
 // Hands an input from outside to the guest: terminal input to the PL011, the Wisp server's
-// messages to the network, the display's input events to the input devices.
+// messages to the network, the display's input events to the input devices, the page's Power off to
+// the power button.
 function deliver(data) {
-  if (data.type.startsWith('net-')) {
+  if (data.type === 'power-button') {
+    pressPower();
+  } else if (data.type.startsWith('net-')) {
     net?.handle(data);
   } else if (data.type.startsWith('display-')) {
     display?.handle(data);
@@ -204,6 +210,16 @@ function deliver(data) {
     input = joinBytes(input, data.bytes);
     feed();
   }
+}
+
+// The machine's power button: the keyboard's KEY_POWER, pressed and let go. Tells the page whether
+// a driver took it: with none (the guest is still booting, has no virtio-input, or resumed a
+// snapshot of a machine without the button) the page needn't wait for the guest to react.
+const EV_KEY = 1;
+const KEY_POWER = 116;
+function pressPower() {
+  const press = (down) => powerKeyboard !== null && machine.vm.inputSend(powerKeyboard, [[EV_KEY, KEY_POWER, down], [0, 0, 0]]);
+  postMessage({ type: 'power-button', taken: press(1) && press(0) });
 }
 
 function joinBytes(a, b) {
@@ -475,6 +491,10 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       vm.attachConsole();
       consoles = Array.from({ length: CONSOLE_PORTS }, () => new Uint8Array(0));
     }
+    // The power button after everything, so a snapshot from before there was one still fits
+    // (vm/snapshot.zig `newPowerButton`).
+    if (display) powerKeyboard = display.devices.keyboard;
+    else if (!bare) powerKeyboard = vm.attachInput('keyboard');
     machine = { vm, memory, imageId, now, check, place };
     if (restore) postMessage({ type: 'disks-restored', ...(await (await snapshots()).restoreDisks({ disks: disks.map((d) => d.disk), place, meta: restore })) });
     if (resume) {

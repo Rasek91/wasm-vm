@@ -108,6 +108,8 @@ boots):
 - `reboot`: a file written and synced, `reboot`: the machine starts again in the same tab, back
   at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
   and the "Power on" button: the same.
+- `power`: the "Power off" button while a command runs in the shell: the power button alone shuts
+  the guest down, and after "Power on" a file written just before, not synced, is there.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
   after it; `?resume=1`: the variable is back and the later file gone. Then as if the page had been
   updated since: the snapshot of another engine build resumes too, and from one with another layout
@@ -244,12 +246,18 @@ sets `window.vmLinkAllowed = true` with a script before the page loads: nothing 
 
 The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
 header has the machine's power state (starting, running, paused, suspended, stopping, rebooting,
-off) and its power controls: "Pause" and "Suspend" (below); "Power off" and "Reboot" ask the guest
-(the page runs `poweroff` or `reboot` in a shell of its own on a terminal port nobody opened, else
-on the console at a prompt, and the guest shuts down cleanly), "Reset" restarts the machine at once
-and "Force off" turns it off at once (both as a PSCI reset or power off would: the disks keep what
-was written, nothing is lost but what the guest hadn't written yet; they ask first), and "Power on"
-starts it again, all in the same tab.
+off) and its power controls: "Pause" and "Suspend" (below); "Power off" and "Reboot" ask the guest,
+which shuts down cleanly (below), "Reset" restarts the machine at once and "Force off" turns it off
+at once (both as a PSCI reset or power off would: the disks keep what was written, nothing is lost
+but what the guest hadn't written yet; they ask first), and "Power on" starts it again, all in the
+same tab.
+"Power off" presses the machine's power button: the `KEY_POWER` of a virtio-input keyboard, which
+every machine has, also without a display. systemd-logind powers the guest off at it without any
+setup, and so does busybox's `acpid` (on Alpine `rc-update add acpid`; the demos run it). The guest
+gets 30 s, counted down in the status line. If it is still on then, or has no `virtio_input` driver,
+the page does what "Reboot", which has no button, always does: it runs `poweroff` in a shell of its
+own on a terminal port nobody opened, else on the console at a prompt. Without a shell to run it in
+it says so and offers "Force off".
 The bar at the bottom shows the engine, vCPUs, RAM, MIPS, the disk's downloads, the time since the
 start and the status line; the network's badge is in the header. "Log" opens the event log: the
 boot's milestones, power, snapshots and the network's connects, disconnects and errors (a Wisp
@@ -1625,8 +1633,9 @@ is raised by hand when a field means something else than before: src/engine/vm/s
 when, and a unit test asks.) If they don't match, or the devices don't, the page offers "Restore the
 disk only": the disk goes back to the snapshot and the machine boots, as after a power cut. "Restore
 disk" in "Snapshots" (or `?restore=<id>`) does that with any snapshot. A snapshot taken
-before this was recorded only gives its disk. The disk of a snapshot imported from another site
-boots with a shared folder of its own (`#share=own`).
+before this was recorded only gives its disk. (One from before machines without a display had a
+power button resumes; its guest just doesn't have the button until it boots again.) The disk of a
+snapshot imported from another site boots with a shared folder of its own (`#share=own`).
 
 Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
 snapshot taken in check mode (and only those; a normal page resumes only normal ones), with the
