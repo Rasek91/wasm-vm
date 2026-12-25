@@ -2246,6 +2246,22 @@ fn shareFolder(p: *Page, arena: std.mem.Allocator) !void {
         .expect = &.{ "the-2-are-the-same", "750 /tmp/t/proj/src/run.sh", "src/run.sh", "it-runs", "/tmp/t/proj/empty" },
         .show = true,
     });
+
+    // Single files: a link's is what it leads to (on the host the link holds its target), a hard link's
+    // other name has the data, and nothing comes from outside the share.
+    _ = try p.check(arena, .{ .command = "cd /root/share/proj && ln zero second && ln -s /etc/passwd out && sleep 3 && echo links-$((1 + 1)); cd", .expect = &.{"links-2"} });
+    const single =
+        \\(async () => { const list = await window.vmShare.list(['proj']); const out = [];
+        \\  for (const name of ['link', 'second', 'out']) { const e = list.find((e) => e.name === name);
+        \\    out.push(await window.vmShare.file(e).then((f) => f.text(), (e) => e.message)); }
+        \\  return out.map((t) => t.trim().split('\n').at(-1)).join('; '); })()
+    ;
+    const singles = try p.waitEvaluate(arena, single, 60) orelse "nothing";
+    if (!std.mem.eql(u8, singles, "echo it-runs; mine; the link leads out of the shared folder")) {
+        run.log("FAIL: downloads of links: {s}", .{singles});
+        return error.CheckFailed;
+    }
+    run.log("ok: downloads of links: {s}", .{singles});
 }
 
 /// Links and the question before what they start (web/trust.js). The other site's name is one no

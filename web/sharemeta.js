@@ -199,6 +199,37 @@ export class Meta {
     return this.files.get(path)?.h ?? path;
   }
 
+  // Where the file named by `names` (from the top) is, as the guest gets there: through symbolic
+  // links, and at the data of a hard-linked one. { path (names) } or { why }: a link out of the share
+  // is never followed, whatever the page could read there. `mount`: where the guest has the share (a
+  // link may name it from the root).
+  follow(names, mount) {
+    const left = [...names];
+    const at = [];
+    for (let hops = 0; left.length > 0;) {
+      const name = left.shift();
+      if (name === '' || name === '.') continue;
+      if (name === '..') {
+        if (at.length === 0) return { why: 'the link leads out of the shared folder' };
+        at.pop();
+        continue;
+      }
+      at.push(name);
+      const target = this.inode(at.join('/'))?.l;
+      if (target === undefined) continue;
+      if (++hops > 40) return { why: 'too many links' };
+      at.pop();
+      if (target.startsWith('/')) {
+        if (!under(target, mount)) return { why: 'the link leads out of the shared folder' };
+        at.length = 0;
+      }
+      left.unshift(...(target.startsWith('/') ? target.slice(mount.length) : target).split('/'));
+    }
+    const path = this.resolve(at.join('/'));
+    if (hidden(path)) return { why: 'not found' };
+    return { path: path === '' ? [] : path.split('/') };
+  }
+
   // The entry with the attributes of the file named `path` (the data's name's).
   inode(path) {
     const e = this.files.get(path);

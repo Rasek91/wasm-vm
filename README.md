@@ -1269,7 +1269,8 @@ is complete.)
 A folder's "Download", and "Download selected" for the ones ticked, make one tar archive, with the modes
 (without set-user-ID and set-group-ID), owners, times, symbolic and hard links the guest gave them; FIFOs,
 sockets and device nodes are left out, and the page says how many. A symbolic link is kept as a link, never
-followed, and all of them come last in the archive. Chrome and Edge ask where to save it and write it
+followed, and all of them come last in the archive. In the panel, a link's "Download" is the file it leads to,
+if that is in the shared folder: the page follows none out of it. Chrome and Edge ask where to save it and write it
 there as it is read. Other browsers get it as a download that refers to the files, so it isn't built in
 memory either, but if the guest changes a file before the browser has read it, that download may fail or
 have a mix of both. Written as it is read, a file that changes meanwhile is cut or filled with zeros to
