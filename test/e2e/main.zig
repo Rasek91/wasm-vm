@@ -40,6 +40,11 @@
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
 //!             lists the first as running there and refuses to delete it, renames the second one and
 //!             deletes it, and its files are gone
+//!   file      a raw disk image of this machine (made from the image: a FAT partition with its
+//!             kernel and initrd, and its disk), dropped on the start page, which makes a VM that
+//!             reads the file: a file written there is there after a reload, and the image is as it
+//!             was; one byte more in it, and the page refuses it. Picked with the file input, it is
+//!             copied into the browser, and deleting the VM removes the copy
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
@@ -100,13 +105,14 @@
 
 const std = @import("std");
 const Io = std.Io;
+const images = @import("image");
 const cdp_ = @import("cdp.zig");
 const Cdp = cdp_.Cdp;
 const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -115,7 +121,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -473,6 +479,7 @@ fn e2e(run: *Run) !void {
                 .snapshot => snapshot(&page, arena),
                 .pause => pauseSuspend(&page, arena),
                 .vms => vms(&page, arena),
+                .file => diskFile(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
@@ -1563,6 +1570,198 @@ fn listSteps(p: *Page, arena: std.mem.Allocator, steps: []const ListStep) !?[]co
         last = got;
     }
     return last;
+}
+
+/// "A disk file" on the start page: the visitor's raw image read in place, then copied.
+fn diskFile(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    const io = run.io;
+    const site = run.page_url[0 .. std.mem.findAny(u8, run.page_url, "?#") orelse run.page_url.len];
+    if (!std.mem.endsWith(u8, site, "console.html")) return error.BadAnswer;
+    const start_page = site[0 .. site.len - "console.html".len];
+    var buffer: [4096]u8 = undefined;
+    const raw = try arena.dupe(u8, run.path(&buffer, "disk.raw"));
+    // (The image as files: --image's, else the root's.)
+    const from = run.options.image orelse try std.fmt.allocPrint(arena, "{s}/image", .{run.options.root});
+    const size = rawDisk(run, arena, from, raw) catch |err| {
+        // (A deployed site is tested from a checkout without one.)
+        if (err != error.FileNotFound or run.options.url == null) return err;
+        return run.log("skipped: no image in {s} to make a disk of", .{from});
+    };
+    const before = try hashFile(io, arena, raw);
+
+    // Dropped: the page gets a handle of the file, as Chrome gives it for a drop by hand.
+    try p.navigate(arena, start_page);
+    _ = try p.soon(arena, "window.vmLanding.ready.then(() => 'ready')", 60) orelse return error.Timeout;
+    try dropFile(p, arena, raw);
+    const shown = "((text) => (/disk\\.raw \\(a disk file\\)/.test(text) ? text : ''))(document.getElementById('summary').innerText)";
+    const summary = try p.soon(arena, shown, 30) orelse {
+        run.log("FAIL: the start page didn't take the file: {s}", .{try p.evaluate(arena, "document.getElementById('ask').innerText")});
+        return error.CheckFailed;
+    };
+    run.log("ok: the start page has the file: {s}", .{try oneLine(arena, summary)});
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(() => {{ const f = document.getElementById('setup').elements; if (f['file-mode'].value !== 'use') throw new Error('not in place');
+        \\  f.smp.value = '{d}'; f.mem.value = '{s}'; document.getElementById('start').click(); return ''; }})()
+    , .{ run.options.smp, if (std.mem.eql(u8, run.options.mem, "64")) "64" else "" }));
+    try readAgain(p, arena, raw);
+    try p.prompt();
+    const token = try randomName(run, arena, "file-");
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-file && sync && cat /root/e2e-file; grep ' / ' /proc/mounts", .{token}), .expect = &.{ token, "/dev/vda2 / ext4 rw" } });
+    try overlayInOpfs(p, arena);
+    try p.reload(arena);
+    try readAgain(p, arena, raw);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-file", .expect = &.{token} });
+    const url = try p.evaluate(arena, "location.href");
+    if (try hashFile(io, arena, raw) != before) {
+        run.log("FAIL: the disk image changed", .{});
+        return error.CheckFailed;
+    }
+    run.log("ok: the disk image is as it was", .{});
+
+    // Changed: refused, and the file as it was works again.
+    _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
+    {
+        const file = try Io.Dir.cwd().openFile(io, raw, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "x", size);
+    }
+    try p.navigate(arena, url);
+    try readAgain(p, arena, raw);
+    if (p.waitEvaluate(arena, "''", 60)) |_| {
+        run.log("FAIL: a disk image that changed was opened", .{});
+        return error.CheckFailed;
+    } else |err| if (err != error.PageStopped) return err;
+    if (std.mem.find(u8, p.stop_reason.items, "changed since this machine was made from it") == null) {
+        run.log("FAIL: the page stopped: {s}", .{p.stop_reason.items});
+        return error.CheckFailed;
+    }
+    run.log("ok: refused: {s}", .{p.stop_reason.items});
+
+    // Copied, without a machine that runs.
+    try p.navigate(arena, start_page);
+    _ = try p.soon(arena, "window.vmLanding.ready.then(() => 'ready')", 60) orelse return error.Timeout;
+    const input = try p.cdp.call(arena, p.session, "Runtime.evaluate", .{ .expression = "document.getElementById('disk-file')" });
+    const object = getString(input.object.get("result") orelse return error.BadAnswer, "objectId") orelse return error.BadAnswer;
+    _ = try p.cdp.call(arena, p.session, "DOM.setFileInputFiles", .{ .files = [_][]const u8{raw}, .objectId = object });
+    _ = try p.soon(arena, shown, 30) orelse return error.Timeout;
+    _ = try p.evaluate(arena, "document.getElementById('setup').elements['vm-name'].value = 'Copied', document.getElementById('create').click(), ''");
+    const copies =
+        \\(async () => { const out = []; const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm');
+        \\  for await (const d of (await root.getDirectoryHandle('files')).values()) out.push(Math.round((await (await d.getFileHandle('data')).getFile()).size / 1e6) + ' MB');
+        \\  const card = [...document.querySelectorAll('.vm')].find((c) => c.querySelector('h3').textContent === 'Copied');
+    ;
+    const copied = try p.soon(arena, copies ++ "return !document.getElementById('ask').open && card && out.length === 1 ? `${out} for ${card.innerText}` : ''; })()", 240) orelse {
+        run.log("FAIL: no copy within 240 s: {s}", .{try p.evaluate(arena, "document.getElementById('ask').innerText")});
+        return error.Timeout;
+    };
+    run.log("ok: copied into the browser: {s}", .{try oneLine(arena, copied)});
+    _ = try p.evaluate(arena, "[...document.querySelectorAll('.vm')].find((c) => c.querySelector('h3').textContent === 'Copied').querySelector('.danger').click(), ''");
+    const asked = try p.soon(arena, "document.getElementById('ask').open && /the copy of disk.raw/.test(document.getElementById('ask-text').innerText) ? document.getElementById('ask-text').innerText : ''", 30) orelse return error.Timeout;
+    _ = try p.evaluate(arena, "document.getElementById('ask-ok').click(), ''");
+    _ = try p.soon(arena, copies ++ "return !document.getElementById('ask').open && !card && out.length === 0 ? 'gone' : ''; })()", 30) orelse return error.Timeout;
+    run.log("ok: deleted, the copy too: {s}", .{try oneLine(arena, asked)});
+    try Io.Dir.cwd().deleteFile(io, raw);
+}
+
+/// Drops the file on the page.
+fn dropFile(p: *Page, arena: std.mem.Allocator, path: []const u8) !void {
+    for ([_][]const u8{ "dragEnter", "dragOver", "drop" }) |event| {
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchDragEvent", .{ .type = event, .x = 400, .y = 400, .data = .{ .items = [0]i32{}, .files = [_][]const u8{path}, .dragOperationsMask = 1 } });
+    }
+}
+
+/// A page loaded again asks whether it may read the disk's file (Chrome forgets the answer with the
+/// last page that has the file): yes. (Headless Chrome shows nobody its question. A drop of the file
+/// answers it before it is asked.)
+fn readAgain(p: *Page, arena: std.mem.Allocator, path: []const u8) !void {
+    const button = p.waitEvaluate(arena, "document.getElementById('pick-again').hidden ? window.vmLive ? 'no' : '' : document.getElementById('pick-again').textContent", 60) catch |err| switch (err) {
+        error.PageStopped => return,
+        else => return err,
+    } orelse {
+        p.run.log("FAIL: the page neither started nor asked whether it may read the file", .{});
+        return error.Timeout;
+    };
+    if (std.mem.eql(u8, button, "no")) return p.run.log("(the page may still read the file)", .{});
+    _ = try p.evaluate(arena,
+        \\addEventListener('dragover', (e) => e.preventDefault()), addEventListener('drop', async (e) => {
+        \\  e.preventDefault(); e.stopImmediatePropagation(); window.e2eDropped = await e.dataTransfer.items[0].getAsFileSystemHandle();
+        \\}, true), ''
+    );
+    try dropFile(p, arena, path);
+    _ = try p.waitEvaluate(arena, "window.e2eDropped ? 'yes' : ''", 30) orelse return error.Timeout;
+    _ = try p.evaluate(arena, "document.getElementById('pick-again').click(), ''");
+    p.run.log("ok: the page asked before it read the file again: \"{s}\"", .{button});
+}
+
+fn oneLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return std.mem.replaceOwned(u8, arena, text, "\n", " ");
+}
+
+fn hashFile(io: Io, arena: std.mem.Allocator, path: []const u8) !u64 {
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const piece = try arena.alloc(u8, 4 << 20);
+    var hash: std.hash.XxHash64 = .init(0);
+    var at: u64 = 0;
+    while (true) {
+        const n = try file.readPositionalAll(io, piece, at);
+        hash.update(piece[0..n]);
+        at += n;
+        if (n < piece.len) return hash.final();
+    }
+}
+
+/// Writes a raw disk image to `path` that starts by itself what the image in the directory `from` does:
+/// an MBR, a FAT partition with the kernel, the initrd and an extlinux.conf, and the image's disk.
+/// Returns its size.
+fn rawDisk(run: *Run, arena: std.mem.Allocator, from: []const u8, path: []const u8) !u64 {
+    const io = run.io;
+    const dir = try Io.Dir.cwd().openDir(io, from, .{});
+    defer dir.close(io);
+    const Spec = struct { kernel: []const u8, initrd: []const u8, append: []const u8, disk: struct { size: u64, chunk_size: u32, compression: []const u8, chunks: []const ?[]const u8 } };
+    const spec = try std.json.parseFromSliceLeaky(Spec, arena, try dir.readFileAlloc(io, "vm.json", arena, .limited(64 << 20)), .{ .ignore_unknown_fields = true });
+    const append = try std.mem.replaceOwned(u8, arena, spec.append, "root=/dev/vda ", "root=/dev/vda2 ");
+    const boot_size = 64 << 20;
+    const boot_part = try images.fat.build(arena, &.{
+        .{ .name = "kernel", .data = try dir.readFileAlloc(io, spec.kernel, arena, .limited(boot_size)) },
+        .{ .name = "initrd", .data = try dir.readFileAlloc(io, spec.initrd, arena, .limited(boot_size)) },
+        .{ .name = "extlinux/extlinux.conf", .data = try std.fmt.allocPrint(arena, "LABEL e2e\n  LINUX /kernel\n  INITRD /initrd\n  APPEND {s}\n", .{append}) },
+    }, .{ .size = boot_size, .type = .fat16 });
+    const file = try Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    // The partitions' type, first sector and sectors, from 1 MiB on.
+    const parts = [_]struct { u8, u32, u32 }{ .{ 0x0e, 2048, boot_size / 512 }, .{ 0x83, 2048 + boot_size / 512, @intCast(spec.disk.size / 512) } };
+    var mbr: [512]u8 = @splat(0);
+    for (parts, 0..) |part, k| {
+        const entry = mbr[446 + 16 * k ..][0..16];
+        entry[4] = part[0];
+        std.mem.writeInt(u32, entry[8..12], part[1], .little);
+        std.mem.writeInt(u32, entry[12..16], part[2], .little);
+    }
+    mbr[510..512].* = .{ 0x55, 0xaa };
+    try file.writePositionalAll(io, &mbr, 0);
+    try file.writePositionalAll(io, boot_part, @as(u64, parts[0][1]) * 512);
+    const root = @as(u64, parts[1][1]) * 512;
+    try file.setLength(io, root + spec.disk.size);
+    const chunk = try arena.alloc(u8, spec.disk.chunk_size);
+    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+    for (spec.disk.chunks, 0..) |hash, k| {
+        const stored = try dir.readFileAlloc(io, try std.fmt.allocPrint(arena, "chunks/{s}", .{hash orelse continue}), run.gpa, .limited(64 << 20));
+        defer run.gpa.free(stored);
+        const at = root + k * @as(u64, spec.disk.chunk_size);
+        if (std.mem.eql(u8, spec.disk.compression, "none")) {
+            try file.writePositionalAll(io, stored, at);
+            continue;
+        }
+        var in: Io.Reader = .fixed(stored);
+        var inflate: std.compress.flate.Decompress = .init(&in, .raw, window);
+        try inflate.reader.readSliceAll(chunk);
+        try file.writePositionalAll(io, chunk, at);
+    }
+    run.log("a raw disk image of {d} MiB: {s}", .{ (root + spec.disk.size) >> 20, path });
+    return root + spec.disk.size;
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An

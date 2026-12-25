@@ -1284,6 +1284,35 @@ test "loader: unified kernel images" {
     try expectNoPlan(bytes, "", error.Unsupported, "entry \"A\" of /loader/entries: /x64.efi isn't for arm64");
 }
 
+test "loader: a disk for x86 PCs is told from one with nothing to boot" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "this disk is for x86 PCs ({s}), and this machine is an arm64 one: it needs a disk for arm64 (aarch64)";
+    const pc: fat_writer.File = .{ .name = "EFI/BOOT/BOOTX64.EFI", .data = "MZ" };
+    const x64 = try kernelBytes(arena, 5000);
+    @memset(x64[0..64], 0);
+    @memcpy(x64[0x202..][0..4], "HdrS");
+    var t: tree.Tree = try .init(arena);
+    try add(&t, "boot/vmlinuz-6.1.0-9-amd64", x64, 0o644);
+    // Without a configuration, and with one.
+    const kernel_only = try ext4Image(arena, &t);
+    try expectNoPlan(kernel_only, "", error.Unsupported, std.fmt.comptimePrint(text, .{"/boot/vmlinuz-6.1.0-9-amd64 on the disk"}));
+    try add(&t, "boot/grub/grub.cfg", "menuentry 'Debian' { linux /boot/vmlinuz-6.1.0-9-amd64 root=/dev/vda1 ro }\n", 0o644);
+    const debian = try ext4Image(arena, &t);
+    try expectNoPlan(debian, "", error.Unsupported, std.fmt.comptimePrint(text, .{"/boot/vmlinuz-6.1.0-9-amd64 on the disk"}));
+    // Only the EFI boot loader tells (what it boots can't be read, or isn't found).
+    const empty = try rootImage(arena, &.{"x"});
+    try expectNoPlan(try gptDisk(arena, try espImage(arena, &.{pc}), empty), "", error.Unsupported, std.fmt.comptimePrint(text, .{"/EFI/BOOT/BOOTX64.EFI on partition 15"}));
+    // One for both, and one for neither, say what they did.
+    const none = "no extlinux.conf, loader entries, unified kernel image or grub.cfg with an entry, and no arm64 kernel (vmlinuz*, Image*) in /boot or /, on partition 1 (ext4), partition 15 (fat16)";
+    try expectNoPlan(try gptDisk(arena, try espImage(arena, &.{ pc, .{ .name = "EFI/BOOT/BOOTAA64.EFI", .data = "MZ" } }), empty), "", error.NoBootConfig, none);
+    try expectNoPlan(try gptDisk(arena, try espImage(arena, &.{}), empty), "", error.NoBootConfig, none);
+    // An arm64 disk that has a PC's boot loader too boots.
+    const two = try rootImage(arena, &.{ "boot/Image-6.2", "etc/os-release" });
+    try expectPlan(try gptDisk(arena, try espImage(arena, &.{pc}), two), "", "root=/dev/vda1 rootfstype=ext4 rw", "/boot/Image-6.2 on partition 1 (ext4), no initrd, root on partition 1 (ext4); no boot configuration on the disk, so took the only kernel");
+}
+
 test "loader: a corrupt unified kernel image fails cleanly" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

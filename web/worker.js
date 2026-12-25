@@ -46,6 +46,7 @@
 // from it goes on in lockstep.
 import { createVm } from './vm.js';
 import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
+import { fileLoader } from './diskfile.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, watch } from './retry.js';
 import { SyncFiles, opfsDirectory, packPath, syncAccess } from './opfs.js';
 import { NetHost } from './net.js';
@@ -455,7 +456,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     vm.setRtc(rtc ?? (timeOrigin - (clockShared?.f[1] ?? 0)) / 1000);
     for (const [k, d] of (image?.disks ?? []).entries()) {
       const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay, kept.find((k) => k.id === d.id)?.files),
-        load: d.pack ? await packLoader(d) : null, cacheBytes, readAhead: !check });
+        load: d.pack ? await packLoader(d) : d.of ? await fileLoader(d) : null, verify: !d.of, cacheBytes, readAhead: !check });
       disk.id = d.id;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
       disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check, onFull: diskFull,

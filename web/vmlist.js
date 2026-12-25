@@ -8,9 +8,9 @@
 // Names and URLs can come from a link: they're only ever text (textContent).
 import { cloneVm, cloneable } from './clone.js';
 import { errorCode } from './opfs.js';
-import { settingsOfVm, sharesSettings } from './settings.js';
+import { imageOfVm, settingsOfVm, sharesSettings } from './settings.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
-import { freeName, heldLocks, leftOffAs, listVms, nameText, removeVm, updateVm, usageOf, vmState } from './vms.js';
+import { fileOfVm, freeName, heldLocks, leftOffAs, listVms, nameText, removeVm, updateVm, usageOf, vmState } from './vms.js';
 
 const POLL_MS = 2000;
 const STATES = {
@@ -34,14 +34,17 @@ export function agoText(at, now = Date.now()) {
     new Date(at).toLocaleDateString();
 }
 
+// A disk file's VM's image (vms.js `base.file`) in words.
+export const fileText = ({ name, copy }) => `${shown(name)}, ${copy ? 'copied into this browser' : 'a file on this device'}`;
+
 // The name to show for a VM (or a snapshot of one that has none).
 export const vmName = (vm) => nameText(vm.name) || 'No name';
 
 // A question in the page's dialog (index.html #ask): `title`, `lines` of text, a name to change
-// (`name`), `more` elements under it, the button `ok` (`danger`: a red one, and Enter is Cancel); without
-// `ok` only a message. `act(name, { say, signal })` runs on it, `say(text)` shows how far it is, and Cancel
+// (`name`), `more` elements under it, the button `ok` (`danger`: a red one, and Enter is Cancel; `now`: as if it was
+// clicked already); without `ok` only a message. `act(name, { say, signal })` runs on it, `say(text)` shows how far it is, and Cancel
 // aborts `signal`, if it's `stoppable`; what it throws is shown, and the dialog stays. Returns whether it ran.
-export function ask({ title, lines = [], name = null, more = [], ok = null, danger = false, stoppable = false, act = async () => {} }) {
+export function ask({ title, lines = [], name = null, more = [], ok = null, danger = false, now = false, stoppable = false, act = async () => {} }) {
   const dialog = byId('ask');
   const okButton = byId('ask-ok');
   const cancel = byId('ask-cancel');
@@ -99,6 +102,7 @@ export function ask({ title, lines = [], name = null, more = [], ok = null, dang
   return new Promise((resolve) => {
     dialog.onclose = () => resolve(done);
     dialog.showModal();
+    if (now) dialog.querySelector('form').requestSubmit(okButton);
     if (name === null) {
       cancel.focus();
     } else {
@@ -125,17 +129,19 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     const used = await usageOf(vm, vms).catch(() => null);
     const snapshots = used?.snapshots ?? [];
     const state = vmState(vm, held, snapshots);
-    const url = vm.image.url;
-    const { oci } = vm.image.oci ?? {};
-    const from = vm.owner || ownerOf([url]);
+    const file = fileOfVm(vm);
+    const url = imageOfVm(vm);
+    const { oci } = vm.image?.oci ?? {};
+    const from = file ? '' : vm.owner || ownerOf([url]);
+    const bytes = used ? used.writes + used.copies + used.snapshotBytes : 0;
     const facts = [
-      used && (used.writes + used.snapshotBytes > 0 ? `${sizeText(used.writes + used.snapshotBytes)} in this browser` : 'nothing written yet'),
+      used && (bytes > 0 ? `${sizeText(bytes)} in this browser` : 'nothing written yet'),
       snapshots.length ? count(snapshots.length, 'snapshot') : null,
       // (A page from before there were VMs didn't keep it.)
       vm.lastRun ? `last run ${agoText(vm.lastRun)}` : vm.default ? null : 'not run yet',
     ].filter((x) => x);
     return { vm, state, name: vmName(vm), facts: facts.join(' · '), stale: stale(vm), leftOff: state === 'off' ? leftOffAs(vm, snapshots) : null,
-      image: oci ? `OCI image ${shown(oci)}` : imageName(url),
+      image: file ? fileText(file) : oci ? `OCI image ${shown(oci)}` : imageName(url),
       from: oci ? `from ${shown(ociRepository(oci) || 'this site\'s registry')}${from ? `, started by an image from ${shown(from)}` : ''}` : from ? `from ${shown(from)}, not this site` : '' };
   };
 
@@ -242,7 +248,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     const more = from.length > 0 ? [el('div', { className: 'field' }, el('label', { htmlFor: 'ask-from', textContent: 'Its disk' }), pick), allBox] : [allBox];
     let made = null;
     await ask({ title: `Clone "${name}"`, name: freeName(nameText(`${name} copy`), vms), more, ok: 'Clone', stoppable: true,
-      lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. They share the image.`,
+      lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. They share the ${fileOfVm(vm) ? 'disk file' : 'image'}.`,
         ...(open ? [`"${name}" is open in another tab, so the clone starts from a snapshot of it.`] : []),
         ...(state === 'suspended' ? ['It\'s suspended: the clone boots, unless you copy the snapshots too.'] : [])],
       act: async (text, { say, signal }) => {
@@ -267,13 +273,14 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       await ask({ title, lines: ['It\'s open in another tab: close that tab first, then delete it here.'] });
       return;
     }
-    const { writes, snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ writes: 0, snapshots: [], snapshotBytes: 0 }));
+    const { writes, copies, snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ writes: 0, copies: 0, snapshots: [], snapshotBytes: 0 }));
+    const file = fileOfVm(vm);
     const goes = [writes > 0 ? `everything it wrote to its disk (${sizeText(writes)})` : null,
-      snapshots.length ? `${count(snapshots.length, 'snapshot')} (${sizeText(snapshotBytes)})` : null, sharesSettings(vm, vms) ? null : 'its settings'].filter((x) => x);
+      copies > 0 ? `the copy of ${shown(file.name)} (${sizeText(copies)})` : null, snapshots.length ? `${count(snapshots.length, 'snapshot')} (${sizeText(snapshotBytes)})` : null, sharesSettings(vm, vms) ? null : 'its settings'].filter((x) => x);
     const text = goes.length ? `, with ${goes.slice(0, -1).join(', ')}${goes.length > 1 ? ' and ' : ''}${goes.at(-1)}` : '';
     const at = [...cards.keys()].indexOf(id);
     const done = await ask({ title, danger: true, ok: 'Delete',
-      lines: [`This deletes the machine from this browser${text}. It can't be undone.`, 'Its image and the files in the shared folder stay.'], act: async () => {
+      lines: [`This deletes the machine from this browser${text}. It can't be undone.`, file ? `The file ${shown(file.name)} on this device and the files in the shared folder stay.` : 'Its image and the files in the shared folder stay.'], act: async () => {
         try {
           await removeVm(id);
         } catch (e) {

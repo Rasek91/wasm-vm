@@ -23,6 +23,7 @@
 // pull: never into OPFS, the check-mode input log, the console or a message.
 
 import { isLocal, proxyOptions } from './fetchnet.js';
+import { FILES } from './diskfile.js';
 import { opfsDirectory, opfsRemove } from './opfs.js';
 import { diskId } from './snapshot.js';
 import { listVms, placesOf, storesOf } from './vms.js';
@@ -237,7 +238,7 @@ export async function ociStorage() {
   images.sort((a, b) => (b.built ?? 0) - (a.built ?? 0));
   const places = placesOf(vms);
   return { usage: used, quota, images: images.filter((x) => x.finished), unused,
-    overlays: await allOf(places.overlays), snapshots: await allOf(places.snapshots) };
+    overlays: await allOf(places.overlays), files: await allOf([FILES]), snapshots: await allOf(places.snapshots) };
 }
 
 // Runs `f` with the pulls' lock (none under way).

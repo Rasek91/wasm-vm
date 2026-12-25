@@ -172,3 +172,7 @@ legend::before { color: var(--accent); }
 @media (max-width: 420px) {
   .presets { grid-template-columns: 1fr; }
 }
+
+.drop { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; pointer-events: none; background: color-mix(in srgb, var(--bg) 80%, transparent); }
+.drop[hidden] { display: none; }
+.drop span { padding: 28px 36px; border: 2px dashed var(--accent); border-radius: 16px; font-size: 18px; }
