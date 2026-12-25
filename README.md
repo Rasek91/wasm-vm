@@ -108,8 +108,9 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
 - `reboot`: a file written and synced, `reboot`: the machine starts again in the same tab, back
   at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
   and the "Power on" button: the same.
-- `agent`: the page shows the address the guest has, which the image's QEMU guest agent told it, and
-  "Power off" while a command runs in the shell shuts the guest down through the agent alone.
+- `agent`: the page shows the address the guest has, which the image's QEMU guest agent told it, its
+  "Guest" panel runs `uname -m` and copies a file to the guest and back, and "Power off" while a
+  command runs in the shell shuts the guest down through the agent alone.
 - `power`: the "Power off" button while a command runs in the shell and the agent is stopped: the
   power button alone shuts the guest down, and after "Power on" a file written just before, not
   synced, is there.
@@ -283,14 +284,13 @@ at once (both as a PSCI reset or power off would: the disks keep what was writte
 but what the guest hadn't written yet; they ask first), and "Power on" starts it again, all in the
 same tab.
 "Power off" and "Reboot" ask the QEMU guest agent first, if it runs in the guest (below). Without
-one, or if the guest is still on 30 s later, "Power off" presses the machine's power button: the
-`KEY_POWER` of a virtio-input keyboard, which
-every machine has, also without a display. systemd-logind powers the guest off at it without any
-setup, and so does busybox's `acpid` (on Alpine `rc-update add acpid`; the demos run it). The guest
-gets 30 s, counted down in the status line. If it is still on then, or has no `virtio_input` driver,
-the page runs `poweroff` in a shell (`reboot` for "Reboot", which has no button): one of its
-own on a terminal port nobody opened, else on the console at a prompt. Without a shell to run it in
-it says so and offers "Force off".
+one, or if the guest is still on 60 s later, "Power off" presses the machine's power button: the
+`KEY_POWER` of a virtio-input keyboard, which every machine has, also without a display.
+systemd-logind powers the guest off at it without any setup, and so does busybox's `acpid` (on
+Alpine `rc-update add acpid`; the demos run it). The guest gets 30 s, counted down in the status
+line. If it is still on then, or has no `virtio_input` driver, the page runs `poweroff` in a shell
+(`reboot` for "Reboot", which has no button): one of its own on a terminal port nobody opened, else
+on the console at a prompt. Without a shell to run it in it says so and offers "Force off".
 
 A guest with the QEMU guest agent (the package `qemu-guest-agent` of Alpine, Debian, Ubuntu, Fedora
 and others; the demos have it) tells the page about itself: the bar at the bottom shows its IP address
@@ -300,9 +300,20 @@ still more than 2 s off. The agent finds its port, `org.qemu.guest_agent.0` on t
 virtio-console, by itself where udev runs; on Alpine without udev, name it in
 `/etc/conf.d/qemu-guest-agent`: `GA_PATH=/dev/vport<n>p3` (`ls /dev/vport*`). It runs as root in the
 guest and does what the page asks, as on any host. What it answers is only shown as text
-(web/agent.js; `window.vmAgent` for scripts: `.ready`, `.info`, `.refresh()`,
-`.shutdown('powerdown')`). A machine that resumes a snapshot from before it had this port gets it at
+(web/agent.js). A machine that resumes a snapshot from before it had this port gets it at
 its next boot; check mode has none.
+
+"Guest" runs a command through the agent, in `/bin/sh` as root, and shows its exit code and what it
+printed (the last 100,000 characters; the agent itself keeps 16 MiB); "Stop" ends it. The same panel
+copies one file from the guest ("Get file") or to it ("Send a file", in place of one already there
+only if you say so), with its progress and "Cancel", without a shell, a shared folder or a network.
+Fedora, RHEL and others block these commands in the agent's settings; the page then says so: allow
+them in the guest's `/etc/sysconfig/qemu-ga` and restart `qemu-guest-agent`. Only a click in the
+page starts any of this, never a link. Scripts in the page have the same as functions,
+`window.vmAgent`: `.ready`, `.info`, `.refresh()`, `.shutdown('powerdown' or 'reboot')`,
+`.run(command, { input, signal })` (gives `{ code, signal, out, err, truncated }`),
+`.readFile(path, { signal, progress, max })` (a Blob, 1 GiB at most) and
+`.writeFile(path, data, { signal, progress })`, with an `AbortSignal` to cancel.
 
 The bar at the bottom shows the engine, vCPUs, RAM, MIPS, the disk's downloads, the time since the
 start and the status line; the network's badge is in the header. "Log" opens the event log: the

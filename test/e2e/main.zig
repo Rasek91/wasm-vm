@@ -27,7 +27,8 @@
 //!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
 //!             again; `poweroff`, then the "Power on" button: the same
 //!   agent     the image's QEMU guest agent: the page shows the address the guest has (window.vmAgent,
-//!             the bar), and "Power off" while a command runs in the shell shuts the guest down through
+//!             the bar), its "Guest" panel runs `uname -m` there and copies a file to the guest and back,
+//!             and "Power off" while a command runs in the shell shuts the guest down through
 //!             the agent alone; after "Power on" the agent answers again
 //!   power     the "Power off" button while a command runs in the shell and no agent does: the power button
 //!             alone shuts the guest down (no command from the page), and after "Power on" a file
@@ -1331,6 +1332,49 @@ fn agent(p: *Page, arena: std.mem.Allocator) !void {
     };
     _ = try p.check(arena, .{ .command = "ip -4 addr show eth0", .expect = &.{try std.fmt.allocPrint(arena, "inet {s}/", .{address})} });
     run.log("ok: the page shows the guest's address, {s}: {s}", .{ address, try p.evaluate(arena, "JSON.stringify(window.vmAgent.info)") });
+
+    // The "Guest" panel, as the visitor uses it: a command, and a file to the guest and back.
+    _ = try p.evaluate(arena,
+        \\document.getElementById('guest-button').click();
+        \\document.querySelector('#guest [name=command]').value = 'uname -m; echo oops >&2; exit 3';
+        \\document.querySelector('#guest [name=start]').click();
+        \\''
+    );
+    const ran = try p.waitEvaluate(arena,
+        \\(() => {
+        \\  const note = document.querySelector('#guest [data-note=run]').textContent;
+        \\  return note.includes('exit code') ? [note, ...[...document.querySelectorAll('#guest pre')].map((e) => e.textContent)].join('|') : '';
+        \\})()
+    , 60) orelse "no end";
+    if (std.mem.find(u8, ran, "exit code 3 ") == null or std.mem.find(u8, ran, "|aarch64\n|oops\n") == null) {
+        run.log("FAIL: a command from the Guest panel: {s}", .{ran});
+        return error.CheckFailed;
+    }
+    run.log("ok: a command from the Guest panel: {s}", .{ran});
+    const token = try randomName(run, arena, "agent-");
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(() => {{
+        \\  const files = new DataTransfer();
+        \\  files.items.add(new File(['{s}\n'.repeat(20000)], 'sent file'));
+        \\  document.querySelector('#guest [name=path]').value = '/tmp/';
+        \\  const picker = document.getElementById('guest-pick');
+        \\  picker.files = files.files;
+        \\  picker.dispatchEvent(new Event('change'));
+        \\  return '';
+        \\}})()
+    , .{token}));
+    const note = "document.querySelector('#guest [data-note=copy]').textContent";
+    if (try p.waitEvaluate(arena, note ++ ".startsWith('sent ') ? 'yes' : ''", 60) == null) {
+        run.log("FAIL: a file to the guest: {s}", .{try p.evaluate(arena, note)});
+        return error.CheckFailed;
+    }
+    _ = try p.check(arena, .{ .command = "sort -u '/tmp/sent file'; wc -l < '/tmp/sent file'", .expect = &.{ token, "20000" } });
+    const back = try p.evaluate(arena, try std.fmt.allocPrint(arena, "window.vmAgent.readFile('/tmp/sent file').then((b) => b.text()).then((t) => String(t === '{s}\\n'.repeat(20000)))", .{token}));
+    if (!std.mem.eql(u8, back, "true")) {
+        run.log("FAIL: the file from the guest isn't the one sent", .{});
+        return error.CheckFailed;
+    }
+    run.log("ok: a file to the guest and back: {s}", .{try p.evaluate(arena, note)});
     const boots = try std.fmt.parseInt(u32, try p.evaluate(arena, "String(window.vmBoots)"), 10);
     const t0 = run.seconds();
     try startAgain(p, arena, "sleep 1000", boots + 1);
