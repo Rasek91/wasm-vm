@@ -178,8 +178,14 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #snapshots { width: min(800px, calc(100vw - 20px)); }
 /* (Clear of the toast that says why the snapshot doesn't resume.) */
 #snapshots.offer { width: min(460px, calc(100vw - 20px)); top: 35%; left: 50%; right: auto; transform: translate(-50%, -50%); font-family: var(--font); }
-#files td:first-child { white-space: normal; overflow-wrap: anywhere; }
+#files td:first-child { width: 1px; padding-right: 0; }
+#files td.name { white-space: normal; overflow-wrap: anywhere; }
+#files td.name [draggable] { cursor: grab; }
 #files .tools { margin: 4px 0 8px; }
+#files .job { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 4px 0; }
+#files .job span { flex: 1 1 20em; overflow-wrap: anywhere; }
+#files .problems { margin: 4px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+#files-ask pre { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }
 .panel button { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; margin: 2px 0; font: 500 12px/1 var(--font);
   color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .panel button:hover { background: var(--surface-3); }

@@ -1,30 +1,49 @@
-// The shared directory's files from the page: files dropped on the page or picked with "Add
-// files" go into it (sharefiles-worker.js writes them, piece by piece), and the "Files" panel lists
-// it, with a download for each file. The demo images mount the share at /root/share
+// The shared directory's files from the page: files and folders dropped on the page, and files picked
+// with "Add files", go into it, and the "Files" panel lists it, with a download for each file, and for
+// folders and what's selected as one tar archive. The demo images mount the share at /root/share
 // (build/demo-image.sh), so a file added here is there in the guest, and a file the guest puts there
 // can be downloaded here.
 //
-// The page reads and writes the directory itself, next to vCPU 0's worker serving it to the guest
-// (share.js): a file the guest has open can't be replaced (OPFS: the worker's sync access handle),
-// that's reported as busy. Files go into the folder the panel shows (the top one for a drop);
-// directories are listed to open, not downloaded (tar them in the guest).
+// The page reads and writes the directory itself (sharefiles-worker.js, with sharetree.js to add and
+// sharetar.js for the archives), next to vCPU 0's worker serving it to the guest (share.js): a file the
+// guest has open can't be replaced (OPFS: the worker's sync access handle), that's reported as busy.
+// Files go into the folder the panel shows (the top one for a drop). Files alone replace those by
+// their names; of a dropped folder the visitor is asked once about all the files that are there.
+//
+// A download of several files or a folder goes straight into the file the visitor picks, where the
+// browser has a save picker (Chrome, Edge); elsewhere the archive is a Blob that refers to the files,
+// which the browser reads from the disk as it saves it. In Chrome and Edge a file's name can be
+// dragged out of the panel, onto the desktop or into a folder (`DownloadURL`; no other browser has it,
+// and it takes one file).
 import { guestDirectory } from './opfs.js';
 import { hidden } from './sharemeta.js';
+import { archiveName } from './sharetar.js';
+import { Cancelled, PART, gather } from './sharetree.js';
 
-const MAX_NAME = 255; // bytes (share.js)
-const PART = /^\..+\.part$/; // a file being added (sharefiles-worker.js)
+const SHOWN = 20; // problems listed in the panel
 
 const mb = (n) => (n / 1e6).toFixed(n < 1e7 ? 2 : 1);
 const size = (n) => (n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(1)} kB` : `${mb(n)} MB`);
+const count = (n, what) => `${n.toLocaleString()} ${what}${n === 1 ? '' : 's'}`;
+
+// The DownloadURL of a dragged file: its type, name and URL, with colons between them (so none in the
+// name, which is the guest's word: what follows one would be taken for the URL).
+export const dragUrl = (name, url) => `application/octet-stream:${archiveName(name)}:${url}`;
+
+// (No browser says whether it takes a DownloadURL: the Chromium ones do.)
+const canDragOut = () => navigator.userAgentData?.brands?.some((b) => b.brand === 'Chromium') ?? false;
 
 export class ShareFiles {
   // `share`: shareOptions' (with `handle` for pick); `status(text, error, ms)`: the page's status
-  // line; `readOnly`: files are only downloaded (check mode: the guest's files must be those of
-  // the recording).
-  constructor(share, { status, readOnly = false, guestPath = '/root/share' }) {
-    Object.assign(this, { share, status, readOnly, guestPath });
+  // line; `ask(question)`: about files that are there already (askExisting); `readOnly`: files are
+  // only downloaded (check mode: the guest's files must be those of the recording).
+  constructor(share, { status, ask = async () => 'replace', readOnly = false, guestPath = '/root/share' }) {
+    Object.assign(this, { share, status, ask, readOnly, guestPath });
     this.queue = Promise.resolve();
-    this.onchange = () => {};
+    this.jobs = new Set(); // what's being added and downloaded: { text, percent, cancel() }
+    this.problems = null; // what the last one couldn't: { text, list: [{ path, why }] }
+    this.onchange = () => {}; // the folder's files
+    this.onjobs = () => {}; // `jobs` or `problems`
   }
 
   async root() {
@@ -37,66 +56,118 @@ export class ShareFiles {
     return dir;
   }
 
-  // Adds `files` (File objects) to the folder at `path` (names under the share), one after
-  // another; resolves to how many were added.
-  add(files, path = []) {
-    const list = [...files];
-    const run = async () => {
-      let added = 0;
-      for (const [k, file] of list.entries()) {
-        const what = `${list.length > 1 ? `${k + 1}/${list.length} ` : ''}${file.name}`;
-        try {
-          await this.addOne(file, path, what);
-          added++;
-        } catch (e) {
-          this.status(`share: adding ${what}: ${e.message}`, true, 30_000);
-        }
-        this.onchange();
-      }
-      if (added > 0) {
-        const where = `${this.guestPath}${path.map((n) => `/${n}`).join('')}`;
-        const names = list.length === 1 ? list[0].name : `${added} files`;
-        this.status(`share: added ${names} (${size(list.reduce((s, f) => s + f.size, 0))}); in the guest: ${where}`, false, 15_000);
-      }
-      return added;
-    };
-    const p = this.queue.then(run);
-    this.queue = p.catch(() => {});
-    return p;
+  where(path) {
+    return [this.guestPath, ...path].join('/');
   }
 
-  async addOne(file, path, what) {
-    if (this.readOnly) throw new Error('not in check mode (the guest\'s files must be the recording\'s)');
-    const name = file.name;
-    if (!name || name === '.' || name === '..' || name.includes('/') || new TextEncoder().encode(name).length > MAX_NAME) {
-      throw new Error('not a name the guest can have');
-    }
-    if (path.length === 0 && hidden(name)) throw new Error('the shared folder keeps its own file by that name');
-    const t0 = performance.now();
-    const root = this.share.handle ?? null;
-    const worker = new Worker(new URL('./sharefiles-worker.js', import.meta.url), { type: 'module' });
+  // A job with its line in the panel and on the status line: `run(job)`, whose signal `job.cancel()`
+  // aborts. A failure is told, and it's null then.
+  async job(what, run) {
+    const stop = new AbortController();
+    const job = { what, text: `${what}: waiting`, percent: null, signal: stop.signal, cancel: () => stop.abort() };
+    job.say = (text, percent = null) => {
+      Object.assign(job, { text: `${what}: ${text}`, percent });
+      this.status(`share: ${job.text}`, false, 0, percent);
+      this.onjobs();
+    };
+    this.jobs.add(job);
+    this.onjobs();
     try {
-      await new Promise((resolve, reject) => {
-        worker.onmessage = ({ data }) => {
-          if (data.progress !== undefined) {
-            this.status(`share: adding ${what}: ${mb(data.progress)} of ${mb(file.size)} MB`);
-          } else if (data.error !== undefined) {
-            reject(new Error(data.busy ? 'the guest has a file by that name open, try again once it\'s closed' :
-              data.name === 'QuotaExceededError' ? 'the browser allows this page no more storage' : data.error));
-          } else {
-            resolve();
-          }
+      return await run(job);
+    } catch (e) {
+      if (e?.name === 'AbortError') this.status(`share: ${what}: cancelled`, false, 10_000);
+      else this.status(`share: ${what}: ${e.message}`, true, 30_000);
+      return null;
+    } finally {
+      this.jobs.delete(job);
+      this.onjobs();
+    }
+  }
+
+  // Runs one job (sharefiles-worker.js) in a worker; `ask(question)` answers it.
+  async work(message, { signal, onprogress, ask }) {
+    if (signal.aborted) throw new Cancelled();
+    const worker = new Worker(new URL('./sharefiles-worker.js', import.meta.url), { type: 'module' });
+    // (It ends by itself: what it was writing goes.)
+    const cancel = () => worker.postMessage({ cancel: true });
+    signal.addEventListener('abort', cancel);
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onmessage = async ({ data }) => {
+          if (data.progress) onprogress(data.progress);
+          else if (data.ask) worker.postMessage({ answer: await ask(data.ask).catch(() => null) });
+          else if (data.error !== undefined) reject(Object.assign(new Error(data.error), { name: data.name ?? 'Error' }));
+          else resolve(data.done);
         };
         worker.onerror = (e) => reject(new Error(e.message || 'the worker failed'));
-        worker.postMessage({ root, opfs: root ? null : this.share.dir, path, name, file });
+        worker.postMessage(message);
       });
     } finally {
+      signal.removeEventListener('abort', cancel);
       worker.terminate();
     }
-    console.info(`share: added ${name} (${file.size} bytes) in ${Math.round(performance.now() - t0)} ms`);
   }
 
-  // The folder's entries: [{ name, kind, size, mtime, handle }], directories first.
+  // Which folder, for the worker.
+  place(path) {
+    return { root: this.share.handle ?? null, opfs: this.share.handle ? null : this.share.dir, path };
+  }
+
+  // Adds `dropped` (File objects and FileSystemDirectoryEntry's: sharetree.js droppedItems) to the
+  // folder at `path` (names under the share), one drop after another; resolves to how many files were
+  // added.
+  add(dropped, path = []) {
+    const list = [...dropped];
+    const what = list.some((d) => d.isDirectory) ? 'item' : 'file';
+    const p = this.job(`adding ${list.length === 1 ? list[0].name : count(list.length, what)}`, async (job) => {
+      if (this.readOnly) throw new Error('not in check mode (the guest\'s files must be the recording\'s)');
+      const before = this.queue;
+      let done;
+      this.queue = new Promise((resolve) => (done = resolve));
+      try {
+        await before;
+        return await this.addNow(list, path, job, what);
+      } finally {
+        done();
+        this.onchange();
+      }
+    });
+    return p.then((n) => n ?? 0);
+  }
+
+  async addNow(list, path, job, what) {
+    const t0 = performance.now();
+    this.problems = null;
+    const { signal } = job;
+    const found = await gather(list, { path, signal, onprogress: ({ files }) => job.say(`${count(files, 'file')} found`) });
+    const total = found.files;
+    const of = (n) => `${n.toLocaleString()} of ${count(total, 'file')}`;
+    const r = await this.work({ add: { ...this.place(path), items: found.items, confirm: list.some((d) => d.isDirectory) } }, {
+      signal,
+      ask: (question) => this.ask({ ...question, where: this.where(path) }),
+      onprogress: ({ files, bytes }) => job.say(`${total > 1 ? `${of(files)}, ` : ''}${mb(bytes)} of ${mb(found.bytes)} MB`, found.bytes > 0 ? Math.floor((100 * bytes) / found.bytes) : null),
+    });
+    // (Of one that was cancelled they don't matter.)
+    const problems = r.stopped === 'cancelled' ? [] : [...found.problems, ...r.problems];
+    const whole = !r.stopped && r.skipped === 0 && problems.length === 0;
+    const [first] = list;
+    const label = list.length > 1 ? count(list.length, what) : first.name;
+    const added = `${whole ? label : of(r.files)} (${whole && what === 'item' ? `${count(total, 'file')}, ` : ''}${size(r.bytes)})`;
+    const left = r.skipped > 0 ? `, ${r.skipped.toLocaleString()} left as they were` : '';
+    let text = whole || r.files + r.folders > 0 ? `added ${added}${left}; in the guest: ${this.where(path)}` : `nothing was added${left}`;
+    if (r.need !== undefined) text = `nothing was added: it needs ${mb(r.need)} MB, and the browser allows this page ${mb(r.free)} MB more`;
+    else if (r.stopped === 'full') text = `the browser allows this page no more storage: ${text}`;
+    else if (r.stopped === 'cancelled') text = `cancelled: ${text}`;
+    if (problems.length > 0) {
+      text += `; not added: ${problems[0].path}: ${problems[0].why}${problems.length > 1 ? `, and ${problems.length - 1} more (Files lists them)` : ''}`;
+      this.problems = { text: `Not added to ${this.where(path)}`, list: problems };
+    }
+    this.status(`share: ${text}`, r.stopped === 'full' || problems.length > 0, whole ? 15_000 : 30_000);
+    console.info(`share: ${text} in ${Math.round(performance.now() - t0)} ms`);
+    return r.files;
+  }
+
+  // The folder's entries: [{ name, kind, size, mtime, handle, file }], directories first.
   async list(path) {
     const dir = await this.folder(path);
     const out = [];
@@ -107,11 +178,11 @@ export class ShareFiles {
         continue;
       }
       try {
-        const f = await handle.getFile();
-        out.push({ name, kind: 'file', size: f.size, mtime: f.lastModified, handle });
+        const file = await handle.getFile();
+        out.push({ name, kind: 'file', size: file.size, mtime: file.lastModified, handle, file });
       } catch {
         // (Gone since, or open in the guest: listed without its size.)
-        out.push({ name, kind: 'file', size: null, mtime: null, handle });
+        out.push({ name, kind: 'file', size: null, mtime: null, handle, file: null });
       }
     }
     return out.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1));
@@ -121,95 +192,228 @@ export class ShareFiles {
   // saves it.
   async download(entry) {
     const file = await entry.handle.getFile();
+    this.offer(file, entry.name);
+    return file.size;
+  }
+
+  offer(blob, name) {
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = entry.name;
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
-    return file.size;
+  }
+
+  // Saves `names` in the folder at `path`, folders with everything in them, as one tar archive
+  // (sharetar.js). Resolves to its bytes, or null. Has to run in a click: the save picker wants one.
+  async save(names, path = [], { folder = false } = {}) {
+    const top = archiveName(folder ? names[0] : path.at(-1) ?? 'share');
+    const name = `${top}.tar`;
+    let to = null;
+    if (typeof window.showSaveFilePicker === 'function') {
+      try {
+        to = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'tar archive', accept: { 'application/x-tar': ['.tar'] } }] });
+      } catch (e) {
+        if (e?.name === 'AbortError') return null;
+      }
+    }
+    return this.job(`downloading ${to?.name ?? name}`, async (job) => {
+      this.problems = null;
+      const r = await this.work({ save: { ...this.place(path), names, top, to } }, {
+        signal: job.signal,
+        onprogress: ({ listed, bytes, total }) => (listed !== undefined ? job.say(`${listed.toLocaleString()} files and folders found`) :
+          job.say(`${mb(bytes)} of ${mb(total)} MB`, total > 0 ? Math.min(100, Math.floor((100 * bytes) / total)) : null)),
+      });
+      if (r.blob) this.offer(r.blob, name);
+      const n = r.problems.length;
+      const first = n > 0 ? `; ${r.problems[0].path}: ${r.problems[0].why}${n > 1 ? `, and ${n - 1} more (Files lists them)` : ''}` : '';
+      if (n > 0) this.problems = { text: `Missing or changed in ${to?.name ?? name}`, list: r.problems };
+      this.status(`share: ${r.blob ? 'downloading' : 'downloaded'} ${to?.name ?? name} (${count(r.files, 'file')}, ${size(r.bytes)})` +
+        `${r.special > 0 ? `, without ${r.special.toLocaleString()} device nodes, FIFOs or sockets` : ''}${first}`, n > 0, n > 0 ? 30_000 : 15_000);
+      return r.bytes;
+    });
   }
 }
 
+// Asks about the files of a dropped folder that are there already (`dialog`: console.html's
+// #files-ask): 'replace', 'skip' or null.
+export function askExisting(dialog, { count: n, files, names, where }) {
+  const part = (name) => dialog.querySelector(`[data-ask="${name}"]`);
+  part('what').textContent = `${n.toLocaleString()} of the ${count(files, 'file')} ${n === 1 ? 'is' : 'are'} in ${where} already:`;
+  part('names').textContent = `${names.join('\n')}${n > names.length ? `\nand ${(n - names.length).toLocaleString()} more` : ''}`;
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener('close', () => resolve(dialog.returnValue || null), { once: true }));
+}
+
 // The "Files" panel: the folder at `path` of `files` (a ShareFiles, or null: no shared directory,
-// `why` says why), with "Add files" (the `picker` input), "Up", "Refresh" and a download per file.
+// `why` says why), with what's being added and downloaded, "Add files" (the `picker` input), "Up",
+// "Refresh", and a download per file and folder and for the selected ones.
 export function filesPanel(panel, picker, files, why) {
   let path = [];
+  let selected = new Set(); // names in `path`
+  let listing = 0;
+  const element = (tag, className, text = '') => {
+    const e = document.createElement(tag);
+    if (className) e.className = className;
+    e.textContent = text;
+    return e;
+  };
   const button = (text, title, onclick) => {
-    const b = document.createElement('button');
-    b.textContent = text;
+    const b = element('button', '', text);
     if (title) b.title = title;
     b.onclick = onclick;
     return b;
   };
-  const show = async () => {
-    if (panel.hidden) return;
-    panel.replaceChildren();
-    const head = document.createElement('div');
-    head.className = 'head';
-    panel.append(head);
-    if (!files) {
-      head.textContent = why;
+  const enter = (to) => {
+    path = to;
+    selected = new Set();
+    show();
+  };
+
+  // What's under way, each with its Cancel, and what the last one couldn't do.
+  const jobs = element('div', 'jobs');
+  const showJobs = () => {
+    jobs.replaceChildren();
+    for (const job of files.jobs) {
+      const line = element('div', 'job');
+      const bar = element('progress');
+      bar.max = 100;
+      if (job.percent !== null) bar.value = job.percent;
+      line.append(element('span', '', job.text), bar, button('Cancel', 'End it: what is complete stays', job.cancel));
+      jobs.append(line);
+    }
+    const p = files.problems;
+    if (!p) return;
+    const box = element('div', 'problems');
+    box.append(element('b', '', `${p.text} (${p.list.length.toLocaleString()}):`));
+    for (const { path: at, why: reason } of p.list.slice(0, SHOWN)) box.append(element('div', '', `${at}: ${reason}`));
+    if (p.list.length > SHOWN) box.append(element('div', '', `and ${(p.list.length - SHOWN).toLocaleString()} more`));
+    box.append(button('OK', null, () => {
+      files.problems = null;
+      showJobs();
+    }));
+    jobs.append(box);
+  };
+
+  const download = async (entries) => {
+    const [e] = entries;
+    if (entries.length > 1 || e.kind === 'directory') {
+      await files.save(entries.map((x) => x.name), path, { folder: entries.length === 1 });
       return;
     }
-    const where = `${files.guestPath}${path.map((n) => `/${n}`).join('')}`;
-    head.append(`Shared folder ${files.share.name}${path.map((n) => `/${n}`).join('')}: ${where} in the guest`);
-    const tools = document.createElement('div');
-    tools.className = 'tools';
+    try {
+      const bytes = await files.download(e);
+      files.status(`share: downloading ${e.name} (${size(bytes)})`, false, 10_000);
+    } catch (err) {
+      files.status(`share: downloading ${e.name}: ${err.message}`, true, 30_000);
+    }
+  };
+
+  // The file's name can be dragged out: the URL must be there when the drag starts, so it's of the
+  // File taken when the button went down.
+  const draggable = (cell, e) => {
+    const name = element('span', '', e.name);
+    name.draggable = true;
+    name.title = 'Drag it out of the page to save it there';
+    name.onpointerdown = () => e.handle.getFile().then((f) => (e.file = f), () => {});
+    name.ondragstart = (event) => {
+      const url = URL.createObjectURL(e.file);
+      event.dataTransfer.setData('DownloadURL', dragUrl(e.name, url));
+      event.dataTransfer.effectAllowed = 'copy';
+      name.ondragend = () => setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    };
+    cell.append(name);
+  };
+
+  const table = (entries, tools) => {
+    const t = document.createElement('table');
+    const some = button('', 'Save the selected files and folders on this device, as one tar archive', () => download(entries.filter((e) => selected.has(e.name))));
+    const all = document.createElement('input');
+    const boxes = [];
+    const picked = () => {
+      some.hidden = selected.size === 0;
+      some.textContent = `Download selected (${selected.size})`;
+      all.checked = selected.size === entries.length;
+      all.indeterminate = selected.size > 0 && !all.checked;
+    };
+    const box = (input, label, onchange) => {
+      Object.assign(input, { type: 'checkbox', title: label, onchange });
+      input.setAttribute('aria-label', label);
+      return input;
+    };
+    const head = t.insertRow();
+    head.insertCell().append(box(all, 'Select all', () => {
+      selected = new Set(all.checked ? entries.map((e) => e.name) : []);
+      for (const b of boxes) b.checked = all.checked;
+      picked();
+    }));
+    Object.assign(head.insertCell(), { colSpan: 3, textContent: 'All' });
+    const drags = canDragOut();
+    for (const e of entries) {
+      const row = t.insertRow();
+      const b = box(document.createElement('input'), `Select ${e.name}`, () => {
+        if (b.checked) selected.add(e.name);
+        else selected.delete(e.name);
+        picked();
+      });
+      b.checked = selected.has(e.name);
+      boxes.push(b);
+      row.insertCell().append(b);
+      const name = row.insertCell();
+      name.className = 'name';
+      if (drags && e.file) draggable(name, e);
+      else name.textContent = e.kind === 'directory' ? `${e.name}/` : e.name;
+      row.insertCell().textContent = e.kind === 'directory' ? '' : e.size === null ? '?' : size(e.size);
+      const cell = row.insertCell();
+      if (e.kind === 'directory') cell.append(button('Open', null, () => enter([...path, e.name])), ' ');
+      cell.append(button('Download', e.kind === 'directory' ? `Save ${e.name} with everything in it on this device, as a tar archive` : `Save ${e.name} on this device`, () => download([e])));
+    }
+    picked();
+    tools.append(' ', some);
+    return t;
+  };
+
+  const show = async () => {
+    if (panel.hidden) return;
+    if (!files) {
+      panel.replaceChildren(element('div', 'head', why));
+      return;
+    }
+    const mine = ++listing;
+    const parts = [element('div', 'head', `Shared folder ${files.share.name}${path.map((n) => `/${n}`).join('')}: ${files.where(path)} in the guest`)];
+    const tools = element('div', 'tools');
     if (!files.readOnly) {
-      tools.append(button('Add files', 'Put files from this device into this folder (or drop them on the page)', () => picker.click()), ' ');
+      tools.append(button('Add files', 'Put files from this device into this folder (or drop files and folders on the page)', () => picker.click()), ' ');
     }
-    if (path.length > 0) {
-      tools.append(button('Up', 'The folder above', () => {
-        path = path.slice(0, -1);
-        show();
-      }), ' ');
-    }
+    if (path.length > 0) tools.append(button('Up', 'The folder above', () => enter(path.slice(0, -1))), ' ');
     tools.append(button('Refresh', 'List the folder again', show), ' ', button('Close', null, () => {
       panel.hidden = true;
     }));
-    panel.append(tools);
+    parts.push(tools, jobs);
+    showJobs();
+    if (!panel.contains(jobs)) panel.replaceChildren(...parts);
     let entries;
     try {
       entries = await files.list(path);
     } catch (e) {
-      panel.append(`can't list it: ${e.message}`);
-      return;
+      parts.push(`can't list it: ${e.message}`);
     }
-    if (entries.length === 0) {
-      const empty = document.createElement('div');
-      empty.textContent = files.readOnly ? 'empty' :
-        `empty: drop files on the page or "Add files"; to download a guest's file here, copy it into ${files.guestPath}`;
-      panel.append(empty);
-      return;
+    if (mine !== listing) return; // (listed again meanwhile)
+    if (entries?.length === 0) {
+      parts.push(element('div', '', files.readOnly ? 'empty' :
+        `empty: drop files and folders on the page or "Add files"; to download a guest's file here, copy it into ${files.guestPath}`));
+    } else if (entries) {
+      selected = new Set(entries.map((e) => e.name).filter((n) => selected.has(n)));
+      parts.push(table(entries, tools));
     }
-    const table = document.createElement('table');
-    for (const e of entries) {
-      const row = table.insertRow();
-      row.insertCell().textContent = e.kind === 'directory' ? `${e.name}/` : e.name;
-      row.insertCell().textContent = e.kind === 'directory' ? '' : e.size === null ? '?' : size(e.size);
-      const cell = row.insertCell();
-      if (e.kind === 'directory') {
-        cell.append(button('Open', null, () => {
-          path = [...path, e.name];
-          show();
-        }));
-      } else {
-        cell.append(button('Download', `Save ${e.name} on this device`, async () => {
-          try {
-            const bytes = await files.download(e);
-            files.status(`share: downloading ${e.name} (${size(bytes)})`, false, 10_000);
-          } catch (err) {
-            files.status(`share: downloading ${e.name}: ${err.message}`, true, 30_000);
-          }
-        }));
-      }
-    }
-    panel.append(table);
+    panel.replaceChildren(...parts);
   };
   if (files) {
     files.onchange = show;
+    files.onjobs = showJobs;
     picker.onchange = () => {
       const picked = [...picker.files];
       picker.value = '';
@@ -218,6 +422,9 @@ export function filesPanel(panel, picker, files, why) {
   }
   return { show, toggle: () => {
     panel.hidden = !panel.hidden;
+    show();
+  }, open: () => {
+    panel.hidden = false;
     show();
   } };
 }
