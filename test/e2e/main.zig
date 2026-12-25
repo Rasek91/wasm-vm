@@ -29,8 +29,9 @@
 //!             offering "Restore the disk only": a boot with the disk as it was
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
-//!             after reloads each has its own only, both in OPFS; then the second one is removed
-//!             and its files are gone
+//!             after reloads each has its own only, both in OPFS; then the start page in another tab
+//!             lists the first as running there and refuses to delete it, renames the second one and
+//!             deletes it, and its files are gone
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads
@@ -813,6 +814,18 @@ const Page = struct {
         }
     }
 
+    /// waitEvaluate for a page that runs no machine (the start page).
+    fn soon(p: *Page, arena: std.mem.Allocator, expression: []const u8, timeout_s: u32) !?[]const u8 {
+        const deadline = p.run.seconds() + @as(f64, @floatFromInt(timeout_s));
+        while (p.run.seconds() < deadline) {
+            if (p.cdp.evaluate(arena, p.session, expression)) |value| {
+                if (value.len > 0) return value;
+            } else |err| if (err != error.Exception and err != error.CommandFailed and err != error.BadAnswer) return err;
+            try p.run.io.sleep(.fromMilliseconds(250), .awake);
+        }
+        return null;
+    }
+
     /// Waits until the guest's output after `from` has `text`.
     fn waitOutput(p: *Page, arena: std.mem.Allocator, from: usize, text: []const u8, timeout_s: u32) !f64 {
         const run = p.run;
@@ -1269,7 +1282,8 @@ fn editSnapshot(p: *Page, arena: std.mem.Allocator, js: []const u8) !void {
 }
 
 /// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.
-/// Each keeps its own file over a reload, and removing the second frees its storage.
+/// Each keeps its own file over a reload, and removing the second frees its storage: on the start
+/// page's list, in another tab, where the default one is shown as running.
 fn vms(p: *Page, arena: std.mem.Allocator) !void {
     const run = p.run;
     try p.open(arena, .plain);
@@ -1290,17 +1304,78 @@ fn vms(p: *Page, arena: std.mem.Allocator) !void {
     try p.open(arena, .plain);
     _ = try p.check(arena, .{ .command = "cat /root/e2e-vm", .expect = &.{ours}, .reject = &.{theirs} });
     try overlayInOpfs(p, arena);
+    try vmList(p, arena, id);
+    const other = try p.evaluate(arena, "window.vmVms.create('e2e').then((vm) => vm.id)");
     const left = try p.evaluate(arena, try std.fmt.allocPrint(arena,
         \\(async () => {{ await window.vmVms.remove('{s}');
         \\  const vms = await (await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm')).getDirectoryHandle('vms');
         \\  const names = []; for await (const name of vms.keys()) names.push(name);
         \\  return JSON.stringify({{ gone: !names.includes('{s}'), listed: (await window.vmVms.list()).map((v) => v.id === window.vmVms.current.id) }}); }})()
-    , .{ id, id }));
+    , .{ other, other }));
     if (!std.mem.eql(u8, left, "{\"gone\":true,\"listed\":[true]}")) {
         run.log("FAIL: after removing the second VM: {s}", .{left});
         return error.CheckFailed;
     }
     run.log("ok: the second VM is removed, the default one is listed", .{});
+}
+
+/// The start page's list of VMs in a second tab, while the page's tab runs the image's default VM:
+/// it says so and doesn't start it again; VM `id` (off, with disk writes) is renamed and deleted there.
+fn vmList(p: *Page, arena: std.mem.Allocator, id: []const u8) !void {
+    const run = p.run;
+    const site = run.page_url[0 .. std.mem.findAny(u8, run.page_url, "?#") orelse run.page_url.len];
+    if (!std.mem.endsWith(u8, site, "console.html")) return;
+    const target = try p.cdp.call(arena, null, "Target.createTarget", .{ .url = site[0 .. site.len - "console.html".len] });
+    const target_id = getString(target, "targetId") orelse return error.BadAnswer;
+    defer _ = p.cdp.call(arena, null, "Target.closeTarget", .{ .targetId = target_id }) catch {};
+    const attached = try p.cdp.call(arena, null, "Target.attachToTarget", .{ .targetId = target_id, .flatten = true });
+    var tab: Page = .{ .run = run, .cdp = p.cdp, .session = getString(attached, "sessionId") orelse return error.BadAnswer };
+
+    const default = try p.evaluate(arena, "window.vmVms.current.id");
+    // (`card(id)`, `button(id, text)` and what the dialog says, for the steps below.)
+    const helpers =
+        \\window.vmLanding.ready.then(() => { window.card = (id) => document.querySelector(`[data-vm="${id}"]`);
+        \\  window.button = (id, text) => [...card(id).querySelectorAll('button')].find((b) => b.textContent === text); return 'ready'; })
+    ;
+    _ = try tab.soon(arena, helpers, 60) orelse return error.Timeout;
+    const steps = [_]struct { what: []const u8, do: []const u8 = "''", until: []const u8 }{
+        .{
+            .what = "the default VM is shown as running in another tab, the second one as off",
+            .until = try std.fmt.allocPrint(arena, "card('{s}')?.dataset.state === 'running' && button('{s}', 'Start').disabled && card('{s}')?.dataset.state === 'off' ? card('{s}').innerText : ''", .{ default, default, id, id }),
+        },
+        .{
+            .what = "Delete of the running one is refused",
+            .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{default}),
+            .until = "document.getElementById('ask').open && document.getElementById('ask-ok').hidden ? document.getElementById('ask-text').innerText : ''",
+        },
+        .{
+            .what = "Rename",
+            .do = try std.fmt.allocPrint(arena, "document.getElementById('ask').close(), button('{s}', 'Rename').click(), document.getElementById('ask-name').value = 'My <i>box</i>', document.getElementById('ask-ok').click(), ''", .{id}),
+            .until = try std.fmt.allocPrint(arena, "!document.getElementById('ask').open && card('{s}').querySelector('h3').innerHTML === 'My &lt;i&gt;box&lt;/i&gt;' ? card('{s}').innerText : ''", .{ id, id }),
+        },
+        .{
+            .what = "Delete says what goes",
+            .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{id}),
+            .until = "document.getElementById('ask').open && /wrote to its disk \\(.* [KMG]B\\)/.test(document.getElementById('ask-text').innerText) ? document.getElementById('ask-text').innerText : ''",
+        },
+        .{
+            .what = "deleted: its card and its files are gone, the running one's stay",
+            .do = "document.getElementById('ask-ok').click(), ''",
+            .until = try std.fmt.allocPrint(arena,
+                \\(async () => {{ const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm'); const names = [];
+                \\  for (const dir of ['vms', 'disks']) for await (const name of (await root.getDirectoryHandle(dir)).keys()) names.push(name);
+                \\  return !card('{s}') && !names.includes('{s}') && names.length > 1 ? names.join(' ') : ''; }})()
+            , .{ id, id }),
+        },
+    };
+    for (steps) |step| {
+        _ = try tab.evaluate(arena, step.do);
+        const got = try tab.soon(arena, step.until, 30) orelse {
+            run.log("FAIL: the start page's list: {s}; the page: {s}", .{ step.what, try tab.evaluate(arena, "document.body.innerText.slice(0, 1500)") });
+            return error.CheckFailed;
+        };
+        run.log("ok: the start page's list: {s}: {s}", .{ step.what, try std.mem.replaceOwned(u8, arena, got, "\n", " ") });
+    }
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An

@@ -298,7 +298,7 @@ import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './r
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, readVm, removeVm, updateVm } from './vms.js';
+import { createVm, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, readVm, removeVm, showRunning, updateVm } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -479,13 +479,17 @@ const POWER_TEXT = { starting: 'Starting', on: 'Running', stopping: 'Powering of
 const powerBox = document.getElementById('power');
 const powerButton = document.getElementById('power-button');
 let powerState = null;
+// (Set once the page has its VM: the start page's list says that it runs.)
+let runs = null;
+const poweredOn = (state) => ['starting', 'on', 'stopping', 'rebooting'].includes(state);
 function setPower(state) {
   if (state === powerState) return;
   powerState = state;
   document.body.dataset.power = state;
   document.getElementById('power-state').textContent = POWER_TEXT[state];
   powerButton.classList.toggle('busy', ['starting', 'stopping', 'rebooting'].includes(state));
-  const running = ['starting', 'on', 'stopping', 'rebooting'].includes(state);
+  const running = poweredOn(state);
+  runs?.(running);
   document.getElementById('power-on').hidden = running;
   document.getElementById('power-on').title = running || state === 'off' ? 'The guest powered off: start the machine again (the disks keep their writes)' :
     'The machine stopped: start it again (the page loads again)';
@@ -532,12 +536,13 @@ for (const id of ['home', 'settings-start-page']) {
   });
 }
 
-// The last machine started in this browser, for the start page's "Start again": this URL without
-// the one-shot options (?resume=, ?restore=, ?import=, ?replay=, ?fresh=, #reset) and the secrets (the Wisp
-// token, a Tailscale auth key, a registry's credentials), which the start page puts back from what
-// it remembers.
+// The last machine started in this browser, for the start page, which starts a VM with these options
+// again if none are remembered for it (it was started from a link): its id, and this URL without the
+// one-shot options (?resume=, ?restore=, ?import=, ?replay=, ?fresh=, #reset) and the secrets (the
+// Wisp token, a Tailscale auth key, a registry's credentials), which the start page puts back from
+// what it remembers.
 const LAST_KEY = 'wasm-vm-last';
-function rememberLast(summary) {
+function rememberLast() {
   try {
     const url = new URL(location.href);
     for (const k of ['resume', 'restore', 'import', 'replay', 'fresh']) url.searchParams.delete(k);
@@ -546,8 +551,7 @@ function rememberLast(summary) {
     const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',');
     const q = tidy(url.searchParams);
     const h = tidy(hash);
-    localStorage.setItem(LAST_KEY, JSON.stringify({ href: `${url.origin}${url.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`, at: Date.now(), summary,
-      ...(vmId ? { vm: vm.name } : {}) }));
+    localStorage.setItem(LAST_KEY, JSON.stringify({ href: `${url.origin}${url.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`, at: Date.now(), vm: vm?.id }));
   } catch {
     // (storage off: nothing remembered)
   }
@@ -1236,6 +1240,8 @@ async function main() {
     vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
     place = placeOf(vm, image.disks);
     holdVm(vm.id);
+    runs = showRunning(vm.id);
+    runs(poweredOn(powerState));
     // (What it wrote before images of other sites had disks of their own could be the site's.)
     if (vm.owner && (await hasWrites((await defaultPlace(of)).disks).catch(() => false))) {
       logEvent('storage', 'info', `the disk writes and snapshots saved earlier for disks like this image's aren't given to it: it's from ${vm.owner}, ` +
@@ -2063,7 +2069,7 @@ async function main() {
           logEvent('boot', 'info', `the machine runs (${nCpus} vCPU${nCpus === 1 ? '' : 's'})`);
           setPower('on');
           if (vm && !vm.unsaved) updateVm(vm.id, (v) => ({ ...v, lastRun: Date.now() })).catch((e) => console.warn(`vms: ${e.message}`));
-          if (boots === 1) rememberLast(`${build}, ${ramMiB} MiB${network ? `, network ${network.mode}` : ''}${screen ? ', display' : ''}`);
+          if (boots === 1) rememberLast();
         }
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;

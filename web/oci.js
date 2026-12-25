@@ -150,23 +150,6 @@ async function directory(path) {
   }
 }
 
-// { files, bytes } under a directory handle (null: none).
-async function usage(dir) {
-  const out = { files: 0, bytes: 0 };
-  if (!dir) return out;
-  for await (const h of dir.values()) {
-    if (h.kind === 'directory') {
-      const u = await usage(h);
-      out.files += u.files;
-      out.bytes += u.bytes;
-    } else {
-      out.files++;
-      out.bytes += (await h.getFile()).size;
-    }
-  }
-  return out;
-}
-
 async function json(dir, name) {
   try {
     return JSON.parse(await (await (await dir.getFileHandle(name)).getFile()).text());
