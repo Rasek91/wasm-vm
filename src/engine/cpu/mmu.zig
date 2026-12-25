@@ -2,7 +2,8 @@
 //! TTBR0_EL1 (bit 55 clear) and TTBR1_EL1 (bit 55 set), walks starting at level 0, 1 or 2 by
 //! TCR_EL1.TxSZ, block mappings at levels 1 and 2, and the ARMv8.0 permission model: AP and
 //! APTable, UXN/PXN and their table forms, WXN, no privileged execution of EL0-writable pages,
-//! and no execution from Device memory; and E0PD (ARMv8.5: EL0 accesses to a half fault).
+//! and no execution from Device memory; PAN (ARMv8.1: EL1's loads and stores to pages that EL0 may
+//! access fault) and E0PD (ARMv8.5: EL0 accesses to a half fault).
 //! Hardware access flag management is ARMv8.1, so AF = 0 faults.
 //!
 //! The walk reads descriptors from guest RAM through the bus; descriptors anywhere else give a
@@ -41,6 +42,19 @@ pub const Fault = struct {
 
 pub const Access = enum { read, write, fetch };
 
+/// Whose permissions apply to an access: EL0's (also to LDTR and STTR at EL1) or EL1's, without or
+/// with PSTATE.PAN (which doesn't matter to fetches).
+pub const As = enum {
+    el0,
+    el1,
+    el1_pan,
+
+    /// Those of the vCPU's fetches, and of its loads and stores but LDTR and STTR.
+    pub fn of(s: *const State) As {
+        return if (s.el == 0) .el0 else if (s.pan == 0) .el1 else .el1_pan;
+    }
+};
+
 /// A successful translation.
 pub const Mapping = struct {
     /// The PA of the page.
@@ -50,6 +64,8 @@ pub const Mapping = struct {
     /// What the EL of the access may do with the page, for filling the fast TLB.
     readable: bool = true,
     writable: bool = true,
+    /// Whether EL0 may access it: EL1 may not, with PSTATE.PAN.
+    user: bool = false,
     /// Whether the mapping is global (else it belongs to the current ASID), and log2 of its
     /// size (for TLBI by VA).
     global: bool = true,
@@ -70,16 +86,16 @@ const oa_mask: u64 = 0x0000_ffff_ffff_f000;
 const desc_af = 1 << 10;
 const desc_ng = 1 << 11;
 
-/// Translates `va` for an access of `kind` with the permissions of `el`, through the TLB.
+/// Translates `va` for an access of `kind` with the permissions of `as`, through the TLB.
 /// With the MMU off, VA = PA; data accesses then count as Normal memory rather than Device, so
 /// unaligned ones don't fault (deviation: the bare tests rely on it, and QEMU is lenient too).
-pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Access, el: u1) Result {
+pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Access, as: As) Result {
     const sctlr = s.get(.sctlr_el1);
     if (sctlr & sysreg.sctlr_m == 0) return .{ .ok = .{ .pa = va & ~@as(u64, 0xfff) } };
 
     const h = halfOf(s, va) orelse return .{ .fault = .{ .kind = .translation } };
     // E0PD: EL0 can't reach that half at all, mapped or not (a level 0 translation fault).
-    if (el == 0 and s.get(.tcr_el1) & @as(u64, if (h.upper) sysreg.tcr_e0pd1 else sysreg.tcr_e0pd0) != 0)
+    if (as == .el0 and s.get(.tcr_el1) & @as(u64, if (h.upper) sysreg.tcr_e0pd1 else sysreg.tcr_e0pd0) != 0)
         return .{ .fault = .{ .kind = .translation } };
     const page = tlb.normalize(va) & ~@as(u64, 0xfff);
     const asid = sysreg.asid(s);
@@ -94,7 +110,7 @@ pub fn translate(bus: *const Bus, s: *const State, t: *Tlb, va: u64, kind: Acces
         t.insert(cached);
         break :blk t.lookup(page, asid).?;
     };
-    return check(entry, kind, el, sctlr);
+    return check(entry, kind, as, sctlr);
 }
 
 /// Which half of the VA space `va` is in, and its size; null if it is in neither (a
@@ -128,23 +144,29 @@ pub fn probe(bus: *const Bus, s: *const State, t: *Tlb, va: u64) ?Probe {
 }
 
 /// Applies the permissions of a TLB entry to an access.
-fn check(e: *const tlb.Entry, kind: Access, el: u1, sctlr: u64) Result {
+fn check(e: *const tlb.Entry, kind: Access, as: As, sctlr: u64) Result {
     const el0 = e.ap & 1 != 0;
     const read_only = e.ap & 2 != 0;
     const el0_writable = el0 and !read_only;
+    const allowed = switch (as) {
+        .el0 => el0,
+        .el1 => true,
+        .el1_pan => !el0,
+    };
     const wxn = sctlr & sysreg.sctlr_wxn != 0;
     const m: Mapping = .{
         .pa = e.pa,
         .attr = e.attr,
-        .readable = el == 1 or el0,
-        .writable = !read_only and (el == 1 or el0),
+        .readable = allowed,
+        .writable = !read_only and allowed,
+        .user = el0,
         .global = e.global,
         .shift = e.shift,
     };
     const ok = switch (kind) {
         .read => m.readable,
         .write => m.writable,
-        .fetch => if (el == 0)
+        .fetch => if (as == .el0)
             !e.uxn and !(wxn and el0_writable)
         else
             !e.pxn and !el0_writable and !(wxn and !read_only) and !m.device(),
@@ -206,10 +228,10 @@ fn walk(bus: *const Bus, s: *const State, va: u64, upper: bool, inputsize: u7) W
     }
 }
 
-/// AT S1E1R/W and S1E0R/W: the PAR_EL1 value for translating `va` (vm/machine.zig `translateAt`, which
-/// translates through the machine, does the same).
-pub fn at(bus: *const Bus, s: *const State, t: *Tlb, va: u64, write: bool, el: u1) u64 {
-    return par(translate(bus, s, t, va, if (write) .write else .read, el));
+/// AT S1E1R/W, S1E1RP/WP and S1E0R/W: the PAR_EL1 value for translating `va` (vm/machine.zig
+/// `translateAt`, which translates through the machine, does the same).
+pub fn at(bus: *const Bus, s: *const State, t: *Tlb, va: u64, write: bool, as: As) u64 {
+    return par(translate(bus, s, t, va, if (write) .write else .read, as));
 }
 
 /// The PAR_EL1 value for the result of an AT.
@@ -285,41 +307,41 @@ test "4-level walk, block mappings and the TTBR1 half" {
     p.put(l1, 1, 0x4000_0000 | valid | desc_af);
     t.state.set(.ttbr0_el1, l0 | 5 << 48);
 
-    const r = translate(&t.machine.bus, &t.state, tl, va, .read, 1);
+    const r = translate(&t.machine.bus, &t.state, tl, va, .read, .el1);
     try std.testing.expectEqual(0x4001_2abc & ~@as(u64, 0xfff), r.ok.pa);
     try std.testing.expectEqual(0xff, r.ok.attr);
-    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, 1).ok.pa);
-    const dev = translate(&t.machine.bus, &t.state, tl, 0x4567_8000, .read, 1).ok;
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, .el1).ok.pa);
+    const dev = translate(&t.machine.bus, &t.state, tl, 0x4567_8000, .read, .el1).ok;
     try std.testing.expectEqual(0x4567_8000, dev.pa);
     try std.testing.expect(dev.device());
     // Unmapped: a translation fault at the level of the invalid descriptor.
-    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 1 }, translate(&t.machine.bus, &t.state, tl, 0x8000_0000, .read, 1).fault);
-    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 3 }, translate(&t.machine.bus, &t.state, tl, va + 0x1000, .read, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 1 }, translate(&t.machine.bus, &t.state, tl, 0x8000_0000, .read, .el1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 3 }, translate(&t.machine.bus, &t.state, tl, va + 0x1000, .read, .el1).fault);
     // Not canonical, and the TTBR1 half with nothing mapped.
-    try std.testing.expectEqual(Fault{ .kind = .translation }, translate(&t.machine.bus, &t.state, tl, 0x0001_0000_0000_0000, .read, 1).fault);
-    try std.testing.expectEqual(Fault{ .kind = .walk_abort }, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0000_0000, .read, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .translation }, translate(&t.machine.bus, &t.state, tl, 0x0001_0000_0000_0000, .read, .el1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .walk_abort }, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0000_0000, .read, .el1).fault);
     t.state.set(.ttbr1_el1, l0);
-    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 1).ok.pa);
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, .el1).ok.pa);
     // E0PD1: EL0 gets a level 0 translation fault in the upper half, EL1 doesn't.
     t.state.set(.tcr_el1, t.state.get(.tcr_el1) | sysreg.tcr_e0pd1);
-    try std.testing.expectEqual(Fault{ .kind = .translation }, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 0).fault);
-    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, 1).ok.pa);
+    try std.testing.expectEqual(Fault{ .kind = .translation }, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, .el0).fault);
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0xffff_0000_0023_4567, .read, .el1).ok.pa);
     t.state.set(.tcr_el1, t.state.get(.tcr_el1) & ~@as(u64, sysreg.tcr_e0pd1));
 
     // A cached walk is used while its final descriptor holds the same value: a change to it
     // shows at once, TLBI or not.
     const block = 0x4020_0000 | valid | desc_af | attr_normal | desc_ng;
     p.put(l2, 1, block | ap_ro);
-    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, .el1).fault);
     p.put(l2, 1, 0);
-    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 2 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, .el1).fault);
     // Table descriptors above it are cached until a TLBI.
     p.put(l2, 1, block);
-    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, 1).ok.pa);
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .write, .el1).ok.pa);
     p.put(l1, 0, 0);
-    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).ok.pa);
+    try std.testing.expectEqual(0x4023_4000, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, .el1).ok.pa);
     tl.flushVa(0x20_0000, 5);
-    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 1 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .translation, .level = 1 }, translate(&t.machine.bus, &t.state, tl, 0x23_4567, .read, .el1).fault);
     // The global 1 GiB block is still cached for every ASID.
     t.state.set(.ttbr0_el1, l0 | 6 << 48);
     try std.testing.expect(tl.lookup(0x4567_8000, 6) != null);
@@ -348,43 +370,50 @@ test "permissions" {
     for (pages, 0..) |d, i| p.put(l3, i, 0x4000_0000 + 0x1000 * i | d);
     t.state.set(.ttbr0_el1, l1);
 
-    const Case = struct { page: u64, kind: Access, el: u1, ok: bool };
+    const Case = struct { page: u64, kind: Access, as: As, ok: bool };
     const cases = [_]Case{
-        .{ .page = 0, .kind = .write, .el = 1, .ok = true },
-        .{ .page = 0, .kind = .read, .el = 0, .ok = false },
-        .{ .page = 0, .kind = .fetch, .el = 0, .ok = true }, // execute-only at EL0
-        .{ .page = 1, .kind = .write, .el = 0, .ok = true },
-        .{ .page = 1, .kind = .fetch, .el = 1, .ok = false },
-        .{ .page = 1, .kind = .fetch, .el = 0, .ok = true },
-        .{ .page = 2, .kind = .write, .el = 1, .ok = false },
-        .{ .page = 2, .kind = .read, .el = 0, .ok = true },
-        .{ .page = 2, .kind = .fetch, .el = 1, .ok = false },
-        .{ .page = 2, .kind = .fetch, .el = 0, .ok = true },
-        .{ .page = 3, .kind = .fetch, .el = 1, .ok = true },
-        .{ .page = 3, .kind = .fetch, .el = 0, .ok = false },
-        .{ .page = 5, .kind = .fetch, .el = 1, .ok = false },
-        .{ .page = 5, .kind = .read, .el = 1, .ok = true },
+        .{ .page = 0, .kind = .write, .as = .el1, .ok = true },
+        .{ .page = 0, .kind = .read, .as = .el0, .ok = false },
+        .{ .page = 0, .kind = .fetch, .as = .el0, .ok = true }, // execute-only at EL0
+        .{ .page = 1, .kind = .write, .as = .el0, .ok = true },
+        .{ .page = 1, .kind = .fetch, .as = .el1, .ok = false },
+        .{ .page = 1, .kind = .fetch, .as = .el0, .ok = true },
+        .{ .page = 2, .kind = .write, .as = .el1, .ok = false },
+        .{ .page = 2, .kind = .read, .as = .el0, .ok = true },
+        .{ .page = 2, .kind = .fetch, .as = .el1, .ok = false },
+        .{ .page = 2, .kind = .fetch, .as = .el0, .ok = true },
+        .{ .page = 3, .kind = .fetch, .as = .el1, .ok = true },
+        .{ .page = 3, .kind = .fetch, .as = .el0, .ok = false },
+        .{ .page = 5, .kind = .fetch, .as = .el1, .ok = false },
+        .{ .page = 5, .kind = .read, .as = .el1, .ok = true },
+        // PAN: EL1 has no access to what EL0 may read or write, but fetches as without it.
+        .{ .page = 0, .kind = .write, .as = .el1_pan, .ok = true },
+        .{ .page = 1, .kind = .read, .as = .el1_pan, .ok = false },
+        .{ .page = 1, .kind = .write, .as = .el1_pan, .ok = false },
+        .{ .page = 2, .kind = .read, .as = .el1_pan, .ok = false },
+        .{ .page = 3, .kind = .read, .as = .el1_pan, .ok = true },
+        .{ .page = 3, .kind = .fetch, .as = .el1_pan, .ok = true },
     };
     for (cases, 0..) |c, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        const r = translate(&t.machine.bus, &t.state, tl, 0x1000 * c.page + 8, c.kind, c.el);
+        const r = translate(&t.machine.bus, &t.state, tl, 0x1000 * c.page + 8, c.kind, c.as);
         if (c.ok) {
             try std.testing.expectEqual(0x4000_0000 + 0x1000 * c.page, r.ok.pa);
         } else try std.testing.expectEqual(Fault{ .kind = .permission, .level = 3 }, r.fault);
     }
-    try std.testing.expectEqual(Fault{ .kind = .access_flag, .level = 3 }, translate(&t.machine.bus, &t.state, tl, 0x4000, .read, 1).fault);
+    try std.testing.expectEqual(Fault{ .kind = .access_flag, .level = 3 }, translate(&t.machine.bus, &t.state, tl, 0x4000, .read, .el1).fault);
     // WXN: writable means not executable.
     t.state.set(.sctlr_el1, t.state.get(.sctlr_el1) | sysreg.sctlr_wxn);
-    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 3 }, translate(&t.machine.bus, &t.state, tl, 0x0, .fetch, 1).fault);
-    try std.testing.expect(translate(&t.machine.bus, &t.state, tl, 0x3000, .fetch, 1) == .ok);
+    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 3 }, translate(&t.machine.bus, &t.state, tl, 0x0, .fetch, .el1).fault);
+    try std.testing.expect(translate(&t.machine.bus, &t.state, tl, 0x3000, .fetch, .el1) == .ok);
     // APTable[0] in the level 2 table descriptor takes EL0 access away below it.
     p.put(l2, 0, l3 | valid | table_bit | 1 << 61);
     tl.flushAll();
-    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 3 }, translate(&t.machine.bus, &t.state, tl, 0x1000, .read, 0).fault);
+    try std.testing.expectEqual(Fault{ .kind = .permission, .level = 3 }, translate(&t.machine.bus, &t.state, tl, 0x1000, .read, .el0).fault);
     // AT reports the result in PAR_EL1.
-    try std.testing.expectEqual(0xff << 56 | 0x4000_1000 | 0b11 << 7, at(&t.machine.bus, &t.state, tl, 0x1000, true, 1));
-    try std.testing.expectEqual(1 << 11 | 0b001111 << 1 | 1, at(&t.machine.bus, &t.state, tl, 0x1000, false, 0));
-    try std.testing.expectEqual(1 << 11 | 0b000110 << 1 | 1, at(&t.machine.bus, &t.state, tl, 0x20_0000, false, 1));
+    try std.testing.expectEqual(0xff << 56 | 0x4000_1000 | 0b11 << 7, at(&t.machine.bus, &t.state, tl, 0x1000, true, .el1));
+    try std.testing.expectEqual(1 << 11 | 0b001111 << 1 | 1, at(&t.machine.bus, &t.state, tl, 0x1000, false, .el0));
+    try std.testing.expectEqual(1 << 11 | 0b000110 << 1 | 1, at(&t.machine.bus, &t.state, tl, 0x20_0000, false, .el1));
 }
 
 test Fault {
