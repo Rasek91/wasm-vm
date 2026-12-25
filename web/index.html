@@ -90,6 +90,7 @@ aarch64
             <div class="field"><label for="f-ram">RAM</label><select id="f-ram" name="ram"></select></div>
             <div class="field"><label for="f-smp">CPUs</label><select id="f-smp" name="smp"></select></div>
           </div>
+          <div class="field" id="f-disk-box"><label for="f-disk">Disk</label><select id="f-disk" name="disk"></select></div>
           <div class="field">
             <span class="label">Engine</span>
             <div class="choices" role="radiogroup" aria-label="Engine">
@@ -201,6 +202,7 @@ aarch64
             <button id="defaults" class="btn ghost" data-icon="undo" type="button" title="Forget the settings remembered for this machine">Defaults</button>
           </div>
           <button id="start" class="btn primary big wide" data-icon="power" type="button">Start</button>
+          <button id="create" class="btn wide" data-icon="plus" type="button">Create without starting</button>
           <p class="fine">Tokens and keys are never in a link or a URL: Start hands them to the console in this tab. A Wisp token is
             remembered in this browser too, for its server only, and goes to that server only, in the WebSocket's handshake; a Tailscale
             auth key stays in this tab only.</p>
@@ -217,6 +219,8 @@ aarch64
       <h2 id="ask-title"></h2>
       <div id="ask-text"></div>
       <div class="field" id="ask-name-box"><label for="ask-name">Name</label><input id="ask-name" maxlength="64" spellcheck="false" autocomplete="off"></div>
+      <div id="ask-more"></div>
+      <div id="ask-progress" class="muted small" role="status"></div>
       <div id="ask-problem" class="problem" role="alert" hidden></div>
       <div class="row ask-actions">
         <button id="ask-cancel" class="btn" type="button"></button>

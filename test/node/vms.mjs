@@ -4,7 +4,9 @@
 // tabs at once, a record of a newer page or a damaged one; two VMs of one image with their own
 // writes and snapshots (and a snapshot of one imported into the other), ?vm='s check of the image,
 // the settings of each, images of other origins (which get nothing of the page's own), compaction,
-// a VM's removal, which frees its files and nobody else's, and what the start page's list says of
+// a VM's removal, which frees its files and nobody else's, clones (of the disks as they are or as a
+// snapshot has them, with the snapshots or without, interrupted at every step, stopped, without room,
+// of a VM that is open), VMs with a disk bigger than the image's, and what the start page's list says of
 // each: its state (from the locks and the records), its size, its name.
 // Part of `zig build test`:
 //   node test/node/vms.mjs
@@ -29,7 +31,7 @@ const step = (needsRoom = false) => {
 
 class FakeFile {
   constructor(name) {
-    Object.assign(this, { kind: 'file', name, data: new Uint8Array(0), open: false });
+    Object.assign(this, { kind: 'file', name, data: new Uint8Array(0), open: false, writers: 0 });
   }
 
   async getFile() {
@@ -38,7 +40,9 @@ class FakeFile {
 
   // The new contents go to a file of their own, which takes this one's place when the stream closes.
   async createWritable() {
+    if (this.open) throw fail('NoModificationAllowedError');
     step();
+    this.writers++;
     const parts = [];
     return {
       write: async (bytes) => {
@@ -47,14 +51,15 @@ class FakeFile {
       },
       close: async () => {
         step();
+        this.writers--;
         this.data = new Uint8Array(await new Blob(parts).arrayBuffer());
       },
-      abort: async () => {},
+      abort: async () => this.writers--,
     };
   }
 
   async createSyncAccessHandle() {
-    if (this.open) throw fail('NoModificationAllowedError');
+    if (this.open || this.writers > 0) throw fail('NoModificationAllowedError');
     this.open = true;
     return {
       getSize: () => this.data.length,
@@ -124,6 +129,7 @@ class FakeDir {
 }
 
 let root = new FakeDir();
+let room = { quota: 1e9, usage: 0 };
 const held = new Map(); // lock name -> { mode, count }
 const waiting = [];
 const free = (name, mode) => !held.has(name) || (mode === 'shared' && held.get(name).mode === 'shared');
@@ -145,7 +151,7 @@ const locks = {
   },
   query: async () => ({ held: [...held].map(([name, { mode }]) => ({ name, mode })), pending: [] }),
 };
-Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks, storage: { getDirectory: async () => root } } });
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks, storage: { getDirectory: async () => root, estimate: async () => room } } });
 const local = new Map();
 globalThis.localStorage = { getItem: (k) => local.get(k) ?? null, setItem: (k, v) => local.set(k, v), removeItem: (k) => local.delete(k) };
 globalThis.BroadcastChannel = undefined;
@@ -155,8 +161,9 @@ console.warn = () => {};
 
 const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, listSnapshots, removeSnapshot, resetPlace, restoreDisks, sha256, hex } =
   await import('../../web/snapshot.js');
-const { MAX_NAME, createVm, defaultId, defaultPlace, freeName, hasWrites, heldLocks, holdVm, listVms, nameText, openDefault, placeOf, placesOf, readVm, removeVm, showRunning,
-  storesOf, suspendedAs, updateVm, usageOf, vmSnapshots, vmState } = await import('../../web/vms.js');
+const { MAX_NAME, createVm, defaultId, defaultPlace, freeName, hasWrites, heldLocks, holdVm, listVms, nameText, isBigger, openDefault, placeOf, placesOf, readVm, removeVm, showRunning,
+  storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
+const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { ownerOf } = await import('../../web/trust.js');
 const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
 
@@ -184,9 +191,9 @@ const of = { image, disks, name: 'Terminal' };
 const legacy = { snapshots: 'wasm-vm/snapshots', disks: disks.map((d) => `wasm-vm/disks/${d.id}`) };
 
 // Runs `f(disks)` on the machine whose overlays are at `place`, as worker.js opens them.
-async function on(place, f) {
+async function on(place, f, specs = disks) {
   const open = [];
-  for (const [k, d] of disks.entries()) {
+  for (const [k, d] of specs.entries()) {
     const store = await SyncFiles.open(place.disks[k], ['index', 'data']);
     const disk = new Disk({ base: null, ...d }, { overlay: new Overlay(store, d.chunk_size, d.chunks.length), verify: false,
       load: async (i) => new Uint8Array(CHUNK).fill(0xa0 + i).buffer });
@@ -354,7 +361,7 @@ const oldData = async (place) => {
   assert.equal((await updateVm(vm.id, (r) => ({ ...r, name: 'New name' }))).mac, 'x');
   assert.deepEqual([(await readVm(vm.id)).name, (await readVm(vm.id)).mac], ['New name', 'x']);
   assert.throws(() => placeOf({ ...vm, disks: [...vm.disks, { store: 's', size: 1 }] }, disks), /a disk this version of the page doesn't know/);
-  assert.throws(() => placeOf({ ...vm, disks: [{ ...vm.disks[0], size: 2 * vda.size }, vm.disks[1]] }, disks), /another size/);
+  assert.throws(() => placeOf({ ...vm, disks: [{ ...vm.disks[0], size: 2 * vda.size }, vm.disks[1]] }, disks), /a size that doesn't fit/);
 }
 
 // Whose a machine is, in the ways a URL can look like the page's own (trust.mjs has the rest).
@@ -565,6 +572,174 @@ const oldData = async (place) => {
   await write(legacy, 0, 1, 0x99);
   await removeVm(one.id);
   assert.equal(await read(legacy, 0, 1), 0x99);
+}
+
+// --- Clones. ---
+
+// A clone has a copy of the disk writes, and from then on neither sees the other's.
+{
+  for (const owner of ['', 'https://evil.test']) {
+    await oldPage();
+    let a = await openDefault({ ...of, owner });
+    const pa = placeOf(a, disks);
+    if (owner) {
+      await write(pa, 0, 1, 0x11);
+      await write(pa, 1, 0, 0x22);
+      await snapshot(pa, 'snap-old');
+      await write(pa, 0, 1, 0x33);
+    }
+    // (A chunk of zeros over the image's, and what a page this one doesn't know put in the record.)
+    await on(pa, (d) => d[0].zeroes(3 * CHUNK, CHUNK));
+    a = await updateVm(a.id, (r) => ({ ...r, later: 'x', lastRun: 5 }));
+    const before = files();
+    const steps = [];
+    const b = await cloneVm(a.id, { name: 'copy', settings: { ram: '512' }, say: (share) => steps.push(share) });
+    assert.deepEqual(await readVm(b.id), b);
+    assert.deepEqual([b.default, b.owner, b.name, b.image, b.settings, b.lastRun, b.later], [undefined, a.owner, 'copy', a.image, { ram: '512' }, null, 'x']);
+    assert.match(b.mac, /^52:54:00(:[0-9a-f]{2}){3}$/);
+    assert.equal(steps.at(-1), 1);
+    assert.deepEqual(files(), { ...files(), ...before });
+    const pb = placeOf(b, disks);
+    assert.deepEqual(under(`wasm-vm/vms/${b.id}/`), [0, 1].flatMap((k) => [`${pb.disks[k]}/data`, `${pb.disks[k]}/index`]).concat(`wasm-vm/vms/${b.id}/vm.json`));
+    // Only what's in use: the snapshot's old chunk isn't.
+    assert.equal(files()[`${pb.disks[0]}/data`].length / 2, CHUNK);
+    for (const [k, i, byte] of [[0, 1, 0x33], [0, 3, 0], [0, 0, 0xa0], [1, 0, 0x22]]) {
+      assert.deepEqual([await read(pa, k, i), await read(pb, k, i)], [byte, byte]);
+    }
+    await write(pb, 0, 1, 0x44);
+    await write(pb, 0, 2, 0x45);
+    await write(pa, 1, 0, 0x46);
+    assert.deepEqual([await read(pa, 0, 1), await read(pb, 0, 1), await read(pa, 0, 2), await read(pb, 1, 0)], [0x33, 0x44, 0xa2, 0x22]);
+    assert.deepEqual(await listSnapshots(null, pb.snapshots), []);
+    // A clone of the clone, with another address, which outlives it.
+    const c = await cloneVm(b.id, { name: 'copy 2' });
+    assert.notEqual(c.mac, b.mac);
+    await removeVm(b.id);
+    assert.equal(await read(placeOf(c, disks), 0, 1), 0x44);
+    assert.equal(await inSnapshot(pa, 'snap-old', 1), 0x11);
+  }
+}
+
+// From a snapshot (while the VM runs too), and with all of them.
+{
+  await oldPage();
+  const a = await openDefault(of);
+  const old = (await vmSnapshots(a))[0];
+  let close;
+  locks.request(`wasm-vm vm ${a.id}`, { mode: 'shared' }, () => new Promise((resolve) => (close = resolve)));
+  await assert.rejects(cloneVm(a.id, { name: 'c' }), /open in a tab/);
+  const c = await on(legacy, () => cloneVm(a.id, { name: 'c', from: old }));
+  assert.deepEqual([await read(placeOf(c, disks), 0, 1), await read(placeOf(c, disks), 1, 0)], [0x11, 0x22]);
+  close();
+  // (An older page's tab holds only the files.)
+  await on(legacy, () => assert.rejects(cloneVm(a.id, { name: 'c' }), /another tab still uses its disk/));
+  await new Promise((resolve) => setTimeout(resolve));
+
+  await write(legacy, 0, 2, 0x55);
+  await snapshot(legacy, 'snap-new', { created: old.created + 1, auto: true, mac: '52:54:00:00:00:01' });
+  await write(legacy, 0, 2, 0x66);
+  // An import that wasn't resumed yet has its chunks beside it; the snapshots of other images stay.
+  const pending = await SyncFiles.open('wasm-vm/snapshots/snap-in', ['machine', 'disk0', 'disk1', 'import0', 'import1', 'meta.json']);
+  pending.write('import1', 0, new Uint8Array([1, 2, 3]));
+  pending.write('meta.json', 0, new TextEncoder().encode(JSON.stringify({ ...old, id: 'snap-in', created: 1, disks: disks.map((d) => ({ id: d.id, pending: true, layout: 2 })) })));
+  pending.close();
+  await snapshot(legacy, 'snap-of-another-image', { imageId: 'ff', disks: [{ id: 'other', instance: 'x' }] });
+  assert.deepEqual(cloneable(await vmSnapshots(a)).map((m) => m.id), ['snap-new', 'snap-old']);
+  const d = await cloneVm(a.id, { name: 'd', snapshots: true });
+  const pd = placeOf(d, disks);
+  const metas = await vmSnapshots(d);
+  assert.deepEqual(metas.map((m) => m.id), ['snap-new', 'snap-old', 'snap-in']);
+  assert.equal(metas[0].mac, '52:54:00:00:00:01');
+  assert.equal(suspendedAs(d, metas).id, 'snap-new');
+  assert.equal(files()[`${pd.snapshots}/snap-in/import1`], '010203');
+  assert.deepEqual([await read(pd, 0, 1), await read(pd, 0, 2)], [0x33, 0x66]);
+  assert.deepEqual([await inSnapshot(pd, 'snap-old', 1), await inSnapshot(pd, 'snap-new', 1), await inSnapshot(pd, 'snap-new', 2)], [0x11, 0x33, 0x55]);
+  // Its writes leave its snapshots' chunks alone, and so does compaction; back to one of them.
+  await write(pd, 0, 1, 0x77);
+  await on(pd, ([x]) => compactOverlay(x.id, x.overlay, pd.snapshots));
+  assert.deepEqual([await read(pd, 0, 1), await inSnapshot(pd, 'snap-old', 1), await inSnapshot(pd, 'snap-new', 1)], [0x77, 0x11, 0x33]);
+  await on(pd, (all) => {
+    for (const x of all) x.overlay.store.persistent = true;
+    return restoreDisks({ disks: all, place: pd, meta: metas[1] });
+  });
+  assert.equal(await read(pd, 0, 1), 0x11);
+  assert.equal(await read(legacy, 0, 1), 0x33);
+}
+
+// Interrupted at every step, or stopped, or without room: nothing is listed, the original is as it was, and
+// what's left goes at the next visit.
+{
+  let interrupted = 0;
+  for (let k = 0; ; k++) {
+    await oldPage();
+    const a = await openDefault(of);
+    const before = files();
+    Object.assign(disk, { steps: 0, limit: k });
+    const b = await cloneVm(a.id, { name: 'copy', snapshots: true }).catch(() => null);
+    disk.limit = Infinity;
+    const listed = (await listVms()).filter((r) => r.id !== a.id);
+    // (All of it is there once the record is.)
+    if (listed.length > 0) assert.equal(await inSnapshot(placeOf(listed[0], disks), 'snap-old', 1), 0x11);
+    await removeHalfCopies();
+    assert.deepEqual((await listVms()).length, listed.length + 1);
+    if (listed.length === 0) assert.deepEqual(files(), before);
+    else assert.ok(!Object.keys(files()).some((f) => f.endsWith('/copying')));
+    await oldData(legacy);
+    if (b) break;
+    interrupted++;
+  }
+  assert.ok(interrupted > 20, `${interrupted} steps interrupted`);
+
+  await oldPage();
+  const a = await openDefault(of);
+  const before = files();
+  const stop = new AbortController();
+  await assert.rejects(cloneVm(a.id, { name: 'c', signal: stop.signal, say: () => stop.abort() }), { name: 'AbortError' });
+  assert.deepEqual(files(), before);
+  room = { quota: 1e9, usage: 1e9 - 4096 };
+  await assert.rejects(cloneVm(a.id, { name: 'c' }), /needs 1 MB, and the browser has 1 MB left/);
+  room = { quota: 1e9, usage: 0 };
+  disk.quota = true;
+  await assert.rejects(cloneVm(a.id, { name: 'c' }), /storage is full/);
+  disk.quota = false;
+  assert.deepEqual(files(), before);
+  await assert.rejects(cloneVm(crypto.randomUUID(), { name: 'c' }), /deleted/);
+  // One being made in another tab isn't taken for one that was cut off.
+  const other = crypto.randomUUID();
+  await SyncFiles.open(`wasm-vm/vms/${other}`, ['copying']).then((f) => f.close());
+  await locks.request(`wasm-vm vm ${other}`, {}, removeHalfCopies);
+  assert.equal(under(`wasm-vm/vms/${other}`).length, 1);
+  await removeHalfCopies();
+  assert.equal(under(`wasm-vm/vms/${other}`).length, 0);
+}
+
+// --- A disk bigger than the image's. ---
+{
+  await oldPage();
+  await openDefault(of);
+  const small = await createVm({ ...of, name: 'small' });
+  const vm = await createVm({ ...of, name: 'big', size: 6 * CHUNK });
+  assert.deepEqual([isBigger(small, disks), isBigger(vm, disks), vm.disks[0].size, vm.disks[1].size], [false, true, 6 * CHUNK, vdb.size]);
+  assert.notEqual(small.mac, vm.mac);
+  const place = placeOf(vm, disks);
+  const big = vmDisks(vm, disks);
+  assert.deepEqual([big[0].chunks, big[1]], [[...vda.chunks, null, null], vdb]);
+  assert.deepEqual(vmDisks(small, disks), disks);
+  // Zeros after the image's, written like the rest.
+  const at = (i) => on(place, async (d) => {
+    const out = new Uint8Array(CHUNK).fill(1);
+    await d[0].read(i * CHUNK, [out]);
+    return out[0];
+  }, big);
+  assert.deepEqual([await at(0), await at(4), await at(5)], [0xa0, 0, 0]);
+  await on(place, (d) => d[0].write(5 * CHUNK, [new Uint8Array(CHUNK).fill(0x99)]), big);
+  assert.deepEqual([await at(5), await at(4)], [0x99, 0]);
+  // Its snapshots are of its size, and so are its clones.
+  const c = await cloneVm(vm.id, { name: 'c' });
+  assert.equal(c.disks[0].size, 6 * CHUNK);
+  assert.notEqual(big[0].id, vda.id);
+  await assert.rejects(createVm({ ...of, name: 'x', size: CHUNK }), /can't have/);
+  await assert.rejects(createVm({ ...of, name: 'x', size: 6 * CHUNK + 512 }), /can't have/);
 }
 
 // --- The start page's list. ---

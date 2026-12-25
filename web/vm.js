@@ -13,6 +13,8 @@ const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'seg
   'snapshot_mismatch', 'snapshot_unsupported']; // main.zig Status
 const WASM_PAGE = 65536;
 const INPUT_CAPACITY = 4096; // dev/pl011.zig rx_capacity
+// A network card's MAC address, unless the VM's record has one (vms.js).
+const DEFAULT_MAC = '52:54:00:12:34:56';
 const STATS = ['jitInsns', 'regions', 'blocks', 'bytes', 'failed', 'slow', 'cacheResets', 'codeWriteDrops', 'tlbis',
   'droppedBlocks', 'evictions', 'regionEvictions', 'jumpMisses', 'calls', 'links', 'tlbiBroadcasts', 'tlbiWaited',
   'tlbiSkipped', 'rehomed']; // main.zig vm_stat
@@ -190,10 +192,12 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
 
     // Gives the machine its network card (virtio-net in the next virtio-mmio slot, before boot),
     // with DNS going to `resolver` ('a.b.c.d') port `port`, and IPv6 on the segment unless `ipv6`
-    // is false. net.js's NetHost drives it.
-    attachNet(resolver, port, ipv6 = true) {
+    // is false. `mac`: the card's MAC address, 'aa:bb:cc:dd:ee:ff'. net.js's NetHost drives it.
+    attachNet(resolver, port, ipv6 = true, mac = DEFAULT_MAC) {
       const ip = resolver.split('.').reduce((v, o) => v * 256 + Number(o), 0);
-      expect('vm_net_attach', vm.vm_net_attach(ip, port, ipv6 ? 1 : 0));
+      if (!/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/.test(mac)) throw new Error(`${JSON.stringify(mac)} isn't a network card's MAC address`);
+      const hexed = mac.replaceAll(':', '');
+      expect('vm_net_attach', vm.vm_net_attach(ip, port, ipv6 ? 1 : 0, parseInt(hexed.slice(0, 4), 16), parseInt(hexed.slice(4), 16)));
     },
 
     // The WebSocket to the Wisp server opened / closed.

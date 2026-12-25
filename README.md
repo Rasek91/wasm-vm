@@ -114,7 +114,8 @@ boots):
   "Restore the disk only" boots with the disk as it was.
 - `vms`: a file in the image's default VM and another in a second VM of the same image
   (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
-  first one as running, renames the second and deletes it.
+  first one as running, clones the second and renames it, and the clone, started, has its file, but
+  writes, random numbers and a MAC address of its own; then the second and the clone are deleted.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that.
@@ -184,19 +185,21 @@ openssl rand -hex 32 > token && zig-out/bin/wasm-vm wisp --token-file token
 ```
 The start page lists the machines, the one that ran last first, each with its state (off; running,
 or open but powered off, in another tab; suspended: its tab closed while it was hidden, and Resume
-goes on from the automatic snapshot of then), its image, and the site or registry it's from if
-that isn't this site, the storage it takes in the browser and when it last ran. Start opens it with its
-settings, Settings shows them below, Rename changes its name, and Delete removes it after a question
-that says what goes: what it wrote to its disk, its snapshots and its settings. A machine that is
-open in a tab can't be deleted. When the site has another image than the one a machine was made
-from, the list says so: what it wrote doesn't fit the new disk, so it can only be deleted.
+goes on from the automatic snapshot of then), its image, and the site or registry it's from if that
+isn't this site, the storage it takes in the browser and when it last ran. Start opens it with its
+settings, Settings shows them below, Clone makes a copy of it under another name, Rename changes its
+name, and Delete removes it after a question that says what goes: what it wrote to its disk, its
+snapshots and its settings. A machine that is open in a tab can't be deleted, and only be cloned
+from one of its snapshots. When the site has another image than the one a machine was made from, the
+list says so: what it wrote doesn't fit the new disk, so it can't start or be cloned.
 
 "New VM" (open by itself while there is none) has presets (the terminal, the desktop, the desktop
 with OpenGL, the full desktop with XFCE, a build box: engine64, 4 CPUs and 2 GiB running while
 hidden, check mode, which makes no machine of its own) and another image by its URL, each to start
 at once or to name and change first. The first machine of an image is its default one, which its
-link opens too; the next ones have a disk of their own beside it. The settings are in groups: the
-machine (for a new one its name and the image: the demo, the desktop demo or another image's URL;
+link opens too; the next ones have a disk of their own beside it, and so has one with a bigger disk.
+"Create without starting" only puts it into the list. The settings are in groups: the machine (for a
+new one its name, the image: the demo, the desktop demo or another image's URL, and the disk's size;
 RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display (off or on, its
 size, its 3D, the keyboard layout, the desktop at boot: Weston, XFCE or none), the network (none,
 the web only, a Wisp server's URL and token and the ports that lead into the guest, Tailscale with
@@ -205,18 +208,17 @@ starts (as usual, which is the prebuilt boot snapshot where it applies, the page
 fresh; resume one of the image's snapshots in this browser, listed with their engine, vCPUs, RAM and
 devices, to resume or delete) and the advanced ones (running in the background, the boot's prefetch,
 the clock's catch-up, check mode). It shows the console's URL for them, to copy, bookmark or share,
-and what the choice means (a
-fast start or not, and why; a phone's RAM; a browser without WebGPU). The settings are remembered
-per machine in the browser (if there are none, and it's the one that was started last, from a link, it
-starts with that link's options again, but for one-shot options and secrets). The page's URL with any option (`/?image=desktop/`,
-`/#wisp=...`, old links and bookmarks) goes straight to the console with them, so links keep
-working; the console's brand and its Settings' "Start page" go back to the start page with the
-console's settings. No secret is ever in a URL: a Wisp token stays in the browser's storage (the
-tab's sessionStorage, and with the remembered settings), for its server only, and goes to the
-server only in the WebSocket's handshake; a Tailscale auth key stays in the tab (sessionStorage),
-for its coordination server only.
-An old link's `&token=` or `&authkey=` still works: the console takes it out of the address bar at
-once, and uses it once you have accepted the link, if it asks (below; for an `&authkey=` it does).
+and what the choice means (a fast start or not, and why; a phone's RAM; a browser without WebGPU).
+The settings are remembered per machine in the browser (if there are none, and it's the one that was
+started last, from a link, it starts with that link's options again, but for one-shot options and
+secrets). The page's URL with any option (`/?image=desktop/`, `/#wisp=...`, old links and bookmarks)
+goes straight to the console with them, so links keep working; the console's brand and its Settings'
+"Start page" go back to the start page with the console's settings. No secret is ever in a URL: a
+Wisp token stays in the browser's storage (the tab's sessionStorage, and with the remembered
+settings), for its server only, and goes to the server only in the WebSocket's handshake; a
+Tailscale auth key stays in the tab (sessionStorage), for its coordination server only. An old
+link's `&token=` or `&authkey=` still works: the console takes it out of the address bar at once,
+and uses it once you have accepted the link, if it asks (below; for an `&authkey=` it does).
 
 A link can ask for a machine that isn't the site's: the console then says what it runs, from where,
 with which network and shared folder, before it fetches anything of it, and starts it only on
@@ -1410,13 +1412,29 @@ The site's desktop demo (The demo, above) has all of this ready, 3D too:
 One image can have several VMs in the browser, each with its own disk writes, snapshots and
 settings; the image's chunks are shared. `?image=` (or the page without options, or `#oci=`) opens
 the image's default VM, made the first time, and `?vm=<id>` any VM, by its id. The start page lists
-them, makes, renames and deletes them (The demo, above); `window.vmVms` in the console has `list()`,
-`create(name)` (another VM of the page's image, starting from its disk as it is) and `remove(id)`
-(its disk writes and snapshots too; not while a tab has it open). A VM is a small record in OPFS,
-`wasm-vm/vms/<id>/vm.json` (web/vms.js says what's in it): its name, its image, its disks with the
-content they were made from, its settings, and when it was made and last run. If the image at its
-URL has another disk since, `?vm=` refuses with a message and keeps the VM's data, and `?image=`
-opens a new default VM, of the new image.
+them, makes, clones, renames and deletes them (The demo, above); `window.vmVms` in the console has
+`list()`, `create(name)` (another VM of the page's image, starting from its disk as it is) and
+`remove(id)` (its disk writes and snapshots too; not while a tab has it open). A VM is a small
+record in OPFS, `wasm-vm/vms/<id>/vm.json` (web/vms.js says what's in it): its name, its image, its
+disks with the content they were made from, its network card's MAC address, its settings, and when
+it was made and last run. If the image at its URL has another disk since, `?vm=` refuses with a
+message and keeps the VM's data, and `?image=` opens a new default VM, of the new image.
+
+A new VM's disk can be bigger than its image's (up to 64 GiB on the start page): zeros follow the
+image's data, which take no room. The filesystem on it is still the image's size: the cloud images of
+the distributions grow it at boot, in the demo `apk add e2fsprogs-extra && resize2fs /dev/vda` does.
+A machine with a bigger disk boots instead of resuming the prebuilt boot snapshot.
+
+A clone (web/clone.js) has a copy of what the other VM wrote to its disks, as they are now (while no
+tab has the VM open) or as one of its snapshots has them, and of its snapshots if you ask for them.
+The image stays shared, so a clone takes only the room of the writes in use; the page checks first
+that there is that much. A copy that is stopped, or cut off as the tab closes, leaves nothing in the
+list, and what it had written goes at the next visit of the start page. Every VM but an image's
+default one has a MAC address of its own, a clone another than its original's; and as the VM
+generation ID and the kernel's random seed are new at every boot and resume, two copies draw
+different random numbers. (Resumed from a copied snapshot, a guest keeps the MAC address it had
+until it boots again.) What the guest has on its disk is the same in both, e.g. its host name, its
+SSH host keys and `/etc/machine-id`: delete those in the clone if both are to be on one network.
 
 What the page kept before it had VMs (an image's disk writes, snapshots and settings) is its default
 VM now, where it was: the first visit only adds the record (the start page does for the site's own

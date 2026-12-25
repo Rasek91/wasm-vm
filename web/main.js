@@ -302,7 +302,7 @@ import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, used
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, defaultPlace, hasWrites, holdVm, listVms, openDefault, placeOf, readVm, removeVm, showRunning, updateVm } from './vms.js';
+import { createVm, defaultPlace, hasWrites, holdVm, isBigger, listVms, openDefault, placeOf, readVm, removeVm, showRunning, updateVm, vmDisks } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -954,7 +954,7 @@ const CLEAN_STOPS = ['self_loop', 'poweroff', 'reset'];
 // else null. Throws if the download or the import fails.
 // `window.vmPrebuilt.state` says what became of it: none (the image has none), not taken (`why`),
 // failed, resumed.
-async function prebuiltSnapshot(image, imageHex, place, imageRam) {
+async function prebuiltSnapshot(image, imageHex, place, imageRam, biggerDisk) {
   const json = new URL('boot-snapshot.json', image.base).href;
   // (Past the service worker: not kept in its caches, and streamed.)
   const response = await fetch(json, { cache: 'no-store' }).catch(() => null);
@@ -972,6 +972,7 @@ async function prebuiltSnapshot(image, imageHex, place, imageRam) {
   if (!want('mem', j.mem, true)) return notTaken(`?mem=${params.get('mem')}, the snapshot's is ${j.mem}`);
   if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
   if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
+  if (biggerDisk) return notTaken('this VM\'s disk is bigger than the image\'s');
   if ((await listSnapshots(imageHex, place.snapshots)).length > 0) return notTaken('this browser has snapshots of the image');
   try {
     if (await hasWrites(place.disks)) return notTaken('this browser has disk writes of the image');
@@ -1239,19 +1240,22 @@ async function main() {
   // The machine's VM (vms.js) and where its data is: ?vm='s, or the image's default one (a kernel or
   // a bare program without an image has none, only snapshots).
   let place = { snapshots: SNAPSHOTS, disks: [] };
+  let biggerDisk = false;
   if (image) {
     const of = { image: { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
     vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
     place = placeOf(vm, image.disks);
+    biggerDisk = isBigger(vm, image.disks);
+    image.disks = vmDisks(vm, image.disks);
     holdVm(vm.id);
     runs = showRunning(vm.id);
     runs(poweredOn(powerState));
     // (What it wrote before images of other sites had disks of their own could be the site's.)
-    if (vm.owner && (await hasWrites((await defaultPlace(of)).disks).catch(() => false))) {
+    if (vm.owner && vm.default && (await hasWrites((await defaultPlace(of)).disks).catch(() => false))) {
       logEvent('storage', 'info', `the disk writes and snapshots saved earlier for disks like this image's aren't given to it: it's from ${vm.owner}, ` +
         'and they may be of one of this site\'s own images. They stay in the browser\'s storage');
     }
-    window.vmVms = { current: vm, list: listVms, remove: removeVm, create: (name, { settings = null } = {}) => createVm({ ...of, name, settings }) };
+    window.vmVms = { current: vm, list: listVms, remove: removeVm, create: (name, more = {}) => createVm({ ...of, name, ...more }) };
   }
   if (diskIds.length > 0 && !overlay && !check) notSaved('?overlay=0: the disk\'s writes are kept in memory only', 'Without ?overlay=0 they\'re kept.');
   const hashParams = new URLSearchParams(location.hash.slice(1));
@@ -1355,7 +1359,7 @@ async function main() {
     [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k));
   if (prebuiltWanted) {
     try {
-      prebuilt = await prebuiltSnapshot(image, imageHex, place, ramMiB);
+      prebuilt = await prebuiltSnapshot(image, imageHex, place, ramMiB, biggerDisk);
     } catch (e) {
       window.vmPrebuilt = { state: 'failed', error: e.message };
       console.warn(`prebuilt boot snapshot: ${e.message}`);
@@ -1587,7 +1591,7 @@ async function main() {
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
     timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
-      taken: network.mode !== 'fetch' }, fetchCa,
+      taken: network.mode !== 'fetch', mac: (!check && vm?.mac) || null }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };

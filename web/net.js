@@ -361,15 +361,15 @@ const TAKEN_BYTES = 64 << 10;
 // ('net-credit'): the page's end has flow control towards the engine, a Wisp server has none. With
 // `taken` (a Wisp server, the Tailscale network), it says every so often how many messages it
 // handled since the connection opened ('net-taken'): the page's end drops datagrams once too many
-// are on their way, which nothing else bounds.
+// are on their way, which nothing else bounds. `mac`: the card's MAC address (vm.js's default without).
 export class NetHost {
-  constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false, taken = false }, post) {
-    Object.assign(this, { vm, post });
+  constructor(vm, { resolver, resolverPort, ipv6 = true, credit = false, taken = false, mac = null }, post) {
+    Object.assign(this, { vm, post, mac });
     this.held = new Map(); // stream id -> [message, ...]
     this.retries = 0;
     this.credit = credit ? new Map() : null; // stream id -> bytes taken since the last report
     this.taken = taken ? { packets: 0, said: 0, bytes: 0 } : null;
-    vm.attachNet(resolver, resolverPort, ipv6);
+    vm.attachNet(resolver, resolverPort, ipv6, mac ?? undefined);
   }
 
   took(id, bytes) {

@@ -127,10 +127,27 @@ export function imageDisks(spec) {
 // opens it).
 const INDEX_MAGIC = 'wvm-ovl1';
 const INDEX_VERSION = 1;
-const INDEX_HEADER = 64;
+export const INDEX_HEADER = 64;
 export const ZERO = 0xffffffff; // an index entry: the chunk is all zeros, in no slot
 const MOVE_MS = 4; // compact: copies in steps of about this long, each flushed (the guest waits
 const MOVE_CHUNKS = 16; // meanwhile), and of at most this many chunks
+
+// An index's header as it's on disk, and back: { chunkSize, nChunks, nSlots, frozen, instance (hex) }.
+// Null if it's no index of this version.
+export function indexHeader({ chunkSize, nChunks, nSlots, frozen, instance }) {
+  const header = new Uint8Array(INDEX_HEADER);
+  const view = new DataView(header.buffer);
+  header.set(new TextEncoder().encode(INDEX_MAGIC));
+  [INDEX_VERSION, chunkSize, nChunks, nSlots, frozen].forEach((v, i) => view.setUint32(8 + 4 * i, v, true));
+  header.set(instance.match(/../g).map((b) => parseInt(b, 16)), 28);
+  return header;
+}
+export function readIndexHeader(header) {
+  if (header.length < INDEX_HEADER || new TextDecoder().decode(header.subarray(0, 8)) !== INDEX_MAGIC) return null;
+  const view = new DataView(header.buffer, header.byteOffset);
+  const [version, chunkSize, nChunks, nSlots, frozen] = [0, 1, 2, 3, 4].map((i) => view.getUint32(8 + 4 * i, true));
+  return version === INDEX_VERSION ? { chunkSize, nChunks, nSlots, frozen, instance: hex(header.subarray(28, 44)) } : null;
+}
 
 export class Overlay {
   constructor(store, chunkSize, nChunks) {
@@ -150,15 +167,12 @@ export class Overlay {
     this.generation = 0; // counts the changes `refresh` must not miss (pins added, holds let go)
     this.compaction = { runs: 0, active: false, moved: 0, cut: 0, ms: 0, maxStepMs: 0, maxFlushMs: 0, steps: 0, busy: 0, error: null };
     this.compacting = null;
-    const header = new Uint8Array(INDEX_HEADER);
-    const view = new DataView(header.buffer);
-    const fits = store.size('index') === INDEX_HEADER + 4 * nChunks && store.read('index', 0, header) === INDEX_HEADER &&
-      new TextDecoder().decode(header.subarray(0, 8)) === INDEX_MAGIC && view.getUint32(8, true) === INDEX_VERSION &&
-      view.getUint32(12, true) === chunkSize && view.getUint32(16, true) === nChunks;
-    if (fits) {
-      this.nSlots = view.getUint32(20, true);
-      this.frozen = Math.min(view.getUint32(24, true), this.nSlots);
-      this.instance = hex(header.subarray(28, 44));
+    const bytes = new Uint8Array(INDEX_HEADER);
+    const header = store.size('index') === INDEX_HEADER + 4 * nChunks && store.read('index', 0, bytes) === INDEX_HEADER ? readIndexHeader(bytes) : null;
+    if (header?.chunkSize === chunkSize && header.nChunks === nChunks) {
+      this.nSlots = header.nSlots;
+      this.frozen = Math.min(header.frozen, this.nSlots);
+      this.instance = header.instance;
       store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
       // The slots are written before the index points to them: a slot past nSlots can't be in it.
       if (this.slots.some((s) => s > this.nSlots && s !== ZERO)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
@@ -189,16 +203,7 @@ export class Overlay {
   writeIndex(i = -1) {
     if (this.stale) i = -1;
     this.stale = true;
-    const header = new Uint8Array(INDEX_HEADER);
-    const view = new DataView(header.buffer);
-    header.set(new TextEncoder().encode(INDEX_MAGIC));
-    view.setUint32(8, INDEX_VERSION, true);
-    view.setUint32(12, this.chunkSize, true);
-    view.setUint32(16, this.nChunks, true);
-    view.setUint32(20, this.nSlots, true);
-    view.setUint32(24, this.frozen, true);
-    header.set(this.instance.match(/../g).map((b) => parseInt(b, 16)), 28);
-    this.store.write('index', 0, header);
+    this.store.write('index', 0, indexHeader(this));
     if (i < 0) {
       this.store.write('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
     } else {

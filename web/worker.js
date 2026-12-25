@@ -414,7 +414,7 @@ async function snapshot(meta) {
     while (share?.pending) await share.pending;
     if (machine.check) await hostOwed();
     try {
-      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta, pool: getPool,
+      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta: { ...meta, ...(net?.mac ? { mac: net.mac } : {}) }, pool: getPool,
         saved: () => postMessage({ type: 'snapshot-saved' }) });
     } catch (e) {
       if (!/snapshot_busy/.test(e.message) || tries > 100) {
@@ -461,7 +461,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
         onError: (message) => postMessage({ type: 'disk-error', message }) }));
     }
     // The network card goes into the slot after the disks.
-    if (network) net = new NetHost(vm, network, (message, transfer) => postMessage(message, transfer));
+    // (A resumed guest goes on with the MAC address its card had: it asks for it only at boot.)
+    if (network) net = new NetHost(vm, { ...network, mac: resume ? resume.mac : network.mac }, (message, transfer) => postMessage(message, transfer));
     // The shared directory after it.
     if (shared) share = await ShareHost.open(vm, memory, shared, { check });
     // The display and its input devices after that.

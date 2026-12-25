@@ -1372,7 +1372,30 @@ fn vms(p: *Page, arena: std.mem.Allocator) !void {
     try p.open(arena, .plain);
     _ = try p.check(arena, .{ .command = "cat /root/e2e-vm", .expect = &.{ours}, .reject = &.{theirs} });
     try overlayInOpfs(p, arena);
-    try vmList(p, arena, id);
+    if (try vmList(p, arena, id)) |clone| {
+        // The clone has its original's file; what each writes from then on is its own.
+        const cloned = try randomName(run, arena, "clone-");
+        const both = [_]struct { id: []const u8, reads: []const u8, writes: []const u8 }{
+            .{ .id = clone, .reads = theirs, .writes = cloned },
+            .{ .id = id, .reads = theirs, .writes = theirs },
+            .{ .id = clone, .reads = cloned, .writes = cloned },
+        };
+        var seen: [both.len]Identity = undefined;
+        for (both, &seen) |vm, *s| {
+            try p.navigate(arena, try std.fmt.allocPrint(arena, "{s}?vm={s}&mem={s}&smp={d}&fresh=1#net=fetch", .{ base, vm.id, run.options.mem, run.options.smp }));
+            try p.prompt();
+            _ = try p.check(arena, .{ .command = "cat /root/e2e-vm", .expect = &.{vm.reads} });
+            _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-vm && sync && cat /root/e2e-vm", .{vm.writes}), .expect = &.{vm.writes} });
+            s.* = try identity(p, arena);
+        }
+        if (std.mem.eql(u8, seen[0].mac, seen[1].mac) or !std.mem.eql(u8, seen[0].mac, seen[2].mac) or std.mem.eql(u8, seen[0].random, seen[1].random)) {
+            run.log("FAIL: the clone and its original: MAC addresses {s} (again: {s}) and {s}, random bytes {s} and {s}", .{ seen[0].mac, seen[2].mac, seen[1].mac, seen[0].random, seen[1].random });
+            return error.CheckFailed;
+        }
+        run.log("ok: the clone has a MAC address ({s}, the original {s}) and random numbers of its own", .{ seen[0].mac, seen[1].mac });
+        try p.open(arena, .plain);
+        try vmDelete(p, arena, id, clone);
+    }
     const other = try p.evaluate(arena, "window.vmVms.create('e2e').then((vm) => vm.id)");
     const left = try p.evaluate(arena, try std.fmt.allocPrint(arena,
         \\(async () => {{ await window.vmVms.remove('{s}');
@@ -1387,26 +1410,22 @@ fn vms(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: the second VM is removed, the default one is listed", .{});
 }
 
-/// The start page's list of VMs in a second tab, while the page's tab runs the image's default VM:
-/// it says so and doesn't start it again; VM `id` (off, with disk writes) is renamed and deleted there.
-fn vmList(p: *Page, arena: std.mem.Allocator, id: []const u8) !void {
-    const run = p.run;
-    const site = run.page_url[0 .. std.mem.findAny(u8, run.page_url, "?#") orelse run.page_url.len];
-    if (!std.mem.endsWith(u8, site, "console.html")) return;
-    const target = try p.cdp.call(arena, null, "Target.createTarget", .{ .url = site[0 .. site.len - "console.html".len] });
-    const target_id = getString(target, "targetId") orelse return error.BadAnswer;
-    defer _ = p.cdp.call(arena, null, "Target.closeTarget", .{ .targetId = target_id }) catch {};
-    const attached = try p.cdp.call(arena, null, "Target.attachToTarget", .{ .targetId = target_id, .flatten = true });
-    var tab: Page = .{ .run = run, .cdp = p.cdp, .session = getString(attached, "sessionId") orelse return error.BadAnswer };
+/// What tells a machine from its clone: its network card's MAC address and its random numbers.
+const Identity = struct { mac: []const u8, random: []const u8 };
 
+fn identity(p: *Page, arena: std.mem.Allocator) !Identity {
+    const text = try p.check(arena, .{ .command = "echo \"id=$(cat /sys/class/net/eth0/address)=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n')=\"", .expect = &.{"id=52:54:00:"} });
+    var parts = std.mem.splitScalar(u8, text[std.mem.find(u8, text, "id=").?..], '=');
+    _ = parts.first();
+    return .{ .mac = parts.next() orelse return error.BadAnswer, .random = parts.next() orelse return error.BadAnswer };
+}
+
+/// The start page's list of VMs in a second tab, while the page's tab runs the image's default VM:
+/// it says so and doesn't start it again; VM `id` (off, with disk writes) is renamed and cloned
+/// there. Returns the clone's id, null if the page has no start page.
+fn vmList(p: *Page, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
     const default = try p.evaluate(arena, "window.vmVms.current.id");
-    // (`card(id)`, `button(id, text)` and what the dialog says, for the steps below.)
-    const helpers =
-        \\window.vmLanding.ready.then(() => { window.card = (id) => document.querySelector(`[data-vm="${id}"]`);
-        \\  window.button = (id, text) => [...card(id).querySelectorAll('button')].find((b) => b.textContent === text); return 'ready'; })
-    ;
-    _ = try tab.soon(arena, helpers, 60) orelse return error.Timeout;
-    const steps = [_]struct { what: []const u8, do: []const u8 = "''", until: []const u8 }{
+    const steps = [_]ListStep{
         .{
             .what = "the default VM is shown as running in another tab, the second one as off",
             .until = try std.fmt.allocPrint(arena, "card('{s}')?.dataset.state === 'running' && button('{s}', 'Start').disabled && card('{s}')?.dataset.state === 'off' ? card('{s}').innerText : ''", .{ default, default, id, id }),
@@ -1422,20 +1441,62 @@ fn vmList(p: *Page, arena: std.mem.Allocator, id: []const u8) !void {
             .until = try std.fmt.allocPrint(arena, "!document.getElementById('ask').open && card('{s}').querySelector('h3').innerHTML === 'My &lt;i&gt;box&lt;/i&gt;' ? card('{s}').innerText : ''", .{ id, id }),
         },
         .{
-            .what = "Delete says what goes",
-            .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{id}),
-            .until = "document.getElementById('ask').open && /wrote to its disk \\(.* [KMG]B\\)/.test(document.getElementById('ask-text').innerText) ? document.getElementById('ask-text').innerText : ''",
+            .what = "Clone asks for a name",
+            .do = try std.fmt.allocPrint(arena, "button('{s}', 'Clone').click(), ''", .{id}),
+            .until = "document.getElementById('ask').open && document.getElementById('ask-name').value === 'My <i>box</i> copy' ? document.getElementById('ask-text').innerText : ''",
         },
         .{
-            .what = "deleted: its card and its files are gone, the running one's stay",
+            .what = "cloned",
+            .do = "document.getElementById('ask-ok').click(), ''",
+            .until = "document.getElementById('ask').open ? '' : [...document.querySelectorAll('.vm')].find((c) => c.querySelector('h3').textContent === 'My <i>box</i> copy' && c.dataset.state === 'off')?.dataset.vm ?? ''",
+        },
+    };
+    return listSteps(p, arena, &steps);
+}
+
+/// VMs `id` and `clone` deleted from the start page, one after the other.
+fn vmDelete(p: *Page, arena: std.mem.Allocator, id: []const u8, clone: []const u8) !void {
+    var steps: [4]ListStep = undefined;
+    for ([_][]const u8{ id, clone }, 0..) |vm, k| {
+        steps[2 * k] = .{
+            .what = "Delete says what goes",
+            .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{vm}),
+            .until = "document.getElementById('ask').open && /wrote to its disk \\(.* [KMG]B\\)/.test(document.getElementById('ask-text').innerText) ? document.getElementById('ask-text').innerText : ''",
+        };
+        steps[2 * k + 1] = .{
+            .what = "deleted: its card and its files are gone, the others' stay",
             .do = "document.getElementById('ask-ok').click(), ''",
             .until = try std.fmt.allocPrint(arena,
                 \\(async () => {{ const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm'); const names = [];
                 \\  for (const dir of ['vms', 'disks']) for await (const name of (await root.getDirectoryHandle(dir)).keys()) names.push(name);
-                \\  return !card('{s}') && !names.includes('{s}') && names.length > 1 ? names.join(' ') : ''; }})()
-            , .{ id, id }),
-        },
-    };
+                \\  return !document.getElementById('ask').open && !card('{s}') && !names.includes('{s}') && names.length > 1 ? names.join(' ') : ''; }})()
+            , .{ vm, vm }),
+        };
+    }
+    _ = try listSteps(p, arena, &steps);
+}
+
+const ListStep = struct { what: []const u8, do: []const u8 = "''", until: []const u8 };
+
+/// Carries out `steps` on the start page, in a tab of its own; returns what the last one gave, null
+/// if the page has no start page.
+fn listSteps(p: *Page, arena: std.mem.Allocator, steps: []const ListStep) !?[]const u8 {
+    const run = p.run;
+    const site = run.page_url[0 .. std.mem.findAny(u8, run.page_url, "?#") orelse run.page_url.len];
+    if (!std.mem.endsWith(u8, site, "console.html")) return null;
+    const target = try p.cdp.call(arena, null, "Target.createTarget", .{ .url = site[0 .. site.len - "console.html".len] });
+    const target_id = getString(target, "targetId") orelse return error.BadAnswer;
+    defer _ = p.cdp.call(arena, null, "Target.closeTarget", .{ .targetId = target_id }) catch {};
+    const attached = try p.cdp.call(arena, null, "Target.attachToTarget", .{ .targetId = target_id, .flatten = true });
+    var tab: Page = .{ .run = run, .cdp = p.cdp, .session = getString(attached, "sessionId") orelse return error.BadAnswer };
+
+    // (`card(id)`, `button(id, text)` and what the dialog says, for the steps below.)
+    const helpers =
+        \\window.vmLanding.ready.then(() => { window.card = (id) => document.querySelector(`[data-vm="${id}"]`);
+        \\  window.button = (id, text) => [...card(id).querySelectorAll('button')].find((b) => b.textContent === text); return 'ready'; })
+    ;
+    _ = try tab.soon(arena, helpers, 60) orelse return error.Timeout;
+    var last: []const u8 = "";
     for (steps) |step| {
         _ = try tab.evaluate(arena, step.do);
         const got = try tab.soon(arena, step.until, 30) orelse {
@@ -1443,7 +1504,9 @@ fn vmList(p: *Page, arena: std.mem.Allocator, id: []const u8) !void {
             return error.CheckFailed;
         };
         run.log("ok: the start page's list: {s}: {s}", .{ step.what, try std.mem.replaceOwned(u8, arena, got, "\n", " ") });
+        last = got;
     }
+    return last;
 }
 
 /// `#share=opfs:<dir>`: a file from the page in the guest, and one from the guest in the page. An
