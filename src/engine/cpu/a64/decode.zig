@@ -88,7 +88,7 @@ fn translateUpTo(b: *ir.Builder, code: []const u8, ctx: Context, max_insns: u32)
             return;
         };
         b.insns += 1;
-        pc += 4;
+        pc +%= 4;
         at += 4;
         if (b.exit != null) return;
         if (b.insns == max_insns or at + 4 > code.len or !b.hasRoom()) {
@@ -116,7 +116,7 @@ pub fn lower(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
 
 fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
     if (insn >> 26 & 0x1f == 0b00101) { // B, BL
-        if (insn >> 31 == 1) setX(b, 30, b.pcRel(pc + 4));
+        if (insn >> 31 == 1) setX(b, 30, b.pcRel(pc +% 4));
         b.exit = .{ .jump = pc +% offset(insn, 0, 26) };
     } else if (insn >> 24 == 0x54) { // B.cond
         if (insn & 0x10 != 0) return error.Undefined; // BC.cond (FEAT_HBC)
@@ -125,7 +125,7 @@ fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
         if (cond == .al or cond == .nv) {
             b.exit = .{ .jump = target };
         } else {
-            b.exit = .{ .branch = .{ .cond = b.cond(b.get(.nzcv), cond), .nonzero = target, .zero = pc + 4 } };
+            b.exit = .{ .branch = .{ .cond = b.cond(b.get(.nzcv), cond), .nonzero = target, .zero = pc +% 4 } };
         }
     } else if (insn >> 25 & 0x3f == 0b011010) { // CBZ, CBNZ
         const x = getX(b, @truncate(insn));
@@ -139,7 +139,7 @@ fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
         const opc = insn >> 21 & 3;
         if (opc == 3) return error.Undefined;
         const target = getX(b, @truncate(insn >> 5));
-        if (opc == 1) setX(b, 30, b.pcRel(pc + 4)); // BLR
+        if (opc == 1) setX(b, 30, b.pcRel(pc +% 4)); // BLR
         b.exit = .{ .indirect = target };
     } else if (insn == lower_sys.eret) {
         if (ctx.el == 0) return error.Undefined;
@@ -156,9 +156,9 @@ fn branchSys(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
 /// CBZ/TBZ branch to `target` if `v` is zero, CBNZ/TBNZ (bit 24 set) if it is not.
 fn testBranch(b: *ir.Builder, insn: u32, v: ir.Ref, target: u64, pc: u64) void {
     b.exit = if (insn >> 24 & 1 == 0)
-        .{ .branch = .{ .cond = v, .nonzero = pc + 4, .zero = target } }
+        .{ .branch = .{ .cond = v, .nonzero = pc +% 4, .zero = target } }
     else
-        .{ .branch = .{ .cond = v, .nonzero = target, .zero = pc + 4 } };
+        .{ .branch = .{ .cond = v, .nonzero = target, .zero = pc +% 4 } };
 }
 
 /// The sign-extended `width`-bit field at `lo`, times 4 (branch and literal offsets).

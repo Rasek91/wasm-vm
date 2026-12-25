@@ -86,7 +86,7 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
                         4, 5 => b.fence(), // DSB, DMB
                         // ISB: leave JIT code too (an indirect exit), so the engine sees what
                         // other vCPUs queued before it goes on (code they rewrote).
-                        6 => b.exit = .{ .indirect = b.pcRel(pc + 4) },
+                        6 => b.exit = .{ .indirect = b.pcRel(pc +% 4) },
                         else => return error.Undefined,
                     }
                 },
@@ -117,7 +117,7 @@ fn pstateField(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!v
 /// JIT code: the dispatcher takes an interrupt that is now unmasked before it goes on.
 fn writeDaif(b: *ir.Builder, v: ir.Ref, pc: u64) void {
     b.set(.daif, v);
-    b.exit = .{ .indirect = b.pcRel(pc + 4) };
+    b.exit = .{ .indirect = b.pcRel(pc +% 4) };
 }
 
 const PstateOp = enum { spsel, daif_set, daif_clr };
@@ -299,12 +299,12 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
         const imm: u16 = @truncate(insn >> 5);
         switch (insn >> 21 & 7) {
             0 => switch (insn & 3) {
-                1 => exception.takeSync(s, .svc, imm, pc + 4),
+                1 => exception.takeSync(s, .svc, imm, pc +% 4),
                 2 => {
                     // PSCI handles HVC when the machine has it (Linux boots); otherwise HVC is
                     // UNDEFINED, as it is without EL2.
                     if (!m.psci or s.el == 0) return undefinedInstruction(s);
-                    s.pc = pc + 4;
+                    s.pc = pc +% 4;
                     return psci.call(m, cpu, imm);
                 },
                 else => return undefinedInstruction(s),
@@ -319,7 +319,7 @@ pub fn execute(m: *machine.Machine, cpu: machine.Vcpu, insn: u32) ?machine.Stop 
     if (insn >> 22 != 0b1101010100) return undefinedInstruction(s);
     const i: Sys = @bitCast(insn);
     const sctlr = s.get(.sctlr_el1);
-    s.pc = pc + 4;
+    s.pc = pc +% 4;
     switch (i.op0) {
         0 => {
             if (isWfi(insn)) return wait(m, cpu);
@@ -427,10 +427,10 @@ fn sysOperation(m: *machine.Machine, cpu: machine.Vcpu, op: SysOp, arg: u64, pc:
             // Normally lowered inline (as stores); here for completeness.
             const base = arg & ~@as(u64, sysreg.dc_zva_bytes - 1);
             for (0..sysreg.dc_zva_bytes / 8) |k| {
-                switch (m.store(cpu, base + 8 * k, .b64, 0, false)) {
+                switch (m.store(cpu, base +% 8 * k, .b64, 0, false)) {
                     .ok => {},
                     .fault => |f| {
-                        exception.takeAbort(s, f, base + 8 * k, .write, pc);
+                        exception.takeAbort(s, f, base +% 8 * k, .write, pc);
                         return null;
                     },
                     .bus_error => |pa| {
