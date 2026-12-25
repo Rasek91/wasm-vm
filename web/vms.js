@@ -43,7 +43,8 @@
 //   disks            in the order of the guest's /dev/vda, vdb, ...: { store (its overlay's
 //                    directory under wasm-vm/), base: what's under the overlay, size (bytes),
 //                    chunkSize }. First the image's: base { image: k (the image's disk k), id (its
-//                    content id) }, its size or more, the rest reading as zeros (not in
+//                    content id), size (the image's disk's, once this one was enlarged) }, its
+//                    size or more, the rest reading as zeros (not in
 //                    disks/<content id>, where an older page would start that overlay over). The
 //                    content id is the check that the image's disk is still the one the overlay
 //                    was written over. Or a disk file of the visitor's (diskfile.js): base { file:
@@ -365,9 +366,10 @@ export function vmState(vm, held, snapshots) {
 // The snapshot that is the state VM `vm` stopped in, if there is one: its newest, and it hasn't run since
 // (`lastRun`). Its meta.json says what it is: `suspended`, the visitor suspended the machine, or `auto`,
 // taken while its tab was hidden (main.js saveForDiscard), which then closed or crashed. Either goes
-// once the machine ran on from it. (Imported ones and check mode's are of other runs.)
+// once the machine ran on from it. (Imported ones and check mode's are of other runs, and one taken
+// while the VM was off has no machine.)
 const stateOf = (vm, snapshots) => {
-  const m = snapshots.find((s) => !s.imported && !s.check);
+  const m = snapshots.find((s) => !s.imported && !s.check && !s.disksOnly);
   return m && m.created >= (vm.lastRun ?? 0) ? m : null;
 };
 export const suspendedAs = (vm, snapshots) => (stateOf(vm, snapshots)?.suspended ? stateOf(vm, snapshots) : null);
@@ -441,11 +443,6 @@ export async function usageOf(vm, vms) {
   const snapshots = await vmSnapshots(vm);
   return { writes: await sum(ownStores(vm, vms)), copies: await sum(ownCopies(vm, vms)), snapshots, snapshotBytes: await sum(snapshots.map((m) => `${snapshotsOf(vm)}/${m.id}`)) };
 }
-
-// A VM's name from text the visitor typed, or a link's image has: one line of at most MAX_NAME
-// characters, without the characters that aren't seen and could make it read as something else.
-export const MAX_NAME = 64;
-export const nameText = (text) => [...String(text).replace(/\s+/g, ' ').replace(/[\p{Cc}\p{Cs}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu, '')].slice(0, MAX_NAME).join('').trim();
 
 // `name`, or with a number if a VM of `vms` has it: "Terminal 2".
 export function freeName(name, vms) {

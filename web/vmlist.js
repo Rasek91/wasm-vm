@@ -2,15 +2,20 @@
 // what it's doing (from the locks its tab holds and its snapshots: vms.js vmState), its image and
 // whose that is, how much of the browser's storage it takes and when it last ran; Start (Resume, if
 // it's suspended), "Resume where you left off" if its tab closed while it was hidden (from the automatic
-// snapshot of then), Settings, Clone (clone.js), Rename and Delete, which says what goes, and which a VM
+// snapshot of then), Settings, Snapshots (snaplist.js: a dialog with them, which takes one of the disk of a
+// VM that is off), Clone (clone.js), Rename and Delete, which says what goes, and which a VM
 // that is open in a tab refuses, as it does a clone of its disk as it is. The list follows what other tabs do.
 //
 // Names and URLs can come from a link: they're only ever text (textContent).
 import { cloneVm, cloneable } from './clone.js';
 import { errorCode } from './opfs.js';
 import { imageOfVm, settingsOfVm, sharesSettings } from './settings.js';
+import { nextName, titleOf } from './snapinfo.js';
+import { showSnapshotList } from './snaplist.js';
+import { labelSnapshot, removeSnapshot } from './snapshot.js';
+import { nameText } from './text.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
-import { fileOfVm, freeName, heldLocks, leftOffAs, listVms, nameText, removeVm, updateVm, usageOf, vmState } from './vms.js';
+import { fileOfVm, fitsDisks, freeName, heldLocks, leftOffAs, listVms, removeVm, snapshotsOf, updateVm, usageOf, vmSnapshots, vmState } from './vms.js';
 
 const POLL_MS = 2000;
 const STATES = {
@@ -114,9 +119,11 @@ export function ask({ title, lines = [], name = null, more = [], ok = null, dang
 
 // The list in `box` (a <ul>). `imageName(url)`: a site's image in words; `stale(vm)`: whether the image
 // at the VM's URL has another disk now; `start(vm, snapshot)` (null: as the VM starts by itself), `settings(vm)`: its buttons;
+// `resume(vm, snapshot)` and `restore(vm, snapshot)`: go on from a snapshot, or boot with its disk alone;
+// `take(vm, about)`: a snapshot of the disk of a VM that is off (its meta.json; `about`: its name); all of them may throw;
 // `changed(vms)`: runs when the list is new; `removed(vm, vms)`: after a VM is deleted.
 // Returns { refresh() (reads the VMs again, returns them), state(id) }.
-export function vmList(box, { imageName, stale, start, settings, changed, removed }) {
+export function vmList(box, { imageName, stale, start, resume, restore, take, settings, changed, removed }) {
   const cards = new Map(); // id -> { li, show(view) }
   let last = 0;
   let drawn = '';
@@ -163,7 +170,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     const go = button('Start', 'primary', 'play', () => start(now().vm, null));
     const back = button('Resume where you left off', '', 'play', () => start(now().vm, now().leftOff));
     const clone = button('Clone', '', '', () => cloneOf(id));
-    const buttons = [go, back, button('Settings', '', '', () => settings(now().vm)), clone, button('Rename', '', '', () => rename(now().vm)),
+    const buttons = [go, back, button('Settings', '', '', () => settings(now().vm)), button('Snapshots', '', '', () => snapshotsOfVm(id)), clone, button('Rename', '', '', () => rename(now().vm)),
       button('Delete', 'danger', 'trash', () => remove(id))];
     const li = el('li', { className: 'card vm' }, el('div', { className: 'vm-top' }, name, state), image, from, facts, why, el('div', { className: 'row vm-actions' }, ...buttons));
     li.dataset.vm = id;
@@ -225,6 +232,55 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
     await refresh();
   } });
 
+  // Snapshots: the dialog with them, `edit` the one whose name to ask for.
+  async function snapshotsOfVm(id, edit = null) {
+    await refresh();
+    const v = cards.get(id)?.view;
+    const dialog = byId('snaps');
+    if (!v) {
+      dialog.close();
+      return;
+    }
+    const { vm, name, state } = v;
+    const list = await vmSnapshots(vm);
+    const problem = byId('snaps-problem');
+    const attempt = async (f) => {
+      problem.hidden = true;
+      try {
+        return await f();
+      } catch (e) {
+        problem.textContent = e.message;
+        problem.hidden = false;
+        return null;
+      }
+    };
+    const open = state === 'running' || state === 'open';
+    const why = open ? 'It\'s open in another tab' : v.stale ? 'The site has another image now' : null;
+    const old = (m) => (vm.image && m.imageId !== vm.image.id ? 'It was taken with the image from before an update of the site' :
+      m.disks?.length > 0 && !fitsDisks(vm, m) ? 'The machine has other disks now' : null);
+    const button = (text, title, m, f) => ({ text, title: why ?? old(m) ?? title, disabled: !!(why ?? old(m)), run: () => attempt(() => f(vm, m)) });
+    byId('snaps-title').textContent = `Snapshots of "${name}"`;
+    byId('snaps-text').textContent = state === 'running' ? 'It runs in another tab: its Snapshot button there takes one of the machine as it is.' :
+      state === 'suspended' ? 'It\'s suspended: resume it to take a snapshot.' :
+      'A snapshot taken here has only the disk, as it is now: the machine is off.';
+    const takeButton = byId('snaps-take');
+    takeButton.disabled = state === 'running' || state === 'suspended' || v.stale || vm.disks.length === 0;
+    takeButton.onclick = async () => {
+      takeButton.disabled = true;
+      const taken = await attempt(() => take(vm, { name: nextName(list) }));
+      takeButton.disabled = false;
+      if (taken) await snapshotsOfVm(id, taken.id);
+    };
+    byId('snaps-close').onclick = () => dialog.close();
+    problem.hidden = true;
+    if (!dialog.open) dialog.showModal();
+    showSnapshotList(byId('snaps-list'), list, { edit, changed: () => snapshotsOfVm(id),
+      label: (m, about) => labelSnapshot(m.id, about, snapshotsOf(vm)), remove: (m) => removeSnapshot(m.id, snapshotsOf(vm)),
+      buttons: (m) => [...(m.disksOnly ? [] : [button('Resume', 'The machine goes on from there, with its disk as it was', m, resume)]),
+        ...(m.check || !(m.disks?.length > 0) ? [] : [button('Restore disk only', 'Put only the disk back to this snapshot, and boot', m, restore)])] });
+    if (!edit && !dialog.contains(document.activeElement)) byId('snaps-close').focus();
+  }
+
   // Clone: a copy of the VM's disk writes as they are now (not while a tab has it open) or as a
   // snapshot has them, with its snapshots if asked.
   async function cloneOf(id) {
@@ -240,7 +296,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       return;
     }
     const pick = el('select', { id: 'ask-from' }, ...(open ? [] : [new Option('As it is now', '')]),
-      ...from.map((m) => new Option(`From the snapshot of ${new Date(m.created).toLocaleString()}${m.auto ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
+      ...from.map((m) => new Option(`From ${m.name ? `"${titleOf(m)}", ` : ''}the snapshot of ${new Date(m.created).toLocaleString()}${m.auto ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
     const all = el('input', { type: 'checkbox', id: 'ask-snapshots' });
     const allBox = el('label', { className: 'ask-check' }, all, el('span', { textContent: `Copy its ${count(snapshots.length, 'snapshot')} too (${sizeText(snapshotBytes)})` }));
     pick.onchange = () => (allBox.hidden = snapshots.length === 0 || pick.value !== '');

@@ -35,7 +35,8 @@
 //!             again, "Resume": it grows. Then a shell variable and "Suspend": the machine is off, the
 //!             page reloaded, with nothing in its URL about it, has the same shell, and the saved state
 //!             is gone once it ran on. Force off while a snapshot is taken: that ends, and the
-//!             machine takes another after "Power on"
+//!             machine takes another after "Power on". Off, it takes one of the disk only, which gets a
+//!             name in the Snapshots panel; "Restore disk only" there brings a file back as it was
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
@@ -919,7 +920,7 @@ fn bootSnapshot(p: *Page, arena: std.mem.Allocator, dir_path: []const u8) !void 
     _ = try p.check(arena, .{ .command = "sync; echo 3 > /proc/sys/vm/drop_caches; free -m; dd if=/dev/zero of=/dev/null bs=$(awk '/MemFree/ { print int($2 / 1024) - 48 }' /proc/meminfo)M count=1; history -c; free -m", .show = true, .timeout_s = 120 });
     try run.io.sleep(.fromSeconds(1), .awake);
     const taken = try p.evaluate(arena,
-        \\window.vmSnapshot.take().then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, mem: String(m.mem), smp: m.smp, ram: m.ram, engine: m.engine, state: m.state }))
+        \\window.vmSnapshot.take({ name: 'After the boot' }).then((m) => JSON.stringify({ id: m.id, bytes: m.bytes, mem: String(m.mem), smp: m.smp, ram: m.ram, engine: m.engine, state: m.state }))
     );
     const Taken = struct { id: []const u8, bytes: u64, mem: []const u8, smp: u32, ram: u32, engine: []const u8, state: struct { version: []const u8, format: u32, layout: []const u8 } };
     const meta = std.json.parseFromSliceLeaky(Taken, arena, taken, .{ .ignore_unknown_fields = true }) catch {
@@ -1425,6 +1426,7 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
 
     // The machine stops while a snapshot is taken: that ends, finished or not, and the next one after
     // Power on isn't refused for it.
+    _ = try p.check(arena, .{ .command = "echo before > /root/e2e-off && sync && cat /root/e2e-off", .expect = &.{"before"} });
     const take = "window.vmSnapshot.take().then((m) => `taken ${m.id}`, (e) => e.message)";
     const stopped = try p.evaluate(arena, "(() => { window.confirm = () => true; const t = " ++ take ++ "; window.vmPowerControls.forceOff(); " ++
         "return Promise.race([t, new Promise((r) => setTimeout(() => r('it hangs'), 60000))]); })()");
@@ -1433,6 +1435,23 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
         run.log("FAIL: Force off while a snapshot is taken: {s}; the machine is {s}", .{ stopped, off orelse "still on" });
         return error.CheckFailed;
     }
+    // Off, it's of the disk only, and has a default name until the panel gives it another.
+    _ = try p.evaluate(arena, "document.getElementById('snap').click(), ''");
+    const named = "window.vmSnapshot.list().then((l) => (l[0]?.disksOnly ? l[0].name : ''))";
+    const default = try p.soon(arena, named, 60) orelse "";
+    _ = try p.evaluate(arena,
+        \\document.getElementById('snaps').click(), ''
+    );
+    const edit = try p.soon(arena,
+        \\(() => { document.querySelector('#snapshots .snap-item .snap-edit')?.click(); const f = document.querySelector('#snapshots form');
+        \\  if (!f) return ''; f.querySelector('input').value = 'e2e <b>off</b>'; f.requestSubmit(); return 'saved'; })()
+    , 30);
+    const name = try p.soon(arena, "(() => { const b = document.querySelector('#snapshots .snap-item b')?.textContent; return b === 'e2e <b>off</b>' ? b : ''; })()", 30);
+    if (!std.mem.startsWith(u8, default, "Snapshot ") or edit == null or name == null) {
+        run.log("FAIL: a snapshot while the machine is off: \"{s}\", then {s}", .{ default, try p.evaluate(arena, "document.getElementById('snapshots').textContent") });
+        return error.CheckFailed;
+    }
+    run.log("ok: a snapshot while the machine is off: {s}, named {s}", .{ default, name.? });
     _ = try p.evaluate(arena, "document.getElementById('power-on').click(), ''");
     try startedAgain(p, arena, "Power on", 2);
     const taken = try p.evaluate(arena, take);
@@ -1441,6 +1460,20 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: Force off while a snapshot is taken: {s}; after Power on: {s}", .{ stopped, taken });
+
+    _ = try p.check(arena, .{ .command = "echo after > /root/e2e-off && sync && cat /root/e2e-off", .expect = &.{"after"} });
+    const old_page = try p.soon(arena,
+        \\(() => { const item = [...document.querySelectorAll('#snapshots .snap-item')].find((i) => i.querySelector('b').textContent === 'e2e <b>off</b>');
+        \\  const button = [...(item?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Restore disk only');
+        \\  if (!button) { document.getElementById('snaps').click(); return ''; }
+        \\  button.click(); return String(performance.timeOrigin); })()
+    , 30) orelse return error.CheckFailed;
+    p.origin = std.fmt.parseFloat(f64, old_page) catch return error.BadAnswer;
+    p.kind = .plain;
+    p.restart();
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off", .expect = &.{"before"}, .reject = &.{"after"} });
+    run.log("ok: the disk of the snapshot taken while the machine was off", .{});
 }
 
 /// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.
@@ -2172,6 +2205,12 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.waitOutput(arena, from, "kbd-42", 60);
     run.log("ok: keys typed on the canvas reached tty1's shell: kbd-42 on the serial console {d:.1} s after the first key", .{run.seconds() - t0});
     const after = try waitCanvas(p, arena, 0, before.hash, 30);
+    const picture = try p.evaluate(arena, "window.vmSnapshot.take().then((m) => `${m.picture ?? m.text ?? 'none'}`.slice(0, 23))");
+    if (!std.mem.eql(u8, picture, "data:image/webp;base64,")) {
+        run.log("FAIL: a snapshot has no picture of the display: {s}", .{picture});
+        return error.CheckFailed;
+    }
+    run.log("ok: a snapshot has a picture of the display", .{});
     run.log("ok: the canvas redrew: {d} -> {d} pixels lit; display {s}", .{
         before.lit, after.lit, try p.evaluate(arena, "JSON.stringify((({ frames, fps, flushes, width, height }) => ({ frames, fps, flushes, width, height }))(window.vmDisplay.stats()))"),
     });

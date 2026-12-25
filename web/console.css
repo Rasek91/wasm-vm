@@ -176,7 +176,6 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 .panel td { padding: 6px 8px; white-space: nowrap; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .panel tr:last-child td { border-bottom: 0; }
 #snapshots { width: min(800px, calc(100vw - 20px)); }
-#snapshots td:last-child { white-space: normal; }
 /* (Clear of the toast that says why the snapshot doesn't resume.) */
 #snapshots.offer { width: min(460px, calc(100vw - 20px)); top: 35%; left: 50%; right: auto; transform: translate(-50%, -50%); font-family: var(--font); }
 #files td:first-child { white-space: normal; overflow-wrap: anywhere; }
@@ -275,9 +274,6 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
     border-left: 0; border-top: 1px solid var(--border); border-radius: 14px 14px 0 0; box-shadow: var(--shadow); }
   .panel { top: calc(var(--bar-h, 44px) + 4px); left: 6px; right: 6px; width: auto; max-height: 60vh; }
   #snapshots:not(.offer) { width: auto; }
-  #snapshots tr { display: block; padding: 4px 0; border-bottom: 1px solid var(--border); }
-  #snapshots tr:last-child { border-bottom: 0; }
-  #snapshots td { display: inline-block; padding: 2px 8px; border-bottom: 0; }
   .panel button { min-height: 34px; font-size: 14px; padding: 0 12px; }
   #toasts { right: 6px; width: calc(100vw - 12px); }
 }

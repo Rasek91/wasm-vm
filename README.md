@@ -113,7 +113,9 @@ boots):
   updated since: the snapshot of another engine build resumes too, and from one with another layout
   "Restore the disk only" boots with the disk as it was.
 - `pause`: "Pause", and the instruction count stands still, also once the tab was hidden and shown
-  again; then "Suspend" and a reload: the same shell process goes on, and the saved state is gone.
+  again; then "Suspend" and a reload: the same shell process goes on, and the saved state is gone;
+  then "Force off" while a snapshot is taken, a snapshot of the machine that is off, which gets a name
+  in "Snapshots", "Power on", and "Restore disk only": the disk is as it was in the named one.
 - `vms`: a file in the image's default VM and another in a second VM of the same image
   (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
   first one as running, clones the second and renames it, and the clone, started, has its file, but
@@ -196,7 +198,8 @@ The start page lists the machines, the one that ran last first, each with its st
 or open but not running, in another tab; suspended: Resume goes on from there), its image, and the
 site or registry it's from if that isn't this site, the storage it takes in the browser and when it
 last ran. Start opens it with its settings (if its tab closed while it was hidden, "Resume where you
-left off" beside it goes on from the automatic snapshot of then), Settings shows them below, Clone
+left off" beside it goes on from the automatic snapshot of then), Settings shows them below, Snapshots
+lists its snapshots, to resume, name or delete, and takes one of the disk of a machine that is off, Clone
 makes a copy of it under another name, Rename changes its name, and Delete removes it after a
 question that says what goes: what it wrote to its disk, its snapshots and its settings. A machine
 that is open in a tab can't be deleted, and only be cloned from one of its snapshots. When the site
@@ -1568,8 +1571,13 @@ In check mode the run still ends at a reboot or a power off, so it replays.
 Snapshots save the running machine to OPFS: every vCPU's registers and timers, the RAM pages that
 aren't zeros, every device's state (GIC, UART with its FIFOs, RTC, virtio queues, the display's
 buffers) and the disks' overlay indexes. The "Snapshot" button (or `window.vmSnapshot.take()`)
-pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, Restore disk, Export
-and Delete.
+pauses the vCPUs for a moment to take one. "Snapshots" lists them, with Resume, Restore disk only,
+Export, Name and note, and Delete, and so does "Snapshots" on the machine's card on the start page
+(without Export). Each has a name ("Snapshot 3" unless you give it another), a note if you write one,
+and a small picture of what the display showed, or without a display the terminal's last lines. They go
+along with an export. While the machine is off, a snapshot has only its disks (it takes no room of its
+own until the disk changes); the start page takes one too. It can't resume: "Restore disk only" puts the
+disk back and boots.
 `?resume=1` resumes the VM's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`
 and `?ram` default to the snapshot's, and the engine says what doesn't match. A snapshot file can come
@@ -1644,13 +1652,13 @@ the format and the layout must match. (The layout is a fingerprint of the saved 
 is raised by hand when a field means something else than before: src/engine/vm/snapshot.zig says
 when, and a unit test asks.) If they don't match, or the devices don't, the page offers "Restore the
 disk only": the disk goes back to the snapshot and the machine boots, as after a power cut. "Restore
-disk" in "Snapshots" (or `?restore=<id>`) does that with any snapshot. A snapshot taken
+disk only" in "Snapshots" (or `?restore=<id>`) does that with any snapshot. A snapshot taken
 before this was recorded only gives its disk. The disk of a snapshot imported from another site
 boots with a shared folder of its own (`#share=own`).
 
 Check mode has snapshots too: take one as usual, and `?check=1&resume=1` resumes the latest
 snapshot taken in check mode (and only those; a normal page resumes only normal ones), with the
-engine build that took it: a replay must be of the recorded run. They have no "Restore disk". The
+engine build that took it: a replay must be of the recorded run. They have no "Restore disk only". The
 snapshot is taken once the host owes the guest no disk or shared directory replies, after
 comparing the reference interpreter with the vCPU in full (registers and all of RAM: if they
 differ, the snapshot is refused with the difference). It saves the vCPU's machine only; a resume

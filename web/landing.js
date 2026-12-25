@@ -40,11 +40,14 @@ import { defaultRam } from './device.js';
 import { DiskFile, FILE_CHUNK, FILE_RAM, canKeep, dropFile, fileLock, keepHandle, newFileId } from './diskfile.js';
 import { LAYOUT_NAMES } from './keymap.js';
 import { imageDisks } from './disk.js';
-import { diskId, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
-import { createVm, defaultId, defaultPlace, fileOfVm, freeName, hasWrites, listVms, nameText, openDefault, otherDisks, removeLostFiles, sameImageDisks, snapshotsOf, storesOfVm } from './vms.js';
+import { diskId, hex, listSnapshots, newId, removeSnapshot, saveDisks, sha256 } from './snapshot.js';
+import { titleOf } from './snapinfo.js';
+import { factsOf } from './snaplist.js';
+import { nameText } from './text.js';
+import { createVm, defaultId, defaultPlace, fileOfVm, freeName, hasWrites, imageDisksOf, listVms, openDefault, otherDisks, placeOf, removeLostFiles, sameImageDisks, snapshotsOf, storesOfVm, suspendedAs, vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { removeHalfCopies } from './clone.js';
 import { diskList, gib, sizesAbove } from './disklist.js';
-import { finishMoves } from './vmdisks.js';
+import { finishMove, finishMoves } from './vmdisks.js';
 import { ask, fileText, vmList, vmName } from './vmlist.js';
 import { tailscaleKey } from './tailnet.js';
 import { markOwn, ownerOf, shown } from './trust.js';
@@ -202,7 +205,8 @@ let selectedSnapshot = '';
 async function showSnapshots(image, pick = selectedSnapshot) {
   const info = await imageInfo(image);
   const box = byId('snapshots');
-  const list = info?.snapshots ?? [];
+  // (Those of the disk only can't resume: "Snapshots" on the machine's card has them too.)
+  const list = (info?.snapshots ?? []).filter((m) => !m.disksOnly);
   snapshotsShown = list;
   const resume = form.querySelector('input[name="boot"][value="resume"]');
   byId('boot-resume-note').textContent = list.length ? `${list.length} snapshot${list.length === 1 ? '' : 's'} of this machine in this browser` :
@@ -221,10 +225,11 @@ async function showSnapshots(image, pick = selectedSnapshot) {
     };
     const text = document.createElement('span');
     const b = document.createElement('b');
-    b.textContent = `${new Date(m.created).toLocaleString()}${m.auto ? ' · automatic' : m.suspended ? ' · suspended' : ''}${m.imported ? ' · imported' : ''}${m.check ? ' · check mode' : ''}`;
+    b.textContent = titleOf(m);
+    b.dir = 'auto';
     const small = document.createElement('small');
     const dev = m.devices ?? {};
-    small.textContent = `${m.id} · ${(m.bytes / 1e6).toFixed(1)} MB · engine${m.mem}, ${m.smp} vCPU${m.smp === 1 ? '' : 's'}, ${m.ram} MiB` +
+    small.textContent = `${factsOf(m)}` +
       `${dev.net ? ', network' : ''}${dev.display ? `, display ${dev.display.width}x${dev.display.height}` : ''}${dev.share ? `, share ${dev.share}` : ', no share'}`;
     text.append(b, small);
     const del = document.createElement('button');
@@ -232,10 +237,10 @@ async function showSnapshots(image, pick = selectedSnapshot) {
     del.className = 'btn ghost icon';
     del.dataset.icon = 'trash';
     del.title = 'Delete this snapshot';
-    del.setAttribute('aria-label', `Delete snapshot ${m.id}`);
+    del.setAttribute('aria-label', `Delete snapshot ${titleOf(m)}`);
     del.onclick = async (e) => {
       e.preventDefault();
-      if (!confirm(`Delete snapshot ${m.id}?`)) return;
+      if (!confirm(`Delete the snapshot "${titleOf(m)}"?`)) return;
       await removeSnapshot(m.id, (await imageInfo(image)).place.snapshots).catch((err) => alert(`Deleting ${m.id}: ${err.message}`));
       await refreshSnapshots(image);
       await showSnapshots(image);
@@ -594,10 +599,10 @@ async function leftOf(base) {
 }
 
 // Start: the VM made if it's a new one, the settings remembered for it (`keep`), the secrets into this tab (a Wisp token, a Tailscale key), then
-// the console. A server on this device or the local network, from a page on the web: Chrome's
+// the console (`restore`: the id of a snapshot whose disk goes back first). A server on this device or the local network, from a page on the web: Chrome's
 // prompt for it now (lna.js askLocalNetwork), while the user is here, and the console after the answer.
 let starting = false;
-async function start(s = read(), { keep = true } = {}) {
+async function start(s = read(), { keep = true, restore = null } = {}) {
   if (starting) return;
   const bad = problem(s);
   if (bad || byId('start').disabled || ($('boot').value === 'resume' && !s.resume)) {
@@ -607,7 +612,7 @@ async function start(s = read(), { keep = true } = {}) {
   if (s.reset && !confirm('Discard this machine\'s disk writes and snapshots in this browser, and start from its disk as it is?')) return;
   starting = true;
   try {
-    await startNow(s, keep);
+    await startNow(s, keep, restore);
   } catch (e) {
     byId('problem').hidden = false;
     byId('problem').textContent = `It can't start: ${e.message}`;
@@ -651,7 +656,7 @@ async function create() {
   }
 }
 
-async function startNow(s, keep) {
+async function startNow(s, keep, restore) {
   if (!openVm && !(await madeVm(s)) && newFile) return; // (Stopped.)
   if (keep) await remember(s);
   keepSecrets(s, settingsUrl(s, CONSOLE));
@@ -661,7 +666,7 @@ async function startNow(s, keep) {
       textContent: 'Chrome asks whether this page may reach the server: answer its prompt (Allow lets the console connect)' }));
     await askLocalNetwork(url, { timeoutMs: 60_000 });
   }
-  const target = settingsUrl(s, CONSOLE);
+  const target = settingsUrl(s, CONSOLE, { restore });
   // (The visitor's own choice: the console doesn't ask about it as about a link, trust.js.)
   markOwn(target);
   location.assign(target);
@@ -815,6 +820,33 @@ const list = vmList(byId('vm-list'), {
     }
     start();
   },
+  resume: async (vm, snapshot) => {
+    if (starting) return;
+    await show({ ...settingsFor(vm), resume: snapshot.id });
+    if (read().resume !== snapshot.id) throw new Error('It can\'t resume: it was taken with the image from before an update of the site');
+    byId('snaps').close();
+    await start();
+  },
+  restore: async (vm, snapshot) => {
+    if (starting) return;
+    await show(settingsFor(vm));
+    byId('snaps').close();
+    await start(read(), { restore: snapshot.id });
+  },
+  take: async ({ id }, about) => {
+    const save = async () => {
+      const vm = await finishMove(id);
+      if (!vm) throw new Error('This machine was deleted in another tab');
+      if (suspendedAs(vm, await vmSnapshots(vm))) throw new Error('The machine is suspended: resume it first');
+      const disks = await imageDisksNow(vm);
+      // (Without an image: as main.js names it, by the disk under its own.)
+      const imageId = vm.image?.id ?? hex(await sha256(`image ${vm.disks[0].base.id}`));
+      return saveDisks({ disks: vmDisks(vm, disks), place: placeOf(vm, disks), meta: { id: newId(), created: Date.now(), imageId,
+        image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name, ...about, devices: { disks: vm.disks.length } } });
+    };
+    // (It isn't deleted meanwhile, nor do its disks change.)
+    return navigator.locks ? navigator.locks.request(vmLock(id), { mode: 'shared' }, save) : save();
+  },
   settings: async (vm) => {
     await show(settingsFor(vm));
     showForm();
@@ -841,6 +873,15 @@ const list = vmList(byId('vm-list'), {
     if (openVm?.id === vm.id) await showFirst();
   },
 });
+
+// The disks of VM `vm`'s image as they are now (vms.js openDefault's), without the blank ones after them. (A
+// pulled OCI image isn't here to ask, but its record says it all, as a disk file's does.)
+async function imageDisksNow(vm) {
+  if (!vm.image || vm.image.oci) return imageDisksOf(vm).map((d) => ({ id: d.base.id, size: d.base.size ?? d.size, chunk_size: d.chunkSize, chunks: [] }));
+  const base = await imageBase(imageKey(vm.image.url));
+  if (!base) throw new Error('Its image can\'t be read now: try again once its site can be reached');
+  return base.disks;
+}
 
 // Which VMs' images have another disk now (the site was updated): only the site's own are asked, no
 // other site hears of this visit.

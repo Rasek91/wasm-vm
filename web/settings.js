@@ -172,7 +172,8 @@ export function problem(s) {
 
 // The URL for these settings, from `from` (the page's URL): the options the panel doesn't set stay.
 // No secret goes into it (keepSecrets keeps them for the console), and an old one in `from` goes.
-export function settingsUrl(s, from = location) {
+// `restore`: a snapshot's id, to boot with its disk.
+export function settingsUrl(s, from = location, { restore = null } = {}) {
   const search = new URLSearchParams(from.search);
   const hash = new URLSearchParams(from.hash.slice(1));
   const oldNet = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
@@ -215,6 +216,7 @@ export function settingsUrl(s, from = location) {
     search.delete(k);
     if (s[k] && s[k] !== def) search.set(k, s[k]);
   }
+  if (restore) search.set('restore', restore);
   if (s.reset) hash.set('reset', '');
   // (URLSearchParams encodes ':' and '/' too: the page reads them either way, but a URL to read and
   // share is nicer without.)
