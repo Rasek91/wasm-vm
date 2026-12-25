@@ -19,6 +19,10 @@
 //!             `apk fix` find nothing to do
 //!   overlay   a file written and synced, the page reloaded (it asks first: beforeunload,
 //!             answered "leave"): the file is still there (the disk overlay in OPFS)
+//!   full      the browser's storage full (a file of ballast in OPFS, the origin's quota lowered over
+//!             DevTools) while the guest writes: the machine pauses with the page's card, a Retry
+//!             without room says so, and once the ballast is gone Retry goes on: the file is whole,
+//!             also after a reload, and the guest's kernel saw no error
 //!   reboot    a file written and synced, `reboot`: the machine starts again in the same tab
 //!             (window.vmBoots), at a prompt with the file there, unsigned PC, the network up
 //!             again; `poweroff`, then the "Power on" button: the same
@@ -98,7 +102,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,reboot,snapshot,vms,share,display,link,smp8] [--record <file> [--record-display]]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,vms,share,display,link,smp8] [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
     \\           [--mem 32|64] [--smp <n>]
@@ -107,7 +111,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, reboot, snapshot, vms, share, display, link, smp8 };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, vms, share, display, link, smp8 };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -387,7 +391,7 @@ fn e2e(run: *Run) !void {
     // The network, for the scenarios on a page with #wisp= (not an OCI image: its /init
     // configures none).
     const only = run.options.only;
-    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.reboot) or only.contains(.snapshot))) {
+    if (run.options.oci == null and (only.contains(.boot) or only.contains(.ports) or only.contains(.apk) or only.contains(.overlay) or only.contains(.full) or only.contains(.reboot) or only.contains(.snapshot))) {
         run.wisp_port = if (run.options.wisp_port != 0) run.options.wisp_port else try freePort(io);
         const wisp_port_text = try std.fmt.allocPrint(arena, "{d}", .{run.wisp_port});
         run.guest_port = try freePort(io);
@@ -460,6 +464,7 @@ fn e2e(run: *Run) !void {
                 .ports => ports(&page, arena),
                 .apk => apk(&page, arena),
                 .overlay => overlay(&page, arena),
+                .full => storageFull(&page, arena),
                 .reboot => reboot(&page, arena),
                 .snapshot => snapshot(&page, arena),
                 .vms => vms(&page, arena),
@@ -1134,6 +1139,69 @@ fn overlayInOpfs(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     p.run.log("ok: the disk's overlay is in OPFS: {s}", .{overlay_state});
+}
+
+/// The browser's storage full while the guest writes: the machine waits for room instead of getting
+/// I/O errors.
+fn storageFull(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .net);
+    try overlayInOpfs(p, arena);
+    _ = try p.check(arena, .{ .command = "dd if=/dev/urandom of=/dev/shm/e2e-full bs=1M count=32 && sync && echo made-$((40 + 2))", .expect = &.{"made-42"}, .timeout_s = 120 });
+    // 64 MB of ballast, and room for 8 MB more: not for the guest's 32.
+    const quota = try p.evaluate(arena,
+        \\(async () => {
+        \\  const w = await (await (await navigator.storage.getDirectory()).getFileHandle('e2e-ballast', { create: true })).createWritable();
+        \\  await w.write(new Uint8Array(64e6));
+        \\  await w.close();
+        \\  return String(Math.ceil((await navigator.storage.estimate()).usage + 8e6));
+        \\})()
+    );
+    const origin = try p.evaluate(arena, "location.origin");
+    _ = try p.cdp.call(arena, p.session, "Storage.overrideQuotaForOrigin", .{ .origin = origin, .quotaSize = try std.fmt.parseInt(u64, quota, 10) });
+    defer _ = p.cdp.call(arena, p.session, "Storage.overrideQuotaForOrigin", .{ .origin = origin }) catch {};
+    const from = run.output.items.len;
+    _ = try p.evaluate(arena, "document.querySelector('.xterm-helper-textarea')?.focus(), ''");
+    try p.cdp.typeText(arena, p.session, "cp /dev/shm/e2e-full /root/e2e-full && sync && echo full-written-$((40 + 2))\n");
+    const card = "document.getElementById('full')";
+    if (try p.waitEvaluate(arena, card ++ ".open ? 'yes' : ''", 120) == null) {
+        run.log("FAIL: the page didn't say within 120 s that the storage is full", .{});
+        return error.Timeout;
+    }
+    run.log("ok: the machine is paused: {s}", .{try p.evaluate(arena, card ++ ".innerText.replace(/\\s+/g, ' ')")});
+    // Without room: still full.
+    _ = try p.evaluate(arena, card ++ ".querySelector('[name=retry]').click(), ''");
+    if (try p.waitEvaluate(arena, card ++ ".querySelector('[data-full=note]').textContent", 60) == null) {
+        run.log("FAIL: Retry without room didn't say so", .{});
+        return error.Timeout;
+    }
+    _ = try p.evaluate(arena, "navigator.storage.getDirectory().then((d) => d.removeEntry('e2e-ballast')).then(() => '')");
+    _ = try p.evaluate(arena, card ++ ".querySelector('[name=retry]').click(), ''");
+    if (try p.waitEvaluate(arena, card ++ ".open ? '' : 'yes'", 60) == null) {
+        run.log("FAIL: with room again, Retry didn't go on: {s}", .{try p.evaluate(arena, card ++ ".innerText")});
+        return error.Timeout;
+    }
+    _ = try p.waitForMarker(.marker, from, "full-written-42", 240);
+    run.log("ok: with room again, Retry went on, and the guest's write ended", .{});
+    const sum, _ = try p.command(arena, "sha1sum < /dev/shm/e2e-full", 120);
+    const whole: Check = .{
+        .command = "echo 3 > /proc/sys/vm/drop_caches; sha1sum < /root/e2e-full; echo errors-$(cat /sys/fs/ext4/*/errors_count); dmesg | grep -i 'i/o'; grep ' / ' /proc/mounts",
+        .expect = &.{ std.mem.trim(u8, sum, " -\r\n"), "errors-0", "ext4 rw" },
+        .reject = &.{"I/O error"},
+        .timeout_s = 120,
+    };
+    _ = try p.check(arena, whole);
+    const live = try p.evaluate(arena, "JSON.stringify(window.vmLive.disk.error)");
+    if (!std.mem.eql(u8, live, "null")) {
+        run.log("FAIL: the guest got a disk error: {s}", .{live});
+        return error.CheckFailed;
+    }
+    // From the disk again, its journal replayed or not.
+    try p.reload(arena);
+    try p.prompt();
+    p.kind = .net;
+    _ = try p.check(arena, whole);
+    _ = try p.check(arena, .{ .command = "rm /root/e2e-full && sync; echo removed-$((40 + 2))", .expect = &.{"removed-42"} });
 }
 
 /// `reboot` in the guest: the page starts the machine again in the same tab, the file written

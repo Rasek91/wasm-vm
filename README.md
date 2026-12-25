@@ -103,6 +103,8 @@ boots):
   nothing to do.
 - `overlay`: a file written and synced, the page reloaded: the file is still there, the disk's
   overlay in OPFS.
+- `full`: the browser's quota used up while the guest writes: the machine pauses, and once there's
+  room again Retry goes on, the file is whole (also after a reload) and the guest saw no error.
 - `reboot`: a file written and synced, `reboot`: the machine starts again in the same tab, back
   at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
   and the "Power on" button: the same.
@@ -1454,6 +1456,16 @@ zeros written). The chunks left free are reused, and the overlay is compacted th
 the last discard. A snapshot keeps the chunks it points to. Chrome's `navigator.storage.estimate()`
 counts the smaller file only once the page is reloaded (it keeps counting the room the open file
 had); the file in OPFS is smaller at once.
+
+When the browser's storage is full (its quota for the page, or the device's disk), the guest doesn't
+get I/O errors, which can turn its filesystem read-only or damage it. The machine is paused, and a
+card says so. Delete snapshots or offline images (the card opens both lists) and press Retry: the
+guest's requests are then carried out in the order it made them, and it only sees a slow disk. Its
+clock catches up as after a hidden page. "Continue with errors" gives the guest the I/O errors until
+the machine starts again, and "Power off" stops it at once. A notice warns below 500 MB or 5 % of
+free quota (looked at once a minute, and before a snapshot), where the browser tells: recent
+versions of Chrome always report 10 GiB free. Check mode doesn't wait, a full storage is an I/O
+error there. Every I/O error the guest gets is in the event log, with a notice (one a minute).
 
 The disk's chunks are fetched as the guest reads them, so a network outage no longer turns into
 I/O errors in the guest. A fetch that fails because the network is gone (the browser offline, a

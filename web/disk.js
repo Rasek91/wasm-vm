@@ -52,6 +52,7 @@
 // priority.
 
 import { inflate } from './inflate.js';
+import { errorCode } from './opfs.js';
 import { fetchRetry } from './retry.js';
 
 const SECTOR = 512;
@@ -114,6 +115,10 @@ export function imageDisks(spec) {
 //     an index part rewritten, part not, points to the same bytes either way;
 //   - the data file is cut only after that, and only after the last slot any index points to.
 //
+// A write the store has no room for (the browser's storage is full) throws, and can be made again as
+// it was: until it gets through, the index points to what the chunk held before, and an index entry
+// that couldn't be written goes with the next one, or the flush.
+//
 // A chunk made zeros (`clear`) leaves its slot at once; the slot stays pinned until the next flush
 // (the index on disk could point to it until then), then it's free like any other.
 //
@@ -141,6 +146,7 @@ export class Overlay {
     this.owner = new Int32Array(0);
     this.next = 0; // no free slot below this one
     this.holds = new Set(); // the indexes of the snapshots being taken (freeze, until done)
+    this.stale = false; // the store's index may lack entries: a write of it failed
     this.generation = 0; // counts the changes `refresh` must not miss (pins added, holds let go)
     this.compaction = { runs: 0, active: false, moved: 0, cut: 0, ms: 0, maxStepMs: 0, maxFlushMs: 0, steps: 0, busy: 0, error: null };
     this.compacting = null;
@@ -181,6 +187,8 @@ export class Overlay {
   // The header and index entry `i` (or all of them), to the store. The header first: one that
   // counts more slots than the entries use is fine, the other way round it's damaged.
   writeIndex(i = -1) {
+    if (this.stale) i = -1;
+    this.stale = true;
     const header = new Uint8Array(INDEX_HEADER);
     const view = new DataView(header.buffer);
     header.set(new TextEncoder().encode(INDEX_MAGIC));
@@ -196,6 +204,7 @@ export class Overlay {
     } else {
       this.store.write('index', INDEX_HEADER + 4 * i, new Uint8Array(this.slots.buffer, 4 * i, 4));
     }
+    this.stale = false;
   }
 
   has(i) {
@@ -251,8 +260,34 @@ export class Overlay {
   // Gives chunk `i` a new slot holding `bytes` (a whole chunk; null: the caller writes all of it
   // next), so it's writable.
   put(i, bytes) {
+    const slot = this.reserve();
+    try {
+      if (bytes) this.fill(slot, 0, bytes);
+    } catch (e) {
+      this.cancel(slot);
+      throw e;
+    }
+    this.commit(i, slot);
+  }
+
+  // A slot to `fill`, nobody else's until `commit` makes it chunk `i`'s, or `cancel` lets it go.
+  reserve() {
     const slot = this.take();
-    if (bytes) this.store.write('data', slot * this.chunkSize, bytes);
+    this.pinned[slot] = 1;
+    return slot;
+  }
+
+  fill(slot, at, src) {
+    this.store.write('data', slot * this.chunkSize + at, src);
+  }
+
+  cancel(slot) {
+    this.pinned[slot] = 0;
+    this.freed(slot);
+  }
+
+  commit(i, slot) {
+    this.pinned[slot] = 0;
     const old = this.slots[i];
     if (inSlot(old)) {
       this.counters.copies++;
@@ -273,20 +308,22 @@ export class Overlay {
     const now = imageZero ? 0 : ZERO;
     if (old === now) return false;
     this.slots[i] = now;
-    this.writeIndex(i);
-    if (!inSlot(old)) return false;
-    const s = old - 1;
-    this.owner[s] = -1;
-    if (this.pinned[s] === 0) {
-      this.pinned[s] = 1;
-      this.released.push(s);
+    if (inSlot(old)) {
+      const s = old - 1;
+      this.owner[s] = -1;
+      if (this.pinned[s] === 0) {
+        this.pinned[s] = 1;
+        this.released.push(s);
+      }
+      this.counters.cleared++;
     }
-    this.counters.cleared++;
-    return true;
+    this.writeIndex(i);
+    return inSlot(old);
   }
 
   flush() {
     this.counters.flushes++;
+    if (this.stale) this.writeIndex();
     this.store.flush();
     // No index on disk points to the slots `clear` took chunks out of any more.
     for (const s of this.released.splice(0)) {
@@ -971,28 +1008,49 @@ export class Disk {
 
   // `got`: as copyOut's. Everything it needs is here (or in `got`) when it's called.
   copyIn(pos, sources, total, first, last, got) {
-    // First every chunk writable: a new slot for one the write covers, else a copy of what the
-    // chunk holds now (a frozen slot's, or the image's).
-    for (let i = first; i <= last; i++) {
-      if (this.overlay.writable(i)) continue;
-      if (this.covered(i, pos, total)) {
-        this.overlay.put(i, null);
-      } else if (this.overlay.has(i)) {
-        const bytes = new Uint8Array(this.chunkSize);
-        this.overlay.read(i, 0, bytes);
-        this.overlay.put(i, bytes);
-      } else {
-        this.overlay.put(i, got?.get(i) ?? this.peek(i));
-      }
+    const o = this.overlay;
+    const uncache = (i) => {
       const c = this.cache.get(i);
-      if (c) {
-        this.cache.delete(i);
-        this.cached -= c.length;
+      if (!c) return;
+      this.cache.delete(i);
+      this.cached -= c.length;
+    };
+    // First every chunk writable: a new slot for one the write covers (the chunk's once it's all
+    // there: without room for it the chunk keeps what it holds), else a copy of what the chunk
+    // holds now (a frozen slot's, or the image's).
+    const fresh = new Map(); // chunk index -> its new slot
+    try {
+      for (let i = first; i <= last; i++) {
+        if (o.writable(i)) continue;
+        if (this.covered(i, pos, total)) {
+          fresh.set(i, o.reserve());
+          continue;
+        }
+        if (o.has(i)) {
+          const bytes = new Uint8Array(this.chunkSize);
+          o.read(i, 0, bytes);
+          o.put(i, bytes);
+        } else {
+          o.put(i, got?.get(i) ?? this.peek(i));
+        }
+        uncache(i);
       }
-    }
-    for (const s of sources) {
-      this.each(pos, s.length, (i, at, done, n) => this.overlay.write(i, at, s.subarray(done, done + n)));
-      pos += s.length;
+      for (const s of sources) {
+        this.each(pos, s.length, (i, at, done, n) => {
+          const bytes = s.subarray(done, done + n);
+          const slot = fresh.get(i);
+          if (slot === undefined) o.write(i, at, bytes);
+          else o.fill(slot, at, bytes);
+        });
+        pos += s.length;
+      }
+      for (const [i, slot] of fresh) {
+        fresh.delete(i);
+        o.commit(i, slot);
+        uncache(i);
+      }
+    } finally {
+      for (const slot of fresh.values()) o.cancel(slot);
     }
   }
 
@@ -1022,7 +1080,11 @@ export class Disk {
       }
     }
     const pending = writes.filter((w) => w);
-    return pending.length > 0 ? Promise.all(pending) : null;
+    if (pending.length === 0) return null;
+    // (All of them done before one's error counts: the request may be made again.)
+    return Promise.allSettled(pending).then((done) => {
+      for (const d of done) if (d.status === 'rejected') throw d.reason;
+    });
   }
 
   // The guest's FLUSH: the writes so far made durable.
@@ -1050,6 +1112,12 @@ const S_IOERR = 1;
 // the driver made and starts them; reads and writes the chunks have here complete at once, the
 // others when their chunks arrive (in the worker's event loop, between vm_run calls).
 //
+// A request that fails because the browser's storage is full isn't completed: it's `held`, and so is
+// every one after it, while the page pauses the machine and asks for room (`onFull`; worker.js).
+// `retry` carries them out in the order they were taken. So the guest sees a slow disk rather than
+// I/O errors, which can make ext4 read-only. Any other error completes the request with an I/O
+// error, and so does this one in check mode or once the visitor chose to go on with errors (`giveUp`).
+//
 // `ordered` (check mode): the requests one poll takes are carried out one after the other, in the
 // order taken, once every chunk any of them needs has arrived (fetched in parallel), and completed
 // in that order. So what each request reads doesn't depend on which fetch came first, and the
@@ -1058,8 +1126,14 @@ const S_IOERR = 1;
 export class DiskHost {
   // vm: vm.js's instance of vCPU 0; ramAddress, ramBytes: where guest RAM is in the memory. The
   // disk goes into the next virtio-mmio slot.
-  constructor(vm, disk, memory, ramAddress, ramBytes, { ordered = false } = {}) {
-    Object.assign(this, { vm, disk, memory, ramAddress, ramBytes, ordered });
+  // `onFull(message)`: the storage is full, the first request held; `onError(message)`: a request
+  // completed with an I/O error.
+  constructor(vm, disk, memory, ramAddress, ramBytes, { ordered = false, onFull = () => {}, onError = () => {} } = {}) {
+    Object.assign(this, { vm, disk, memory, ramAddress, ramBytes, ordered, onFull, onError });
+    this.held = []; // requests waiting for room, in the order taken
+    this.fullError = null; // what the last try of one said
+    this.taken = 0;
+    this.giveUp = ordered;
     this.inFlight = 0;
     // How long the guest has had a request waiting for the disk (at least one in flight), in all,
     // and how many times it began to wait.
@@ -1105,7 +1179,7 @@ export class DiskHost {
       if (offset + len > this.ramBytes) throw new Error('a disk request outside the guest\'s RAM');
       pieces.push(new Uint8Array(this.memory.buffer, this.ramAddress + offset, len));
     }
-    return { id: view.getUint32(0, true), kind: view.getUint32(4, true), pos: Number(view.getBigUint64(8, true)) * SECTOR,
+    return { n: this.taken++, id: view.getUint32(0, true), kind: view.getUint32(4, true), pos: Number(view.getBigUint64(8, true)) * SECTOR,
       len: view.getUint32(16, true), pieces };
   }
 
@@ -1119,15 +1193,59 @@ export class DiskHost {
   }
 
   start(r) {
+    if (this.held.length > 0) {
+      this.more(1);
+      this.hold(r);
+      return;
+    }
     let pending = null;
     try {
       pending = this.exec(r);
     } catch (e) {
-      return this.fail(r.id, e);
+      if (!this.full(e)) return this.fail(r.id, e);
+      this.more(1);
+      this.hold(r, e);
+      return;
     }
     if (!pending) return this.vm.completeDisk(this.index, r.id, S_OK);
     this.more(1);
-    pending.then(() => this.done(r.id, S_OK), (e) => this.done(r.id, S_IOERR, e));
+    pending.then(() => this.done(r.id, S_OK), (e) => (this.full(e) ? this.hold(r, e) : this.done(r.id, S_IOERR, e)));
+  }
+
+  // Whether error `e` holds its request: no room in the browser's storage.
+  full(e) {
+    return !this.giveUp && errorCode(e) === 'ENOSPC';
+  }
+
+  // Keeps request `r` (counted in flight) until `retry`, in its place among the others.
+  hold(r, e = null) {
+    const first = this.held.length === 0;
+    this.held.push(r);
+    this.held.sort((a, b) => a.n - b.n);
+    if (e) this.fullError = e.message;
+    if (first) this.onFull(e.message);
+  }
+
+  // Carries out the held requests in order, as far as there is room now; with `giveUp`, all of
+  // them: what still finds none is an I/O error, from now on. Whether none is held any more.
+  async retry(giveUp = false) {
+    if (giveUp) this.giveUp = true;
+    while (this.held.length > 0) {
+      const r = this.held[0];
+      let error = null;
+      try {
+        await this.exec(r);
+      } catch (e) {
+        if (this.full(e)) {
+          this.fullError = e.message;
+          return false;
+        }
+        error = e;
+      }
+      this.held.splice(this.held.indexOf(r), 1);
+      this.done(r.id, error ? S_IOERR : S_OK, error);
+    }
+    return true;
   }
 
   // `n` more requests in flight.
@@ -1194,10 +1312,11 @@ export class DiskHost {
     this.error = e.message;
     console.error(`disk: ${e.message}`);
     this.vm.completeDisk(this.index, id, S_IOERR);
+    this.onError(e.message);
   }
 
   stats() {
     const waitMs = this.waitMs + (this.busy ? performance.now() - this.since : 0);
-    return { ...this.disk.stats(), inFlight: this.inFlight, waitMs, waits: this.waits, error: this.error };
+    return { ...this.disk.stats(), inFlight: this.inFlight, waitMs, waits: this.waits, held: this.held.length, error: this.error };
   }
 }

@@ -13,6 +13,8 @@
 // skipped, at most half the cache), the guest's reads then served from it, and the guest's wait.
 // Reading ahead: the chunks after what is read in sequence, how many at a time, never before the
 // guest's own, several sequences at once, not after random reads, zeros, or in check mode.
+// The browser's storage full (a store without room, then with it): the requests held and carried out
+// in order later, nothing lost meanwhile, and the warning before that (web/space.js).
 // And what a disk of somebody's vm.json may say: never where the page keeps its data.
 // Part of `zig build test` (ONLY=<part of a test's name> runs those only):
 //   node test/node/disk.mjs
@@ -20,6 +22,7 @@ import assert from 'node:assert/strict';
 import { Disk, DiskHost, MemoryStore, Overlay, imageDisks } from '../../web/disk.js';
 import { chunkCacheBytes, defaultRam } from '../../web/device.js';
 import { packPath } from '../../web/opfs.js';
+import { lowSpace, watchSpace } from '../../web/space.js';
 import { BOOT_PATIENCE_MS, fetchRetry, networkBack, readProgress, retrying, timing, waitText, waiting, watch } from '../../web/retry.js';
 
 // The pauses between tries of a failed fetch (retry.js), short here: 2 ms, doubling up to 10.
@@ -101,6 +104,32 @@ class FakeEngine {
 
   completeDisk(disk, id, status) {
     this.completed.push({ id, status, boundary: this.boundary, data: [...this.requests.get(id).subarray(0, 4)] });
+  }
+}
+
+// A store without room for more than `room` bytes in all (writes past what a file has already); a
+// write without room throws as the browser does, after it wrote some of it. `log`: its writes and
+// flushes, in order.
+class SmallStore extends MemoryStore {
+  room = Infinity;
+  failIndex = 0; // so many writes of the index fail
+  log = [];
+
+  write(name, at, src) {
+    const more = Math.max(at + src.length - this.size(name), 0);
+    if (more > this.room || (name === 'index' && this.failIndex > 0)) {
+      if (name === 'index') this.failIndex--;
+      else super.write(name, at, src.subarray(0, src.length >> 1));
+      throw new DOMException('No space available for this operation', 'QuotaExceededError');
+    }
+    this.room -= more;
+    this.log.push(name);
+    return super.write(name, at, src);
+  }
+
+  flush() {
+    this.log.push('flush');
+    super.flush();
   }
 }
 
@@ -1205,6 +1234,182 @@ Object.assign(tests, {
     for (const path of ['wasm-vm/fetch-ca.bin', 'wasm-vm/disks/x/data', `${image}/meta.json`, `${image}/../../../fetch-ca.bin`, `${image}/chunks/`,
       `/${image}/chunks`, `x/${image}/chunks`, `${image}/chunks\n`, 'wasm-vm/oci/images/../chunks', '', undefined, null, [`${image}/chunks`]]) {
       assert.throws(() => packPath(path), { code: 'EACCES' }, String(path));
+    }
+  },
+
+  async 'the storage is full: requests wait for room, then complete in the order taken'() {
+    const store = new SmallStore();
+    const engine = new FakeEngine();
+    const told = [];
+    const host = new DiskHost(engine, disk(store), engine.memory, RAM, RAM_BYTES, { onFull: (m) => told.push(m), onError: (m) => told.push(`error: ${m}`) });
+    const a = engine.submit(1, 0, CHUNK, 0, new Uint8Array(CHUNK).fill(0xa0));
+    host.poll();
+    assert.deepEqual(engine.completed.map((c) => c.id), [a]);
+    // No room: a write that covers its chunk, a flush, a write into a chunk still to be fetched, a
+    // read, a discard, and one more write that needs no room (it waits for its turn all the same).
+    store.room = 0;
+    const ids = [engine.submit(1, CHUNK, CHUNK, 0x2000, new Uint8Array(CHUNK).fill(0xb0)), engine.submit(4, 0, 0, 0),
+      engine.submit(1, 2 * CHUNK + 512, 512, 0x4000, new Uint8Array(512).fill(0xc0)), engine.submit(0, CHUNK, 512, 0x5000)];
+    host.poll();
+    ids.push(engine.submit(11, 3 * CHUNK, CHUNK, 0x6000), engine.submit(1, 0, 512, 0x7000, new Uint8Array(512).fill(0xd0)));
+    host.poll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(engine.completed.length, 1);
+    assert.deepEqual(told, ['No space available for this operation']);
+    assert.equal(host.stats().held, 6);
+    assert.ok(host.busy);
+    // Still none; then for one chunk: up to the write that needs the second.
+    assert.equal(await host.retry(), false);
+    assert.equal(engine.completed.length, 1);
+    store.room = CHUNK;
+    const from = store.log.length;
+    assert.equal(await host.retry(), false);
+    assert.deepEqual(engine.completed.slice(1).map((c) => [c.id, c.status]), [[ids[0], 0], [ids[1], 0]]);
+    assert.deepEqual(store.log.slice(from), ['data', 'index', 'index', 'flush']);
+    store.room = Infinity;
+    assert.equal(await host.retry(), true);
+    assert.deepEqual(engine.completed.slice(1).map((c) => [c.id, c.status]), ids.map((id) => [id, 0]));
+    assert.equal(engine.completed[4].data[0], 0xb0);
+    assert.ok(!host.busy);
+    assert.equal(told.length, 1);
+    assert.equal(host.stats().error, null);
+    // What a page loaded again finds.
+    host.disk.flush();
+    const again = disk(new MemoryStore(store.files));
+    assert.deepEqual([...await read(again, 0, 513)].slice(511), [0xd0, 0xa0]);
+    assert.equal((await read(again, CHUNK, 1))[0], 0xb0);
+    assert.deepEqual([...await read(again, 2 * CHUNK + 511, 2)], [3, 0xc0]);
+    assert.equal((await read(again, 3 * CHUNK, 1))[0], 0);
+    // Full again: said again.
+    store.room = 0;
+    engine.submit(1, 4 * CHUNK, CHUNK, 0, new Uint8Array(CHUNK).fill(1));
+    host.poll();
+    assert.equal(told.length, 2);
+    store.room = Infinity;
+    assert.equal(await host.retry(), true);
+  },
+
+  async 'the storage is full: a write under way when another is held keeps its place'() {
+    const store = new SmallStore();
+    const engine = new FakeEngine();
+    const host = new DiskHost(engine, disk(store), engine.memory, RAM, RAM_BYTES);
+    delay = () => 5;
+    store.room = 0;
+    const ids = [engine.submit(1, 512, 512, 0, new Uint8Array(512).fill(1)), engine.submit(1, CHUNK, CHUNK, 0x2000, new Uint8Array(CHUNK).fill(2))];
+    host.poll();
+    assert.equal(host.held.length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(host.held.map((r) => r.id), ids);
+    store.room = Infinity;
+    assert.equal(await host.retry(), true);
+    delay = () => 0;
+    assert.deepEqual(engine.completed.map((c) => [c.id, c.status]), ids.map((id) => [id, 0]));
+  },
+
+  async 'the storage is full: going on with errors, other errors, and check mode'() {
+    const store = new SmallStore();
+    const engine = new FakeEngine();
+    const told = [];
+    const options = { onFull: () => told.push('full'), onError: (m) => told.push(m) };
+    const host = new DiskHost(engine, disk(store), engine.memory, RAM, RAM_BYTES, options);
+    store.room = 0;
+    const ids = [engine.submit(1, CHUNK, CHUNK, 0, new Uint8Array(CHUNK).fill(1)), engine.submit(0, CHUNK, 512, 0x2000)];
+    host.poll();
+    assert.equal(await host.retry(true), true);
+    // The write fails, the read doesn't, and finds what was there before the write.
+    assert.deepEqual(engine.completed.map((c) => [c.id, c.status, c.data[0]]), [[ids[0], 1, 1], [ids[1], 0, 2]]);
+    engine.submit(1, CHUNK, CHUNK, 0, new Uint8Array(CHUNK).fill(1));
+    host.poll();
+    assert.equal(engine.completed[2].status, 1);
+    assert.deepEqual(told, ['full', 'No space available for this operation', 'No space available for this operation']);
+    // Another error isn't held.
+    const broken = new DiskHost(engine, disk(new MemoryStore()), engine.memory, RAM, RAM_BYTES, options);
+    broken.disk.overlay.store.write = () => {
+      throw new Error('broken');
+    };
+    engine.submit(1, 0, CHUNK, 0, new Uint8Array(CHUNK));
+    broken.poll();
+    assert.equal(engine.completed[3].status, 1);
+    assert.equal(told.at(-1), 'broken');
+    // Check mode: no waiting for the visitor.
+    const checked = new DiskHost(engine, disk(Object.assign(new SmallStore(), { room: 1000 })), engine.memory, RAM, RAM_BYTES, { ...options, ordered: true });
+    checked.disk.overlay.store.room = 0;
+    engine.submit(1, 0, CHUNK, 0, new Uint8Array(CHUNK));
+    checked.poll();
+    await checked.idle();
+    assert.equal(engine.completed[4].status, 1);
+    assert.equal(told.filter((t) => t === 'full').length, 1);
+  },
+
+  async 'a write without room leaves the disk as it was, and its slot free'() {
+    const store = new SmallStore();
+    const d = disk(store);
+    await write(d, 0, new Uint8Array(CHUNK).fill(1));
+    const frozen = d.overlay.freeze();
+    d.flush();
+    store.room = 0;
+    // Chunk 0 (in a snapshot: a new slot), whole or in part, and chunk 1, whole.
+    for (const [pos, len] of [[0, CHUNK], [512, 512], [CHUNK, CHUNK], [0, 2 * CHUNK]]) {
+      assert.throws(() => d.write(pos, [new Uint8Array(len).fill(9)]), { name: 'QuotaExceededError' }, `${pos}`);
+      for (const x of [d, disk(new MemoryStore(structuredClone(store.files)))]) {
+        assert.deepEqual([(await read(x, 0, CHUNK)).every((b) => b === 1), (await read(x, CHUNK, CHUNK)).every((b) => b === 2)], [true, true], `${pos}, ${len}`);
+      }
+    }
+    d.overlay.done(frozen);
+    // The slots they had taken are the next ones.
+    store.room = Infinity;
+    await write(d, 0, new Uint8Array(CHUNK).fill(9));
+    await write(d, CHUNK, new Uint8Array(CHUNK).fill(8));
+    assert.deepEqual([...d.overlay.slots.subarray(0, 2)], [2, 3]);
+  },
+
+  async 'an index entry that couldn\'t be written is with the next flush'() {
+    for (const make of [(d) => d.write(0, [new Uint8Array(CHUNK).fill(9)]), (d) => d.zeroes(0, CHUNK)]) {
+      const store = new SmallStore();
+      const d = disk(store);
+      store.failIndex = 1;
+      assert.throws(() => make(d), { name: 'QuotaExceededError' });
+      make(d);
+      await write(d, 3 * CHUNK, new Uint8Array(CHUNK).fill(7)); // (another chunk's entry gets through)
+      d.flush();
+      const again = disk(new MemoryStore(store.files));
+      assert.deepEqual(await read(again, 0, CHUNK), await read(d, 0, CHUNK));
+      assert.notEqual((await read(again, 0, 1))[0], 1);
+    }
+  },
+
+  async 'the warning that the storage runs low: once each time, and again when asked'() {
+    assert.equal(lowSpace({ usage: 1e9, quota: 10e9 }), null);
+    assert.equal(lowSpace({ usage: 9.6e9, quota: 10e9 }), 4e8);
+    assert.equal(lowSpace({ usage: 96e9, quota: 100e9 }), 4e9); // under 5 %
+    assert.equal(lowSpace({ usage: 0, quota: 0 }), null);
+    const real = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const every = globalThis.setInterval;
+    let tick;
+    globalThis.setInterval = (f, ms) => (assert.equal(ms, 60_000), (tick = f));
+    let used = 5e9;
+    let uses = true;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { storage: { estimate: async () => ({ usage: used, quota: 10e9 }) } } });
+    try {
+      const warned = [];
+      const look = watchSpace(() => uses, (text) => warned.push(text));
+      const count = async (f) => (await f(), warned.length);
+      assert.equal(await count(tick), 0);
+      used = 9.9e9;
+      uses = false;
+      assert.equal(await count(tick), 0);
+      uses = true;
+      assert.equal(await count(tick), 1);
+      assert.match(warned[0], /^100 MB of the 10,000 MB/);
+      assert.equal(await count(tick), 1);
+      assert.equal(await count(look), 2);
+      used = 5e9;
+      assert.equal(await count(look), 2);
+      used = 9.9e9;
+      assert.equal(await count(tick), 3);
+    } finally {
+      globalThis.setInterval = every;
+      Object.defineProperty(globalThis, 'navigator', real);
     }
   },
 });

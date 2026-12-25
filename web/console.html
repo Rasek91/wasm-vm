@@ -288,6 +288,23 @@
       <div class="note" role="status"></div>
     </div>
   </dialog>
+  <!-- The browser's storage is full, the machine paused (space.js): beside the panels, not over them -->
+  <dialog id="full" class="sheet" role="alertdialog" aria-labelledby="full-title" aria-describedby="full-text">
+    <div class="body">
+      <h2 id="full-title">The browser's storage is full</h2>
+      <p id="full-text">The machine is paused, because its disk has no room to write to. Nothing is lost. Delete snapshots or offline images you don't need, then Retry.</p>
+      <p data-full="used"></p>
+      <p data-full="note" role="status"></p>
+      <div class="row">
+        <button name="retry" type="button" class="btn primary" autofocus>Retry</button>
+        <button name="storage" type="button" class="btn" data-icon="storage">Storage</button>
+        <button name="snaps" type="button" class="btn" data-icon="layers">Snapshots</button>
+        <button name="errors" type="button" class="btn ghost" title="The machine goes on, and its writes fail with I/O errors while there's no room (its filesystem may turn read-only)">Continue with errors</button>
+        <button name="off" type="button" class="btn ghost" title="Off at once: what the guest hasn't written to its disk is lost">Power off</button>
+      </div>
+      <p class="detail" data-full="error"></p>
+    </div>
+  </dialog>
   <div id="picker">
     <button id="pick-again" class="btn big" hidden></button>
     <button id="pick" class="btn primary big" hidden>Pick the folder to share</button>
