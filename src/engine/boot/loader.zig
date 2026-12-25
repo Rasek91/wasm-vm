@@ -591,8 +591,64 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
         return error.NoFilesystem;
     }
     try findSubvolumes(vols);
+    const failed = if (planOn(gpa, vols, selector, skipped.buffered(), why)) |p| blk: {
+        // (Whether a unified kernel image is for arm64 is known by now.)
+        if (p.kernel.section != null or !try x86Kernel(p.kernel)) return p;
+        break :blk error.Unsupported;
+    } else |err| err;
+    // Most disks to download are for PCs, whose programs can't run here: that's what to say then.
+    if (failed == error.Missing or failed == error.OutOfMemory) return failed;
+    const found = try x86(gpa, vols) orelse return failed;
+    why.end = 0;
+    why.print("this disk is for x86 PCs ({s} on {f}), and this machine is an arm64 one: it needs a disk for arm64 (aarch64)", .{ found.path, found.volume.name }) catch {};
+    return error.Unsupported;
+}
+
+/// Whether a kernel file is an x86 one (Documentation/arch/x86/boot.rst: "HdrS" in its setup header).
+fn x86Kernel(kernel: Located) Error!bool {
+    var b: [4]u8 = undefined;
+    if (kernel.size() < 0x202 + b.len) return false;
+    try kernel.volume.read(kernel.file, 0x202, &b, b.len, false);
+    return std.mem.eql(u8, &b, "HdrS");
+}
+
+const pc_loader = "/EFI/BOOT/BOOTX64.EFI";
+
+/// The file that tells that the disk, which doesn't boot, is for x86 PCs: their EFI boot loader or a
+/// kernel of theirs. Null if there is none, or arm64's boot loader too.
+fn x86(gpa: std.mem.Allocator, vols: []Volume) Error!?Located {
+    var missing = false;
+    var found: ?Located = null;
+    for (vols) |*v| {
+        const here = x86On(gpa, v) catch |err| switch (err) {
+            error.Missing => {
+                missing = true;
+                continue;
+            },
+            error.Corrupt, error.Unsupported, error.OutOfRange => continue,
+            else => return err,
+        };
+        found = found orelse here;
+        if (try has(v, gpa, removable_path)) return null;
+    }
+    return if (missing) error.Missing else found;
+}
+
+fn x86On(gpa: std.mem.Allocator, v: *Volume) Error!?Located {
+    if (try v.find(pc_loader)) |f| return .{ .volume = v, .file = f, .path = pc_loader };
+    for (kernel_dirs) |dir| for (try v.list(gpa, dir) orelse continue) |name| {
+        if (kernels.kernel(name) == null) continue;
+        const path = try std.mem.concat(gpa, u8, &.{ if (dir.len > 1) dir else "", "/", name });
+        const k: Located = .{ .volume = v, .file = try v.find(path) orelse continue, .path = path };
+        if (try x86Kernel(k)) return k;
+    };
+    return null;
+}
+
+/// `plan` for the disk's filesystems. `skipped`: what of it can't be read.
+fn planOn(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skipped: []const u8, why: *std.Io.Writer) Error!Plan {
     var other: ?[]const u8 = null;
-    const found = try findConfig(gpa, vols, &other) orelse return planKernel(gpa, vols, selector, skipped.buffered(), other, why);
+    const found = try findConfig(gpa, vols, &other) orelse return planKernel(gpa, vols, selector, skipped, other, why);
     const index = bootcfg.select(found.config, selector) orelse {
         why.print("no entry \"{s}\" in {s} on {f}; there are:", .{ selector, found.path, found.volume.name }) catch {};
         for (found.config.entries, 0..) |e, i| why.print(" {d} \"{s}\"", .{ i, e.title }) catch {};

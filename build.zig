@@ -185,7 +185,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("test/e2e/main.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{.{ .name = "websocket", .module = websocket }},
+        .imports = &.{ .{ .name = "websocket", .module = websocket }, .{ .name = "image", .module = image } },
     });
     const e2e = b.addRunArtifact(b.addExecutable(.{ .name = "e2e", .root_module = e2e_module }));
     e2e.has_side_effects = true;

@@ -29,7 +29,8 @@
 // (moved ones would lose their chunks to it). It doesn't see the other VMs, so it can't harm them.
 //
 // The record: {
-//   format: 1        what this page writes. It leaves the VM of a higher one alone, says so, and
+//   format           1, or 2 for a VM without an image (a page that knows no such VM expects one).
+//                    This page leaves the VM of a higher one than it knows alone, says so, and
 //                    keeps the fields it doesn't know when it rewrites a record. (A change that an
 //                    older page would do harm with needs a new format, a new field that it may
 //                    ignore doesn't: a missing one means what this version does.)
@@ -38,33 +39,35 @@
 //   owner            a default VM's other origins (trust.js ownerOf), if it has any
 //   image            { url (as ?image= has it, '' the site's own), id (the SHA-256 of its vm.json,
 //                    snapshots' imageId; the last one seen), oci: the fragment's parameters that
-//                    name an #oci= image, { oci, cmd, ... } }; null: a VM without one
+//                    name an #oci= image, { oci, cmd, ... } }; null: a VM of a disk file
 //   disks            in the order of the guest's /dev/vda, vdb, ...: { store (its overlay's
 //                    directory under wasm-vm/), base: what's under the overlay, { image: k (the
 //                    image's disk k), id (its content id) }, size (bytes: the image's disk's, or
 //                    more, the rest reading as zeros; not a default VM's in disks/<content id>,
 //                    where an older page would start that overlay over), chunkSize }. The content
 //                    id is the check that the image's disk is still the one the overlay was
-//                    written over.
+//                    written over. Or base: { file: what it is, id (a random one), size (of the
+//                    disk in it) }, a disk file of the visitor's (diskfile.js)
 //   mac              the network card's MAC address, a created VM's own; none: vm.js's default
 //   settings         the settings last applied (settings.js), null: none
 //   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
 // }
-// Room for what's to come: a disk with another kind of `base` (a file, none for a blank disk), a
-// serial, read-only. Each needs a page that knows it: `placeOf` refuses bases it
-// doesn't. (A VM generation ID isn't kept: every boot and every resume gets a new one, worker.js.)
+// Room for what's to come: a blank disk, a serial, read-only. Each needs a page that knows it: `placeOf`
+// refuses bases it doesn't. (A VM generation ID isn't kept: every boot and every resume gets a new one,
+// worker.js.)
 //
 // Locks (Web Locks): 'wasm-vm vms' while a record is read, changed and written; 'wasm-vm vm <id>'
 // held shared by every page that has the VM open (removeVm and a clone of its disk refuse then), and 'wasm-vm running <id>'
 // by those where it's powered on (for the start page's list, `vmState`). Which of two tabs has the
 // disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
+import { FILES, dropFile, fileIds, fileLock } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove, usage } from './opfs.js';
 import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 
 export const ROOT = 'wasm-vm';
 export const VMS = `${ROOT}/vms`;
-const FORMAT = 1;
+const FORMAT = 2; // the highest this page knows
 const RECORDS_LOCK = 'wasm-vm vms';
 const LOCK_MS = 5000;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -125,12 +128,13 @@ export async function write(record) {
   return record;
 }
 
-// The records of every VM, of any format, damaged ones left out.
-async function records() {
+// The records of every VM, of any format. One that can't be read is left out (`all`: that throws).
+async function records({ all = false } = {}) {
   let dir;
   try {
     dir = await opfsDirectory(VMS, false);
-  } catch {
+  } catch (e) {
+    if (all && errorCode(e) !== 'ENOENT') throw e;
     return [];
   }
   const out = [];
@@ -140,6 +144,7 @@ async function records() {
       const r = await stored(id);
       if (r) out.push(r);
     } catch (e) {
+      if (all) throw e;
       console.warn(`vms: ${e.message}`);
     }
   }
@@ -165,8 +170,9 @@ export function updateVm(id, change) {
 const byContent = (r) => !!r.default && !r.owner;
 
 // A record's disks for an image's: `disks` are vm.json's, with their content ids (`id`), `store(k,
-// id)` says where disk k's overlay is.
-const disksOf = (disks, store) => disks.map((d, k) => ({ store: store(k, d.id), base: { image: k, id: d.id }, size: d.size, chunkSize: d.chunk_size }));
+// id)` says where disk k's overlay is; or a disk file's (diskfile.js fileDisk), `of` what its `base` keeps
+// of the file.
+const disksOf = (disks, store) => disks.map((d, k) => ({ store: store(k, d.id), base: d.of ? { file: d.of, id: d.id, size: d.size } : { image: k, id: d.id }, size: d.size, chunkSize: d.chunk_size }));
 
 // The id of the default VM of `owner`'s (trust.js ownerOf) image with these disks: a UUID (version 8) from
 // their content ids, so an image whose kernel changed keeps its VM, as it kept its overlays; for an
@@ -181,7 +187,7 @@ export async function defaultId(imageId, disks, owner = '') {
 // The record of the default VM of an image, as it's made.
 async function defaultVm({ image, disks, name, owner = '' }) {
   const id = await defaultId(image.id, disks, owner);
-  return { format: FORMAT, id, name, default: true, ...(owner ? { owner } : {}), image,
+  return { format: 1, id, name, default: true, ...(owner ? { owner } : {}), image,
     disks: disksOf(disks, owner ? (k) => `vms/${id}/disks/${k}` : (k, d) => `disks/${d}`), settings: null, created: Date.now(), lastRun: null };
 }
 
@@ -218,8 +224,9 @@ export async function openDefault({ image, disks, name, owner = '' }) {
 // A MAC address for a VM's network card: random, under QEMU's prefix, as the default one is.
 export const newMac = () => `52:54:00${Array.from(crypto.getRandomValues(new Uint8Array(3)), (b) => `:${b.toString(16).padStart(2, '0')}`).join('')}`;
 
-// A new VM of an image, with nothing written yet (`image`, `disks`: as openDefault's). `size`: its
-// first disk's, in bytes, if it's to be bigger than the image's.
+// A new VM of an image, with nothing written yet (`image`, `disks`: as openDefault's), or of a disk file
+// (`image`: null, `disks`: fileDisk's). `size`: its first disk's, in bytes, if it's to be bigger than
+// that one's.
 export async function createVm({ image, disks, name, settings = null, size = null }) {
   const id = crypto.randomUUID();
   const mine = disksOf(disks, (k) => `vms/${id}/disks/${k}`);
@@ -227,7 +234,7 @@ export async function createVm({ image, disks, name, settings = null, size = nul
     if (!(size >= mine[0]?.size && size % mine[0].chunkSize === 0)) throw new Error(`the disk can't have ${size} bytes`);
     mine[0].size = size;
   }
-  return locked(() => write({ format: FORMAT, id, name, image, disks: mine, mac: newMac(), settings, created: Date.now(), lastRun: null }));
+  return locked(() => write({ format: image ? 1 : FORMAT, id, name, image, disks: mine, mac: newMac(), settings, created: Date.now(), lastRun: null }));
 }
 
 // Where VM `vm`'s snapshots are.
@@ -239,8 +246,8 @@ export const storesOfVm = (vm) => vm.disks.map((d) => `${ROOT}/${d.store}`);
 // Where VM `vm`'s data is, { snapshots, disks: [an overlay's directory each] }, to run it with its
 // image's disks as they are now (`disks`, as openDefault's). Throws if its overlays aren't of them.
 export function placeOf(vm, disks) {
-  for (const d of vm.disks) if (!(d.base?.image >= 0)) throw new Error(`VM "${vm.name}" has a disk this version of the page doesn't know: reload the page`);
-  if (vm.disks.length !== disks.length || vm.disks.some((d, k) => d.base.image !== k || d.base.id !== disks[k].id)) {
+  for (const d of vm.disks) if (!(d.base?.image >= 0 || d.base?.file)) throw new Error(`VM "${vm.name}" has a disk this version of the page doesn't know: reload the page`);
+  if (vm.disks.length !== disks.length || vm.disks.some((d, k) => !(d.base.image === k || d.base.file) || d.base.id !== disks[k].id)) {
     throw new Error(`the image of VM "${vm.name}" (${vm.image.url || 'image/'}) isn't the one the VM was made from any more: what the VM wrote to its ` +
       'disk doesn\'t fit the new one. The VM\'s data stays in this browser');
   }
@@ -330,6 +337,32 @@ function ownStores(vm, records) {
   return vm.disks.filter((d) => !others.has(d.store)).map((d) => `${ROOT}/${d.store}`);
 }
 
+// The copies of disk files that VM `vm` has and no VM of `records` has too (its clones do).
+function ownCopies(vm, records) {
+  const others = new Set(records.filter((r) => r.id !== vm.id).flatMap(filesOf));
+  return vm.disks.filter((d) => d.base?.file?.copy && !others.has(d.base.id)).map((d) => `${FILES}/${d.base.id}`);
+}
+
+// The ids of the disk files a VM has.
+const filesOf = (vm) => (Array.isArray(vm.disks) ? vm.disks : []).filter((d) => d.base?.file).map((d) => d.base.id);
+
+// The disk file VM `vm` starts from (its record's `base.file`), null for an image's VM.
+export const fileOfVm = (vm) => vm.disks[0]?.base?.file ?? null;
+
+// Forgets the disk files that no VM has: those of VMs that are gone, and what a page left that closed
+// while it made one (one that still does holds `fileLock`). None, if a VM's record can't be read.
+export async function removeLostFiles() {
+  for (const id of await fileIds()) {
+    const run = async () => {
+      const vms = await records({ all: true });
+      // (A newer page's record may have it somewhere else.)
+      if (!vms.some((r) => r.format > FORMAT || filesOf(r).includes(id))) await dropFile(id);
+    };
+    const locks = globalThis.navigator?.locks;
+    await (locks ? locks.request(fileLock(id), { ifAvailable: true }, (lock) => lock && run()) : run());
+  }
+}
+
 // VM `vm`'s snapshots (their meta.json), the newest first: where it keeps them with other VMs, those
 // of its disks.
 export async function vmSnapshots(vm) {
@@ -340,7 +373,8 @@ export async function vmSnapshots(vm) {
 }
 
 // What VM `vm` keeps in the browser, which goes when it's removed: { writes (bytes of its disks'
-// overlays), snapshots (vmSnapshots), snapshotBytes }. `vms`: every VM (listVms).
+// overlays), copies (bytes of the disk files copied for it alone), snapshots (vmSnapshots),
+// snapshotBytes }. `vms`: every VM (listVms).
 export async function usageOf(vm, vms) {
   const sum = async (paths) => {
     let bytes = 0;
@@ -355,7 +389,7 @@ export async function usageOf(vm, vms) {
     return bytes;
   };
   const snapshots = await vmSnapshots(vm);
-  return { writes: await sum(ownStores(vm, vms)), snapshots, snapshotBytes: await sum(snapshots.map((m) => `${snapshotsOf(vm)}/${m.id}`)) };
+  return { writes: await sum(ownStores(vm, vms)), copies: await sum(ownCopies(vm, vms)), snapshots, snapshotBytes: await sum(snapshots.map((m) => `${snapshotsOf(vm)}/${m.id}`)) };
 }
 
 // A VM's name from text the visitor typed, or a link's image has: one line of at most MAX_NAME
@@ -387,6 +421,7 @@ export async function removeVm(id) {
     }
     await opfsRemove(`${VMS}/${id}/vm.json`);
     await opfsRemove(`${VMS}/${id}`);
+    if (filesOf(vm).length > 0) await removeLostFiles();
   };
   const locks = globalThis.navigator?.locks;
   if (!locks) return run();

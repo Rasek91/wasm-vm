@@ -86,6 +86,13 @@ aarch64
             <select id="f-image" name="image"></select>
             <input id="f-image-url" name="image-url" hidden aria-label="The image's URL" placeholder="https://.../image/ (a directory with vm.json)" spellcheck="false" autocapitalize="off">
           </div>
+          <div class="field" id="f-file-box" hidden>
+            <span class="label">The disk file <span class="muted">stays as it is either way: the machine writes to the browser's storage</span></span>
+            <div class="choices" role="radiogroup" aria-label="The disk file">
+              <label class="choice"><input type="radio" name="file-mode" value="use"><span><b>Use the file</b><small id="f-file-use">Read as the machine needs it; the browser may ask for it again. It can't be moved or changed</small></span></label>
+              <label class="choice"><input type="radio" name="file-mode" value="copy"><span><b>Copy into the browser</b><small>Takes room in the browser's storage, and needs the file no more</small></span></label>
+            </div>
+          </div>
           <div class="field-row">
             <div class="field"><label for="f-ram">RAM</label><select id="f-ram" name="ram"></select></div>
             <div class="field"><label for="f-smp">CPUs</label><select id="f-smp" name="smp"></select></div>
@@ -214,6 +221,8 @@ aarch64
     <div id="dock-what" class="dock-what"></div>
     <button id="start-dock" class="btn primary big" data-icon="power" type="button">Start</button>
   </div>
+  <input id="disk-file" type="file" hidden>
+  <div id="drop" class="drop" aria-hidden="true" hidden><span>Drop the disk image to make a machine of it</span></div>
   <dialog id="ask" class="sheet" aria-labelledby="ask-title" aria-describedby="ask-text">
     <form method="dialog">
       <h2 id="ask-title"></h2>

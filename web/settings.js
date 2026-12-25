@@ -20,6 +20,7 @@
 // coordination server only (tailnet.js tailscaleKey).
 
 import { defaultRam } from './device.js';
+import { FILE_RAM } from './diskfile.js';
 import { LAYOUT_NAMES, validKbd } from './keymap.js';
 import { parseForwards, portsTable } from './forward.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
@@ -27,7 +28,7 @@ import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
 import { controlUrlOf, keepTailscaleKey, tailscaleKey } from './tailnet.js';
 import { acceptedList, forget, markOwn } from './trust.js';
-import { readVm, updateVm } from './vms.js';
+import { fileOfVm, readVm, updateVm } from './vms.js';
 
 const STORE = 'wasm-vm-settings';
 // The site's images (build/site.sh): the default is image/.
@@ -82,6 +83,13 @@ function save(stored) {
 
 // The desktop at boot (&desktop=): '' Weston (the default; also 1 and weston), xfce, 0 none.
 export const desktopChoice = (value) => (value === 'xfce' || value === '0' ? value : '');
+
+// What names VM `vm`'s image, as settings have it (`image`): its URL's imageKey, or for a disk file's VM
+// (which has none, vms.js) a name that is no URL a page could fetch. `isFile`: whether it's such a one.
+const FILE_KEY = 'file:';
+export const fileKey = (id) => `${FILE_KEY}${id}`;
+export const isFile = (image) => image.startsWith(FILE_KEY);
+export const imageOfVm = (vm) => (vm.image ? imageKey(vm.image.url) : fileKey(vm.disks[0]?.base.id));
 
 export const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
 
@@ -218,14 +226,14 @@ export function settingsUrl(s, from = location) {
 
 // Whether VM `vm`'s settings are the ones remembered for its image: the default VM's, as before
 // there were VMs (an #oci= image's never were: they're in the record, like the other VMs').
-const byImage = (vm) => !!vm.default && !vm.image.oci;
+const byImage = (vm) => !!vm.default && !vm.image?.oci;
 
 // The settings remembered for VM `vm` (its record), or undefined.
-export const settingsOfVm = (vm) => (byImage(vm) ? load().images?.[imageKey(vm.image.url)] : vm.settings) ?? undefined;
+export const settingsOfVm = (vm) => (byImage(vm) ? load().images?.[imageOfVm(vm)] : vm.settings) ?? undefined;
 
 // Whether another of `vms` has the settings of VM `vm`: one image's default VMs do, the one from
 // before the image changed and the one after.
-export const sharesSettings = (vm, vms) => byImage(vm) && vms.some((v) => v.id !== vm.id && byImage(v) && imageKey(v.image.url) === imageKey(vm.image.url));
+export const sharesSettings = (vm, vms) => byImage(vm) && vms.some((v) => v.id !== vm.id && byImage(v) && imageOfVm(v) === imageOfVm(vm));
 
 // Before main.js reads its URL: a visit without any of the panel's options gets the remembered
 // settings of the image, or of the VM of ?vm= (`vm`: its record), into its URL
@@ -236,7 +244,7 @@ export function applyRemembered(vm = null) {
   const search = new URLSearchParams(location.search);
   if ([...search.keys()].some((k) => k !== (vm ? 'vm' : 'image')) || location.hash.length > 1) return null;
   const stored = load();
-  const image = imageKey(vm ? vm.image.url : search.get('image'));
+  const image = vm ? imageOfVm(vm) : imageKey(search.get('image'));
   const remembered = vm ? settingsOfVm(vm) : stored.images?.[image];
   if (!remembered) return null;
   const s = { ...settingsOf(location), ...remembered, vm: vm?.id ?? '', image, check: '', fresh: '', resume: '', reset: false };
@@ -265,7 +273,7 @@ export function usedBefore(image, vm = null) {
 // Remembers settings `s` for the image, or for the VM `s.vm`.
 export async function remember(s) {
   const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
-  const image = vm ? imageKey(vm.image.url) : s.image;
+  const image = vm ? imageOfVm(vm) : s.image;
   const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, publish } = s;
   const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, publish };
   // (The start page's too, kept when the console's panel doesn't set them; check mode and the
@@ -290,7 +298,7 @@ export async function forgetSettings(s) {
   }
   if (s.vm && !vm) return;
   const stored = load();
-  if (stored.images) delete stored.images[vm ? imageKey(vm.image.url) : s.image];
+  if (stored.images) delete stored.images[vm ? imageOfVm(vm) : s.image];
   save(stored);
 }
 
@@ -348,7 +356,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   };
   const read = () => ({
     vm: vm?.id ?? '',
-    image: vm ? imageKey(vm.image.url) : $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
+    image: vm ? imageOfVm(vm) : $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
     ram: $('ram').value,
     smp: $('smp').value,
     mem: $('mem').value,
@@ -373,6 +381,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   // The image's own RAM size, for "the image's default", and its display (its vm.json): null if
   // it isn't there.
   const imageSpec = async (image) => {
+    if (isFile(image)) return { ram: defaultRam(FILE_RAM), display: null };
     if (!imageDefaults.has(image)) {
       const dir = image || 'image/';
       const json = dir.endsWith('.json') ? dir : `${dir.replace(/\/?$/, '/')}vm.json`;
@@ -440,8 +449,10 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
 
   const show = (s) => {
     const known = IMAGES.some((i) => i.value === s.image);
-    $('image').value = known ? s.image : 'other';
-    $('image-url').value = known ? '' : s.image;
+    const file = vm && fileOfVm(vm);
+    if (file) $('image').replaceChildren(new Option(file.name, 'file'));
+    $('image').value = file ? 'file' : known ? s.image : 'other';
+    $('image-url').value = known || file ? '' : s.image;
     $('image').disabled = $('image-url').disabled = !!vm;
     const smpItems = [['', `Default (${defaultCpus()}: this device has ${cores} core${cores === 1 ? '' : 's'})`]];
     for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);
@@ -562,7 +573,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
 
   button.onclick = () => {
     const s = withRemembered(settingsOf(location));
-    if (vm) s.image = imageKey(vm.image.url);
+    if (vm) s.image = imageOfVm(vm);
     show(s);
     showAccepted();
     probeImages();

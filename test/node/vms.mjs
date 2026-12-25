@@ -7,12 +7,16 @@
 // a VM's removal, which frees its files and nobody else's, clones (of the disks as they are or as a
 // snapshot has them, with the snapshots or without, interrupted at every step, stopped, without room,
 // of a VM that is open), VMs with a disk bigger than the image's, and what the start page's list says of
-// each: its state (from the locks and the records), its size, its name.
+// each: its state (from the locks and the records), its size, its name. And VMs of a disk file
+// (web/diskfile.js, its worker): read in place or copied, one that changed, what goes with them.
 // Part of `zig build test`:
 //   node test/node/vms.mjs
 import assert from 'node:assert/strict';
 import { Disk, Overlay } from '../../web/disk.js';
 import { SyncFiles } from '../../web/opfs.js';
+import { appendFileSync, mkdtempSync, openAsBlob, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // --- The browser's side: OPFS, Web Locks, localStorage. ---
 
@@ -345,7 +349,7 @@ const oldData = async (place) => {
   await oldPage();
   const vm = await openDefault(of);
   const file = root.children.get('wasm-vm').children.get('vms').children.get(vm.id).children.get('vm.json');
-  file.data = new TextEncoder().encode(JSON.stringify({ ...vm, format: 2, disks: 'elsewhere' }));
+  file.data = new TextEncoder().encode(JSON.stringify({ ...vm, format: 3, disks: 'elsewhere' }));
   await assert.rejects(openDefault(of), /newer version of this page/);
   await assert.rejects(readVm(vm.id), /newer version of this page/);
   await assert.rejects(updateVm(vm.id, (r) => r), /newer version of this page/);
@@ -815,7 +819,7 @@ const oldData = async (place) => {
   const b = await createVm({ ...of, name: 'b' });
   const total = (paths) => Object.entries(files()).filter(([f]) => paths.some((p) => f.startsWith(p))).reduce((n, [, data]) => n + data.length / 2, 0);
   const none = await usageOf(b, await listVms());
-  assert.deepEqual(none, { writes: 0, snapshots: [], snapshotBytes: 0 });
+  assert.deepEqual(none, { writes: 0, copies: 0, snapshots: [], snapshotBytes: 0 });
   await write(placeOf(b, disks), 0, 1, 0x55);
   assert.equal((await usageOf(b, await listVms())).writes, total([`wasm-vm/vms/${b.id}/disks/`]));
   const before = total(['wasm-vm/']) - total([`wasm-vm/vms/${a.id}/`]);
@@ -842,6 +846,219 @@ const oldData = async (place) => {
   const old = vm('1', '');
   assert.ok(sharesSettings(old, [old, vm('2', 'image/')]));
   assert.ok(!sharesSettings(old, [old, vm('2', 'desktop/'), vm('3', '', { default: undefined }), { ...vm('4', ''), image: { url: '', oci: { oci: 'x' } } }]));
+}
+
+// --- VMs of a disk file. ---
+
+// The page's side of IndexedDB that diskfile.js uses: one store.
+const handles = new Map();
+globalThis.indexedDB = {
+  open: () => {
+    const later = (o, f) => queueMicrotask(() => o[f]?.());
+    const db = { close: () => {}, transaction: () => {
+      const tx = { objectStore: () => {
+        const did = (result) => (later(tx, 'oncomplete'), { result });
+        return { get: (k) => did(handles.get(k)), put: (v, k) => did(handles.set(k, v) && undefined), delete: (k) => did(handles.delete(k)), getAllKeys: () => did([...handles.keys()]) };
+      } };
+      return tx;
+    } };
+    const req = { result: db };
+    later(req, 'onsuccess');
+    return req;
+  },
+};
+// The worker, in this thread: the one started last (they're used one after the other here).
+let page = null;
+globalThis.postMessage = (data) => page.onmessage({ data: structuredClone(data) });
+globalThis.onmessage = null;
+await import('../../web/diskfile-worker.js');
+const inWorker = globalThis.onmessage;
+globalThis.Worker = class {
+  postMessage(data) {
+    page = this;
+    queueMicrotask(() => page === this && inWorker({ data }));
+  }
+
+  terminate() {
+    if (page === this) page = { onmessage: () => {} };
+  }
+};
+const { DiskFile, FILE_CHUNK, askFile, fileDisk, fileLoader, keepHandle, newFileId } = await import('../../web/diskfile.js');
+const { removeLostFiles } = await import('../../web/vms.js');
+const { imageOfVm, isFile } = await import('../../web/settings.js');
+const dir = mkdtempSync(join(tmpdir(), 'wasm-vm-'));
+process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+// A file of the visitor's, as a File (Node's Blob of a file fails a read once it changed, like the browser's).
+const fileAt = async (name, bytes = null) => {
+  if (bytes) writeFileSync(join(dir, name), bytes);
+  const blob = await openAsBlob(join(dir, name));
+  return Object.assign(blob, { name, lastModified: 1 });
+};
+// 40 chunks, so more than one piece of a copy, the last one cut short; most are zeros.
+const content = new Uint8Array(39.5 * FILE_CHUNK);
+for (const [k, byte] of [[0, 1], [1, 2], [3, 3], [31, 4], [32, 5], [33, 6], [39, 7]]) content.fill(byte, k * FILE_CHUNK, (k + 1) * FILE_CHUNK);
+content[35 * FILE_CHUNK + 777] = 8; // (a chunk of zeros but for this one)
+const expected = new Uint8Array(40 * FILE_CHUNK);
+expected.set(content);
+const recordOf = ({ name, size, lastModified }, more = {}) => ({ name, size, lastModified, ...more });
+const fileVm = (file, id, more = {}, size = null) => createVm({ image: null, name: file.name, size,
+  disks: [{ id, size: expected.length, chunk_size: FILE_CHUNK, of: recordOf(file, more) }] });
+// The disk of VM `vm` as worker.js opens it, the overlay with it.
+async function onFile(vm, file, f) {
+  const d = await fileDisk(vm.disks[0], file);
+  const place = placeOf(vm, [d]);
+  const [mine] = vmDisks(vm, [d]);
+  const store = await SyncFiles.open(place.disks[0], ['index', 'data']);
+  const disk = new Disk({ base: null, ...mine }, { overlay: new Overlay(store, mine.chunk_size, mine.chunks.length), load: await fileLoader(mine), verify: !mine.of });
+  try {
+    return await f(disk);
+  } finally {
+    disk.flush();
+    store.close();
+  }
+}
+const all = async (d, n = d.size) => {
+  const out = new Uint8Array(n);
+  await d.read(0, [out]);
+  return out;
+};
+
+// Read in place: chunk by chunk, zeros after its end; what is written stays in the VM's overlay.
+{
+  root = new FakeDir();
+  const file = await fileAt('a.raw', content);
+  const reader = new DiskFile(file);
+  assert.deepEqual(await reader.opened, { format: 'raw', size: expected.length });
+  assert.deepEqual(new Uint8Array(await reader.read(39)), expected.subarray(39 * FILE_CHUNK));
+  await assert.rejects(reader.read(40), /no chunk 40/);
+  reader.close();
+  await assert.rejects(reader.read(0), /closed/);
+  const id = newFileId();
+  await keepHandle(id, { getFile: async () => file });
+  const vm = await fileVm(file, id);
+  assert.deepEqual([vm.format, vm.image, vm.disks[0].base.size], [2, null, expected.length]);
+  assert.ok(isFile(imageOfVm(vm)) && settingsOfVm(vm) === undefined);
+  assert.equal(settingsUrl({ ...settingsOf(new URL('http://page.test/console.html')), vm: vm.id, image: imageOfVm(vm) }, new URL('http://page.test/console.html')), `http://page.test/console.html?vm=${vm.id}`);
+  await onFile(vm, file, async (d) => {
+    assert.deepEqual(await all(d), expected);
+    await d.write(FILE_CHUNK, [new Uint8Array(512).fill(9)]);
+    assert.equal(d.counters.fetches, 40);
+  });
+  const now = expected.slice();
+  now.fill(9, FILE_CHUNK, FILE_CHUNK + 512);
+  await onFile(vm, await fileAt('a.raw'), async (d) => assert.deepEqual(await all(d), now));
+  assert.deepEqual(new Uint8Array(await (await fileAt('a.raw')).arrayBuffer()), content);
+  assert.equal((await usageOf(vm, await listVms())).copies, 0);
+  // A bigger disk: zeros after the file's.
+  const big = await fileVm(file, id, {}, 80 * FILE_CHUNK);
+  await onFile(big, file, async (d) => assert.deepEqual((await all(d)).subarray(expected.length), new Uint8Array(expected.length)));
+  // Its handle goes with the last VM of it.
+  await removeVm(vm.id);
+  assert.ok(handles.has(id));
+  await removeVm(big.id);
+  assert.equal(handles.size, 0);
+}
+
+// One that changed is refused, before the start and while it's read.
+{
+  const file = await fileAt('b.raw', content);
+  const id = newFileId();
+  const vm = await fileVm(file, id);
+  let given = file;
+  await keepHandle(id, { getFile: async () => given });
+  const ask = () => askFile(vm.disks[0].base, { pick: null, again: null });
+  assert.equal(await ask(), file);
+  given = Object.assign(new Blob([content]), { name: 'b.raw', lastModified: 2 });
+  await assert.rejects(ask(), /b\.raw changed since this machine was made from it: it was modified on .*doesn't fit it any more/);
+  given = Object.assign(new Blob([content, 'x']), { name: 'b.raw', lastModified: 1 });
+  await assert.rejects(ask(), /b\.raw changed .*it has 5,177,345 bytes now, not 5,177,344/);
+  given = null;
+  await keepHandle(id, { getFile: async () => {
+    throw fail('NotFoundError');
+  } });
+  await assert.rejects(ask(), /isn't where it was/);
+  await onFile(vm, file, async (d) => {
+    await d.read(0, [new Uint8Array(512)]);
+    appendFileSync(join(dir, 'b.raw'), 'more');
+    await assert.rejects(d.read(FILE_CHUNK, [new Uint8Array(512)]), /b\.raw can't be read any more: it was changed, moved or deleted/);
+  });
+  // The page may have to ask again: one click, and one that says no.
+  let state = 'prompt';
+  const answers = ['denied', 'granted'];
+  await keepHandle(id, { queryPermission: async () => state, requestPermission: async () => (state = answers.shift()), getFile: async () => file });
+  const again = {};
+  const said = [];
+  const asked = askFile(vm.disks[0].base, { pick: null, again, status: (text) => said.push(text) });
+  while (!again.onclick) await new Promise((resolve) => setTimeout(resolve));
+  assert.deepEqual([again.textContent, again.hidden], ['Read b.raw', false]);
+  assert.match(said[0], /may the page read it again/);
+  await again.onclick();
+  assert.equal(again.hidden, false);
+  await again.onclick();
+  assert.equal(await asked, file);
+  assert.equal(again.hidden, true);
+  await removeVm(vm.id);
+}
+
+// Copied: only what isn't zeros, read back the same without the file; shared by a clone.
+{
+  root = new FakeDir();
+  const file = await fileAt('c.raw', content);
+  const id = newFileId();
+  const reader = new DiskFile(file);
+  await reader.opened;
+  const shares = [];
+  assert.deepEqual(await reader.copy(id, (share) => shares.push(share)), { bytes: 8 * FILE_CHUNK });
+  reader.close();
+  assert.ok(shares.length > 0 && shares.at(-1) <= 1);
+  const stored = files();
+  assert.equal(stored[`wasm-vm/files/${id}/data`].length / 2, 8 * FILE_CHUNK);
+  const vm = await fileVm(file, id, { copy: true });
+  await removeLostFiles();
+  rmSync(join(dir, 'c.raw'));
+  await onFile(vm, null, async (d) => {
+    assert.deepEqual(await all(d), expected);
+    assert.equal(d.counters.fetches, 8);
+  });
+  const clone = await cloneVm(vm.id, { name: 'clone' });
+  assert.equal((await usageOf(vm, await listVms())).copies, 0);
+  await removeVm(vm.id);
+  await onFile(clone, null, async (d) => assert.deepEqual(await all(d), expected));
+  assert.equal((await usageOf(clone, await listVms())).copies, 8 * FILE_CHUNK + 160);
+  // One that is being made is left alone, one a closed page left goes; none while a record can't be read.
+  const other = newFileId();
+  root.children.get('wasm-vm').children.get('files').children.set(other, new FakeDir(other));
+  await locks.request(`wasm-vm file ${other}`, removeLostFiles);
+  assert.equal(root.children.get('wasm-vm').children.get('files').children.size, 2);
+  const record = root.children.get('wasm-vm').children.get('vms').children.get(clone.id).children.get('vm.json');
+  const good = record.data;
+  record.data = new TextEncoder().encode('{');
+  await assert.rejects(removeLostFiles(), /damaged/);
+  record.data = new TextEncoder().encode(JSON.stringify({ ...clone, format: 3, disks: {} }));
+  await removeLostFiles();
+  assert.equal(root.children.get('wasm-vm').children.get('files').children.size, 2);
+  record.data = good;
+  await removeLostFiles();
+  assert.deepEqual([...root.children.get('wasm-vm').children.get('files').children.keys()], [id]);
+  await removeVm(clone.id);
+  assert.deepEqual(under('wasm-vm/files/'), []);
+}
+
+// What isn't a raw disk image says what it is.
+{
+  const head = (at, ...bytes) => {
+    const b = new Uint8Array(1024);
+    b.set(bytes.flatMap((x) => (typeof x === 'string' ? [...x].map((c) => c.charCodeAt(0)) : [x])), at);
+    return b;
+  };
+  for (const [name, bytes, why] of [['q', head(0, 'QFI', 0xfb), /q is a qcow2 image, and this page opens raw disk images only/], ['v', head(64, 0x7f, 0x10, 0xda, 0xbe), /VDI/], ['k', head(0, 'KDMV'), /VMDK/],
+    ['x', head(0, 0xfd, '7zXZ', 0), /x is compressed \(xz\): unpack it first/], ['z', head(0, 0x1f, 0x8b), /gzip/], ['e', new Uint8Array(0), /e is empty/]]) {
+    const reader = new DiskFile(Object.assign(new Blob([bytes]), { name }));
+    await assert.rejects(reader.opened, why);
+    reader.close();
+  }
+  const huge = new DiskFile({ name: 'huge', size: 2 ** 40, slice: () => new Blob([new Uint8Array(512)]) });
+  await assert.rejects(huge.opened, /1024 GiB, and this page takes at most 256/);
 }
 
 console.log('ok: the VMs\' records, places, settings and states');

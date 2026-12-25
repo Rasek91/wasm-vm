@@ -301,6 +301,7 @@ import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnaps
   sha256 } from './snapshot.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
+import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
 import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
@@ -308,7 +309,7 @@ import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecret
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, defaultPlace, hasWrites, heldLocks, holdVm, isBigger, leftOffAs, listVms, openDefault, placeOf, readVm, removeVm, showRunning, suspendedAs, updateVm,
+import { createVm, defaultPlace, fileOfVm, hasWrites, heldLocks, holdVm, isBigger, leftOffAs, listVms, openDefault, placeOf, readVm, removeVm, showRunning, suspendedAs, updateVm,
   vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
@@ -343,11 +344,11 @@ if (vmId !== null) {
 const remembered = applyRemembered(vm);
 const params = new URLSearchParams(location.search);
 // (The console's fragment, with what names the VM's image if that's an OCI one.)
-const fragment = () => new URLSearchParams([...new URLSearchParams(location.hash.slice(1)), ...Object.entries((vmId && vm?.image.oci) || {})]);
+const fragment = () => new URLSearchParams([...new URLSearchParams(location.hash.slice(1)), ...Object.entries((vmId && vm?.image?.oci) || {})]);
 if (vm) {
   const other = ['image', 'kernel', 'initrd', 'bare'].find((k) => params.has(k)) ?? (new URLSearchParams(location.hash.slice(1)).has('oci') ? 'oci' : null);
   if (other) vmError = new Error(`?vm= has its own image: the URL can't have ${other}= too`);
-  params.set('image', vm.image.url || 'image/');
+  if (vm.image) params.set('image', vm.image.url || 'image/');
 }
 let mem = params.get('mem') ?? '32';
 const jit = params.get('jit') !== '0';
@@ -1165,7 +1166,9 @@ async function main() {
   let bare = params.get('bare');
   let kernel = params.get('kernel');
   let imageUrl = params.get('image');
-  if (!bare && !kernel && !imageUrl) {
+  // (A VM of a disk file has no image: diskfile.js.)
+  const ownFile = vm && fileOfVm(vm);
+  if (!bare && !kernel && !imageUrl && !ownFile) {
     if (await exists('image/vm.json')) imageUrl = 'image/';
     else if (await exists('kernel')) kernel = 'kernel';
     else if (await exists('bare.elf')) bare = 'bare.elf';
@@ -1215,6 +1218,17 @@ async function main() {
     if (!params.has('append') && spec.append) params.set('append', spec.append);
     if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
   }
+  if (ownFile) {
+    imageText = vm.disks[0].base.id;
+    const disks = [];
+    for (const d of vm.disks) {
+      const { file } = d.base;
+      if (!file) continue; // (placeOf says whether this page knows it.)
+      disks.push(await fileDisk(d, file.copy ? null : await askFile(d.base, { pick: document.getElementById('pick'), again: document.getElementById('pick-again'), status })));
+    }
+    image = { base: null, disks, boot: 'disk', extra: params.get('extra') ?? '' };
+    if (!params.has('ram')) ramMiB = FILE_RAM;
+  }
   const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
 
   // #oci=: an image pulled by the page itself (oci.js), on the image's kernel and initramfs, its
@@ -1257,7 +1271,7 @@ async function main() {
   // The disks' ids, by content (two alike in one image get one each).
   const diskIds = [];
   for (const d of image?.disks ?? []) {
-    let id = await diskId(d);
+    let id = d.of ? d.id : await diskId(d);
     if (diskIds.includes(id)) id = `${id}.${diskIds.length}`;
     diskIds.push(id);
     d.id = id;
@@ -1268,7 +1282,7 @@ async function main() {
   let openElsewhere = false; // (in another tab)
   let biggerDisk = false;
   if (image) {
-    const of = { image: { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
+    const of = { image: ownFile ? null : { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
     vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
     place = placeOf(vm, image.disks);
     biggerDisk = isBigger(vm, image.disks);
@@ -1754,7 +1768,7 @@ async function main() {
       };
       // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
       // resume knows how long ago the snapshot was taken.
-      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare, search: location.search,
+      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...extra,
         devices: { disks: diskIds.length, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
@@ -2637,7 +2651,7 @@ async function main() {
       'Resume goes on from there; what this start writes to the disk is dropped then.', [['Resume', () => leaveFor(resumeHere(leftOff.id))]], 60_000);
   }
   // What runs, for the status line's chips and the tests.
-  window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare, network: network?.mode ?? null,
+  window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, network: network?.mode ?? null,
     display: screen ? `${screen.width}x${screen.height}` : null, gpu: screen?.gpu ?? null };
   statusChips(document.getElementById('chips'), () => {
     const l = window.vmLive;
@@ -2863,6 +2877,7 @@ async function showStorage() {
       button('Remove unused', 'Remove blobs no pulled image uses, and downloads and builds that didn\'t end', removeOciUnused));
   }
   line(`disk writes (all images): ${mb(s.overlays.bytes)} MB; snapshots: ${mb(s.snapshots.bytes)} MB (Snapshots, Reset disk)`);
+  if (s.files.bytes > 0) line(`disk files copied into the browser: ${mb(s.files.bytes)} MB (deleting their VMs on the start page removes them)`);
 }
 document.getElementById('storage-button').onclick = () => {
   storagePanel.hidden = !storagePanel.hidden;

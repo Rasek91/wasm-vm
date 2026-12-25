@@ -118,6 +118,10 @@ boots):
   (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
   first one as running, clones the second and renames it, and the clone, started, has its file, but
   writes, random numbers and a MAC address of its own; then the second and the clone are deleted.
+- `file`: a raw disk image made from the image (a partition with its kernel, one with its disk),
+  dropped on the start page: it boots, a file written there is there after a reload, and the image on
+  disk is as it was; with one byte more in it the page refuses it. Then the image copied into the
+  browser, and the copy gone with its machine.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that.
@@ -198,9 +202,10 @@ the new disk, so it can't start or be cloned.
 
 "New VM" (open by itself while there is none) has presets (the terminal, the desktop, the desktop
 with OpenGL, the full desktop with XFCE, a build box: engine64, 4 CPUs and 2 GiB running while
-hidden, check mode, which makes no machine of its own) and another image by its URL, each to start
-at once or to name and change first. The first machine of an image is its default one, which its
-link opens too; the next ones have a disk of their own beside it, and so has one with a bigger disk.
+hidden, check mode, which makes no machine of its own), another image by its URL, and a disk file of
+your computer (below), each to start at once or to name and change first. The first machine of an
+image is its default one, which its link opens too; the next ones have a disk of their own beside
+it, and so has one with a bigger disk.
 "Create without starting" only puts it into the list. The settings are in groups: the machine (for a
 new one its name, the image: the demo, the desktop demo or another image's URL, and the disk's size;
 RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and the JIT), the display (off or on, its
@@ -1439,6 +1444,23 @@ image's data, which take no room. The filesystem on it is still the image's size
 the distributions grow it at boot, in the demo `apk add e2fsprogs-extra && resize2fs /dev/vda` does.
 A machine with a bigger disk boots instead of resuming the prebuilt boot snapshot.
 
+A VM can also start from a disk file of your computer: "A disk file" on the start page, or drop the
+file there. It has to be a raw disk image (`.img`, `.raw`; not compressed, up to 256 GiB) of an arm64
+Linux: the direct loader (below) finds the kernel on it, and says why if there is none it can start,
+for example on a disk for x86 PCs. The file is never written to: the machine's writes go to its overlay
+in the browser. There are two ways to have it, chosen when the VM is made:
+
+- Use the file: the page reads the parts the guest reads, straight from the file (web/diskfile.js, in
+  a worker of its own). It keeps the browser's handle of the file, and the browser may ask again
+  whether the page may read it: a button in the console. If the file was moved, the console asks where
+  it is; if its size or date changed, it refuses, as what the machine wrote doesn't fit it any more.
+  For browsers with file handles (Chrome, Edge).
+- Copy into the browser: for every browser, and the file isn't needed afterwards. The copy
+  (`wasm-vm/files/<id>/` in OPFS) takes only the room of the parts that aren't zeros.
+
+A clone shares the file or the copy, and the copy goes with the last VM that has it. There's no link to
+such a VM for others, and its RAM is 1 GiB unless you choose another.
+
 A clone (web/clone.js) has a copy of what the other VM wrote to its disks, as they are now (while no
 tab has the VM open) or as one of its snapshots has them, and of its snapshots if you ask for them.
 The image stays shared, so a clone takes only the room of the writes in use; the page checks first
@@ -1719,7 +1741,8 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   command line and RAM are the defaults; the machine is the image's default VM (above). Of a disk
   only its size, chunk size, compression and chunk list count, and a `vm.json` with a malformed one
   is refused: any site can name its image here
-- `?vm=<id>`: a VM of this browser instead (above): its image, disk writes, snapshots and settings
+- `?vm=<id>`: a VM of this browser instead (above): its image or disk file, disk writes, snapshots
+  and settings
 - `?entry=<n|title>`, `?extra=<args>`: with a full disk image, the boot entry (default: the boot
   config's default) and the arguments added to its command line (default: the image's)
 - `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:
