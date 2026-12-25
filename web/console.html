@@ -41,6 +41,8 @@
         title="The machine's power state: tap for the power controls"><span class="dot"></span><span id="power-state">Starting</span></button>
       <div id="power-actions">
         <button id="power-on" class="btn ok" data-icon="play" hidden title="The guest powered off: start the machine again (the disks keep their writes)">Power on</button>
+        <button id="power-pause" class="btn" data-icon="pause" disabled title="Pause: the machine stands still until Resume; its clock catches up then">Pause</button>
+        <button id="power-suspend" class="btn" data-icon="moon" disabled>Suspend</button>
         <button id="power-off" class="btn" data-icon="power" title="Power off: the guest shuts down by itself (its poweroff, as a power button would ask it), then Power on starts it again">Power off</button>
         <button id="power-reboot" class="btn" data-icon="reboot" title="Reboot: the guest restarts by itself (its reboot); the machine starts again in this tab">Reboot</button>
         <button id="power-reset" class="btn danger" data-icon="zap" title="Reset: a hard reset, at once, as the reset button of a computer (the disks keep what was written)">Reset</button>
@@ -115,6 +117,8 @@
           <div class="row" id="empty-actions"></div>
         </div>
       </div>
+      <!-- While the visitor paused the machine -->
+      <div id="paused" role="status"><span>Paused</span><button id="paused-resume" class="btn" data-icon="play">Resume</button></div>
     </main>
     <!-- The event log (log.js): BMC-style, newest last -->
     <aside id="log-panel" hidden aria-label="Event log">

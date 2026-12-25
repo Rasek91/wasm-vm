@@ -162,7 +162,7 @@ console.warn = () => {};
 const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, listSnapshots, removeSnapshot, resetPlace, restoreDisks, sha256, hex } =
   await import('../../web/snapshot.js');
 const { MAX_NAME, createVm, defaultId, defaultPlace, freeName, hasWrites, heldLocks, holdVm, listVms, nameText, isBigger, openDefault, placeOf, placesOf, readVm, removeVm, showRunning,
-  storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
+  leftOffAs, storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
 const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { ownerOf } = await import('../../web/trust.js');
 const { applyRemembered, forgetSettings, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
@@ -650,7 +650,7 @@ const oldData = async (place) => {
   const metas = await vmSnapshots(d);
   assert.deepEqual(metas.map((m) => m.id), ['snap-new', 'snap-old', 'snap-in']);
   assert.equal(metas[0].mac, '52:54:00:00:00:01');
-  assert.equal(suspendedAs(d, metas).id, 'snap-new');
+  assert.equal(leftOffAs(d, metas).id, 'snap-new');
   assert.equal(files()[`${pd.snapshots}/snap-in/import1`], '010203');
   assert.deepEqual([await read(pd, 0, 1), await read(pd, 0, 2)], [0x33, 0x66]);
   assert.deepEqual([await inSnapshot(pd, 'snap-old', 1), await inSnapshot(pd, 'snap-new', 1), await inSnapshot(pd, 'snap-new', 2)], [0x11, 0x33, 0x55]);
@@ -776,19 +776,34 @@ const oldData = async (place) => {
   close();
   await new Promise((resolve) => setTimeout(resolve));
   assert.equal(await state(b.id), 'off');
-  // Its tab closed while it was hidden: the automatic snapshot is its state, until it runs again.
+  // Its tab closed while it was hidden: the automatic snapshot is offered, until it runs again.
   const pb = placeOf(b, disks);
   const at = Date.now();
   await updateVm(b.id, (r) => ({ ...r, lastRun: at - 1000 }));
   await snapshot(pb, 'snap-auto', { auto: true, created: at });
-  assert.equal(await state(b.id), 'suspended');
-  assert.equal(suspendedAs(await readVm(b.id), await vmSnapshots(b)).id, 'snap-auto');
+  const offered = async () => leftOffAs(await readVm(b.id), await vmSnapshots(b))?.id;
+  assert.deepEqual([await state(b.id), await offered()], ['off', 'snap-auto']);
   await updateVm(b.id, (r) => ({ ...r, lastRun: at + 1000 }));
-  assert.equal(await state(b.id), 'off');
+  assert.deepEqual([await state(b.id), await offered()], ['off', undefined]);
   // (Nor with a newer snapshot: it went on from there.)
   await updateVm(b.id, (r) => ({ ...r, lastRun: at - 1000 }));
   await snapshot(pb, 'snap-taken', { created: at + 1 });
+  assert.equal(await offered(), undefined);
+  // Suspended, until it runs again; what was imported since or taken in check mode doesn't end it.
+  await snapshot(pb, 'snap-suspended', { suspended: true, created: at + 3 });
+  const suspended = async () => suspendedAs(await readVm(b.id), await vmSnapshots(b))?.id;
+  assert.deepEqual([await state(b.id), await suspended(), await offered()], ['suspended', 'snap-suspended', undefined]);
+  await snapshot(pb, 'snap-imported', { suspended: true, imported: true, created: at + 4 });
+  await snapshot(pb, 'snap-check', { check: true, created: at + 5 });
+  assert.deepEqual([await state(b.id), await suspended()], ['suspended', 'snap-suspended']);
+  // Its clone with the snapshots is suspended too; one of a VM that ran on since isn't.
+  const twin = await cloneVm(b.id, { name: 'twin', snapshots: true });
+  assert.equal(await state(twin.id), 'suspended');
+  await updateVm(b.id, (r) => ({ ...r, lastRun: at + 1000 }));
   assert.equal(await state(b.id), 'off');
+  const later = await cloneVm(b.id, { name: 'later', snapshots: true });
+  assert.equal(await state(later.id), 'off');
+  assert.equal((await vmSnapshots(later)).length, (await vmSnapshots(b)).length);
   assert.equal(await state(a.id), 'off');
 }
 

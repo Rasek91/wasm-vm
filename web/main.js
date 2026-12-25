@@ -262,7 +262,12 @@
 // for AUTO_SNAPSHOT_MS takes an automatic snapshot first (if it can have snapshots: a disk in
 // OPFS, no 3D renderer, not check mode), which a page loaded again in the same tab resumes
 // instead of booting, its clock caught up (sessionStorage names it). The snapshot is deleted once
-// the vCPUs go on, as the disks move on from it then.
+// the vCPUs went on for a few seconds, as the disks move on from it then. After a tab that closed or
+// crashed, the start page and the next page of the VM offer it ("Resume where you left off").
+//
+// Pause (pause.js) stops the vCPUs until Resume, like a hidden page. Suspend saves the machine as a
+// snapshot marked `suspended` and powers it off: the VM's next start resumes that by itself, in this tab
+// ("Resume") or any other, and it goes the same way (window.vmPowerControls: pause, resume, suspend).
 //
 // Not losing the machine: leaving the page while it runs (closing the tab, reloading, another
 // URL) asks first; "Fullscreen" locks the keyboard where the browser can, so Esc and Ctrl-W reach
@@ -300,9 +305,11 @@ import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOc
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
+import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
-import { createVm, defaultPlace, hasWrites, holdVm, isBigger, listVms, openDefault, placeOf, readVm, removeVm, showRunning, updateVm, vmDisks } from './vms.js';
+import { createVm, defaultPlace, hasWrites, heldLocks, holdVm, isBigger, leftOffAs, listVms, openDefault, placeOf, readVm, removeVm, showRunning, suspendedAs, updateVm,
+  vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
 const DEFAULT_RAM_MIB = 256;
@@ -360,10 +367,12 @@ const rtc = !params.has('rtc') ? (check ? CHECK_RTC : null) : params.get('rtc') 
 let resume = params.get('resume');
 // A page hidden long enough to take an automatic snapshot that is loaded again in the same tab
 // before its vCPUs went on (the browser discarded it): it resumes that snapshot (its clock catches
-// up as any resume's does).
+// up as any resume's does), unless the VM ran elsewhere since (main).
 const AUTO_SNAPSHOT_KEY = 'wasm-vm-auto-snapshot';
 const AUTO_SNAPSHOT_MS = 5000;
-const autoResumed = (() => {
+// A snapshot that was the machine's state goes once the machine ran on from it for so long.
+const RAN_ON_MS = 5000;
+let autoResumed = (() => {
   try {
     const a = JSON.parse(sessionStorage.getItem(AUTO_SNAPSHOT_KEY));
     return a?.href === location.href && !check ? a.id : null;
@@ -398,13 +407,16 @@ let workers = [];
 // Leaving the page while the machine runs (closing the tab or the window, reloading, typing
 // another URL, Ctrl-W outside fullscreen) asks first: its RAM goes with the page (the disks'
 // writes and the snapshots stay). Browsers ask only once the page had a click or a key, in words
-// of their own. The page's own navigations (Resume, Import, Replay log) don't ask; "Reset disk"
-// asks a question of its own.
+// of their own, so what to do instead (Suspend) comes as a notice once the visitor stays (`stayed`, set
+// by main). A page can't save the machine while it closes. The page's own navigations (Resume, Import,
+// Replay log) don't ask; "Reset disk" asks a question of its own.
 let leaving = false;
+let stayed = null;
 addEventListener('beforeunload', (e) => {
   if (leaving || workers.length === 0) return;
   e.preventDefault();
-  e.returnValue = '';
+  e.returnValue = 'The machine is running: Suspend keeps it as it is, to go on later.';
+  setTimeout(() => stayed?.(), 300);
 });
 function leaveFor(url) {
   leaving = true;
@@ -473,31 +485,44 @@ statusLine.onclick = () => statusLine.classList.toggle('full');
 new ResizeObserver(() => document.documentElement.style.setProperty('--bar-h', `${bar.offsetHeight}px`)).observe(bar);
 
 // The power state in the header (console.html), and which power controls it offers: starting (the
-// machine boots or resumes), on, stopping and rebooting (the guest was asked, or a hard reset is
+// machine boots or resumes), on, paused (Pause), suspending and suspended (Suspend: Resume goes on from
+// there), stopping and rebooting (the guest was asked, or a hard reset is
 // under way), off (the guest powered off, or Force off: Power on starts it again), failed (an
 // error stopped it) and ended (check mode's run, a bare program: done). window.vmPower is the
 // state ({ state, at }), and window gets a `vm-power` event at each change. The controls are wired
 // in main (they need the machine); a narrow window has them in a menu under the state.
-const POWER_TEXT = { starting: 'Starting', on: 'Running', stopping: 'Powering off', rebooting: 'Rebooting', off: 'Powered off',
-  failed: 'Stopped: error', ended: 'Stopped' };
+const POWER_TEXT = { starting: 'Starting', on: 'Running', paused: 'Paused', stopping: 'Powering off', rebooting: 'Rebooting', off: 'Powered off',
+  suspending: 'Suspending', suspended: 'Suspended', failed: 'Stopped: error', ended: 'Stopped' };
 const powerBox = document.getElementById('power');
 const powerButton = document.getElementById('power-button');
 let powerState = null;
 // (Set once the page has its VM: the start page's list says that it runs.)
 let runs = null;
-const poweredOn = (state) => ['starting', 'on', 'stopping', 'rebooting'].includes(state);
+const poweredOn = (state) => ['starting', 'on', 'paused', 'suspending', 'stopping', 'rebooting'].includes(state);
+// Why the machine can't be suspended, null if it can (set by main).
+let noSuspend = () => 'the machine is still starting';
 function setPower(state) {
   if (state === powerState) return;
   powerState = state;
   document.body.dataset.power = state;
   document.getElementById('power-state').textContent = POWER_TEXT[state];
-  powerButton.classList.toggle('busy', ['starting', 'stopping', 'rebooting'].includes(state));
+  powerButton.classList.toggle('busy', ['starting', 'suspending', 'stopping', 'rebooting'].includes(state));
   const running = poweredOn(state);
   runs?.(running);
   document.getElementById('power-on').hidden = running;
-  document.getElementById('power-on').title = running || state === 'off' ? 'The guest powered off: start the machine again (the disks keep their writes)' :
+  document.getElementById('power-on').textContent = state === 'suspended' ? 'Resume' : 'Power on';
+  document.getElementById('power-on').title = state === 'suspended' ? 'The machine goes on from where it was suspended (the page loads again)' : running || state === 'off' ? 'The guest powered off: start the machine again (the disks keep their writes)' :
     'The machine stopped: start it again (the page loads again)';
-  for (const id of ['power-off', 'power-reboot', 'power-reset', 'power-force']) document.getElementById(id).hidden = !running;
+  const up = state === 'on' || state === 'paused';
+  const pause = document.getElementById('power-pause');
+  pause.textContent = state === 'paused' ? 'Resume' : 'Pause';
+  pause.dataset.icon = state === 'paused' ? 'play' : 'pause';
+  pause.disabled = !up;
+  const suspend = document.getElementById('power-suspend');
+  const why = up ? noSuspend() : null;
+  suspend.disabled = !up || why !== null;
+  suspend.title = `Suspend: saves the machine as it is and powers it off; its next start goes on from there${why ? `. Not here: ${why}` : ''}`;
+  for (const id of ['power-pause', 'power-suspend', 'power-off', 'power-reboot', 'power-reset', 'power-force']) document.getElementById(id).hidden = !running;
   document.getElementById('power-off').disabled = state !== 'on';
   document.getElementById('power-reboot').disabled = state !== 'on';
   document.getElementById('power-reset').disabled = state === 'starting' && workers.length === 0;
@@ -1240,6 +1265,7 @@ async function main() {
   // The machine's VM (vms.js) and where its data is: ?vm='s, or the image's default one (a kernel or
   // a bare program without an image has none, only snapshots).
   let place = { snapshots: SNAPSHOTS, disks: [] };
+  let openElsewhere = false; // (in another tab)
   let biggerDisk = false;
   if (image) {
     const of = { image: { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
@@ -1247,6 +1273,7 @@ async function main() {
     place = placeOf(vm, image.disks);
     biggerDisk = isBigger(vm, image.disks);
     image.disks = vmDisks(vm, image.disks);
+    openElsewhere = (await heldLocks()).has(vmLock(vm.id));
     holdVm(vm.id);
     runs = showRunning(vm.id);
     runs(poweredOn(powerState));
@@ -1282,11 +1309,13 @@ async function main() {
     search.set('resume', id);
     return `${location.pathname}?${search}${location.hash}`;
   };
-  // This page booting with the disks of snapshot `id` (null: as they are).
-  const bootHere = (id) => {
+  // This page booting with the disks of snapshot `id` (null: as they are; `fresh`: a suspended machine
+  // too, which would resume).
+  const bootHere = (id, fresh = false) => {
     const search = new URLSearchParams(location.search);
-    for (const name of ['import', 'resume', 'restore', 'replay', 'check']) search.delete(name);
+    for (const name of ['import', 'resume', 'restore', 'replay', 'check', 'fresh']) search.delete(name);
     if (id) search.set('restore', id);
+    if (fresh) search.set('fresh', '1');
     const rest = search.toString();
     return `${location.pathname}${rest ? `?${rest}` : ''}${location.hash}`;
   };
@@ -1294,7 +1323,7 @@ async function main() {
   const offerDisks = (m) => {
     // (A page that resumed it by itself boots next time.)
     if (autoResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
-    const button = (text, id) => Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: () => leaveFor(bootHere(id)) });
+    const button = (text, id) => Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: () => leaveFor(bootHere(id, id === null)) });
     const text = document.createElement('div');
     text.textContent = `Snapshot ${m.id} can't resume here, but its disk can be restored: it goes back to ${new Date(m.created).toLocaleString()} ` +
       '(what was written since is dropped), and the machine boots.';
@@ -1347,6 +1376,29 @@ async function main() {
     search.set('resume', m.id);
     history.replaceState(null, '', `${location.pathname}?${search}${location.hash}`);
   }
+  // The state the VM stopped in (vms.js): a suspended machine goes on from it by itself, unless the URL
+  // has another start in mind; that of a tab that closed while it was hidden is offered (below).
+  // `leftovers`: automatic snapshots the VM ran on without.
+  let leftOff = null;
+  let suspended = null;
+  const leftovers = [];
+  if (vm && overlay && !check) {
+    const all = await vmSnapshots(vm);
+    const ran = vm.lastRun ?? 0;
+    suspended = suspendedAs(vm, all);
+    leftOff = openElsewhere ? null : leftOffAs(vm, all);
+    leftovers.push(...all.filter((m) => m.auto && !m.imported && m.created < ran).map((m) => m.id));
+    if (autoResumed && !all.some((m) => m.id === autoResumed && m.created >= ran)) {
+      sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+      autoResumed = null;
+      resume = restore ? null : params.get('resume');
+    }
+    if (suspended && suspended.imageId !== imageHex) {
+      logEvent('boot', 'warn', 'this machine was suspended with the image from before an update, which can\'t be resumed: it boots instead, its disk is as it was then');
+      suspended = null;
+    }
+    if (suspended && !resume && !restore && !fresh) resume = suspended.id;
+  }
   // The prebuilt boot snapshot, on a visit with the image's defaults (above). `bootFresh`: this
   // page booting instead.
   let prebuilt = null;
@@ -1384,9 +1436,13 @@ async function main() {
       throw new Error(check ? `snapshot ${snapshot.id} wasn't taken in check mode: it resumes without ?check=1` :
         `snapshot ${snapshot.id} was taken in check mode: it resumes with ?check=1`);
     }
+    // (One the page resumes by itself goes on as it was, whatever the settings are by now: they're for the next boot.)
+    const byItself = autoResumed !== null || (suspended?.id === snapshot.id && !params.has('resume'));
     const adopt = (name, value, current, set) => {
-      if (!params.has(name)) set(value);
-      else if (String(current) !== String(value)) throw new Error(`snapshot ${snapshot.id} is of ?${name}=${value}, not ${current}`);
+      if (!params.has(name) || byItself) {
+        if (params.has(name) && String(current) !== String(value)) logEvent('boot', 'warn', `the machine goes on with ?${name}=${value}, as it was: ${current} is for its next boot`);
+        set(value);
+      } else if (String(current) !== String(value)) throw new Error(`snapshot ${snapshot.id} is of ?${name}=${value}, not ${current}`);
     };
     adopt('mem', snapshot.mem, mem, (v) => (mem = v));
     adopt('smp', snapshot.smp, nCpus, (v) => (nCpus = v));
@@ -1791,7 +1847,7 @@ async function main() {
     for (const m of list) {
       const row = table.insertRow();
       row.insertCell().textContent = new Date(m.created).toLocaleString();
-      row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}${m.auto ? ' automatic' : ''}`;
+      row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}${m.auto ? ' automatic' : m.suspended ? ' suspended' : ''}`;
       row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}${m.check ? ' check' : ''}`;
       const go = document.createElement('button');
       go.textContent = 'Resume';
@@ -1875,26 +1931,44 @@ async function main() {
   const flush = () => workers[0]?.postMessage({ type: 'flush' });
   addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
+  // `saved`: the id of the snapshot that is the machine's state, automatic or `suspended`, which goes
+  // once the machine ran on from it for RAN_ON_MS (a page that closes or fails before resumes it
+  // again), stopped, or is paused again: then the record says that the VM ran, so a state from before is
+  // never resumed over newer disk writes. (Not where they're in memory only: the VM didn't run on.)
+  let saved = snapshot && overlay && !check && (snapshot.auto || snapshot.id === suspended?.id) ? snapshot.id : null;
+  let stateSaved = null; // `saved`, if this page suspended the machine
+  let ranTimer = null;
+  const ranOn = () => {
+    clearTimeout(ranTimer);
+    ranTimer = null;
+    const at = Date.now();
+    const gone = window.vmNotSaved ? [] : leftovers.splice(0);
+    if (saved) {
+      gone.push(saved);
+      saved = null;
+      try {
+        sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+      } catch {}
+      if (gone.includes(new URLSearchParams(location.search).get('resume'))) history.replaceState(null, '', bootHere(null));
+    }
+    const noted = vm && !vm.unsaved && !check && !window.vmNotSaved ? updateVm(vm.id, (v) => ({ ...v, lastRun: Math.max(v.lastRun ?? 0, at) })) : Promise.resolve();
+    noted.catch((e) => console.warn(`vms: ${e.message}`)).then(() => {
+      for (const id of gone) dropSnapshot(id).catch((e) => console.warn(`deleting the snapshot ${id}: ${e.message}`));
+    });
+  };
+  const goesOn = () => {
+    clearTimeout(ranTimer);
+    ranTimer = saved && readies === nCpus ? setTimeout(ranOn, RAN_ON_MS) : null;
+  };
   // Out of sight the vCPUs pause (unless ?background=run), and after AUTO_SNAPSHOT_MS the machine
-  // is saved in case the browser discards the tab (`autoSnapshot`: the snapshot's id, while it is
-  // the machine's state; sessionStorage names it for the page loaded again).
+  // is saved in case the browser discards the tab (sessionStorage names the snapshot for the page
+  // loaded again).
   const background = params.get('background') === 'run';
   let hiddenPaused = false;
   let autoTimer = null;
-  let autoSnapshot = autoResumed;
-  const dropAutoSnapshot = () => {
-    // (The snapshot this page resumes: not while it's being read.)
-    if (autoSnapshot && autoSnapshot === autoResumed && !window.vmResumed) return;
-    const id = autoSnapshot;
-    autoSnapshot = null;
-    try {
-      sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
-    } catch {}
-    if (id) dropSnapshot(id).catch((e) => console.warn(`deleting the automatic snapshot ${id}: ${e.message}`));
-  };
   const saveForDiscard = async () => {
     autoTimer = null;
-    if (!hiddenPaused || autoSnapshot || check || finishing || readies < nCpus || (screen && screen.gpu !== '2d')) return;
+    if (!hiddenPaused || saved || check || finishing || !['on', 'paused'].includes(powerState) || (screen && screen.gpu !== '2d')) return;
     try {
       const m = await takeSnapshot({ auto: true });
       if (!hiddenPaused) {
@@ -1902,7 +1976,7 @@ async function main() {
         dropSnapshot(m.id).catch(() => {});
         return;
       }
-      autoSnapshot = m.id;
+      saved = m.id;
       sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: m.id, href: location.href }));
       logEvent('snapshot', 'info', `hidden: automatic snapshot ${m.id}, resumed if the browser discards the tab`);
       console.info(`hidden: automatic snapshot ${m.id} (${mb(m.bytes)} MB in ${Math.round(m.ms)} ms), resumed if the browser discards the tab`);
@@ -1910,13 +1984,9 @@ async function main() {
       console.info(`hidden: no automatic snapshot (${e.message})`);
     }
   };
-  // The vCPUs paused for `reason` ('hidden', or 'disk': the storage is full) until no reason is left.
-  // Then the guest's clock goes on from where it paused (`pausedAt`: when it did, if the vCPUs had
-  // started), and catches up with the time it was paused in steps, at its quiet moments, as after a
-  // resume (worker.js catchUp; the steps made, times 2, odd while a worker makes one: so is this).
-  // Check mode's clock follows the instructions.
-  const pausedFor = new Set();
-  let pausedAt = null;
+  // The guest's clock after `ms` paused: it goes on from where it paused, and catches up in steps, at
+  // its quiet moments, as after a resume (worker.js catchUp; the steps made, times 2, odd while a worker
+  // makes one: so is this). Check mode's clock follows the instructions.
   const holdClock = (ms) => {
     const jump = options.clockJump;
     if (!jump || !(ms > 0)) return;
@@ -1928,19 +1998,18 @@ async function main() {
     f[2] = performance.timeOrigin + performance.now();
     Atomics.store(steps, 0, made + 2);
   };
-  // Returns how long they were paused, once they go on (else 0).
-  const pauseFor = (reason, on) => {
-    let ms = 0;
-    if (on) {
-      if (pausedFor.size === 0) pausedAt = readies === nCpus ? performance.now() : null;
-      pausedFor.add(reason);
-    } else if (pausedFor.delete(reason) && pausedFor.size === 0) {
-      ms = pausedAt === null ? 0 : performance.now() - pausedAt;
+  const pauses = new Pauses({
+    running: () => readies === nCpus,
+    send: (type, reason) => {
+      for (const w of workers) w.postMessage({ type, reason });
+    },
+    // (What the machine did since it went on is missing in the saved state.)
+    paused: () => ranTimer !== null && ranOn(),
+    goesOn: (ms) => {
       holdClock(ms);
-    }
-    for (const w of workers) w.postMessage({ type: on ? 'pause' : 'resume', reason });
-    return ms;
-  };
+      goesOn();
+    },
+  });
   // The browser's storage is full (space.js), or runs low.
   const full = fullCard(document.getElementById('full'), {
     retry: () => workers[0]?.postMessage({ type: 'disk-retry', giveUp: false }),
@@ -1961,16 +2030,15 @@ async function main() {
     hiddenPaused = hide;
     if (hide) {
       window.vmHidden = { paused: true, at: Date.now() };
-      pauseFor('hidden', true);
+      pauses.set('hidden', true);
     } else {
       // pausedMs: how long the vCPUs were paused; caughtUp: once the guest's clock caught up, how
       // long after this (afterMs) and its last step (lastMs).
       window.vmHidden = { paused: false, at: Date.now(), pausedMs: 0, caughtUp: null };
-      window.vmHidden.pausedMs = pauseFor('hidden', false);
+      window.vmHidden.pausedMs = pauses.set('hidden', false);
     }
     clearTimeout(autoTimer);
     autoTimer = hide ? setTimeout(saveForDiscard, AUTO_SNAPSHOT_MS) : null;
-    if (!hide) dropAutoSnapshot();
   };
   document.addEventListener('visibilitychange', followVisibility);
   const replayStatus = () => {
@@ -2007,7 +2075,9 @@ async function main() {
   const settle = (result, then = finish, deadline = performance.now() + 1000) => {
     finishing = true;
     full.close();
-    pausedFor.delete('disk');
+    pauses.stopped();
+    clearTimeout(ranTimer);
+    ranTimer = null;
     if (uartPending.size > 0 && performance.now() < deadline) {
       setTimeout(() => settle(result, then, deadline), 10);
       return;
@@ -2053,15 +2123,15 @@ async function main() {
           get behindMs() {
             return options.clockJump ? Math.max(clockMs - new Float64Array(options.clockJump, 0, 1)[0], 0) : clockMs;
           } };
-        status(`${autoResumed ? 'the browser discarded the hidden tab: ' : ''}${prebuilt ? 'resumed the prebuilt boot snapshot, no boot ("Boot fresh" boots)' : `resumed snapshot ${snapshot.id}`} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
+        const why = autoResumed ? 'the browser discarded the hidden tab: ' : saved && snapshot.suspended ? 'the machine was suspended: ' : '';
+        status(`${why}${prebuilt ? 'resumed the prebuilt boot snapshot, no boot ("Boot fresh" boots)' : `resumed snapshot ${snapshot.id}`} (${mb(data.bytes)} MB in ${Math.round(data.ms)} ms` +
           `${data.mergeMs ? `, its disk chunks imported in ${Math.round(data.mergeMs)} ms` : ''}` +
           `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
-        logEvent('boot', 'info', `${autoResumed ? 'the browser discarded the hidden tab: ' : ''}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
+        logEvent('boot', 'info', `${why}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
         if (prebuilt) window.vmPrebuilt = { ...prebuilt.prebuilt, state: 'resumed', output: undefined };
-        // The automatic snapshot it came from: still the machine's state while hidden, else gone.
-        if (autoResumed && hiddenPaused) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
-        else if (autoResumed) dropAutoSnapshot();
+        // The automatic snapshot it came from is still the machine's state, until it ran on.
+        if (autoResumed) sessionStorage.setItem(AUTO_SNAPSHOT_KEY, JSON.stringify({ id: autoResumed, href: location.href }));
         break;
       case 'disks-restored':
         // Done once: a reload goes on with the disk as it is then (another site's: with its own share).
@@ -2087,8 +2157,8 @@ async function main() {
         if (data.memoryOnly) notSaved(data.message, 'Another tab may have this machine\'s disk: close it and reload this one to keep the writes.');
         break;
       case 'disk-full':
-        if (!pausedFor.has('disk')) {
-          pauseFor('disk', true);
+        if (!pauses.has('disk')) {
+          pauses.set('disk', true);
           document.exitPointerLock?.();
           logEvent('disk', 'warn', `the browser's storage is full, the machine is paused: ${data.message}`);
           status('paused: the browser\'s storage is full', true);
@@ -2097,7 +2167,7 @@ async function main() {
         break;
       case 'disk-room':
         full.close();
-        pauseFor('disk', false);
+        pauses.set('disk', false);
         logEvent('disk', 'info', 'the machine goes on');
         activeTerm().focus();
         break;
@@ -2129,7 +2199,8 @@ async function main() {
           document.getElementById('snap').disabled = false;
           logEvent('boot', 'info', `the machine runs (${nCpus} vCPU${nCpus === 1 ? '' : 's'})`);
           setPower('on');
-          if (vm && !vm.unsaved) updateVm(vm.id, (v) => ({ ...v, lastRun: Date.now() })).catch((e) => console.warn(`vms: ${e.message}`));
+          if (!saved) ranOn();
+          else if (pauses.reasons.length === 0) goesOn();
           if (boots === 1) rememberLast();
         }
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
@@ -2247,6 +2318,8 @@ async function main() {
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
         full.close();
+        clearTimeout(ranTimer);
+        ranTimer = null;
         status(`vCPU ${data.cpu}: ${data.message}${same}`, true);
         logEvent('boot', 'error', `vCPU ${data.cpu}: ${data.message}`);
         live();
@@ -2267,7 +2340,7 @@ async function main() {
     };
     workers.push(worker);
     worker.postMessage({ ...options, cpu });
-    for (const reason of pausedFor) worker.postMessage({ type: 'pause', reason });
+    for (const reason of pauses.reasons) worker.postMessage({ type: 'pause', reason });
   };
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
   term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
@@ -2332,6 +2405,17 @@ async function main() {
       document.getElementById('screen').replaceWith(Object.assign(document.createElement('canvas'), { id: 'screen' }));
     }
     options.kept = kept;
+    if (saved && saved === stateSaved) {
+      window.vmResult = { done: true, ...result, suspended: saved };
+      // (Not another start's URL: the next one, a reload too, resumes it.)
+      history.replaceState(null, '', bootHere(null));
+      setPower('suspended');
+      logEvent('power', 'info', 'the machine is suspended: Resume, or its next start, goes on from there');
+      status('suspended: this tab can be closed, the machine goes on from here at its next start', false, 2000);
+      powerOn.focus();
+      return;
+    }
+    if (saved) ranOn();
     if (result.reason === 'reset') {
       setPower('rebooting');
       restart().catch((e) => {
@@ -2347,6 +2431,11 @@ async function main() {
     powerOn.focus();
   };
   powerOn.onclick = () => {
+    if (powerState === 'suspended') {
+      markOwn(location.href);
+      leaveFor(null);
+      return;
+    }
     // (A machine an error stopped, or check mode's ended run: the page again.)
     if (powerState === 'failed' || powerState === 'ended') {
       leaveFor(null);
@@ -2445,19 +2534,70 @@ async function main() {
       toast('warn', name, why);
     }, 90_000);
   };
+  const pause = (on) => {
+    if (powerState !== (on ? 'on' : 'paused')) return;
+    pauses.set('user', on);
+    setPower(on ? 'paused' : 'on');
+    logEvent('power', 'info', on ? 'paused' : 'the machine goes on');
+    status(on ? 'paused: Resume goes on' : 'running', false, on ? 2000 : 0);
+    if (on) document.exitPointerLock?.();
+    else activeTerm().focus();
+  };
+  noSuspend = () => (check ? 'check mode\'s runs end at a power off' : !vm || vm.unsaved ? 'it\'s no machine this browser keeps' :
+    screen && screen.gpu !== '2d' ? 'a 3D renderer\'s state can\'t be saved' : window.vmNotSaved ? 'this tab\'s disk writes aren\'t kept' : null);
+  // Suspend: the machine paused until its worker let go of the disks (`halt`), so nothing runs after
+  // what the snapshot has; it goes on if that can't be taken.
+  const suspend = async () => {
+    if (powerState !== 'on' && powerState !== 'paused') return;
+    const was = powerState;
+    const why = noSuspend();
+    if (why) {
+      toast('warn', 'Suspend', `It can't be suspended: ${why}`);
+      return;
+    }
+    lookForSpace();
+    logEvent('power', 'info', 'Suspend: saving the machine');
+    setPower('suspending');
+    status('suspending: saving the machine', false, 2000);
+    pauses.set('suspend', true);
+    let m;
+    try {
+      m = await takeSnapshot({ suspended: true });
+    } catch (e) {
+      if (finishing) return;
+      setPower(was);
+      pauses.set('suspend', false);
+      status(`suspend: ${e.message}`, true);
+      logEvent('power', 'error', `Suspend: ${e.message}: the machine ${was === 'on' ? 'goes on' : 'is still paused'}`);
+      return;
+    }
+    logEvent('snapshot', 'info', `the machine's state is saved: ${mb(m.bytes)} MB in ${Math.round(m.ms)} ms`);
+    if (saved) dropSnapshot(saved).catch(() => {});
+    saved = stateSaved = m.id;
+    try {
+      sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+    } catch {}
+    workers[0]?.postMessage({ type: 'halt', reason: 'poweroff' });
+  };
+  stayed = () => {
+    if (!['on', 'paused'].includes(powerState) || noSuspend()) return;
+    toast('warn', 'To go on later: Suspend', 'It saves the machine as it is and powers it off. Its next start goes on from there.', [['Suspend', suspend]], 15_000);
+  };
   const halt = (reason) => {
-    if (workers.length === 0 || finishing) return;
+    if (workers.length === 0 || finishing || powerState === 'suspending') return;
     const what = reason === 'reset' ? 'Reset: a hard reset' : 'Force off: off at once';
     if (!confirm(`${what}? The guest doesn't shut down first: what it hasn't written to its disk is lost (the disks keep what was written).`)) return;
     logEvent('power', 'warn', `${what}, from the console`);
     setPower(reason === 'reset' ? 'rebooting' : 'stopping');
     workers[0].postMessage({ type: 'halt', reason });
   };
+  document.getElementById('power-pause').onclick = document.getElementById('paused-resume').onclick = () => pause(powerState !== 'paused');
+  document.getElementById('power-suspend').onclick = suspend;
   document.getElementById('power-off').onclick = () => askGuest('poweroff');
   document.getElementById('power-reboot').onclick = () => askGuest('reboot');
   document.getElementById('power-reset').onclick = () => halt('reset');
   document.getElementById('power-force').onclick = () => halt('poweroff');
-  window.vmPowerControls = { poweroff: () => askGuest('poweroff'), reboot: () => askGuest('reboot'), reset: () => halt('reset'), forceOff: () => halt('poweroff') };
+  window.vmPowerControls = { pause: () => pause(true), resume: () => pause(false), suspend, poweroff: () => askGuest('poweroff'), reboot: () => askGuest('reboot'), reset: () => halt('reset'), forceOff: () => halt('poweroff') };
   // The machine again from boot: the same image, options and devices, the disks with their writes;
   // a new memory (the old one goes once nothing holds it: a few tries, for a browser that frees it
   // late), the guest's clock and RTC from now, never a snapshot.
@@ -2492,6 +2632,10 @@ async function main() {
   };
   // (Named again once it's resumed while hidden: a page that fails to resume it boots next time.)
   if (autoResumed) sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
+  if (leftOff && !snapshot && !restored) {
+    toast('ok', 'Resume where you left off', `This machine's tab closed while it was hidden, ${new Date(leftOff.created).toLocaleString()}. ` +
+      'Resume goes on from there; what this start writes to the disk is dropped then.', [['Resume', () => leaveFor(resumeHere(leftOff.id))]], 60_000);
+  }
   // What runs, for the status line's chips and the tests.
   window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare, network: network?.mode ?? null,
     display: screen ? `${screen.width}x${screen.height}` : null, gpu: screen?.gpu ?? null };

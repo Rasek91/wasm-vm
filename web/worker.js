@@ -83,8 +83,8 @@ let net = null;
 let share = null;
 let display = null;
 let gpu = null; // the display, if it has a 3D renderer to poll (gpu=virgl)
-// Paused (for a snapshot, while the page is hidden, or while the browser's storage is full: 'pause'
-// and 'resume' say which): the next slice waits in `parked` until no reason is left.
+// Paused (for a snapshot, or for one of the page's reasons, pause.js: 'pause' and 'resume' say
+// which): the next slice waits in `parked` until no reason is left.
 const pauses = new Set();
 let parked = null;
 function unpause(reason) {
@@ -175,7 +175,8 @@ onmessage = ({ data }) => {
     case 'halt':
       halting = data.reason === 'reset' ? 'reset' : 'poweroff';
       machine?.vm.kick(thisCpu);
-      unpause('disk');
+      // (No slice runs any more, so no reason but a snapshot in the making keeps it waiting.)
+      for (const reason of [...pauses]) if (reason !== 'snapshot') unpause(reason);
       return;
     case 'console-input':
       if (!consoles?.[data.port]) return;

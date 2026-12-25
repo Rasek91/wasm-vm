@@ -48,10 +48,11 @@
 //                    written over.
 //   mac              the network card's MAC address, a created VM's own; none: vm.js's default
 //   settings         the settings last applied (settings.js), null: none
-//   created, lastRun (epoch ms; null: never)
+//   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
+//                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
 // }
 // Room for what's to come: a disk with another kind of `base` (a file, none for a blank disk), a
-// serial, read-only; a suspended state. Each needs a page that knows it: `placeOf` refuses bases it
+// serial, read-only. Each needs a page that knows it: `placeOf` refuses bases it
 // doesn't. (A VM generation ID isn't kept: every boot and every resume gets a new one, worker.js.)
 //
 // Locks (Web Locks): 'wasm-vm vms' while a record is read, changed and written; 'wasm-vm vm <id>'
@@ -303,8 +304,7 @@ export async function heldLocks() {
 // What VM `vm` is doing, from the locks held (heldLocks) and its snapshots (vmSnapshots):
 //   running     in a tab
 //   open        in a tab, powered off or stopped there
-//   suspended   in no tab, and its tab was hidden when it closed: the automatic snapshot of then
-//               (main.js saveForDiscard; dropped once the machine goes on) is its state
+//   suspended   in no tab, and its state is in a snapshot (main.js suspend), which the next start resumes
 //   off
 export function vmState(vm, held, snapshots) {
   if (held.has(runningLock(vm.id))) return 'running';
@@ -312,8 +312,16 @@ export function vmState(vm, held, snapshots) {
   return suspendedAs(vm, snapshots) ? 'suspended' : 'off';
 }
 
-// The snapshot that is a suspended VM's state (above), if there is one: nothing of the VM is newer.
-export const suspendedAs = (vm, snapshots) => (snapshots[0]?.auto && snapshots[0].created >= (vm.lastRun ?? 0) ? snapshots[0] : null);
+// The snapshot that is the state VM `vm` stopped in, if there is one: its newest, and it hasn't run since
+// (`lastRun`). Its meta.json says what it is: `suspended`, the visitor suspended the machine, or `auto`,
+// taken while its tab was hidden (main.js saveForDiscard), which then closed or crashed. Either goes
+// once the machine ran on from it. (Imported ones and check mode's are of other runs.)
+const stateOf = (vm, snapshots) => {
+  const m = snapshots.find((s) => !s.imported && !s.check);
+  return m && m.created >= (vm.lastRun ?? 0) ? m : null;
+};
+export const suspendedAs = (vm, snapshots) => (stateOf(vm, snapshots)?.suspended ? stateOf(vm, snapshots) : null);
+export const leftOffAs = (vm, snapshots) => (stateOf(vm, snapshots)?.auto ? stateOf(vm, snapshots) : null);
 
 // The overlays of VM `vm` that no VM of `records` has too. (Two images' default VMs may share a
 // disk: its overlay is by content.)

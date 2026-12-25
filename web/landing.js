@@ -206,7 +206,7 @@ async function showSnapshots(image, pick = selectedSnapshot) {
     };
     const text = document.createElement('span');
     const b = document.createElement('b');
-    b.textContent = `${new Date(m.created).toLocaleString()}${m.auto ? ' · automatic' : ''}${m.imported ? ' · imported' : ''}${m.check ? ' · check mode' : ''}`;
+    b.textContent = `${new Date(m.created).toLocaleString()}${m.auto ? ' · automatic' : m.suspended ? ' · suspended' : ''}${m.imported ? ' · imported' : ''}${m.check ? ' · check mode' : ''}`;
     const small = document.createElement('small');
     const dev = m.devices ?? {};
     small.textContent = `${m.id} · ${(m.bytes / 1e6).toFixed(1)} MB · engine${m.mem}, ${m.smp} vCPU${m.smp === 1 ? '' : 's'}, ${m.ram} MiB` +
@@ -660,11 +660,11 @@ function showNew(open) {
 const list = vmList(byId('vm-list'), {
   imageName: (url) => (imageKey(url) === '' || IMAGES.some((i) => i.value === url) ? imageName(imageKey(url)) : shown(url)),
   stale: (vm) => stale.has(vm.id),
-  start: async (vm, suspended) => {
+  start: async (vm, snapshot) => {
     if (starting) return;
-    await show({ ...settingsFor(vm), resume: suspended?.id ?? '' });
+    await show({ ...settingsFor(vm), resume: snapshot?.id ?? '' });
     // (Its snapshot is of an image from before an update: its disk is as it was then.)
-    if (suspended && read().resume !== suspended.id) {
+    if (snapshot && read().resume !== snapshot.id) {
       setRadio('boot', '');
       await update();
     }

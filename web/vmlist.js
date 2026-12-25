@@ -1,7 +1,8 @@
 // The start page's list of the VMs in this browser (landing.js, vms.js): a card each, with its name,
 // what it's doing (from the locks its tab holds and its snapshots: vms.js vmState), its image and
 // whose that is, how much of the browser's storage it takes and when it last ran; Start (Resume, if
-// it's suspended), Settings, Clone (clone.js), Rename and Delete, which says what goes, and which a VM
+// it's suspended), "Resume where you left off" if its tab closed while it was hidden (from the automatic
+// snapshot of then), Settings, Clone (clone.js), Rename and Delete, which says what goes, and which a VM
 // that is open in a tab refuses, as it does a clone of its disk as it is. The list follows what other tabs do.
 //
 // Names and URLs can come from a link: they're only ever text (textContent).
@@ -9,12 +10,12 @@ import { cloneVm, cloneable } from './clone.js';
 import { errorCode } from './opfs.js';
 import { settingsOfVm, sharesSettings } from './settings.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
-import { freeName, heldLocks, listVms, nameText, removeVm, suspendedAs, updateVm, usageOf, vmState } from './vms.js';
+import { freeName, heldLocks, leftOffAs, listVms, nameText, removeVm, updateVm, usageOf, vmState } from './vms.js';
 
 const POLL_MS = 2000;
 const STATES = {
   running: ['ok', 'Running in another tab'],
-  open: ['ok', 'Open in another tab, powered off'],
+  open: ['ok', 'Open in another tab, not running'],
   suspended: ['warn', 'Suspended'],
   off: ['', 'Off'],
 };
@@ -108,7 +109,7 @@ export function ask({ title, lines = [], name = null, more = [], ok = null, dang
 }
 
 // The list in `box` (a <ul>). `imageName(url)`: a site's image in words; `stale(vm)`: whether the image
-// at the VM's URL has another disk now; `start(vm, snapshot)`, `settings(vm)`: its buttons;
+// at the VM's URL has another disk now; `start(vm, snapshot)` (null: as the VM starts by itself), `settings(vm)`: its buttons;
 // `changed(vms)`: runs when the list is new; `removed(vm, vms)`: after a VM is deleted.
 // Returns { refresh() (reads the VMs again, returns them), state(id) }.
 export function vmList(box, { imageName, stale, start, settings, changed, removed }) {
@@ -133,7 +134,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       // (A page from before there were VMs didn't keep it.)
       vm.lastRun ? `last run ${agoText(vm.lastRun)}` : vm.default ? null : 'not run yet',
     ].filter((x) => x);
-    return { vm, state, name: vmName(vm), facts: facts.join(' · '), stale: stale(vm), suspended: state === 'suspended' ? suspendedAs(vm, snapshots) : null,
+    return { vm, state, name: vmName(vm), facts: facts.join(' · '), stale: stale(vm), leftOff: state === 'off' ? leftOffAs(vm, snapshots) : null,
       image: oci ? `OCI image ${shown(oci)}` : imageName(url),
       from: oci ? `from ${shown(ociRepository(oci) || 'this site\'s registry')}${from ? `, started by an image from ${shown(from)}` : ''}` : from ? `from ${shown(from)}, not this site` : '' };
   };
@@ -153,9 +154,10 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       b.title = cls === 'danger' ? text : '';
       return b;
     };
-    const go = button('Start', 'primary', 'play', () => start(now().vm, now().suspended));
+    const go = button('Start', 'primary', 'play', () => start(now().vm, null));
+    const back = button('Resume where you left off', '', 'play', () => start(now().vm, now().leftOff));
     const clone = button('Clone', '', '', () => cloneOf(id));
-    const buttons = [go, button('Settings', '', '', () => settings(now().vm)), clone, button('Rename', '', '', () => rename(now().vm)),
+    const buttons = [go, back, button('Settings', '', '', () => settings(now().vm)), clone, button('Rename', '', '', () => rename(now().vm)),
       button('Delete', 'danger', 'trash', () => remove(id))];
     const li = el('li', { className: 'card vm' }, el('div', { className: 'vm-top' }, name, state), image, from, facts, why, el('div', { className: 'row vm-actions' }, ...buttons));
     li.dataset.vm = id;
@@ -166,13 +168,17 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       const [cls, text] = STATES[v.state];
       state.className = `pill ${cls}`;
       state.replaceChildren(el('span', { className: 'dot' }), text);
-      state.title = v.state === 'suspended' ? 'Its tab closed while it was hidden: Resume goes on from there' : '';
+      state.title = v.state === 'suspended' ? 'Its state is saved: Resume goes on from there' : '';
       image.textContent = v.image;
       from.textContent = v.from;
       from.hidden = !v.from;
       facts.textContent = v.facts;
       why.hidden = !v.stale;
-      go.textContent = v.suspended ? 'Resume' : 'Start';
+      go.textContent = v.state === 'suspended' ? 'Resume' : 'Start';
+      go.title = v.leftOff ? 'Boots it, with its disk as it is' : '';
+      back.hidden = !v.leftOff;
+      back.disabled = v.stale;
+      back.title = v.leftOff ? `Its tab closed while it was hidden: goes on from ${new Date(v.leftOff.created).toLocaleString()}` : '';
       go.disabled = v.stale || v.state === 'running' || v.state === 'open';
       clone.disabled = v.stale; // (its clone couldn't start either)
       for (const b of buttons) b.setAttribute('aria-label', `${b.textContent} ${v.name}`);
@@ -228,7 +234,7 @@ export function vmList(box, { imageName, stale, start, settings, changed, remove
       return;
     }
     const pick = el('select', { id: 'ask-from' }, ...(open ? [] : [new Option('As it is now', '')]),
-      ...from.map((m) => new Option(`From the snapshot of ${new Date(m.created).toLocaleString()}${m.auto ? ' (automatic)' : ''}`, m.id)));
+      ...from.map((m) => new Option(`From the snapshot of ${new Date(m.created).toLocaleString()}${m.auto ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
     const all = el('input', { type: 'checkbox', id: 'ask-snapshots' });
     const allBox = el('label', { className: 'ask-check' }, all, el('span', { textContent: `Copy its ${count(snapshots.length, 'snapshot')} too (${sizeText(snapshotBytes)})` }));
     pick.onchange = () => (allBox.hidden = snapshots.length === 0 || pick.value !== '');
