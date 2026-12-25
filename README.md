@@ -86,9 +86,9 @@ build/site.sh && zig build e2e   # the demo in headless Chrome, with a network (
 `zig build e2e` starts `wasm-vm serve` with the page and zig-out/site/image and `wasm-vm wisp` with
 a fresh token and the default egress policy, launches headless Chrome on a fresh profile and drives
 it over the DevTools protocol (test/e2e, on the WebSocket client in src/websocket/client.zig)
-through these scenarios (`-- --only <list>` runs some of them; each also runs alone, on a page of
-its own; about 2 minutes for all of them here; every page but `prebuilt`'s has `?fresh=1`, so it
-boots):
+through these scenarios (`-- --only <list>` runs some of them, `--part 1/2` and `--part 2/2` half of
+them each; each also runs alone, on a page of its own; about 12 minutes for all of them on
+GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
 - `prebuilt` (first, on the fresh profile): the page with no options resumes the image's prebuilt
   boot snapshot (skipped where the image has none), the guest's clock is the host's, the kernel saw
   the VM generation ID's interrupt once, and a second visit (after `#reset`) reads other bytes from
