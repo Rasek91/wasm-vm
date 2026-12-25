@@ -5,7 +5,8 @@
 // version 1) read back with every way it can be wrong (magic, version, truncated, too long, damaged
 // manifest, damaged part, missing part, records moved). And
 // which engine builds read a snapshot, and one put back on a file system in memory: the machine and
-// the disks, or (from a build that saves the machine another way) the disks only, an import's too.
+// the disks, or (from a build that saves the machine another way) the disks only, an import's too. And
+// what a snapshot says of itself, whose picture and text come from anywhere (web/snapinfo.js).
 // Part of `zig build test`:
 //   node test/node/snapshot.mjs
 import assert from 'node:assert/strict';
@@ -16,6 +17,7 @@ import { ChunksCheck, ExportWriter, MAGIC, RECORD_BYTES, Sha256, TABLE_ENTRY, bl
   inflate, piecesBytes, readChunks, readExport } from '../../web/pack.js';
 import { SyncFiles, opfsDirectory } from '../../web/opfs.js';
 import { chunksInto, encodeOverlay, importSnapshot, listSnapshots, readsMachine, restoreDisks, resumeSnapshot } from '../../web/snapshot.js';
+import { cleaned, linesOf, nextName, pictureOf, textOf, titleOf } from '../../web/snapinfo.js';
 
 const concat = (pieces) => {
   const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
@@ -539,6 +541,58 @@ function encodeExportV1(meta, parts) {
   await restoreDisks({ disks: [disk], place, meta: again });
   assert.deepEqual([overlay.has(1), chunk(6)], [false, 0x77]);
   await assert.rejects(importSnapshot(new Blob([concat(pieces)]), { ...image, imageId: 'ba' }), /of another image/);
+}
+
+// What a snapshot says of itself (web/snapinfo.js), which a file can make anything of: a picture is a small
+// WebP or PNG or none, the text has no characters that aren't seen, the rest of the meta.json stays.
+{
+  const url = (type, bytes) => `data:image/${type};base64,${Buffer.from(bytes).toString('base64')}`;
+  const png = (width, height, pad = 0) => {
+    const b = Buffer.alloc(40 + pad);
+    b.write('\x89PNG\r\n\x1a\n', 0, 'latin1');
+    b.writeUInt32BE(13, 8);
+    b.write('IHDR', 12);
+    b.writeUInt32BE(width, 16);
+    b.writeUInt32BE(height, 20);
+    return b;
+  };
+  const webp = (kind, fill) => {
+    const b = Buffer.alloc(40);
+    b.write('RIFF', 0);
+    b.write('WEBP', 8);
+    b.write(kind, 12);
+    fill(b);
+    return b;
+  };
+  const lossy = (width, height) => webp('VP8 ', (b) => (b.set([0x9d, 1, 0x2a], 23), b.writeUInt16LE(width, 26), b.writeUInt16LE(height, 28)));
+  const lossless = (width, height) => webp('VP8L', (b) => ((b[20] = 0x2f), b.writeUInt32LE((((height - 1) << 14) | (width - 1)) >>> 0, 21)));
+  const extended = (width, height) => webp('VP8X', (b) => (b.writeUIntLE(width - 1, 24, 3), b.writeUIntLE(height - 1, 27, 3)));
+  for (const [type, make] of [['png', png], ['webp', lossy], ['webp', lossless], ['webp', extended]]) {
+    const ok = url(type, make(320, 200));
+    assert.equal(pictureOf({ picture: ok }), ok);
+    for (const [w, h] of [[320, 16000], [16000, 200]]) assert.equal(pictureOf({ picture: url(type, make(w, h)) }), null, `${type} of ${w}x${h}`);
+    // Not what it says it is, or cut off.
+    assert.equal(pictureOf({ picture: url(type === 'png' ? 'webp' : 'png', make(320, 200)) }), null);
+    assert.equal(pictureOf({ picture: url(type, make(320, 200).subarray(0, 26)) }), null);
+  }
+  assert.equal(pictureOf({ picture: url('png', png(0, 200)) }), null);
+  assert.equal(pictureOf({ picture: url('png', png(320, 200, 70_000)) }), null);
+  for (const picture of [undefined, null, 7, {}, '', 'https://other.test/x.png', url('svg+xml', '<svg/>'), url('jpeg', png(1, 1)), `${url('png', png(1, 1))}"`, 'data:image/png;base64,A']) {
+    assert.equal(pictureOf({ picture }), null);
+  }
+  const text = `${'x'.repeat(300)}\n  a\tb\u202e\x1b[31m  \n${'line\n'.repeat(30)}`;
+  assert.equal(textOf({ text: '  a\tb\u202e\x1b[31m  ' }), '  a b[31m');
+  assert.ok(textOf({ text }).split('\n').length === 24 && textOf({ text: 'x'.repeat(300) }).length === 100);
+  assert.deepEqual(cleaned({ id: 'a', later: 1, name: ['x'], note: 5, picture: 'x', text: {} }), { id: 'a', later: 1 });
+  assert.deepEqual(cleaned({ id: 'a', name: ' b ', note: 'c\n', text: 'd' }), { id: 'a', name: 'b', note: 'c', text: 'd' });
+  // Without a name a snapshot says what it is.
+  assert.deepEqual([{ suspended: true }, { auto: true }, { imported: {} }, { name: '\u200b', auto: true }].map(titleOf), ['Suspended', 'Automatic snapshot', 'Imported snapshot', 'Automatic snapshot']);
+  assert.equal(nextName([{ name: 'Snapshot 2' }, { name: 'Snapshot 10' }, { name: 'Snapshot 11 b' }, { name: 4 }, {}]), 'Snapshot 11');
+  // The terminal's last lines, without the empty ones under them.
+  const term = (lines, rows) => ({ rows, buffer: { active: { baseY: Math.max(0, lines.length - rows), getLine: (y) => ({ translateToString: () => lines[y] ?? '' }) } } });
+  assert.equal(linesOf(term(['a', '', 'b', '', ''], 4)), 'a\n\nb');
+  assert.equal(linesOf(term(Array.from({ length: 50 }, (_, i) => `${i}`), 20)).split('\n').length, 24);
+  assert.equal(linesOf(term(['', ''], 4)), '');
 }
 
 console.log('snapshot.mjs: all passed');

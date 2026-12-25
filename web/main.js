@@ -298,7 +298,9 @@ import { guestDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
 import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetPlace,
-  sha256 } from './snapshot.js';
+  labelSnapshot, saveDisks, sha256 } from './snapshot.js';
+import { cleaned, linesOf, nextName, pictureFrom, titleOf } from './snapinfo.js';
+import { showSnapshotList } from './snaplist.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { chunkCacheBytes, defaultRam, deviceGb } from './device.js';
 import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
@@ -383,7 +385,7 @@ let autoResumed = (() => {
   }
 })();
 if (autoResumed) resume = autoResumed;
-const restore = params.get('restore');
+let restore = params.get('restore');
 if (restore) resume = null;
 const buildName = () => `engine${mem}${jit ? '' : ' (no JIT)'}${check ? ' (check)' : ''}${nCpus > 1 ? ` smp=${nCpus}` : ''}`;
 let build = buildName();
@@ -503,6 +505,8 @@ let runs = null;
 const poweredOn = (state) => ['starting', 'on', 'paused', 'suspending', 'stopping', 'rebooting'].includes(state);
 // Why the machine can't be suspended, null if it can (set by main).
 let noSuspend = () => 'the machine is still starting';
+// The buttons that ask the guest, with their titles (console.html).
+const asking = ['power-off', 'power-reboot'].map((id) => [document.getElementById(id), document.getElementById(id).title]);
 function setPower(state) {
   if (state === powerState) return;
   powerState = state;
@@ -525,8 +529,10 @@ function setPower(state) {
   suspend.disabled = !up || why !== null;
   suspend.title = `Suspend: saves the machine as it is and powers it off; its next start goes on from there${why ? `. Not here: ${why}` : ''}`;
   for (const id of ['power-pause', 'power-suspend', 'power-off', 'power-reboot', 'power-reset', 'power-force']) document.getElementById(id).hidden = !running;
-  document.getElementById('power-off').disabled = state !== 'on';
-  document.getElementById('power-reboot').disabled = state !== 'on';
+  for (const [button, title] of asking) {
+    button.disabled = state !== 'on';
+    button.title = `${title}${state === 'paused' ? '. Not while the machine is paused: Resume first' : ''}`;
+  }
   document.getElementById('power-reset').disabled = state === 'starting' && workers.length === 0;
   document.getElementById('power-force').disabled = state === 'starting' && workers.length === 0;
   window.vmPower = { state, at: Date.now() };
@@ -547,12 +553,12 @@ document.getElementById('power-actions').addEventListener('click', () => openPow
 dismissable(powerBox, [], () => openPower(false));
 
 // The event log (ui.js, from log.js's entries) beside the views, and the panels that close with a
-// click elsewhere.
+// click elsewhere (not on a notice, whose button may open one).
 eventLog({ panel: document.getElementById('log-panel'), list: document.getElementById('log-list'), empty: document.getElementById('log-empty'),
   button: document.getElementById('log-button'), copy: document.getElementById('log-copy'), save: document.getElementById('log-save'),
   close: document.getElementById('log-close'), onToggle: () => requestAnimationFrame(fitTerminal) });
 for (const [panel, button] of [['snapshots', 'snaps'], ['storage', 'storage-button'], ['files', 'files-button']]) {
-  dismissable(document.getElementById(panel), [document.getElementById(button)]);
+  dismissable(document.getElementById(panel), [document.getElementById(button), document.getElementById('toasts')]);
 }
 
 // The start page (index.html), from the brand or the Settings panel's link: it opens with this
@@ -1000,7 +1006,7 @@ async function prebuiltSnapshot(image, imageHex, place, imageRam, changedDisks) 
   if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
   if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
   if (changedDisks) return notTaken('this VM has a bigger disk than the image\'s, or one more');
-  if ((await listSnapshots(imageHex, place.snapshots)).length > 0) return notTaken('this browser has snapshots of the image');
+  if ((await listSnapshots(imageHex, place.snapshots)).some((m) => !m.disksOnly)) return notTaken('this browser has snapshots of the image');
   try {
     if (await hasWrites(place.disks)) return notTaken('this browser has disk writes of the image');
   } catch (e) {
@@ -1352,8 +1358,8 @@ async function main() {
   };
   const importAndResume = (blob, name) =>
     importFile(blob, name).then((m) => {
-      logEvent('snapshot', 'info', `imported snapshot ${m.id} from ${name}: resuming it`);
-      leaveFor(resumeHere(m.id));
+      logEvent('snapshot', 'info', `imported snapshot ${m.id} from ${name}: ${m.disksOnly ? 'booting with its disk' : 'resuming it'}`);
+      leaveFor(m.disksOnly ? bootHere(m.id) : resumeHere(m.id));
     }, (e) => {
       status(`import: ${e.message}`, true);
       logEvent('snapshot', 'error', `import ${name}: ${e.message}`);
@@ -1386,11 +1392,12 @@ async function main() {
     const response = await fetchRetry(url, { what: `?import=${url}`, read: (r) => r, patience: BOOT_PATIENCE_MS });
     const m = await importFile(response, url);
     window.vmImported = m;
-    resume = m.id;
+    if (m.disksOnly) restore = m.id;
+    else resume = m.id;
     // The page's own URL (`params` has the image's defaults by now).
     const search = new URLSearchParams(location.search);
     search.delete('import');
-    search.set('resume', m.id);
+    search.set(m.disksOnly ? 'restore' : 'resume', m.id);
     history.replaceState(null, '', `${location.pathname}?${search}${location.hash}`);
   }
   // The state the VM stopped in (vms.js): a suspended machine goes on from it by itself, unless the URL
@@ -1447,11 +1454,15 @@ async function main() {
     keepAnswer(location.href);
     // Check mode resumes the snapshots taken in check mode, and only those.
     const all = await listSnapshots(imageHex, place.snapshots);
-    snapshot = resume === '1' ? all.find((m) => !!m.check === check) : all.find((m) => m.id === resume);
+    snapshot = resume === '1' ? all.find((m) => !!m.check === check && !m.disksOnly) : all.find((m) => m.id === resume);
     if (!snapshot) throw new Error(resume === '1' ? `no snapshot of this machine${check ? ' taken in check mode' : ''} to resume` : `no snapshot ${resume} of this machine`);
     if (!!snapshot.check !== check) {
       throw new Error(check ? `snapshot ${snapshot.id} wasn't taken in check mode: it resumes without ?check=1` :
         `snapshot ${snapshot.id} was taken in check mode: it resumes with ?check=1`);
+    }
+    if (snapshot.disksOnly) {
+      offerDisks(snapshot);
+      throw new Error(`snapshot ${snapshot.id} was taken while the machine was off: it has only its disk`);
     }
     // (One the page resumes by itself goes on as it was, whatever the settings are by now: they're for the next boot.)
     const byItself = autoResumed !== null || (suspended?.id === snapshot.id && !params.has('resume'));
@@ -1654,7 +1665,7 @@ async function main() {
   const [module, engineHash] = await Promise.all([WebAssembly.compile(engineBytes), sha256(engineBytes).then(hex)]);
   const engine = { hash: engineHash, state: engineState(module) };
   // (Check mode's: by the same build only, so that a replay is of the recorded run.)
-  const resumes = (m) => m.engine === engineHash || (!m.check && readsMachine(engine, m));
+  const resumes = (m) => !m.disksOnly && (m.engine === engineHash || (!m.check && readsMachine(engine, m)));
   const hasDisks = (m) => !m.check && m.disks.length > 0 && (!vm || fitsDisks(vm, m));
   if (snapshot && !resumes(snapshot)) {
     if (hasDisks(snapshot)) offerDisks(snapshot);
@@ -1743,24 +1754,54 @@ async function main() {
   });
 
   // Snapshots: every worker pauses between slices, vCPU 0's saves the machine, all go on.
-  const snapshots = { busy: false, paused: null, done: null };
+  // `stopped`: the machine stopped before that.
+  const snapshots = { busy: false, paused: null, done: null, stopped: () => {} };
   let clockMs = 0; // resuming: how long ago the snapshot was taken (the guest's clock catches up, unless ?catchup=0)
+  // What a snapshot taken now says of itself (snapinfo.js): the next default name unless it has one, and what
+  // the display shows, or the terminal's last lines. (A picture is no reason for a snapshot to fail or wait.)
+  const aboutNow = async ({ name = '', note = '', auto, suspended }) => {
+    const all = await listSnapshots(imageHex, place.snapshots);
+    const about = { name: name || (auto || suspended ? '' : nextName(all)), note };
+    if (!display) return cleaned({ ...about, text: workers.length > 0 ? linesOf(activeTerm()) : '' });
+    const picture = Promise.resolve(display.capture()).then((image) => image && pictureFrom(image));
+    const shown = await Promise.race([picture, wait(1000)]).catch((e) => console.info(`snapshot: no picture (${e.message})`));
+    return cleaned({ ...about, ...(shown ? { picture: shown } : { text: linesOf(activeTerm()) }) });
+  };
+  // The machine is off (in this page), and its disks' overlays are in OPFS: a snapshot of them alone.
+  const canSaveDisks = () => powerState === 'off' && workers.length === 0 && image?.disks.length > 0 && overlay && !check && !window.vmNotSaved;
+  // A snapshot of the machine, or of its disks if it's off. `extra`: name, note, and what else its meta.json has.
   const takeSnapshot = async (extra = {}) => {
+    if (canSaveDisks() && !snapshots.busy) {
+      snapshots.busy = true;
+      const t0 = performance.now();
+      try {
+        const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? ownFile?.name, search: location.search, ...(await aboutNow(extra)), devices: { disks: image.disks.length } };
+        return { ...(await saveDisks({ disks: image.disks, place, meta })), ms: performance.now() - t0, pausedMs: 0 };
+      } finally {
+        snapshots.busy = false;
+      }
+    }
     if (finishing || workers.length === 0) throw new Error('the machine isn\'t running');
     if (readies < nCpus) throw new Error('the machine is still starting');
     if (snapshots.busy) throw new Error('a snapshot is being taken');
     if (full.open) throw new Error('the browser\'s storage is full');
     snapshots.busy = true;
-    const t0 = performance.now();
+    let t0 = performance.now();
+    const stopped = new Promise((_, reject) => (snapshots.stopped = () => reject(new Error('the machine stopped meanwhile'))));
+    stopped.catch(() => {});
     try {
-      await new Promise((resolve) => {
+      // (Before the vCPUs pause: they don't wait for it.)
+      const { name, note, ...marks } = extra;
+      const about = await Promise.race([stopped, aboutNow(extra)]);
+      t0 = performance.now();
+      await Promise.race([stopped, new Promise((resolve) => {
         const paused = new Set();
         snapshots.paused = (cpu) => {
           paused.add(cpu);
           if (paused.size === nCpus) resolve();
         };
         for (const w of workers) w.postMessage({ type: 'pause' });
-      });
+      })]);
       const pauseMs = performance.now() - t0;
       // The vCPUs go on once the state is saved (its data copied aside), before it's all written.
       let pausedMs = null;
@@ -1772,13 +1813,13 @@ async function main() {
       // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
       // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, search: location.search,
-        engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...extra,
+        engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...marks, ...about,
         devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
       try {
-        const done = await new Promise((resolve, reject) => {
+        const done = await Promise.race([stopped, new Promise((resolve, reject) => {
           snapshots.done = { resolve, reject, saved: release };
           workers[0].postMessage({ type: 'snapshot', meta });
-        });
+        })]);
         return { ...done, pauseMs, pausedMs, ms: performance.now() - t0 };
       } finally {
         release();
@@ -1849,64 +1890,49 @@ async function main() {
     take: takeSnapshot,
     list: () => listSnapshots(imageHex, place.snapshots),
     remove: dropSnapshot,
+    label: (id, about) => labelSnapshot(id, about, place.snapshots),
     resumeUrl,
     exportBlob,
     download,
     import: (blob, name) => window.vmImport(blob, name),
   };
   const panel = document.getElementById('snapshots');
-  const showSnapshots = async () => {
+  // `edit`: the snapshot whose name to ask for.
+  const showSnapshots = async (edit = null) => {
     const list = await listSnapshots(imageHex, place.snapshots);
     panel.classList.remove('offer');
-    panel.replaceChildren();
-    if (list.length === 0) panel.textContent = 'no snapshots of this machine';
-    const table = document.createElement('table');
-    for (const m of list) {
-      const row = table.insertRow();
-      row.insertCell().textContent = new Date(m.created).toLocaleString();
-      row.insertCell().textContent = `${mb(m.bytes)} MB${m.rawBytes ? ` (${mb(m.rawBytes)} raw)` : ''}${m.imported ? ' imported' : ''}${m.auto ? ' automatic' : m.suspended ? ' suspended' : ''}`;
-      row.insertCell().textContent = `smp=${m.smp} ram=${m.ram} engine${m.mem}${m.check ? ' check' : ''}`;
-      const go = document.createElement('button');
-      go.textContent = 'Resume';
-      go.onclick = () => leaveFor(resumeUrl(m.id, m.check));
-      // (The other engine's snapshots: the page that resumes one finds out.)
-      if (String(m.mem) === String(mem) && !resumes(m)) {
-        go.disabled = true;
-        go.title = 'It is of another engine build that saves the machine another way (the page was updated since)';
-      }
-      const disk = document.createElement('button');
-      disk.textContent = 'Restore disk';
-      disk.title = 'Put only the disk back to this snapshot, and boot';
-      disk.onclick = () => leaveFor(bootHere(m.id));
-      const out = document.createElement('button');
-      out.textContent = 'Export';
-      out.title = 'Save it as one file, to import into another browser';
-      out.onclick = async () => {
-        const handle = await pickExport(m.id);
-        if (handle === undefined) {
-          status(`exporting snapshot ${m.id}: cancelled`);
-          return;
-        }
-        status(`exporting snapshot ${m.id}`);
-        try {
-          const d = await download(m.id, handle);
-          status(`exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB in ${Math.round(d.ms)} ms`);
-          logEvent('snapshot', 'info', `exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB`);
-        } catch (e) {
-          status(`exporting snapshot ${m.id}: ${e.message}`, true);
-          logEvent('snapshot', 'error', `exporting snapshot ${m.id}: ${e.message}`);
-        }
-      };
-      const del = document.createElement('button');
-      del.textContent = 'Delete';
-      del.onclick = async () => {
-        await dropSnapshot(m.id).then(() => logEvent('snapshot', 'info', `deleted snapshot ${m.id}`),
-          (e) => status(`deleting snapshot ${m.id}: ${e.message}`, true));
-        showSnapshots();
-      };
-      row.insertCell().append(go, ' ', ...(hasDisks(m) ? [disk, ' '] : []), out, ' ', del);
+    if (list.length === 0) {
+      panel.textContent = 'no snapshots of this machine';
+      return;
     }
-    panel.append(table);
+    // (The other engine's snapshots: the page that resumes one finds out.)
+    const stuck = (m) => String(m.mem) === String(mem) && !resumes(m);
+    const buttons = (m) => [
+      ...(m.disksOnly ? [] : [{ text: 'Resume', disabled: stuck(m), run: () => leaveFor(resumeUrl(m.id, m.check)),
+        title: stuck(m) ? 'It is of another engine build that saves the machine another way (the page was updated since)' : '' }]),
+      ...(hasDisks(m) ? [{ text: 'Restore disk only', title: 'Put only the disk back to this snapshot, and boot', run: () => leaveFor(bootHere(m.id)) }] : []),
+      { text: 'Export', title: 'Save it as one file, to import into another browser', run: () => exportOne(m) },
+    ];
+    showSnapshotList(panel, list, { buttons, edit, label: (m, about) => labelSnapshot(m.id, about, place.snapshots), changed: () => showSnapshots(), remove: async (m) => {
+      await dropSnapshot(m.id);
+      logEvent('snapshot', 'info', `deleted snapshot ${m.id}`);
+    } });
+  };
+  const exportOne = async (m) => {
+    const handle = await pickExport(m.id);
+    if (handle === undefined) {
+      status(`exporting snapshot ${m.id}: cancelled`);
+      return;
+    }
+    status(`exporting snapshot ${m.id}`);
+    try {
+      const d = await download(m.id, handle);
+      status(`exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB in ${Math.round(d.ms)} ms`);
+      logEvent('snapshot', 'info', `exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB`);
+    } catch (e) {
+      status(`exporting snapshot ${m.id}: ${e.message}`, true);
+      logEvent('snapshot', 'error', `exporting snapshot ${m.id}: ${e.message}`);
+    }
   };
   // "Save log": the input log (with the output so far) as a file, for "Replay log".
   if (check) {
@@ -1935,9 +1961,14 @@ async function main() {
     status('taking a snapshot');
     try {
       const m = await takeSnapshot();
-      status(`snapshot ${m.id}: ${mb(m.bytes)} MB (${mb(m.rawBytes)} MB uncompressed) in ${Math.round(m.ms)} ms`);
-      logEvent('snapshot', 'info', `snapshot ${m.id} taken: ${mb(m.bytes)} MB in ${Math.round(m.ms)} ms (the machine paused ${Math.round(m.pausedMs)} ms)`);
-      toast('ok', 'Snapshot taken', `${m.id}, ${mb(m.bytes)} MB: Snapshots lists it, to resume or export`);
+      status(m.disksOnly ? `snapshot ${m.id} of the disk, the machine is off` :
+        `snapshot ${m.id}: ${mb(m.bytes)} MB (${mb(m.rawBytes)} MB uncompressed) in ${Math.round(m.ms)} ms`);
+      logEvent('snapshot', 'info', m.disksOnly ? `snapshot ${m.id} taken: the disk only, the machine is off` :
+        `snapshot ${m.id} taken: ${mb(m.bytes)} MB in ${Math.round(m.ms)} ms (the machine paused ${Math.round(m.pausedMs)} ms)`);
+      toast('ok', 'Snapshot taken', `${titleOf(m)}, ${m.disksOnly ? 'the disk only: the machine is off' : `${mb(m.bytes)} MB`}. Snapshots lists it`, [['Name and note', () => {
+        panel.hidden = false;
+        showSnapshots(m.id);
+      }]], 10_000);
       if (!panel.hidden) showSnapshots();
     } catch (e) {
       status(`snapshot: ${e.message}`, true);
@@ -2091,6 +2122,7 @@ async function main() {
   let finishing = false;
   const settle = (result, then = finish, deadline = performance.now() + 1000) => {
     finishing = true;
+    snapshots.stopped();
     full.close();
     pauses.stopped();
     clearTimeout(ranTimer);
@@ -2334,6 +2366,7 @@ async function main() {
         // A replay that went wrong: how far its output was the same.
         const same = replayOutput?.recorded != null && /^replay:/.test(data.message) ?
           ` (the output was the same as the recording's up to there: ${replayOutput.checked.toLocaleString()} of ${replayOutput.recorded.length.toLocaleString()} characters)` : '';
+        snapshots.stopped();
         full.close();
         clearTimeout(ranTimer);
         ranTimer = null;
@@ -2351,6 +2384,7 @@ async function main() {
     const boot = boots;
     worker.onmessage = (e) => boot === boots && onmessage(e);
     worker.onerror = (e) => {
+      snapshots.stopped();
       status(`worker ${cpu}: ${e.message}`, true);
       logEvent('boot', 'error', `worker ${cpu}: ${e.message}`);
       finish({ error: e.message });
@@ -2427,6 +2461,7 @@ async function main() {
       // (Not another start's URL: the next one, a reload too, resumes it.)
       history.replaceState(null, '', bootHere(null));
       setPower('suspended');
+      document.getElementById('snap').disabled = true;
       logEvent('power', 'info', 'the machine is suspended: Resume, or its next start, goes on from there');
       status('suspended: this tab can be closed, the machine goes on from here at its next start', false, 2000);
       powerOn.focus();

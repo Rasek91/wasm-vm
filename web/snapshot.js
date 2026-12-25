@@ -30,7 +30,10 @@
 // file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
 // pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for
 // it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
-// workers, imported: { name, at } (an import) }.
+// workers, imported: { name, at } (an import), name, note, picture, text (snapinfo.js: what they are, for a
+// person; none in older ones), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
+// machine file, and mem, smp, ram and bytes are only there for a page that doesn't know of these: it finds
+// that it can't resume it, and offers its disks) }.
 //
 // Compressing and decompressing the data is spread over a pool of workers (Pool, pack-worker.js)
 // that read and write the shared memory themselves. Taking a snapshot, they first copy the data
@@ -42,7 +45,9 @@
 //
 // The engine checks the rest (vm/snapshot.zig Header): the image id, its own format and layout,
 // the memory model, the vCPUs, the RAM and the devices in their slots.
-import { opfsDirectory, opfsRemove, SyncFiles } from './opfs.js';
+import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
+import { errorCode, opfsDirectory, opfsRemove, SyncFiles } from './opfs.js';
+import { cleaned } from './snapinfo.js';
 
 // pack.js, loaded the first time it's needed (the vCPUs' workers and a page that takes no
 // snapshot don't).
@@ -55,8 +60,6 @@ export const SNAPSHOTS = `${ROOT}/snapshots`;
 const POOL_MAX = 8; // pool workers at most
 const POOL_START_MS = 20_000;
 const STALL_MS = 60_000; // a block taking this long: the pool is stuck
-const INDEX_HEADER = 64; // disk.js Overlay's index header
-const ZERO = 0xffffffff; // disk.js ZERO: an index entry for a chunk of zeros in no slot
 const HEADER = 64; // vm/snapshot.zig Header: the part read here
 const HEADER_MAX = 512; // ... and its most
 const MAX_MS = 1e14; // the clocks in a meta.json: milliseconds, some 3000 years
@@ -138,6 +141,34 @@ export async function removeSnapshot(id, root = SNAPSHOTS) {
     const channel = new BroadcastChannel(CHANNEL);
     channel.postMessage({ type: 'removed', id });
     channel.close();
+  }
+}
+
+// Writes `data` as the whole of `file` (a FileSystemFileHandle): the browser puts it in the old contents' place
+// once it's all there.
+async function put(file, data) {
+  const w = await file.createWritable();
+  try {
+    await w.write(data);
+    await w.close();
+  } catch (e) {
+    await w.abort().catch(() => {});
+    throw e;
+  }
+}
+
+// Gives snapshot `id` of `root` another name and note (none if they're empty), and returns its meta.json.
+export async function labelSnapshot(id, { name, note }, root = SNAPSHOTS) {
+  if (!/^[\w-]+$/.test(id)) throw new Error(`no snapshot ${id}`);
+  try {
+    const file = await (await opfsDirectory(`${root}/${id}`, false)).getFileHandle('meta.json');
+    const { name: _, note: __, ...meta } = JSON.parse(await (await file.getFile()).text());
+    const labeled = { ...meta, ...cleaned({ name, note }) };
+    await put(file, JSON.stringify(labeled));
+    return labeled;
+  } catch (e) {
+    const code = errorCode(e);
+    throw code === 'ENOENT' ? new Error('this snapshot was deleted in another tab') : code === 'EBUSY' ? new Error('the snapshot is in use: try again in a moment') : e;
   }
 }
 
@@ -503,6 +534,59 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
   }
 }
 
+// The page, while the VM is off (no worker has its overlays open): saves its disks as they are now as snapshot
+// `meta` (its id, created, imageId, ...) in `place`. `disks`: { id (the one the workers know the disk by), size,
+// chunk_size } each. It costs next to nothing: a table that points to the overlay's slots, which are
+// pinned first, as Overlay.freeze does it. Returns its meta.json.
+export function saveDisks({ disks, place, meta }) {
+  const dir = `${place.snapshots}/${meta.id}`;
+  const file = async (path, name) => (await opfsDirectory(path)).getFileHandle(name, { create: true });
+  // The index files, open for writing: as long as they are, no worker can open the overlays.
+  const holds = [];
+  return overlaysStay(async () => {
+    try {
+      const tables = [];
+      const saved = [];
+      for (const [k, { id, size, chunk_size: chunkSize }] of disks.entries()) {
+        const nChunks = size / chunkSize;
+        const index = await file(place.disks[k], 'index');
+        const w = await index.createWritable();
+        holds.push(w);
+        const bytes = new Uint8Array(await (await index.getFile()).arrayBuffer());
+        let header = readIndexHeader(bytes);
+        let slots;
+        if (bytes.length === 0) {
+          // (Nothing was ever written: an overlay without slots, for the VM's next start.)
+          header = { chunkSize, nChunks, nSlots: 0, instance: hex(crypto.getRandomValues(new Uint8Array(16))) };
+          slots = new Uint32Array(nChunks);
+        } else {
+          if (header?.chunkSize !== chunkSize || header.nChunks > nChunks || bytes.length < INDEX_HEADER + 4 * header.nChunks) throw new Error(`disk ${k + 1}'s overlay is damaged or of another disk`);
+          // (Of fewer chunks: the disk was enlarged, and the machine didn't start since. Overlay reads it so too.)
+          slots = new Uint32Array(nChunks);
+          slots.set(new Uint32Array(bytes.buffer, INDEX_HEADER, header.nChunks));
+        }
+        await w.write(new Blob([indexHeader({ ...header, nChunks, frozen: header.nSlots }), slots]));
+        tables.push(slots);
+        saved.push({ id, instance: header.instance });
+      }
+      // (A machine that starts from here on finds the slots pinned, and compacts none of them before the
+      // snapshot is there: the lock.)
+      while (holds.length > 0) {
+        await holds.at(-1).close();
+        holds.pop();
+      }
+      const done = { ...meta, disksOnly: true, mem: '32', smp: 1, ram: 256, engine: null, bytes: 0, disks: saved };
+      const files = [...tables.map((slots, k) => [`disk${k}`, slots]), ['meta.json', JSON.stringify(done)]];
+      for (const [name, data] of files) await put(await file(dir, name), data);
+      return done;
+    } catch (e) {
+      for (const w of holds) await w.abort().catch(() => {});
+      await opfsRemove(dir).catch(() => {});
+      throw errorCode(e) === 'EBUSY' ? new Error('the machine runs in another tab: take the snapshot there') : e;
+    }
+  });
+}
+
 // How much of a snapshot's data may be copied aside while it's compressed (the rest is compressed
 // with the vCPUs paused): an eighth of the device's memory as the browser tells it (at most 8 GB),
 // so 1 GiB at most.
@@ -781,7 +865,7 @@ export function exportSnapshot(meta, place, sink) {
 async function exportNow(meta, place, sink) {
   await pack();
   const dir = `${place.snapshots}/${meta.id}`;
-  const machine = await fileOf(`${dir}/machine`);
+  const machine = meta.disksOnly ? null : await fileOf(`${dir}/machine`);
   const deflaters = new Deflaters();
   const ahead = 2 * deflaters.workers.length;
   const out = new P.ExportWriter(sink);
@@ -789,7 +873,7 @@ async function exportNow(meta, place, sink) {
     const { disks, ...rest } = meta;
     const exported = { ...rest, disks: disks.map(({ id }) => ({ id })) };
     let dataOffset = 0;
-    if (!meta.pack) {
+    if (machine && !meta.pack) {
       // Format 1: its data is compressed in blocks on the way (the importer finds the table at the end).
       const header = new DataView(await machine.slice(0, HEADER).arrayBuffer());
       if (header.byteLength !== HEADER) throw new Error('the snapshot is damaged (too short)');
@@ -801,7 +885,10 @@ async function exportNow(meta, place, sink) {
     }
     await out.begin(exported, ['machine', ...meta.disks.map((_, k) => `chunks${k}`)]);
     await out.start('machine');
-    if (meta.pack) {
+    if (!machine) {
+      // (Only its disks: a byte in its place, as every part has some, and an older page takes the file then.)
+      await out.write(new Uint8Array(1));
+    } else if (meta.pack) {
       for (let at = 0; at < machine.size; at += P.RECORD_BYTES) await out.write(new Uint8Array(await machine.slice(at, at + P.RECORD_BYTES).arrayBuffer()));
     } else {
       await out.write(new Uint8Array(await machine.slice(0, dataOffset).arrayBuffer()));
@@ -877,6 +964,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
   let id = null;
   let dir = null;
   let layout = 2;
+  let disksOnly = false;
   const open = new Set(); // writables not closed yet
   let machineBytes = 0;
   const writable = async (file, count = () => {}) => {
@@ -903,13 +991,14 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
         if (m.disks.length !== disks.length || m.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
         if (!['32', '64'].includes(String(m.mem))) throw new Error(`the snapshot is of an unknown engine (${JSON.stringify(m.mem)})`);
         checkMeta(m);
+        disksOnly = !!m.disksOnly;
         layout = v === 1 ? 1 : 2;
         const taken = new Set((await listSnapshots(null, place.snapshots)).map((x) => x.id));
         id = taken.has(m.id) ? newId() : m.id;
         dir = await opfsDirectory(`${place.snapshots}/${id}`);
       },
       open: async (part) => {
-        if (part === 'machine') return writable('machine', (n) => (machineBytes += n));
+        if (part === 'machine' && !disksOnly) return writable('machine', (n) => (machineBytes += n));
         const k = Number(/^chunks(\d+)$/.exec(part)?.[1] ?? -1);
         if (!(k >= 0 && k < disks.length)) return null;
         const d = disks[k];
@@ -932,8 +1021,11 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       await w.write(data);
       await w.close();
     };
-    const imported = { ...meta, id, disks: meta.disks.map(({ id: diskId }) => ({ id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
-    if (meta.pack) {
+    // (What it says of itself is only for the visitor to read, and checked.)
+    const imported = { ...cleaned(meta), id, disks: meta.disks.map(({ id: diskId }) => ({ id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
+    if (disksOnly) {
+      delete imported.pack;
+    } else if (meta.pack) {
       // Where the block table is: at the end of the machine file (an export of a format 1 snapshot
       // only knows that once it's compressed).
       const tableOffset = machineBytes - meta.pack.blocks * P.TABLE_ENTRY;

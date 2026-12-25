@@ -182,7 +182,7 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
     }
     for (const m of metas) {
       const dir = `snapshots/${m.id}`;
-      blob(`${dir}/machine`, await fileOf(`${snapshotsOf(vm)}/${m.id}/machine`));
+      if (!m.disksOnly) blob(`${dir}/machine`, await fileOf(`${snapshotsOf(vm)}/${m.id}/machine`));
       for (const [k, d] of m.disks.entries()) {
         blob(`${dir}/disk${k}`, new Blob(d.pending ? [] : [disks[k].tables.get(m.id)]));
         if (d.pending) blob(`${dir}/import${k}`, await fileOf(`${snapshotsOf(vm)}/${m.id}/import${k}`));

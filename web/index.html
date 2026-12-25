@@ -243,6 +243,19 @@ aarch64
       </div>
     </form>
   </dialog>
+  <!-- A machine's snapshots (vmlist.js) -->
+  <dialog id="snaps" class="sheet" aria-labelledby="snaps-title">
+    <div class="body">
+      <h2 id="snaps-title"></h2>
+      <p id="snaps-text" class="muted"></p>
+      <div id="snaps-list"></div>
+      <div id="snaps-problem" class="problem" role="alert" hidden></div>
+      <div class="row ask-actions">
+        <button id="snaps-take" class="btn primary" type="button" data-icon="camera">Take snapshot</button>
+        <button id="snaps-close" class="btn" type="button">Close</button>
+      </div>
+    </div>
+  </dialog>
   <script type="module" src="landing.js"></script>
 </body>
 </html>

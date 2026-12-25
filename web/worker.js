@@ -143,6 +143,10 @@ let inputs = null;
 // as if the guest had asked the PSCI for that ('reset' or 'poweroff'), so the page starts the
 // machine again or waits for Power on, the disks' writes made durable first.
 let halting = null;
+// The snapshot being taken, or the last one (a promise that never fails), and whether the machine has ended:
+// its disks are being let go of.
+let taking = null;
+let ended = false;
 
 onmessage = ({ data }) => {
   switch (data.type) {
@@ -157,7 +161,7 @@ onmessage = ({ data }) => {
       retryDisks(data.giveUp).catch((e) => postMessage({ type: 'disk-full', message: e.message }));
       return;
     case 'snapshot':
-      snapshot(data.meta).then((meta) => postMessage({ type: 'snapshot-done', meta }),
+      taking = snapshot(data.meta).then((meta) => postMessage({ type: 'snapshot-done', meta }),
         (e) => postMessage({ type: 'snapshot-failed', message: e.message }));
       return;
     case 'flush':
@@ -409,6 +413,7 @@ async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }
 // disks keep their writes in memory: the snapshot keeps them.
 async function snapshot(meta) {
   if (!machine) throw new Error('the machine is still starting');
+  if (ended) throw new Error('the machine stopped meanwhile');
   const volatile = disks.find((d) => !d.disk.overlay.store.persistent);
   if (volatile && !machine.check) throw new Error("a disk's overlay is in memory (?overlay=0, or OPFS was busy): the snapshot couldn't go back to its writes");
   // The shared directory's host finishes what it's doing first (with no vCPU running, nothing new
@@ -652,10 +657,13 @@ function run(vm, clock, now, port, check) {
   }
 }
 
-// vCPU 0's worker, the machine stopped: the disks' writes made durable and their OPFS files closed,
-// and the shared directory's (open files committed, the metadata written). Returns the overlays
+// vCPU 0's worker, the machine stopped: a snapshot still being written finished (the page ends this
+// worker then), the disks' writes made durable and their OPFS files closed, and the shared directory's
+// (open files committed, the metadata written). Returns the overlays
 // kept in memory: [{ id, files }] (MemoryStore files), and their pages' buffers (to transfer).
 async function release() {
+  ended = true;
+  await taking;
   clearTimeout(compactTimer);
   for (let tries = 0; compacting && tries < 500; tries++) await new Promise((resolve) => setTimeout(resolve, 10));
   if (share) {

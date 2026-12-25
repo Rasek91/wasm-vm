@@ -67,7 +67,8 @@ export const enlargeDisk = (id, k, size) => change(id, async (vm) => {
   if (!d) throw new Error('there is no such disk');
   checkSize(size, d.chunkSize);
   if (size <= d.size) throw new Error('a disk can only get bigger');
-  const next = { ...d, size };
+  // (What's under the overlay keeps its size: the start page can't ask a pulled image for it.)
+  const next = { ...d, size, ...(d.base.blank ? {} : { base: { ...d.base, size: d.base.size ?? d.size } }) };
   if (d.store.startsWith('disks/')) {
     Object.assign(next, { store: `vms/${id}/disks/${k}`, from: d.store });
     await movable(d.store, await sharedStore(id, d.store));
