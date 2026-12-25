@@ -1306,8 +1306,8 @@ pub const Machine = struct {
                         // On to the region of the next block while nothing else needs a look:
                         // only instructions that leave through the slow exit change the context
                         // or the ASID, the region stopped at the limit (the budget, the next
-                        // timer deadline, or a kick), and no interrupt is deliverable (DAIF
-                        // writes leave regions).
+                        // timer deadline, or a kick), and no interrupt is deliverable (after
+                        // a DAIF write regions leave if one is pending).
                         if (s.insns >= smp.load64(&s.limit) or m.eventsPending(cpu)) return null;
                         if (exception.pendingInterrupt(s) != null) return null;
                         const next = switch (m.entryAt(cpu, s.pc)) {

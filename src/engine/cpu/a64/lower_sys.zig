@@ -3,10 +3,10 @@
 //!
 //! What can run inline is lowered to IR: hints and barriers (nothing, or the end of the block
 //! for ISB), MRS/MSR of plain registers (`get`/`set`, cpu/sysreg.zig), MSR DAIFSet, MSR DAIF
-//! and DAIFClr (which end the block and leave JIT code, so the dispatcher takes an interrupt
-//! they unmasked before the next instruction), cache maintenance (nothing: guest RAM is
-//! coherent and the code map catches code writes) and DC ZVA (stores). Everything else ends
-//! the block with `Exit.system`, which `execute` performs in the engine with the full checks,
+//! and DAIFClr (which end the block, where JIT code leaves if an interrupt is pending, so the
+//! dispatcher takes one they unmasked before the next instruction), cache maintenance (nothing:
+//! guest RAM is coherent and the code map catches code writes) and DC ZVA (stores). Everything
+//! else ends the block with `Exit.system`, which `execute` performs in the engine with the full checks,
 //! including the EL0 traps of SCTLR_EL1 (EC 0x18) and CNTKCTL_EL1. The engine also performs
 //! the store-exclusive pairs (cpu/exclusive.zig), HVC as a PSCI call when
 //! the machine has PSCI (dev/psci.zig), writes of the timer registers (dev/timer.zig) and WFI,
@@ -17,8 +17,9 @@
 //! use what it removes (vm/machine.zig `flushAll`), so DSB has nothing more to wait for. A
 //! write of TTBR0, TTBR1 or TCR that changes the ASID publishes it to the other vCPUs and does
 //! the TLB maintenance they queued without waiting (`publishSpace`). ISB ends the
-//! block and leaves JIT code, so the next instruction is translated in the new context, after
-//! the vCPU dropped its blocks of code that another vCPU rewrote (and announced with a DSB).
+//! block, and JIT code leaves there if another vCPU kicked this one: the dispatcher drops its
+//! blocks of code that another vCPU rewrote (and announced with a DSB). What changes the context
+//! that blocks are translated for (SCTLR, CPACR, TTBR, TCR) goes through the engine anyway.
 
 const std = @import("std");
 const ir = @import("../../ir/ir.zig");
@@ -84,8 +85,8 @@ pub fn system(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!void {
                     switch (i.op2) {
                         2 => b.set(.excl_addr, b.imm(state.excl_none)), // CLREX
                         4, 5 => b.fence(), // DSB, DMB
-                        // ISB: leave JIT code too (an indirect exit), so the engine sees what
-                        // other vCPUs queued before it goes on (code they rewrote).
+                        // ISB: ends the block with an indirect exit, where JIT code looks whether
+                        // other vCPUs queued something (code they rewrote) before it goes on.
                         6 => b.exit = .{ .indirect = b.pcRel(pc +% 4) },
                         else => return error.Undefined,
                     }
@@ -116,8 +117,8 @@ fn pstateField(b: *ir.Builder, i: Sys, insn: u32, pc: u64, ctx: Context) Error!v
     }
 }
 
-/// Writes DAIF and ends the block with an indirect exit to the next instruction, which leaves
-/// JIT code: the dispatcher takes an interrupt that is now unmasked before it goes on.
+/// Writes DAIF and ends the block with an indirect exit to the next instruction, where JIT code
+/// leaves if an interrupt is pending: the dispatcher takes it if it is now unmasked.
 fn writeDaif(b: *ir.Builder, v: ir.Ref, pc: u64) void {
     b.set(.daif, v);
     b.exit = .{ .indirect = b.pcRel(pc +% 4) };

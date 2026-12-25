@@ -384,7 +384,15 @@ const Region = struct {
                     next[n..][0..2].* = .{ br.nonzero +% delta, br.zero +% delta };
                     n += 2;
                 },
-                .indirect, .undefined, .system => {},
+                // After a DAIF write or an ISB the next instruction (jit/emit.zig `emitExit`).
+                .indirect => |x| switch (b.ops[x]) {
+                    .pcrel => |pc| {
+                        next[n] = pc +% delta;
+                        n += 1;
+                    },
+                    else => {},
+                },
+                .undefined, .system => {},
             }
             // After a call, its return site (returns to it stay in the region: jit/emit.zig).
             if (b.returnSite()) |pc| {

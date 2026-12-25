@@ -192,7 +192,7 @@ pub const Exit = union(enum) {
     /// Continue at `nonzero` if the value `cond` is non-zero, else at `zero`.
     branch: struct { cond: Ref, nonzero: u64, zero: u64 },
     /// Continue at the address in this value (BR/BLR/RET). One to a `pcrel` value (ISB, DAIF
-    /// writes) always goes through the engine's dispatcher.
+    /// writes) goes through the engine's dispatcher if that has anything to do.
     indirect: Ref,
     /// The instruction at this PC is unallocated or not supported yet: it takes an Unknown
     /// reason exception.

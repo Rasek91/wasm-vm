@@ -2,7 +2,8 @@
 //! - PSCI: AFFINITY_INFO, CPU_ON of a vCPU that doesn't exist, that is on or about to be;
 //! - SGIs (IPIs) from vCPU 0 to each other one, to all but itself, and back to vCPU 0, taken by
 //!   the receivers while they spin in hot (JIT-compiled) loops or sleep in WFI;
-//! - cross-vCPU code invalidation: vCPU 0 rewrites a function the others keep calling;
+//! - cross-vCPU code invalidation: vCPU 0 rewrites a function the others keep calling, once and
+//!   then again and again, while they look for the new code's number, do an ISB and call it;
 //! - TLB maintenance broadcast: vCPU 0 remaps a page the others keep reading, with TLBI VAE1IS.
 //! It prints `ipi ok` or `ipi FAIL <case>...` on the PL011 and spins on `b .`. On one vCPU
 //! there is nothing to test (and no PSCI: HVC is UNDEFINED there).
@@ -16,10 +17,12 @@ const max_cpus = 8;
 const stack_size = 16 << 10;
 /// Spins before a wait counts as failed.
 const patience = 1 << 30;
+/// How often vCPU 0 rewrites the function while the others call it after an ISB.
+const rewrites = 150;
 
 var stacks: [max_cpus][stack_size]u8 align(16) = undefined;
 /// A function the other vCPUs call: `mov w0, #n; ret`.
-var code: [1024]u32 align(4096) = undefined;
+export var code: [1024]u32 align(4096) = undefined;
 var l1: rt.Table align(4096) = undefined;
 var pool: [4]rt.Table align(4096) = undefined;
 /// The page `data_va` maps: first A (11), then B (22).
@@ -39,6 +42,11 @@ var bad_source: [max_cpus]u32 = @splat(0);
 /// Calls of the function that returned the old code's 1.
 var code_before: [max_cpus]u32 = @splat(0);
 var code_after: [max_cpus]u32 = @splat(0);
+/// The number of the code vCPU 0 wrote last, and what the others say of it: how often they called
+/// it, and how often they got an older one's.
+var written: u32 = 0;
+var calls: [max_cpus]u32 = @splat(0);
+var stale: [max_cpus]u32 = @splat(0);
 var mapped: [max_cpus]u32 = @splat(0);
 /// What the page held before vCPU 0 remapped it.
 var data_before: [max_cpus]u64 = @splat(0);
@@ -97,6 +105,23 @@ fn callCode() u32 {
     return f();
 }
 
+/// Reads the number of the code written last, again and again, then does an ISB and calls the
+/// code: the last number read, and the one that the code returned. There is no branch back
+/// from the first read to the call, so JIT code only looks at the ISB whether to go on.
+noinline fn readThenCall() struct { written: u32, called: u32 } {
+    var number: u32 = undefined;
+    var result: u32 = undefined;
+    asm volatile ("ldar %[number:w], [%[p]]\n" ** 40 ++
+            \\ isb
+            \\ bl code
+            \\ mov %[result:w], w0
+        : [number] "=&r" (number),
+          [result] "=r" (result),
+        : [p] "r" (&written),
+        : .{ .x0 = true, .lr = true, .memory = true });
+    return .{ .written = number, .called = result };
+}
+
 fn sgi(id: u32, targets: u32) void {
     rt.gicd(rt.gicd_sgir).* = targets << 16 | id;
 }
@@ -148,6 +173,17 @@ fn smp() void {
         check(0x31, code_before[cpu] > 0);
         check(0x32, code_after[cpu] == 2);
     }
+    // Then many times, each after the others have called it often enough to compile it.
+    for (3..rewrites + 3) |n| {
+        for (1..n_cpus) |cpu| check(0x33, waitFor(&calls[cpu], load(&calls[cpu]) + 300));
+        setCode(@intCast(n));
+        store(&written, @intCast(n));
+    }
+    store(&phase, 2);
+    for (1..n_cpus) |cpu| {
+        check(0x34, waitFor(&done[cpu], 2));
+        check(0x35, stale[cpu] == 0);
+    }
 
     // The MMU on, for all: they keep reading `data_va`, which vCPU 0 remaps.
     for (&data, [_]u64{ 11, 22 }) |*page, v| std.mem.writeInt(u64, page[0..8], v, .little);
@@ -156,28 +192,28 @@ fn smp() void {
     mapData(&space, 0);
     ttbr0 = @intFromPtr(&l1);
     rt.enableMmu(ttbr0, 0);
-    store(&phase, 2);
+    store(&phase, 3);
     sgi(1, others); // they sleep in WFI
     for (1..n_cpus) |cpu| check(0x40, waitFor(&mapped[cpu], 1));
     mapData(&space, 1);
     rt.tlbi("vae1is", rt.tlbiArg(data_va, 0));
-    store(&phase, 3);
+    store(&phase, 4);
     for (1..n_cpus) |cpu| {
-        check(0x41, waitFor(&done[cpu], 2));
+        check(0x41, waitFor(&done[cpu], 3));
         check(0x42, data_before[cpu] == 11);
         check(0x43, data_after[cpu] == 22);
     }
 
     // SGIs back to vCPU 0, which sleeps in WFI.
     rt.enableIrqs();
-    store(&phase, 4);
+    store(&phase, 5);
     for (1..n_cpus) |cpu| {
         while (load(&sgi_back[cpu]) == 0) rt.wfi();
     }
     rt.disableIrqs();
 
     for (1..n_cpus) |cpu| {
-        check(0x50, waitFor(&done[cpu], 3));
+        check(0x50, waitFor(&done[cpu], 4));
         var spins: u64 = 0;
         while (rt.psci(rt.psci_affinity_info, cpu, 0, 0) != rt.affinity_off) : (spins += 1) {
             if (spins == patience) break;
@@ -203,8 +239,16 @@ pub fn secondary() void {
     code_after[cpu] = callCode();
     store(&done[cpu], 1);
 
-    // Phase 2: sleep until woken, turn the MMU on and read the page until it is remapped.
-    while (load(&phase) < 2) rt.wfi();
+    // Phase 1: the same with an ISB, while it is rewritten many times.
+    while (load(&phase) < 2) {
+        const result = readThenCall();
+        if (result.called < result.written) stale[cpu] += 1;
+        store(&calls[cpu], calls[cpu] + 1);
+    }
+    store(&done[cpu], 2);
+
+    // Phase 3: sleep until woken, turn the MMU on and read the page until it is remapped.
+    while (load(&phase) < 3) rt.wfi();
     rt.enableMmu(ttbr0, 0);
     const p: *const volatile u64 = @ptrFromInt(data_va);
     var v: u64 = 0;
@@ -212,14 +256,14 @@ pub fn secondary() void {
     data_before[cpu] = v;
     store(&mapped[cpu], 1);
     // (Once the page table changes, a read may see the new page before the TLBI.)
-    while (load(&phase) == 2) v = p.*;
+    while (load(&phase) == 3) v = p.*;
     data_after[cpu] = p.*;
-    store(&done[cpu], 2);
-
-    // Phase 4: an SGI to vCPU 0, then off.
-    while (load(&phase) < 4) {}
-    sgi(3, 1);
     store(&done[cpu], 3);
+
+    // Phase 5: an SGI to vCPU 0, then off.
+    while (load(&phase) < 5) {}
+    sgi(3, 1);
+    store(&done[cpu], 4);
     _ = rt.psci(rt.psci_cpu_off, 0, 0, 0);
     rt.print("ipi FAIL still on after CPU_OFF\n");
     rt.halt();

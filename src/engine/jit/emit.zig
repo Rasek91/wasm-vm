@@ -348,11 +348,6 @@ pub const Exit = enum(u32) {
 };
 pub const first_link = 2;
 
-/// What the `kind` local holds when the region leaves: an `Exit`, or `next` without looking for
-/// a link (an indirect branch to the next instruction after a DAIF write or an ISB, which has
-/// to go through the dispatcher).
-const kind_unlinked = 2;
-
 // Local indices of a region function: the parameters, then the locals.
 const l_state = 0;
 /// The local holding the state pointer (for jit/emit_simd.zig).
@@ -734,10 +729,7 @@ const Fn = struct {
         f.open(.@"if", void_block);
         f.chain();
         f.close();
-        // `kind_unlinked` is `next` too.
         w.local(.local_get, l_kind);
-        w.i32Const(1);
-        w.op(.i32_and);
     }
 
     /// Returns `first_link` + the index of the link to `pc` if the region can go on there:
@@ -746,16 +738,7 @@ const Fn = struct {
         const w = f.w;
         const l = f.layout;
         const ctx: u64 = f.regime.ctx;
-        w.local(.local_get, l_insns);
-        w.local(.local_get, l_state);
-        w.atomic(.i64_load);
-        w.byte(3);
-        w.uleb(state_limit);
-        w.op(.i64_lt_u);
-        w.local(.local_get, l_state);
-        w.mem(.i32_load, 2, state_irq);
-        w.op(.i32_eqz);
-        w.op(.i32_and);
+        f.pushNothingToDo();
         f.open(.@"if", void_block);
         // The slot: block_cache.zig `linkSlot`.
         w.local(.local_get, l_pc);
@@ -795,6 +778,22 @@ const Fn = struct {
         w.op(.@"return");
         f.close();
         f.close();
+    }
+
+    /// Pushes 1 if the dispatcher would find nothing to do here: the budget isn't used up, no other
+    /// vCPU kicked this one (cpu/smp.zig), and no interrupt is pending (masked or not).
+    fn pushNothingToDo(f: *Fn) void {
+        const w = f.w;
+        w.local(.local_get, l_insns);
+        w.local(.local_get, l_state);
+        w.atomic(.i64_load);
+        w.byte(3);
+        w.uleb(state_limit);
+        w.op(.i64_lt_u);
+        w.local(.local_get, l_state);
+        w.mem(.i32_load, 2, state_irq);
+        w.op(.i32_eqz);
+        w.op(.i32_and);
     }
 
     /// Pushes the address of the vCPU's links (`State.links`).
@@ -860,26 +859,29 @@ const Fn = struct {
         f.analyzeFlags();
         f.findRuns();
 
-        // A value's local is free again after its last reader. The additions that nothing reads
-        // (the addresses of joined accesses) are left out: from the end, so chains of them are.
+        // A value's local is free again after its last reader. Addresses that nothing reads (of
+        // joined accesses, and an exit's that `emitExit` has as a constant) are left out: from the
+        // end, so chains of additions are.
         const n: u32 = @intCast(b.ops.len);
         @memset(s.last[0..n], 0);
         @memset(s.slot[0..n], no_slot);
         var buf: [max_reads]ir.Ref = undefined;
         switch (b.exit) {
             .branch => |branch| s.last[s.origin[branch.cond]] = n,
-            .indirect => |r| s.last[s.origin[r]] = n,
+            .indirect => |r| if (b.ops[r] != .pcrel) {
+                s.last[s.origin[r]] = n;
+            },
             .jump, .undefined, .system => {},
         }
         k = n;
         while (k > 0) {
             k -= 1;
-            if (b.ops[k] == .add and s.last[k] == 0) continue;
+            if (f.unread(k)) continue;
             for (f.reads(@intCast(k), &buf)) |d| s.last[d] = @max(s.last[d], @as(u32, @intCast(k)));
         }
         f.known = @splat(null);
         for (b.ops, 0..) |op, i| {
-            if (op == .add and s.last[i] == 0) continue;
+            if (f.unread(i)) continue;
             f.emitOp(@intCast(i), op);
             for (f.reads(@intCast(i), &buf)) |d| f.release(d, @intCast(i));
         }
@@ -910,6 +912,14 @@ const Fn = struct {
             f.br(exit_level);
             f.close();
         }
+    }
+
+    /// Whether op `k` is an address that nothing reads.
+    fn unread(f: *const Fn, k: usize) bool {
+        return switch (f.block.ops[k]) {
+            .add, .pcrel => f.scratch.last[k] == 0,
+            else => false,
+        };
     }
 
     /// Keeps register `r` in a local while the block runs (loaded now, before its loop).
@@ -2534,16 +2544,28 @@ const Fn = struct {
                 f.close();
                 f.goto(b.zero, true);
             },
-            .indirect => |r| {
-                if (f.block.ops[r] != .pcrel) {
+            .indirect => |r| switch (f.block.ops[r]) {
+                // After a DAIF write or an ISB: on only if the dispatcher would have nothing to
+                // do, which is to take an interrupt that is unmasked now, or to drop code that
+                // another vCPU rewrote: that vCPU kicked this one before its DSB was done.
+                // (TLB maintenance may be queued without a kick, but then nothing here can use what
+                // it removes: vm/machine.zig `flushAll`.) A link makes the same check (`chain`).
+                .pcrel => |pc| {
+                    if (f.indexOf(f.inFrame(pc)) != null) {
+                        f.pushNothingToDo();
+                        w.op(.i32_eqz);
+                        f.open(.@"if", void_block);
+                        f.exitTo(pc);
+                        f.close();
+                    }
+                    f.goto(pc, true);
+                },
+                else => {
                     f.returns(r);
-                } else {
-                    w.i32Const(kind_unlinked);
-                    w.local(.local_set, l_kind);
-                }
-                f.push(r);
-                w.local(.local_set, l_pc);
-                f.br(exit_level);
+                    f.push(r);
+                    w.local(.local_set, l_pc);
+                    f.br(exit_level);
+                },
             },
             // It follows the block's instructions: the dispatcher takes its exception right
             // away, in the same step (as the interpreter does in check mode's reference).
