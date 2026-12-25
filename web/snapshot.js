@@ -542,10 +542,11 @@ function checkMeta({ pack: p, nowMs, clockOrigin }) {
 async function goBack({ disks, place, meta, machine = null }) {
   const t0 = performance.now();
   await pack();
-  if (meta.disks.length !== disks.length) throw new Error(`the snapshot has ${meta.disks.length} disks, the image ${disks.length}`);
+  const count = (n) => `${n} disk${n === 1 ? '' : 's'}`;
+  if (meta.disks.length !== disks.length) throw new Error(`the snapshot was taken with ${count(meta.disks.length)}, the machine has ${count(disks.length)} now`);
   const inMemory = disks.map((d) => !d.overlay.store.persistent);
   disks.forEach((d, k) => {
-    if (meta.disks[k].id !== d.id) throw new Error(`disk ${k} isn't the one the snapshot was taken with (the image changed)`);
+    if (meta.disks[k].id !== d.id) throw new Error(`disk ${k} isn't the one the snapshot was taken with (the image changed, or the disk's size)`);
     if (inMemory[k] && !meta.disks[k].pending) throw new Error(`disk ${k}'s overlay is in memory (?overlay=0, or OPFS is busy): it can't go back to the snapshot's`);
     if (!meta.disks[k].pending && meta.disks[k].instance !== d.overlay.instance) throw new Error(`disk ${k}'s overlay was reset since the snapshot was taken`);
   });

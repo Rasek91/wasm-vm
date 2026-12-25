@@ -343,6 +343,12 @@ pub const Vm = struct {
         return index;
     }
 
+    /// Gives disk `disk` its serial number (`Blk.setSerial`).
+    pub fn setDiskSerial(vm: *Vm, disk: u32, serial: []const u8) void {
+        vm.machine.blks[disk].setSerial(serial);
+        if (vm.check) |c| c.machine.blks[disk].setSerial(serial);
+    }
+
     /// Check mode: whether the host owes the guest a reply to a request from before this
     /// point: a disk request waiting to be taken or not completed yet, or a request to the shared
     /// directory waiting or being worked on. The worker takes them after every slice and
@@ -1167,10 +1173,13 @@ export fn vm_check_report_len() u32 {
 
 /// Attaches another disk of `sectors_hi << 32 | sectors_lo` 512-byte sectors (virtio-blk in the
 /// next virtio-mmio slot), before `vm_boot`, and returns its index (0xffffffff if there are
-/// `machine.max_disks` already). Its contents are the host's: it takes the requests
-/// (`vm_blk_take`) and completes them (`vm_blk_complete`), on vCPU 0's worker.
-export fn vm_blk_attach(sectors_lo: u32, sectors_hi: u32, read_only: u32) u32 {
-    return instance.attachDisk(@as(u64, sectors_hi) << 32 | sectors_lo, read_only != 0) orelse std.math.maxInt(u32);
+/// `machine.max_disks` already). Its serial number is the `serial_len` bytes in the boot buffer.
+/// Its contents are the host's: it takes the requests (`vm_blk_take`) and completes them
+/// (`vm_blk_complete`), on vCPU 0's worker.
+export fn vm_blk_attach(sectors_lo: u32, sectors_hi: u32, read_only: u32, serial_len: u32) u32 {
+    const index = instance.attachDisk(@as(u64, sectors_hi) << 32 | sectors_lo, read_only != 0) orelse return std.math.maxInt(u32);
+    instance.setDiskSerial(index, boot_buffer[0..@min(serial_len, blk.id_len)]);
+    return index;
 }
 
 /// The address of the oldest request of disk `disk` waiting for the host (dev/virtio/blk.zig
@@ -2207,6 +2216,8 @@ test "check mode: a slice waits for the disk's completions, which arrive in the 
     const c = try tv.checkMode(gpa);
     defer tv.destroyCheck(gpa, c);
     try std.testing.expectEqual(0, t.attachDisk(2048, false));
+    t.setDiskSerial(0, "wasm-vm-2");
+    try std.testing.expectEqualSlices(u8, &t.machine.blks[0].serial, &c.machine.blks[0].serial);
     try t.loadElf(@embedFile("hello.elf"));
 
     // The driver: two reads of a sector each (header, data, status), made available and notified.

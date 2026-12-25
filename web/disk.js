@@ -101,6 +101,9 @@ export function imageDisks(spec) {
 // is written through as it changes; `flush` makes it all durable (the guest's FLUSH, and the page
 // going away).
 //
+// An index of fewer chunks than the disk has now is of before the disk was enlarged (vmdisks.js): it gets
+// longer, first the entries (not written), then the header that counts them.
+//
 // Opened, the slots below `frozen` count as pinned (older pages took every slot below it to be a
 // snapshot's, and write none of them) until `compact` hears which snapshots point where: it unpins
 // the rest, moves the slots at the end of the data file into the free ones below, rewrites the
@@ -168,17 +171,23 @@ export class Overlay {
     this.compaction = { runs: 0, active: false, moved: 0, cut: 0, ms: 0, maxStepMs: 0, maxFlushMs: 0, steps: 0, busy: 0, error: null };
     this.compacting = null;
     const bytes = new Uint8Array(INDEX_HEADER);
-    const header = store.size('index') === INDEX_HEADER + 4 * nChunks && store.read('index', 0, bytes) === INDEX_HEADER ? readIndexHeader(bytes) : null;
-    if (header?.chunkSize === chunkSize && header.nChunks === nChunks) {
+    const header = store.read('index', 0, bytes) === INDEX_HEADER ? readIndexHeader(bytes) : null;
+    if (header?.chunkSize === chunkSize && store.size('index') >= INDEX_HEADER + 4 * header.nChunks) {
+      if (header.nChunks > nChunks) throw new Error('the disk overlay is a bigger disk\'s');
       this.nSlots = header.nSlots;
       this.frozen = Math.min(header.frozen, this.nSlots);
       this.instance = header.instance;
-      store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
+      store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer, 0, 4 * header.nChunks));
       // The slots are written before the index points to them: a slot past nSlots can't be in it.
       if (this.slots.some((s) => s > this.nSlots && s !== ZERO)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
       this.grow(this.nSlots);
       this.pinned.fill(1, 0, this.frozen);
       this.slots.forEach((s, i) => inSlot(s) && (this.owner[s - 1] = i));
+      if (header.nChunks < nChunks) {
+        store.write('index', INDEX_HEADER + 4 * header.nChunks, new Uint8Array(this.slots.buffer, 4 * header.nChunks));
+        store.flush();
+        this.writeIndex();
+      }
       this.reopened = true;
     } else {
       this.instance = hex(crypto.getRandomValues(new Uint8Array(16)));
@@ -1148,7 +1157,7 @@ export class DiskHost {
     this.error = null;
     this.waiters = [];
     this.batches = Promise.resolve(); // ordered: the batches, one after the other
-    this.index = vm.attachDisk(disk.sectors);
+    this.index = vm.attachDisk(disk.sectors, false, disk.serial);
   }
 
   get busy() {

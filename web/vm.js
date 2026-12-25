@@ -157,9 +157,12 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     },
 
     // Attaches another disk of `sectors` 512-byte sectors (virtio-blk in the next virtio-mmio
-    // slot, before boot) and returns its index; disk.js's DiskHost serves its requests.
-    attachDisk(sectors, readOnly = false) {
-      const index = vm.vm_blk_attach(sectors % 2 ** 32, Math.floor(sectors / 2 ** 32), readOnly ? 1 : 0) >>> 0;
+    // slot, before boot) and returns its index; disk.js's DiskHost serves its requests. `serial`: its
+    // serial number, at most 20 letters, digits and dashes (the guest's /dev/disk/by-id/virtio-<serial>).
+    attachDisk(sectors, readOnly = false, serial = 'wasm-vm') {
+      if (!/^[\w-]{1,20}$/.test(serial)) throw new Error(`${JSON.stringify(serial)} isn't a disk's serial number`);
+      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, serial.length).set(new TextEncoder().encode(serial));
+      const index = vm.vm_blk_attach(sectors % 2 ** 32, Math.floor(sectors / 2 ** 32), readOnly ? 1 : 0, serial.length) >>> 0;
       if (index === 0xffffffff) throw new Error('too many disks');
       return index;
     },

@@ -128,6 +128,14 @@ legend::before { color: var(--accent); }
 .snap b { display: block; font-size: 13px; }
 .snap small { color: var(--muted); font: 11px/1.4 var(--mono); overflow-wrap: anywhere; }
 .snap .btn { min-height: 28px; padding: 0 9px; }
+.disks { display: grid; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
+.disks[hidden] { display: none; }
+.disks li { display: flex; align-items: center; gap: 6px; padding: 7px 7px 7px 12px; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius); }
+.disks li > span { flex: 1; min-width: 0; }
+.disks b { display: block; font-size: 13px; }
+.disks small { color: var(--muted); }
+.disks .btn { min-height: 28px; padding: 0 9px; }
+#disks-why { margin-bottom: 8px; }
 .snapshots .empty { padding: 10px 12px; color: var(--muted); font-size: 13px; background: var(--bg-2); border: 1px dashed var(--border); border-radius: 10px; }
 
 .summary .sticky { position: sticky; top: 70px; display: flex; flex-direction: column; gap: 12px; }

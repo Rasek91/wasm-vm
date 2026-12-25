@@ -65,7 +65,9 @@ pub const s_ok = 0;
 pub const s_ioerr = 1;
 pub const s_unsupp = 2;
 
-const id_len = 20;
+/// GET_ID's answer, zeros after a shorter one: Linux has it as the disk's `serial`, and in
+/// /dev/disk/by-id.
+pub const id_len = 20;
 
 /// A request for the host (web/disk.js reads it by these offsets): `kind` and `sector` from the
 /// header, and the RAM pieces (offsets into guest RAM) the data goes to or comes from.
@@ -129,8 +131,7 @@ pub const Blk = struct {
         b.* = .{ .transport = .{ .backend = undefined, .mem = mem, .gic = gic, .irq = irq } };
         b.setBackend();
         for (&b.requests) |*r| r.state = .free;
-        const name = "wasm-vm";
-        @memcpy(b.serial[0..name.len], name);
+        b.setSerial("wasm-vm");
     }
 
     fn setBackend(b: *Blk) void {
@@ -152,6 +153,14 @@ pub const Blk = struct {
         b.sectors = sectors;
         b.read_only = read_only;
         b.setBackend();
+    }
+
+    /// The disk's serial number (at most `id_len` bytes count), before the guest boots. A snapshot
+    /// brings the one its guest saw.
+    pub fn setSerial(b: *Blk, serial: []const u8) void {
+        b.serial = @splat(0);
+        const n = @min(serial.len, id_len);
+        @memcpy(b.serial[0..n], serial[0..n]);
     }
 
     pub fn device(b: *Blk, base: u64) Device {
@@ -585,6 +594,14 @@ test "Blk answers GET_ID and bad requests itself" {
     try std.testing.expectEqualStrings("wasm-vm", d.ram.bytes[0x9000..0x9007]);
     try std.testing.expectEqual(s_ok, d.status(0));
     try std.testing.expectEqual([2]u32{ 0, 21 }, d.usedEntry(0));
+
+    // Another serial, as long as there is room for, and cut off after that; a snapshot has it.
+    b.setSerial("wasm-vm-0123456789abcdef");
+    d.submit(0, t_get_id, 0, &.{.{ 0x9000, 20 }});
+    try std.testing.expectEqualStrings("wasm-vm-0123456789ab", d.ram.bytes[0x9000..0x9014]);
+    b.setSerial("x");
+    d.submit(0, t_get_id, 0, &.{.{ 0x9000, 20 }});
+    try std.testing.expectEqualStrings("x" ++ "\x00" ** 19, d.ram.bytes[0x9000..0x9014]);
 
     // Past the end of the disk, not whole sectors, an unknown type.
     d.submit(4, t_in, 2047, &.{.{ 0x9000, 1024 }});
