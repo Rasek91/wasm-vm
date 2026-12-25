@@ -73,7 +73,7 @@ const PRESETS = [
   { id: 'check', icon: 'check', title: 'Check mode', text: 'Deterministic: a reference interpreter in lockstep on one vCPU. Slow; the run replays. Makes no VM of its own.',
     s: { image: '', check: '1', smp: '1' }, once: true },
   { id: 'other', icon: 'globe', title: 'Another image', text: 'By its URL: a directory with a vm.json, from wasm-vm image.', s: {}, other: true },
-  { id: 'file', icon: 'folder', title: 'A disk file', text: 'A raw disk image (.img, .raw) of an arm64 Linux on this computer: choose it, or drop it on this page.', s: {}, file: true },
+  { id: 'file', icon: 'folder', title: 'A disk file', text: 'A disk image of an arm64 Linux on this computer (raw, qcow2, VMDK, VDI, VHD, VHDX): choose it, or drop it on this page.', s: {}, file: true },
 ];
 // The settings with nothing chosen: the console's defaults.
 const defaults = () => ({ ...settingsOf(new URL(CONSOLE.href)), net: 'none' });
@@ -585,7 +585,7 @@ async function makeFileVm({ id, file, handle, size }) {
     }) });
   return vm;
 }
-const fileTitle = (file) => file.name.replace(/\.(img|raw|image|bin|dd)$/i, '') || file.name;
+const fileTitle = (file) => file.name.replace(/\.(img|raw|image|bin|dd|qcow2?|vmdk|vdi|vhdx?|vpc)$/i, '') || file.name;
 
 // Whether a page from before there were VMs left disk writes or snapshots of the image.
 async function leftOf(base) {
@@ -732,7 +732,7 @@ function dropFiles() {
     const file = items[0]?.getAsFile();
     const handle = await items[0]?.getAsFileSystemHandle?.()?.catch(() => null);
     if (items.length !== 1 || !file || handle?.kind === 'directory') {
-      await ask({ title: 'One disk file at a time', lines: ['Drop a single raw disk image (.img, .raw) to make a machine of it.'] });
+      await ask({ title: 'One disk file at a time', lines: ['Drop a single disk image to make a machine of it.'] });
       return;
     }
     await openFile(file, handle ?? null);

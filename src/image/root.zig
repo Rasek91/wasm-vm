@@ -9,6 +9,8 @@ pub const tar = @import("tar.zig");
 pub const oci = @import("oci.zig");
 pub const registry = @import("registry.zig");
 pub const qcow2 = @import("qcow2.zig");
+pub const source = @import("source.zig");
+pub const inflate = @import("inflate.zig");
 pub const backing = @import("backing.zig");
 pub const fat = @import("fat_writer.zig");
 
@@ -21,6 +23,8 @@ test {
     _ = oci;
     _ = registry;
     _ = qcow2;
+    _ = source;
+    _ = inflate;
     _ = backing;
     _ = fat;
 }

@@ -93,6 +93,29 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallArtifact(ocipull, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },
     }).step);
+    // The page's reader of disk image files: zig-out/web/diskfile.wasm, for a worker of its own
+    // (src/diskfile/). The images are the internet's, so its memory has a limit (what it needs
+    // doesn't grow with an image: a few buffers, 21 MiB at most).
+    const diskfile = b.addExecutable(.{
+        .name = "diskfile",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/diskfile/root.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .freestanding,
+                .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .simd128 }),
+            }),
+            .optimize = optimize,
+            .strip = optimize != .Debug,
+            .imports = &.{.{ .name = "image", .module = image }},
+        }),
+    });
+    diskfile.entry = .disabled;
+    diskfile.rdynamic = true;
+    diskfile.max_memory = 64 << 20;
+    b.getInstallStep().dependOn(&b.addInstallArtifact(diskfile, .{
+        .dest_dir = .{ .override = .{ .custom = "web" } },
+    }).step);
     // WebSockets and the Wisp server, for `wasm-vm wisp`.
     const websocket = b.createModule(.{ .root_source_file = b.path("src/websocket/root.zig") });
     const wisp = b.createModule(.{
@@ -154,6 +177,8 @@ pub fn build(b: *std.Build) void {
     _ = addTest(b, test_step, "src/guest/init.zig", optimize, build_options);
     const ocipull_tests = addTest(b, test_step, "src/ocipull/root.zig", optimize, build_options);
     ocipull_tests.addImport("image", image);
+    const diskfile_tests = addTest(b, test_step, "src/diskfile/root.zig", optimize, build_options);
+    diskfile_tests.addImport("image", image);
     const fetchnet_tests = addTest(b, test_step, "src/fetchnet/root.zig", optimize, build_options);
     fetchnet_tests.addImport("wisp_client", wisp_client);
     fetchnet_tests.addImport("ws_frame", ws_frame);
@@ -233,6 +258,10 @@ pub fn build(b: *std.Build) void {
     const oci_node = b.addSystemCommand(&.{ "node", "test/node/oci.mjs", b.install_path });
     oci_node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&oci_node.step);
+    // The page's reader of disk image files (diskfile.wasm) on the images of its Zig tests.
+    const diskfile_node = b.addSystemCommand(&.{ "node", "test/node/diskfile.mjs", b.install_path });
+    diskfile_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&diskfile_node.step);
     // The pages' Content-Security-Policy: their inline scripts' hashes, and the headers' the same.
     const csp_node = b.addSystemCommand(&.{ "node", "test/node/csp.mjs", b.install_path });
     csp_node.step.dependOn(b.getInstallStep());

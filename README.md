@@ -19,9 +19,9 @@ zig build               # everything into zig-out/ (ReleaseSafe; -Doptimize= for
   `-Dtarget=aarch64-linux-musl`). `zig build cli` builds only this.
 - `zig-out/web/`: the page (`index.html`, the start page; `console.html`, the console; their scripts and styles, `vendor/`, the service worker `sw.js`),
   `fetchnet.wasm` (the fetch network's end in the page, below), `ocipull.wasm` (the page's OCI
-  pull, below) and the two engine builds:
-  `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and `engine64.wasm` (Memory64, up
-  to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
+  pull, below), `diskfile.wasm` (its reader of qcow2, VMDK, VDI, VHD and VHDX files, below) and the
+  two engine builds: `engine32.wasm` (wasm32, up to 3 GB of guest RAM, the faster) and
+  `engine64.wasm` (Memory64, up to 16 GB, slower by its bounds checks). `-Dmemory=32` or `-Dmemory=64` builds only one; the page
   picks one with `?mem=`. The engines are about 1.6 MB each, and reproducible: the same commit and
   Zig version give the same engines, byte for byte, in any checkout's directory, on any machine
   and on CI, so snapshots move between them. They go out without their DWARF debug info (it has
@@ -120,8 +120,8 @@ boots):
   writes, random numbers and a MAC address of its own; then the second and the clone are deleted.
 - `file`: a raw disk image made from the image (a partition with its kernel, one with its disk),
   dropped on the start page: it boots, a file written there is there after a reload, and the image on
-  disk is as it was; with one byte more in it the page refuses it. Then the image copied into the
-  browser, and the copy gone with its machine.
+  disk is as it was; with one byte more in it the page refuses it. The same disk as a qcow2 image
+  boots too. Then the raw image copied into the browser, and the copy gone with its machine.
 - `disks`: the start page adds a blank disk of 1 GiB to a VM that is off: the guest makes a
   filesystem on `/dev/vdb`, and a file on it is there after a reload; then the start page enlarges the
   VM's first disk, and `resize2fs` grows the filesystem on it.
@@ -1466,8 +1466,9 @@ the machine had: those of a disk that is enlarged or removed are deleted with it
 first), and one from before a disk was added can be resumed again once that disk is removed.
 
 A VM can also start from a disk file of your computer: "A disk file" on the start page, or drop the
-file there. It has to be a raw disk image (`.img`, `.raw`; not compressed, up to 256 GiB) of an arm64
-Linux: the direct loader (below) finds the kernel on it, and says why if there is none it can start,
+file there. It is a disk image, up to 256 GiB: raw (`.img`, `.raw`), qcow2, VMDK (QEMU's, VMware's and
+an OVA's single-file ones), VDI (VirtualBox), VHD or VHDX (Hyper-V); not one packed with gzip, xz and
+the like. On it is an arm64 Linux: the direct loader (below) finds the kernel on it, and says why if there is none it can start,
 for example on a disk for x86 PCs. The file is never written to: the machine's writes go to its overlay
 in the browser. There are two ways to have it, chosen when the VM is made:
 
@@ -1478,6 +1479,13 @@ in the browser. There are two ways to have it, chosen when the VM is made:
   For browsers with file handles (Chrome, Edge).
 - Copy into the browser: for every browser, and the file isn't needed afterwards. The copy
   (`wasm-vm/files/<id>/` in OPFS) takes only the room of the parts that aren't zeros.
+
+All formats but raw are read by a module of their own (`diskfile.wasm`, src/diskfile/), in the file's
+worker and away from the engine: it gets the file's bytes and nothing else, and has at most 64 MiB of
+memory whatever the image says. An image that isn't the whole disk is refused, and the page says why:
+one with a backing file or another parent (a snapshot, a linked clone), an encrypted one, a qcow2 with
+an external data file or extended L2 entries, a VMDK split into several files, a VHDX that wasn't
+closed properly. `qemu-img convert -O qcow2` makes a single image of most of them.
 
 A clone shares the file or the copy, and the copy goes with the last VM that has it. There's no link to
 such a VM for others, and its RAM is 1 GiB unless you choose another.

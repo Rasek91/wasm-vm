@@ -1,5 +1,5 @@
 //! Disk images for `wasm-vm image --disk`: a raw image, or a qcow2 image (versions 2 and 3) read
-//! as the raw disk it holds. qcow2 is only ever converted here; the page never sees it.
+//! as the raw disk it holds. The page reads qcow2 with `Qcow2` too (src/diskfile/).
 //!
 //! qcow2 (QEMU's docs/interop/qcow2.rst): the disk is cut into clusters (512 B to 2 MiB). A
 //! two-level table (L1 → L2) maps each cluster to its place in the file, or says it is
@@ -17,6 +17,9 @@ const Io = std.Io;
 const flate = std.compress.flate;
 const zstd = std.compress.zstd;
 const Backing = @import("backing.zig").Backing;
+const Source = @import("source.zig").Source;
+const Tables = @import("source.zig").Tables;
+const deflate = @import("inflate.zig");
 
 pub const magic = "QFI\xfb";
 
@@ -131,6 +134,18 @@ pub const Disk = struct {
     /// The disk's size.
     size: u64,
     format: Format,
+    /// What a qcow2 image is read through.
+    reader: ?*FileReader = null,
+
+    const FileReader = struct {
+        io: Io,
+        file: Io.File,
+
+        fn read(ctx: *anyopaque, offset: u64, out: []u8) anyerror!void {
+            const r: *FileReader = @ptrCast(@alignCast(ctx));
+            if (try r.file.readPositionalAll(r.io, out, offset) != out.len) return error.Corrupt;
+        }
+    };
 
     pub const Format = union(enum) {
         raw,
@@ -152,9 +167,12 @@ pub const Disk = struct {
         if (got < 4 or !std.mem.eql(u8, head[0..4], magic)) {
             return .{ .gpa = gpa, .io = io, .file = file, .file_size = st.size, .size = st.size, .format = .raw };
         }
+        const reader = try gpa.create(FileReader);
+        errdefer gpa.destroy(reader);
+        reader.* = .{ .io = io, .file = file };
         const q = try gpa.create(Qcow2);
         errdefer gpa.destroy(q);
-        q.* = try Qcow2.init(gpa, io, file, st.size, head[0..got]);
+        q.* = try Qcow2.init(gpa, .{ .ctx = reader, .size = st.size, .readFn = FileReader.read }, head[0..got]);
         errdefer q.deinit();
         if (q.header.backing_offset != 0 and q.header.backing_len > 0) {
             if (depth + 1 >= max_backing_depth) return error.BackingTooDeep;
@@ -169,7 +187,7 @@ pub const Disk = struct {
             // From here on `q.deinit` closes it.
             q.backing = backing;
         }
-        return .{ .gpa = gpa, .io = io, .file = file, .file_size = st.size, .size = q.header.size, .format = .{ .qcow2 = q } };
+        return .{ .gpa = gpa, .io = io, .file = file, .file_size = st.size, .size = q.header.size, .format = .{ .qcow2 = q }, .reader = reader };
     }
 
     pub fn close(d: *Disk) void {
@@ -180,6 +198,7 @@ pub const Disk = struct {
                 d.gpa.destroy(q);
             },
         }
+        if (d.reader) |r| d.gpa.destroy(r);
         d.file.close(d.io);
     }
 
@@ -191,7 +210,7 @@ pub const Disk = struct {
                 const got = try d.file.readPositionalAll(d.io, out, offset);
                 @memset(out[got..], 0);
             },
-            .qcow2 => |q| try q.read(d.file, d.file_size, offset, out),
+            .qcow2 => |q| _ = try q.read(offset, out),
         }
     }
 
@@ -205,11 +224,10 @@ pub const Disk = struct {
 
 pub const Qcow2 = struct {
     gpa: std.mem.Allocator,
-    io: Io,
+    source: Source,
     header: Header,
-    l1: []u64,
-    /// L2 tables read so far, by their offset in the file.
-    l2: std.AutoHashMapUnmanaged(u64, []u64) = .empty,
+    /// The L1 and L2 tables.
+    tables: Tables,
     backing: ?*Disk = null,
     backing_name: ?[]const u8 = null,
     /// The last compressed cluster, inflated (reads are often smaller than a cluster).
@@ -220,27 +238,22 @@ pub const Qcow2 = struct {
     zstd_window: ?[]u8 = null,
     stats: Stats = .{},
 
-    fn init(gpa: std.mem.Allocator, io: Io, file: Io.File, file_size: u64, head: []const u8) !Qcow2 {
+    /// `head`: the file's first 512 bytes (or all of it).
+    pub fn init(gpa: std.mem.Allocator, source: Source, head: []const u8) !Qcow2 {
         const header = try Header.parse(head);
-        const cluster_size = @as(usize, 1) << header.cluster_bits;
-        if (header.l1_offset % 512 != 0 or header.l1_offset + @as(u64, header.l1_size) * 8 > file_size) return error.Corrupt;
-        const l1 = try gpa.alloc(u64, header.l1_size);
-        errdefer gpa.free(l1);
-        if (try file.readPositionalAll(io, std.mem.sliceAsBytes(l1), header.l1_offset) != l1.len * 8) return error.Corrupt;
-        for (l1) |*e| e.* = std.mem.bigToNative(u64, e.*);
+        const cluster_size: usize = @intCast(@as(u64, 1) << header.cluster_bits);
+        const l1_bytes = @as(u64, header.l1_size) * 8;
+        if (header.l1_offset % 512 != 0 or header.l1_offset > source.size or l1_bytes > source.size - header.l1_offset) return error.Corrupt;
         const cluster = try gpa.alloc(u8, cluster_size);
         errdefer gpa.free(cluster);
         // A compressed cluster takes at most a cluster plus the sector it starts in, as stored.
-        const packed_bytes = try gpa.alloc(u8, cluster_size + 1024);
+        const packed_bytes = try gpa.alloc(u8, cluster_size + 1024 + deflate.slack);
         errdefer gpa.free(packed_bytes);
-        return .{ .gpa = gpa, .io = io, .header = header, .l1 = l1, .cluster = cluster, .packed_bytes = packed_bytes };
+        return .{ .gpa = gpa, .source = source, .header = header, .tables = .{ .gpa = gpa, .source = source }, .cluster = cluster, .packed_bytes = packed_bytes };
     }
 
-    fn deinit(q: *Qcow2) void {
-        var it = q.l2.valueIterator();
-        while (it.next()) |t| q.gpa.free(t.*);
-        q.l2.deinit(q.gpa);
-        q.gpa.free(q.l1);
+    pub fn deinit(q: *Qcow2) void {
+        q.tables.deinit();
         q.gpa.free(q.cluster);
         q.gpa.free(q.packed_bytes);
         if (q.zstd_window) |w| q.gpa.free(w);
@@ -256,28 +269,21 @@ pub const Qcow2 = struct {
     }
 
     /// The L2 entry of disk cluster `index`, 0 if its L2 table isn't allocated.
-    fn entry(q: *Qcow2, file: Io.File, file_size: u64, index: u64) !u64 {
+    fn entry(q: *Qcow2, index: u64) !u64 {
         const l2_bits = q.header.cluster_bits - 3;
-        const l1_index = index >> l2_bits;
-        const table_at = q.l1[@intCast(l1_index)] & offset_mask;
+        // (Header.parse: the L1 table has an entry for every cluster of the disk.)
+        const table_at = try q.tables.int(u64, q.header.l1_offset + 8 * (index >> l2_bits), .big) & offset_mask;
         if (table_at == 0) return 0;
-        const gop = try q.l2.getOrPut(q.gpa, table_at);
-        if (!gop.found_existing) {
-            errdefer _ = q.l2.remove(table_at);
-            if (table_at + q.clusterSize() > file_size) return error.Corrupt;
-            const table = try q.gpa.alloc(u64, @intCast(q.clusterSize() / 8));
-            errdefer q.gpa.free(table);
-            if (try file.readPositionalAll(q.io, std.mem.sliceAsBytes(table), table_at) != q.clusterSize()) return error.Corrupt;
-            for (table) |*e| e.* = std.mem.bigToNative(u64, e.*);
-            gop.value_ptr.* = table;
-        }
-        return gop.value_ptr.*[@intCast(index & ((@as(u64, 1) << l2_bits) - 1))];
+        return q.tables.int(u64, table_at + 8 * (index & ((@as(u64, 1) << l2_bits) - 1)), .big);
     }
 
-    fn read(q: *Qcow2, file: Io.File, file_size: u64, offset: u64, out: []u8) !void {
+    /// The disk's bytes at `offset` (zeros past its end); false if no data was there to read: `out` is
+    /// all zeros.
+    pub fn read(q: *Qcow2, offset: u64, out: []u8) !bool {
         const cs = q.clusterSize();
         var pos = offset;
         var done: usize = 0;
+        var any = false;
         while (done < out.len) {
             const in_cluster = pos & (cs - 1);
             const n: usize = @intCast(@min(out.len - done, cs - in_cluster));
@@ -286,22 +292,23 @@ pub const Qcow2 = struct {
                 @memset(dst, 0);
             } else {
                 const index = pos >> q.header.cluster_bits;
-                const e = try q.entry(file, file_size, index);
+                const e = try q.entry(index);
                 if (e & l2_compressed != 0) {
-                    try q.inflate(file, file_size, e, index);
+                    try q.inflate(e, index);
                     @memcpy(dst, q.cluster[@intCast(in_cluster)..][0..n]);
                     q.count(in_cluster, .compressed);
+                    any = true;
                 } else if (q.header.version == 3 and e & l2_zero != 0) {
                     @memset(dst, 0);
                     q.count(in_cluster, .zero);
                 } else if (e & offset_mask != 0) {
-                    const at = (e & offset_mask) + in_cluster;
-                    if (at + n > file_size) return error.Corrupt;
-                    if (try file.readPositionalAll(q.io, dst, at) != n) return error.Corrupt;
+                    try q.source.read((e & offset_mask) + in_cluster, dst);
                     q.count(in_cluster, .data);
+                    any = true;
                 } else if (q.backing) |b| {
                     try b.read(pos, dst);
                     q.count(in_cluster, .unallocated);
+                    any = true;
                 } else {
                     @memset(dst, 0);
                     q.count(in_cluster, .unallocated);
@@ -310,32 +317,30 @@ pub const Qcow2 = struct {
             done += n;
             pos += n;
         }
+        return any;
     }
 
     fn count(q: *Qcow2, in_cluster: u64, comptime what: std.meta.FieldEnum(Stats)) void {
         if (in_cluster == 0) @field(q.stats, @tagName(what)) += 1;
     }
 
-    /// Inflates the compressed cluster `index` (L2 entry `e`) into `q.cluster`.
-    fn inflate(q: *Qcow2, file: Io.File, file_size: u64, e: u64, index: u64) !void {
+    /// Inflates the compressed cluster `index` (L2 entry `e`) into `q.cluster`, and no more than that,
+    /// whatever it inflates to.
+    fn inflate(q: *Qcow2, e: u64, index: u64) !void {
         if (q.cluster_at == index) return;
         q.cluster_at = null;
         const x: u6 = @intCast(62 - (@as(u32, q.header.cluster_bits) - 8));
         const at = e & ((@as(u64, 1) << x) - 1);
         const sectors = (e & ~l2_compressed & ~(@as(u64, 1) << 63)) >> x;
-        if (at >= file_size) return error.Corrupt;
-        const len: usize = @intCast(@min((sectors + 1) * 512 - (at & 511), file_size - at, q.packed_bytes.len));
+        if (at >= q.source.size) return error.Corrupt;
+        const len: usize = @intCast(@min((sectors + 1) * 512 - (at & 511), q.source.size - at, q.packed_bytes.len - deflate.slack));
         const stored = q.packed_bytes[0..len];
-        if (try file.readPositionalAll(q.io, stored, at) != len) return error.Corrupt;
-        var in: Io.Reader = .fixed(stored);
-        var out: Io.Writer = .fixed(q.cluster);
+        try q.source.read(at, stored);
         const got = switch (q.header.compression) {
-            .zlib => got: {
-                var d: flate.Decompress = .init(&in, .raw, &.{});
-                break :got d.reader.streamRemaining(&out) catch return error.Corrupt;
-            },
+            .zlib => try deflate.inflate(.raw, q.packed_bytes, len, q.cluster),
             .zstd => got: {
                 if (q.zstd_window == null) q.zstd_window = try q.gpa.alloc(u8, zstd.default_window_len + zstd.block_size_max);
+                var in: Io.Reader = .fixed(stored);
                 var d: zstd.Decompress = .init(&in, q.zstd_window.?, .{});
                 // The stored bytes may go on past the frame (the rest of the last sector).
                 d.reader.readSliceAll(q.cluster) catch return error.Corrupt;
