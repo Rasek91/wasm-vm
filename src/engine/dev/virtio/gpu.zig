@@ -1044,8 +1044,8 @@ pub const Gpu = struct {
 
     /// Copies `rect` of resource `r` from its backing into its pixels, converted to RGBA: row y of
     /// the rectangle starts at `offset` + y * stride of the backing (as Linux and QEMU count). What
-    /// lies beyond the backing stays as it was. Notes the pixels that changed (`changed`), a piece
-    /// of a row at a time.
+    /// lies beyond the backing (for an offset near 2^64 too) stays as it was. Notes the pixels that
+    /// changed (`changed`), a piece of a row at a time.
     pub fn transfer(g: *Gpu, r: *const Resource, rect: Rect, offset: u64) void {
         const table = g.entries(r) orelse return;
         const pixels = g.pool(r.pixels, r.stride() * r.height).?;
@@ -1057,12 +1057,11 @@ pub const Gpu = struct {
             const row_at = (rect.y + y) * r.stride();
             var x: u32 = 0;
             while (x < rect.w) : (x += piece) {
-                const n: usize = @min(piece, rect.w - x);
+                const wanted = buf[0..@min(piece, rect.w - x)];
+                const n = backing.copy(offset +| (y * r.stride() + @as(u64, x) * 4), std.mem.sliceAsBytes(wanted)) / 4;
                 const at: usize = @intCast(row_at + @as(u64, rect.x + x) * 4);
                 const old: []u32 = @alignCast(std.mem.bytesAsSlice(u32, pixels[at..][0 .. n * 4]));
                 const new = buf[0..n];
-                @memcpy(new, old);
-                backing.copy(offset + y * r.stride() + @as(u64, x) * 4, std.mem.sliceAsBytes(new));
                 convert(r.format, new);
                 const first = std.mem.indexOfDiff(u32, old, new) orelse continue;
                 var last = n;
@@ -1105,7 +1104,7 @@ pub const Gpu = struct {
                     for (0..@min(res.height, cursor_size)) |row| {
                         const out = d.cursor[row * cursor_size * 4 ..][0 .. w * 4];
                         if (table != null) {
-                            backing.copy(row * stride, out);
+                            _ = backing.copy(row * stride, out);
                             convert(withAlpha(res.format), @alignCast(std.mem.bytesAsSlice(u32, out)));
                         } else @memcpy(out, g.pool(res.pixels, res.stride() * res.height).?[row * stride ..][0 .. w * 4]);
                     }
@@ -1453,7 +1452,8 @@ const Backing = struct {
     i: usize = 0,
     start: u64 = 0,
 
-    fn copy(b: *Backing, from: u64, out: []u8) void {
+    /// Copies the bytes from `from` on to `out`; how many there were (fewer at the backing's end).
+    fn copy(b: *Backing, from: u64, out: []u8) usize {
         if (from < b.start) {
             b.i = 0;
             b.start = 0;
@@ -1473,6 +1473,7 @@ const Backing = struct {
             done += n;
             at += n;
         }
+        return done;
     }
 };
 
@@ -1768,6 +1769,14 @@ test "Gpu: display info, resources, backing, transfers, scanout and damage" {
     try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.transfer_to_host_2d, &.{ 3, 0, 2, 1, 0, 0, 1 }));
     try std.testing.expectEqual(Resp.err_invalid_parameter, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 0, 1, 0, 0, 1 }));
     try std.testing.expectEqual(Resp.err_invalid_resource_id, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 1, 1, 0, 0, 9 }));
+
+    // Offsets beyond the backing, up to the last ones: the pixels stay.
+    var before: [4 * 3 * 4]u8 = undefined;
+    @memcpy(&before, px);
+    for ([_]u32{ 0xffff_ffff, 0xffff_fff0, 0xffff_f000 }) |low| {
+        try std.testing.expectEqual(Resp.ok_nodata, d.cmd(Cmd.transfer_to_host_2d, &.{ 0, 0, 4, 3, low, 0xffff_ffff, 1 }));
+        try std.testing.expectEqualSlices(u8, &before, px);
+    }
 
     // SET_SCANOUT: rect, scanout, resource. The page sees all of it damaged.
     try std.testing.expectEqual(Resp.err_invalid_scanout_id, d.cmd(Cmd.set_scanout, &.{ 0, 0, 4, 3, 1, 1 }));

@@ -80,6 +80,8 @@ pub const Error = error{
     TooLong,
 };
 
+/// The addresses are the guest's, so what's added to them saturates: the last addresses are outside
+/// RAM like any other that is.
 pub const Queue = struct {
     /// Queue size (QueueNum): a power of 2 up to the device's maximum.
     num: u16 = 0,
@@ -97,9 +99,9 @@ pub const Queue = struct {
     /// The head of the next available chain, if the driver made one available.
     pub fn pop(q: *Queue, m: *const Memory) ?u16 {
         if (!q.ready or q.num == 0) return null;
-        const idx = m.index(q.driver + 2) orelse return null;
+        const idx = m.index(q.driver +| 2) orelse return null;
         if (@atomicLoad(u16, idx, .acquire) == q.last_avail) return null;
-        const head = m.read(u16, q.driver + 4 + 2 * @as(u64, q.last_avail % q.num)) orelse return null;
+        const head = m.read(u16, q.driver +| 4 +| 2 * @as(u64, q.last_avail % q.num)) orelse return null;
         q.last_avail +%= 1;
         return head;
     }
@@ -107,7 +109,7 @@ pub const Queue = struct {
     /// Whether the driver made a chain available that `pop` would take.
     pub fn available(q: *const Queue, m: *const Memory) bool {
         if (!q.ready or q.num == 0) return false;
-        const idx = m.index(q.driver + 2) orelse return false;
+        const idx = m.index(q.driver +| 2) orelse return false;
         return @atomicLoad(u16, idx, .acquire) != q.last_avail;
     }
 
@@ -123,7 +125,7 @@ pub const Queue = struct {
         while (true) {
             if (i >= size or steps >= size) return error.Malformed;
             steps += 1;
-            const at = table + 16 * @as(u64, i);
+            const at = table +| 16 * @as(u64, i);
             const raw = m.bytes(at, 16) orelse return error.Malformed;
             const addr = std.mem.readInt(u64, raw[0..8], .little);
             const len = std.mem.readInt(u32, raw[8..12], .little);
@@ -162,16 +164,16 @@ pub const Queue = struct {
     /// all there).
     pub fn put(q: *Queue, m: *const Memory, head: u16, len: u32) void {
         if (q.num == 0) return;
-        const entry = q.device + 4 + 8 * @as(u64, q.used_idx % q.num);
+        const entry = q.device +| 4 +| 8 * @as(u64, q.used_idx % q.num);
         _ = m.write(u32, entry, head);
-        _ = m.write(u32, entry + 4, len);
+        _ = m.write(u32, entry +| 4, len);
         q.used_idx +%= 1;
     }
 
     /// Makes the used entries put so far visible to the driver.
     pub fn publish(q: *Queue, m: *const Memory) void {
         if (q.num == 0) return;
-        const idx = m.index(q.device + 2) orelse return;
+        const idx = m.index(q.device +| 2) orelse return;
         @atomicStore(u16, idx, q.used_idx, .release);
         m.wrote(q.device + 2 - m.base, 2);
     }
@@ -179,7 +181,7 @@ pub const Queue = struct {
     /// How many chains the driver made available that `pop` hasn't taken yet.
     pub fn availableCount(q: *const Queue, m: *const Memory) u16 {
         if (!q.ready or q.num == 0) return 0;
-        const idx = m.index(q.driver + 2) orelse return 0;
+        const idx = m.index(q.driver +| 2) orelse return 0;
         const avail = @atomicLoad(u16, idx, .acquire) -% q.last_avail;
         return if (avail > q.num) 0 else avail;
     }
@@ -188,10 +190,10 @@ pub const Queue = struct {
     /// without taking it; null if the driver hasn't made that many available.
     pub fn peek(q: *const Queue, m: *const Memory, ahead: u16) ?u16 {
         if (!q.ready or q.num == 0) return null;
-        const idx = m.index(q.driver + 2) orelse return null;
+        const idx = m.index(q.driver +| 2) orelse return null;
         const avail = @atomicLoad(u16, idx, .acquire) -% q.last_avail;
         if (ahead >= avail or avail > q.num) return null;
-        return m.read(u16, q.driver + 4 + 2 * @as(u64, (q.last_avail +% ahead) % q.num));
+        return m.read(u16, q.driver +| 4 +| 2 * @as(u64, (q.last_avail +% ahead) % q.num));
     }
 
     /// Whether the driver wants an interrupt for used buffers.
@@ -214,7 +216,7 @@ pub const Queue = struct {
             if (end <= from) continue;
             const start = @max(at, from);
             const take = @min(end - start, left);
-            const off = m.offset(d.addr + (start - at), take) orelse return null;
+            const off = m.offset(d.addr +| (start - at), take) orelse return null;
             if (n == out.len) return null;
             out[n] = .{ .offset = off, .len = @intCast(take) };
             n += 1;
@@ -351,4 +353,44 @@ test Queue {
     t.offer(&q, 6);
     try std.testing.expectEqual(6, q.pop(&m));
     try std.testing.expectEqual(0, q.last_avail);
+}
+
+test "Queue: addresses at the end of the address space are outside RAM" {
+    const t = try std.testing.allocator.create(TestRam);
+    defer std.testing.allocator.destroy(t);
+    t.* = .{};
+    const m = t.memory();
+    const base = 0x4000_0000;
+    const good: Queue = .{ .num = 8, .ready = true, .desc = base + 0x1000, .driver = base + 0x2000, .device = base + 0x3000 };
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 8, 16, 4096 }) |back| {
+        const end = 0 -% back;
+        var out: [8]Desc = undefined;
+        var pieces: [4]Piece = undefined;
+        // The rings.
+        for (0..8) |i| {
+            var q = good;
+            q.driver = end;
+            q.device = end;
+            q.last_avail = @intCast(i);
+            q.used_idx = @intCast(i);
+            try std.testing.expectEqual(null, q.pop(&m));
+            try std.testing.expectEqual(null, q.peek(&m, 1));
+            try std.testing.expect(!q.available(&m));
+            try std.testing.expectEqual(0, q.availableCount(&m));
+            _ = q.wantsInterrupt(&m);
+            q.push(&m, 1, 2);
+            q.desc = end;
+            try std.testing.expectError(error.Malformed, q.walk(&m, @intCast(i), &out));
+        }
+        try std.testing.expectEqual(0, t.writes);
+        // An indirect table, and a buffer.
+        const q = good;
+        t.desc(q.desc, 0, end, 8 * 16, flag_indirect, 0);
+        try std.testing.expectError(error.Malformed, q.walk(&m, 0, &out));
+        t.desc(q.desc, 1, end, 8192, 0, 0);
+        const chain = try q.walk(&m, 1, &out);
+        for ([_]u64{ 0, 1, 4096, 8191 }) |from| try std.testing.expectEqual(null, Queue.slice(&m, chain, false, from, 1, &pieces));
+        try std.testing.expectEqual(null, Queue.slice(&m, chain, false, 0, 8192, &pieces));
+        t.writes = 0;
+    }
 }

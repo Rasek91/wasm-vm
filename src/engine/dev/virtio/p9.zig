@@ -727,6 +727,11 @@ pub const Server = struct {
         var path: Writer = .{ .buf = &s.paths[0], .at = s.op.path.len };
         try w.int(u16, @intCast(found));
         var node = from;
+        // If the walk fails, the nodes made on the way go (they have no references yet).
+        errdefer if (node != none) {
+            s.retain(node);
+            s.release(node);
+        };
         for (names[0..found], 0..) |name, i| {
             const kind = s.op.attrs[i].kind;
             if (std.mem.eql(u8, name, "..")) {
@@ -743,15 +748,8 @@ pub const Server = struct {
             node = s.walkStep(node, name, kind, qid, ino != 0);
         }
         if (found < n) return .{ .reply = T.walk + 1 };
-        if (node == none) {
-            // Out of nodes: let go of the ones made on the way.
-            return error.TooMany;
-        }
-        s.setFid(f, newfid, node) catch |err| {
-            s.retain(node);
-            s.release(node);
-            return err;
-        };
+        if (node == none) return error.TooMany; // (walkStep let go of the ones made on the way)
+        try s.setFid(f, newfid, node);
         return .{ .reply = T.walk + 1 };
     }
 

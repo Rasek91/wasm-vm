@@ -1107,7 +1107,8 @@ test "load refuses what no machine saves: requests outside RAM, loops, numbers l
             const b = &m.blks[0];
             b.generation = 2;
             b.transport.regs = .{};
-            b.transport.regs.queues[0] = .{ .num = blk.queue_max, .ready = true };
+            // (Rings outside RAM are the guest's business.)
+            b.transport.regs.queues[0] = .{ .num = blk.queue_max, .ready = true, .desc = max, .driver = max - 15, .device = max - 4095 };
             for (&b.requests) |*q| q.state = .free;
             const two = [_]queue.Piece{ .{ .offset = 0x1000, .len = 512 }, .{ .offset = ram_len - 1536, .len = 1536 } };
             b.requests[1] = .{ .id = 0x201, .kind = blk.t_in, .sector = 2048 - 4, .len = 2048, .n_pieces = 2, .pieces = undefined, .head = 1, .state = .pending, .status = ram_len - 1 };
@@ -1216,9 +1217,6 @@ test "load refuses what no machine saves: requests outside RAM, loops, numbers l
         }
         fn readyWithoutSize(r: Rig) void {
             r.t.machine.p9.transport.regs.queues[0] = .{ .ready = true };
-        }
-        fn ringWraps(r: Rig) void {
-            r.t.machine.gpu.transport.regs.queues[0] = .{ .num = 64, .device = max - 1 };
         }
         // The shared directory.
         fn itsOwnParent(r: Rig) void {
@@ -1342,7 +1340,7 @@ test "load refuses what no machine saves: requests outside RAM, loops, numbers l
             r.t.machine.console.stats.kicks = max;
         }
     };
-    inline for (.{ "", "pieceBeyondRam", "pieceFarAway", "pieceOverflows", "writeBeyondRam", "totalTooLong", "totalTooShort", "halfSector", "beyondDisk", "sectorOverflows", "tooManyPieces", "flushWithData", "discardBeyondDisk", "otherKind", "otherId", "oldId", "statusBeyondRam", "waitsTwice", "neverWaits", "oddQueue", "largeQueue", "readyWithoutSize", "ringWraps", "itsOwnParent", "parentsInALoop", "noParent", "parentOutside", "parentFarOutside", "upwards", "aPath", "noName", "rootNamed", "rootGone", "tooFewRefs", "tooManyRefs", "notOpen", "sameFid", "fidOfNothing", "fidOutside", "tinyMessages", "pixelsOutside", "tooFewUnits", "huge", "sharedUnits", "unitsNotInUse", "longTable", "scanoutOutside", "scanoutOverflows", "scanoutOfNothing", "hugeMode", "el0OnItsOther", "noRate", "highSpeed", "counterEnds", "counterStartsLater", "insnsEnd", "floorEnds", "runningTooMany", "clockFarOff", "countedAll", "" }) |name| {
+    inline for (.{ "", "pieceBeyondRam", "pieceFarAway", "pieceOverflows", "writeBeyondRam", "totalTooLong", "totalTooShort", "halfSector", "beyondDisk", "sectorOverflows", "tooManyPieces", "flushWithData", "discardBeyondDisk", "otherKind", "otherId", "oldId", "statusBeyondRam", "waitsTwice", "neverWaits", "oddQueue", "largeQueue", "readyWithoutSize", "itsOwnParent", "parentsInALoop", "noParent", "parentOutside", "parentFarOutside", "upwards", "aPath", "noName", "rootNamed", "rootGone", "tooFewRefs", "tooManyRefs", "notOpen", "sameFid", "fidOfNothing", "fidOutside", "tinyMessages", "pixelsOutside", "tooFewUnits", "huge", "sharedUnits", "unitsNotInUse", "longTable", "scanoutOutside", "scanoutOverflows", "scanoutOfNothing", "hugeMode", "el0OnItsOther", "noRate", "highSpeed", "counterEnds", "counterStartsLater", "insnsEnd", "floorEnds", "runningTooMany", "clockFarOff", "countedAll", "" }) |name| {
         errdefer std.debug.print("case {s}\n", .{name});
         const m = &a.t.machine;
         m.resetDevices();
