@@ -16,8 +16,11 @@ const snapshot = @import("../../vm/snapshot.zig");
 
 /// The MMIO size of one slot (as on QEMU's virt board).
 pub const size = 0x200;
-/// Queues of a device at most (virtio-console's three ports and its control pair: 8).
+/// Queues in `Regs`, more than any device has but virtio-console (its first three ports and its
+/// control pair: 8). Its other queues are in `Transport.more`: another size of `Regs`, which goes into
+/// snapshots as it is, would leave every snapshot of the builds before with its disk only.
 pub const max_queues = 8;
+pub const max_more = 2;
 
 /// Feature bits every device offers.
 pub const f_version_1: u64 = 1 << 32;
@@ -101,6 +104,9 @@ pub const Transport = struct {
     gic: *Gic,
     irq: u32,
     regs: Regs = .{},
+    /// The queues from `max_queues` on (virtio-console's fourth port: it saves and loads them itself,
+    /// `saveMore`).
+    more: [max_more]Queue = @splat(.{}),
     /// The shared memory region the driver selected (SHMSel; not in `Regs`: only the 3D display
     /// has a region, and it is never snapshotted).
     shm_sel: u32 = 0,
@@ -123,6 +129,7 @@ pub const Transport = struct {
     /// Back to the reset state (the driver writes 0 to Status, or the machine resets).
     pub fn reset(t: *Transport) void {
         t.regs = .{};
+        t.more = @splat(.{});
         t.backend.reset(t.backend.ctx);
         t.update();
     }
@@ -130,7 +137,7 @@ pub const Transport = struct {
     /// Queue `index`, if the driver may use it.
     pub fn queueOf(t: *Transport, index: u32) ?*Queue {
         if (index >= t.backend.n_queues) return null;
-        return &t.regs.queues[index];
+        return if (index < max_queues) &t.regs.queues[index] else &t.more[index - max_queues];
     }
 
     /// Hands a chain back to the driver and interrupts it unless it asked not to be.
@@ -167,11 +174,26 @@ pub const Transport = struct {
     /// The registers of a snapshot, and the interrupt line as they make it.
     pub fn load(t: *Transport, r: *snapshot.Reader) snapshot.Error!void {
         t.regs = try r.value(Regs);
-        for (&t.regs.queues) |*q| {
-            if (q.num != 0 and (q.num > t.backend.queue_max or !std.math.isPowerOfTwo(q.num))) return error.Corrupt;
-            if (q.ready and q.num == 0) return error.Corrupt;
-        }
+        for (&t.regs.queues) |*q| try t.checkQueue(q);
+        t.more = @splat(.{});
         t.update();
+    }
+
+    fn checkQueue(t: *const Transport, q: *const Queue) snapshot.Error!void {
+        if (q.num != 0 and (q.num > t.backend.queue_max or !std.math.isPowerOfTwo(q.num))) return error.Corrupt;
+        if (q.ready and q.num == 0) return error.Corrupt;
+    }
+
+    /// The queues `Regs` has no room for, for a device that has them.
+    pub fn saveMore(t: *const Transport, w: *snapshot.Writer) snapshot.Error!void {
+        for (&t.more) |*q| inline for (@typeInfo(Queue).@"struct".fields) |f| try w.value(@field(q, f.name));
+    }
+
+    pub fn loadMore(t: *Transport, r: *snapshot.Reader) snapshot.Error!void {
+        for (&t.more) |*q| {
+            inline for (@typeInfo(Queue).@"struct".fields) |f| @field(q, f.name) = try r.value(f.type);
+            try t.checkQueue(q);
+        }
     }
 
     pub fn driverOk(t: *const Transport) bool {
@@ -257,7 +279,7 @@ pub const Transport = struct {
                     q.used_idx = 0;
                 }
             },
-            r_queue_notify => if (t.driverOk() and v < t.backend.n_queues and r.queues[v].ready) t.backend.notify(t.backend.ctx, v),
+            r_queue_notify => if (t.driverOk() and (t.queueOf(v) orelse return).ready) t.backend.notify(t.backend.ctx, v),
             r_interrupt_ack => {
                 r.interrupt_status &= ~v;
                 t.update();
