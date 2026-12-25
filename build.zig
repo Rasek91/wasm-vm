@@ -21,6 +21,8 @@ pub fn build(b: *std.Build) void {
 
     // The Wisp client, for the engine's network stack.
     const wisp_client = b.createModule(.{ .root_source_file = b.path("src/wisp/client.zig") });
+    // Deflate data from untrusted files: for the engine's direct loader and the disk images' tools.
+    const deflate = b.createModule(.{ .root_source_file = b.path("src/deflate.zig") });
     // The engines go out reproducible (build/wasm-reproducible.zig), except from Debug builds.
     const reproducible_module = b.createModule(.{
         .root_source_file = b.path("build/wasm-reproducible.zig"),
@@ -32,9 +34,9 @@ pub fn build(b: *std.Build) void {
         .root_module = reproducible_module,
     });
     if (memory) |m| {
-        addEngine(b, m, optimize, build_options, wisp_client, reproducible);
+        addEngine(b, m, optimize, build_options, wisp_client, deflate, reproducible);
     } else for (std.enums.values(Memory)) |m| {
-        addEngine(b, m, optimize, build_options, wisp_client, reproducible);
+        addEngine(b, m, optimize, build_options, wisp_client, deflate, reproducible);
     }
 
     // The page's two modules besides the engine read what the guest and the internet send: they keep
@@ -68,7 +70,10 @@ pub fn build(b: *std.Build) void {
     }).step);
 
     // Disk images (src/image/), for `wasm-vm image`, with the guest's /init built for aarch64 Linux.
-    const image = b.createModule(.{ .root_source_file = b.path("src/image/root.zig") });
+    const image = b.createModule(.{
+        .root_source_file = b.path("src/image/root.zig"),
+        .imports = &.{.{ .name = "deflate", .module = deflate }},
+    });
     // The page's OCI pull (#oci=): zig-out/web/ocipull.wasm, the image code of `wasm-vm image`
     // for a worker of the page (src/ocipull/).
     const ocipull = b.addExecutable(.{
@@ -169,9 +174,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = csp_module })).step);
     const engine_tests = addTest(b, test_step, "src/engine/main.zig", optimize, build_options);
     engine_tests.addImport("wisp_client", wisp_client);
-    _ = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
+    engine_tests.addImport("deflate", deflate);
+    _ = addTest(b, test_step, "src/deflate.zig", optimize, build_options);
+    const image_tests = addTest(b, test_step, "src/image/root.zig", optimize, build_options);
+    image_tests.addImport("deflate", deflate);
     // The direct loader's readers against the image tools' writers (both directories).
-    _ = addTest(b, test_step, "src/boot_test.zig", optimize, build_options);
+    const boot_tests = addTest(b, test_step, "src/boot_test.zig", optimize, build_options);
+    boot_tests.addImport("deflate", deflate);
     _ = addTest(b, test_step, "src/websocket/root.zig", optimize, build_options);
     // The guest's /init: what can run on the host (it's Linux code, built for aarch64 above).
     _ = addTest(b, test_step, "src/guest/init.zig", optimize, build_options);
@@ -335,6 +344,7 @@ fn addEngine(
     optimize: std.builtin.OptimizeMode,
     build_options: *std.Build.Module,
     wisp_client: *std.Build.Module,
+    deflate: *std.Build.Module,
     reproducible: ?*std.Build.Step.Compile,
 ) void {
     const arch: std.Target.Cpu.Arch, const max_memory: u64 = switch (memory) {
@@ -356,6 +366,7 @@ fn addEngine(
             .imports = &.{
                 .{ .name = "build_options", .module = build_options },
                 .{ .name = "wisp_client", .module = wisp_client },
+                .{ .name = "deflate", .module = deflate },
             },
         }),
     });
