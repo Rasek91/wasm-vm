@@ -49,7 +49,7 @@ import { Disk, DiskHost, MemoryStore, Overlay } from './disk.js';
 import { fileLoader } from './diskfile.js';
 import { growGpt } from './gpt.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, watch } from './retry.js';
-import { SyncFiles, opfsDirectory, packPath, syncAccess } from './opfs.js';
+import { SyncFiles, packLoader, syncAccess } from './opfs.js';
 import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
 import { ShareHost } from './share.js';
@@ -401,21 +401,6 @@ async function openOverlay(spec, dir, persist, kept = null) {
     }
   }
   return new Overlay(new MemoryStore(), spec.chunk_size, n);
-}
-
-// A disk of the page's OCI pull (oci.js): its chunks in a file of OPFS, `pack`, chunk i in slot
-// `slots[i]`, the slot at `offsets[slot]` up to the next one's (compressed: the disk's
-// `compression` says how, and Disk decompresses), or (older builds) a chunk's size each, slot k
-// at k * the chunk size.
-async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }) {
-  const names = packPath(pack).split('/');
-  const name = names.pop();
-  const file = await (await (await opfsDirectory(names.join('/'), false)).getFileHandle(name)).getFile();
-  return async (i) => {
-    const s = slots[i];
-    const [at, end] = offsets ? [offsets[s], offsets[s + 1]] : [s * chunkSize, (s + 1) * chunkSize];
-    return file.slice(at, end).arrayBuffer();
-  };
 }
 
 // vCPU 0's worker, while the guest runs: one more shared folder (`add`, share.js ShareHost.add), or one

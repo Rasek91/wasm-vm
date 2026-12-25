@@ -65,6 +65,8 @@
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
 //   at               the snapshot its present state comes from, the one that one came from, and so on: their ids
 //                    (snaptree.js; one from before that has none)
+//   noShare          true: made of a machine's file (export.js) without the visitor's yes to their shared folder. A page
+//                    whose URL names none gives it none (share.js defaultShare, settings.js settingsOf)
 // }
 // What's to come needs a page that knows it: `placeOf` refuses a `base` it doesn't. (A VM generation ID isn't
 // kept: every boot and every resume gets a new one, worker.js.)

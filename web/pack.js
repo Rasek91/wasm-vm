@@ -24,6 +24,8 @@
 // - Version 1 (read only): parts: [{ name, bytes, sha256 (hex) }], the parts back to back. A chunks
 //   part is the chunk count (u32), the chunk size (u32), per chunk its index and compressed length
 //   (u32 each), then the chunks (chunks layout 1).
+// - Version 3 is a whole VM (export.js, which says what its `meta` and parts are): kind 'wasm-vm vm', the rest
+//   as in version 2. The pages from before it say that they don't read that version.
 // A format 1 machine file (uncompressed, from before #67) is compressed while it's exported.
 
 export const FORMAT = 'deflate-raw';
@@ -39,7 +41,10 @@ export const FAILED = 3;
 
 export const MAGIC = 'wasm-vm-snapshot';
 export const EXPORT_VERSION = 2;
-const READS = [1, 2]; // the export versions read
+export const SNAPSHOT = 'wasm-vm snapshot';
+export const VM = 'wasm-vm vm';
+const VM_VERSION = 3;
+const READS = { [SNAPSHOT]: [1, EXPORT_VERSION], [VM]: [VM_VERSION] }; // the export versions read
 export const RECORD_BYTES = 4 << 20;
 export const RECORD_HEAD = 40;
 export const END = 0xffffffff;
@@ -355,8 +360,54 @@ export class ChunksCheck {
   }
 }
 
-// Writes an export file (version 2) as it's made, to `sink`: an async function given each piece of
-// the file once, in order (it may keep it: the writer doesn't touch it again). begin(meta, names),
+// The chunks of a chunks part (layout 2, of chunks of `chunkSize` bytes) as it streams by: push(bytes) gives those
+// that are whole now, { index, bytes (compressed) }; then end(). Their indexes are for who reads them to check.
+// Throws like readChunks.
+export class ChunkFeed {
+  constructor(chunkSize, what) {
+    Object.assign(this, { chunkSize, what, buffer: new Uint8Array(4), got: 0, head: null, started: false });
+  }
+
+  bad(why) {
+    return new Error(`${this.what}'s chunks are damaged (${why})`);
+  }
+
+  push(bytes) {
+    const out = [];
+    for (let at = 0; at < bytes.length;) {
+      const k = Math.min(this.buffer.length - this.got, bytes.length - at);
+      this.buffer.set(bytes.subarray(at, at + k), this.got);
+      this.got += k;
+      at += k;
+      if (this.got < this.buffer.length) break;
+      const whole = this.buffer;
+      const view = new DataView(whole.buffer);
+      this.got = 0;
+      if (!this.started) {
+        if (view.getUint32(0, true) !== this.chunkSize) throw this.bad(`chunks of ${view.getUint32(0, true)} bytes, not ${this.chunkSize}`);
+        this.started = true;
+      } else if (this.head === null) {
+        this.head = { index: view.getUint32(0, true), length: view.getUint32(4, true) };
+        // (What deflate makes of a chunk that it can't make smaller is hardly longer.)
+        if (this.head.length === 0 || this.head.length > this.chunkSize + (this.chunkSize >> 6) + 4096) throw this.bad(`chunk ${this.head.index} has ${this.head.length} bytes`);
+        this.buffer = new Uint8Array(this.head.length);
+        continue;
+      } else {
+        out.push({ index: this.head.index, bytes: whole });
+        this.head = null;
+      }
+      this.buffer = new Uint8Array(8);
+    }
+    return out;
+  }
+
+  end() {
+    if (!this.started || this.head !== null || this.got > 0) throw this.bad('too short');
+  }
+}
+
+// Writes an export file (version 2, or 3 for a VM) as it's made, to `sink`: an async function given each piece of
+// the file once, in order (it may keep it: the writer doesn't touch it again). begin(meta, names, kind),
 // then for each part in that order part(name) and write(bytes) as often as needed, then end(): the
 // file's length.
 export class ExportWriter {
@@ -370,14 +421,15 @@ export class ExportWriter {
     this.bytes = 0;
   }
 
-  async begin(meta, names) {
+  async begin(meta, names, kind = SNAPSHOT) {
     this.names = names;
-    const manifest = new TextEncoder().encode(JSON.stringify({ kind: 'wasm-vm snapshot', version: EXPORT_VERSION, meta, parts: names.map((name) => ({ name })) }));
-    if (manifest.length > MAX_MANIFEST) throw new Error('the snapshot\'s manifest is too long');
+    const version = READS[kind].at(-1);
+    const manifest = new TextEncoder().encode(JSON.stringify({ kind, version, meta, parts: names.map((name) => ({ name })) }));
+    if (manifest.length > MAX_MANIFEST) throw new Error('the export\'s manifest is too long');
     const prefix = new Uint8Array(PREFIX + manifest.length);
     prefix.set(new TextEncoder().encode(MAGIC));
     const view = new DataView(prefix.buffer);
-    view.setUint32(16, EXPORT_VERSION, true);
+    view.setUint32(16, version, true);
     view.setUint32(20, manifest.length, true);
     prefix.set(new Uint8Array(await crypto.subtle.digest('SHA-256', manifest)), 24);
     prefix.set(manifest, PREFIX);
@@ -482,51 +534,85 @@ class StreamReader {
   }
 }
 
-// Reads an export file (a ReadableStream of its bytes; `size` its length if known) part by part,
+// What an export file is, by its first bytes: SNAPSHOT or VM, or null if it's none (of a version this page knows).
+export async function exportKind(file) {
+  const head = new Uint8Array(await file.slice(0, 20).arrayBuffer());
+  if (head.length < 20 || new TextDecoder().decode(head.subarray(0, MAGIC.length)) !== MAGIC) return null;
+  const version = new DataView(head.buffer).getUint32(16, true);
+  return Object.keys(READS).find((kind) => READS[kind].includes(version)) ?? null;
+}
+
+// What the errors of an export's reading call it.
+const fileName = (kind) => (kind === VM ? 'the machine\'s file' : 'the snapshot file');
+
+// Reads an export's start from StreamReader `r`: { manifest, version, bytes (where its parts begin) }.
+async function readStart(r, kind) {
+  const what = fileName(kind);
+  const damaged = (why) => new Error(`${what} is damaged (${why})`);
+  const truncated = () => new Error(`${what} is truncated (${r.count} bytes)`);
+  const prefix = await r.read(PREFIX);
+  if (prefix.length === 0) throw new Error(`${what} is empty`);
+  if (prefix.length < MAGIC.length || new TextDecoder().decode(prefix.subarray(0, MAGIC.length)) !== MAGIC) {
+    throw new Error(kind === VM ? 'not a wasm-vm machine\'s file (its magic is wrong)' : 'not a wasm-vm snapshot export (its magic is wrong)');
+  }
+  if (prefix.length < PREFIX) throw truncated();
+  const view = new DataView(prefix.buffer);
+  const version = view.getUint32(16, true);
+  if (READS[kind === VM ? SNAPSHOT : VM].includes(version)) {
+    throw new Error(kind === VM ? 'the file is a snapshot, not a whole machine: open the console of the machine it is of, and import it there' :
+      'the file is a whole machine, not a snapshot: open it on the start page');
+  }
+  if (!READS[kind].includes(version)) throw new Error(`${what} is of export version ${version}: this page reads version${READS[kind].length > 1 ? 's' : ''} ${READS[kind].join(' and ')}`);
+  const manifestBytes = view.getUint32(20, true);
+  if (manifestBytes > MAX_MANIFEST) throw damaged('its manifest is too long');
+  const manifestRaw = await r.read(manifestBytes);
+  if (manifestRaw.length < manifestBytes) throw truncated();
+  if ((await sha256Hex(manifestRaw)) !== hexOf(prefix.subarray(24, 56))) throw damaged('its manifest doesn\'t match its hash');
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestRaw));
+  } catch {
+    throw damaged('its manifest doesn\'t parse');
+  }
+  const ok = manifest?.kind === kind && manifest.version === version && typeof manifest.meta === 'object' && manifest.meta !== null &&
+    (kind === VM || (typeof manifest.meta.id === 'string' && /^[\w-]+$/.test(manifest.meta.id) && Array.isArray(manifest.meta.disks))) && Array.isArray(manifest.parts) &&
+    manifest.parts.every((p) => typeof p?.name === 'string' &&
+      (version !== 1 || (Number.isSafeInteger(p.bytes) && p.bytes >= 0 && /^[0-9a-f]{64}$/.test(p.sha256)))) &&
+    new Set(manifest.parts.map((p) => p.name)).size === manifest.parts.length;
+  if (!ok) throw damaged(`its manifest isn't a ${kind === VM ? 'machine' : 'snapshot'}'s`);
+  return { manifest, version, bytes: PREFIX + manifestBytes };
+}
+
+// An export file's `meta` (`source`: a Blob of it), nothing after it read or checked.
+export async function readMeta(source, kind) {
+  const r = new StreamReader(source.stream());
+  try {
+    return (await readStart(r, kind)).manifest.meta;
+  } finally {
+    r.cancel();
+  }
+}
+
+// Reads an export file of `kind` (a ReadableStream of its bytes; `size` its length if known) part by part,
 // checking every hash as it goes, without keeping it: once the manifest is read and checked,
-// manifest(meta, version) (which may throw: nothing is read further); then for each part in order
+// manifest(meta, version, the parts' names) (which may throw: nothing is read further); then for each part in order
 // open(name) gives where its bytes go (null: nowhere): { write(bytes) (async), close() (async) },
 // closed after its last bytes. Throws with what's wrong: not an export, another version, truncated,
 // damaged. Returns { meta, version }. (A part found damaged may have been given to its sink in part
 // already: the caller throws what it wrote away.)
-export async function readExport(stream, { size = null, manifest: onManifest = async () => {}, open = async () => null } = {}) {
+export async function readExport(stream, { kind = SNAPSHOT, size = null, manifest: onManifest = async () => {}, open = async () => null } = {}) {
   const r = new StreamReader(stream);
-  const truncated = (detail) => new Error(`the snapshot file is truncated (${detail})`);
-  const damaged = (why) => new Error(`the snapshot file is damaged (${why})`);
+  const truncated = (detail) => new Error(`${fileName(kind)} is truncated (${detail})`);
+  const damaged = (why) => new Error(`${fileName(kind)} is damaged (${why})`);
   try {
-    const prefix = await r.read(PREFIX);
-    if (prefix.length === 0) throw new Error('the snapshot file is empty');
-    if (prefix.length < MAGIC.length || new TextDecoder().decode(prefix.subarray(0, MAGIC.length)) !== MAGIC) {
-      throw new Error('not a wasm-vm snapshot export (its magic is wrong)');
-    }
-    if (prefix.length < PREFIX) throw truncated(`${prefix.length} bytes`);
-    const view = new DataView(prefix.buffer);
-    const version = view.getUint32(16, true);
-    if (!READS.includes(version)) throw new Error(`the snapshot file is of export version ${version}: this page reads versions ${READS.join(' and ')}`);
-    const manifestBytes = view.getUint32(20, true);
-    if (manifestBytes > MAX_MANIFEST) throw damaged('its manifest is too long');
-    const manifestRaw = await r.read(manifestBytes);
-    if (manifestRaw.length < manifestBytes) throw truncated(`${r.count} bytes`);
-    if ((await sha256Hex(manifestRaw)) !== hexOf(prefix.subarray(24, 56))) throw damaged('its manifest doesn\'t match its hash');
-    let manifest;
-    try {
-      manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestRaw));
-    } catch {
-      throw damaged('its manifest doesn\'t parse');
-    }
-    const ok = manifest?.kind === 'wasm-vm snapshot' && manifest.version === version && typeof manifest.meta?.id === 'string' &&
-      /^[\w-]+$/.test(manifest.meta.id) && Array.isArray(manifest.meta.disks) && Array.isArray(manifest.parts) &&
-      manifest.parts.every((p) => typeof p?.name === 'string' &&
-        (version !== 1 || (Number.isSafeInteger(p.bytes) && p.bytes >= 0 && /^[0-9a-f]{64}$/.test(p.sha256)))) &&
-      new Set(manifest.parts.map((p) => p.name)).size === manifest.parts.length;
-    if (!ok) throw damaged('its manifest isn\'t a snapshot\'s');
-    const total = version === 1 ? PREFIX + manifestBytes + manifest.parts.reduce((n, p) => n + p.bytes, 0) : null;
+    const { manifest, version, bytes: startBytes } = await readStart(r, kind);
+    const total = version === 1 ? startBytes + manifest.parts.reduce((n, p) => n + p.bytes, 0) : null;
     if (total !== null && size !== null && size < total) throw truncated(`${size} of ${total} bytes`);
     if (total !== null && size !== null && size > total) throw damaged(`${size - total} bytes too many`);
-    for (const name of ['machine', ...manifest.meta.disks.map((_, k) => `chunks${k}`)]) {
+    for (const name of kind === VM ? [] : ['machine', ...manifest.meta.disks.map((_, k) => `chunks${k}`)]) {
       if (!manifest.parts.some((p) => p.name === name)) throw damaged(`it has no ${name}`);
     }
-    await onManifest(manifest.meta, version);
+    await onManifest(manifest.meta, version, manifest.parts.map((p) => p.name));
     if (version === 1) {
       for (const p of manifest.parts) {
         const sink = await open(p.name);

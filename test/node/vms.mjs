@@ -12,6 +12,8 @@
 // removed: interrupted at every step), and what the start page's list says of each: its state (from
 // the locks and the records), its size, its name. And VMs of a disk file (web/diskfile.js, its
 // worker): read in place or copied, one that changed, what goes with them.
+// Exports (web/export.js): a disk as a raw image, and a whole VM as a file that another browser makes one of
+// again, in full, interrupted, damaged and made up by somebody.
 // Part of `zig build test`:
 //   node test/node/vms.mjs
 import assert from 'node:assert/strict';
@@ -222,7 +224,7 @@ async function on(place, f, specs = disks) {
   for (const [k, d] of specs.entries()) {
     const store = await SyncFiles.open(place.disks[k], ['index', 'data']);
     const disk = new Disk({ base: null, ...d }, { overlay: new Overlay(store, d.chunk_size, d.chunks.length), verify: false,
-      load: async (i) => new Uint8Array(CHUNK).fill(0xa0 + i).buffer });
+      load: d.base ? null : async (i) => new Uint8Array(CHUNK).fill(0xa0 + i).buffer });
     disk.id = d.id;
     open.push(disk);
   }
@@ -1888,6 +1890,625 @@ async function withCds(vm, file, f) {
   // Ejected in the page that inserted it: gone at once.
   a = await ejectCd(a.id, 2);
   assert.deepEqual(under('wasm-vm/files/'), []);
+}
+
+// --- Exports. ---
+
+const { exportDisk, exportVm, importVm, quiet, readVmFile } = await import('../../web/export.js');
+const { ExportWriter, exportKind, readExport, SNAPSHOT, VM } = await import('../../web/pack.js');
+const FileWorker = globalThis.Worker;
+globalThis.Worker = class {
+  constructor(url, options) {
+    if (!/pack-worker/.test(url)) return new FileWorker(url, options);
+    return { postMessage(m) {
+      deflate(m.bytes).then((bytes) => this.onmessage({ data: { type: 'deflated', id: m.id, bytes } }));
+    }, terminate() {} };
+  }
+};
+// A file as save.js writes it: { bytes, holes (how many bytes were skipped), size (what it was said to have), state }.
+const target = () => {
+  const pieces = [];
+  return {
+    holes: 0, size: undefined, state: 'new',
+    async start(size) {
+      assert.equal(this.state, 'new');
+      Object.assign(this, { size, state: 'open' });
+    },
+    async write(bytes) {
+      assert.equal(this.state, 'open');
+      pieces.push(Buffer.from(bytes));
+    },
+    async skip(n) {
+      this.holes += n;
+      await this.write(new Uint8Array(n));
+    },
+    async end() {
+      this.state = 'whole';
+    },
+    async abort() {
+      this.state = 'aborted';
+    },
+    get bytes() {
+      return new Uint8Array(Buffer.concat(pieces));
+    },
+  };
+};
+
+// An image of 4 KiB chunks (smaller than the exports' units) and one of 128 KiB, fetched and checked.
+const served = new Map();
+const imageDisk = async (chunkSize, bytes) => {
+  const chunks = [];
+  for (const byte of bytes) {
+    const chunk = byte === null ? null : new Uint8Array(chunkSize).fill(byte);
+    const name = chunk && hex(await sha256(chunk)).slice(0, 32);
+    if (chunk) served.set(name, chunk);
+    chunks.push(name);
+  }
+  const d = { base: 'http://page.test/image/', size: chunkSize * bytes.length, chunk_size: chunkSize, compression: 'none', chunks };
+  return { ...d, id: await diskId(d) };
+};
+const small = await imageDisk(4096, Array.from({ length: 40 }, (_, i) => (i < 3 ? i + 1 : i === 21 ? 9 : null)));
+const big = await imageDisk(128 << 10, [1, null, 2, 3]);
+globalThis.fetch = async (url) => {
+  const chunk = served.get(String(url).split('/').pop());
+  return new Response(chunk ?? null, { status: chunk ? 200 : 404 });
+};
+const imageOf = { image, disks: [small, big], name: 'Exported' };
+// (As `on`, with this image's disks.)
+const running = async (vm, f) => {
+  const specs = vmDisks(vm, imageOf.disks);
+  return on(placeOf(vm, imageOf.disks), f, specs);
+};
+const same = (a, b, what) => assert.ok(Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0, what);
+const exported = async (vm, k, more = {}, specs = vmDisks(vm, imageOf.disks)) => {
+  const out = target();
+  await quiet(vm.id, more.from ?? null, (now) => exportDisk(now, k, { disks: specs, format: 'raw', out, ...more }));
+  assert.equal(out.state, 'whole');
+  return out;
+};
+
+// A disk is what the guest sees: the image under the VM's writes, zeros where it cleared or never wrote, whatever
+// size it has; as it is now, or as a snapshot has it (while the VM runs too). Empty parts are skipped.
+{
+  root = new FakeDir();
+  held.clear();
+  const vm = await createVm({ ...imageOf, disks: imageOf.disks, size: 60 * 4096, blank: [3 * (128 << 10)] });
+  const want = [new Uint8Array(60 * 4096), new Uint8Array(4 * (128 << 10)), new Uint8Array(3 * (128 << 10))];
+  for (const [d, spec] of [[want[0], small], [want[1], big]]) spec.chunks.forEach((h, i) => h && d.set(served.get(h), i * spec.chunk_size));
+  const check = async (from = null, now = want) => {
+    for (const k of now.keys()) {
+      const out = await exported(vm, k, { from });
+      same(out.bytes, now[k], `disk ${k}`);
+      assert.equal(out.size, now[k].length);
+      let holes = 0;
+      for (let at = 0; at < now[k].length; at += k === 0 ? 64 << 10 : 128 << 10) {
+        const part = now[k].subarray(at, at + (k === 0 ? 64 << 10 : 128 << 10));
+        if (part.every((b) => b === 0)) holes += part.length;
+      }
+      assert.equal(out.holes, holes, `disk ${k}'s holes`);
+    }
+  };
+  await check();
+  const put = async (k, at, byte, n) => {
+    want[k].fill(byte, at, at + n);
+    await running(vm, (d) => d[k].write(at, [new Uint8Array(n).fill(byte)]));
+  };
+  await put(0, 5000, 0x51, 9000);
+  await put(0, 59 * 4096 + 100, 0x52, 50);
+  await put(1, 128 << 10, 0x53, 4096);
+  await put(1, 256 << 10, 0, 128 << 10); // (zeros written, over the image's)
+  await put(2, 300_000, 0x54, 1000);
+  await running(vm, (d) => d[1].zeroes(3 * (128 << 10), 128 << 10));
+  want[1].fill(0, 3 * (128 << 10));
+  await check();
+  const then = want.map((w) => w.slice());
+  const specs = vmDisks(vm, imageOf.disks);
+  const m = await saveDisks({ disks: specs, place: placeOf(vm, imageOf.disks), meta: { id: 'before', created: 1, imageId } });
+  await put(0, 5000, 0x61, 9000);
+  await put(2, 0, 0x62, 128 << 10);
+  await check();
+  await check(m, then);
+  // While it runs, only the snapshot's. (Its lock, and an older page's, which holds only the files.)
+  await running(vm, async () => {
+    await assert.rejects(exported(vm, 0), /another tab still uses its disk/);
+    await locks.request(`wasm-vm vm ${vm.id}`, { mode: 'shared' }, async () => {
+      await assert.rejects(exported(vm, 0), /open in a tab/);
+      await check(m, then);
+    });
+  });
+  // Stopped, or with a chunk that isn't the image's: no file, and the disk is free again.
+  const out = target();
+  const stop = new AbortController();
+  await assert.rejects(quiet(vm.id, null, (now) => exportDisk(now, 1, { disks: specs, format: 'raw', out, signal: stop.signal, say: () => stop.abort() })), { name: 'AbortError' });
+  assert.equal(out.state, 'aborted');
+  const real = served.get(big.chunks[0]);
+  served.set(big.chunks[0], new Uint8Array(128 << 10).fill(0xee));
+  await assert.rejects(exported(vm, 1), /content hashes to/);
+  served.set(big.chunks[0], real);
+  await check();
+  // (A CD image is only inserted: it's nobody's disk.)
+  await assert.rejects(exportDisk({ ...vm, disks: [...vm.disks, { readOnly: true }] }, 3, { disks: specs, format: 'raw', out: target() }), /CD\/DVD/);
+}
+
+// What a machine is, wherever it is: its disks' bytes now and in each snapshot, and what its snapshots say.
+const stateOf = async (vm, specs, open = running) => {
+  const disks = [];
+  for (const k of vm.disks.keys()) disks.push((await exported(vm, k, {}, specs)).bytes);
+  const snaps = [];
+  for (const m of await vmSnapshots(vm)) {
+    const bytes = m.disks.some((d) => d.pending) ? null : await Promise.all(vm.disks.map(async (_, k) => (await exported(vm, k, { from: m }, specs)).bytes));
+    snaps.push({ id: m.id, created: m.created, name: m.name, suspended: m.suspended, disksOnly: m.disksOnly, imageId: m.imageId, bytes });
+  }
+  return { disks, snaps };
+};
+const equalStates = (a, b) => {
+  a.disks.forEach((d, k) => same(d, b.disks[k], `disk ${k}`));
+  assert.deepEqual(b.snaps.map(({ bytes: _, ...m }) => m), a.snaps.map(({ bytes: _, ...m }) => m));
+  a.snaps.forEach((m, j) => m.bytes?.forEach((d, k) => same(d, b.snaps[j].bytes[k], `disk ${k} of ${m.id}`)));
+};
+const machineFile = async (vm, specs, more = {}) => {
+  const out = target();
+  await quiet(vm.id, null, (now) => exportVm(now, { disks: specs, out, ...more }));
+  assert.deepEqual([out.state, out.size], ['whole', null]);
+  return new Blob([out.bytes]);
+};
+// A machine's file as somebody could make it: `change(meta, parts)` on what's in `file`, its hashes made anew.
+const forged = async (file, change) => {
+  const parts = new Map();
+  const { meta } = await readExport(file.stream(), { kind: VM, open: async (name) => {
+    parts.set(name, []);
+    return { write: async (b) => parts.get(name).push(Buffer.from(b)), close: async () => parts.set(name, Buffer.concat(parts.get(name))) };
+  } });
+  change(meta, parts);
+  const pieces = [];
+  const w = new ExportWriter(async (b) => pieces.push(Buffer.from(b)));
+  await w.begin(meta, [...parts.keys()], VM);
+  for (const [name, bytes] of parts) {
+    await w.start(name);
+    await w.write(bytes);
+  }
+  await w.end();
+  return new Blob(pieces);
+};
+const nothingNew = async (before) => assert.deepEqual(files(), before);
+
+// A whole VM, in another browser: the same disks and snapshots, its state suspended as it was, a record of its own.
+{
+  root = new FakeDir();
+  held.clear();
+  const settings = { ram: '512', smp: '2', net: 'wisp', share: 'opfs', shareDir: '', publish: '2222:22', token: 'secret', wisp: 'wss://x/' };
+  const vm = await createVm({ ...imageOf, size: 60 * 4096, blank: [3 * (128 << 10)], settings });
+  const specs = vmDisks(vm, imageOf.disks);
+  const place = placeOf(vm, imageOf.disks);
+  await running(vm, async (d) => {
+    await d[0].write(0, [new Uint8Array(20_000).fill(0x11)]);
+    await d[1].zeroes(0, 128 << 10);
+  });
+  await saveDisks({ disks: specs, place, meta: { id: 'first', created: 1000, name: 'First', imageId } });
+  await running(vm, async (d) => {
+    await d[0].write(0, [new Uint8Array(8192).fill(0x12)]);
+    await d[2].write(140_000, [new Uint8Array(100).fill(0x13)]);
+  });
+  await saveDisks({ disks: specs, place, meta: { id: 'second', created: 2000, imageId } });
+  // (With a machine: one it was suspended in.)
+  const put = async (path, data) => {
+    const f = await SyncFiles.open(path.replace(/\/[^/]*$/, ''), [path.split('/').pop()]);
+    f.truncate(path.split('/').pop(), 0);
+    f.write(path.split('/').pop(), 0, data);
+    f.close();
+  };
+  const machine = crypto.getRandomValues(new Uint8Array(5000));
+  await put(`${place.snapshots}/second/machine`, machine);
+  await updateMeta(place, 'second', (m) => ({ ...m, disksOnly: undefined, suspended: true, mem: '32', name: 'A\u202e', picture: 'javascript:x' }));
+  // (And an import that no page resumed yet: its chunks beside it.)
+  const imported = `${place.snapshots}/import`;
+  for (const k of [0, 1, 2]) {
+    await put(`${imported}/disk${k}`, new Uint8Array(0));
+    await put(`${imported}/import${k}`, new Uint8Array([0, k === 0 ? 16 : 0, k === 0 ? 0 : 2, 0]));
+  }
+  await put(`${imported}/meta.json`, new TextEncoder().encode(JSON.stringify({ id: 'import', created: 500, imageId, mem: '32', disksOnly: true, bytes: 0, imported: { name: 'x.snapshot', at: 3 },
+    disks: specs.map((d) => ({ id: d.id, pending: true, layout: 2 })) })));
+
+  const before = await stateOf(vm, specs);
+  const shares = [];
+  const file = await machineFile(vm, specs, { settings, say: (share) => shares.push(share) });
+  assert.equal(shares.at(-1), 1);
+  equalStates(before, await stateOf(vm, specs));
+  assert.ok(!Buffer.from(await file.arrayBuffer()).includes('secret'));
+  assert.deepEqual([await exportKind(file), await exportKind(new Blob(['x'])), await exportKind(new Blob([new Uint8Array(100)]))], [VM, null, null]);
+  const info = await readVmFile(file);
+  assert.deepEqual([info.name, info.image, info.snapshots, info.suspended, info.settings.net, info.settings.token], ['Exported', image, 3, true, 'wisp', undefined]);
+  // (Not a snapshot's file, and the other way round.)
+  await assert.rejects(importSnapshot(file, { imageId, disks: specs, place }), /a whole machine, not a snapshot/);
+  const one = await exportBlob((await vmSnapshots(vm)).find((m) => m.id === 'first'), place);
+  assert.equal(await exportKind(one), SNAPSHOT);
+  await assert.rejects(readVmFile(one), /a snapshot, not a whole machine/);
+
+  const here = { root, ids: new Set((await listVms()).map((v) => v.id)) };
+  root = new FakeDir();
+  const copy = await importVm(file, { name: 'Moved' });
+  assert.deepEqual([copy.format, copy.name, copy.image, copy.mac, copy.lastRun, copy.default], [1, 'Moved', image, vm.mac, null, undefined]);
+  assert.ok(!here.ids.has(copy.id));
+  // (Without a yes no network, no ports and no shared folder.)
+  assert.deepEqual(copy.settings, { ram: '512', smp: '2', net: 'none', share: 'none', shareDir: '', shareRo: '', publish: '' });
+  assert.deepEqual(copy.disks.map((d) => d.store), [0, 1, 2].map((k) => `vms/${copy.id}/disks/${k}`));
+  equalStates({ ...before, snaps: before.snaps.map((m) => ({ ...m, name: m.id === 'second' ? 'A' : m.name })) }, await stateOf(copy, specs));
+  const moved = placeOf(copy, imageOf.disks);
+  assert.equal(files()[`${moved.snapshots}/second/machine`], Buffer.from(machine).toString('hex'));
+  const snaps = await vmSnapshots(copy);
+  assert.deepEqual([snaps[0].picture, snaps[0].bytes, suspendedAs(copy, snaps)?.id, snaps[2].imported.name], [undefined, 5000, 'second', 'x.snapshot']);
+  assert.deepEqual(under('wasm-vm/').filter((f) => /copying/.test(f)), []);
+  // It runs, on overlays of its own: what's written leaves the snapshots alone, and their compaction keeps them.
+  await running(copy, (d) => d[0].write(0, [new Uint8Array(20_000).fill(0x77)]));
+  await running(copy, (d) => compactOverlay(d[0].id, d[0].overlay, moved.snapshots));
+  const later = await stateOf(copy, specs);
+  assert.equal(later.disks[0][0], 0x77);
+  equalStates({ disks: [], snaps: later.snaps }, { disks: [], snaps: (await stateOf(copy, specs)).snaps });
+  same(later.snaps.find((m) => m.id === 'first').bytes[0], before.snaps.find((m) => m.id === 'first').bytes[0]);
+  await removeVm(copy.id);
+  assert.deepEqual(under('wasm-vm/vms/'), []);
+
+  // With a yes, what it reached; in the browser it's from another address; without its snapshots, if so.
+  root = here.root;
+  const again = await importVm(file, { reach: true });
+  assert.deepEqual([again.settings.net, again.settings.publish, again.name], ['wisp', '2222:22', 'Exported 2']);
+  assert.notEqual(again.mac, vm.mac);
+  assert.match(again.mac, /^52:54:00(:[0-9a-f]{2}){3}$/);
+  equalStates(await stateOf(vm, specs), before);
+  const bare = await importVm(await machineFile(vm, specs, { snapshots: false }), {});
+  assert.deepEqual([await vmSnapshots(bare), bare.settings], [[], { net: 'none', share: 'none', shareDir: '', shareRo: '', publish: '' }]);
+  same((await stateOf(bare, specs)).disks[0], before.disks[0]);
+
+  // Interrupted at every step, stopped or without room: nothing of it is there (or what the next page removes).
+  root = new FakeDir();
+  Object.assign(disk, { steps: 0, limit: Infinity });
+  await importVm(file, {});
+  const steps = disk.steps;
+  assert.ok(steps > 30, `${steps} steps`);
+  for (let limit = 0; limit < steps; limit++) {
+    root = new FakeDir();
+    Object.assign(disk, { steps: 0, limit });
+    const whole = await importVm(file, {}).catch(() => null);
+    disk.limit = Infinity;
+    await removeHalfCopies();
+    // (All there but for the removal of its mark.)
+    if (whole) assert.ok(limit >= steps - 1);
+    assert.equal((await listVms()).length, whole ? 1 : 0, `step ${limit}`);
+    if (!whole) assert.deepEqual(under('wasm-vm/vms/'), [], `step ${limit}`);
+  }
+  root = new FakeDir();
+  const empty = files();
+  const stop = new AbortController();
+  await assert.rejects(importVm(file, { signal: stop.signal, say: () => stop.abort() }), { name: 'AbortError' });
+  await nothingNew(empty);
+  room = { quota: 1e7, usage: 1e7 };
+  await assert.rejects(importVm(file, {}), /this machine needs 1 MB/);
+  room = { quota: 1e9, usage: 0 };
+  disk.quota = true;
+  await assert.rejects(importVm(file, {}), /storage is full: nothing was imported/);
+  disk.quota = false;
+  await nothingNew(empty);
+
+  // Damaged anywhere, or cut off anywhere: refused.
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  for (let at = 0; at < bytes.length; at += Math.ceil(bytes.length / 150)) {
+    const broken = bytes.slice();
+    broken[at] ^= 0x10;
+    await assert.rejects(importVm(new Blob([broken]), {}), `byte ${at}`);
+    await assert.rejects(importVm(new Blob([bytes.subarray(0, at)]), {}), /truncated|empty|its magic is wrong/, `${at} bytes`);
+  }
+  await nothingNew(empty);
+
+  // Made up by somebody, with hashes that fit.
+  const text = (x) => Buffer.from(JSON.stringify(x));
+  const meta = (j, change) => (m, parts) => parts.set(`meta${j}`, text({ ...JSON.parse(parts.get(`meta${j}`)), ...change }));
+  const patch = (name, at, value) => (m, parts) => parts.get(name).writeUInt32LE(value, at);
+  for (const [what, change, why] of [
+    ['its machine', (m) => (m.vm = null), /its machine/],
+    ['five disks', (m) => m.vm.disks.push(...m.vm.disks), /its machine/],
+    ['a disk of another kind', (m) => (m.vm.disks[0].base = { url: 'https://evil.test/' }), /disk 1/],
+    ['a disk of no whole chunks', (m) => (m.vm.disks[0].size += 512), /disk 1/],
+    ['a huge disk', (m) => (m.vm.disks[2].size = 2 ** 50), /disk 3/],
+    ['tiny chunks', (m) => (m.vm.disks[2].chunkSize = 1), /disk 3/],
+    ['a serial number', (m) => (m.vm.disks[2].serial = 'x'.repeat(100)), /serial/],
+    ['an image without a hash', (m) => (m.vm.image.id = '../..'), /its image/],
+    ['neither image nor disk', (m) => (m.vm.image = null), /disk 1/],
+    ['more slots than chunks', (m) => m.vm.disks[0].slots++, /disk 1 is too short/],
+    ['fewer', (m) => m.vm.disks[0].slots--, /disk 1's/],
+    ['no table', (m, parts) => parts.delete('index0'), /its parts/],
+    ['a part more', (m, parts) => parts.set('data3', Buffer.from('x')), /its parts/],
+    ['a part of a directory', (m, parts) => parts.set('../x', Buffer.from('x')), /its parts/],
+    ['a snapshot less', (m) => m.snapshots--, /its parts/],
+    ['snapshots without end', (m) => (m.snapshots = 1e9), /its snapshots/],
+    ['a slot past the end', patch('index0', 0, 1000), /points to no chunk/],
+    ['a slot twice', (m, parts) => parts.get('index0').copy(parts.get('index0'), 4, 0, 4), /points to no chunk/],
+    ['a snapshot\'s slot past the end', patch('disk0.0', 0, 1000), /points to no chunk/],
+    ['chunks out of order', patch('data0', 4, 1), /disk 1's chunks/],
+    ['chunks of another size', patch('data0', 0, 1 << 20), /chunks of 1048576 bytes/],
+    ['a chunk without end', patch('data0', 8, 0x7fffffff), /has 2147483647 bytes/],
+    ['a snapshot elsewhere', meta(0, { id: '../../vms' }), /a snapshot/],
+    ['a snapshot twice', meta(1, { id: 'second' }), /a snapshot/],
+    ['a snapshot of other disks', meta(0, { disks: [] }), /the disks of snapshot second/],
+    ['a snapshot that is no JSON', (m, parts) => parts.set('meta0', Buffer.from('{')), /a snapshot/],
+    ['a snapshot of no time', meta(0, { created: 'now' }), /a snapshot/],
+    ['a snapshot without its machine', (m, parts) => parts.delete('machine0'), /has no machine/],
+    ['a clock without end', meta(0, { nowMs: 1e300 }), /its clock/],
+  ]) {
+    const bad = await forged(file, change);
+    await assert.rejects(importVm(bad, {}), why, what);
+    await nothingNew(empty);
+  }
+  // What it may say is cut to size, and only what this page knows is taken.
+  const odd = await importVm(await forged(file, (m) => {
+    Object.assign(m.vm, { name: 'a\u202e\n'.repeat(100), id: 'x', owner: 'https://bank.test', default: true, mac: 'ff:ff:ff:ff:ff:ff' });
+    m.vm.settings = { ram: 5, smp: '3', append: 'init=/bin/sh', net: 'fetch' };
+    m.vm.disks[0].store = 'disks/x';
+  }), {});
+  assert.ok(odd.name.length <= MAX_NAME && !/[\n\u202e]/.test(odd.name));
+  assert.deepEqual([odd.owner, odd.default, odd.settings], [undefined, undefined, { smp: '3', net: 'none', share: 'none', shareDir: '', shareRo: '', publish: '' }]);
+  assert.match(odd.mac, /^52:54:00/);
+  assert.equal(odd.disks[0].store, `vms/${odd.id}/disks/0`);
+}
+
+// A machine with a CD image, and snapshots that branch: the new one has no CD and starts, the tree and what its state
+// comes from are the same, and what was taken with the CD goes on there once the file is inserted.
+{
+  root = new FakeDir();
+  handles.clear();
+  const { pathOfVm, snapshotsOf, vmState } = await import('../../web/vms.js');
+  const { treeOf } = await import('../../web/snaptree.js');
+  const treeOfVm = async (vm) => {
+    const list = await vmSnapshots(vm);
+    const { current, lines } = treeOf(list, pathOfVm(vm, list));
+    const text = (line) => line.map((e) => [e.m.id, e.parent?.id ?? null, text(e.branches)]);
+    return [current?.id, text(lines)];
+  };
+  const file = await fileAt('a.iso', iso);
+  const base = await cdBase(file);
+  await keepHandle(base.id, { getFile: async () => file });
+  let vm = await createVm(imageOf);
+  const put = async (byte) => on(placeOf(vm, imageOf.disks), (d) => d[0].write(0, [new Uint8Array(4096).fill(byte)]), vmDisks(vm, imageOf.disks).filter((d) => !d.readOnly));
+  let created = 1000;
+  const take = async (id, parents, more = {}) => {
+    await put(created / 1000);
+    const m = await saveDisks({ disks: vmDisks(vm, imageOf.disks), place: placeOf(vm, imageOf.disks), meta: { id, created: (created += 1000), imageId, parents } });
+    if (more.suspended) {
+      const f = await SyncFiles.open(`${snapshotsOf(vm)}/${id}`, ['machine']);
+      f.write('machine', 0, new Uint8Array(100).fill(1));
+      f.close();
+      await updateMeta({ snapshots: snapshotsOf(vm) }, id, (x) => ({ ...x, disksOnly: undefined, ...more }));
+    }
+    return m;
+  };
+  await take('one', []);
+  await take('two', ['one']);
+  await take('three', ['two', 'one']);
+  await take('branch', ['gone', 'one']); // (one deleted since)
+  vm = await updateVm(vm.id, (v) => ({ ...v, at: ['two', 'one'], lastRun: 100 }));
+  const plain = await importVm(await machineFile(vm, vmDisks(vm, imageOf.disks)), {});
+  assert.deepEqual(plain.at, ['two', 'one']);
+  assert.deepEqual(await treeOfVm(plain), await treeOfVm(vm));
+  assert.deepEqual((await vmSnapshots(plain)).find((m) => m.id === 'branch').parents, ['gone', 'one']);
+  assert.equal((await importVm(await machineFile(vm, vmDisks(vm, imageOf.disks), { snapshots: false }), {})).at, undefined);
+
+  // With the CD, suspended: the state is a snapshot there, and the machine boots.
+  vm = await insertCd(vm.id, base);
+  await take('off', ['two', 'one']);
+  await take('state', ['off', 'two', 'one'], { suspended: true, mem: '32' });
+  const specs = vmDisks(vm, imageOf.disks);
+  assert.equal(vmState(vm, new Set(), await vmSnapshots(vm)), 'suspended');
+  const out = await machineFile(vm, specs);
+  assert.deepEqual([(await readVmFile(out)).suspended, (await readVmFile(out)).snapshots, (await readVmFile(out)).disks.length], [false, 6, 2]);
+  let copy = await importVm(out, {});
+  assert.deepEqual([copy.disks.length, copy.disks.some((d) => d.readOnly), copy.at], [2, false, ['state', 'off', 'two', 'one']]);
+  const list = await vmSnapshots(copy);
+  assert.equal(vmState(copy, new Set(), list), 'off');
+  assert.deepEqual(await treeOfVm(copy), await treeOfVm(vm));
+  assert.deepEqual(list.find((m) => m.id === 'state').disks[2], { id: base.id, readOnly: true, file: 'a.iso' });
+  assert.deepEqual(cloneable(copy, list).map((m) => m.id).sort(), ['branch', 'one', 'three', 'two']);
+  same((await exported(copy, 0, {}, vmDisks(copy, imageOf.disks))).bytes, (await exported(vm, 0, {}, specs)).bytes);
+  // (The same file again: its snapshots are of the machine's disks, and of its writes.)
+  copy = await insertCd(copy.id, await cdBase(file));
+  const state = (await vmSnapshots(copy)).find((m) => m.id === 'state');
+  assert.ok(fitsDisks(copy, state));
+  assert.equal(otherCds(state, vmDisks(copy, imageOf.disks)), '');
+  const off = list.find((m) => m.id === 'off');
+  same((await exported(copy, 0, { from: off }, vmDisks(copy, imageOf.disks))).bytes, (await exported(vm, 0, { from: (await vmSnapshots(vm)).find((m) => m.id === 'off') }, specs)).bytes);
+  // Suspended without one, it still is.
+  await updateVm(vm.id, (v) => ({ ...v, lastRun: created + 1 }));
+  vm = await ejectCd(vm.id, 2);
+  await take('later', ['off'], { suspended: true, mem: '32' });
+  copy = await importVm(await machineFile(vm, vmDisks(vm, imageOf.disks)), {});
+  assert.equal(vmState(copy, new Set(), await vmSnapshots(copy)), 'suspended');
+  assert.deepEqual(await treeOfVm(copy), await treeOfVm(vm));
+
+  // Made up: a CD that is none, one before the disks, paths that aren't.
+  const metaOf = (parts, id) => {
+    const [name] = [...parts].find(([n, b]) => /^meta/.test(n) && JSON.parse(b).id === id);
+    return { name, m: JSON.parse(parts.get(name)) };
+  };
+  const change = (id, f) => forged(out, (meta, parts) => {
+    const { name, m } = metaOf(parts, id);
+    f(m, meta);
+    parts.set(name, Buffer.from(JSON.stringify(m)));
+  });
+  for (const f of [(m) => (m.disks[2].id = '../x'), (m) => (m.disks[2].file = {}), (m) => m.disks.unshift(m.disks.pop()), (m) => (m.disks = [...m.disks, ...Array(9).fill(m.disks[2])])]) {
+    await assert.rejects(importVm(await change('off', f), {}), /the disks of snapshot off/);
+  }
+  const odd = await importVm(await change('state', (m, meta) => {
+    Object.assign(m, { parents: ['../x', 5, 'two'], suspended: true });
+    meta.vm.at = { length: 3 };
+  }), {});
+  assert.deepEqual([odd.at, (await vmSnapshots(odd)).find((m) => m.id === 'state').parents, vmState(odd, new Set(), await vmSnapshots(odd))], [undefined, ['two'], 'off']);
+}
+
+// Without a yes the new machine has nothing of the visitor's, whichever way its page is opened, until they say so.
+{
+  const { defaultShare, shareOptions } = await import('../../web/share.js');
+  root = new FakeDir();
+  const at = (id, rest = '') => (location = new URL(`http://page.test/console.html?vm=${id}${rest}`));
+  // What a page at `rest` of VM `id` gives it by itself, as main.js: [its #net=, its shared folder].
+  const gets = async (id, rest, snapshot = null) => {
+    at(id, rest);
+    const vm = await readVm(id);
+    applyRemembered(vm);
+    const share = shareOptions(location.hash, defaultShare({ vm, snapshot, own: 'shares/own' }), { own: 'shares/own' });
+    return [settingsOf(location, vm).net, share?.dir ?? null];
+  };
+  const settings = { ram: '512', net: 'fetch', share: 'opfs', shareDir: '', publish: '' };
+  const vm = await createVm({ ...imageOf, settings });
+  const specs = vmDisks(vm, imageOf.disks);
+  const had = { devices: { share: 'opfs:share' } };
+  const ways = ['', '&ram=256', '&resume=x', '&fresh=1', '#display=1'];
+  for (const [given, more] of [[settings, {}], [null, {}], [{ ...settings, share: 'none', net: 'none' }, {}], [{ ...settings, share: 'none' }, { reach: true }]]) {
+    const out = await machineFile(vm, specs, { settings: given });
+    const copy = await importVm(out, more);
+    assert.equal(copy.noShare, true);
+    for (const rest of ways) {
+      const net = more.reach && rest === '' ? 'fetch' : 'none'; // (its own setting, which came with the yes)
+      assert.deepEqual(await gets(copy.id, rest), [net, null], rest);
+      assert.deepEqual(await gets(copy.id, rest, had), [net, null], `${rest}, a snapshot that had one`);
+      assert.equal(settingsOf(at(copy.id, rest), copy).share, 'none');
+    }
+    // "Reset to defaults" doesn't give it one, a clone and an export have what it has.
+    await forgetSettings({ vm: copy.id, image: '' });
+    for (const rest of ways) assert.deepEqual(await gets(copy.id, rest), ['none', null]);
+    const clone = await cloneVm(copy.id, { name: 'clone' });
+    assert.deepEqual(await gets(clone.id, '&ram=256'), ['none', null]);
+    assert.equal((await readVmFile(await machineFile(copy, specs, { settings: null }))).settings.share, 'none');
+    // (A further folder that they add before that doesn't change it: main.js has none of those without a first one.)
+    await updateVm(copy.id, (v) => ({ ...v, shares: [{ name: 'work', kind: 'opfs', dir: 'mine', ro: false }] }));
+    for (const rest of ways) assert.deepEqual(await gets(copy.id, rest), ['none', null]);
+    // The visitor's own say: the address, then Settings: a folder with a name is in the URL, the default isn't.
+    assert.deepEqual(await gets(copy.id, '#share=opfs'), ['none', 'share']);
+    await remember({ ...settingsOf(at(copy.id), await readVm(copy.id)), vm: copy.id, share: 'opfs', shareDir: 'mine' });
+    assert.deepEqual([await gets(copy.id, ''), await gets(copy.id, '&ram=256')], [['none', 'mine'], ['none', null]]);
+    await remember({ ...settingsOf(at(copy.id), await readVm(copy.id)), vm: copy.id, share: 'opfs', shareDir: '' });
+    assert.equal((await readVm(copy.id)).noShare, undefined);
+    for (const rest of ways) assert.deepEqual(await gets(copy.id, rest), ['none', 'share']);
+  }
+  // With a yes, and as ever for the others.
+  const yes = await importVm(await machineFile(vm, specs, { settings }), { reach: true });
+  assert.equal(yes.noShare, undefined);
+  assert.deepEqual([await gets(yes.id, ''), await gets(yes.id, '&ram=256'), await gets(vm.id, '&ram=256', { devices: {} })], [['fetch', 'share'], ['none', 'share'], ['none', null]]);
+  // (Another site's image keeps the folder of its own.)
+  const theirs = await importVm(await forged(await machineFile(vm, specs), (m) => (m.vm.image.url = 'https://other.test/image/')), {});
+  assert.deepEqual([theirs.settings.share, theirs.noShare, await gets(theirs.id, '')], ['own', true, ['none', 'shares/own']]);
+}
+
+// Only the fields the page knows, and checked: no further shared folder (shares.js) comes with a file, whatever it holds,
+// and a schedule of automatic snapshots (autosnap.js) is one of the page's or none.
+{
+  const { sharesOf } = await import('../../web/shares.js');
+  const { scheduleOf } = await import('../../web/autosnap.js');
+  const { ShareHost } = await import('../../web/share.js');
+  root = new FakeDir();
+  const folders = [{ name: 'work', kind: 'opfs', dir: 'mine', ro: false }, { name: 'docs', kind: 'pick', folder: crypto.randomUUID(), label: 'Secret', ro: true }];
+  let vm = await createVm(imageOf);
+  vm = await updateVm(vm.id, (v) => ({ ...v, shares: folders, autoSnapshots: { every: 'hour', keep: 5, since: 7 }, more: 'x' }));
+  const specs = vmDisks(vm, imageOf.disks);
+  await saveDisks({ disks: specs, place: placeOf(vm, imageOf.disks), meta: { id: 'one', created: 1000, imageId, devices: { share: 'opfs:share', disks: 1,
+    shares: [{ name: 'work', id: 'opfs:mine', ro: false }, { name: 'docs', id: `pick:${folders[1].folder}`, ro: true }] } } });
+  const settings = { ram: '512', net: 'none', share: 'opfs', shareDir: '', shareRo: '1', publish: '' };
+  const file = await machineFile(vm, specs, { settings });
+  // (What it says of the further ones is at most their names, in a snapshot.)
+  await forged(file, (meta) => assert.deepEqual([meta.vm.shares, meta.vm.more, meta.vm.autoSnapshots, JSON.stringify(meta).includes('mine')], [undefined, undefined, { every: 'hour', keep: 5 }, false]));
+  const before = Date.now();
+  const KNOWN = ['format', 'id', 'name', 'image', 'disks', 'mac', 'settings', 'created', 'lastRun', 'noShare', 'autoSnapshots', 'at'];
+  const taken = async (f, more = {}) => {
+    const copy = await readVm((await importVm(f, more)).id);
+    assert.deepEqual(Object.keys(copy).filter((k) => !KNOWN.includes(k)), []);
+    assert.deepEqual(sharesOf(copy), []);
+    return copy;
+  };
+  const copy = await taken(file, { reach: true });
+  assert.deepEqual([scheduleOf(copy).every, scheduleOf(copy).keep, copy.autoSnapshots.since >= before, copy.settings.shareRo], ['hour', 5, true, '1']);
+  assert.equal((await taken(file)).settings.shareRo, '');
+  for (const reach of [false, true]) {
+    await taken(await forged(file, (meta) => Object.assign(meta.vm, { shares: folders, default: true, owner: '', more: 'x' })), { reach });
+    await taken(await forged(file, (meta) => Object.assign(meta.vm.settings, { shares: folders })), { reach }).then((c) => assert.equal(c.settings.shares, undefined));
+  }
+  for (const [auto, want] of [[{ every: 'hour', keep: 1e9, since: 1e15, x: 1 }, ['hour', 3]], [{ every: 'day', keep: '2' }, ['day', 3]], [{ every: '1s', keep: 3 }, null],
+    [{ every: 'toString', keep: 3 }, null], [{ every: ['hour'], keep: 2 }, null], ['hour', null], [7, null], [null, null], [undefined, null]]) {
+    const { autoSnapshots } = await taken(await forged(file, (meta) => (meta.vm.autoSnapshots = auto)));
+    if (!want) assert.equal(autoSnapshots, undefined, JSON.stringify(auto));
+    else assert.ok(JSON.stringify([autoSnapshots.every, autoSnapshots.keep]) === JSON.stringify(want) && autoSnapshots.since >= before && autoSnapshots.since <= Date.now() && Object.keys(autoSnapshots).length === 3, JSON.stringify(auto));
+  }
+  // A folder that the visitor gives the new machine, of the same name and place, isn't the one the snapshot's guest had
+  // files open in: the engine is told to end those.
+  const [m] = await vmSnapshots(copy);
+  assert.deepEqual(m.devices, { share: 'opfs:share', disks: 1, shares: [{ name: 'work' }, { name: 'docs' }] });
+  const calls = [];
+  const host = { main: {}, encoder: new TextEncoder(), folders: new Map([['work', { id: 'opfs:mine', readOnly: false }]]), vm: { unshare: (n) => calls.push(`-${n}`), share: (n) => calls.push(`+${n}`) } };
+  assert.deepEqual(ShareHost.prototype.resumed.call(host, m.devices.shares, { imported: !!m.imported }), [{ name: 'work', other: true }, { name: 'docs', other: false }]);
+  assert.deepEqual(calls, ['-work', '+work', '-docs']);
+  // (None at all, or no word of them, stays what it was: main.js goes by it.)
+  for (const [had, want] of [[null, null], [undefined, undefined], ['x', undefined], [[{ name: 5, id: 'opfs:mine' }, null, { name: 'a'.repeat(300) }], []]]) {
+    const odd = await forged(file, (meta, parts) => {
+      const [name, bytes] = [...parts].find(([n]) => /^meta/.test(n));
+      const x = JSON.parse(bytes);
+      x.devices.shares = had;
+      parts.set(name, Buffer.from(JSON.stringify(x)));
+    });
+    assert.deepEqual((await vmSnapshots(await taken(odd)))[0].devices.shares, want);
+  }
+}
+
+// A VM of a disk file: the file is in it, and the copy that is made of it has an id of its own, which its snapshots
+// follow.
+{
+  for (const copied of [false, true]) {
+    root = new FakeDir();
+    handles.clear();
+    const file = await fileAt(`e${copied}.img`, content);
+    const id = newFileId();
+    if (copied) {
+      const reader = new DiskFile(file);
+      await reader.opened;
+      await reader.copy(id, () => {});
+      reader.close();
+    }
+    const vm = await fileVm(file, id, copied ? { copy: true } : {}, 45 * FILE_CHUNK);
+    await onFile(vm, copied ? null : file, (d) => d.write(FILE_CHUNK, [new Uint8Array(100).fill(0x99)]));
+    const specs = vmDisks(vm, [await fileDisk(vm.disks[0], copied ? null : file)]);
+    const imageOfFile = hex(await sha256(`image ${id}`));
+    await saveDisks({ disks: specs, place: placeOf(vm, specs.map((d) => ({ ...d, id, size: expected.length }))), meta: { id: 'snap', created: 5, imageId: imageOfFile } });
+    const machine = new Uint8Array(200).fill(7);
+    machine.set(Buffer.from(imageOfFile, 'hex'), 72);
+    const f = await SyncFiles.open(`wasm-vm/vms/${vm.id}/snapshots/snap`, ['machine']);
+    f.write('machine', 0, machine);
+    f.close();
+    await updateMeta({ snapshots: `wasm-vm/vms/${vm.id}/snapshots` }, 'snap', (x) => ({ ...x, disksOnly: undefined }));
+    const want = new Uint8Array(45 * FILE_CHUNK);
+    want.set(expected);
+    want.fill(0x99, FILE_CHUNK, FILE_CHUNK + 100);
+    same((await exported(vm, 0, {}, specs)).bytes, want);
+    const out = await machineFile(vm, specs, {});
+    assert.ok(out.size < 100_000, `${out.size} bytes`); // (its zeros aren't in it, the rest compresses)
+    const info = await readVmFile(out);
+    assert.deepEqual([info.image, info.disks[0].base.file], [null, { name: file.name, size: content.length, lastModified: 1, copy: true }]);
+
+    root = new FakeDir();
+    handles.clear();
+    const copy = await importVm(out, {});
+    const mine = copy.disks[0].base.id;
+    assert.deepEqual([copy.format, copy.image, mine === id, copy.disks[0].size], [2, null, false, 45 * FILE_CHUNK]);
+    await removeLostFiles();
+    const theirs = vmDisks(copy, [await fileDisk(copy.disks[0])]);
+    same((await exported(copy, 0, {}, theirs)).bytes, want);
+    const [snap] = await vmSnapshots(copy);
+    assert.ok(fitsDisks(copy, snap) && snap.disks[0].id === `${mine}+${45 * FILE_CHUNK}` && snap.disks[0].id === theirs[0].id);
+    assert.equal(snap.imageId, hex(await sha256(`image ${mine}`)));
+    same((await exported(copy, 0, { from: snap }, theirs)).bytes, want);
+    machine.set(Buffer.from(snap.imageId, 'hex'), 72);
+    assert.equal(files()[`wasm-vm/vms/${copy.id}/snapshots/snap/machine`], Buffer.from(machine).toString('hex'));
+    // Nothing of a file that fails at its end, the copy neither.
+    root = new FakeDir();
+    await assert.rejects(importVm(out.slice(0, out.size - 1), {}), /truncated/);
+    assert.deepEqual(files(), {});
+    // The copy's chunks are in order, within the disk.
+    for (const index of [40, 1]) await assert.rejects(importVm(await forged(out, (_, parts) => parts.get('base0').writeUInt32LE(index, 4)), {}), /disk 1's file/);
+  }
 }
 
 console.log('ok: the VMs\' records, places, settings and states');

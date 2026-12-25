@@ -1,6 +1,6 @@
 // The page's service worker (registered by main.js, offline.js, landing.js): cross-origin isolation where the
 // server sends no COOP/COEP headers (GitHub Pages), the page's Content-Security-Policy as a header,
-// and offline use.
+// offline use, and downloads that the page makes as they go.
 //
 // Isolation: every response it gives the page gets Cross-Origin-Opener-Policy: same-origin,
 // Cross-Origin-Embedder-Policy: require-corp and Cross-Origin-Resource-Policy: cross-origin (as
@@ -27,6 +27,10 @@
 // the network (kept in wasm-vm-seen if it's an image's), and only if the network fails from a cache:
 // an offline image whose directory holds it first (the closest), so an image's vm.json, kernel and
 // initrd come from one place. A chunk neither here nor on the network is a 503 that says so.
+//
+// Downloads (save.js): the page says that it has one, and goes to a URL of its own under download/; the answer
+// is a stream of what the page sends, piece by piece, as the browser takes them. Nothing is kept here.
+//
 // Requests with the x-wasm-vm-offline header (offline.js's own downloads) and other origins'
 // pass through (the latter only made isolated).
 
@@ -89,6 +93,11 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
 // 'activate' (from a page, to this worker while it waits): take over if that page is the only one
 // of this site (another tab still runs the old version's files); the answer says.
 self.addEventListener('message', (event) => {
+  if (event.data?.type === 'download' && event.data.url.startsWith(DOWNLOADS)) {
+    downloads.set(event.data.url, { ...event.data, port: event.ports[0] });
+    event.ports[0].postMessage('ready');
+  }
+  // (A download's page says 'ping' now and then, which keeps this worker running.)
   if (event.data?.type !== 'activate') return;
   event.waitUntil((async () => {
     const tabs = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter((c) => c.url.startsWith(scope.href));
@@ -98,8 +107,42 @@ self.addEventListener('message', (event) => {
   })());
 });
 
+const DOWNLOADS = new URL('download/', scope).href;
+const downloads = new Map(); // URL -> { name, size, port }
+
+// The download at `url`, once. (If there's none, no content: the page that went there stays.)
+function download(url) {
+  const d = downloads.get(url);
+  downloads.delete(url);
+  if (!d) return new Response(null, { status: 204 });
+  const { name, size, port } = d;
+  let next = null; // (the pull that waits for its piece)
+  const body = new ReadableStream({
+    start(controller) {
+      port.onmessage = ({ data }) => {
+        if (data === 'end') controller.close();
+        else if (data.error) controller.error(new Error(data.error));
+        else controller.enqueue(data);
+        next?.();
+      };
+    },
+    pull: () => new Promise((resolve) => {
+      next = resolve;
+      port.postMessage('pull');
+    }),
+    cancel: () => port.postMessage('cancel'),
+  }, { highWaterMark: 0 });
+  const file = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
+  return new Response(body, { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename*=UTF-8''${file}`,
+    'x-content-type-options': 'nosniff', ...(size === null ? {} : { 'content-length': String(size) }) } });
+}
+
 self.addEventListener('fetch', (event) => {
   const r = event.request;
+  if (r.url.startsWith(DOWNLOADS)) {
+    event.respondWith(download(r.url));
+    return;
+  }
   if (r.cache === 'only-if-cached' && r.mode !== 'same-origin') return;
   if (r.headers.has(BYPASS)) return;
   event.respondWith(respond(event).then(isolate));

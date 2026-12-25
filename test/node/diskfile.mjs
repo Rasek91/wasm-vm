@@ -1,11 +1,13 @@
 // The page's reader of disk image files (web/diskfile-worker.js with diskfile.wasm) in node, on the
 // installed build: the images of src/diskfile/testdata (qemu-img's, one disk in each format) give that
 // disk, chunk by chunk and copied; what can't be opened says why; and an image that makes the module trap
-// or a file that changed fails the reads it's needed for, and no others.
+// or a file that changed fails the reads it's needed for, and no others. And the qcow2 images that the page exports
+// disks as (web/export.js) are read back by it, and by qemu-img where there is one.
 //   node test/node/diskfile.mjs <zig install prefix, e.g. zig-out>
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -186,4 +188,93 @@ for (const name of names) {
   f.gone = true;
   await assert.rejects(read(0), /dynamic\.vhdx can't be read any more: it was changed, moved or deleted/);
   console.log('ok   a file that is gone');
+}
+
+// Exports as qcow2: disks of chunks smaller than a cluster and bigger, with data of the image's, writes over it,
+// zeros that are known and zeros that aren't. Only clusters with data are in the file, which is written in one go.
+{
+  const { writeDisk } = await import(new URL('export.js', web));
+  const layout = async () => (await WebAssembly.instantiate(readFileSync(new URL('diskfile.wasm', web)), { env: { file_read: () => 0 } })).instance.exports;
+  assert.equal((await layout()).export_map(1000), 0); // (no disk's size)
+  const dir = mkdtempSync(join(tmpdir(), 'wasm-vm-'));
+  process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+  let qemu = true;
+  try {
+    execFileSync('qemu-img', ['--version']);
+  } catch {
+    qemu = false;
+  }
+  const CLUSTER = 64 << 10;
+  const chunkOf = (chunkSize, byte) => new Uint8Array(chunkSize).fill(byte);
+  const hashOf = async (bytes) => Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex').slice(0, 32);
+  const served = new Map();
+  const fetched = globalThis.fetch;
+  for (const [what, chunkSize, n, imageChunks, written] of [
+    ['4 KiB chunks', 4096, 37, { 0: 1, 17: 2, 36: 3 }, { 1: 4, 20: 0, 35: 5 }],
+    ['a disk of nothing', 128 << 10, 3, {}, {}],
+    ['1 MiB chunks', 1 << 20, 9, { 2: 1, 8: 2 }, { 1: 0, 2: 3, 4: 4 }],
+    ['3 GiB', 128 << 10, 24 << 10, { 0: 1, 5000: 2, 24575: 3 }, { 4095: 4, 4096: 5, 9000: 0, 20000: 6 }],
+  ]) {
+    const chunks = new Array(n).fill(null);
+    const want = new Map(); // chunk -> its byte
+    for (const [i, byte] of Object.entries(imageChunks)) {
+      const bytes = chunkOf(chunkSize, byte);
+      chunks[i] = await hashOf(bytes);
+      served.set(chunks[i], bytes);
+      want.set(Number(i), byte);
+    }
+    const live = new Uint32Array(n);
+    const used = [];
+    // (Written chunks, one of them zeros, and ZERO: discarded.)
+    for (const [i, byte] of Object.entries(written)) {
+      live[i] = used.push(byte);
+      want.set(Number(i), byte);
+    }
+    live[n - 2] = 0xffffffff;
+    want.delete(n - 2);
+    const plan = { live, used: used.map((_, k) => k), read: async (at, len) => chunkOf(len, used[at / chunkSize] ?? assert.fail(`nothing at ${at}`)) };
+    globalThis.fetch = async (url) => new Response(served.get(String(url).split('/').pop()));
+    const pieces = [];
+    let said = null;
+    let last = 0;
+    await writeDisk({ base: 'http://page.test/', size: n * chunkSize, chunk_size: chunkSize, compression: 'none', chunks }, plan, { format: 'qcow2', layout: await layout(),
+      say: (share) => {
+        assert.ok(share >= last);
+        last = share;
+      },
+      out: { start: async (size) => (said = size), write: async (b) => pieces.push(Buffer.from(b)), end: async () => pieces.push(null), abort: async () => assert.fail('aborted') } });
+    globalThis.fetch = fetched;
+    assert.equal(last, 1);
+    assert.equal(pieces.pop(), null);
+    const file = Buffer.concat(pieces);
+    assert.equal(file.length, said);
+    const data = new Set([...want].filter(([, byte]) => byte !== 0).flatMap(([i]) => {
+      const first = Math.floor((i * chunkSize) / CLUSTER);
+      return Array.from({ length: Math.max(1, chunkSize / CLUSTER) }, (_, k) => first + k);
+    }));
+    assert.ok(file.length <= (data.size + 5 + Math.ceil((n * chunkSize) / (512 << 20))) * CLUSTER, `${what}: ${file.length} bytes for ${data.size} clusters`);
+
+    const opened = await open(new FakeFile(file, 'export.qcow2'));
+    assert.deepEqual([opened.format, opened.size], ['qcow2', Math.ceil((n * chunkSize) / CHUNK) * CHUNK]);
+    // (Of a big disk the chunks with data and those around them.)
+    const looked = new Set();
+    for (let i = 0; i < opened.size / CHUNK; i++) if (n < 1000 || [...want.keys(), n - 2].some((k) => Math.abs(k - i) < 2)) looked.add(i);
+    for (const i of looked) {
+      const expected = new Uint8Array(CHUNK);
+      for (let at = 0; at < CHUNK; at += 4096) expected.fill(want.get(Math.floor((i * CHUNK + at) / chunkSize)) ?? 0, at, at + 4096);
+      assert.ok(Buffer.from(await read(i)).equals(expected), `${what}: chunk ${i}`);
+    }
+    if (qemu) {
+      const [path, raw] = [join(dir, 'export.qcow2'), join(dir, 'export.raw')];
+      writeFileSync(path, file);
+      assert.match(execFileSync('qemu-img', ['check', path]).toString(), /^No errors were found on the image/);
+      if (n < 1000) {
+        execFileSync('qemu-img', ['convert', '-O', 'raw', path, raw]);
+        const bytes = readFileSync(raw);
+        assert.equal(bytes.length, n * chunkSize);
+        for (let i = 0; i < n; i++) assert.ok(bytes.subarray(i * chunkSize, (i + 1) * chunkSize).every((b) => b === (want.get(i) ?? 0)), `${what}: QEMU's chunk ${i}`);
+      }
+    }
+    console.log(`ok   exported as qcow2, ${what}: ${data.size} clusters of data${qemu ? ', qemu-img finds no errors' : ''}`);
+  }
 }
