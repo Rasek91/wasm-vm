@@ -65,7 +65,8 @@ export const PORTS_NETS = ['wisp', 'tailscale'];
 const ONE_SHOT = ['resume', 'restore', 'import', 'replay'];
 // Search options set only when the settings have them (the console's panel has the first two, the
 // start page all): name -> the value that is the default (not written).
-const EXTRA = { mem: '32', jit: '1', check: '0', background: '', prefetch: '1', catchup: '1', fresh: '0', resume: '' };
+// (`from`: 'disk' if the machine doesn't start from a CD or DVD image in it.)
+const EXTRA = { mem: '32', jit: '1', check: '0', background: '', prefetch: '1', catchup: '1', from: '', fresh: '0', resume: '' };
 
 // A phone: a screen under 600 CSS px on its short side (as main.js).
 export const phone = () => Math.min(window.screen.width, window.screen.height) < 600;
@@ -95,11 +96,15 @@ function save(stored) {
 // The desktop at boot (&desktop=): '' Weston (the default; also 1 and weston), xfce, 0 none.
 export const desktopChoice = (value) => (value === 'xfce' || value === '0' ? value : '');
 
-// What names VM `vm`'s image, as settings have it (`image`): its URL's imageKey, or for a disk file's VM
-// (which has none, vms.js) a name that is no URL a page could fetch. `isFile`: whether it's such a one.
+// What names VM `vm`'s image, as settings have it (`image`): its URL's imageKey, or for a VM without one (of a
+// disk file, or of blank disks: vms.js) a name that is no URL a page could fetch. `isFile`: whether it's such
+// a one.
 const FILE_KEY = 'file:';
 export const fileKey = (id) => `${FILE_KEY}${id}`;
 export const isFile = (image) => image.startsWith(FILE_KEY);
+// Such a one's default RAM in MiB: a disk file's, or what the installers and live systems of big distributions
+// need (Ubuntu's and Fedora's; Alpine's and Debian's do with less).
+export const ownRam = (image) => (image.startsWith(fileKey('file-')) ? FILE_RAM : 2048);
 export const imageOfVm = (vm) => (vm.image ? imageKey(vm.image.url) : fileKey(vm.disks[0]?.base.id));
 
 export const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
@@ -290,18 +295,33 @@ export function usedBefore(image, vm = null) {
     publish: PORTS_NETS.includes(net) ? publish ?? '' : '', publishNet: net ?? '' };
 }
 
+// The settings of `s` that are the machine's own, and those of EXTRA that are remembered with them.
+const KEPT = ['mem', 'jit', 'background', 'prefetch', 'catchup', 'from'];
+const own = ({ ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo = '', publish }) => ({ ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo, publish });
+
+// Remembers for VM `vm` what it starts from (`from`), with the settings it has, or else runs with.
+export async function rememberFrom(vm, from) {
+  const now = settingsOf(location);
+  const mine = { ...(settingsOfVm(vm) ?? { ...own(now), ...Object.fromEntries(KEPT.map((k) => [k, now[k]])) }), from };
+  if (!byImage(vm)) {
+    await updateVm(vm.id, (r) => ({ ...r, settings: mine })).catch((e) => console.warn(`settings: not remembered: ${e.message}`));
+    return;
+  }
+  const stored = load();
+  save({ ...stored, images: { ...stored.images, [imageOfVm(vm)]: mine } });
+}
+
 // Remembers settings `s` for the image, or for the VM `s.vm`.
 export async function remember(s) {
   const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
   const image = vm ? imageOfVm(vm) : s.image;
-  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo = '', publish } = s;
-  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo, publish };
-  // (The start page's too, kept when the console's panel doesn't set them; check mode and the
+  const mine = own(s);
+  // (Those of the start page only are kept when the console's panel doesn't set them; check mode and the
   // one-shot ones aren't remembered.)
   const old = (vm ? settingsOfVm(vm) : load().images?.[image]) ?? {};
-  for (const k of ['mem', 'jit', 'background', 'prefetch', 'catchup']) mine[k] = k in s ? s[k] : old[k] ?? '';
+  for (const k of KEPT) mine[k] = k in s ? s[k] : old[k] ?? '';
   // (The visitor gave the machine the page's default folder, which no URL names: it's its default too from now on.)
-  const mayShare = share === 'opfs' && !shareDir;
+  const mayShare = mine.share === 'opfs' && !mine.shareDir;
   if (vm && !byImage(vm)) await updateVm(vm.id, ({ noShare, ...r }) => ({ ...r, ...(noShare && !mayShare ? { noShare } : {}), settings: mine })).catch((e) => console.warn(`settings: not remembered: ${e.message}`));
   const stored = load();
   if (vm ? byImage(vm) : !s.vm) stored.images = { ...stored.images, [image]: mine };
@@ -404,7 +424,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   // The image's own RAM size, for "the image's default", and its display (its vm.json): null if
   // it isn't there.
   const imageSpec = async (image) => {
-    if (isFile(image)) return { ram: defaultRam(FILE_RAM), display: null };
+    if (isFile(image)) return { ram: defaultRam(ownRam(image)), display: null };
     if (!imageDefaults.has(image)) {
       const dir = image || 'image/';
       const json = dir.endsWith('.json') ? dir : `${dir.replace(/\/?$/, '/')}vm.json`;
@@ -463,7 +483,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     const spec = await imageSpec(image);
     displayChoices(spec?.display ?? null, display);
     const def = spec?.ram ?? null;
-    fill($('ram'), [['', `The image's default${def ? ` (${def} MiB)` : ''}`], ...ramItems(value)]);
+    fill($('ram'), [['', `${isFile(image) ? 'Default' : 'The image\'s default'}${def ? ` (${def} MiB)` : ''}`], ...ramItems(value)]);
     $('ram').value = value;
     update();
   };
@@ -471,9 +491,10 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   const show = (s) => {
     const known = IMAGES.some((i) => i.value === s.image);
     const file = vm && fileOfVm(vm);
-    if (file) $('image').replaceChildren(new Option(file.name, 'file'));
-    $('image').value = file ? 'file' : known ? s.image : 'other';
-    $('image-url').value = known || file ? '' : s.image;
+    const ownDisks = vm && !vm.image;
+    if (ownDisks) $('image').replaceChildren(new Option(file?.name ?? 'None: its own disks', 'file'));
+    $('image').value = ownDisks ? 'file' : known ? s.image : 'other';
+    $('image-url').value = known || ownDisks ? '' : s.image;
     $('image').disabled = $('image-url').disabled = !!vm;
     const smpItems = [['', `Default (${defaultCpus()}: this device has ${cores} core${cores === 1 ? '' : 's'})`]];
     for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);

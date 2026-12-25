@@ -29,7 +29,12 @@
 //   ?entry=<n|title> full disks: the boot entry (default: the configuration's default; without a
 //                    configuration, one of the kernels)
 //   ?extra=<text>    full disks: arguments added to the entry's command line (default: the image's,
-//                    console=ttyAMA0); ?append= replaces the entry's command line instead
+//                    console=ttyAMA0; for a CD image and a machine without an image those of
+//                    PATIENCE); ?append= replaces the entry's command line instead
+//   ?from=disk       a machine with a CD or DVD image in it starts from its disk, or its image, all
+//                    the same. Default: from the first CD image that the direct loader finds an
+//                    installer or a live system on, if one does (?entry=, ?extra= and ?append= are
+//                    for that then)
 //   ?ram=<MiB>       guest RAM (default 256, or the image's; on a device with less memory less:
 //                    at most a quarter of it, device.js, except in check mode)
 //   ?cache=<MiB>     the disks' chunk cache in memory (default 16 to 256, by the device's memory:
@@ -321,11 +326,11 @@ import { Schedule, lastOf, lookAfter, pauseText, roomFor, scheduleOf, surplus } 
 import { known, pathFrom, pathOf, resetSource, sourceOf } from './snaptree.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { MAX_RAM, chunkCacheBytes, defaultRam, deviceGb, engineFor, hasMemory64 } from './device.js';
-import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
+import { askFile, fileDisk } from './diskfile.js';
 import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
-import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
-import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, trusted, wasAnswered } from './trust.js';
+import { applyRemembered, defaultCpus, imageKey, imageOfVm, ownRam, rememberFrom, settingsPanel, shortImage, usedBefore } from './settings.js';
+import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, shown as shownName, takeMark, trusted, wasAnswered } from './trust.js';
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
@@ -335,6 +340,9 @@ import { cameFrom, cdsOf, createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites
 import { finishMove } from './vmdisks.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
 
+// What a distribution's own system is started with: under emulation systemd's 90 s for a service to start and a
+// device to appear are too short for Ubuntu's installer (it would give up on snapd, and on the terminal).
+const PATIENCE = 'systemd.default_timeout_start_sec=1800 systemd.default_device_timeout_sec=1800';
 const DEFAULT_RAM_MIB = 256;
 const MAX_CPUS = 8; // smp.max_cpus
 const DEFAULT_APPEND = 'console=ttyAMA0 earlycon';
@@ -1331,11 +1339,16 @@ async function main() {
   let bare = params.get('bare');
   let kernel = params.get('kernel');
   let imageUrl = params.get('image');
-  // (A VM of a disk file has no image: diskfile.js.)
+  // (The URL's own ones: once the image is read, `params` has its command line.)
+  const askedAppend = params.get('append');
+  const askedExtra = params.get('extra');
+  // (A VM of a disk file has no image: diskfile.js. Nor has one of blank disks, for a system to install from a
+  // CD.)
+  const ownDisks = !!vm && !vm.image;
   const ownFile = vm && fileOfVm(vm);
   const openDisk = async (d, cd = false) => fileDisk(d, d.base.file.copy ? null :
     await askFile(d.base, { pick: document.getElementById('pick'), again: document.getElementById('pick-again'), status, cd }));
-  if (!bare && !kernel && !imageUrl && !ownFile) {
+  if (!bare && !kernel && !imageUrl && !ownDisks) {
     if (await exists('image/vm.json')) imageUrl = 'image/';
     else if (await exists('kernel')) kernel = 'kernel';
     else if (await exists('bare.elf')) bare = 'bare.elf';
@@ -1385,15 +1398,16 @@ async function main() {
     if (!params.has('append') && spec.append) params.set('append', spec.append);
     if (!params.has('ram') && spec.ram) ramMiB = spec.ram;
   }
-  if (ownFile) {
+  if (ownDisks) {
+    if (vm.disks.length === 0) throw new Error('the machine has nothing to start from: add a disk or insert a CD/DVD image on the start page');
     imageText = vm.disks[0].base.id;
     const disks = [];
     for (const d of vm.disks) {
       if (!d.base.file || d.readOnly) continue; // (placeOf says whether this page knows it.)
       disks.push(await openDisk(d));
     }
-    image = { base: null, disks, boot: 'disk', extra: params.get('extra') ?? '' };
-    if (!params.has('ram')) ramMiB = FILE_RAM;
+    image = { base: null, disks, boot: 'disk', extra: askedExtra ?? PATIENCE };
+    if (!params.has('ram')) ramMiB = ownRam(imageOfVm(vm));
   }
   const initrd = params.get('initrd') ?? (kernel && !params.has('kernel') && !image && (await exists('initrd')) ? 'initrd' : null);
 
@@ -1448,7 +1462,7 @@ async function main() {
   let openElsewhere = false; // (in another tab)
   let changedDisks = false;
   if (image) {
-    const of = { image: ownFile ? null : { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
+    const of = { image: ownDisks ? null : { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
     vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
     if (!vmId) await askAboutShares(vm);
     openElsewhere = (await heldLocks()).has(vmLock(vm.id));
@@ -1629,7 +1643,7 @@ async function main() {
     leaveFor(`${location.pathname}?${search}${location.hash}`);
   };
   const prebuiltWanted = !resume && !check && !fresh && !bare && !oci && imageUrl && image && !location.hash.slice(1) &&
-    [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k));
+    [...new URLSearchParams(location.search).keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram', 'from'].includes(k));
   if (prebuiltWanted) {
     try {
       prebuilt = await prebuiltSnapshot(image, imageHex, place, ramMiB, changedDisks);
@@ -1761,6 +1775,13 @@ async function main() {
     if (screen.desktop === 'xfce' && image) image.bootSet = 'boot-chunks-xfce.json';
   }
 
+  // The CD and DVD images to start from, if one of them starts something (worker.js bootCd), before the
+  // machine's own way: with the command line of their system, not the image's.
+  const cdDisks = (image?.disks ?? []).flatMap((d, k) => (d.readOnly ? [k] : []));
+  if (!params.has('kernel') && !oci && params.get('from') !== 'disk' && cdDisks.length > 0) {
+    image.cd = { disks: cdDisks, append: askedAppend, extra: screen ? ttyConsole(askedExtra ?? PATIENCE) : askedExtra ?? PATIENCE };
+  }
+
   const network = netOptions(location.hash);
   // The fetch network starts before the boot: its CA goes into the initramfs and the device tree.
   // Replaying, the recording's CA does, and the network's messages come from the log.
@@ -1803,9 +1824,10 @@ async function main() {
   const ownDir = ownShare(hex(await sha256(link.place)));
   const from = (snapshot ?? restored)?.imported?.name ?? '';
   const foreign = link.foreign || (/^https?:\/\//.test(from) && ownerOf([from]) !== '');
-  // (A disk file of the visitor's may be anybody's, and so is what a snapshot from a file brought.)
+  // (A disk file of the visitor's may be anybody's, and so is what a snapshot from a file brought, and a CD
+  // image's system: 'loaded' below says so of a machine that has started from one.)
   source = sourceOf(snapshot ?? restored ?? vm ?? {}, await listSnapshots(imageHex, place.snapshots));
-  machineOwners = () => [...link.owners, ...(ownFile ? ['file'] : []), source];
+  machineOwners = () => [...link.owners, ...(ownDisks ? ['file'] : []), source];
   const shareFallback = bare || check ? null : defaultShare({ vm, snapshot, own: ownDir, foreign });
   const shareAsked = new URLSearchParams(location.hash.slice(1)).has('share');
   let share;
@@ -1897,7 +1919,7 @@ async function main() {
   }
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
+    timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cd: image?.cd ?? null, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
       taken: network.mode !== 'fetch', mac: (!check && vm?.mac) || null }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag, readOnly: share.readOnly },
@@ -2005,7 +2027,7 @@ async function main() {
       snapshots.busy = true;
       const t0 = performance.now();
       try {
-        const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? ownFile?.name, search: location.search, ...(await aboutNow(extra)), devices: { disks: image.disks.length } };
+        const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? ownFile?.name ?? vm?.name, search: location.search, ...(await aboutNow(extra)), devices: { disks: image.disks.length } };
         const done = await saveDisks({ disks: image.disks, place, meta });
         savedOff = done.id;
         await stateFrom(done);
@@ -2046,7 +2068,7 @@ async function main() {
       };
       // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
       // resume knows how long ago the snapshot was taken.
-      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, search: location.search,
+      const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name ?? vm?.name, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...marks, ...about,
         devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, shares: more.about(), display: screen && { width: screen.width, height: screen.height } } };
       try {
@@ -2457,12 +2479,21 @@ async function main() {
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);
         logEvent('boot', 'info', `booting ${kernel}`);
         break;
+      case 'cd-skipped':
+        logEvent('boot', 'info', `not started from the CD/DVD image: ${data.why}`);
+        break;
       case 'loaded':
         // The direct loader found and loaded the boot entry.
         window.vmLoaded = data;
-        status(`booting ${data.what}: ${data.cmdline} (loaded in ${Math.round(data.ms)} ms, ` +
+        fromCd = data.cd;
+        if (fromCd && source !== 'file') {
+          // (It may have written to the machine's disks from now on.)
+          source = 'file';
+          if (vm && !vm.unsaved && overlay) updateVm(vm.id, (r) => ({ ...r, source })).catch((e) => console.warn(`vm: ${e.message}`));
+        }
+        status(`booting ${data.cd ? `${data.cd}: ` : ''}${data.what}: ${data.cmdline} (loaded in ${Math.round(data.ms)} ms, ` +
           `${data.rounds} rounds, ${(data.fetchedBytes / 1e6).toFixed(1)} MB fetched)`);
-        logEvent('boot', 'info', `booting ${data.what}`);
+        logEvent('boot', 'info', `booting ${data.cd ? `${data.cd}: ` : ''}${data.what}`);
         break;
       case 'resumed':
         // behindMs: how far the guest's clock is behind now (what it hasn't caught up yet).
@@ -2746,6 +2777,30 @@ async function main() {
   // so and "Power on" starts it.
   let boots = 1;
   window.vmBoots = boots;
+  // The CD or DVD image the machine started from (its name), null if from none. An installer ends with a reboot
+  // or a power off: what it installed starts from the disk, with the visitor's "Start from the disk", for good
+  // (the start page's settings have it), or once the CD is ejected.
+  let fromCd = snapshot && image?.cd ? image.disks[image.cd.disks[0]].name : null;
+  const offerDisk = () => {
+    if (!fromCd || !image.disks.some((d) => !d.readOnly)) return;
+    const again = () => {
+      if (powerState === 'off') {
+        powerOn.click();
+      } else {
+        setPower('rebooting');
+        workers[0]?.postMessage({ type: 'halt', reason: 'reset' });
+      }
+    };
+    toast('info', 'Is the system installed?', `The machine starts from ${shownName(fromCd)} as long as that is in it.`, [['Start from the disk', async () => {
+      options.cd = null;
+      const search = new URLSearchParams(location.search);
+      search.set('from', 'disk');
+      history.replaceState(history.state, '', `${location.pathname}?${search}${location.hash}`);
+      logEvent('power', 'info', 'from now on the machine starts from its disk');
+      await rememberFrom(vm, 'disk');
+      again();
+    }]], 10 * 60_000);
+  };
   const powerOn = document.getElementById('power-on');
   const halted = (result, kept = []) => {
     window.vmStopped = { reason: result.reason, pc: result.pc, cpu: result.cpu };
@@ -2781,6 +2836,7 @@ async function main() {
       return;
     }
     if (saved) ranOn();
+    offerDisk();
     if (result.reason === 'reset') {
       setPower('rebooting');
       restart().catch((e) => {
@@ -3000,7 +3056,7 @@ async function main() {
       'Resume goes on from there; what this start writes to the disk is dropped then.', [['Resume', () => leaveFor(resumeHere(leftOff.id))]], 60_000);
   }
   // What runs, for the status line's chips and the tests.
-  window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, network: network?.mode ?? null,
+  window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name ?? vm?.name, network: network?.mode ?? null,
     display: screen ? `${screen.width}x${screen.height}` : null, gpu: screen?.gpu ?? null };
   statusChips(document.getElementById('chips'), () => {
     const l = window.vmLive;

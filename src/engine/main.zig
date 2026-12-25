@@ -83,7 +83,7 @@ pub const Status = enum(u32) {
     disk_pending,
     /// `vm_load_disk` found nothing to boot (`vm_loader_text` says why).
     disk_boot_failed,
-    /// `vm_load_disk` without a disk.
+    /// `vm_load_disk` without that disk.
     no_disk,
     /// `vm_net_attach`, `vm_p9_attach`, `vm_gpu_attach`, `vm_input_attach`: there is such a device
     /// already (or as many as there may be), or no virtio-mmio slot is left.
@@ -1033,26 +1033,28 @@ var loader_text_len: usize = 0;
 /// all there; else returns 0 and fetches what is missing.
 extern "env" fn disk_read(disk: u32, offset: f64, len: f64, dst: f64) u32;
 
-fn hostRead(_: *anyopaque, offset: u64, len: u64, dst: ?[*]u8) bool {
+fn hostRead(ctx: *anyopaque, offset: u64, len: u64, dst: ?[*]u8) bool {
     if (!is_wasm) return false;
+    const k: *const u32 = @ptrCast(@alignCast(ctx));
     const to: f64 = if (dst) |d| @floatFromInt(@intFromPtr(d)) else 0;
-    return disk_read(0, @floatFromInt(offset), @floatFromInt(len), to) == 1;
+    return disk_read(k.*, @floatFromInt(offset), @floatFromInt(len), to) == 1;
 }
 
-/// Boots disk 0 with the direct loader: finds the boot entry the selector picks (the text of
+/// Boots disk `disk` with the direct loader: finds the boot entry the selector picks (the text of
 /// `selector_len` bytes in the boot buffer: "" the default, an index, or a title), reads its
 /// kernel and initrds into RAM and unpacks the kernel. Returns a `Status`: `disk_pending`
 /// means chunks are on their way, call again once they are there. `vm_loader_text` has the
 /// entry's command line and a description (ok), or why it failed. Then `vm_boot`.
-export fn vm_load_disk(selector_len: u32) u32 {
-    if (instance.machine.n_disks == 0) return @intFromEnum(Status.no_disk);
+export fn vm_load_disk(disk: u32, selector_len: u32) u32 {
+    if (disk >= instance.machine.n_disks) return @intFromEnum(Status.no_disk);
     if (selector_len > 256) return @intFromEnum(Status.too_large);
     var selector_buffer: [256]u8 = undefined;
     const selector = selector_buffer[0..selector_len];
     @memcpy(selector, boot_buffer[0..selector_len]);
     var fba: std.heap.FixedBufferAllocator = .init(&loader_heap);
     var text: std.Io.Writer = .fixed(&loader_text);
-    var d: boot_disk.Disk = .{ .ctx = &instance, .size = instance.machine.blks[0].sectors * blk.sector_size, .readFn = hostRead };
+    var k = disk;
+    var d: boot_disk.Disk = .{ .ctx = &k, .size = instance.machine.blks[disk].sectors * blk.sector_size, .readFn = hostRead, .letter = 'a' + @as(u8, @intCast(disk)) };
     defer loader_text_len = text.end;
     instance.loadDisk(fba.allocator(), &d, selector, &text) catch |err| {
         if (err == error.Missing) return @intFromEnum(Status.disk_pending);

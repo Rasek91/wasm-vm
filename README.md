@@ -130,10 +130,11 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
 - `disks`: the start page adds a blank disk of 1 GiB to a VM that is off: the guest makes a
   filesystem on `/dev/vdb`, and a file on it is there after a reload; then the start page enlarges the
   VM's first disk, and `resize2fs` grows the filesystem on it.
-- `iso`: a small ISO 9660 image dropped on the start page into a VM that is off: the guest mounts it,
-  the hashes of its files are right, and writes to it are refused; a snapshot with it resumes and
-  reads on, and once it's ejected says which file it wants; then the image as a copy in the browser,
-  gone with its machine.
+- `iso`: a small ISO 9660 image with the image's system on it, dropped on the start page: a new machine
+  with a blank disk, or into a VM that is off, which starts from it: the guest mounts it, the hashes
+  of its files are right, and writes to it are refused; a snapshot with it resumes and reads on, and
+  once it's ejected says which file it wants; then the image as a copy in the browser, after a reboot
+  "Start from the disk", and the copy gone with its machine.
 - `export`: a file in a VM, whose disk the start page exports as a qcow2 image with that file in it, and
   the whole VM as a download; the VM is deleted, the download dropped on the start page, and the
   machine made of it has the file, and no shared folder, and what it copies waits behind the
@@ -227,8 +228,8 @@ the new disk, so it can't start or be cloned.
 
 "New VM" (open by itself while there is none) has presets (the terminal, the desktop, the desktop
 with OpenGL, the full desktop with XFCE, a build box: engine64, 4 CPUs and 2 GiB running while
-hidden, check mode, which makes no machine of its own), another image by its URL, and a disk file of
-your computer (below), each to start at once or to name and change first. The first machine of an
+hidden, check mode, which makes no machine of its own), "Install from an ISO", another image by its URL,
+and a disk file of your computer (both below), each to start at once or to name and change first. The first machine of an
 image is its default one, which its link opens too; the next ones have a disk of their own beside
 it, and so has one with a bigger disk or one more.
 "Create without starting" only puts it into the list. The settings are in groups: the machine (for a
@@ -715,6 +716,28 @@ XFS is read as `mkfs.xfs` makes it (version 5, and the older version 4), but wit
 an unclean shutdown the last changes may be missing for the loader. LVM volumes are read if they
 are linear and all of the volume is on this disk; striped, mirrored and thin volumes and encrypted
 partitions are named in the error when nothing else can be booted.
+
+A CD or DVD image is read as its ISO 9660 filesystem, with Rock Ridge's or Joliet's names if it has
+them, and the FAT partition many have beside it. There is no El Torito: what it names for arm64 is a
+UEFI program, and its `grub.cfg` is a file in one of the two. Only the kernel, the initrd and the
+command line come from the loader; the installer then finds the CD by itself among the disks:
+
+- Alpine (tried: `alpine-virt` 3.25.1, installed with `setup-alpine` and started from the disk): it needs
+  the network, as that image has no kernel package. Under `#net=fetch` give an `http://` mirror: the
+  live system doesn't trust the page's CA.
+- Ubuntu Server (tried: 26.04.1 live-server, as far as its installer's first screen, not an installation):
+  it finds the CD by itself. It is slow to start: 46 minutes on a busy computer.
+- Debian (not tried; made after its documented layout): the installer looks for CD drives and USB
+  sticks only, so the loader answers its question with the disk's name (`cdrom-detect/...` on the command
+  line).
+- Fedora (not tried; made after its documented layout): `inst.stage2=hd:LABEL=...` finds any disk. The
+  menu's default checks the medium first, which takes long here: `?entry=0` skips it.
+
+Such a system is slower here than its services expect, so the command line gets
+`systemd.default_timeout_start_sec=1800 systemd.default_device_timeout_sec=1800` (`?extra=` replaces
+that), on a machine without an image also when it starts from its disk; and such a machine has 2 GiB of
+RAM by default, one of a disk file 1 GiB. An entry that names only the PC's screen as console gets
+`console=ttyAMA0` too, else the terminal would stay empty.
 
 On btrfs (Fedora's cloud images, openSUSE) the loader reads one device's filesystem: the chunk
 tree, the subvolumes, and files stored inline, as extents or compressed (zlib, lzo, zstd). Paths
@@ -1421,7 +1444,8 @@ image's repository) you accepted: once for each thing you do on the display (a k
 since the machine started or resumed, and at most 5 times in 10 seconds, since any program in the
 guest can do it. Otherwise, and where the browser doesn't let the page write it (another browser, the
 page not focused), the button lights up and its panel has the text with "Copy to this device". It is
-only by the button for a disk file of yours, for a machine you opened from a machine's file (`.wasmvm`),
+only by the button for a disk file of yours, for a machine without an image or one that has started from
+a CD or DVD image, for a machine you opened from a machine's file (`.wasmvm`),
 and for one that goes on from a snapshot file you imported, until its disk is reset or goes back to a
 snapshot from before (a reset changes nothing for a disk file, or a container image that has a command
 or a proxy of its own); a snapshot imported from a URL counts as its origin.
@@ -1576,13 +1600,19 @@ A clone shares the file or the copy, and the copy goes with the last VM that has
 such a VM for others, and its RAM is 1 GiB unless you choose another.
 
 A CD or DVD image (an ISO 9660 or UDF file, `.iso`) goes into a machine that is off with "Insert CD/DVD
-image" in its settings, or dropped on the start page: into the machine whose settings are open there.
-It is a read-only disk after all the others (`mount /dev/vdb /mnt`; the letter is in the list), up to 4
-disks with it; so far the machine doesn't boot from it. The file is used in place or copied, as a disk
+image" in its settings. It is a read-only disk after all the others (`mount /dev/vdb /mnt`; the letter is
+in the list), up to 4 disks with it. The file is used in place or copied, as a disk
 file is, and machines that have the same one share it. "Eject" takes it out. A snapshot has only the
 name of the file: one taken with the CD resumes only while that CD is in the machine (the page says
 which file it wants; inserting the same one again will do), and one taken without it only once it's
 ejected. A page from before this refuses to run a VM with a CD.
+
+To install a system, choose "Install from an ISO" on the start page, or drop the `.iso` there: a new
+machine with the CD image in it, a blank disk of 16 GiB and no image of its own (the page can put the
+CD into the machine whose settings are open instead). A machine starts from the first CD image the
+direct loader (below) finds a system for arm64 on, else as without it, and the log says why. Once the
+system is installed and the guest reboots or powers off, the page offers "Start from the disk", which it
+remembers; it is "Starts from" in the settings and `?from=disk` in the link. "Eject" does as well.
 
 A clone (web/clone.js) has a copy of what the other VM wrote to its disks, as they are now (while no
 tab has the VM open) or as one of its snapshots has them, and of its snapshots if you ask for them.
@@ -1923,7 +1953,9 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
 - `?vm=<id>`: a VM of this browser instead (above): its image or disk file, disk writes, snapshots
   and settings
 - `?entry=<n|title>`, `?extra=<args>`: with a full disk image, the boot entry (default: the boot
-  config's default) and the arguments added to its command line (default: the image's)
+  config's default) and the arguments added to its command line (default: the image's); with a CD or
+  DVD image, of the system on that
+- `?from=disk`: a machine with a CD or DVD image in it starts from its disk or image all the same
 - `?ram=<MiB>`: guest RAM (default 256, or the image's; at most a quarter of the device's memory:
   `navigator.deviceMemory`, an iPhone or iPad counting as 2 GB and a phone as 4 GB at most, so
   512 MiB there for the desktop demo; not in check mode). At most 3072 with engine32 and 15360

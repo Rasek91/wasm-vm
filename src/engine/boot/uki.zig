@@ -75,8 +75,10 @@ pub fn oneLine(bytes: []u8) []const u8 {
     return std.mem.trim(u8, text, " ");
 }
 
+pub const TestSection = struct { []const u8, []const u8 };
+
 /// Builds an image for the tests: sections of `name` with `data`, padded to 512 bytes.
-pub fn testImage(gpa: std.mem.Allocator, sections: []const struct { []const u8, []const u8 }) ![]u8 {
+pub fn testImage(gpa: std.mem.Allocator, sections: []const TestSection) ![]u8 {
     const pe = 0x40;
     const optional = 240;
     var size: usize = std.mem.alignForward(usize, pe + 24 + optional + sections.len * section_size, 512);

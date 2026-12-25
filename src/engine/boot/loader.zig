@@ -1,14 +1,15 @@
 //! The direct loader: boots a full disk image without firmware. It reads the partition table
 //! (GPT, else MBR, else the whole disk is one filesystem) and the LVM volumes on the partitions
-//! (boot/lvm.zig), finds the filesystems it can read (ext2/3/4, FAT, btrfs, XFS), looks for a boot
-//! configuration on them (`ConfigKind`; boot/bootcfg.zig), and picks an entry: its kernel, initrds
-//! and command line. The engine then reads the kernel and the initrds into RAM and boots the
-//! kernel as boot/image.zig does (raw, gzip, zstd or EFI zboot).
+//! (boot/lvm.zig), finds the filesystems it can read (ext2/3/4, FAT, btrfs, XFS, ISO 9660), looks for
+//! a boot configuration on them (`ConfigKind`; boot/bootcfg.zig), and picks an entry: its kernel,
+//! initrds and command line. The engine then reads the kernel and the initrds into RAM and boots
+//! the kernel as boot/image.zig does (raw, gzip, zstd or EFI zboot).
 //!
 //! What disks made for UEFI have on their EFI system partition is read, not run: GRUB's grub.cfg
 //! there, which leads to the real one, systemd-boot's menu (with the entries of the extended boot
 //! loader partition, if there is one), and unified kernel images, whose kernel, initrd and command
-//! line are sections of the file (boot/uki.zig).
+//! line are sections of the file (boot/uki.zig). Ubuntu's arm64 kernel (from 26.04) is one with only the
+//! kernel in it (and device trees for some laptops), under its usual name.
 //!
 //! Without a configuration the entries are the kernels in /boot and / (boot/kernels.zig), the
 //! newest first, each with its own initrd; the root filesystem is the one with that kernel's
@@ -17,6 +18,11 @@
 //! On btrfs, paths are looked up in the default subvolume, then from the top level (boot/btrfs.zig),
 //! then in the subvolume installers put the root filesystem in (`root_subvolumes`), or for an
 //! entry's kernel and initrds in that of its `rootflags=subvol=` or `subvolid=`.
+//!
+//! A CD or DVD image is an ISO 9660 filesystem from the disk's start (boot/iso9660.zig), and most have
+//! a partition table too, with their EFI system partition in it. What they boot, an installer or a
+//! live system, looks for its medium on every disk by itself, but for Debian's installer, which
+//! is told (`withMedium`).
 //!
 //! Everything here is read through `disk.Disk`, whose bytes may not have arrived yet: see
 //! boot/disk.zig for how a load is repeated until they have. To ask for many chunks at once,
@@ -33,6 +39,7 @@ const ext4 = @import("ext4.zig");
 const fat = @import("fat.zig");
 const btrfs = @import("btrfs.zig");
 const xfs = @import("xfs.zig");
+const iso9660 = @import("iso9660.zig");
 const lvm = @import("lvm.zig");
 const bootcfg = @import("bootcfg.zig");
 const kernels = @import("kernels.zig");
@@ -56,8 +63,9 @@ pub const Error = disk.Error || error{
 pub const Volume = struct {
     /// Where it is: the partition or the logical volume.
     name: Name,
-    fs: union(enum) { ext4: ext4.Fs, fat: fat.Fs, btrfs: btrfs.Fs, xfs: xfs.Fs },
-    /// The filesystem's UUID as GRUB and Linux write it (FAT: XXXX-XXXX, the others: 8-4-4-4-12).
+    fs: union(enum) { ext4: ext4.Fs, fat: fat.Fs, btrfs: btrfs.Fs, xfs: xfs.Fs, iso9660: iso9660.Fs },
+    /// The filesystem's UUID as GRUB and Linux write it (FAT: XXXX-XXXX, ISO 9660: the time
+    /// it was made, the others: 8-4-4-4-12).
     uuid: []const u8,
     label: []const u8,
     /// btrfs: the subvolume with the root filesystem, if that isn't the default one
@@ -67,7 +75,7 @@ pub const Volume = struct {
     /// loader partition" next to it.
     role: enum { other, esp, xbootldr } = .other,
 
-    pub const File = union(enum) { ext4: ext4.Inode, fat: fat.Node, btrfs: btrfs.Inode, xfs: xfs.Inode };
+    pub const File = union(enum) { ext4: ext4.Inode, fat: fat.Node, btrfs: btrfs.Inode, xfs: xfs.Inode, iso9660: iso9660.Node };
 
     pub fn kind(v: *const Volume) []const u8 {
         return switch (v.fs) {
@@ -75,6 +83,7 @@ pub const Volume = struct {
             .fat => |f| @tagName(f.type),
             .btrfs => "btrfs",
             .xfs => "xfs",
+            .iso9660 => "iso9660",
         };
     }
 
@@ -97,6 +106,10 @@ pub const Volume = struct {
                 const i = try f.lookup(path) orelse return null;
                 return if (i.kind() == .file) .{ .xfs = i } else null;
             },
+            .iso9660 => |*f| {
+                const n = try f.lookup(path) orelse return null;
+                return if (n.kind == .file) .{ .iso9660 = n } else null;
+            },
         }
     }
 
@@ -106,6 +119,7 @@ pub const Volume = struct {
             .fat => |n| n.size,
             .btrfs => |i| i.size,
             .xfs => |i| i.size,
+            .iso9660 => |n| n.size,
         };
     }
 
@@ -116,6 +130,7 @@ pub const Volume = struct {
             .fat => |*f| try f.read(file.fat, offset, dst, len, data),
             .btrfs => |*f| try f.read(&file.btrfs, offset, dst, len, data),
             .xfs => |*f| try f.read(&file.xfs, offset, dst, len, data),
+            .iso9660 => |*f| try f.read(file.iso9660, offset, dst, len, data),
         }
     }
 
@@ -152,6 +167,11 @@ pub const Volume = struct {
                 if (dir.kind() != .dir) return null;
                 for (try f.list(&dir, null)) |e| try names.append(gpa, e.name);
             },
+            .iso9660 => |*f| {
+                const dir = try f.lookup(path) orelse return null;
+                if (dir.kind != .dir) return null;
+                for (try f.list(dir)) |e| try names.append(gpa, e.name);
+            },
         }
         return names.items;
     }
@@ -186,6 +206,17 @@ pub fn volumes(gpa: std.mem.Allocator, d: *Disk, skipped: *std.Io.Writer) Error!
             },
             .lvm => |pv| try pvs.append(gpa, pv),
             .encrypted => skip(skipped, name, "encrypted"),
+        }
+    }
+    // A CD image's filesystem is the whole disk, whatever its partitions are. (After them: an installed
+    // disk may have an old one's start where nothing is now.)
+    if (!(parts.len == 1 and parts[0].number == 0)) {
+        if (probeIso(gpa, .whole(d), .{})) |found| {
+            if (found) |v| try out.append(gpa, v);
+        } else |err| switch (err) {
+            error.Missing => missing = true,
+            error.Corrupt, error.Unsupported, error.OutOfRange => skip(skipped, .{}, reason(err)),
+            else => return err,
         }
     }
     if (missing) return error.Missing;
@@ -267,7 +298,13 @@ fn probe(gpa: std.mem.Allocator, part: Part, name: Name) Error!?Volume {
         const uuid = formatUuid(f.uuid, &text);
         return .{ .name = name, .fs = .{ .xfs = f }, .uuid = try gpa.dupe(u8, uuid), .label = try gpa.dupe(u8, f.labelText()) };
     }
-    return null;
+    return probeIso(gpa, part, name);
+}
+
+fn probeIso(gpa: std.mem.Allocator, part: Part, name: Name) Error!?Volume {
+    const f = try iso9660.Fs.probe(gpa, part) orelse return null;
+    var text: [22]u8 = undefined;
+    return .{ .name = name, .fs = .{ .iso9660 = f }, .uuid = try gpa.dupe(u8, f.uuidText(&text)), .label = try gpa.dupe(u8, f.labelText()) };
 }
 
 /// An ext4, btrfs or XFS UUID (big-endian bytes) in its text form.
@@ -405,7 +442,8 @@ fn configOn(gpa: std.mem.Allocator, vols: []Volume, on: []const *Volume, k: Conf
         },
         .bls => return menuOn(gpa, on, other),
         .grub_esp => {
-            if (v.fs != .fat) return null;
+            // (Fedora's media have a copy of it on their own filesystem.)
+            if (v.fs != .fat and v.fs != .iso9660) return null;
             const names = try v.list(gpa, "/EFI") orelse return null;
             // The distributions' directories, then the one for removable disks.
             for ([_]bool{ false, true }) |boot| for (names[0..@min(names.len, max_ukis)]) |name| {
@@ -586,14 +624,18 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
     var skipped: std.Io.Writer = .fixed(&skipped_buffer);
     const vols = try volumes(gpa, d, &skipped);
     if (vols.len == 0) {
-        why.writeAll("no partition with an ext2/3/4, btrfs, XFS or FAT filesystem") catch {};
+        why.writeAll("no partition with an ext2/3/4, btrfs, XFS, FAT or ISO 9660 filesystem") catch {};
         if (skipped.end > 0) why.print("; can't read {s}", .{skipped.buffered()}) catch {};
         return error.NoFilesystem;
     }
     try findSubvolumes(vols);
-    const failed = if (planOn(gpa, vols, selector, skipped.buffered(), why)) |p| blk: {
+    const failed = if (planOn(gpa, vols, selector, skipped.buffered(), why)) |found| blk: {
         // (Whether a unified kernel image is for arm64 is known by now.)
-        if (p.kernel.section != null or !try x86Kernel(p.kernel)) return p;
+        if (found.kernel.section != null or !try x86Kernel(found.kernel)) {
+            var p = found;
+            p.cmdline = try withMedium(gpa, d, p);
+            return p;
+        }
         break :blk error.Unsupported;
     } else |err| err;
     // Most disks to download are for PCs, whose programs can't run here: that's what to say then.
@@ -602,6 +644,17 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
     why.end = 0;
     why.print("this disk is for x86 PCs ({s} on {f}), and this machine is an arm64 one: it needs a disk for arm64 (aarch64)", .{ found.path, found.volume.name }) catch {};
     return error.Unsupported;
+}
+
+/// The command line of `p`, and for Debian's installer where its medium is: it looks on CD drives and
+/// USB sticks only, and asks if there is none. These are its answers (its manual: "Using boot
+/// parameters to answer questions"), before the `---` after which they'd be the installed system's.
+fn withMedium(gpa: std.mem.Allocator, d: *const Disk, p: Plan) Error![]const u8 {
+    if (p.kernel.volume.fs != .iso9660 or !std.mem.startsWith(u8, p.kernel.path, "/install")) return p.cmdline;
+    if (try p.kernel.volume.find("/.disk/info") == null) return p.cmdline;
+    const own = std.mem.indexOf(u8, p.cmdline, "---") orelse p.cmdline.len;
+    return std.fmt.allocPrint(gpa, "cdrom-detect/load_media=false cdrom-detect/manual_config=true cdrom-detect/cdrom_module=none " ++
+        "cdrom-detect/cdrom_device=/dev/vd{c} {s}{s}", .{ d.letter, p.cmdline[0..own], p.cmdline[own..] });
 }
 
 /// Whether a kernel file is an x86 one (Documentation/arch/x86/boot.rst: "HdrS" in its setup header).
@@ -675,7 +728,7 @@ fn planOn(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skipped:
     };
     var initrds: std.ArrayList(Located) = .empty;
     var version = if (kernels.kernel(std.fs.path.basenamePosix(kernel.path))) |k| k.version else "";
-    if (uki.isEfi(kernel.path)) if (try readUki(kernel.volume, kernel.file)) |u| {
+    if (try readUki(kernel.volume, kernel.file)) |u| {
         if (!u.arm64) {
             why.print("entry \"{s}\" of {s}: {s} isn't for arm64", .{ e.title, found.path, kernel.path }) catch {};
             return error.Unsupported;
@@ -686,9 +739,11 @@ fn planOn(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skipped:
         if (e.cmdline.len == 0) out.cmdline = try sectionText(gpa, kernel.volume, kernel.file, u.cmdline, max_cmdline);
         const uname = try sectionText(gpa, kernel.volume, kernel.file, u.uname, 256);
         if (uname.len > 0) version = uname;
-        out.config = kernel.path;
-        out.volume = kernel.volume;
-    };
+        if (uki.isEfi(kernel.path)) {
+            out.config = kernel.path;
+            out.volume = kernel.volume;
+        }
+    }
     for (e.initrds) |path| {
         try initrds.append(gpa, try locate(gpa, vols, found, e.device, path) orelse {
             why.print("entry \"{s}\" of {s}: no initrd {s}", .{ e.title, found.path, path }) catch {};
@@ -794,8 +849,18 @@ fn kernelsIn(gpa: std.mem.Allocator, v: *Volume, dir: []const u8, out: *std.Arra
             else => return err,
         };
         _ = image.format(head[0..n]) catch {
-            other.* = path;
-            continue;
+            const u = readUki(v, file) catch |err| switch (err) {
+                error.Missing => {
+                    missing = true;
+                    continue;
+                },
+                error.Corrupt => null,
+                else => return err,
+            };
+            if (u == null or !u.?.arm64) {
+                other.* = path;
+                continue;
+            }
         };
         const initrd = kernels.initrd(names, k.version);
         try out.append(gpa, .{ .volume = v, .kernel = k, .path = path, .initrd = if (initrd) |i| try std.mem.concat(gpa, u8, &.{ prefix, "/", i }) else null });
@@ -830,7 +895,7 @@ fn rootCmdline(gpa: std.mem.Allocator, v: *Volume, with_initrd: bool) Error![]co
     } else if (with_initrd) {
         try out.print(gpa, "root=UUID={s}", .{v.uuid});
     } else {
-        // (The kernel alone doesn't know filesystems' UUIDs. This disk is its first virtio one.)
+        // (The kernel alone doesn't know filesystems' UUIDs. Of a disk it is the first virtio one.)
         try out.appendSlice(gpa, "root=/dev/vda");
         if (v.name.number > 0) try out.print(gpa, "{d}", .{v.name.number});
     }
@@ -894,8 +959,9 @@ fn planKernel(gpa: std.mem.Allocator, vols: []Volume, selector: []const u8, skip
     }
     var initrds: std.ArrayList(Located) = .empty;
     if (c.initrd) |path| if (try c.volume.find(path)) |f| try initrds.append(gpa, .{ .volume = c.volume, .file = f, .path = path });
+    const file = try c.volume.find(c.path) orelse return error.FileNotFound;
     return .{
-        .kernel = .{ .volume = c.volume, .file = try c.volume.find(c.path) orelse return error.FileNotFound, .path = c.path },
+        .kernel = .{ .volume = c.volume, .file = file, .path = c.path, .section = if (try readUki(c.volume, file)) |u| u.linux else null },
         .initrds = initrds.items,
         .cmdline = if (root) |r| try rootCmdline(gpa, r, initrds.items.len > 0) else "",
         .title = c.path,
@@ -927,6 +993,7 @@ fn rootSubvol(cmdline: []const u8) ?Subvol {
 test {
     _ = kernels;
     _ = uki;
+    _ = iso9660;
 }
 
 test namesRoot {

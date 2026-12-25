@@ -1,9 +1,11 @@
 //! Writes an ISO 9660 image for the e2e test: level 1 names (the guest's isofs shows them in lower
-//! case, without the version), every file in the root directory, no extensions.
+//! case, without the version), no extensions. The path table has the root directory only: neither the
+//! guest nor the direct loader reads it.
 const std = @import("std");
 
 pub const File = struct {
-    /// As on the disc: "NAME.EXT;1", in upper case, the files sorted by it.
+    /// As on the disc: "NAME.EXT;1", in upper case, after its directories ("DIR/NAME.EXT;1"). The files
+    /// are sorted by it.
     name: []const u8,
     data: []const u8,
 };
@@ -16,7 +18,14 @@ const root = path_m + 1;
 
 /// The image, which ends with the last file's data, padded to a block.
 pub fn build(arena: std.mem.Allocator, files: []const File) ![]u8 {
-    var blocks: u32 = root + 1;
+    // Each directory has one block; its entries are in the files' order.
+    var dirs: std.array_hash_map.String(void) = .empty;
+    try dirs.put(arena, "", {});
+    for (files) |f| {
+        for (f.name, 0..) |c, end| if (c == '/') try dirs.put(arena, f.name[0..end], {});
+    }
+    var blocks: u32 = root + @as(u32, @intCast(dirs.count()));
+    const first_data = blocks;
     for (files) |f| blocks += @intCast(try std.math.divCeil(usize, f.data.len, block));
     const out = try arena.alloc(u8, blocks * block);
     @memset(out, 0);
@@ -42,16 +51,32 @@ pub fn build(arena: std.mem.Allocator, files: []const File) ![]u8 {
     out[path_l * block ..][0..10].* = .{ 1, 0, root, 0, 0, 0, 1, 0, 0, 0 };
     out[path_m * block ..][0..10].* = .{ 1, 0, 0, 0, 0, root, 0, 1, 0, 0 };
 
-    const dir = out[root * block ..][0..block];
-    var at = record(dir, "\x00", root, block, true);
-    at += record(dir[at..], "\x01", root, block, true);
-    var data: u32 = root + 1;
+    const at = try arena.alloc(usize, dirs.count()); // where each directory ends so far
+    for (dirs.keys(), at, 0..) |path, *end, k| {
+        const own = blockOf(dirs, path);
+        const dir = out[own * block ..][0..block];
+        end.* = record(dir, "\x00", own, block, true);
+        end.* += record(dir[end.*..], "\x01", blockOf(dirs, parentOf(path)), block, true);
+        if (k == 0) continue;
+        const parent = dirs.getIndex(parentOf(path)).?;
+        at[parent] += record(out[(root + parent) * block ..][at[parent]..block], std.fs.path.basenamePosix(path), own, block, true);
+    }
+    var data: u32 = first_data;
     for (files) |f| {
-        at += record(dir[at..], f.name, data, @intCast(f.data.len), false);
+        const parent = dirs.getIndex(parentOf(f.name)).?;
+        at[parent] += record(out[(root + parent) * block ..][at[parent]..block], std.fs.path.basenamePosix(f.name), data, @intCast(f.data.len), false);
         @memcpy(out[data * block ..][0..f.data.len], f.data);
         data += @intCast(try std.math.divCeil(usize, f.data.len, block));
     }
     return out;
+}
+
+fn parentOf(path: []const u8) []const u8 {
+    return std.fs.path.dirnamePosix(path) orelse "";
+}
+
+fn blockOf(dirs: std.array_hash_map.String(void), path: []const u8) u32 {
+    return root + @as(u32, @intCast(dirs.getIndex(path).?));
 }
 
 /// A number in both byte orders, as most are on a disc.
