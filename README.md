@@ -109,7 +109,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   at the prompt with the file there and the network up, the PC printed unsigned; then `poweroff`
   and the "Power on" button: the same.
 - `snapshot`: a shell variable and a file, a snapshot (`window.vmSnapshot.take()`), a file written
-  after it; `?resume=1`: the variable is back and the later file gone. Then as if the page had been
+  after it; `?resume=1`: the variable is back and the later file gone, and what is written then is there
+  after a reload. Then as if the page had been
   updated since: the snapshot of another engine build resumes too, and from one with another layout
   "Restore the disk only" boots with the disk as it was.
 - `pause`: "Pause", and the instruction count stands still, also once the tab was hidden and shown
@@ -256,7 +257,7 @@ remembers the origins (for an OCI image, the repository) and what they were give
 them ("Accepted from links"), to remove. The site's own images start at once, and so does what you pick on the start page or in Settings. The same dialog asks, every
 time, before a link touches your own machine: `#reset` (it deletes the machine's disk writes and
 snapshots), `?import=`, `?resume=` and `?restore=` (the disk goes back to the snapshot). The page's
-own buttons don't ask again, nor does loading a resumed page again. (A test that opens such a URL
+own buttons don't ask again, nor does loading a page again that hasn't finished resuming. (A test that opens such a URL
 sets `window.vmLinkAllowed = true` with a script before the page loads: nothing in a URL can.)
 
 The console is laid out like a server's remote console (a BMC's, iLO's or a VNC viewer's): the
@@ -407,7 +408,7 @@ The machine is hard to lose by mistake:
   page to the Home Screen instead.
 - The page is an installable app ("Install app", "Add to Home Screen"; `manifest.webmanifest`):
   it opens standalone, without the browser's bar. The app starts the URL it was installed from, so
-  `?image=desktop/#display=1&gpu=virgl` installs the desktop demo; `?resume=<id>`, `?import=`,
+  `?image=desktop/#display=1&gpu=virgl` installs the desktop demo; `?resume=`, `?import=`,
   `?replay=`, `#reset` and a Tailscale `authkey` stay out of it.
 - The page asks the browser to keep its storage for good (`navigator.storage.persist()`): without
   that the browser may delete the disk writes and the snapshots when it runs short of space, and
@@ -1644,6 +1645,9 @@ and `?ram` default to the snapshot's, and the engine says what doesn't match. A 
 from anywhere, so the engine checks what it holds and refuses a state that no machine could have saved,
 such as a disk request outside the guest's RAM. After a resume:
 - The disks are back to what they were at the snapshot. Writes made after it are dropped.
+- The URL loses `?resume=` (and `?restore=`): it was for once. Loading the page again, by a reload, the
+  Back button or the same URL, boots with the disk as it is then, like a machine that was started normally.
+  Until the machine is back, a reload resumes it.
 - The network starts over. TCP connections the guest had open get resets, and UDP flows are gone.
   The guest keeps its address and DHCP lease, since the network always hands out the same ones.
 - The shared directory's open files are reopened by path the next time the guest uses them. A file
@@ -1724,7 +1728,8 @@ comparing the reference interpreter with the vCPU in full (registers and all of 
 differ, the snapshot is refused with the difference). It saves the vCPU's machine only; a resume
 makes the reference a copy of it again. The disks' writes, in memory in check mode, are saved
 with the snapshot (compressed) and loaded into memory again on every resume. The run then goes
-on in lockstep, the reference checking every slice as before. A resumed run's input log
+on in lockstep, the reference checking every slice as before. `?resume=` stays in the URL here, as the
+run's start: nothing is lost by it (but it goes with `?overlay=1`, which keeps the writes). A resumed run's input log
 (`window.vmInputLog()`) names the snapshot (`resumed`), and `?check=1&resume=<id>&replay=<url>`
 replays it exactly, so a divergence found in a run resumed from a snapshot reproduces from that
 snapshot. The log of the run that took the snapshot replays from boot only. The network starts
@@ -1749,8 +1754,7 @@ build, with a SHA-256 for every 4 MiB of it. A snapshot taken before compression
 the way. To bring it in, open a page of the same image (the same `vm.json`, e.g. the same site)
 and click "Import", or drop the file onto the page, or pass `?import=<url>` (same origin, or a
 server that allows CORS). The page reads the file part by part, checking it as it stores it in OPFS (so neither export nor
-import holds the whole file in memory), and resumes it, with
-`?resume=<id>` in the URL from then on. The first resume copies the snapshot's disk chunks into the
+import holds the whole file in memory), and resumes it. The first resume copies the snapshot's disk chunks into the
 local disk overlay. The import is refused with a message (and nothing kept) if the file isn't an export, has
 a format version this page doesn't read (it reads versions 1 and 2), is truncated or damaged (a hash doesn't match), or is of another
 image. One of an engine build that saves the machine another way (above) is imported too, and the
@@ -1908,7 +1912,7 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   where it's the default and snapshots keep the writes; `?overlay=1` keeps them in OPFS)
 - `?resume=1|<id>`: resume the VM's latest snapshot (or snapshot `<id>`) instead of booting; with
   `?check=1` the latest one taken in check mode, and with `?replay=` too a log of a run resumed
-  from it
+  from it; the URL loses it once the machine is back (above)
 - `?restore=<id>`: put only the disk back to snapshot `<id>`, then boot (above); the URL loses it, so
   a reload keeps the writes made since
 - `?catchup=0`: resuming, the guest's clock continues from the snapshot's time instead of catching
