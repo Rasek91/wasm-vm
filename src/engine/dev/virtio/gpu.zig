@@ -43,19 +43,24 @@ pub const cursor_queue = 1;
 
 pub const default_width = 1024;
 pub const default_height = 768;
-/// The display modes the host may set (`resize`).
+/// The display modes the host may set (`resize`); those above `mode_width` x `mode_height` need the
+/// large pool (`Gpu.fits`).
 pub const min_mode = 64;
-pub const max_mode_width = 2560;
-pub const max_mode_height = 1600;
+pub const mode_width = 2560;
+pub const mode_height = 1600;
+pub const max_mode_width = 3840;
+pub const max_mode_height = 2160;
 pub const max_resources = 64;
 /// A resource's width and height at most.
 pub const max_size = 16384;
 /// Backing entries per resource at most (as QEMU's).
 pub const max_entries = 16384;
-/// The pool's allocation unit, and its size at most.
+/// The pool's allocation unit, its size, and the size of the large one, for modes above `mode_width` x
+/// `mode_height`: four buffers of the largest mode, and for the large one six (after a resize a compositor
+/// may have its two new ones and the two old, beside the kernel console's).
 pub const unit = 4096;
-pub const max_units = (64 << 20) / unit;
-pub const pool_bytes = max_units * unit;
+pub const base_units = (64 << 20) / unit;
+pub const max_units = (192 << 20) / unit;
 pub const cursor_size = 64;
 /// Descriptors per chain: the command, its data (backing entries in pieces of a page), the reply.
 const max_descs = 128;
@@ -359,8 +364,8 @@ pub const Gpu = struct {
         };
     }
 
-    /// Gives the device its display mode and a pool of `units` units (at most `max_units`); the
-    /// real device also gets `host` (its pool is `units` units), the reference none.
+    /// Gives the device its display mode and a pool of `units` units (at most `max_units`, more than
+    /// `base_units` for a mode only that `fits`); the real device also gets `host` (its pool is `units` units), the reference none.
     pub fn attach(g: *Gpu, width: u32, height: u32, units: u32, host: ?Host) void {
         std.debug.assert(units <= max_units);
         if (host) |h| std.debug.assert(h.pool.len >= @as(usize, units) * unit);
@@ -386,6 +391,20 @@ pub const Gpu = struct {
         return width >= min_mode and height >= min_mode and width <= max_mode_width and height <= max_mode_height;
     }
 
+    /// Whether a pool of `units` units is enough for the mode.
+    pub fn fits(width: u32, height: u32, units: u32) bool {
+        return validMode(width, height) and (units > base_units or (width <= mode_width and height <= mode_height));
+    }
+
+    /// The pool's units a snapshot counts: `base_units` while the large pool has nothing above them
+    /// and the mode fits a pool of that size (the snapshot is then as one of a machine with that pool, and
+    /// loads into either), else all.
+    pub fn savedUnits(g: *const Gpu) u32 {
+        if (g.units <= base_units) return g.units;
+        for (g.used[base_units / 64 ..]) |w| if (w != 0) return g.units;
+        return if (fits(g.mode[0], g.mode[1], base_units)) base_units else g.units;
+    }
+
     pub fn device(g: *Gpu, base: u64) Device {
         return g.transport.device(base);
     }
@@ -407,28 +426,37 @@ pub const Gpu = struct {
     }
 
     /// Snapshots (vm/snapshot.zig): everything but the pool's contents (the snapshot's data has
-    /// the units in use, `poolRuns`), and the display the page reads.
+    /// the units in use, `poolRuns`), and the display the page reads. What of `used` is above
+    /// `base_units` comes last, and only if the snapshot counts it (`savedUnits`).
     pub fn save(g: *const Gpu, w: *snapshot.Writer) snapshot.Error!void {
+        const units = g.savedUnits();
         try g.transport.save(w);
-        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "replug", "rearm", "stats" }) |f| {
-            try w.value(@field(g, f));
-        }
+        inline for (.{ "mode", "events", "resources" }) |f| try w.value(@field(g, f));
+        try w.value(g.used[0 .. base_units / 64].*);
+        try w.value(units);
+        inline for (.{ "scanout", "cursor", "replug", "rearm", "stats" }) |f| try w.value(@field(g, f));
         if (g.host) |h| try w.value(h.display.*);
+        if (units > base_units) try w.value(g.used[base_units / 64 ..].*);
     }
 
     /// Takes a snapshot's state, and rebuilds the page's display from it: the scanout all damaged,
     /// the cursor and the mode as they were. The pool's contents come after (the snapshot's data).
     pub fn load(g: *Gpu, r: *snapshot.Reader) snapshot.Error!void {
         try g.transport.load(r);
-        const units = g.units;
-        inline for (.{ "mode", "events", "resources", "used", "units", "scanout", "cursor", "replug", "rearm" }) |f| {
-            @field(g, f) = try r.value(@TypeOf(@field(g, f)));
-        }
+        inline for (.{ "mode", "events", "resources" }) |f| @field(g, f) = try r.value(@TypeOf(@field(g, f)));
+        g.used = @splat(0);
+        g.used[0 .. base_units / 64].* = try r.value([base_units / 64]u64);
+        const units = try r.value(u32);
+        inline for (.{ "scanout", "cursor", "replug", "rearm" }) |f| @field(g, f) = try r.value(@TypeOf(@field(g, f)));
         g.stats = try r.counters(Stats);
-        if (g.units != units or !g.sound()) return error.Corrupt;
+        const shown: ?Display = if (g.host != null) try r.value(Display) else null;
+        // (The large pool also takes a snapshot of the other one's size.)
+        if (units != g.units and !(units == base_units and g.units > base_units)) return error.Corrupt;
+        if (units > base_units) g.used[base_units / 64 ..].* = try r.value([(max_units - base_units) / 64]u64);
+        if (!g.sound()) return error.Corrupt;
         for (&g.resources, &g.changed) |*res, *changed| changed.* = Area.of(res);
         const h = g.host orelse return;
-        const saved = try r.value(Display);
+        const saved = shown.?;
         const d = h.display;
         d.acquire();
         d.* = .{
@@ -453,7 +481,7 @@ pub const Gpu = struct {
     /// Whether the state (a snapshot's) is one the commands make: the resources in the pool, each in
     /// units of its own, those the ones in use, and the scanout inside its resource.
     fn sound(g: *Gpu) bool {
-        if (!validMode(g.mode[0], g.mode[1])) return false;
+        if (!fits(g.mode[0], g.mode[1], g.units)) return false;
         var used: @TypeOf(g.used) = @splat(0);
         for (&g.resources) |*r| {
             if (r.id == 0) continue;
@@ -517,9 +545,9 @@ pub const Gpu = struct {
 
     /// The host changes the display mode: the driver is told (a configuration change) and reads
     /// it again. While the guest shows a scanout, the monitor is unplugged first (see the top).
-    /// False if it's out of range.
+    /// False if it's out of range, or too large for the pool.
     pub fn resize(g: *Gpu, width: u32, height: u32) bool {
-        if (!validMode(width, height)) return false;
+        if (!fits(width, height, g.units)) return false;
         g.mode = .{ width, height };
         if (g.scanout.resource != 0 or g.replug != .none) g.replug = .unplugged;
         g.events |= event_display;
@@ -1432,8 +1460,10 @@ pub fn edid(width: u32, height: u32) [edid_len]u8 {
     t[14] = @intCast((mm[0] >> 8) << 4 | (mm[1] >> 8));
     // Digital separate sync, +hsync, -vsync (as CVT reduced blanking).
     t[17] = 0x1a;
-    // Range limits: 50-75 Hz, 30-150 kHz, 300 MHz at most, no timing formula.
-    e[72..90].* = .{ 0, 0, 0, 0xfd, 0, 50, 75, 30, 150, 30, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20 };
+    // Range limits: 50-75 Hz, 30-150 kHz, 300 MHz at most (the preferred timing's, if that has more:
+    // 3840x2160's is 533 MHz), no timing formula.
+    const clock_max: u8 = @intCast(@max(30, (clock + 999) / 1000));
+    e[72..90].* = .{ 0, 0, 0, 0xfd, 0, 50, 75, 30, 150, clock_max, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20 };
     // The name.
     e[90..108].* = .{ 0, 0, 0, 0xfc, 0, 'w', 'a', 's', 'm', '-', 'v', 'm', 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20 };
     // A dummy descriptor.
@@ -1956,7 +1986,7 @@ test "Gpu: cursor, resize, reset, and a reference device without a pool" {
 }
 
 test "edid: the mode as the preferred timing, at 60 Hz, a valid block" {
-    for ([_][2]u32{ .{ 1024, 768 }, .{ 2560, 1600 }, .{ 64, 64 }, .{ 1366, 768 } }) |m| {
+    for ([_][2]u32{ .{ 1024, 768 }, .{ 2560, 1600 }, .{ 3840, 2160 }, .{ 64, 64 }, .{ 1366, 768 }, .{ 64, 2160 } }) |m| {
         const e = edid(m[0], m[1]);
         try std.testing.expectEqualSlices(u8, &.{ 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 }, e[0..8]);
         var sum: u8 = 0;
@@ -1975,6 +2005,16 @@ test "edid: the mode as the preferred timing, at 60 Hz, a valid block" {
         // At least 460 us of vertical blanking.
         try std.testing.expect(@as(f64, @floatFromInt(vblank)) / (60 * @as(f64, @floatFromInt(h + vblank))) >= 460e-6);
         try std.testing.expectEqualSlices(u8, "wasm-vm\n", e[95..103]);
+        // Inside the range limits (vertical and horizontal frequency, pixel clock), which stay as they were
+        // for the modes there were before 3840x2160.
+        const khz = refresh * @as(f64, @floatFromInt(h + vblank)) / 1000;
+        try std.testing.expect(e[77] < 60 and e[78] > 60 and khz < @as(f64, @floatFromInt(e[80])));
+        try std.testing.expect(clock <= @as(f64, @floatFromInt(e[81])) * 10_000_000);
+        try std.testing.expectEqual(@as(u8, if (w > mode_width) 54 else 30), e[81]);
+        // The size: 96 dpi, in the block's cm and the timing's mm.
+        const mm = @as(u32, t[12]) | @as(u32, t[14] >> 4) << 8;
+        try std.testing.expectEqual(w * 254 / 960, mm);
+        try std.testing.expectEqual((mm + 5) / 10, e[21]);
     }
 }
 

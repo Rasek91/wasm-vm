@@ -137,13 +137,21 @@
       title="New terminal: a shell on another of the guest's terminals (hvc0, hvc1), or a closed view again"><span class="label">+ Terminal</span></button>
     <div id="tab-menu" class="menu" role="menu" hidden></div>
     <div class="grow"></div>
+    <button id="view-button" class="btn ghost icon" data-icon="fit" hidden aria-haspopup="menu" aria-expanded="false" aria-controls="view-menu"
+      title="View: how large the guest's screen is shown"><span class="label">View</span></button>
+    <div id="view-menu" class="menu" role="menu" aria-label="View" hidden>
+      <button class="btn" role="menuitemradio" aria-checked="false" data-view="auto" title="The guest's screen gets the size of the window, and changes with it">Auto size</button>
+      <button class="btn" role="menuitemradio" aria-checked="false" data-view="fit" title="The guest's screen keeps its size and is shown as large as the window has room for">Fit to window</button>
+      <button class="btn" role="menuitemradio" aria-checked="false" data-view="100" title="The guest's screen keeps its size and is shown as large as it is; what doesn't fit scrolls">100 %</button>
+      <div class="hint" id="view-now"></div>
+    </div>
     <button id="split" class="btn ghost icon" data-icon="split" hidden aria-pressed="true" title="The screen above the terminal, or one view at a time"><span class="label">Split</span></button>
   </nav>
   <div id="work">
     <main id="panes">
       <div id="display" hidden>
         <canvas id="screen"></canvas>
-        <canvas id="cursor" width="64" height="64" hidden></canvas>
+        <div id="cursor-layer"><canvas id="cursor" width="64" height="64" hidden></canvas></div>
         <button id="lock" class="btn" hidden>Lock mouse</button>
       </div>
       <div id="terminal" class="term"></div>
