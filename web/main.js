@@ -152,7 +152,7 @@
 //                    "Lock mouse" button locks the pointer: relative moves; touch screens: a drag holds
 //                    the left button, a long press clicks right, two fingers scroll, "Keyboard"
 //                    opens the on-screen keyboard for it; "Keys": Ctrl+Alt+Del and other keys the
-//                    browser takes), see display.js. The kernel command line gets
+//                    browser takes; "Screenshot": a PNG of it, screenshot.js), see display.js. The kernel command line gets
 //                    console=tty0 first (unless it names a tty console already): kernel messages go to
 //                    the display too, while ttyAMA0 stays the console (/dev/console). Without it the
 //                    guest has no display and no input devices. &gpu=virgl: 3D too (Mesa's virgl in
@@ -322,7 +322,8 @@ import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, used
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
-import { askStart, dismissable, eventLog, onTheme, statusChips, terminalTheme, themeButton, toast } from './ui.js';
+import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
+import { copyOrSave, screenPng, terminalText } from './screenshot.js';
 import { cameFrom, cdsOf, createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
   updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { finishMove } from './vmdisks.js';
@@ -504,6 +505,7 @@ document.getElementById('actions').addEventListener('click', () => openMenu(fals
 document.addEventListener('click', (e) => !bar.contains(e.target) && openMenu(false));
 statusLine.onclick = () => statusLine.classList.toggle('full');
 new ResizeObserver(() => document.documentElement.style.setProperty('--bar-h', `${bar.offsetHeight}px`)).observe(bar);
+fitBar(bar);
 
 // The power state in the header (console.html), and which power controls it offers: starting (the
 // machine boots or resumes), on, paused (Pause), suspending and suspended (Suspend: Resume goes on from
@@ -874,6 +876,30 @@ addEventListener('vm-power', ({ detail: { state } }) => {
   keysButton.disabled = !['on', 'stopping', 'rebooting'].includes(state);
   if (keysButton.disabled) openKeys(false);
 });
+
+// "Screenshot": the guest's screen, while it's shown and on, else the text of the terminal shown.
+// window.vmScreenshot is the last one, for the tests: { blob, copied }.
+const screenshotButton = document.getElementById('screenshot');
+screenshotButton.onclick = async () => {
+  const shown = terms.state();
+  const screen = shown.screen && keyDisplay?.enabled ? keyDisplay : null;
+  if (!screen && shown.term === null) {
+    toast('warn', 'No screenshot', shown.screen ? 'The guest\'s screen is off.' : 'No screen or terminal is open.');
+    return;
+  }
+  const [type, content, name] = screen ? ['image/png', screenPng(screen), fileName('screen', 'png')] :
+    ['text/plain', Promise.resolve(new Blob([terminalText(activeTerm())], { type: 'text/plain' })), fileName('terminal', 'txt')];
+  try {
+    const { blob, copied } = window.vmScreenshot = await copyOrSave(type, content, (b) => saveFile(name, b));
+    const what = screen ? 'Screenshot' : 'The terminal\'s text';
+    if (copied) toast('ok', `${what} copied`, 'It\'s on the clipboard.', [['Save as a file', () => saveFile(name, blob)]]);
+    else toast('ok', `${what} saved`, name);
+  } catch (e) {
+    toast('warn', 'No screenshot', e.message);
+  }
+};
+// (The keyboard stays where it is.)
+for (const type of ['pointerdown', 'mousedown']) screenshotButton.addEventListener(type, (e) => e.preventDefault());
 
 // This page's engine `m` (32 or 64), fetched once: { hash (SHA-256, hex), state() (snapshot.js
 // engineState, compiled for it) }.

@@ -13,6 +13,8 @@
 // - statusChips(element, facts): the chips, every half a second, from facts() (main.js:
 //   the engine, vCPUs, RAM, MIPS, disk, uptime).
 // - askStart(dialog, question): the question before a link's machine starts (trust.js).
+// - fitBar(bar): the header's buttons fit at any width.
+// - saveFile(name, blob): a download; fileName(what, extension): its name.
 // - dismissable(panel, toggles): `panel` hides at a click outside it and outside its `toggles`, but
 //   not at one the page makes itself (a file input's click() for a panel's button, a download's link).
 import { logEntries } from './log.js';
@@ -168,18 +170,53 @@ export function eventLog({ panel, list, empty, button, copy, save, close, onTogg
     }
   };
   save.onclick = () => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([`${text()}\n`], { type: 'text/plain' }));
-    a.download = `wasm-vm-log-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    saveFile(fileName('log', 'txt'), new Blob([`${text()}\n`], { type: 'text/plain' }));
   };
   window.vmEventLog = { open: () => open(true), close: () => open(false), text, get unread() {
     return unread;
   } };
   return window.vmEventLog;
+}
+
+// A download's name: wasm-vm-<what>-<now>.<extension>.
+export const fileName = (what, extension) => `wasm-vm-${what}-${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
+
+// Downloads `blob` as `name`.
+export function saveFile(name, blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+}
+
+// Keeps all of the bar's buttons in sight at any width, with whichever of them are there: <html>'s
+// data-bar (console.css) has as many of these steps as it takes: 1 the power controls as icons, 2
+// the other buttons too, 3 the power controls and the tools in menus (in a narrow or low window
+// anyway: console.html's script says so before this one runs), 4 more rows.
+export function fitBar(bar) {
+  const small = matchMedia('(max-width: 1040px), (max-height: 500px)');
+  const fits = () => {
+    const end = bar.getBoundingClientRect().right - parseFloat(getComputedStyle(bar).paddingRight) + 0.5;
+    return [...bar.children].every((c) => getComputedStyle(c).position === 'absolute' || c.getBoundingClientRect().right <= end);
+  };
+  const fit = () => {
+    for (let steps = small.matches ? 3 : 0; steps <= 4; steps++) {
+      document.documentElement.dataset.bar = '1 2 3 4'.slice(0, Math.max(0, 2 * steps - 1));
+      if (fits()) break;
+    }
+  };
+  let frame = 0;
+  const soon = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(fit);
+  };
+  // (A button that comes, goes or changes its text changes its size.)
+  const sizes = new ResizeObserver(soon);
+  for (const e of [bar, ...bar.children]) sizes.observe(e);
+  small.addEventListener('change', soon);
 }
 
 // A notice in the corner: `level` info, ok, warn or error; `actions`: [[label, run], ...].

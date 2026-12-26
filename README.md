@@ -276,9 +276,10 @@ server's refused token or origin, an unreachable server, Tailscale's refused key
 filter, Copy and Save; an error also shows a notice and a count on the button. The console, the
 screen and the extra terminals are tabs, each closable (its ×, or Delete on the focused tab) and
 opened again from "+" (a closed terminal's shell goes on); with every tab closed the page says so
-and offers them. The other tools (Settings, Fullscreen, Files, Snapshot, Snapshots, Export,
-Import, logs, offline, Storage, Reset disk) are icons in the header (a menu on a phone), and the
-light or dark theme is a button there and on the start page (dark by default, remembered).
+and offers them. The other tools (Settings, Fullscreen, Screenshot, Files, Snapshot, Snapshots,
+Export, Import, logs, offline, Storage, Reset disk) are icons in the header (a menu where it has no
+room for them, as on a phone), and the light or dark theme is a button there and on the start page
+(dark by default, remembered).
 Its disk writes stay in the browser ("Reset disk" starts over). With a network,
 `wget -qO- https://example.com` works in the guest, and so does apk: the image is built as apk
 would install its packages (build/demo-image.sh writes the apk database from the packages
@@ -1360,6 +1361,10 @@ Screen, and Ctrl+Alt+F1 to F7 (the guest's consoles). Under "Hold for the next k
 and Super go with the next key pressed on the screen or chosen in the menu (clicked twice: with every
 key, until clicked again); on a touch screen Ctrl and Alt are in the extra keys row instead. Such a
 key and its modifiers are pressed and let go at once, so none stays pressed in the guest.
+"Screenshot" copies the guest's screen as a PNG of its mode's size, however the page scales it and also
+while the machine is paused, without the mouse pointer where the page draws it as a layer of its own.
+Without a screen in sight (closed, off, or no display) it copies the text of the terminal shown, with
+what scrolled away. Where the browser doesn't let the page copy it, it's saved as a file.
 The pointer is an absolute tablet. "Lock mouse" locks it and
 sends relative moves instead (Esc unlocks), for programs that want a mouse.
 `#display=auto` counts in the screen's own pixels: a guest pixel is `scale` of them, by default the

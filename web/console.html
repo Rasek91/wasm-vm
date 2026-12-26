@@ -11,6 +11,8 @@
   <script src="secrets.js"></script>
   <!-- The theme before anything is drawn (ui.js; dark unless light was picked) -->
   <script>try { if (localStorage.getItem('wasm-vm-theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
+  <!-- A narrow or low window has the header's tools in menus (ui.js fitBar) -->
+  <script>if (matchMedia('(max-width: 1040px), (max-height: 500px)').matches) document.documentElement.dataset.bar = '1 2 3';</script>
   <!-- Isolated (main.js: its service worker's reloads, a few at most): the count starts again at once,
        before the scripts load, so a reload by hand meanwhile isn't counted as one of them -->
   <script>try { if (crossOriginIsolated) sessionStorage.removeItem('swReloads'); } catch {}</script>
@@ -98,6 +100,7 @@
     <div id="actions">
       <button id="settings-button" class="btn" data-icon="settings" title="Settings: the image, RAM, CPUs, engine, display, GPU, keyboard layout, network and shared folder: the machine starts again with them">Settings</button>
       <button id="fullscreen" class="btn" data-icon="fullscreen" hidden title="The page on the whole screen; Esc and keys like Ctrl-W go to the guest where the browser allows it (hold Esc to leave)">Fullscreen</button>
+      <button id="screenshot" class="btn" data-icon="image" title="Screenshot: the guest's screen as a picture (without a screen, the terminal's text), copied, or saved where the browser doesn't let the page copy it">Screenshot</button>
       <button id="files-button" class="btn" data-icon="folder" title="The shared folder (/root/share in the demo): add files to it from this device (or drop files and folders on the page), download its files and folders">Files</button>
       <button id="snap" class="btn" data-icon="camera" disabled title="Snapshot: save the running machine (pauses it briefly), or its disk while it's off">Snapshot</button>
       <button id="snaps" class="btn" data-icon="layers" title="Snapshots: this machine's snapshots, to resume, name, export or delete">Snapshots</button>
