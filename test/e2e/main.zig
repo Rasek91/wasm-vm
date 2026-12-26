@@ -37,7 +37,8 @@
 //!             about it, has the same shell, and the saved state is gone once it ran on. Force off while
 //!             a snapshot is taken: that ends, and the machine takes another after "Power on". Off, it
 //!             takes one of the disk only, which gets a name in the Snapshots panel; "Restore disk only"
-//!             there brings a file back as it was
+//!             there brings a file back as it was, saving the state before that when asked; and back and
+//!             forth between that one and another branch, each with its own files
 //!   vms       a file in the image's default VM (the page's ?image=) and another in a second VM of
 //!             the same image (window.vmVms.create, ?vm=<id>), which starts from the image's disk:
 //!             after reloads each has its own only, both in OPFS; then the start page in another tab
@@ -53,6 +54,10 @@
 //!             /dev/vdb, with a serial number of its own, and a filesystem and a file on it are there
 //!             after a reload; then the start page enlarges the VM's first disk, and resize2fs grows
 //!             the filesystem on it. (mkfs.ext4 and resize2fs come with apk unless the image has them.)
+//!   iso       a small ISO 9660 image dropped on the start page, into a VM that is off: the guest mounts
+//!             it, its files have the hashes they were written with, and nothing can be written to it.
+//!             A snapshot with it goes on reading it; ejected, the snapshot's resume says which file it
+//!             wants, and a boot has no such disk. A second VM gets it as a copy, which goes with it
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads. A folder dropped
@@ -123,6 +128,7 @@ const std = @import("std");
 const Io = std.Io;
 const images = @import("image");
 const cdp_ = @import("cdp.zig");
+const iso = @import("iso.zig");
 const Cdp = cdp_.Cdp;
 const getString = cdp_.getString;
 
@@ -138,7 +144,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, share, display, link, smp8, bigram };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, iso, share, display, link, smp8, bigram };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -513,6 +519,7 @@ fn e2e(run: *Run) !void {
                 .vms => vms(&page, arena),
                 .file => diskFile(&page, arena),
                 .disks => disks(&page, arena),
+                .iso => cdImage(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
@@ -1491,18 +1498,56 @@ fn pauseSuspend(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: Force off while a snapshot is taken: {s}; after Power on: {s}", .{ stopped, taken });
 
     _ = try p.check(arena, .{ .command = "echo after > /root/e2e-off && sync && cat /root/e2e-off", .expect = &.{"after"} });
-    const old_page = try p.soon(arena,
-        \\(() => { const item = [...document.querySelectorAll('#snapshots .snap-item')].find((i) => i.querySelector('b').textContent === 'e2e <b>off</b>');
+    const newest = "window.vmSnapshot.list().then((l) => l[0].name)";
+    try diskBackTo(p, arena, "e2e <b>off</b>");
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off", .expect = &.{"before"}, .reject = &.{"after"} });
+    run.log("ok: the disk of the snapshot taken while the machine was off", .{});
+
+    // What it was before that is a branch now, and what it is becomes another.
+    const branch = try p.evaluate(arena, newest);
+    _ = try p.check(arena, .{ .command = "echo other > /root/e2e-other && sync && cat /root/e2e-other", .expect = &.{"other"} });
+    try diskBackTo(p, arena, branch);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off; test -e /root/e2e-other || echo not-there", .expect = &.{ "after", "not-there" } });
+    const other = try p.evaluate(arena, newest);
+    try diskBackTo(p, arena, other);
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-off /root/e2e-other", .expect = &.{ "before", "other" }, .reject = &.{"after"} });
+    // (In the list: the present state, its line, and the other one in the item where they parted.)
+    _ = try p.evaluate(arena, "document.getElementById('snaps').click(), ''");
+    const list = try p.soon(arena,
+        \\(() => { const name = (li) => li.querySelector('b').textContent; const top = [...document.querySelectorAll('#snapshots > ul > li')].map(name);
+        \\  const off = [...document.querySelectorAll('#snapshots li')].find((li) => name(li) === 'e2e <b>off</b>');
+        \\  return top.length ? `${top.slice(0, 3).join(', ')}; ${[...off.querySelectorAll('li')].map(name).join(', ')}` : ''; })()
+    , 30) orelse "";
+    if (!std.mem.startsWith(u8, list, try std.fmt.allocPrint(arena, "Current state, {s}, e2e <b>off</b>; ", .{other})) or std.mem.find(u8, list, branch) == null) {
+        run.log("FAIL: the snapshots' tree: {s}", .{list});
+        return error.CheckFailed;
+    }
+    run.log("ok: back and forth between two branches, each with its own files: {s}", .{list});
+}
+
+/// "Restore disk only" of snapshot `name` in the Snapshots panel, the present state saved first when the page
+/// asks, and the prompt after it.
+fn diskBackTo(p: *Page, arena: std.mem.Allocator, name: []const u8) !void {
+    const click = try std.fmt.allocPrint(arena,
+        \\(() => {{ const item = [...document.querySelectorAll('#snapshots .snap-item')].find((i) => i.querySelector('b').textContent === '{s}');
         \\  const button = [...(item?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Restore disk only');
-        \\  if (!button) { document.getElementById('snaps').click(); return ''; }
-        \\  button.click(); return String(performance.timeOrigin); })()
-    , 30) orelse return error.CheckFailed;
+        \\  if (!button) {{ document.getElementById('snaps').click(); return ''; }}
+        \\  button.click(); return 'clicked'; }})()
+    , .{name});
+    _ = try p.soon(arena, click, 30) orelse return error.CheckFailed;
+    // (The page is gone once it's saved: this answers first.)
+    const old_page = try p.soon(arena,
+        \\(() => { const save = document.querySelector('dialog[open] .btn.primary');
+        \\  if (save?.textContent !== 'Save and go back' || document.activeElement !== save) return '';
+        \\  save.click(); return String(performance.timeOrigin); })()
+    , 30) orelse {
+        p.run.log("FAIL: the page doesn't ask before going back to \"{s}\"", .{name});
+        return error.CheckFailed;
+    };
     p.origin = std.fmt.parseFloat(f64, old_page) catch return error.BadAnswer;
     p.kind = .plain;
     p.restart();
     try p.prompt();
-    _ = try p.check(arena, .{ .command = "cat /root/e2e-off", .expect = &.{"before"}, .reject = &.{"after"} });
-    run.log("ok: the disk of the snapshot taken while the machine was off", .{});
 }
 
 /// Two VMs of one image: the default one (the page's URL as it is) and one made from the page.
@@ -1699,7 +1744,8 @@ fn vmDelete(p: *Page, arena: std.mem.Allocator, id: []const u8, clone: []const u
     _ = try listSteps(p, arena, &steps);
 }
 
-const ListStep = struct { what: []const u8, do: []const u8 = "''", until: []const u8 };
+/// `do` is evaluated, then the file `drop` dropped on the page, until `until` gives a text.
+const ListStep = struct { what: []const u8, do: []const u8 = "''", drop: ?[]const u8 = null, until: []const u8 };
 
 /// Carries out `steps` on the start page, in a tab of its own; returns what the last one gave, null
 /// if the page has no start page.
@@ -1722,6 +1768,7 @@ fn listSteps(p: *Page, arena: std.mem.Allocator, steps: []const ListStep) !?[]co
     var last: []const u8 = "";
     for (steps) |step| {
         _ = try tab.evaluate(arena, step.do);
+        if (step.drop) |path| try dropFile(&tab, arena, path);
         const got = try tab.soon(arena, step.until, 30) orelse {
             run.log("FAIL: the start page's list: {s}; the page: {s}", .{ step.what, try tab.evaluate(arena, "document.body.innerText.slice(0, 1500)") });
             return error.CheckFailed;
@@ -1730,6 +1777,95 @@ fn listSteps(p: *Page, arena: std.mem.Allocator, steps: []const ListStep) !?[]co
         last = got;
     }
     return last;
+}
+
+/// A CD image in a machine: inserted, read, in a snapshot, ejected.
+fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    // Its last file ends in the middle of the page's last chunk of it.
+    const big = try arena.alloc(u8, 3 * 1024 * 1024 + 12345);
+    run.io.random(big);
+    const files = [_]iso.File{ .{ .name = "BIG.BIN;1", .data = big }, .{ .name = "HELLO.TXT;1", .data = "hello from a CD\n" } };
+    var buffer: [4096]u8 = undefined;
+    const path = try arena.dupe(u8, run.path(&buffer, "e2e.iso"));
+    const image = try iso.build(arena, &files);
+    try Io.Dir.cwd().writeFile(run.io, .{ .sub_path = path, .data = image });
+    var sums: [files.len][]const u8 = undefined;
+    for (files, &sums) |f, *sum| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(f.data, &digest, .{});
+        sum.* = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+    }
+
+    try p.open(arena, .plain);
+    const id = try p.evaluate(arena, "window.vmVms.create('e2e iso').then((vm) => vm.id)");
+    const settings = try std.fmt.allocPrint(arena, "button('{s}', 'Settings').click(), ''", .{id});
+    const ready = "document.getElementById('setup-what').textContent === 'Settings of e2e iso' && !document.getElementById('cd-add').disabled ? 'yes' : ''";
+    const asked = "document.getElementById('ask').open ? document.getElementById('ask-title').innerText + ' ' + document.getElementById('ask-text').innerText : ''";
+    const listed = "!document.getElementById('ask').open && /e2e\\.iso[^]*CD\\/DVD image/.test(document.getElementById('disks').innerText) ? document.getElementById('disks').innerText : ''";
+    _ = try listSteps(p, arena, &.{
+        .{ .what = "a VM's settings", .do = settings, .until = ready },
+        .{ .what = "a CD image dropped there: asked first", .drop = path, .until = asked },
+        .{ .what = "inserted", .do = "document.getElementById('ask-ok').click(), ''", .until = listed },
+    }) orelse return run.log("skipped: the page has no start page", .{});
+
+    const base = run.page_url[0 .. std.mem.findScalar(u8, run.page_url, '?') orelse run.page_url.len];
+    const url = try std.fmt.allocPrint(arena, "{s}?vm={s}&mem={s}&smp={d}", .{ base, id, run.options.mem, run.options.smp });
+    const fresh = try std.fmt.allocPrint(arena, "{s}&fresh=1", .{url});
+    try p.navigate(arena, fresh);
+    try readAgain(p, arena, path);
+    try p.prompt();
+    const mount = "mount -t iso9660 -o ro /dev/vdb /mnt && sha256sum /mnt/big.bin /mnt/hello.txt";
+    _ = try p.check(arena, .{ .command = mount, .expect = &sums });
+    const size = try std.fmt.allocPrint(arena, "ro=1 {d}=", .{image.len / 512});
+    _ = try p.check(arena, .{ .command = "echo ro=$(cat /sys/block/vdb/ro) $(cat /sys/block/vdb/size)=; dd if=/dev/zero of=/dev/vdb bs=2048 count=1 conv=fsync || echo refused-$((40 + 2))", .expect = &.{ size, "refused-42" } });
+
+    const meta = try p.evaluate(arena, "window.vmSnapshot.take().then((m) => m.id)");
+    const resumed = try std.fmt.allocPrint(arena, "{s}&resume={s}", .{ url, meta });
+    try p.navigate(arena, resumed);
+    try readAgain(p, arena, path);
+    _ = try p.waitFor(.resumed, 0, 120);
+    p.kind = .resumed;
+    _ = try p.check(arena, .{ .command = "echo 3 > /proc/sys/vm/drop_caches; sha256sum /mnt/big.bin", .expect = sums[0..1] });
+
+    // Ejected, the page itself elsewhere: the machine has to be off.
+    _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
+    _ = try listSteps(p, arena, &.{
+        .{ .what = "its settings again", .do = settings, .until = ready },
+        .{ .what = "Eject says what of the snapshot", .do = "document.querySelector('#disks button[aria-label=\"Eject e2e.iso\"]').click(), ''", .until = asked },
+        .{ .what = "ejected", .do = "document.getElementById('ask-ok').click(), ''", .until = "!document.getElementById('ask').open && document.getElementById('disks').children.length === 1 ? 'yes' : ''" },
+    });
+    try p.navigate(arena, resumed);
+    if (p.waitFor(.resumed, 0, 120)) |_| {
+        run.log("FAIL: a snapshot with the CD resumed without it", .{});
+        return error.CheckFailed;
+    } else |err| if (err != error.PageStopped) return err;
+    if (std.mem.find(u8, p.stop_reason.items, "taken with the CD/DVD image e2e.iso") == null) {
+        run.log("FAIL: the page stopped: {s}", .{p.stop_reason.items});
+        return error.CheckFailed;
+    }
+    run.log("ok: refused: {s}", .{p.stop_reason.items});
+    try p.navigate(arena, fresh);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "test -e /dev/vdb || echo no-vdb-$((40 + 2))", .expect = &.{"no-vdb-42"} });
+
+    // Copied into the browser: the page asks for no file, and the copy goes with its machine.
+    _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
+    const copies = "(async () => { const names = []; for await (const name of (await (await (await navigator.storage.getDirectory()).getDirectoryHandle('wasm-vm')).getDirectoryHandle('files', { create: true })).keys()) names.push(name); return names; })()";
+    _ = try listSteps(p, arena, &.{
+        .{ .what = "its settings again", .do = settings, .until = ready },
+        .{ .what = "the CD image again", .drop = path, .until = asked },
+        .{ .what = "copied", .do = "document.getElementById('ask-how').value = 'copy', document.getElementById('ask-ok').click(), ''", .until = listed },
+    });
+    try Io.Dir.cwd().deleteFile(run.io, path);
+    try p.navigate(arena, fresh);
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = mount, .expect = &sums });
+    _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
+    _ = try listSteps(p, arena, &.{
+        .{ .what = "Delete says what goes", .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{id}), .until = "/the copy of e2e\\.iso/.test(document.getElementById('ask-text').innerText) ? document.getElementById('ask-text').innerText : ''" },
+        .{ .what = "deleted, the copy too", .do = "document.getElementById('ask-ok').click(), ''", .until = "!document.getElementById('ask').open && " ++ copies ++ ".then((names) => (names.length === 0 ? 'gone' : ''))" },
+    });
 }
 
 /// "A disk file" on the start page: the visitor's raw image read in place, then copied.

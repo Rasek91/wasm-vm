@@ -1,11 +1,13 @@
-// A machine's snapshots as a list, the newest first: the console's Snapshots panel (main.js) and the start
-// page's dialog (vmlist.js). Each has its picture (what the display or the terminal showed), name, date, what
-// it's of, and note, with the buttons its page gives it, Name and note, which changes these two in place,
-// and Delete.
+// A machine's snapshots as a tree (snaptree.js): the console's Snapshots panel (main.js) and the start page's
+// dialog (vmlist.js). The present state comes first and under it the snapshots it comes from, the newest first;
+// what else was taken after one of them is a list in its item. Each has its picture (what the display or the
+// terminal showed), name, date, what it's of, and note, with the buttons its page gives it, Name and note,
+// which changes these two in place, and Delete. And the question before the machine goes back to one (`askBack`).
 //
 // Names and notes are the visitor's or a file's, the pictures the guest's: they're only ever text
 // (textContent), or an <img> of a checked data: URL (snapinfo.js).
 import { noteOf, pictureOf, textOf, titleOf } from './snapinfo.js';
+import { treeOf } from './snaptree.js';
 import { MAX_NAME, MAX_NOTE, nameText } from './text.js';
 
 const el = (tag, props = {}, ...children) => {
@@ -39,10 +41,10 @@ export function pictureBox(m) {
   return box;
 }
 
-// Fills `box` with `list` (their meta.json). `buttons(m)`: [{ text, title, disabled, run }] of one; `label(m,
-// { name, note })` and `remove(m)` do what they say (and throw), then `changed()` runs; `edit`: the id of the
-// one whose name is asked for at once.
-export function showSnapshotList(box, list, { buttons, label, remove, changed, edit = null }) {
+// Fills `box` with `list` (their meta.json), for a machine whose present state has path `at` (snaptree.js).
+// `buttons(m)`: [{ text, title, disabled, run }] of one; `label(m, { name, note })` and `remove(m)` do what they
+// say (and throw), then `changed()` runs; `edit`: the id of the one whose name is asked for at once.
+export function showSnapshotList(box, list, { at = [], buttons, label, remove, changed, edit = null }) {
   const problem = el('div', { className: 'problem', hidden: true });
   problem.setAttribute('role', 'alert');
   const attempt = async (f) => {
@@ -57,34 +59,38 @@ export function showSnapshotList(box, list, { buttons, label, remove, changed, e
     }
   };
   let focus = null;
-  const item = (m) => {
+  const { current, lines } = treeOf(list, at);
+  const parents = new Set(); // (their ids)
+  const after = (m) => `after "${titleOf(m)}"`;
+  const card = ({ m, parent }) => {
+    if (parent) parents.add(parent.id);
     const name = titleOf(m);
-    const li = el('li', { className: 'snap-item' });
-    li.dataset.id = m.id;
+    const own = el('div', { className: 'snap-item' });
+    own.dataset.id = m.id;
     const button = ({ text, title = '', disabled = false, run }, cls = '') => {
       const b = el('button', { type: 'button', className: `btn ${cls}`, textContent: text, title, disabled, onclick: run });
       b.setAttribute('aria-label', `${text}: ${name}`);
       return b;
     };
     const show = () => {
-      const about = el('div', { className: 'snap-about' }, el('b', { textContent: name, dir: 'auto' }), el('small', { textContent: factsOf(m) }));
+      const about = el('div', { className: 'snap-about' }, el('b', { textContent: name, dir: 'auto' }), el('small', { textContent: [factsOf(m), parent && after(parent)].filter((x) => x).join(' · ') }));
       const note = noteOf(m);
       if (note) about.append(el('p', { textContent: note, dir: 'auto' }));
       // (An automatic one goes by itself once the machine ran on.)
       const change = m.auto ? [] : [button({ text: 'Name and note', run: () => ask() }, 'snap-edit')];
       const del = button({ text: 'Delete', run: async () => {
-        if (confirm(`Delete the snapshot "${name}"? ${m.disksOnly ? 'The disk as it was then' : 'The machine and its disk as they were then'} can't be brought back after that.`) &&
+        if (confirm(`Delete the snapshot "${name}"? ${m.disksOnly ? 'The disk as it was then' : 'The machine and its disk as they were then'} can't be brought back after that.${parents.has(m.id) ? ' The snapshots after it stay.' : ''}`) &&
           (await attempt(() => remove(m)))) changed();
       } }, 'danger');
       about.append(el('div', { className: 'row' }, ...buttons(m).map((b) => button(b)), ...change, del));
-      li.replaceChildren(pictureBox(m), about);
+      own.replaceChildren(pictureBox(m), about);
     };
     const ask = () => {
       const input = el('input', { maxLength: MAX_NAME, value: nameText(`${m.name ?? ''}`), placeholder: name, spellcheck: false, autocomplete: 'off' });
       const area = el('textarea', { maxLength: MAX_NOTE, value: noteOf(m), rows: 3 });
       const back = () => {
         show();
-        li.querySelector('.snap-edit')?.focus();
+        own.querySelector('.snap-edit')?.focus();
       };
       const form = el('form', { className: 'snap-about', onsubmit: async (e) => {
         e.preventDefault();
@@ -97,16 +103,76 @@ export function showSnapshotList(box, list, { buttons, label, remove, changed, e
         back();
       } }, el('label', {}, 'Name', input), el('label', {}, 'Note', area),
       el('div', { className: 'row' }, el('button', { type: 'submit', className: 'btn primary', textContent: 'Save' }), button({ text: 'Cancel', run: back })));
-      li.replaceChildren(pictureBox(m), form);
+      own.replaceChildren(pictureBox(m), form);
       input.select();
       input.focus();
       return input;
     };
     show();
     if (m.id === edit) focus = ask;
-    return li;
+    return own;
   };
-  box.replaceChildren(problem, el('ul', { className: 'snap-list' }, ...list.map(item)));
+  // (`joined`: with a line to the next item, which it comes from.)
+  const item = (joined, ...children) => el('li', { className: joined ? 'joined' : '' }, ...children);
+  const listOf = (entries, label, ...first) => {
+    const ul = el('ul', { className: 'snap-list' }, ...first, ...entries.map((entry, i) => item(entry.parent !== null && entry.parent === entries[i + 1]?.m,
+      card(entry), ...(entry.branches.length > 0 ? [listOf(entry.branches, `Others ${after(entry.m)}`)] : []))));
+    ul.setAttribute('aria-label', label);
+    return ul;
+  };
+  const now = current ? [item(true, el('div', { className: 'snap-now' }, el('b', { textContent: 'Current state' }), el('small', { textContent: after(current) })))] : [];
+  box.replaceChildren(problem, listOf(lines, 'Snapshots', ...now));
   // (Once it's in the page.)
   focus?.();
+}
+
+// Before the machine goes back to snapshot `m`: what it is now would be lost. `save()` takes a snapshot of that first
+// (and throws); null: it can't be. Returns whether to go on, once it's taken if it was wanted.
+export function askBack(m, save) {
+  const dialog = el('dialog', { className: 'sheet' });
+  dialog.setAttribute('role', 'alertdialog');
+  dialog.setAttribute('aria-labelledby', 'back-title');
+  dialog.setAttribute('aria-describedby', 'back-text');
+  const problem = el('div', { className: 'problem', hidden: true });
+  problem.setAttribute('role', 'alert');
+  const button = (text, cls, onclick) => el('button', { type: 'button', className: `btn ${cls}`, textContent: text, onclick });
+  let answer = false;
+  const go = () => {
+    answer = true;
+    dialog.close();
+  };
+  const first = save && button('Save and go back', 'primary', async () => {
+    for (const b of buttons) b.disabled = true;
+    problem.hidden = true;
+    first.textContent = 'Saving';
+    try {
+      await save();
+      go();
+    } catch (e) {
+      problem.textContent = `No snapshot was taken: ${e.message}`;
+      problem.hidden = false;
+      first.textContent = 'Save and go back';
+      for (const b of buttons) b.disabled = false;
+      first.focus();
+    }
+  });
+  const cancel = button('Cancel', '', () => dialog.close());
+  const buttons = [...(first ? [first] : []), button(first ? 'Go back without saving' : 'Go back', 'danger', go), cancel];
+  dialog.append(el('div', { className: 'body' }, el('h2', { id: 'back-title', textContent: `Go back to "${titleOf(m)}"?` }),
+    el('p', { id: 'back-text', textContent: first ? 'Your current state will be lost. Save it first?' : 'Your current state will be lost: it can\'t be saved now.' }),
+    problem, el('div', { className: 'snap-ask row' }, ...buttons)));
+  dialog.oncancel = (e) => {
+    if (cancel.disabled) e.preventDefault();
+  };
+  // (A click in it isn't one beside the panel it's asked from, which would close.)
+  dialog.onclick = (e) => e.stopPropagation();
+  document.body.append(dialog);
+  return new Promise((resolve) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      resolve(answer);
+    };
+    dialog.showModal();
+    (first ?? cancel).focus();
+  });
 }

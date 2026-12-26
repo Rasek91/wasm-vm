@@ -103,6 +103,7 @@ aarch64
             <ul id="disks" class="disks" aria-labelledby="disks-label"></ul>
             <div id="disks-why" class="muted small" hidden></div>
             <button id="disk-add" class="btn" data-icon="plus" type="button">Add disk</button>
+            <button id="cd-add" class="btn" data-icon="plus" type="button">Insert CD/DVD image</button>
           </div>
           <div class="field">
             <span class="label">Engine</span>
@@ -228,7 +229,8 @@ aarch64
     <button id="start-dock" class="btn primary big" data-icon="power" type="button">Start</button>
   </div>
   <input id="disk-file" type="file" hidden>
-  <div id="drop" class="drop" aria-hidden="true" hidden><span>Drop the disk image to make a machine of it</span></div>
+  <input id="cd-file" type="file" accept=".iso,.udf,.img" hidden>
+  <div id="drop" class="drop" aria-hidden="true" hidden><span>Drop a disk image to make a machine of it, or a CD/DVD image (.iso) to insert it into the one below</span></div>
   <dialog id="ask" class="sheet" aria-labelledby="ask-title" aria-describedby="ask-text">
     <form method="dialog">
       <h2 id="ask-title"></h2>

@@ -25,13 +25,14 @@
 // build saves a machine, from the machine file's header; missing in older ones), mem, smp, ram (MiB),
 // devices: { net, share, display }, mac (the network card's MAC address, if it isn't vm.js's default), disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
-// in memory: { id, pending: true, layout: 2 }), nowMs (the page's clock then), clockOrigin (the
-// host's time when the guest's clock was 0), check (taken in check mode), bytes (the machine
-// file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
+// in memory: { id, pending: true, layout: 2 }; a CD image's: { id, readOnly: true, file (its name) }, with
+// no file of its own here), nowMs (the page's clock then), clockOrigin (the host's time when the
+// guest's clock was 0), check (taken in check mode), bytes (the machine file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
 // pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for
 // it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
 // workers, imported: { name, at } (an import), name, note, picture, text (snapinfo.js: what they are, for a
-// person; none in older ones), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
+// person; none in older ones), parents (the ids of the snapshot the machine came from then, of the one that one came
+// from, and so on: snaptree.js; none in older ones), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
 // machine file, and mem, smp, ram and bytes are only there for a page that doesn't know of these: it finds
 // that it can't resume it, and offers its disks) }.
 //
@@ -48,6 +49,7 @@
 import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
 import { errorCode, opfsDirectory, opfsRemove, SyncFiles } from './opfs.js';
 import { cleaned } from './snapinfo.js';
+import { pathOf } from './snaptree.js';
 
 // pack.js, loaded the first time it's needed (the vCPUs' workers and a page that takes no
 // snapshot don't).
@@ -449,8 +451,8 @@ export class Pool {
 export async function saveSnapshot({ vm, memory, imageId, now, disks, place, meta, pool: getPool, saved: release = () => {} }) {
   const t0 = performance.now();
   await pack();
-  const inMemory = disks.map((d) => !d.overlay.store.persistent);
-  const names = ['machine', ...disks.map((_, k) => `disk${k}`), ...disks.flatMap((_, k) => (inMemory[k] ? [`import${k}`] : [])), 'meta.json'];
+  const inMemory = disks.map((d) => !d.readOnly && !d.overlay.store.persistent);
+  const names = ['machine', ...disks.flatMap((d, k) => (d.readOnly ? [] : [`disk${k}`])), ...disks.flatMap((_, k) => (inMemory[k] ? [`import${k}`] : [])), 'meta.json'];
   const files = await SyncFiles.open(`${place.snapshots}/${meta.id}`, names);
   let pool = null;
   let copies = false;
@@ -486,13 +488,14 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
     const tCopy = performance.now();
     pool.deflateBlocking(blocks.slice(aside.length), (b, bytes) => put(aside.length + b, bytes));
     frozen = disks.map((d, k) => {
+      if (d.readOnly) return null;
       const slots = d.overlay.freeze();
       files.truncate(`disk${k}`, 0);
       if (!inMemory[k]) files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
       d.flush();
       return slots;
     });
-    const diskMeta = disks.map((d, k) => (inMemory[k] ? { id: d.id, pending: true, layout: 2 } : { id: d.id, instance: d.overlay.instance }));
+    const diskMeta = disks.map((d, k) => (d.readOnly ? { id: d.id, readOnly: true, file: d.name } : inMemory[k] ? { id: d.id, pending: true, layout: 2 } : { id: d.id, instance: d.overlay.instance }));
     files.flush();
     const t2 = performance.now();
     release();
@@ -530,13 +533,13 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
   } finally {
     files.close();
     // Written (or removed): the overlays' compaction finds it in OPFS (or not).
-    frozen.forEach((slots, k) => disks[k].overlay.done(slots));
+    frozen.forEach((slots, k) => slots && disks[k].overlay.done(slots));
   }
 }
 
 // The page, while the VM is off (no worker has its overlays open): saves its disks as they are now as snapshot
 // `meta` (its id, created, imageId, ...) in `place`. `disks`: { id (the one the workers know the disk by), size,
-// chunk_size } each. It costs next to nothing: a table that points to the overlay's slots, which are
+// chunk_size } each, or a CD image's { id, readOnly, name }. It costs next to nothing: a table that points to the overlay's slots, which are
 // pinned first, as Overlay.freeze does it. Returns its meta.json.
 export function saveDisks({ disks, place, meta }) {
   const dir = `${place.snapshots}/${meta.id}`;
@@ -547,7 +550,11 @@ export function saveDisks({ disks, place, meta }) {
     try {
       const tables = [];
       const saved = [];
-      for (const [k, { id, size, chunk_size: chunkSize }] of disks.entries()) {
+      for (const [k, { id, size, chunk_size: chunkSize, readOnly, name }] of disks.entries()) {
+        if (readOnly) {
+          saved.push({ id, readOnly, file: name });
+          continue;
+        }
         const nChunks = size / chunkSize;
         const index = await file(place.disks[k], 'index');
         const w = await index.createWritable();
@@ -566,7 +573,7 @@ export function saveDisks({ disks, place, meta }) {
           slots.set(new Uint32Array(bytes.buffer, INDEX_HEADER, header.nChunks));
         }
         await w.write(new Blob([indexHeader({ ...header, nChunks, frozen: header.nSlots }), slots]));
-        tables.push(slots);
+        tables.push([`disk${k}`, slots]);
         saved.push({ id, instance: header.instance });
       }
       // (A machine that starts from here on finds the slots pinned, and compacts none of them before the
@@ -576,7 +583,7 @@ export function saveDisks({ disks, place, meta }) {
         holds.pop();
       }
       const done = { ...meta, disksOnly: true, mem: '32', smp: 1, ram: 256, engine: null, bytes: 0, disks: saved };
-      const files = [...tables.map((slots, k) => [`disk${k}`, slots]), ['meta.json', JSON.stringify(done)]];
+      const files = [...tables, ['meta.json', JSON.stringify(done)]];
       for (const [name, data] of files) await put(await file(dir, name), data);
       return done;
     } catch (e) {
@@ -608,7 +615,7 @@ export async function resumeSnapshot({ vm, memory, imageId, disks, place, meta, 
 // vCPU 0's worker, before the boot: only the disks' overlays back to what they were at snapshot
 // `meta`, whatever engine it is of. They must be in OPFS: the page doesn't do this twice.
 export async function restoreDisks({ disks, place, meta }) {
-  if (disks.some((d) => !d.overlay.store.persistent)) throw new Error('the disk\'s writes are in memory only (another tab has it open, or ?overlay=0): it can\'t be restored now');
+  if (disks.some((d) => !d.readOnly && !d.overlay.store.persistent)) throw new Error('the disk\'s writes are in memory only (another tab has it open, or ?overlay=0): it can\'t be restored now');
   const r = await goBack({ disks, place, meta });
   for (const d of disks) d.flush();
   return r;
@@ -623,20 +630,37 @@ function checkMeta({ pack: p, nowMs, clockOrigin }) {
   }
 }
 
+// A file's name for a message (an import's is anyone's).
+const plain = (name) => String(name).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '\ufffd').slice(0, 300);
+// Why a snapshot can't be used with `disks` ({ id, readOnly, name } each) for the CD images (meta.disks'
+// `readOnly`) it was taken with, and which file it is; '' if they're the same.
+export function otherCds(meta, disks) {
+  const missing = meta.disks.find((d) => d.readOnly && !disks.some((x) => x.id === d.id));
+  if (missing) return `the snapshot was taken with the CD/DVD image ${plain(missing.file)} in the machine: insert it again in the machine's settings first`;
+  const extra = disks.find((d) => d.readOnly && !meta.disks.some((x) => x.id === d.id));
+  return extra ? `the snapshot was taken without the CD/DVD image ${plain(extra.name)}: eject it in the machine's settings first` : '';
+}
+const checkCds = (meta, disks) => {
+  const why = otherCds(meta, disks);
+  if (why) throw new Error(why);
+};
+
 async function goBack({ disks, place, meta, machine = null }) {
   const t0 = performance.now();
   await pack();
   const count = (n) => `${n} disk${n === 1 ? '' : 's'}`;
+  checkCds(meta, disks);
   if (meta.disks.length !== disks.length) throw new Error(`the snapshot was taken with ${count(meta.disks.length)}, the machine has ${count(disks.length)} now`);
-  const inMemory = disks.map((d) => !d.overlay.store.persistent);
+  const inMemory = disks.map((d) => !d.readOnly && !d.overlay.store.persistent);
   disks.forEach((d, k) => {
-    if (meta.disks[k].id !== d.id) throw new Error(`disk ${k} isn't the one the snapshot was taken with (the image changed, or the disk's size)`);
+    if (meta.disks[k].id !== d.id || !!meta.disks[k].readOnly !== !!d.readOnly) throw new Error(`disk ${k} isn't the one the snapshot was taken with (the image changed, or the disk's size)`);
+    if (d.readOnly) return;
     if (inMemory[k] && !meta.disks[k].pending) throw new Error(`disk ${k}'s overlay is in memory (?overlay=0, or OPFS is busy): it can't go back to the snapshot's`);
     if (!meta.disks[k].pending && meta.disks[k].instance !== d.overlay.instance) throw new Error(`disk ${k}'s overlay was reset since the snapshot was taken`);
   });
   const imports = meta.disks.flatMap((d, k) => (d.pending ? [`import${k}`] : []));
   const merging = meta.disks.some((d, k) => d.pending && !inMemory[k]);
-  const names = [...(machine ? ['machine'] : []), ...disks.map((_, k) => `disk${k}`), ...(merging ? ['meta.json'] : []), ...imports];
+  const names = [...(machine ? ['machine'] : []), ...disks.flatMap((d, k) => (d.readOnly ? [] : [`disk${k}`])), ...(merging ? ['meta.json'] : []), ...imports];
   const dir = `${place.snapshots}/${meta.id}`;
   const files = await SyncFiles.open(dir, names, { create: false });
   const timing = { openMs: 0, mergeMs: 0, poolMs: 0, dataMs: 0, workers: 0 };
@@ -657,7 +681,7 @@ async function goBack({ disks, place, meta, machine = null }) {
     }
     const load = machine && (await machine(files, timing));
     disks.forEach((d, k) => {
-      if (loaded.has(k)) return;
+      if (loaded.has(k) || d.readOnly) return;
       const slots = new Uint32Array(d.overlay.nChunks);
       if (files.read(`disk${k}`, 0, new Uint8Array(slots.buffer)) !== slots.byteLength) throw new Error(`the snapshot's disk ${k} is damaged`);
       d.overlay.adopt(slots);
@@ -871,7 +895,7 @@ async function exportNow(meta, place, sink) {
   const out = new P.ExportWriter(sink);
   try {
     const { disks, ...rest } = meta;
-    const exported = { ...rest, disks: disks.map(({ id }) => ({ id })) };
+    const exported = { ...rest, disks: disks.map(({ id, readOnly, file }) => ({ id, readOnly, file })) };
     let dataOffset = 0;
     if (machine && !meta.pack) {
       // Format 1: its data is compressed in blocks on the way (the importer finds the table at the end).
@@ -908,6 +932,11 @@ async function exportNow(meta, place, sink) {
     }
     for (const [k, d] of meta.disks.entries()) {
       await out.start(`chunks${k}`);
+      if (d.readOnly) {
+        // (A CD image isn't in it, only which file it is.)
+        await out.write(P.chunksHead(0));
+        continue;
+      }
       if (d.pending) {
         // An import not resumed yet: its chunks as they came.
         const file = await fileOf(`${dir}/import${k}`);
@@ -988,6 +1017,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
         if (m.imageId !== imageId) {
           throw new Error(`the snapshot is of another image (${m.image ?? '?'}${m.search ? `, page ${m.search}` : ''}): open that image's page to import it`);
         }
+        checkCds(m, disks);
         if (m.disks.length !== disks.length || m.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
         if (!['32', '64'].includes(String(m.mem))) throw new Error(`the snapshot is of an unknown engine (${JSON.stringify(m.mem)})`);
         checkMeta(m);
@@ -1000,7 +1030,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       open: async (part) => {
         if (part === 'machine' && !disksOnly) return writable('machine', (n) => (machineBytes += n));
         const k = Number(/^chunks(\d+)$/.exec(part)?.[1] ?? -1);
-        if (!(k >= 0 && k < disks.length)) return null;
+        if (!(k >= 0 && k < disks.length) || disks[k].readOnly) return null;
         const d = disks[k];
         const check = new P.ChunksCheck(layout, d.chunk_size, d.size / d.chunk_size, `the snapshot's disk ${k}`);
         const w = await writable(`import${k}`);
@@ -1021,8 +1051,8 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       await w.write(data);
       await w.close();
     };
-    // (What it says of itself is only for the visitor to read, and checked.)
-    const imported = { ...cleaned(meta), id, disks: meta.disks.map(({ id: diskId }) => ({ id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
+    // (What it says of itself is only for the visitor to read, and checked. The ones it came from may be here too.)
+    const imported = { ...cleaned(meta), id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
     if (disksOnly) {
       delete imported.pack;
     } else if (meta.pack) {
@@ -1033,7 +1063,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       imported.pack = { ...meta.pack, tableOffset };
     }
     imported.bytes = machineBytes;
-    for (const k of disks.keys()) await write(`disk${k}`, new Uint8Array(0));
+    for (const [k, d] of disks.entries()) if (!d.readOnly) await write(`disk${k}`, new Uint8Array(0));
     await write('meta.json', new TextEncoder().encode(JSON.stringify(imported)));
     return imported;
   } catch (e) {

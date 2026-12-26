@@ -12,10 +12,10 @@ import { errorCode } from './opfs.js';
 import { imageOfVm, settingsOfVm, sharesSettings } from './settings.js';
 import { nextName, titleOf } from './snapinfo.js';
 import { showSnapshotList } from './snaplist.js';
-import { labelSnapshot, removeSnapshot } from './snapshot.js';
+import { labelSnapshot, otherCds, removeSnapshot } from './snapshot.js';
 import { nameText } from './text.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
-import { fileOfVm, fitsDisks, freeName, heldLocks, leftOffAs, listVms, removeVm, snapshotsOf, updateVm, usageOf, vmSnapshots, vmState } from './vms.js';
+import { fileOfVm, fitsDisks, freeName, heldLocks, leftOffAs, listVms, removeVm, snapshotsOf, updateVm, pathOfVm, usageOf, vmSnapshots, vmState } from './vms.js';
 
 const POLL_MS = 2000;
 const STATES = {
@@ -254,10 +254,11 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
         return null;
       }
     };
+    const sentence = (text) => text && `${text[0].toUpperCase()}${text.slice(1)}`;
     const open = state === 'running' || state === 'open';
     const why = open ? 'It\'s open in another tab' : v.stale ? 'The site has another image now' : null;
     const old = (m) => (vm.image && m.imageId !== vm.image.id ? 'It was taken with the image from before an update of the site' :
-      m.disks?.length > 0 && !fitsDisks(vm, m) ? 'The machine has other disks now' : null);
+      m.disks?.length > 0 && !fitsDisks(vm, m) ? sentence(otherCds(m, vm.disks.map((d) => ({ id: d.base.id, readOnly: d.readOnly, name: d.base.file?.name })))) || 'The machine has other disks now' : null);
     const button = (text, title, m, f) => ({ text, title: why ?? old(m) ?? title, disabled: !!(why ?? old(m)), run: () => attempt(() => f(vm, m)) });
     byId('snaps-title').textContent = `Snapshots of "${name}"`;
     byId('snaps-text').textContent = state === 'running' ? 'It runs in another tab: its Snapshot button there takes one of the machine as it is.' :
@@ -274,7 +275,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     byId('snaps-close').onclick = () => dialog.close();
     problem.hidden = true;
     if (!dialog.open) dialog.showModal();
-    showSnapshotList(byId('snaps-list'), list, { edit, changed: () => snapshotsOfVm(id),
+    showSnapshotList(byId('snaps-list'), list, { at: pathOfVm(vm, list), edit, changed: () => snapshotsOfVm(id),
       label: (m, about) => labelSnapshot(m.id, about, snapshotsOf(vm)), remove: (m) => removeSnapshot(m.id, snapshotsOf(vm)),
       buttons: (m) => [...(m.disksOnly ? [] : [button('Resume', 'The machine goes on from there, with its disk as it was', m, resume)]),
         ...(m.check || !(m.disks?.length > 0) ? [] : [button('Restore disk only', 'Put only the disk back to this snapshot, and boot', m, restore)])] });
@@ -331,8 +332,9 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     }
     const { writes, copies, snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ writes: 0, copies: 0, snapshots: [], snapshotBytes: 0 }));
     const file = fileOfVm(vm);
+    const copied = vm.disks.filter((d) => d.base?.file?.copy);
     const goes = [writes > 0 ? `everything it wrote to its disk (${sizeText(writes)})` : null,
-      copies > 0 ? `the copy of ${shown(file.name)} (${sizeText(copies)})` : null, snapshots.length ? `${count(snapshots.length, 'snapshot')} (${sizeText(snapshotBytes)})` : null, sharesSettings(vm, vms) ? null : 'its settings'].filter((x) => x);
+      copies > 0 ? `${copied.length === 1 ? `the copy of ${shown(copied[0].base.file.name)}` : 'the copies of its disk and CD/DVD files'} (${sizeText(copies)})` : null, snapshots.length ? `${count(snapshots.length, 'snapshot')} (${sizeText(snapshotBytes)})` : null, sharesSettings(vm, vms) ? null : 'its settings'].filter((x) => x);
     const text = goes.length ? `, with ${goes.slice(0, -1).join(', ')}${goes.length > 1 ? ' and ' : ''}${goes.at(-1)}` : '';
     const at = [...cards.keys()].indexOf(id);
     const done = await ask({ title, danger: true, ok: 'Delete',

@@ -51,22 +51,28 @@
 //                    what it is, id (a random one), size (of the disk in it) }. Then blank ones
 //                    (vmdisks.js): base { blank: true, id (a random one) }, serial (its serial
 //                    number; the others have fixed ones, vmDisks). `from`: the overlay's files are
-//                    on their way from that store. (Format 1 with these too: the pages from before
-//                    them refuse to run such a VM, by the base or the size, and list it.)
+//                    on their way from that store. Then CD and DVD images (cdDisk): `readOnly`, base
+//                    { file, id, size } as a disk file's. They have no overlay (there's never
+//                    anything in `store`) and no chunkSize. (Format 1 with these too: the pages from
+//                    before them refuse to run such a VM, by the base, the size or the chunkSize,
+//                    and list it.)
 //   mac              the network card's MAC address, a created VM's own; none: vm.js's default
 //   settings         the settings last applied (settings.js), null: none
 //   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
+//   at               the snapshot its present state comes from, the one that one came from, and so on: their ids
+//                    (snaptree.js; one from before that has none)
 // }
-// Room for what's to come: read-only disks. They need a page that knows them: `placeOf` refuses a `base` it
-// doesn't. (A VM generation ID isn't kept: every boot and every resume gets a new one, worker.js.)
+// What's to come needs a page that knows it: `placeOf` refuses a `base` it doesn't. (A VM generation ID isn't
+// kept: every boot and every resume gets a new one, worker.js.)
 //
 // Locks (Web Locks): 'wasm-vm vms' while a record is read, changed and written; 'wasm-vm vm <id>'
 // held shared by every page that has the VM open (removeVm and a clone of its disk refuse then), and 'wasm-vm running <id>'
 // by those where it's powered on (for the start page's list, `vmState`). Which of two tabs has the
 // disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
-import { FILES, dropFile, fileIds, fileLock } from './diskfile.js';
+import { FILES, FILE_CHUNK, dropFile, fileIds, fileLock } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove, usage } from './opfs.js';
+import { pathFrom, pathOf } from './snaptree.js';
 import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 
 export const ROOT = 'wasm-vm';
@@ -170,6 +176,18 @@ export function updateVm(id, change) {
   });
 }
 
+// VM `id`'s present state comes from snapshot `m` (its meta.json) from now on: that was taken, or it went back to it.
+export const cameFrom = (id, m) => updateVm(id, (r) => ({ ...r, at: pathFrom(m) }));
+
+// The path (snaptree.js) of the state VM `vm` is in, with snapshots `list`: a suspended one's is its snapshot.
+export function pathOfVm(vm, list) {
+  const state = suspendedAs(vm, list);
+  return state ? pathFrom(state) : pathOf({ parents: vm.at });
+}
+
+// Whether the disks of VM `vm`, which is off, are as one of `list` has them: taken since its last start.
+export const savedDisks = (vm, list) => list.some((m) => m.disksOnly && !m.imported && m.created >= (vm.lastRun ?? 0) && fitsDisks(vm, m));
+
 // Whether VM `r`'s data is where it was before there were VMs, by content.
 const byContent = (r) => !!r.default && !r.owner;
 
@@ -183,6 +201,11 @@ const disksOf = (disks, store) => disks.map((d, k) => ({ store: store(k, d.id), 
 // image without disks, from the image's own id.
 export async function defaultId(imageId, disks, owner = '') {
   const b = await sha256(`wasm-vm default VM${owner && ` of ${owner}`}: ${disks.length > 0 ? `disks ${disks.map((d) => d.id).join(' ')}` : `image ${imageId}`}`);
+  return uuidOf(b);
+}
+
+// A UUID (version 8) of a hash.
+function uuidOf(b) {
   b[6] = (b[6] & 0x0f) | 0x80;
   b[8] = (b[8] & 0x3f) | 0x80;
   return hex(b.subarray(0, 16)).replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
@@ -230,16 +253,16 @@ export const newMac = () => `52:54:00${Array.from(crypto.getRandomValues(new Uin
 
 // A new VM of an image, with nothing written yet (`image`, `disks`: as openDefault's), or of a disk file
 // (`image`: null, `disks`: fileDisk's). `size`: its first disk's, in bytes, if it's to be bigger than
-// that one's; `blank`: the sizes of blank ones after them.
-export async function createVm({ image, disks, name, settings = null, size = null, blank = [] }) {
+// that one's; `blank`: the sizes of blank ones after them; `cds`: the CD images after those (cdDisk's).
+export async function createVm({ image, disks, name, settings = null, size = null, blank = [], cds = [] }) {
   const id = crypto.randomUUID();
   const mine = disksOf(disks, (k) => `vms/${id}/disks/${k}`);
   if (size !== null) {
     if (!(size >= mine[0]?.size && size % mine[0].chunkSize === 0)) throw new Error(`the disk can't have ${size} bytes`);
     mine[0].size = size;
   }
-  if (mine.length + blank.length > MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
-  mine.push(...blank.map((n) => blankDisk(id, n)));
+  if (mine.length + blank.length + cds.length > MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
+  mine.push(...blank.map((n) => blankDisk(id, n)), ...cds.map((base) => cdDisk(id, base)));
   return locked(() => write({ format: image ? 1 : FORMAT, id, name, image, disks: mine, mac: newMac(), settings, created: Date.now(), lastRun: null }));
 }
 
@@ -255,8 +278,19 @@ export function blankDisk(id, size) {
   return { store: `vms/${id}/disks/${name.slice(0, 8)}`, base: { blank: true, id: `blank-${name}` }, size, chunkSize: BLANK_CHUNK, serial: `wasm-vm-${name.slice(0, 8)}` };
 }
 
-// A VM's disks that it was made from (its image's, or a disk file), without the blank ones after them.
-export const imageDisksOf = (vm) => vm.disks.filter((d) => !d.base?.blank);
+// A CD or DVD image for VM `id`'s record: a disk file that the guest can only read, `base` { file, id (cdId),
+// size }. They're the last ones, so the disk the machine boots from stays the first.
+export const cdDisk = (id, base) => ({ store: `vms/${id}/disks/${base.id}`, base, readOnly: true, size: base.size, serial: `wasm-vm-cd-${base.id.slice(5, 13)}` });
+
+// The id of a CD image: from what tells its file from others (diskfile.js sameFile), so the same one inserted
+// again is the disk that the snapshots taken with it have. (Not random as a disk file's: a machine's
+// writes are never to it.)
+export async function cdId({ name, size, lastModified }) {
+  return `file-${uuidOf(await sha256(`wasm-vm CD image: ${JSON.stringify([name, size, lastModified])}`))}`;
+}
+
+// A VM's disks that it was made from (its image's, or a disk file), without the blank ones and the CDs after them.
+export const imageDisksOf = (vm) => vm.disks.filter((d) => !d.base?.blank && !d.readOnly);
 
 // Whether `id`, a disk's in a snapshot (vmDisks), is of disk `d` of a VM, of whatever size.
 export const sameDisk = (id, d) => !!d.base?.id && (id === d.base.id || `${id}`.startsWith(`${d.base.id}+`));
@@ -293,8 +327,10 @@ export function placeOf(vm, disks) {
 // The disks to run VM `vm` with: its image's (`disks`, as openDefault's), a bigger one with zeros
 // (null chunks) after the image's, and the blank ones. A bigger or a blank one has its size in its id,
 // so a snapshot of a disk of one size isn't taken for one of another, and `resized`: its GPT may
-// have to follow (gpt.js). `serial`: the first one's is what it always was.
-export const vmDisks = (vm, disks) => vm.disks.map(({ base, size, chunkSize, serial }, k) => {
+// have to follow (gpt.js). `serial`: the first one's is what it always was. `cds`: its CD images (cdsOf), as
+// fileDisk gives them (none, if only their ids are asked).
+export const vmDisks = (vm, disks, cds = []) => vm.disks.map(({ base, size, chunkSize, serial, readOnly }, k) => {
+  if (readOnly) return { ...cds.find((d) => d.id === base.id), id: base.id, serial, readOnly, name: base.file.name, bytes: base.file.size };
   if (base.blank) {
     return { size, chunk_size: chunkSize, compression: 'none', chunks: new Array(size / chunkSize).fill(null), id: `${base.id}+${size}`, serial, resized: true };
   }
@@ -303,6 +339,9 @@ export const vmDisks = (vm, disks) => vm.disks.map(({ base, size, chunkSize, ser
   const chunks = [...d.chunks, ...new Array((size - d.size) / d.chunk_size).fill(null)];
   return { ...d, size, chunks, id: `${d.id}+${size}`, resized: true };
 });
+
+// VM `vm`'s CD images, as diskfile.js fileDisk wants them.
+export const cdsOf = (vm) => vm.disks.filter((d) => d.readOnly).map(({ base }) => ({ base, chunkSize: FILE_CHUNK }));
 
 // Whether VM `vm` has other disks than its image's (`disks`): a bigger one, or more.
 export const otherDisks = (vm, disks) => vm.disks.length !== disks.length || vm.disks.some((d, k) => d.size > disks[k].size);
@@ -396,7 +435,7 @@ function ownCopies(vm, records) {
 const filesOf = (vm) => (Array.isArray(vm.disks) ? vm.disks : []).filter((d) => d.base?.file).map((d) => d.base.id);
 
 // The disk file VM `vm` starts from (its record's `base.file`), null for an image's VM.
-export const fileOfVm = (vm) => vm.disks[0]?.base?.file ?? null;
+export const fileOfVm = (vm) => (vm.disks[0]?.readOnly ? null : vm.disks[0]?.base?.file ?? null);
 
 // Forgets the disk files that no VM has: those of VMs that are gone, and what a page left that closed
 // while it made one (one that still does holds `fileLock`). None, if a VM's record can't be read.
@@ -413,13 +452,13 @@ export async function removeLostFiles() {
 }
 
 // VM `vm`'s snapshots (their meta.json), the newest first: where it keeps them with other VMs, those
-// of its image's disks, with whatever blank ones.
+// of its image's disks, with whatever blank ones and CDs.
 export async function vmSnapshots(vm) {
   const all = await listSnapshots(null, snapshotsOf(vm));
   if (!byContent(vm)) return all;
   const mine = imageDisksOf(vm);
   return all.filter((m) => {
-    const theirs = (m.disks ?? []).filter((d) => !`${d.id}`.startsWith('blank-'));
+    const theirs = (m.disks ?? []).filter((d) => !d.readOnly && !`${d.id}`.startsWith('blank-'));
     return mine.length > 0 ? theirs.length === mine.length && theirs.every((d, k) => sameDisk(d.id, mine[k])) : m.imageId === vm.image.id;
   });
 }

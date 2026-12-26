@@ -115,7 +115,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
 - `pause`: "Pause", and the instruction count stands still, also once the tab was hidden and shown
   again; then "Suspend" and a reload: the same shell process goes on, and the saved state is gone;
   then "Force off" while a snapshot is taken, a snapshot of the machine that is off, which gets a name
-  in "Snapshots", "Power on", and "Restore disk only": the disk is as it was in the named one.
+  in "Snapshots", "Power on", and "Restore disk only": the disk is as it was in the named one. What was
+  there before is saved first, and the disk goes back and forth between the two.
 - `vms`: a file in the image's default VM and another in a second VM of the same image
   (`?vm=<id>`): after reloads each has its own only; then the start page in another tab shows the
   first one as running, clones the second and renames it, and the clone, started, has its file, but
@@ -127,6 +128,10 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
 - `disks`: the start page adds a blank disk of 1 GiB to a VM that is off: the guest makes a
   filesystem on `/dev/vdb`, and a file on it is there after a reload; then the start page enlarges the
   VM's first disk, and `resize2fs` grows the filesystem on it.
+- `iso`: a small ISO 9660 image dropped on the start page into a VM that is off: the guest mounts it,
+  the hashes of its files are right, and writes to it are refused; a snapshot with it resumes and
+  reads on, and once it's ejected says which file it wants; then the image as a copy in the browser,
+  gone with its machine.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that. Then a folder is dropped on the page: the guest finds the same
@@ -219,7 +224,7 @@ image is its default one, which its link opens too; the next ones have a disk of
 it, and so has one with a bigger disk or one more.
 "Create without starting" only puts it into the list. The settings are in groups: the machine (for a
 new one its name, the image: the demo, the desktop demo or another image's URL, and the disk's size;
-its disks: Add disk, Enlarge, Remove; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and
+its disks: Add disk, Enlarge, Remove, Insert CD/DVD image, Eject; RAM, CPUs, the engine, engine32 or engine64 (`?mem=64`), and
 the JIT), the display (off or on, its size, its 3D, the keyboard layout, the desktop at boot:
 Weston, XFCE or none), the network (none,
 the web only, a Wisp server's URL and token and the ports that lead into the guest, Tailscale with
@@ -1519,6 +1524,16 @@ closed properly. `qemu-img convert -O qcow2` makes a single image of most of the
 
 A clone shares the file or the copy, and the copy goes with the last VM that has it. There's no link to
 such a VM for others, and its RAM is 1 GiB unless you choose another.
+
+A CD or DVD image (an ISO 9660 or UDF file, `.iso`) goes into a machine that is off with "Insert CD/DVD
+image" in its settings, or dropped on the start page: into the machine whose settings are open there.
+It is a read-only disk after all the others (`mount /dev/vdb /mnt`; the letter is in the list), up to 4
+disks with it; so far the machine doesn't boot from it. The file is used in place or copied, as a disk
+file is, and machines that have the same one share it. "Eject" takes it out. A snapshot has only the
+name of the file: one taken with the CD resumes only while that CD is in the machine (the page says
+which file it wants; inserting the same one again will do), and one taken without it only once it's
+ejected. A page from before this refuses to run a VM with a CD.
+
 A clone (web/clone.js) has a copy of what the other VM wrote to its disks, as they are now (while no
 tab has the VM open) or as one of its snapshots has them, and of its snapshots if you ask for them.
 The image stays shared, so a clone takes only the room of the writes in use; the page checks first
@@ -1613,6 +1628,16 @@ and a small picture of what the display showed, or without a display the termina
 along with an export. While the machine is off, a snapshot has only its disks (it takes no room of its
 own until the disk changes); the start page takes one too. It can't resume: "Restore disk only" puts the
 disk back and boots.
+
+The list is a tree: "Current state" and under it the snapshots it comes from, the newest first; what was
+taken after one of them on another branch is indented below it. Before the machine goes back to a snapshot,
+the page asks whether to take one of the current state first ("Save and go back", the default), so you can go
+back and forth between branches; it doesn't ask when nothing would be lost, nor for `?resume=` and
+`?restore=` in the URL. Snapshots share the disk chunks they have in common, and one you delete takes only its
+own along: those after it stay, after the one before it. Each has the ids of the ones it comes from
+(`parents` in its meta.json); one from before that has none and stands by itself, and so does an imported one
+unless a snapshot it comes from is here too.
+
 `?resume=1` resumes the VM's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`
 and `?ram` default to the snapshot's, and the engine says what doesn't match. A snapshot file can come
