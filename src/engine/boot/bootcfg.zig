@@ -12,9 +12,9 @@
 //!   initrd (and their 16/efi forms), `set root=`, search (--fs-uuid, --label, --file and the
 //!   search.* forms) and `set default=`. `configfile` and `source` are followed, so that the few
 //!   lines on an EFI system partition lead to the configuration they are about. Variables are
-//!   expanded; conditions aren't evaluated but for "is this text empty" (else all branches run,
-//!   in order, each with the variables from before the `if`), functions are skipped. Not a GRUB
-//!   shell.
+//!   expanded; conditions aren't evaluated but for "is this text empty" and "did that `regexp`
+//!   match", of a text that is empty here (else all branches run, in order, each with the variables
+//!   from before the `if`), functions are skipped. Not a GRUB shell.
 
 const std = @import("std");
 pub const FileError = @import("disk.zig").Error || error{Unsupported};
@@ -322,6 +322,8 @@ const Grub = struct {
     /// A `configfile` brought its menu: the rest of the files that led to it doesn't count.
     done: bool = false,
     vars: Vars = .empty,
+    /// Whether the last command is known to have failed: `$?` is 1 then.
+    failed: bool = false,
     /// The open `if`s.
     ifs: std.ArrayList(If) = .empty,
     entries: std.ArrayList(Entry) = .empty,
@@ -338,7 +340,8 @@ const Grub = struct {
 
     const Vars = std.StringHashMapUnmanaged([]const u8);
     /// An `if`: the variables before it, and those its branches so far have set. `taken`: a
-    /// branch's condition is known to be true, so the ones after it are skipped (`skip`).
+    /// branch's condition is known to be true, so the ones after it are skipped, as is one
+    /// whose condition is known to be false (`skip`).
     const If = struct { before: Vars, set: Vars = .empty, taken: bool, skip: bool };
 
     /// Runs the lines of the configuration at `place`.
@@ -407,8 +410,14 @@ const Grub = struct {
         return g.entries.items.len > before;
     }
 
-    /// Whether what follows an `if` or `elif` is a condition known to be true: `[ text ]` or
-    /// `[ -n text ]` with some text.
+    /// Whether what follows an `if` or `elif` is a condition known to be false: `[ $? = 0 ]` after a
+    /// `regexp` that didn't match. (Ubuntu's media have options for a make of PCs that way.)
+    fn isFalse(condition: []const []const u8) bool {
+        return condition.len == 5 and std.mem.eql(u8, condition[0], "[") and std.mem.eql(u8, condition[1], "1") and
+            std.mem.eql(u8, condition[2], "=") and std.mem.eql(u8, condition[3], "0");
+    }
+
+    /// Whether it is one known to be true: `[ text ]` or `[ -n text ]` with some text.
     fn isTrue(condition: []const []const u8) bool {
         if (condition.len < 3 or !std.mem.eql(u8, condition[0], "[") or !std.mem.eql(u8, condition[condition.len - 1], "]")) return false;
         const text = if (condition.len == 4 and std.mem.eql(u8, condition[1], "-n")) condition[2] else if (condition.len == 3) condition[1] else return false;
@@ -423,7 +432,7 @@ const Grub = struct {
     fn branch(g: *Grub, end: bool) !void {
         if (g.ifs.items.len == 0) return;
         const f = &g.ifs.items[g.ifs.items.len - 1];
-        if (f.taken) f.skip = true;
+        f.skip = f.taken;
         var it = g.vars.iterator();
         while (it.next()) |v| {
             const old = f.before.get(v.key_ptr.*);
@@ -434,6 +443,12 @@ const Grub = struct {
         it = f.set.iterator();
         while (it.next()) |v| try g.vars.put(g.gpa, v.key_ptr.*, v.value_ptr.*);
         _ = g.ifs.pop();
+    }
+
+    /// Whether a regular expression begins with a character that has to be there.
+    fn isLiteral(regex: []const u8) bool {
+        return regex.len > 0 and std.ascii.isAlphanumeric(regex[0]) and
+            (regex.len == 1 or std.mem.indexOfScalar(u8, "*?{", regex[1]) == null) and std.mem.indexOfScalar(u8, regex, '|') == null;
     }
 
     /// Splits a line into words, expanding variables and removing quotes. Unquoted `;`, `{` and
@@ -500,6 +515,10 @@ const Grub = struct {
     fn expand(g: *Grub, line: []const u8, i: usize, word: *std.ArrayList(u8)) !usize {
         var start = i + 1;
         var end = start;
+        if (g.failed and start < line.len and line[start] == '?') {
+            try word.append(g.gpa, '1');
+            return start + 1;
+        }
         if (start < line.len and line[start] == '{') {
             start += 1;
             end = std.mem.indexOfScalarPos(u8, line, start, '}') orelse line.len;
@@ -527,16 +546,21 @@ const Grub = struct {
         while (args.len > 0 and !g.inFunction()) : (args = args[1..]) {
             if (eql(u8, args[0], "if")) {
                 const skip = g.skipping();
-                try g.ifs.append(g.gpa, .{ .before = try g.vars.clone(g.gpa), .taken = skip or isTrue(args[1..]), .skip = skip });
+                try g.ifs.append(g.gpa, .{ .before = try g.vars.clone(g.gpa), .taken = skip or isTrue(args[1..]), .skip = skip or isFalse(args[1..]) });
             } else if (eql(u8, args[0], "elif") or eql(u8, args[0], "else")) {
                 try g.branch(false);
-                if (g.ifs.items.len > 0 and isTrue(args[1..])) g.ifs.items[g.ifs.items.len - 1].taken = true;
+                if (g.ifs.items.len > 0) {
+                    const f = &g.ifs.items[g.ifs.items.len - 1];
+                    if (isTrue(args[1..])) f.taken = true;
+                    if (isFalse(args[1..])) f.skip = true;
+                }
             } else if (eql(u8, args[0], "fi")) {
                 try g.branch(true);
             } else if (!eql(u8, args[0], "then")) break;
         }
         if (args.len == 0 or g.done or g.skipping()) return;
         const cmd = args[0];
+        g.failed = eql(u8, cmd, "regexp") and args.len > 2 and args[args.len - 1].len == 0 and isLiteral(args[args.len - 2]);
         if (eql(u8, cmd, "}")) {
             const b = g.blocks.pop() orelse return;
             switch (b) {
@@ -560,16 +584,17 @@ const Grub = struct {
         if (eql(u8, cmd, "function")) {
             if (opens) try g.blocks.append(g.gpa, .function);
         } else if (eql(u8, cmd, "menuentry") or eql(u8, cmd, "submenu")) {
-            const title = if (args.len > 1 and !eql(u8, args[1], "{")) args[1] else "";
             const level = g.counts.items.len - 1;
             const index = g.counts.items[level];
             g.counts.items[level] += 1;
             var path: std.ArrayList(u8) = .empty;
             for (g.menu.items) |m| try path.print(g.gpa, "{d}>", .{m});
             try path.print(g.gpa, "{d}", .{index});
-            // The id: after --id, else the last argument that isn't an option's value.
+            // The title is the first argument that isn't an option or its value; the id comes after
+            // --id, else after the title.
+            var title: ?[]const u8 = null;
             var id: []const u8 = "";
-            var k: usize = 2;
+            var k: usize = 1;
             while (k < args.len and !eql(u8, args[k], "{")) : (k += 1) {
                 const a = args[k];
                 if (eql(u8, a, "--id")) {
@@ -577,7 +602,11 @@ const Grub = struct {
                     k += 1;
                 } else if (eql(u8, a, "--class") or eql(u8, a, "--users") or eql(u8, a, "--hotkey")) {
                     k += 1;
-                } else if (!std.mem.startsWith(u8, a, "--") and id.len == 0) {
+                } else if (std.mem.startsWith(u8, a, "--")) {
+                    continue;
+                } else if (title == null) {
+                    title = a;
+                } else if (id.len == 0) {
                     id = a;
                 }
             }
@@ -588,7 +617,7 @@ const Grub = struct {
             } else {
                 try g.blocks.append(g.gpa, .entry);
                 const e = try g.entries.addOne(g.gpa);
-                e.* = .{ .title = title, .id = id, .path = path.items, .device = g.global_device };
+                e.* = .{ .title = title orelse "", .id = id, .path = path.items, .device = g.global_device };
                 g.current = e;
             }
         } else if (opens) {
@@ -607,7 +636,10 @@ const Grub = struct {
             if (eql(u8, cmd, "linux") or eql(u8, cmd, "linux16") or eql(u8, cmd, "linuxefi")) {
                 if (args.len < 2) return;
                 e.kernel = args[1];
-                e.cmdline = try std.mem.join(g.gpa, " ", args[2..]);
+                // (GRUB drops a variable without a value; here it's an empty word.)
+                var cmdline: std.ArrayList(u8) = .empty;
+                for (args[2..]) |a| if (a.len > 0) try cmdline.print(g.gpa, "{s}{s}", .{ if (cmdline.items.len > 0) " " else "", a });
+                e.cmdline = cmdline.items;
                 e.device = g.entry_device orelse g.global_device orelse g.place.device;
                 if (g.origin == null) g.origin = g.place;
             } else if (eql(u8, cmd, "initrd") or eql(u8, cmd, "initrd16") or eql(u8, cmd, "initrdefi")) {
@@ -998,6 +1030,36 @@ test "grub.cfg: conditions" {
         \\menuentry 'x' { linux /k $a $b $c $d $e }
     );
     try testing.expectEqualStrings("1 yes m -3 1", c.entries[0].cmdline);
+}
+
+test "grub.cfg: a regexp that can't match (Ubuntu's media), options before the title, empty variables" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = try grubText(arena,
+        \\set cmdline=
+        \\smbios --type 4 --get-string 5 --set proc_version
+        \\regexp "Snapdragon.*" "$proc_version"
+        \\if [ $? = 0 ]; then
+        \\  if [ $lockdown != "y" ]; then
+        \\    cutmem 0x8800000000 0x8fffffffff
+        \\  fi
+        \\  cmdline="clk_ignore_unused arm64.nopauth"
+        \\else
+        \\  other=yes
+        \\fi
+        \\menuentry "Try or Install Ubuntu Server" {
+        \\    linux  /casper/vmlinuz $cmdline  ---  console=tty0 $other
+        \\    initrd /casper/initrd
+        \\}
+        \\regexp "a*" "$proc_version"
+        \\if [ $? = 0 ]; then known=no; fi
+        \\menuentry --hotkey=g --class x 'Graphical' --id g { linux /k $known }
+    );
+    try testing.expectEqualStrings("--- console=tty0 yes", c.entries[0].cmdline);
+    try testing.expectEqualStrings("Graphical", c.entries[1].title);
+    try testing.expectEqualStrings("g", c.entries[1].id);
+    try testing.expectEqualStrings("no", c.entries[1].cmdline);
 }
 
 test grub {

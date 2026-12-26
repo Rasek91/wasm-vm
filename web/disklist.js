@@ -87,33 +87,41 @@ export function diskList({ changed, update, choose }) {
   addCd.onclick = () => choose();
   // The CD or DVD image `file` (a File; `size`: DiskFile's, `handle`: its FileSystemFileHandle, if the browser gave one)
   // into the machine, if the visitor wants that.
-  const insert = async (file, handle, size) => {
+  // `fresh`: into a new machine, whose form `fresh()` shows before it's in there; into the one in the settings if
+  // the visitor chooses that.
+  const insert = async (file, handle, size, fresh = null) => {
     const { vm, count, inside, reason } = now;
     const name = shown(file.name);
     const id = await cdId(file);
-    const no = reason || (count + inside.length >= MAX_DISKS ? `A machine has at most ${MAX_DISKS} disks: remove one or eject a CD/DVD image first` :
+    const full = reason || (count + inside.length >= MAX_DISKS ? `A machine has at most ${MAX_DISKS} disks: remove one or eject a CD/DVD image first` :
       inside.includes(id) ? 'It\'s in the machine already' : '');
     const to = vm ? `"${vmName(vm)}"` : 'the new machine';
-    if (no) {
-      await ask({ title: `${name} can't go into ${to}`, lines: [`${no}.`] });
+    if (full && !fresh) {
+      await ask({ title: `${name} can't go into ${to}`, lines: [`${full}.`] });
       return;
     }
     const copies = `Copy into the browser (${sizeText(file.size)} at most)`;
     const how = el('select', { id: 'ask-how' }, new Option('Use the file: it can\'t be moved or changed, and the browser may ask for it again', 'use'), new Option(copies, 'copy'));
+    const into = el('select', { id: 'ask-into' }, new Option('A new one', ''), ...(vm && !full ? [new Option(vmName(vm), 'this')] : []));
+    const isNew = () => !!fresh && into.value === '';
+    const field = (label, select) => el('div', { className: 'field' }, el('label', { htmlFor: select.id, textContent: label }), select);
     const dev = device(count + inside.length);
-    await ask({ title: `Insert ${name} into ${to}`, ok: 'Insert', stoppable: true,
-      lines: [`A read-only disk, ${dev} in the machine: "mount ${dev} /mnt" shows its files. Installing or starting a system from it isn't possible yet.`,
+    await ask({ title: fresh ? `Start a machine from ${name}` : `Insert ${name} into ${to}`, ok: fresh ? 'Continue' : 'Insert', stoppable: true,
+      lines: [fresh ? 'It needs the installer or the live system of an arm64 (aarch64) Linux on it. A new machine gets a blank disk to install the system on.' :
+        `A read-only disk, ${dev} in the machine: "mount ${dev} /mnt" shows its files. If it has an installer or a live system for arm64, the machine starts from it.`,
         ...(handle ? [] : [`It's copied into the browser's storage: ${sizeText(file.size)} at most.`]),
-        ...(vm ? ['The machine\'s snapshots of before can\'t be resumed while it\'s in there.'] : [])],
-      more: handle ? [el('div', { className: 'field' }, el('label', { htmlFor: 'ask-how', textContent: 'The file' }), how)] : [],
+        ...(!vm || full ? [] : fresh ? [`In ${to} it's a read-only disk; the machine's snapshots of before can't be resumed while it's in there.`] :
+          ['The machine\'s snapshots of before can\'t be resumed while it\'s in there.'])],
+      more: [...(into.length > 1 && fresh ? [field('The machine', into)] : []), ...(handle ? [field('The file', how)] : [])],
       act: async (_, { say, signal }) => {
         const copy = !handle || how.value === 'copy';
         await keepCd(file, id, copy ? null : handle, { signal, say: (share) => say(`Copying: ${Math.floor(100 * share)}%`) });
         const base = { file: { name: file.name, size: file.size, lastModified: file.lastModified, ...(copy ? { copy } : {}) }, id, size };
-        if (vm) {
+        if (vm && !isNew()) {
           await insertCd(vm.id, base);
           await changed();
         } else {
+          if (isNew()) await fresh();
           cds.push(base);
           update();
         }

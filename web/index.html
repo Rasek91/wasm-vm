@@ -105,6 +105,11 @@ aarch64
             <button id="disk-add" class="btn" data-icon="plus" type="button">Add disk</button>
             <button id="cd-add" class="btn" data-icon="plus" type="button">Insert CD/DVD image</button>
           </div>
+          <div class="field" id="f-from-box" hidden><label for="f-from">Starts from</label><select id="f-from" name="from">
+              <option value="">The CD/DVD image, if it has a system to start</option>
+              <option value="disk">The disk</option>
+            </select>
+          </div>
           <div class="field">
             <span class="label">Engine</span>
             <div class="choices" role="radiogroup" aria-label="Engine">
@@ -240,7 +245,7 @@ aarch64
   </div>
   <input id="disk-file" type="file" hidden>
   <input id="cd-file" type="file" accept=".iso,.udf,.img" hidden>
-  <div id="drop" class="drop" aria-hidden="true" hidden><span>Drop a disk image or an exported machine to make a machine of it, or a CD/DVD image (.iso) to insert it into the one below</span></div>
+  <div id="drop" class="drop" aria-hidden="true" hidden><span>Drop a disk image or an exported machine to make a machine of it, or a CD/DVD image (.iso) to start one from it</span></div>
   <dialog id="ask" class="sheet" aria-labelledby="ask-title" aria-describedby="ask-text">
     <form method="dialog">
       <h2 id="ask-title"></h2>

@@ -150,7 +150,8 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, di
     const file = fileOfVm(vm);
     const url = imageOfVm(vm);
     const { oci } = vm.image?.oci ?? {};
-    const from = file ? '' : vm.owner || ownerOf([url]);
+    const from = !vm.image ? '' : vm.owner || ownerOf([url]);
+    const cd = vm.disks.find((d) => d.readOnly);
     const bytes = used ? used.writes + used.copies + used.snapshotBytes : 0;
     const facts = [
       used && (bytes > 0 ? `${sizeText(bytes)} in this browser` : 'nothing written yet'),
@@ -159,7 +160,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, di
       vm.lastRun ? `last run ${agoText(vm.lastRun)}` : vm.default ? null : 'not run yet',
     ].filter((x) => x);
     return { vm, state, name: vmName(vm), facts: facts.join(' · '), stale: stale(vm), leftOff: state === 'off' ? leftOffAs(vm, snapshots) : null,
-      image: file ? fileText(file) : oci ? `OCI image ${shown(oci)}` : imageName(url),
+      image: file ? fileText(file) : !vm.image ? (cd ? `${shown(cd.base.file.name)} (a CD/DVD image) and its own disk` : 'Its own disk, no image') : oci ? `OCI image ${shown(oci)}` : imageName(url),
       from: oci ? `from ${shown(ociRepository(oci) || 'this site\'s registry')}${from ? `, started by an image from ${shown(from)}` : ''}` : from ? `from ${shown(from)}, not this site` : '' };
   };
 
@@ -399,7 +400,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, di
     const more = from.length > 0 ? [field('Its disk', pick), allBox] : [allBox];
     let made = null;
     await ask({ title: `Clone "${name}"`, name: freeName(nameText(`${name} copy`), vms), more, ok: 'Clone', stoppable: true,
-      lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. They share the ${fileOfVm(vm) ? 'disk file' : 'image'}.`,
+      lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. ${vm.image || fileOfVm(vm) ? `They share the ${vm.image ? 'image' : 'disk file'}.` : ''}`.trim(),
         ...(sharesOf(vm).length > 0 ? [`It has the same shared folders as "${name}" (${sharesOf(vm).map((s) => shown(s.name)).join(', ')}): the folders themselves, not copies of the files.`] : []),
         ...(open ? [`"${name}" is open in another tab, so the clone starts from a snapshot of it.`] : []),
         ...(state === 'suspended' ? ['It\'s suspended: the clone boots, unless you copy the snapshots too.'] : [])],
@@ -434,7 +435,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, di
     const text = goes.length ? `, with ${goes.slice(0, -1).join(', ')}${goes.length > 1 ? ' and ' : ''}${goes.at(-1)}` : '';
     const at = [...cards.keys()].indexOf(id);
     const done = await ask({ title, danger: true, ok: 'Delete',
-      lines: [`This deletes the machine from this browser${text}. It can't be undone.`, file ? `The file ${shown(file.name)} on this device and the files in ${folders} stay.` : `Its image and the files in ${folders} stay.`], act: async () => {
+      lines: [`This deletes the machine from this browser${text}. It can't be undone.`, file ? `The file ${shown(file.name)} on this device and the files in ${folders} stay.` : `${vm.image ? 'Its image and the' : 'The'} files in ${folders} stay.`], act: async () => {
         try {
           await removeVm(id);
           await forgetFolders().catch((e) => console.warn(`shares: ${e.message}`));
