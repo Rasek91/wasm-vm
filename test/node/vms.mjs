@@ -186,14 +186,14 @@ globalThis.Worker = PackWorker;
 const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, labelSnapshot, listSnapshots, otherCds, readsMachine, removeAutomatic, removeSnapshot, resetPlace, restoreDisks, saveDisks, sha256, hex } =
   await import('../../web/snapshot.js');
 const { MAX_NAME, nameText } = await import('../../web/text.js');
-const { cameFrom, cdId, cdsOf, createVm, fileOfVm, defaultId, defaultPlace, fitsDisks, freeName, hasWrites, heldLocks, holdVm, listVms, openDefault, otherDisks, placeOf, placesOf, readVm, removeVm, showRunning,
+const { cameFrom, cdId, cdsOf, createVm, fileOfVm, defaultId, defaultPlace, displayOf, fitsDisks, freeName, hasWrites, heldLocks, holdVm, listVms, openDefault, otherDisks, placeOf, placesOf, readVm, removeVm, showRunning,
   leftOffAs, pathOfVm, savedDisks, storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
 const { known, pathFrom, pathOf, sourceOf, treeOf } = await import('../../web/snaptree.js');
 const { nextName, noteOf, titleOf } = await import('../../web/snapinfo.js');
 const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { addDisk, ejectCd, enlargeDisk, finishMove, finishMoves, insertCd, removeDisk, snapshotsWith } = await import('../../web/vmdisks.js');
 const { ownerOf } = await import('../../web/trust.js');
-const { applyRemembered, forgetSettings, problem, ramItems, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
+const { applyRemembered, forgetSettings, problem, ramItems, remember, rememberView, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
 
 // Every file, { path: its contents }.
 function files(dir = root, at = '', out = {}) {
@@ -331,6 +331,49 @@ const oldData = async (place) => {
   assert.throws(() => placeOf(vm, other), /isn't the one the VM was made from/);
   await oldData(legacy);
   assert.equal((await listVms()).length, 2);
+}
+
+// The display of an image's vm.json: an "auto" there is a new machine's; one that ran keeps what it had.
+{
+  await oldPage();
+  assert.deepEqual(['1', '800x600', '0', null].map((own) => displayOf(null, own, 'x', true)), ['1', '800x600', '0', null]);
+  assert.deepEqual([displayOf(null, 'auto', 'x', false), displayOf(null, 'auto', 'x', true)], ['auto', '1']);
+  const vm = await openDefault(of);
+  assert.equal(displayOf(vm, 'auto', vm.image.id, false), 'auto');
+  // It ran, with this same image: that had auto then too. (On a phone as well.)
+  const ran = await updateVm(vm.id, (r) => ({ ...r, lastRun: 5 }));
+  assert.equal(displayOf(ran, 'auto', vm.image.id, true), 'auto');
+  // The image changed since: before auto was the desktop image's it had 1. Told by the record of ?vm=, and
+  // kept by the default VM's, whose image is brought up to date.
+  const id2 = hex(await sha256('image {"disk":1,"display":"auto"}'));
+  assert.equal(displayOf(ran, 'auto', id2, false), '1');
+  const next = await openDefault({ ...of, image: { url: 'desktop/', id: id2 } });
+  assert.deepEqual([next.image.id, next.display, displayOf(next, 'auto', id2, false)], [id2, '1', '1']);
+  // What it had when it last ran counts; an image's own size is as the image has it now.
+  assert.equal(displayOf({ ...next, display: 'auto' }, 'auto', 'another', false), 'auto');
+  assert.equal(displayOf({ ...next, display: 'auto' }, '800x600', 'another', false), '800x600');
+}
+
+// The View menu's choice goes to the machine's settings, beside the others; not if its display is from
+// its URL alone.
+{
+  await oldPage();
+  const vm = await openDefault({ ...of, image: { ...of.image, url: 'desktop/' } });
+  await rememberView(vm, { display: '1', view: '100' }, false);
+  assert.equal(settingsOfVm(vm).display, undefined);
+  await rememberView(vm, { display: '1', view: '100' }, true);
+  assert.deepEqual(settingsOfVm(vm), { ram: '1024', display: '1', view: '100' });
+  await rememberView(vm, { display: 'auto', view: '' }, false);
+  assert.deepEqual(settingsOfVm(vm), { ram: '1024', display: 'auto', view: '' });
+  assert.equal(JSON.parse(local.get('wasm-vm-settings')).wisp.url, 'ws://h/');
+  const own = await createVm({ ...of, name: 'Own', settings: { ram: '512', display: '1' } });
+  await rememberView(own, { display: '1432x816', view: '' }, false);
+  assert.deepEqual((await readVm(own.id)).settings, { ram: '512', display: '1432x816', view: '' });
+  // In the URL and back; not beside auto.
+  const url = (s) => new URL(settingsUrl({ ...settingsOf(new URL('https://x.test/console.html')), ...s }, new URL('https://x.test/console.html')));
+  assert.equal(url({ display: '800x600', view: '100' }).hash, '#display=800x600&view=100');
+  assert.equal(settingsOf(url({ display: '800x600', view: '100' })).view, '100');
+  assert.equal(url({ display: 'auto', view: '100' }).hash, '#display=auto');
 }
 
 // Interrupted at every step of it, or out of room: the old data is there, for this page (which runs

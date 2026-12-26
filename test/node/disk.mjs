@@ -1639,12 +1639,14 @@ Object.assign(tests, {
     assert.deepEqual(MAX_RAM, { 32: 3072, 64: 15360 });
     assert.deepEqual(['', 256, '3072', 3073, '15360'].map(engineFor), ['32', '32', '32', '64', '64']);
     // Every device, 8 vCPUs: at most 65536 pages (4 GiB) in engine32, 262144 (16 GiB) in engine64.
-    const most = (ram) => layout(ram * 16, false, 8, true, true, true, true, true);
+    const most = (ram) => layout(ram * 16, false, 8, true, true, true, true, true, true);
     assert.ok(most(MAX_RAM[32]).pages <= 65536, String(most(MAX_RAM[32]).pages));
     assert.ok(most(MAX_RAM[64]).pages <= 262144, String(most(MAX_RAM[64]).pages));
     assert.ok(layout(7168 * 16, true, 1, true, true, true).pages <= 262144);
     // Past 3 GiB the engine's part grows by the code map: a byte per 4 KiB of RAM, twice in check mode
     // and with the 3D display's window.
+    // The display's large pool, for modes above 2560x1600: 128 MiB, only where it's asked for.
+    assert.equal(layout(256 * 16, false, 1, false, false, true, false, false, true).pages - layout(256 * 16, false, 1, false, false, true).pages, 2048);
     const engine = (ram, ...rest) => layout(ram * 16, ...rest).enginePages;
     assert.equal(engine(3072, false), engine(256, false));
     assert.equal(engine(12288, false) - engine(3072, false), (9 * 2 ** 30) / 4096 / 65536);

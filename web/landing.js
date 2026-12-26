@@ -50,7 +50,7 @@ import { nextName, titleOf } from './snapinfo.js';
 import { askBack, factsOf } from './snaplist.js';
 import { known, sourceOf } from './snaptree.js';
 import { nameText } from './text.js';
-import { cameFrom, createVm, defaultId, defaultPlace, fileOfVm, freeName, hasWrites, heldLocks, imageDisksOf, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeLostFiles,
+import { cameFrom, createVm, defaultId, defaultPlace, displayOf, fileOfVm, freeName, hasWrites, heldLocks, imageDisksOf, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeLostFiles,
   sameImageDisks, savedDisks, snapshotsOf, storesOfVm, suspendedAs, vmDisks, vmLock, vmSnapshots, vmState } from './vms.js';
 import { removeHalfCopies } from './clone.js';
 import { diskList, gib, sizesAbove } from './disklist.js';
@@ -98,6 +98,7 @@ let stale = new Set();
 // image picked in the form. `byUrl`: ?image= opens the VM (it's its image's default one, and the
 // image is the one it was made from).
 let openVm = null;
+let openView = ''; // (its console's View menu's: kept)
 let byUrl = false;
 // Whether the visitor typed the new VM's name.
 let named = false;
@@ -189,8 +190,8 @@ const imageName = (image) => IMAGES.find((i) => i.value === image)?.label ?? ima
 // The form's choices that depend on the image: its RAM default, its own display.
 async function imageChoices(image, s) {
   const info = await imageInfo(image);
-  const own = info?.display ?? null;
-  const items = [[own ? '0' : '', 'Off: the console only'], ['1', 'On, 1024x768'], ['auto', 'On, the size of the page']];
+  const own = displayOf(openVm, info?.display ?? null, info?.hex);
+  const items = [[own ? '0' : '', 'Off: the console only'], ['auto', 'On, the size of the page'], ['1', 'On, 1024x768']];
   if (own && !['1', 'auto'].includes(own)) items.push([own, `On, ${own}`]);
   let display = s.display;
   if (display === '' && own) display = own;
@@ -269,7 +270,7 @@ function read() {
   const boot = $('boot').value;
   const s = {
     vm: openVm && !byUrl ? openVm.id : '', image, ram: $('ram').value, smp: $('smp').value, mem: $('mem').value === '64' ? '64' : '', jit: $('jit').checked ? '' : '0',
-    display: $('display').value, scale: $('scale').value, gpu: $('gpu').value || '2d', kbd: $('kbd').value, desktop: $('desktop').value,
+    display: $('display').value, scale: $('scale').value, view: openView, gpu: $('gpu').value || '2d', kbd: $('kbd').value, desktop: $('desktop').value,
     net: $('net').value || 'none', wisp: $('wisp').value.trim(), token: $('token').value.trim(), proxy: $('proxy').value.trim(),
     hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(), publish: $('publish').value,
     share: $('share').value, shareDir: $('share-dir').value.trim(), shareRo: $('share').value === 'none' ? '' : $('share-ro').value,
@@ -330,6 +331,7 @@ async function show(s, { create = false, name = null, disk = '', blank = [], cds
   setRadio('mem', s.mem === '64' ? '64' : '');
   $('jit').checked = s.jit !== '0';
   $('scale').value = ['1', '2', '3', '4'].includes(s.scale) ? s.scale : '';
+  openView = s.view;
   setRadio('gpu', ['2d', 'virgl', 'venus', 'virgl,venus'].includes(s.gpu) ? s.gpu : s.gpu === 'venus,virgl' ? 'virgl,venus' : '2d');
   if (s.kbd && !LAYOUT_NAMES[s.kbd]) $('kbd').append(new Option(s.kbd, s.kbd));
   $('kbd').value = s.kbd;

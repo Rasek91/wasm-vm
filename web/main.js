@@ -147,10 +147,11 @@
 //                    &proxy=<url prefix> (and &proxyhosts=, as for #net=fetch): the registry's
 //                    URLs through a CORS proxy (`wasm-vm cors-proxy --registry`) for registries that
 //                    send no CORS headers (Docker Hub, ghcr.io, ...); the reference names the real one.
-//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&desktop=1|xfce|0]
+//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&view=fit|100][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&desktop=1|xfce|0]
 //                    a display: virtio-gpu shown on a canvas above the terminal (1024x768, that mode,
 //                    or the size of the page's display area in the screen's pixels, `scale` of them
-//                    a guest pixel, by default the devicePixelRatio rounded; drawn by a worker of its own with WebGL
+//                    a guest pixel, by default the devicePixelRatio rounded; one of the first two shown as
+//                    large as there's room, or &view=100 as it is; "View" changes that; drawn by a worker of its own with WebGL
 //                    2, or with a 2D context there, or on the main thread), and a virtio-input
 //                    keyboard, tablet and mouse fed from the canvas's keyboard, pointer and touch events (the
 //                    "Lock mouse" button locks the pointer: relative moves; touch screens: a drag holds
@@ -165,7 +166,7 @@
 //                    the guest, run with WebGPU by venus.js); needs WebGPU and the display's worker,
 //                    not in check mode, no snapshots. &gpu=virgl,venus: both.
 //                    An image may have a display by default (vm.json's "display", `wasm-vm image
-//                    --display`: the desktop demo's is 1, so ?image=desktop/ alone shows it; not in
+//                    --display`: the desktop demo's is auto, so ?image=desktop/ alone shows it, vms.js displayOf; not in
 //                    check mode nor for #oci=); #display=0 turns it off.
 //                    &desktop=1|xfce|0: which desktop an image with desktops starts at boot (default
 //                    1, or weston: the desktop demo comes up in Weston with a weston-terminal, by
@@ -311,7 +312,7 @@ import { MoreShares } from './moreshares.js';
 import { sharesOf } from './shares.js';
 import { imageDisks } from './disk.js';
 import { guestDirectory, ownShare } from './opfs.js';
-import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
+import { Display, autoScale, displayOptions, gpuKinds, largePool, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
 import { SNAPSHOTS, copyBudget, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeAutomatic, removeSnapshot, resetPlace,
   labelSnapshot, saveDisks, sha256 } from './snapshot.js';
@@ -324,13 +325,13 @@ import { MAX_RAM, chunkCacheBytes, defaultRam, deviceGb, engineFor, hasMemory64 
 import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
 import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
-import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
+import { applyRemembered, defaultCpus, imageKey, rememberView, settingsPanel, shortImage, tidyUrl, usedBefore } from './settings.js';
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, trusted, wasAnswered } from './trust.js';
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { copyOrSave, screenPng, terminalText } from './screenshot.js';
-import { cameFrom, cdsOf, createVm, defaultPlace, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
+import { cameFrom, cdsOf, createVm, defaultPlace, displayOf, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
   updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { finishMove } from './vmdisks.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
@@ -826,66 +827,93 @@ keyRow.addEventListener('click', (e) => {
   if (b) extraKey(b.dataset.key);
 });
 
+// A menu for the guest's screen: `menu` under `button`, in the button's strip; `chosen(item)` for a click
+// on an item. The screen has the keyboard all the while (a click takes it nowhere), unless the menu was
+// opened with the keyboard: then the arrows move in it, and Esc or a choice goes back.
+function screenMenu(button, menu, chosen, opened = () => {}) {
+  const open = (on) => {
+    menu.hidden = !on;
+    button.setAttribute('aria-expanded', String(on));
+    if (!on) return;
+    opened();
+    const strip = menu.offsetParent;
+    const left = button.getBoundingClientRect().right - strip.getBoundingClientRect().left - menu.offsetWidth;
+    menu.style.left = `${Math.max(6, Math.min(left, strip.clientWidth - menu.offsetWidth - 6))}px`;
+  };
+  const close = () => {
+    open(false);
+    keyDisplay?.focus();
+  };
+  const list = () => [...menu.querySelectorAll('button')].filter((b) => b.offsetParent !== null);
+  button.addEventListener('click', (e) => {
+    openPower(false);
+    openMenu(false);
+    if (!menu.hidden) return close();
+    open(true);
+    // (detail 0: Enter or Space on the button, no click.)
+    if (e.detail === 0) (list().find((b) => b.getAttribute('role') === 'menuitemradio' && b.ariaChecked === 'true') ?? list()[0])?.focus();
+    else keyDisplay?.focus();
+  });
+  for (const b of [button, menu]) for (const type of ['pointerdown', 'mousedown']) b.addEventListener(type, (e) => e.preventDefault());
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b) chosen(b);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (menu.hidden) return;
+    const items = list();
+    const at = items.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: -1 }[e.key];
+    if (e.key === 'Escape' || (at >= 0 && e.key === 'Tab')) close();
+    else if (at >= 0 && to !== undefined) items.at(to % items.length).focus();
+    else {
+      // (A key for the screen: out of its way.)
+      if (at < 0 && !['Control', 'Alt', 'Shift', 'Meta'].includes(e.key) && e.target !== button) open(false);
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  // (dismissable, but before the clicked button's own handler, which may keep the click from the page.)
+  document.addEventListener('click', (e) => {
+    if (!menu.hidden && e.isTrusted && !menu.contains(e.target) && !button.contains(e.target)) open(false);
+  }, true);
+  return { open, close };
+}
+
 // The "Keys" menu, for a machine with a display: combinations the browser or this device keeps for
 // itself (Ctrl+Alt+Del, Alt+Tab, Ctrl+W), and modifiers for the next key, pressed on the screen or
-// chosen in the menu. The screen has the keyboard all the while (a click takes it nowhere), unless
-// the menu was opened with the keyboard: then the arrows move in it, and Esc or a choice goes back.
-const openKeys = (open) => {
-  keysMenu.hidden = !open;
-  keysButton.setAttribute('aria-expanded', String(open));
-  if (!open) return;
-  const left = keysButton.getBoundingClientRect().right - bar.getBoundingClientRect().left - keysMenu.offsetWidth;
-  keysMenu.style.left = `${Math.max(6, Math.min(left, bar.clientWidth - keysMenu.offsetWidth - 6))}px`;
-};
-const closeKeys = () => {
-  openKeys(false);
-  keyDisplay?.focus();
-};
-const keysItems = () => [...keysMenu.querySelectorAll('button')].filter((b) => b.offsetParent !== null);
-keysButton.onclick = (e) => {
-  openPower(false);
-  openMenu(false);
-  if (!keysMenu.hidden) return closeKeys();
-  openKeys(true);
-  // (detail 0: Enter or Space on the button, no click.)
-  if (e.detail === 0) keysItems()[0]?.focus();
-  else keyDisplay?.focus();
-};
-for (const b of [keysButton, keysMenu]) for (const type of ['pointerdown', 'mousedown']) b.addEventListener(type, (e) => e.preventDefault());
-keysMenu.addEventListener('click', (e) => {
-  const b = e.target.closest('button');
-  if (!b) return;
+// chosen in the menu.
+const keys = screenMenu(keysButton, keysMenu, (b) => {
   if (b.dataset.mod) {
     armModifier(b.dataset.mod);
     return;
   }
   keyDisplay?.typeCombo(b.dataset.keys, takeModifiers());
-  closeKeys();
+  keys.close();
 });
-document.addEventListener('keydown', (e) => {
-  if (keysMenu.hidden) return;
-  const items = keysItems();
-  const at = items.indexOf(document.activeElement);
-  const to = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: -1 }[e.key];
-  if (e.key === 'Escape' || (at >= 0 && e.key === 'Tab')) closeKeys();
-  else if (at >= 0 && to !== undefined) items.at(to % items.length).focus();
-  else {
-    // (A key for the screen: out of its way.)
-    if (at < 0 && !['Control', 'Alt', 'Shift', 'Meta'].includes(e.key) && e.target !== keysButton) openKeys(false);
-    return;
-  }
-  e.preventDefault();
-  e.stopPropagation();
-}, true);
-// (dismissable, but before the clicked button's own handler, which may keep the click from the page.)
-document.addEventListener('click', (e) => {
-  if (!keysMenu.hidden && e.isTrusted && !keysMenu.contains(e.target) && !keysButton.contains(e.target)) openKeys(false);
-}, true);
 // (The guest takes no keys while it's paused or off.)
 addEventListener('vm-power', ({ detail: { state } }) => {
   keysButton.disabled = !['on', 'stopping', 'rebooting'].includes(state);
-  if (keysButton.disabled) openKeys(false);
+  if (keysButton.disabled) keys.open(false);
 });
+
+// The "View" menu, for a machine with a display: how the page shows the guest's screen (display.js
+// setView). `viewChosen(view)`: puts the choice into the URL and the machine's settings.
+const viewButton = document.getElementById('view-button');
+const viewMenu = document.getElementById('view-menu');
+let viewChosen = () => {};
+const showView = () => {
+  const { view, width, height, scale, enabled } = keyDisplay.stats();
+  for (const b of viewMenu.querySelectorAll('button')) b.ariaChecked = String(b.dataset.view === view);
+  const full = autoScale(keyDisplay.options.scale, devicePixelRatio) / devicePixelRatio;
+  document.getElementById('view-now').textContent = enabled ? `Now ${width}x${height} at ${Math.round((100 * scale) / full)} %` : 'The guest\'s screen is off';
+};
+const views = screenMenu(viewButton, viewMenu, (b) => {
+  keyDisplay?.setView(b.dataset.view);
+  viewChosen(b.dataset.view);
+  views.close();
+}, showView);
 
 // "Screenshot": the guest's screen, while it's shown and on, else the text of the terminal shown.
 // window.vmScreenshot is the last one, for the tests: { blob, copied }.
@@ -1709,10 +1737,15 @@ async function main() {
 
   // (An image's own display, vm.json's "display": not for an OCI image's disk, nor in check mode,
   // whose runs stay as they were.)
-  const screen = displayOptions(location.hash, oci || check ? null : spec?.display ?? null);
+  const ownDisplay = oci || check ? null : displayOf(vm, spec?.display ?? null, imageHex);
+  const screen = displayOptions(location.hash, ownDisplay);
+  running.display = ownDisplay;
   const displayArea = document.getElementById('display');
   // (Its tab, above the terminal: before an auto display measures its area.)
   if (screen) terms.setScreen(true);
+  // The large pool, for modes above 2560x1600: where this screen may need it, or the snapshot had it. (In
+  // check mode only for the URL's own mode, so a replay has the same.)
+  if (screen) screen.large = !!snapshot?.devices?.display?.large || largePool(screen, check ? null : window.screen, devicePixelRatio);
   if (screen?.auto) Object.assign(screen, Display.fitMode(displayArea, screen));
   const gpuWarnings = [];
   const kinds = gpuKinds(screen?.gpu ?? '2d');
@@ -1869,7 +1902,7 @@ async function main() {
     return inbound.connect(port, options);
   };
   const { pages, enginePages, windowPages } = layout(ramPages, check, nCpus, network !== null, share !== null, screen !== null,
-    kinds.gl, kinds.venus);
+    kinds.gl, kinds.venus, !!screen?.large);
   if (pages > MAX_PAGES[mem]) throw new Error(`${ramMiB} MiB of RAM don't fit into the engine${mem} memory${check ? ' in check mode' : ''}`);
   // The memory's maximum is what the machine needs (the engine never grows it): Safari reserves
   // the whole maximum up front, and fails on a phone for the build's 4 or 16 GiB. A new one for
@@ -1901,7 +1934,7 @@ async function main() {
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
       taken: network.mode !== 'fetch', mac: (!check && vm?.mac) || null }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag, readOnly: share.readOnly },
-    screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
+    screen: screen && { width: screen.width, height: screen.height, large: screen.large, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
@@ -2048,7 +2081,7 @@ async function main() {
       // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...marks, ...about,
-        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, shares: more.about(), display: screen && { width: screen.width, height: screen.height } } };
+        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, shares: more.about(), display: screen && { width: screen.width, height: screen.height, ...(screen.large ? { large: true } : {}) } } };
       try {
         const done = await Promise.race([stopped, new Promise((resolve, reject) => {
           snapshots.done = { resolve, reject, saved: release };
@@ -2282,7 +2315,7 @@ async function main() {
         sessionStorage.removeItem(AUTO_SNAPSHOT_KEY);
       } catch {}
     }
-    const noted = vm && !vm.unsaved && !check && !window.vmNotSaved ? updateVm(vm.id, (v) => ({ ...v, lastRun: Math.max(v.lastRun ?? 0, at) })) : Promise.resolve();
+    const noted = vm && !vm.unsaved && !check && !window.vmNotSaved ? updateVm(vm.id, (v) => ({ ...v, lastRun: Math.max(v.lastRun ?? 0, at), ...(ownDisplay ? { display: ownDisplay } : {}) })) : Promise.resolve();
     noted.catch((e) => console.warn(`vms: ${e.message}`)).then(() => {
       for (const id of gone) dropSnapshot(id).catch((e) => console.warn(`deleting the snapshot ${id}: ${e.message}`));
     });
@@ -2578,7 +2611,7 @@ async function main() {
               window: (enginePages + ramPages) * 65536, windowBytes: windowPages * 65536 } });
           window.vmDisplay = keyDisplay = display;
           display.clipboard = guestClipboard;
-          keysButton.hidden = false;
+          keysButton.hidden = viewButton.hidden = false;
           document.getElementById('screen').focus();
         }
         // Replaying, the network's messages come from the log.
@@ -2979,6 +3012,7 @@ async function main() {
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
+    if (screen) Object.assign(options.screen, { width: screen.width, height: screen.height });
     snapshot = restored = savedOff = null;
     clockMs = 0;
     if (!check) options.clockJump = newClockJump(0);
@@ -2999,6 +3033,19 @@ async function main() {
     toast('ok', 'Resume where you left off', `This machine's tab closed while it was hidden, ${new Date(leftOff.created).toLocaleString()}. ` +
       'Resume goes on from there; what this start writes to the disk is dropped then.', [['Resume', () => leaveFor(resumeHere(leftOff.id))]], 60_000);
   }
+  // The View menu's choice: in the URL (auto, or the mode there is now), and in the machine's settings if it
+  // has its display from those or from the image, not from this URL alone.
+  viewChosen = (view) => {
+    const was = location.href;
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const mode = screen.width === 1024 && screen.height === 768 ? '1' : `${screen.width}x${screen.height}`;
+    hash.set('display', view === 'auto' ? 'auto' : mode);
+    if (view === '100') hash.set('view', view);
+    else hash.delete('view');
+    history.replaceState(history.state, '', `${location.pathname}${location.search}#${tidyUrl(hash)}`);
+    if (wasAnswered(was, { type: 'reload' })) keepAnswer(location.href);
+    if (vm && !vm.unsaved && !check) rememberView(vm, { display: hash.get('display'), view: hash.get('view') ?? '' }, !!ownDisplay).catch((e) => console.warn(`settings: the view isn't remembered: ${e.message}`));
+  };
   // What runs, for the status line's chips and the tests.
   window.vmConfig = { mem, jit, check, smp: nCpus, ram: ramMiB, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, network: network?.mode ?? null,
     display: screen ? `${screen.width}x${screen.height}` : null, gpu: screen?.gpu ?? null };

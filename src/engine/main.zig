@@ -532,17 +532,17 @@ pub const Vm = struct {
     /// machines in check mode, the reference without a pool), with `host` (set up by the caller)
     /// as its pool and the page's view of it. False if it has one already.
     pub fn attachGpu(vm: *Vm, host: *GpuHost, width: u32, height: u32) bool {
-        const units = gpu.max_units;
-        if (!vm.machine.attachGpu(width, height, units, .{ .pool = &host.pool, .display = &host.display })) return false;
+        const units: u32 = @intCast(host.pool.len / gpu.unit);
+        if (!vm.machine.attachGpu(width, height, units, .{ .pool = host.pool, .display = &host.display })) return false;
         if (vm.check) |c| std.debug.assert(c.machine.attachGpu(width, height, units, null));
         vm.gpu = host;
         return true;
     }
 
     /// The page changes the display mode (on both machines in check mode). False if it's out of
-    /// range or there is no display.
+    /// range (or larger than its pool is for) or there is no display.
     pub fn gpuResize(vm: *Vm, width: u32, height: u32) bool {
-        if (!vm.machine.has_gpu or !gpu.Gpu.validMode(width, height)) return false;
+        if (!vm.machine.has_gpu or !gpu.Gpu.fits(width, height, vm.machine.gpu.units)) return false;
         _ = locked(&vm.machine, gpu.Gpu.resize, .{ &vm.machine.gpu, width, height });
         if (vm.check) |c| _ = locked(&c.machine, gpu.Gpu.resize, .{ &c.machine.gpu, width, height });
         return true;
@@ -799,15 +799,17 @@ comptime {
 /// (`vm_gpu_attach`), as it's large.
 pub const GpuHost = struct {
     display: gpu.Display,
-    pool: [gpu.pool_bytes]u8 align(16),
+    /// `gpu.base_units` or `gpu.max_units` units.
+    pool: []align(16) u8,
 };
 
 /// What `vm_gpu_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
-/// page has a display).
-pub const gpu_heap_bytes = gpu.pool_bytes + (64 << 10);
+/// page has a display), and how much more with the large pool.
+pub const gpu_heap_bytes = gpu.base_units * gpu.unit + (64 << 10);
+pub const gpu_large_bytes = (gpu.max_units - gpu.base_units) * gpu.unit;
 
 comptime {
-    std.debug.assert(@sizeOf(GpuHost) + 64 <= gpu_heap_bytes);
+    std.debug.assert(@sizeOf(GpuHost) + 128 + gpu.base_units * gpu.unit <= gpu_heap_bytes);
 }
 
 /// What `vm_net_attach` takes from the engine heap (web/vm.js `layout` reserves this much when the
@@ -1355,14 +1357,17 @@ fn toU64(x: f64) u64 {
 }
 
 /// Gives the machine its display: virtio-gpu in the next virtio-mmio slot (before `vm_boot`), with
-/// the display mode `width` x `height` and its pool on the engine heap (`gpu_heap_bytes`). Returns a
-/// `Status`. The page reads the display at `vm_gpu_display`.
-export fn vm_gpu_attach(width: u32, height: u32) u32 {
+/// the display mode `width` x `height` and its pool on the engine heap (`gpu_heap_bytes`; with
+/// `large`, for modes above 2560x1600, `gpu_large_bytes` more). Returns a `Status`. The page reads the
+/// display at `vm_gpu_display`.
+export fn vm_gpu_attach(width: u32, height: u32, large: u32) u32 {
     if (instance.gpu != null) return @intFromEnum(Status.no_slot);
-    if (!gpu.Gpu.validMode(width, height)) return @intFromEnum(Status.bad_device);
+    const units: u32 = if (large != 0) gpu.max_units else gpu.base_units;
+    if (!gpu.Gpu.fits(width, height, units)) return @intFromEnum(Status.bad_device);
     const bytes = alloc(@sizeOf(GpuHost), 64) orelse return @intFromEnum(Status.bad_ram);
     const h: *GpuHost = @ptrCast(@alignCast(bytes.ptr));
-    h.display = .{ .pool = address(&h.pool) };
+    h.pool = @alignCast(alloc(units * gpu.unit, 64) orelse return @intFromEnum(Status.bad_ram));
+    h.display = .{ .pool = address(h.pool.ptr) };
     if (!instance.attachGpu(h, width, height)) return @intFromEnum(Status.no_slot);
     return @intFromEnum(Status.ok);
 }
@@ -2078,7 +2083,8 @@ test "Vm with a display and input devices: slots in order, commands from the que
     const t = tv.vm;
     const h = try gpa.create(GpuHost);
     defer gpa.destroy(h);
-    h.display = .{};
+    h.* = .{ .display = .{}, .pool = try gpa.alignedAlloc(u8, .@"16", gpu.base_units * gpu.unit) };
+    defer gpa.free(h.pool);
     try std.testing.expect(t.attachGpu(h, 800, 600));
     try std.testing.expect(!t.attachGpu(h, 800, 600));
     try std.testing.expectEqual(0, t.attachInput(.keyboard));
@@ -2141,6 +2147,8 @@ test "Vm with a display and input devices: slots in order, commands from the que
     // The page resizes the display.
     try std.testing.expect(t.gpuResize(1280, 720));
     try std.testing.expect(!t.gpuResize(1, 720));
+    // (Above 2560x1600 only with the large pool.)
+    try std.testing.expect(!t.gpuResize(3840, 2160));
     try std.testing.expectEqual(gpu.event_display, g.events);
 
     // Events for the tablet: dropped until its driver is ready, then into its buffer.
@@ -2479,7 +2487,8 @@ const BusyVm = struct {
         share.current = null;
         const g = try gpa.create(GpuHost);
         errdefer gpa.destroy(g);
-        g.display = .{ .pool = 0x1000 };
+        g.* = .{ .display = .{ .pool = 0x1000 }, .pool = try gpa.alignedAlloc(u8, .@"16", gpu.base_units * gpu.unit) };
+        errdefer gpa.free(g.pool);
         const vm = tv.vm;
         try std.testing.expectEqual(0, vm.attachDisk(2048, false));
         try std.testing.expect(vm.machine.attachNet(.{ 2, 0, 0, 0, 0, 1 }));
@@ -2491,6 +2500,7 @@ const BusyVm = struct {
     }
 
     fn destroy(b: BusyVm, gpa: std.mem.Allocator) void {
+        gpa.free(b.gpu.pool);
         gpa.destroy(b.gpu);
         gpa.destroy(b.share);
         b.tv.destroy(gpa);
@@ -2741,7 +2751,7 @@ const BusyVm = struct {
         try std.testing.expect(gpu.Gpu.validMode(d.mode_width, d.mode_height));
         if (d.enabled == 0) return;
         try std.testing.expect(d.width > 0 and d.height > 0 and @as(u64, d.width) * 4 <= d.stride);
-        try std.testing.expect(d.pixels + @as(u64, d.stride) * (d.height - 1) + d.width * 4 <= gpu.pool_bytes);
+        try std.testing.expect(d.pixels + @as(u64, d.stride) * (d.height - 1) + d.width * 4 <= b.gpu.pool.len);
         try std.testing.expect(d.dirty_x1 <= d.width and d.dirty_y1 <= d.height);
     }
 };
@@ -2786,8 +2796,8 @@ test "more than 4 GiB of RAM: every device's queues, buffers and data past 4 GiB
     // The display: the backing's pixels in the resource, no command refused.
     try std.testing.expectEqual(0, m.gpu.stats.errors);
     try std.testing.expectEqual(10, b.queue(.gpu, 0).used());
-    try std.testing.expect(std.mem.findScalar(u8, &b.gpu.pool, 0x33) != null);
-    try std.testing.expect(std.mem.findScalar(u8, &b.gpu.pool, 0x44) == null);
+    try std.testing.expect(std.mem.findScalar(u8, b.gpu.pool, 0x33) != null);
+    try std.testing.expect(std.mem.findScalar(u8, b.gpu.pool, 0x44) == null);
     // The keyboard, the pointers, and the console's ports: what came in and what went out.
     for ([_]BusyVm.Slot{ .keyboard, .tablet, .mouse }) |k| try std.testing.expect(b.queue(k, 0).used() > 0);
     try std.testing.expectEqualStrings("typed", b.buffer(.console, 0, 3)[0..5]);

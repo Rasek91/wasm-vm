@@ -38,7 +38,7 @@ body[data-power="starting"] #power-button, body[data-power="paused"] #power-butt
 #keys-button[aria-expanded="true"], #keys-button.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); background: var(--accent-soft); }
 /* The Keys menu, under its button (main.js puts it there): keys for the screen, so not without one in sight */
 #keys-menu { top: calc(100% + 2px); left: 6px; width: min(330px, calc(100vw - 12px)); max-height: calc(var(--vvh, 100dvh) - var(--bar-h, 48px) - 16px); overflow: auto; }
-body:has(#display.closed) :is(#keys-button, #keys-menu) { display: none; }
+body:has(#display.closed) :is(#keys-button, #keys-menu, #view-button, #view-menu) { display: none; }
 #keys-menu .combos { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
 #keys-menu .keycaps { display: flex; gap: 4px; padding: 0 4px 4px; }
 #keys-menu .keycaps .btn { flex: 1; justify-content: center; min-width: 0; padding: 0 2px; background: var(--surface-2); border-color: var(--border); }
@@ -91,7 +91,11 @@ body:has(#display.closed) :is(#keys-button, #keys-menu) { display: none; }
 .tab > .x:hover { color: var(--text); background: var(--surface-3); }
 #tabs .add { width: 30px; min-height: 28px; color: var(--muted); }
 #tab-menu { top: 34px; left: 8px; }
-#split[aria-pressed="true"] { color: var(--accent); }
+#split[aria-pressed="true"], #view-button[aria-expanded="true"] { color: var(--accent); }
+/* The View menu, under its button (main.js puts it there) */
+#view-menu { top: 34px; min-width: 170px; }
+#view-menu .btn::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; }
+#view-menu .btn[aria-checked="true"]::before { background: var(--accent); }
 
 /* The views */
 #work { flex: 1; min-height: 0; display: flex; }
@@ -99,12 +103,16 @@ body:has(#display.closed) :is(#keys-button, #keys-menu) { display: none; }
 /* (The page's own box model in the terminals and the screen, which xterm.js's fit and display.js measure.) */
 .term, .term *, .term *::before, .term *::after, #display, #display canvas { box-sizing: content-box; }
 .term { flex: 1; min-height: 0; min-width: 0; padding: 4px; overflow: hidden; background: var(--term-bg); }
-#display { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #000; }
+#display { flex: 1; min-height: 0; position: relative; display: flex; align-items: flex-start; overflow: hidden; background: #000; }
 #display.closed { display: none; }
 #panes.split > #display { border-bottom: 1px solid var(--border); }
 #panes.split > .term { flex: none; height: 30%; }
-#screen { outline: none; }
-#cursor { position: absolute; pointer-events: none; }
+/* 100 % of a screen larger than the area (display.js fit). (Centred by its margins: what is larger starts at
+   the top left then, where the scrolling does.) */
+#display.scrolls { overflow: auto; }
+#screen { flex: none; margin: auto; outline: none; }
+#cursor-layer { position: absolute; overflow: hidden; pointer-events: none; }
+#cursor { position: absolute; }
 /* Paused: over the views, which can still be read and scrolled */
 #paused { display: none; position: absolute; z-index: 5; inset: 12px auto auto 50%; transform: translateX(-50%); align-items: center; gap: 12px; padding: 8px 8px 8px 16px;
   font-weight: 600; color: var(--warn); background: var(--surface); border: 1px solid var(--warn); border-radius: var(--radius); box-shadow: var(--shadow); }

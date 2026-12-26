@@ -4,15 +4,20 @@
 // canvas) and a mouse (relative, while the pointer is locked to the canvas).
 //
 // The page gets it from its URL's fragment:
-//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>][&desktop=1|xfce|0]
+//   #display=1|<width>x<height>|auto|0[&scale=<1-4>][&view=fit|100][&render=webgl|offscreen|main][&gpu=virgl|venus|virgl,venus][&kbd=<layout>][&desktop=1|xfce|0]
 // or, without #display=, from the image (its vm.json's "display", `wasm-vm image --display`: the
-// desktop demo's is 1); #display=0 is none even then.
-// - 1: 1024x768; <width>x<height>: that mode (64x64 to 2560x1600); auto: the size of the page's
+// desktop demo's is auto; vms.js displayOf says what a machine takes of it); #display=0 is none even
+// then.
+// - 1: 1024x768; <width>x<height>: that mode (64x64 to 3840x2160); auto: the size of the page's
 //   display area, and again whenever the window is resized (the guest's driver picks it up). auto
 //   counts in the screen's own pixels: a guest pixel is `scale` of them (default: the page's
 //   devicePixelRatio rounded, so about a CSS pixel, as big as before but sharp; scale=1: every
 //   pixel of a phone's screen, more room and smaller text), and the canvas is shown at exactly
-//   that, without smoothing.
+//   that, without smoothing. It goes above 2560x1600 only on a machine set up for that (largePool).
+// - view: how a mode that isn't auto is shown (fitScale). fit (the default): as large as the area has
+//   room for, larger than it is too; 100: a guest pixel as large as auto has it, and what
+//   doesn't fit scrolls. The page's View menu changes it while the machine runs (setView), and turns
+//   auto on and off.
 // - render: who puts the frames on the canvas (Screen). webgl (the default): a worker of its own
 //   (display-worker.js, the canvas handed to it as an OffscreenCanvas) uploads the damaged
 //   rectangle straight from the shared memory into a WebGL 2 texture (texSubImage2D) and draws it;
@@ -71,8 +76,11 @@ import { layoutChars, validKbd } from './keymap.js';
 const DEFAULT_WIDTH = 1024;
 const DEFAULT_HEIGHT = 768;
 const MIN_MODE = 64;
-const MAX_WIDTH = 2560;
-const MAX_HEIGHT = 1600;
+const MAX_WIDTH = 3840;
+const MAX_HEIGHT = 2160;
+// The largest mode without the large pool (gpu.zig mode_width, mode_height).
+const POOL_WIDTH = 2560;
+const POOL_HEIGHT = 1600;
 const CURSOR = 64;
 const ABS_MAX = 32767;
 const RESIZE_MS = 300;
@@ -82,6 +90,11 @@ const DESKTOPS = ['1', 'xfce', '0'];
 const RECONNECT_MS = 10_000;
 const CAPTURE_WAIT_MS = 250; // gpu=virgl: how long a capture waits for the guest's next frame
 const MAX_SCALE = 4; // #display=auto&scale=: screen pixels a guest pixel at most
+const VIEWS = ['fit', '100'];
+// view=fit: a whole number of screen pixels a guest pixel (sharp) if that fills this much of the room.
+const WHOLE_STEP = 0.9;
+// view=100, scrolling: the view follows the pointer this close (CSS px) to the area's edges.
+const PAN_EDGE = 32;
 // Touch: how far (CSS px) a finger may move and still tap or long-press, how long a long press is,
 // how far two fingers move for a wheel step, and how quickly two fingers lift to click right.
 const TAP_SLOP = 10;
@@ -231,15 +244,17 @@ export function displayOptions(hash, imageDefault = null) {
   if (scale !== null && !(Number.isInteger(scale) && scale >= 1 && scale <= MAX_SCALE)) {
     throw new Error(`scale= must be 1 to ${MAX_SCALE} (screen pixels a guest pixel), not ${scaleText}`);
   }
-  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, scale, render, gpu, kbd, desktop };
-  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, scale, render, gpu, kbd, desktop };
+  const view = params.get('view') ?? 'fit';
+  if (!VIEWS.includes(view)) throw new Error(`view= must be ${VIEWS.join(' or ')}, not ${view}`);
+  if (display === '1' || display === '') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: false, view, scale, render, gpu, kbd, desktop };
+  if (display === 'auto') return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, auto: true, view: 'auto', scale, render, gpu, kbd, desktop };
   const m = /^(\d+)x(\d+)$/.exec(display);
   const width = Number(m?.[1]);
   const height = Number(m?.[2]);
   if (!m || !validMode(width, height)) {
     throw new Error(`#display= must be 1, auto, <width>x<height> (${MIN_MODE}x${MIN_MODE} to ${MAX_WIDTH}x${MAX_HEIGHT}) or 0, not ${display}`);
   }
-  return { width, height, auto: false, scale, render, gpu, kbd, desktop };
+  return { width, height, auto: false, view, scale, render, gpu, kbd, desktop };
 }
 
 // What gpu= asks for: OpenGL (virgl), Vulkan (venus).
@@ -559,11 +574,11 @@ function validMode(width, height) {
   return width >= MIN_MODE && height >= MIN_MODE && width <= MAX_WIDTH && height <= MAX_HEIGHT;
 }
 
-// The mode that fills a `width` x `height` area: Linux's driver makes CVT modes, whose widths are
-// multiples of 8.
-function modeFor(width, height) {
+// The mode that fills a `width` x `height` area, up to `large` ? 3840x2160 : 2560x1600: Linux's driver
+// makes CVT modes, whose widths are multiples of 8.
+function modeFor(width, height, large) {
   const clamp = (v, max) => Math.max(MIN_MODE, Math.min(max, Math.floor(v)));
-  return { width: clamp(width, MAX_WIDTH) & ~7, height: clamp(height, MAX_HEIGHT) };
+  return { width: clamp(width, large ? MAX_WIDTH : POOL_WIDTH) & ~7, height: clamp(height, large ? MAX_HEIGHT : POOL_HEIGHT) };
 }
 
 // #display=auto: screen pixels a guest pixel (`scale`, else the devicePixelRatio `ratio` rounded).
@@ -572,10 +587,47 @@ export function autoScale(scale, ratio) {
 }
 
 // #display=auto: the mode that fills a `width` x `height` (CSS px) area at devicePixelRatio
-// `ratio`, `scale` screen pixels a guest pixel.
-export function autoMode(width, height, ratio, scale) {
+// `ratio`, `scale` screen pixels a guest pixel; `large`: the machine has the large pool.
+export function autoMode(width, height, ratio, scale, large = false) {
   const k = autoScale(scale, ratio);
-  return modeFor((width * ratio) / k, (height * ratio) / k);
+  return modeFor((width * ratio) / k, (height * ratio) / k, large);
+}
+
+// Whether the machine needs the engine's large pool (gpu.zig: 192 MiB in place of 64, more of the page's
+// memory): for a mode above 2560x1600 in `options` (displayOptions'), or where auto on a whole
+// `screen` ({ width, height } in CSS px, `ratio`) is above it: the View menu may turn it on later. Null
+// for no screen: then only the mode counts.
+export function largePool({ width, height, scale }, screen = null, ratio = 1) {
+  const above = (m) => m.width > POOL_WIDTH || m.height > POOL_HEIGHT;
+  return above({ width, height }) || (screen !== null && above(autoMode(screen.width, screen.height, ratio, scale, true)));
+}
+
+// How large a guest pixel of a `w` x `h` picture is in an `area` (CSS px) at devicePixelRatio
+// `ratio`, `view` (auto, fit, 100) and `scale` as displayOptions': { scale (CSS px), sharp (two screen
+// pixels or more, a whole number of them: shown without smoothing) }.
+export function fitScale({ view, scale: wanted = null }, w, h, area, ratio) {
+  // (A hundredth of a pixel for a box whose size isn't exact.)
+  const room = Math.min((area.width + 0.01) / w, (area.height + 0.01) / h);
+  let scale = autoScale(wanted, ratio) / ratio;
+  if (view === 'fit') {
+    const whole = Math.floor(room * ratio);
+    scale = whole >= WHOLE_STEP * room * ratio ? whole / ratio : room;
+  } else if (view === 'auto') {
+    scale = Math.min(room, scale);
+  }
+  const pixels = scale * ratio;
+  return { scale, sharp: pixels > 1.5 && Math.abs(pixels - Math.round(pixels)) < 1e-6 };
+}
+
+// The tablet's position [x, y] for the guest's pixel at `x`, `y` (CSS px from the top left) of its
+// `size` ({ width, height }) picture shown `shown.width` x `shown.height` large: inside that pixel, as
+// the guest maps 0 to ABS_MAX + 1 to its width and height.
+export function tabletPosition(x, y, shown, size) {
+  const axis = (v, px, n) => {
+    const at = Math.max(0, Math.min(n - 1, Math.floor((v * n) / px + 1e-6)));
+    return Math.min(ABS_MAX, Math.ceil(((at + 0.25) * (ABS_MAX + 1)) / n));
+  };
+  return [axis(x, shown.width, size.width || 1), axis(y, shown.height, size.height || 1)];
 }
 
 // The size of `element`'s box in CSS px, fractions too.
@@ -707,7 +759,15 @@ export class Display {
   static fitMode(area, options = {}) {
     area.hidden = false;
     const { width, height } = boxOf(area);
-    return autoMode(width, height, globalThis.devicePixelRatio || 1, options.scale ?? null);
+    return autoMode(width, height, globalThis.devicePixelRatio || 1, options.scale ?? null, options.large);
+  }
+
+  // How the display is shown from now on (the View menu): 'auto', 'fit' or '100'. The mode stays as it
+  // is until auto finds another.
+  setView(view) {
+    clearTimeout(this.resizeTimer);
+    Object.assign(this.options, { view, auto: view === 'auto', width: this.u32[MODE_WIDTH], height: this.u32[MODE_HEIGHT] });
+    this.fit();
   }
 
   // Asks the guest for a new mode; false if it's out of range. If the guest doesn't let go of the
@@ -715,6 +775,7 @@ export class Display {
   resize(width, height) {
     if (!validMode(width, height)) return false;
     this.post({ type: 'display-resize', width, height });
+    Object.assign(this.options, { width, height }); // (The next boot in this page starts with it.)
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => this.post({ type: 'display-reconnect' }), RECONNECT_MS);
     return true;
@@ -796,22 +857,19 @@ export class Display {
     this.placeCursor();
   }
 
-  // Scales the canvas to the display area (never up), keeping its aspect. An auto display is shown
-  // at exactly its scale (`scale` screen pixels a guest pixel), unsmoothed when that's 2 or more.
+  // Scales the canvas to the display area as the view has it (fitScale), keeping its aspect.
   fit() {
     const { width: w, height: h } = this.size;
     if (!w || !h) return;
     const area = boxOf(this.area);
     // (A closed view, console.html's Screen tab: nothing to fit, and an auto display keeps its mode.)
     if (!(area.width > 1 && area.height > 1)) return;
-    const ratio = globalThis.devicePixelRatio || 1;
-    const k = autoScale(this.options.scale ?? null, ratio);
-    const exact = this.options.auto ? k / ratio : 1;
-    const fits = this.options.auto && area.width >= w * exact - 0.01 && area.height >= h * exact - 0.01;
-    this.scale = fits ? exact : Math.min(area.width / w, area.height / h, exact);
-    this.canvas.style.width = `${w * this.scale}px`;
-    this.canvas.style.height = `${h * this.scale}px`;
-    this.canvas.style.imageRendering = this.options.auto && k >= 2 && this.scale === exact ? 'pixelated' : '';
+    const { scale, sharp } = fitScale(this.options, w, h, area, globalThis.devicePixelRatio || 1);
+    this.scale = scale;
+    this.canvas.style.width = `${w * scale}px`;
+    this.canvas.style.height = `${h * scale}px`;
+    this.canvas.style.imageRendering = this.cursorCanvas.style.imageRendering = sharp ? 'pixelated' : '';
+    this.area.classList.toggle('scrolls', this.options.view === '100' && (w * scale > area.width + 0.02 || h * scale > area.height + 0.02));
     this.placeCursor();
     if (this.options.auto) {
       clearTimeout(this.resizeTimer);
@@ -820,7 +878,7 @@ export class Display {
         if (this.typing()) return;
         const { width, height } = boxOf(this.area);
         if (!(width > 1 && height > 1)) return;
-        const m = autoMode(width, height, globalThis.devicePixelRatio || 1, this.options.scale ?? null);
+        const m = autoMode(width, height, globalThis.devicePixelRatio || 1, this.options.scale ?? null, this.options.large);
         if (m.width !== this.u32[MODE_WIDTH] || m.height !== this.u32[MODE_HEIGHT]) this.resize(m.width, m.height);
       }, RESIZE_MS);
     }
@@ -834,12 +892,15 @@ export class Display {
     this.canvas.style.cursor = show && !this.locked ? 'none' : 'default';
     if (!show) return;
     const s = this.scale;
+    // (In a layer as large as the screen, which cuts off what of the cursor is beyond it.)
+    Object.assign(this.cursorCanvas.parentElement.style, { left: `${this.canvas.offsetLeft}px`, top: `${this.canvas.offsetTop}px`,
+      width: this.canvas.style.width, height: this.canvas.style.height });
     this.cursorCanvas.style.width = `${CURSOR * s}px`;
     this.cursorCanvas.style.height = `${CURSOR * s}px`;
     // The position is the image's top-left (Linux's driver sends its cursor plane's position; the
     // hotspot is only where the pointer is in the image).
-    this.cursorCanvas.style.left = `${this.canvas.offsetLeft + c.x * s}px`;
-    this.cursorCanvas.style.top = `${this.canvas.offsetTop + c.y * s}px`;
+    this.cursorCanvas.style.left = `${c.x * s}px`;
+    this.cursorCanvas.style.top = `${c.y * s}px`;
   }
 
   send(device, events) {
@@ -850,8 +911,23 @@ export class Display {
   // The tablet's position for a pointer event on the canvas.
   position(e) {
     const r = this.canvas.getBoundingClientRect();
-    const scale = (v, size) => Math.round((Math.max(0, Math.min(v, size - 1)) * ABS_MAX) / Math.max(size - 1, 1));
-    return [scale(e.clientX - r.left, r.width), scale(e.clientY - r.top, r.height)];
+    return tabletPosition(e.clientX - r.left, e.clientY - r.top, r, this.size);
+  }
+
+  // Scrolls the area (view=100, a picture larger than it); false if it doesn't move.
+  pan(dx, dy) {
+    const a = this.area;
+    if (!a.classList.contains('scrolls')) return false;
+    const { scrollLeft, scrollTop } = a;
+    a.scrollBy(dx, dy);
+    return a.scrollLeft !== scrollLeft || a.scrollTop !== scrollTop;
+  }
+
+  // The same towards a pointer near the area's edge, so all of the picture is in its reach.
+  follow(e) {
+    const r = this.area.getBoundingClientRect();
+    const past = (v, size) => Math.max(-PAN_EDGE, Math.min(0, v - PAN_EDGE)) + Math.max(0, Math.min(PAN_EDGE, v - size + PAN_EDGE));
+    this.pan(past(e.clientX - r.left, this.area.clientWidth), past(e.clientY - r.top, this.area.clientHeight));
   }
 
   // Pointer moves go once per animation frame (the last position), wheel steps with them.
@@ -913,6 +989,7 @@ export class Display {
         const r = this.relative ?? { dx: 0, dy: 0 };
         this.relative = { dx: r.dx + e.movementX, dy: r.dy + e.movementY };
       } else {
+        this.follow(e);
         this.pending = this.position(e);
       }
       this.schedule();
@@ -923,7 +1000,7 @@ export class Display {
       e.preventDefault();
       if (down) {
         this.clipboard?.use();
-        c.focus();
+        c.focus({ preventScroll: true });
         if (!this.locked) c.setPointerCapture(e.pointerId);
         this.buttons.add(code);
       } else if (!this.buttons.delete(code)) return;
@@ -952,7 +1029,7 @@ export class Display {
     if (this.lockButton) {
       this.lockButton.hidden = false;
       this.lockButton.onclick = () => {
-        c.focus();
+        c.focus({ preventScroll: true });
         c.requestPointerLock?.()?.catch?.((e) => console.warn(`display: no pointer lock (${e.message})`));
       };
     }
@@ -1033,6 +1110,8 @@ export class Display {
       g.tx += Math.abs(dx);
       g.ty += Math.abs(dy);
       if (Math.max(g.tx, g.ty) > TAP_SLOP) g.moved = true;
+      // (A picture larger than the area moves first, the guest's wheel turns once that's at its end.)
+      if (this.pan(-dx, -dy)) return;
       // The way the fingers mostly went, a step per SCROLL_STEP px: down turns the wheel up (the
       // content follows the fingers), right turns it left.
       const events = [];
@@ -1062,7 +1141,10 @@ export class Display {
       // The left button where the finger went down (the pointer is there), then the moves.
       this.press(BTN_LEFT, true);
     }
-    if (g.mode === 'drag' || g.mode === 'menu') this.pending = this.position(e);
+    if (g.mode === 'drag' || g.mode === 'menu') {
+      this.follow(e);
+      this.pending = this.position(e);
+    }
   }
 
   touchUp(e) {
@@ -1275,7 +1357,7 @@ export class Display {
     this.countFps();
     return { ...this.counters, frames: this.counts[0], pixels: this.counts[1], render: this.render, enabled: this.enabled,
       width: this.size.width, height: this.size.height, mode: [u[MODE_WIDTH], u[MODE_HEIGHT]], flushes: u[FLUSHES],
-      cursor: this.cursor, locked: this.locked, scale: this.scale, pixelated: this.canvas.style.imageRendering === 'pixelated',
+      cursor: this.cursor, locked: this.locked, view: this.options.view, scale: this.scale, pixelated: this.canvas.style.imageRendering === 'pixelated',
       typing: this.typing(), ...(this.virgl ? { virgl: this.virglStats ?? null } : {}),
       ...(this.virgl?.venus ? { venus: this.venusStats ?? null } : {}) };
   }
@@ -1284,9 +1366,9 @@ export class Display {
 // vCPU 0's worker: gives the machine its display (`options` from displayOptions) and input devices
 // (after the disks, the network card and the shared directory), and hands the page's events to them.
 export class DisplayHost {
-  constructor(vm, { width, height, virgl = false, venus = false, windowPages = 0 }) {
+  constructor(vm, { width, height, large = false, virgl = false, venus = false, windowPages = 0 }) {
     this.vm = vm;
-    this.address = vm.attachGpu(width, height);
+    this.address = vm.attachGpu(width, height, large);
     // gpu=virgl or venus: the ring to the renderer, and the word that wakes this worker (the renderer
     // sets it when it moved on: poll() then hands the replies to the guest).
     this.virgl = virgl || venus ? { ring: vm.attachVirgl({ gl: virgl, venus, windowPages }), wake: vm.wakeAddress(0), gl: virgl, venus } : null;

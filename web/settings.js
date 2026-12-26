@@ -28,7 +28,7 @@ import { keepWispToken, wispToken } from './net.js';
 import { guestPath } from './opfs.js';
 import { controlUrlOf, keepTailscaleKey, tailscaleKey } from './tailnet.js';
 import { acceptedList, forget, markOwn } from './trust.js';
-import { fileOfVm, readVm, updateVm } from './vms.js';
+import { displayOf, fileOfVm, readVm, updateVm } from './vms.js';
 
 const STORE = 'wasm-vm-settings';
 // The site's images (build/site.sh): the default is image/.
@@ -56,7 +56,7 @@ export const ramNote = (ram) => (phone() && Number(ram) > PHONE_RAM ? `more than
 export const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['vm', 'image', 'ram', 'smp'];
-const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share', 'ro', 'publish'];
+const HASH_KEYS = ['display', 'scale', 'view', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share', 'ro', 'publish'];
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // The networks through which others can reach the guest (#publish=, forward.js).
@@ -118,6 +118,7 @@ export function settingsOf(url, vm = null) {
     smp: search.get('smp') ?? '',
     display: hash.has('display') ? hash.get('display') || '1' : '',
     scale: hash.get('scale') ?? '',
+    view: hash.get('view') ?? '',
     gpu: hash.get('gpu') ?? '2d',
     kbd: hash.get('kbd') ?? '',
     desktop: desktopChoice(hash.get('desktop')),
@@ -187,6 +188,10 @@ export function problem(s, memory64 = hasMemory64()) {
   return '';
 }
 
+// URLSearchParams as text for a URL. (They encode ':' and '/' too: the page reads them either way, but a
+// URL to read and share is nicer without.)
+export const tidyUrl = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',').replace(/(^|&)reset=(?=&|$)/, '$1reset');
+
 // The URL for these settings, from `from` (the page's URL): the options the panel doesn't set stay.
 // No secret goes into it (keepSecrets keeps them for the console), and an old one in `from` goes.
 // `restore`: a snapshot's id, to boot with its disk.
@@ -208,6 +213,7 @@ export function settingsUrl(s, from = location, { restore = null } = {}) {
   } else if (s.display) {
     hash.set('display', s.display);
     if (s.display === 'auto' && s.scale) hash.set('scale', s.scale);
+    if (s.display !== 'auto' && s.view === '100') hash.set('view', s.view);
     if (s.gpu && s.gpu !== '2d') hash.set('gpu', s.gpu);
     if (s.kbd) hash.set('kbd', s.kbd);
     if (desktopChoice(s.desktop)) hash.set('desktop', desktopChoice(s.desktop));
@@ -236,11 +242,8 @@ export function settingsUrl(s, from = location, { restore = null } = {}) {
   }
   if (restore) search.set('restore', restore);
   if (s.reset) hash.set('reset', '');
-  // (URLSearchParams encodes ':' and '/' too: the page reads them either way, but a URL to read and
-  // share is nicer without.)
-  const tidy = (p) => p.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/').replace(/%2C/gi, ',').replace(/(^|&)reset=(?=&|$)/, '$1reset');
-  const q = tidy(search);
-  const h = tidy(hash);
+  const q = tidyUrl(search);
+  const h = tidyUrl(hash);
   return `${from.origin}${from.pathname}${q ? `?${q}` : ''}${h ? `#${h}` : ''}`;
 }
 
@@ -294,8 +297,8 @@ export function usedBefore(image, vm = null) {
 export async function remember(s) {
   const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
   const image = vm ? imageOfVm(vm) : s.image;
-  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo = '', publish } = s;
-  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo, publish };
+  const { ram, smp, display, scale, view = '', gpu, kbd, desktop, net, share, shareDir, shareRo = '', publish } = s;
+  const mine = { ram, smp, display, scale, view, gpu, kbd, desktop, net, share, shareDir, shareRo, publish };
   // (The start page's too, kept when the console's panel doesn't set them; check mode and the
   // one-shot ones aren't remembered.)
   const old = (vm ? settingsOfVm(vm) : load().images?.[image]) ?? {};
@@ -309,6 +312,18 @@ export async function remember(s) {
   if (s.net === 'fetch') stored.proxy = s.proxy;
   if (s.net === 'tailscale') stored.tailscale = { hostname: s.hostname, exitnode: s.exitnode };
   save(stored);
+}
+
+// Remembers what the console's View menu chose for VM `vm` (its record): `chosen` is { display, view },
+// the other settings stay. Not for a machine whose display is from its URL alone: neither its settings have
+// one nor its image (`own`).
+export async function rememberView(vm, chosen, own) {
+  const { display } = settingsOfVm(vm) ?? {};
+  if (!own && (!display || display === '0')) return;
+  if (!byImage(vm)) return updateVm(vm.id, (r) => ({ ...r, settings: { ...r.settings, ...chosen } }));
+  const stored = load();
+  const image = imageOfVm(vm);
+  save({ ...stored, images: { ...stored.images, [image]: { ...stored.images?.[image], ...chosen } } });
 }
 
 // Forgets the settings remembered for the image, or for the VM `s.vm`.
@@ -357,7 +372,7 @@ export const virglLikely = () => {
 };
 
 // The panel: `dialog` is console.html's #settings, opened by `button`. `current` gives what the
-// running page resolved ({ ram, smp } or null), `onClose` runs when it closes. `vm`: the record of
+// running page resolved ({ ram, smp, display (its image's) } or null), `onClose` runs when it closes. `vm`: the record of
 // the page's ?vm=, whose settings these are then (its image stays).
 export function settingsPanel(dialog, button, { current = () => null, onClose = () => {}, vm = null } = {}) {
   const form = dialog.querySelector('form');
@@ -376,6 +391,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   const fill = (select, items) => {
     select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
   };
+  let view = ''; // (the View menu's, as it is)
   const read = () => ({
     vm: vm?.id ?? '',
     image: vm ? imageOfVm(vm) : $('image').value === 'other' ? $('image-url').value.trim() : $('image').value,
@@ -385,6 +401,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     jit: $('jit').value,
     display: $('display').value,
     scale: $('scale').value,
+    view,
     gpu: $('gpu').value,
     kbd: $('kbd').value,
     desktop: $('desktop').value,
@@ -449,7 +466,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   // The display's choices: an image with a display of its own has it on by default (in the URL),
   // and its Off is 0.
   const displayChoices = (own, value) => {
-    const items = [[own ? '0' : '', 'Off: the terminal only'], ['1', 'On, 1024x768'], ['auto', 'On, the size of the page']];
+    const items = [[own ? '0' : '', 'Off: the terminal only'], ['auto', 'On, the size of the page'], ['1', 'On, 1024x768']];
     if (own && !['1', 'auto'].includes(own)) items.push([own, `On, ${own}`]);
     if (value === '' && own) value = own;
     else if (value === '0' && !own) value = '';
@@ -461,7 +478,9 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   // The image's RAM choices: its default first; and its display's.
   const ramChoices = async (image, value, display = $('display').value) => {
     const spec = await imageSpec(image);
-    displayChoices(spec?.display ?? null, display);
+    // (This page's machine: what it has from the image, main.js's ownDisplay.)
+    const here = vm || image === settingsOf(location).image ? current()?.display : null;
+    displayChoices(spec?.display ? here ?? displayOf(null, spec.display) : null, display);
     const def = spec?.ram ?? null;
     fill($('ram'), [['', `The image's default${def ? ` (${def} MiB)` : ''}`], ...ramItems(value)]);
     $('ram').value = value;
@@ -479,6 +498,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     for (let n = 1; n <= MAX_CPUS; n++) smpItems.push([String(n), String(n)]);
     fill($('smp'), smpItems);
     $('smp').value = s.smp;
+    view = s.view;
     $('mem').value = s.mem === '64' ? '64' : '';
     $('jit').value = s.jit === '0' ? '0' : '';
     displayChoices(null, s.display);

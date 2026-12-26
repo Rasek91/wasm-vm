@@ -241,7 +241,7 @@ pub const Config = extern struct {
             i += 1;
         }
         if (m.has_gpu) {
-            c.slots[i] = .{ .kind = .gpu, .size = m.gpu.units };
+            c.slots[i] = .{ .kind = .gpu, .size = m.gpu.savedUnits() };
             i += 1;
         }
         for (m.inputs[0..m.n_inputs]) |*d| {
@@ -266,10 +266,22 @@ pub const Config = extern struct {
             why.print("the snapshot has {d} MiB of RAM, this machine {d} MiB", .{ saved.ram_bytes >> 20, c.ram_bytes >> 20 }) catch {};
         } else if (!std.mem.eql(u8, &saved.image, &c.image)) {
             why.print("the snapshot is of another image", .{}) catch {};
-        } else if (saved.n_slots != c.n_slots or !std.mem.eql(u8, std.mem.asBytes(&saved.slots), std.mem.asBytes(&c.slots))) {
+        } else if (saved.n_slots != c.n_slots or !c.fits(saved)) {
             why.print("the snapshot's devices are {f}, this machine's {f}", .{ saved.devices(), c.devices() }) catch {};
         } else return true;
         return false;
+    }
+
+    /// Whether the devices are the same. A display's pool may be the large one in one of the two, where
+    /// the other has the usual (gpu.zig `savedUnits`): `load` checks that the machine has room for the
+    /// snapshot's.
+    fn fits(c: *const Config, saved: *const Config) bool {
+        for (&saved.slots, &c.slots) |s, mine| {
+            if (std.mem.eql(u8, std.mem.asBytes(&s), std.mem.asBytes(&mine))) continue;
+            if (s.kind != .gpu or mine.kind != .gpu) return false;
+            for ([2]u64{ s.size, mine.size }) |n| if (n != gpu.base_units and n != gpu.max_units) return false;
+        }
+        return true;
     }
 
     /// The devices, for messages ("blk(2097152) net gpu keyboard ...").
@@ -634,6 +646,10 @@ pub const LoadError = Error || error{
 pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []u8, why: *std.Io.Writer) LoadError![]const Extent {
     const header = try readHeader(bytes, why);
     if (!Config.of(m, image).check(&header.config, why)) return error.Mismatch;
+    for (header.config.slots) |slot| if (slot.kind == .gpu and slot.size > m.gpu.units) {
+        why.print("the snapshot's display is larger than {d}x{d}, and this machine's is not set up for that", .{ gpu.mode_width, gpu.mode_height }) catch {};
+        return error.Mismatch;
+    };
     if (bytes.len < header_len or bytes.len - header_len < header.sections_len) return error.Corrupt;
     const sections = bytes[header_len..][0..header.sections_len];
     if (crc(sections) != header.sections_crc) return error.Corrupt;
@@ -795,11 +811,17 @@ const Rig = struct {
     const units = 8;
 
     fn create(gpa: std.mem.Allocator, n_cpus: u32, with_net: bool) !Rig {
+        const rig = try createSized(gpa, n_cpus, with_net, units);
+        @memset(rig.pool, 0);
+        return rig;
+    }
+
+    /// With a pool of `n_units` units, whose bytes are left as they come (the large one's are many).
+    fn createSized(gpa: std.mem.Allocator, n_cpus: u32, with_net: bool, n_units: u32) !Rig {
         const t = try machine.TestMachine.createSmp(gpa, 1 << 20, n_cpus);
         errdefer t.destroy(gpa);
-        const pool = try gpa.alignedAlloc(u8, .@"16", units * gpu.unit);
+        const pool = try gpa.alignedAlloc(u8, .@"16", n_units * gpu.unit);
         errdefer gpa.free(pool);
-        @memset(pool, 0);
         const display = try gpa.create(gpu.Display);
         errdefer gpa.destroy(display);
         display.* = .{ .pool = 0x1000 };
@@ -809,7 +831,7 @@ const Rig = struct {
         _ = m.attachDisk(2048, false).?;
         if (with_net) std.debug.assert(m.attachNet(.{ 2, 0, 0, 0, 0, 1 }));
         std.debug.assert(m.attachShare("share"));
-        std.debug.assert(m.attachGpu(640, 480, units, .{ .pool = pool, .display = display }));
+        std.debug.assert(m.attachGpu(640, 480, n_units, .{ .pool = pool, .display = display }));
         for ([_]input.Kind{ .keyboard, .tablet, .mouse }) |k| _ = m.attachInput(k).?;
         return .{ .t = t, .pool = pool, .display = display, .server = server };
     }
@@ -1010,6 +1032,70 @@ test "save and load a machine: vCPUs, devices, RAM and the display pool" {
     std.mem.writeInt(u32, c.t.ram[0x4000..][0..4], 0x14000000, .little);
     c.t.state.el = 1;
     try std.testing.expectEqual(machine.Stop.self_loop, c.t.run(10));
+}
+
+test "a display's large pool: snapshots as a machine without it saves them, until a large mode is in use" {
+    // (Not the testing allocator, which fills what it hands out: the pools stay untouched memory.)
+    const gpa = std.heap.page_allocator;
+    const base = try Rig.createSized(gpa, 1, false, gpu.base_units);
+    defer base.destroy(gpa);
+    const large = try Rig.createSized(gpa, 1, false, gpu.max_units);
+    defer large.destroy(gpa);
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    var states: [smp.max_cpus]*State = undefined;
+    var why_buf: [256]u8 = undefined;
+    var why: std.Io.Writer = .fixed(&why_buf);
+    const four_k = gpu.max_mode_width * gpu.max_mode_height * 4 / gpu.unit;
+
+    // The same resource in both: the same snapshot, which loads into both.
+    for ([_]Rig{ base, large }) |r| {
+        r.t.machine.gpu.resources[0] = .{ .id = 1, .width = 32, .height = 32, .pixels = gpu.base_units - 1, .pixel_units = 1 };
+        r.t.machine.gpu.used[gpu.base_units / 64 - 1] = 1 << 63;
+    }
+    var saved = try save(&base.t.machine, base.parts(&states), 0, test_image, 0, buf);
+    const small_snap = try gpa.dupe(u8, buf[0..saved.len]);
+    defer gpa.free(small_snap);
+    saved = try save(&large.t.machine, large.parts(&states), 0, test_image, 0, buf);
+    try std.testing.expectEqualSlices(u8, small_snap, buf[0..saved.len]);
+    for ([_]Rig{ base, large }) |r| {
+        const units = r.t.machine.gpu.units;
+        r.t.machine.gpu.used = @splat(0);
+        r.t.machine.gpu.resources[0] = .{};
+        _ = try load(&r.t.machine, r.parts(&states), test_image, small_snap, buf, &why);
+        try std.testing.expectEqual(units, r.t.machine.gpu.units);
+        try std.testing.expectEqual(1, r.t.machine.gpu.unitsUsed());
+        try std.testing.expectEqual(1, r.t.machine.gpu.count());
+    }
+
+    // The mode alone, then a buffer above the usual pool's size (a run of its own: a unit after the
+    // first resource's is free): only the large one takes it.
+    const g = &large.t.machine.gpu;
+    for ([_]bool{ false, true }) |buffer| {
+        if (buffer) {
+            try std.testing.expect(g.resize(800, 600));
+            g.resources[1] = .{ .id = 2, .width = gpu.max_mode_width, .height = gpu.max_mode_height, .pixels = gpu.base_units + 1, .pixel_units = four_k };
+            for (gpu.base_units + 1..gpu.base_units + 1 + four_k) |i| g.used[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        } else {
+            try std.testing.expect(!base.t.machine.gpu.resize(gpu.max_mode_width, gpu.max_mode_height));
+            try std.testing.expect(g.resize(gpu.max_mode_width, gpu.max_mode_height));
+        }
+        const mode = g.mode;
+        const used = g.used;
+        saved = try save(&large.t.machine, large.parts(&states), 0, test_image, 0, buf);
+        try std.testing.expectEqual(small_snap.len + (gpu.max_units - gpu.base_units) / 8 + @as(usize, if (buffer) @sizeOf(Run) else 0), saved.len);
+        const snap = try gpa.dupe(u8, buf[0..saved.len]);
+        defer gpa.free(snap);
+        why = .fixed(&why_buf);
+        try std.testing.expectError(error.Mismatch, load(&base.t.machine, base.parts(&states), test_image, snap, buf, &why));
+        try std.testing.expectEqualStrings("the snapshot's display is larger than 2560x1600, and this machine's is not set up for that", why.buffered());
+        g.used = @splat(0);
+        g.resources = @splat(.{});
+        g.mode = .{ 640, 480 };
+        _ = try load(&large.t.machine, large.parts(&states), test_image, snap, buf, &why);
+        try std.testing.expectEqual(mode, g.mode);
+        try std.testing.expectEqual(used, g.used);
+    }
 }
 
 /// PSCI CPU_ON of vCPU `index` at RAM + 0x80 (a PSCI return code).
