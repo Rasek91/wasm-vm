@@ -318,6 +318,7 @@ comptime {
     std.debug.assert(@offsetOf(Header, "data_offset") == 32);
     std.debug.assert(@offsetOf(Header, "data_len") == 40);
     std.debug.assert(@offsetOf(Header, "now_ms") == 48);
+    std.debug.assert(@offsetOf(Header, "config") + @offsetOf(Config, "image") == 72);
     std.debug.assert(@sizeOf(Header) <= 512);
 }
 

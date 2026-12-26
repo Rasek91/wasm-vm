@@ -8,12 +8,16 @@
 //! size whatever size they claim, a compressed cluster or grain is inflated into a buffer of its size
 //! and no further, and nothing follows a chain (no table leads to another one of its kind). Images
 //! that need a second file, a key or a feature unknown here are refused, saying why.
+//!
+//! It also lays out the qcow2 images that the page exports disks as (web/export.js, in an instance of its
+//! own: image/qcow2_writer.zig).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const image = @import("image");
 pub const Source = image.source.Source;
 const Tables = image.source.Tables;
+const qcow2_writer = image.qcow2_writer;
 const Qcow2 = image.qcow2.Qcow2;
 const Vmdk = @import("vmdk.zig").Vmdk;
 const Vdi = @import("vdi.zig").Vdi;
@@ -206,6 +210,39 @@ fn messageLen() callconv(.c) u32 {
     return @intCast(report_wasm.len);
 }
 
+// Writing one: `export_map` for the disk's size, whose bits JS sets, then `export_layout`, then the file's first
+// clusters from `export_metadata`. The data's, in the disk's order, come after them.
+
+var export_size: u64 = 0;
+var export_map: []u8 = &.{};
+var export_layout: ?qcow2_writer.Layout = null;
+var export_cluster: [qcow2_writer.cluster_size]u8 = undefined;
+
+/// The map (qcow2_writer.zig `Layout.map`, all zeros) for a disk of `size` bytes; null: it can't be one's
+/// size, or there's no memory.
+fn exportMap(size: f64) callconv(.c) ?[*]u8 {
+    export_size = @intFromFloat(size);
+    export_map = gpa_wasm.alloc(u8, qcow2_writer.Layout.mapLen(export_size) catch return null) catch return null;
+    @memset(export_map, 0);
+    return export_map.ptr;
+}
+
+/// How many clusters of metadata the file has, 0 if there's no memory.
+fn exportLayout() callconv(.c) u32 {
+    export_layout = qcow2_writer.Layout.init(gpa_wasm, export_size, export_map) catch return 0;
+    return @intCast(export_layout.?.metadataClusters());
+}
+
+/// How many it has in all.
+fn exportClusters() callconv(.c) u32 {
+    return @intCast(export_layout.?.fileClusters());
+}
+
+fn exportMetadata(index: u32) callconv(.c) [*]const u8 {
+    export_layout.?.metadata(index, &export_cluster);
+    return &export_cluster;
+}
+
 comptime {
     if (is_wasm) {
         @export(&openWasm, .{ .name = "open" });
@@ -215,6 +252,10 @@ comptime {
         @export(&bufferWasm, .{ .name = "buffer" });
         @export(&messagePtr, .{ .name = "message_ptr" });
         @export(&messageLen, .{ .name = "message_len" });
+        @export(&exportMap, .{ .name = "export_map" });
+        @export(&exportLayout, .{ .name = "export_layout" });
+        @export(&exportClusters, .{ .name = "export_clusters" });
+        @export(&exportMetadata, .{ .name = "export_metadata" });
     }
 }
 

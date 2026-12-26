@@ -21,11 +21,19 @@ import { fileOf, hex, overlaysStay, stableReader } from './snapshot.js';
 import { pathFrom } from './snaptree.js';
 import { ROOT, VMS, fitsDisks, leftOffAs, locked, newMac, readVm, snapshotsOf, storesOfVm, stored, suspendedAs, vmLock, vmSnapshots, write } from './vms.js';
 
-const COPYING = 'copying';
+export const COPYING = 'copying';
 const PIECE = 4 << 20; // copied at a time
 const SPARE = 4 << 20; // left free, for the record and what the browser itself needs
 
 const bytesText = (n) => `${Math.ceil(n / 1e6).toLocaleString()} MB`;
+
+// Throws if the browser hasn't `bytes` more for this site (`what` needs them).
+export async function checkRoom(bytes, what) {
+  const { quota, usage } = (await navigator.storage.estimate?.()) ?? {};
+  if (quota - usage < bytes + SPARE) {
+    throw new Error(`${what} needs ${bytesText(bytes)}, and the browser has ${bytesText(Math.max(0, quota - usage))} left for this site: delete a machine or a snapshot first`);
+  }
+}
 
 // Runs `f` with lock `name`, if it's free now; else throws `why`.
 export function withLock(name, mode, why, f) {
@@ -78,9 +86,9 @@ const table = async (path, nChunks) => {
 };
 
 // What to copy of disk `k` of `vm`: null if nothing was written, else { read (the data file's bytes),
-// chunkSize, used (the slots, in order), index (the clone's index file), tables (snapshot id -> its
-// table, for the clone), instance (the clone's) }.
-async function planDisk(vm, k, from, snapshots) {
+// chunkSize, used (the slots, in order), live (the clone's table), index (its index file, with that), tables
+// (snapshot id -> its table, for the clone), instance (the clone's) }.
+export async function planDisk(vm, k, from, snapshots) {
   const store = storesOfVm(vm)[k];
   const { size, chunkSize } = vm.disks[k];
   const nChunks = size / chunkSize;
@@ -118,7 +126,38 @@ async function planDisk(vm, k, from, snapshots) {
   for (const slots of [...tables.values(), live]) for (const [i, s] of slots.entries()) if (s !== ZERO) slots[i] = places[s];
   const instance = hex(crypto.getRandomValues(new Uint8Array(16)));
   const index = new Blob([indexHeader({ chunkSize, nChunks, nSlots: used.length, frozen, instance }), live]);
-  return { read: stableReader(`${store}/data`), chunkSize, used, index, tables, instance };
+  return { read: stableReader(`${store}/data`), chunkSize, used, live, index, tables, instance };
+}
+
+// The index files of VM `vm`'s overlays, open so that no worker opens them, until each is aborted.
+export async function holdDisks(vm) {
+  const holds = [];
+  try {
+    for (const store of storesOfVm(vm)) {
+      if (!(await exists(`${store}/index`))) continue;
+      const handle = await (await opfsDirectory(store, false)).getFileHandle('index');
+      holds.push(await handle.createWritable());
+    }
+  } catch (e) {
+    for (const h of holds) await h.abort().catch(() => {});
+    throw errorCode(e) === 'EBUSY' ? new Error('another tab still uses its disk: close that tab first') : e;
+  }
+  return holds;
+}
+
+// The snapshots that go along with VM `vm`'s disks as they are now. (Those of a disk that was reset since, or
+// of other disks, can't be resumed: they stay behind.) `cds`: whether the CD images in it go along too; without
+// them, a snapshot fits with whatever CDs it had, and a state that the machine stopped in with one is only a
+// snapshot: it goes on once that file is inserted.
+export async function snapshotsAlong(vm, { cds = true } = {}) {
+  const instances = await Promise.all(storesOfVm(vm).map(async (store) => ((await exists(`${store}/index`)) ?
+    readIndexHeader(await stableReader(`${store}/index`)(0, INDEX_HEADER))?.instance : null)));
+  const all = await vmSnapshots(vm);
+  const state = suspendedAs(vm, all) ?? leftOffAs(vm, all);
+  // (The copy hasn't run yet, so nothing would say that a state from before the VM ran on isn't its state.)
+  const own = ({ disks }) => ({ disks: (disks ?? []).filter((d) => !d.readOnly) });
+  return all.filter((m) => (cds ? fitsDisks(vm, m) : fitsDisks(own(vm), own(m))) && m.disks.every((d, k) => d.pending || d.readOnly || d.instance === instances[k]))
+    .map((m) => (m === state && (cds || !m.disks.some((d) => d.readOnly)) ? m : { ...m, suspended: undefined, auto: undefined }));
 }
 
 // Makes a clone of VM `id` named `name`, with `settings` (settings.js), and returns its record. `from`: one of
@@ -140,29 +179,11 @@ export async function cloneVm(id, { name, settings = null, from = null, snapshot
 
 async function copy(vm, record, { from, snapshots, say, signal }) {
   const home = `${VMS}/${record.id}`;
-  const holds = []; // the overlays' index files, open so that no worker opens them
+  let holds = [];
   let out = null; // the file being written
   try {
-    if (!from) {
-      for (const store of storesOfVm(vm)) {
-        if (!(await exists(`${store}/index`))) continue;
-        const handle = await (await opfsDirectory(store, false)).getFileHandle('index');
-        holds.push(await handle.createWritable().catch((e) => {
-          throw errorCode(e) === 'EBUSY' ? new Error('another tab still uses its disk: close that tab first') : e;
-        }));
-      }
-    }
-    // (The snapshots of a disk that was reset since, or of other disks, can't be resumed: they stay behind.)
-    const metas = [];
-    if (snapshots) {
-      const instances = await Promise.all(storesOfVm(vm).map(async (store) => ((await exists(`${store}/index`)) ?
-        readIndexHeader(await stableReader(`${store}/index`)(0, INDEX_HEADER))?.instance : null)));
-      const all = await vmSnapshots(vm);
-      const state = suspendedAs(vm, all) ?? leftOffAs(vm, all);
-      // (The clone hasn't run yet, so nothing would say that a state from before the VM ran on isn't its state.)
-      metas.push(...all.filter((m) => fitsDisks(vm, m) && m.disks.every((d, k) => d.pending || d.readOnly || d.instance === instances[k]))
-        .map((m) => (m === state ? m : { ...m, suspended: undefined, auto: undefined })));
-    }
+    if (!from) holds = await holdDisks(vm);
+    const metas = snapshots ? await snapshotsAlong(vm) : [];
     const disks = [];
     for (const k of vm.disks.keys()) disks.push(vm.disks[k].readOnly ? null : await planDisk(vm, k, from, metas));
     // Every file to write: [path, bytes, how to read them].
@@ -192,10 +213,7 @@ async function copy(vm, record, { from, snapshots, say, signal }) {
       blob(`${dir}/meta.json`, new Blob([JSON.stringify({ ...m, disks: m.disks.map((d, k) => (d.pending || d.readOnly ? d : { ...d, instance: disks[k].instance })) })]));
     }
     const total = files.reduce((sum, [, size]) => sum + size, 0);
-    const { quota, usage } = (await navigator.storage.estimate?.()) ?? {};
-    if (quota - usage < total + SPARE) {
-      throw new Error(`the copy needs ${bytesText(total)}, and the browser has ${bytesText(Math.max(0, quota - usage))} left for this site: delete a machine or a snapshot first`);
-    }
+    await checkRoom(total, 'the copy');
 
     await (await opfsDirectory(home)).getFileHandle(COPYING, { create: true });
     let done = 0;

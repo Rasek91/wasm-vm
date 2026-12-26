@@ -104,12 +104,13 @@ export async function copyIndex(id, chunks) {
   return index;
 }
 
-// vCPU 0's worker: how the disk `d` (fileDisk) gets its chunks (disk.js `load`).
+// How the disk `d` (fileDisk) gets its chunks (disk.js `load`), in vCPU 0's worker or for an export (which ends
+// it: `close`).
 export async function fileLoader({ file, copy, fileSize }) {
   if (file) {
     const reader = new DiskFile(file);
     if ((await reader.opened).size !== fileSize) throw new Error(`${file.name} has another size than the machine's disk`);
-    return (i) => reader.read(i);
+    return Object.assign((i) => reader.read(i), { close: () => reader.close() });
   }
   const index = await copyIndex(copy, fileSize / FILE_CHUNK);
   const data = await copyFile(copy, 'data');

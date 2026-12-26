@@ -134,6 +134,9 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   the hashes of its files are right, and writes to it are refused; a snapshot with it resumes and
   reads on, and once it's ejected says which file it wants; then the image as a copy in the browser,
   gone with its machine.
+- `export`: a file in a VM, whose disk the start page exports as a qcow2 image with that file in it, and
+  the whole VM as a download; the VM is deleted, the download dropped on the start page, and the
+  machine made of it has the file, and no shared folder.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that. Then a folder is dropped on the page: the guest finds the same
@@ -213,9 +216,10 @@ site or registry it's from if that isn't this site, the storage it takes in the 
 last ran. Start opens it with its settings (if its tab closed while it was hidden, "Resume where you
 left off" beside it goes on from the automatic snapshot of then), Settings shows them below, Snapshots
 lists its snapshots, to resume, name or delete, and takes one of the disk of a machine that is off, Clone
-makes a copy of it under another name, Rename changes its name, and Delete removes it after a
+makes a copy of it under another name, Export saves it or a disk of it as a file, Rename changes its
+name, and Delete removes it after a
 question that says what goes: what it wrote to its disk, its snapshots and its settings. A machine
-that is open in a tab can't be deleted, and only be cloned from one of its snapshots. When the site
+that is open in a tab can't be deleted, and only a snapshot of it can be cloned or its disk exported. When the site
 has another image than the one a machine was made from, the list says so: what it wrote doesn't fit
 the new disk, so it can't start or be cloned.
 
@@ -1581,6 +1585,29 @@ generation ID and the kernel's random seed are new at every boot and resume, two
 different random numbers. (Resumed from a copied snapshot, a guest keeps the MAC address it had
 until it boots again.) What the guest has on its disk is the same in both, e.g. its host name, its
 SSH host keys and `/etc/machine-id`: delete those in the clone if both are to be on one network.
+
+Export (web/export.js) saves a VM that no tab has open as a file, or a disk of one of its snapshots
+while it runs too:
+
+- A disk, as the guest sees it: what the VM wrote over the image's disk or the disk file. As qcow2
+  (no compression; what is all zeros isn't in it), or raw. QEMU, UTM and the like read both, and so
+  does "A disk file" here. The disks of wasm-vm's images have no kernel on them (`vm.json` names one
+  beside the disk): another emulator needs that too.
+- The whole machine (`.wasmvm`): its name, settings, disk writes and snapshots, a suspended state too,
+  and its disk file if it has one. Choose the file on the start page ("A disk file") or drop it there,
+  in this browser or another, and it's a machine again. Its image isn't in it, so it starts where the
+  page finds the same one: on a site with that image, or from the other site it came from. The Wisp
+  token and the Tailscale key aren't in it either. As such a file can come from anybody, the page
+  says what's in it first, and gives the machine your network and shared folder only if you say so.
+  Until then it has none, however it's opened (its record says so); its Settings change that. A CD/DVD
+  image isn't in the file, and the new machine starts without it; the snapshots taken with one say
+  which file it was, and resume once it's inserted. The machine's further shared folders stay where
+  they are: no file gives a machine one. How often it takes automatic snapshots goes along.
+
+Files are written as they are made, never whole in memory: to where
+the save dialog says in Chrome and Edge, elsewhere as a download through the page's service worker
+(so the page has to come over https or from localhost). A raw disk leaves holes for its zeros where
+the save dialog is, but a download has all of its bytes.
 
 What the page kept before it had VMs (an image's disk writes, snapshots and settings) is its default
 VM now, where it was: the first visit only adds the record (the start page does for the site's own

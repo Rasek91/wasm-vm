@@ -104,8 +104,8 @@ export const imageOfVm = (vm) => (vm.image ? imageKey(vm.image.url) : fileKey(vm
 
 export const imageKey = (image) => (image === null || image === 'image/' || image === 'image' ? '' : image);
 
-// The settings in a URL (a Location or URL).
-export function settingsOf(url) {
+// The settings in a URL (a Location or URL), VM `vm`'s (its record) if it's that one's.
+export function settingsOf(url, vm = null) {
   const search = new URLSearchParams(url.search);
   const hash = new URLSearchParams(url.hash.slice(1));
   const net = hash.get('net') ?? (hash.has('wisp') ? 'wisp' : 'none');
@@ -130,8 +130,8 @@ export function settingsOf(url) {
     authkey: hash.get('authkey') ?? '',
     publish: hash.get('publish') ?? '',
     // (Without #share= the page shares OPFS's share, another site's image its own: main.js; #share=off
-    // is none.)
-    share: share === 'off' ? 'none' : share === 'own' ? 'own' : share?.startsWith('pick') ? 'pick' : 'opfs',
+    // is none, and a VM with `noShare` has none.)
+    share: share === 'off' || (share === null && vm?.noShare) ? 'none' : share === 'own' ? 'own' : share?.startsWith('pick') ? 'pick' : 'opfs',
     shareDir: share?.startsWith('opfs:') ? share.slice(5) : '',
     shareRo: share !== 'off' && hash.get('ro') === '1' ? '1' : '',
     // (The extra search options as their URL has them, '' for the default.)
@@ -267,7 +267,7 @@ export function applyRemembered(vm = null) {
   const image = vm ? imageOfVm(vm) : imageKey(search.get('image'));
   const remembered = vm ? settingsOfVm(vm) : stored.images?.[image];
   if (!remembered) return null;
-  const s = { ...settingsOf(location), ...remembered, vm: vm?.id ?? '', image, check: '', fresh: '', resume: '', reset: false };
+  const s = { ...settingsOf(location, vm), ...remembered, vm: vm?.id ?? '', image, check: '', fresh: '', resume: '', reset: false };
   if (s.net === 'wisp') s.wisp = stored.wisp?.url ?? '';
   if (s.net === 'fetch') s.proxy = stored.proxy ?? '';
   if (s.net === 'tailscale') Object.assign(s, { hostname: stored.tailscale?.hostname ?? '', exitnode: stored.tailscale?.exitnode ?? '' });
@@ -300,7 +300,9 @@ export async function remember(s) {
   // one-shot ones aren't remembered.)
   const old = (vm ? settingsOfVm(vm) : load().images?.[image]) ?? {};
   for (const k of ['mem', 'jit', 'background', 'prefetch', 'catchup']) mine[k] = k in s ? s[k] : old[k] ?? '';
-  if (vm && !byImage(vm)) await updateVm(vm.id, (r) => ({ ...r, settings: mine })).catch((e) => console.warn(`settings: not remembered: ${e.message}`));
+  // (The visitor gave the machine the page's default folder, which no URL names: it's its default too from now on.)
+  const mayShare = share === 'opfs' && !shareDir;
+  if (vm && !byImage(vm)) await updateVm(vm.id, ({ noShare, ...r }) => ({ ...r, ...(noShare && !mayShare ? { noShare } : {}), settings: mine })).catch((e) => console.warn(`settings: not remembered: ${e.message}`));
   const stored = load();
   if (vm ? byImage(vm) : !s.vm) stored.images = { ...stored.images, [image]: mine };
   if (s.net === 'wisp') stored.wisp = { url: s.wisp, token: s.token };
@@ -551,7 +553,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   form.elements.cancel.onclick = () => dialog.close();
   form.elements.defaults.onclick = async () => {
     await forgetSettings(read());
-    show(withRemembered({ ...settingsOf(new URL(location.origin + location.pathname)), image: read().image, net: 'none' }));
+    show(withRemembered({ ...settingsOf(new URL(location.origin + location.pathname), vm), image: read().image, net: 'none' }));
   };
   form.onsubmit = async (e) => {
     e.preventDefault();
@@ -597,7 +599,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
   };
 
   button.onclick = () => {
-    const s = withRemembered(settingsOf(location));
+    const s = withRemembered(settingsOf(location, vm));
     if (vm) s.image = imageOfVm(vm);
     show(s);
     showAccepted();

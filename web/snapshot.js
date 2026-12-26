@@ -65,6 +65,7 @@ const POOL_START_MS = 20_000;
 const STALL_MS = 60_000; // a block taking this long: the pool is stuck
 const HEADER = 64; // vm/snapshot.zig Header: the part read here
 const HEADER_MAX = 512; // ... and its most
+export const HEADER_IMAGE = 72; // ... and where its image id (32 bytes) is
 const MAX_MS = 1e14; // the clocks in a meta.json: milliseconds, some 3000 years
 
 export async function sha256(data) {
@@ -630,7 +631,7 @@ export function copyBudget() {
 // Throws (saying why) if it doesn't fit.
 export async function resumeSnapshot({ vm, memory, imageId, disks, place, meta, pool: getPool }) {
   await pack();
-  checkMeta(meta);
+  await checkMeta(meta);
   return goBack({ disks, place, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
 }
 
@@ -643,8 +644,8 @@ export async function restoreDisks({ disks, place, meta }) {
 
 // The numbers of a snapshot's meta.json the page counts with, which come from a file if it was
 // imported: throws if they make no sense.
-function checkMeta({ pack: p, nowMs, clockOrigin }) {
-  if (p) P.checkPack(p);
+export async function checkMeta({ pack: p, nowMs, clockOrigin }) {
+  if (p) (await pack()).checkPack(p);
   for (const ms of [nowMs, clockOrigin]) {
     if (ms != null && !(Number.isFinite(ms) && Math.abs(ms) <= MAX_MS)) throw new Error('the snapshot is damaged (its clock)');
   }
@@ -847,7 +848,7 @@ const sliceOf = (file) => async (at, n) => new Uint8Array(await file.slice(at, a
 
 // Workers (pack-worker.js) that compress byte arrays for an export, with results in the order
 // they were asked for: deflate(bytes) gives a promise of them compressed (`bytes` handed over).
-class Deflaters {
+export class Deflaters {
   constructor(n = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, POOL_MAX) - 1)) {
     this.next = 0;
     this.jobs = new Map();
@@ -885,7 +886,7 @@ class Deflaters {
 
 // Gives the results of `jobs` (promises, made one at a time by make(k) for k < count) to `use` in
 // order, at most `ahead` of them on their way at once.
-async function inOrder(count, make, use, ahead) {
+export async function inOrder(count, make, use, ahead) {
   const queue = [];
   try {
     for (let k = 0; k < count; k++) {
@@ -1040,7 +1041,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
         checkCds(m, disks);
         if (m.disks.length !== disks.length || m.disks.some((d, k) => d.id !== disks[k].id)) throw new Error('the snapshot\'s disks aren\'t this image\'s');
         if (!['32', '64'].includes(String(m.mem))) throw new Error(`the snapshot is of an unknown engine (${JSON.stringify(m.mem)})`);
-        checkMeta(m);
+        await checkMeta(m);
         disksOnly = !!m.disksOnly;
         layout = v === 1 ? 1 : 2;
         const taken = new Set((await listSnapshots(null, place.snapshots)).map((x) => x.id));

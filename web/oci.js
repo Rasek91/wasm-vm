@@ -241,6 +241,18 @@ export async function ociStorage() {
     overlays: await allOf(places.overlays), files: await allOf([FILES]), snapshots: await allOf(places.snapshots) };
 }
 
+// The disk with content id `id` of an image that was pulled into this browser (as pullOci's `disk`), null if
+// there's none.
+export async function pulledDisk(id) {
+  const imagesDir = await directory(`${ROOT}/images`);
+  if (!imagesDir) return null;
+  for await (const [hex, h] of imagesDir.entries()) {
+    const disk = h.kind === 'directory' && (await json(h, 'disk.json'));
+    if (disk && (await diskId(disk)) === id) return { ...disk, id, pack: `${ROOT}/images/${hex}/chunks` };
+  }
+  return null;
+}
+
 // Runs `f` with the pulls' lock (none under way).
 async function locked(f) {
   if (!navigator.locks) return f();

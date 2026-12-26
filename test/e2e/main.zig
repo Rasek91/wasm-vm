@@ -62,6 +62,11 @@
 //!             it, its files have the hashes they were written with, and nothing can be written to it.
 //!             A snapshot with it goes on reading it; ejected, the snapshot's resume says which file it
 //!             wants, and a boot has no such disk. A second VM gets it as a copy, which goes with it
+//!   export    a file in a VM, exported on the start page: its disk as a qcow2 image, through a save
+//!             dialog that gives a file of OPFS (headless Chrome has none), which has the file's text,
+//!             and the whole VM as a download, which the service worker streams. The VM deleted, the
+//!             downloaded file dropped on the start page: the machine it makes has the file, and
+//!             no shared folder, though its address doesn't say so
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads. A folder dropped
@@ -143,7 +148,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,share,display,link,smp8,bigram] [--part <n>/<m>]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,disks,iso,export,share,display,link,smp8,bigram] [--part <n>/<m>]
     \\           [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
@@ -153,7 +158,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, iso, share, display, link, smp8, bigram };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, iso, @"export", share, display, link, smp8, bigram };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -532,6 +537,7 @@ fn e2e(run: *Run) !void {
                 .file => diskFile(&page, arena),
                 .disks => disks(&page, arena),
                 .iso => cdImage(&page, arena),
+                .@"export" => exportImport(&page, arena),
                 .share => share(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
@@ -1739,6 +1745,95 @@ fn disks(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.evaluate(arena, try std.fmt.allocPrint(arena, "window.vmVms.remove('{s}').then(() => '')", .{id}));
 }
 
+/// A VM's disk and the whole VM exported on the start page, the VM deleted and made again of its file.
+fn exportImport(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    const io = run.io;
+    const site = run.page_url[0 .. std.mem.findAny(u8, run.page_url, "?#") orelse run.page_url.len];
+    if (!std.mem.endsWith(u8, site, "console.html")) return run.log("skipped: the page has no start page", .{});
+    const start_page = site[0 .. site.len - "console.html".len];
+    try p.open(arena, .plain);
+    const id = try p.evaluate(arena, "window.vmVms.create('e2e export').then((vm) => vm.id)");
+    const console_url = "{s}?vm={s}&mem={s}&smp={d}&fresh=1";
+    try p.navigate(arena, try std.fmt.allocPrint(arena, console_url, .{ site, id, run.options.mem, run.options.smp }));
+    try p.prompt();
+    const token = try randomName(run, arena, "exported-");
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-export && sync && cat /root/e2e-export", .{token}), .expect = &.{token} });
+
+    var buffer: [4096]u8 = undefined;
+    const downloads = try arena.dupe(u8, run.path(&buffer, "downloads"));
+    try Io.Dir.cwd().createDirPath(io, downloads);
+    _ = try p.cdp.call(arena, null, "Browser.setDownloadBehavior", .{ .behavior = "allow", .downloadPath = downloads });
+    try p.navigate(arena, start_page);
+    const asks: ListStep = .{ .what = "Export asks what", .do = try std.fmt.allocPrint(arena, "button('{s}', 'Export').click(), ''", .{id}), .until = "document.getElementById('ask').open ? document.getElementById('ask-what').innerText : ''" };
+    const go = "document.getElementById('ask-what').onchange(), document.getElementById('ask-ok').click(), ''";
+    _ = try startSteps(p, arena, &.{
+        .{ .what = "the VM is off", .until = try std.fmt.allocPrint(arena, "card('{s}')?.dataset.state === 'off' ? card('{s}').innerText : ''", .{ id, id }) },
+        asks,
+        .{
+            .what = "its disk as qcow2, where the save dialog says",
+            .do = try std.fmt.allocPrint(arena,
+                \\window.showSaveFilePicker = async (o) => (await navigator.storage.getDirectory()).getFileHandle(o.suggestedName, {{ create: true }}),
+                \\  document.getElementById('ask-what').value = 'qcow2', {s}
+            , .{go}),
+            .until = try std.fmt.allocPrint(arena,
+                \\document.getElementById('ask').open ? '' : (async () => {{
+                \\  const root = await navigator.storage.getDirectory(); const file = await (await root.getFileHandle('e2e export.qcow2')).getFile();
+                \\  let found = false;
+                \\  for (let at = 0; at < file.size && !found; at += 1 << 24) found = new TextDecoder('latin1').decode(await file.slice(at, at + (1 << 24) + 100).arrayBuffer()).includes('{s}');
+                \\  const magic = await file.slice(0, 3).text(); await root.removeEntry('e2e export.qcow2');
+                \\  return found ? `${{magic}}, ${{file.size >> 20}} MiB, with the guest's file` : `without the guest's file: ${{magic}}, ${{file.size}}`; }})()
+            , .{token}),
+        },
+        asks,
+        .{
+            .what = "the whole VM as a download",
+            .do = "window.showSaveFilePicker = undefined, document.getElementById('ask-what').value = 'vm', " ++ go,
+            .until = "document.getElementById('ask').open ? '' : 'done'",
+        },
+    });
+    const file = try std.fmt.allocPrint(arena, "{s}/e2e export.wasmvm", .{downloads});
+    var waited: u32 = 0;
+    while (true) : (waited += 1) {
+        if (Io.Dir.cwd().statFile(io, file, .{})) |stat| {
+            run.log("ok: downloaded: {d} KiB", .{stat.size >> 10});
+            break;
+        } else |err| if (err != error.FileNotFound) return err;
+        if (waited == 300) {
+            run.log("FAIL: no download in {s}", .{downloads});
+            return error.Timeout;
+        }
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+    _ = try startSteps(p, arena, &.{
+        .{ .what = "Delete", .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{id}), .until = "document.getElementById('ask').open ? 'asks' : ''" },
+        .{ .what = "deleted", .do = "document.getElementById('ask-ok').click(), ''", .until = try std.fmt.allocPrint(arena, "!document.getElementById('ask').open && !card('{s}') ? 'gone' : ''", .{id}) },
+    });
+    try dropFile(p, arena, file);
+    const made = try startSteps(p, arena, &.{
+        .{ .what = "its file, dropped", .until = "document.getElementById('ask').open && document.getElementById('ask-name').value === 'e2e export' ? document.getElementById('ask-text').innerText : ''" },
+        .{ .what = "opened", .do = "document.getElementById('ask-ok').click(), ''", .until = "document.getElementById('ask').open ? '' : [...document.querySelectorAll('.vm')].find((c) => c.querySelector('h3').textContent === 'e2e export' && c.dataset.state === 'off')?.dataset.vm ?? ''" },
+    });
+    if (std.mem.eql(u8, made, id)) return error.CheckFailed;
+    const given = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\import('./vms.js').then((m) => m.updateVm('{s}', (r) => ({{ ...r, shares: [{{ name: 'work', kind: 'opfs', dir: 'e2e-work', ro: false }}] }}))).then((r) => String(r.shares.length))
+    , .{made}));
+    if (!std.mem.eql(u8, given, "1")) return error.CheckFailed;
+    try p.navigate(arena, try std.fmt.allocPrint(arena, console_url, .{ site, made, run.options.mem, run.options.smp }));
+    try p.prompt();
+    _ = try p.check(arena, .{ .command = "cat /root/e2e-export", .expect = &.{token} });
+    // (Nobody ticked the box, and this address names no folder: the visitor's isn't the page's default for it, and
+    // a further one, given to it before the start, is a directory of that one.)
+    const folder = try p.evaluate(arena, "window.vmShare === null && !window.vmLive.share && window.vmShares.list.length === 0 ? window.vmShares.off : ''");
+    if (std.mem.indexOf(u8, folder, "there is none: this machine was opened from a file") == null) {
+        run.log("FAIL: the machine made of the file has a shared folder, or doesn't say why not: {s}; {s}", .{ folder, try p.evaluate(arena, "document.getElementById('status').textContent") });
+        return error.CheckFailed;
+    }
+    run.log("ok: the machine made of the file has no shared folder: {s}", .{folder});
+    try p.open(arena, .plain);
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena, "window.vmVms.remove('{s}').then(() => '')", .{made}));
+}
+
 /// The number in "vda=<number>=".
 fn sectorsOf(text: []const u8) []const u8 {
     var parts = std.mem.splitScalar(u8, text[std.mem.find(u8, text, "vda=").?..], '=');
@@ -1826,7 +1921,12 @@ fn listSteps(p: *Page, arena: std.mem.Allocator, steps: []const ListStep) !?[]co
     defer _ = p.cdp.call(arena, null, "Target.closeTarget", .{ .targetId = target_id }) catch {};
     const attached = try p.cdp.call(arena, null, "Target.attachToTarget", .{ .targetId = target_id, .flatten = true });
     var tab: Page = .{ .run = run, .cdp = p.cdp, .session = getString(attached, "sessionId") orelse return error.BadAnswer };
+    return try startSteps(&tab, arena, steps);
+}
 
+/// The same in `tab`, which has the start page.
+fn startSteps(tab: *Page, arena: std.mem.Allocator, steps: []const ListStep) ![]const u8 {
+    const run = tab.run;
     // (`card(id)`, `button(id, text)` and what the dialog says, for the steps below.)
     const helpers =
         \\window.vmLanding.ready.then(() => { window.card = (id) => document.querySelector(`[data-vm="${id}"]`);
@@ -1836,7 +1936,7 @@ fn listSteps(p: *Page, arena: std.mem.Allocator, steps: []const ListStep) !?[]co
     var last: []const u8 = "";
     for (steps) |step| {
         _ = try tab.evaluate(arena, step.do);
-        if (step.drop) |path| try dropFile(&tab, arena, path);
+        if (step.drop) |path| try dropFile(tab, arena, path);
         const got = try tab.soon(arena, step.until, 30) orelse {
             run.log("FAIL: the start page's list: {s}; the page: {s}", .{ step.what, try tab.evaluate(arena, "document.body.innerText.slice(0, 1500)") });
             return error.CheckFailed;

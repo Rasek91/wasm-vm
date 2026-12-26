@@ -304,7 +304,7 @@ import { netOptions, shownUrl, wispToken, WispSocket } from './net.js';
 import { FetchNet } from './fetchnet.js';
 import { TailNet } from './tailnet.js';
 import { Inbound } from './inbound.js';
-import { pickFolder, shareOptions } from './share.js';
+import { defaultShare, pickFolder, shareOptions } from './share.js';
 import { ShareFiles, askExisting, filesPanel } from './sharefiles.js';
 import { droppedItems } from './sharetree.js';
 import { MoreShares } from './moreshares.js';
@@ -1797,11 +1797,7 @@ async function main() {
   const ownDir = ownShare(hex(await sha256(link.place)));
   const from = (snapshot ?? restored)?.imported?.name ?? '';
   const foreign = link.foreign || (/^https?:\/\//.test(from) && ownerOf([from]) !== '');
-  let shareFallback = null;
-  if (!bare && !check) {
-    const had = snapshot ? snapshot.devices?.share ?? null : 'opfs';
-    shareFallback = had === null ? null : foreign || had === `opfs:${ownDir}` ? 'own' : had.startsWith('opfs') ? had : 'pick';
-  }
+  const shareFallback = bare || check ? null : defaultShare({ vm, snapshot, own: ownDir, foreign });
   const shareAsked = new URLSearchParams(location.hash.slice(1)).has('share');
   let share;
   try {
@@ -1835,6 +1831,7 @@ async function main() {
   const noShare = remembered?.refused ? `no shared folder: ${remembered.refused}` :
     bare ? 'no shared folder: a bare program has none' :
     check ? 'no shared folder: check mode has one only with #share= in the URL' :
+    vm?.noShare && !shareAsked ? 'no shared folder: this machine was opened from a file, and has one only if you give it one (Settings, Shared folder)' :
     snapshot && shareFallback === null ? `no shared folder: snapshot ${snapshot.id} was taken without one` :
     shareFallback === null || new URLSearchParams(location.hash.slice(1)).get('share') === 'off' ? 'no shared folder (#share=off)' :
     'no shared folder: this browser keeps no files for the page (OPFS)';

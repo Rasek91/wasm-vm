@@ -112,13 +112,28 @@ export async function guestDirectory(path) {
   return opfsDirectory(/^shares\/[0-9a-f]{64}$/.test(path) ? path : guestPath(path));
 }
 
-// The OPFS file `path` a disk's chunks may be read from (worker.js packLoader): the pack of an image
+// The OPFS file `path` a disk's chunks may be read from (packLoader): the pack of an image
 // the page pulled (oci-worker.js), nothing else. Throws for any other, whoever asks.
 export function packPath(path) {
   if (typeof path !== 'string' || !/^wasm-vm\/oci\/images\/[0-9a-f]{64}\/chunks$/.test(path)) {
     throw new FsError('EACCES', `${JSON.stringify(path)} isn't a disk the page pulled`);
   }
   return path;
+}
+
+// A disk of the page's OCI pull (oci.js): its chunks in a file of OPFS, `pack`, chunk i in slot
+// `slots[i]`, the slot at `offsets[slot]` up to the next one's (compressed: the disk's
+// `compression` says how, and Disk decompresses), or (older builds) a chunk's size each, slot k
+// at k * the chunk size.
+export async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }) {
+  const names = packPath(pack).split('/');
+  const name = names.pop();
+  const file = await (await (await opfsDirectory(names.join('/'), false)).getFileHandle(name)).getFile();
+  return async (i) => {
+    const s = slots[i];
+    const [at, end] = offsets ? [offsets[s], offsets[s + 1]] : [s * chunkSize, (s + 1) * chunkSize];
+    return file.slice(at, end).arrayBuffer();
+  };
 }
 
 // Whether this context can open sync access handles (a dedicated worker).

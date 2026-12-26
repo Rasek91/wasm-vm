@@ -3,13 +3,16 @@
 // whose that is, how much of the browser's storage it takes and when it last ran; Start (Resume, if
 // it's suspended), "Resume where you left off" if its tab closed while it was hidden (from the automatic
 // snapshot of then), Settings, Snapshots (snaplist.js: a dialog with them, which takes one of the disk of a
-// VM that is off), Clone (clone.js), Rename and Delete, which says what goes, and which a VM
-// that is open in a tab refuses, as it does a clone of its disk as it is. The list follows what other tabs do.
+// VM that is off), Clone (clone.js), Export (export.js), Rename and Delete, which says what goes, and which a VM
+// that is open in a tab refuses, as it does a clone or an export of its disk as it is. The list follows what other
+// tabs do.
 //
 // Names and URLs can come from a link: they're only ever text (textContent).
 import { pauseText } from './autosnap.js';
 import { cloneVm, cloneable } from './clone.js';
+import { exportDisk, exportVm, quiet } from './export.js';
 import { errorCode } from './opfs.js';
+import { picksFile, saveStream } from './save.js';
 import { imageOfVm, settingsOfVm, sharesSettings } from './settings.js';
 import { forgetFolders, sharesOf } from './shares.js';
 import { nextName, titleOf } from './snapinfo.js';
@@ -50,7 +53,8 @@ export const vmName = (vm) => nameText(vm.name) || 'No name';
 // A question in the page's dialog (index.html #ask): `title`, `lines` of text, a name to change
 // (`name`), `more` elements under it, the button `ok` (`danger`: a red one, and Enter is Cancel; `now`: as if it was
 // clicked already); without `ok` only a message. `act(name, { say, signal })` runs on it, `say(text)` shows how far it is, and Cancel
-// aborts `signal`, if it's `stoppable`; what it throws is shown, and the dialog stays. Returns whether it ran.
+// aborts `signal`, if it's `stoppable`; what it throws is shown, and the dialog stays, as it does if it gives
+// false. Returns whether it ran.
 export function ask({ title, lines = [], name = null, more = [], ok = null, danger = false, now = false, stoppable = false, act = async () => {} }) {
   const dialog = byId('ask');
   const okButton = byId('ask-ok');
@@ -92,7 +96,10 @@ export function ask({ title, lines = [], name = null, more = [], ok = null, dang
     problem.hidden = true;
     const { signal } = running;
     try {
-      await act(input.value, { say: (text) => (progress.textContent = text), signal });
+      if ((await act(input.value, { say: (text) => (progress.textContent = text), signal })) === false) {
+        busy(false);
+        return;
+      }
       done = true;
       dialog.close();
     } catch (err) {
@@ -122,12 +129,14 @@ export function ask({ title, lines = [], name = null, more = [], ok = null, dang
 // The list in `box` (a <ul>). `imageName(url)`: a site's image in words; `stale(vm)`: whether the image
 // at the VM's URL has another disk now; `start(vm, snapshot)` (null: as the VM starts by itself), `settings(vm)`: its buttons;
 // `resume(vm, snapshot)` and `restore(vm, snapshot)`: go on from a snapshot, or boot with its disk alone;
-// `take(vm, about)`: a snapshot of the disk of a VM that is off (its meta.json; `about`: its name); all of them may throw;
+// `take(vm, about)`: a snapshot of the disk of a VM that is off (its meta.json; `about`: its name); `disksOf(vm, ask)`: what
+// an export reads its disks from (vms.js vmDisks'), `ask` as diskfile.js askFile's; all of them may throw;
 // `changed(vms)`: runs when the list is new; `removed(vm, vms)`: after a VM is deleted.
 // Returns { refresh() (reads the VMs again, returns them), state(id) }.
-export function vmList(box, { imageName, stale, start, resume, restore, take, settings, changed, removed }) {
+export function vmList(box, { imageName, stale, start, resume, restore, take, disksOf, settings, changed, removed }) {
   const cards = new Map(); // id -> { li, show(view) }
   let last = 0;
+  let latest = null;
   let drawn = '';
   let states = new Map();
   let locks = '';
@@ -172,7 +181,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     const go = button('Start', 'primary', 'play', () => start(now().vm, null));
     const back = button('Resume where you left off', '', 'play', () => start(now().vm, now().leftOff));
     const clone = button('Clone', '', '', () => cloneOf(id));
-    const buttons = [go, back, button('Settings', '', '', () => settings(now().vm)), button('Snapshots', '', '', () => snapshotsOfVm(id)), clone, button('Rename', '', '', () => rename(now().vm)),
+    const buttons = [go, back, button('Settings', '', '', () => settings(now().vm)), button('Snapshots', '', '', () => snapshotsOfVm(id)), clone, button('Export', '', '', () => exportOf(id)), button('Rename', '', '', () => rename(now().vm)),
       button('Delete', 'danger', 'trash', () => remove(id))];
     const li = el('li', { className: 'card vm' }, el('div', { className: 'vm-top' }, name, state), image, from, facts, why, el('div', { className: 'row vm-actions' }, ...buttons));
     li.dataset.vm = id;
@@ -202,13 +211,15 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
 
   const lockNames = (held) => [...held].filter((l) => /^wasm-vm (vm|running) /.test(l)).sort().join('\n');
 
-  async function refresh() {
+  // (One that starts while another is still reading takes its place: both are done when the list is as the later saw it.)
+  const refresh = () => (latest = readAll());
+  async function readAll() {
     const n = ++last;
     const [found, held] = await Promise.all([listVms().catch(() => []), heldLocks()]);
-    if (n !== last) return vms;
+    if (n !== last) return latest;
     vms = found;
     const views = await Promise.all(found.map((vm) => viewOf(vm, held)));
-    if (n !== last) return vms;
+    if (n !== last) return latest;
     locks = lockNames(held);
     states = new Map(views.map((v) => [v.vm.id, v.state]));
     const drawing = JSON.stringify(views);
@@ -285,6 +296,87 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     if (!edit && !dialog.contains(document.activeElement)) byId('snaps-close').focus();
   }
 
+  // The choice of which state of a disk is meant: as it is now, unless a tab has it `open`, or one of the snapshots `from`.
+  const fromField = (open, from) => el('select', { id: 'ask-from' }, ...(open ? [] : [new Option('As it is now', '')]),
+    ...from.map((m) => new Option(`From ${m.name ? `"${titleOf(m)}", ` : ''}the snapshot of ${new Date(m.created).toLocaleString()}${m.auto || m.periodic ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
+  const field = (label, control) => el('div', { className: 'field' }, el('label', { htmlFor: control.id, textContent: label }), control);
+
+  // Export: the whole VM as one file, or a disk of it, as it is now (not while a tab has it open) or as a snapshot
+  // has it.
+  async function exportOf(id) {
+    await refresh();
+    const v = cards.get(id)?.view;
+    if (!v) return;
+    const { vm, name, state } = v;
+    const open = state === 'running' || state === 'open';
+    const { snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ snapshots: [], snapshotBytes: 0 }));
+    const from = cloneable(vm, snapshots);
+    // (An inserted CD or DVD image is only the visitor's file.)
+    const ks = [...vm.disks.keys()].filter((k) => !vm.disks[k].readOnly);
+    if (open && from.length === 0) {
+      await ask({ title: `Export "${name}"`, lines: ['It\'s open in another tab: close that tab first. Or take a snapshot there: a disk can be exported from one while the machine runs.'] });
+      return;
+    }
+    const what = el('select', { id: 'ask-what' }, ...(open ? [] : [new Option('The whole machine, to open on this page again (.wasmvm)', 'vm')]),
+      ...(ks.length === 0 ? [] : [new Option('A disk as qcow2, for QEMU, UTM, virt-manager', 'qcow2'), new Option('A disk as a raw image', 'raw')]));
+    const disk = el('select', { id: 'ask-disk' }, ...ks.map((k) => new Option(`/dev/vd${'abcd'[k]}, ${sizeText(vm.disks[k].size)}`, k)));
+    const pick = fromField(open, from);
+    const all = el('input', { type: 'checkbox', id: 'ask-snapshots', checked: true });
+    const allBox = el('label', { className: 'ask-check' }, all, el('span', { textContent: `With its ${count(snapshots.length, 'snapshot')} (${sizeText(snapshotBytes)})` }));
+    const [diskBox, fromBox] = [field('Which disk', disk), field('Its state', pick)];
+    const note = el('p', { className: 'muted small', id: 'ask-note' });
+    // (For questions about the VM's own disk file, and a click for the browser's save dialog: hidden until then.)
+    const [again, find, save] = ['again', 'find', 'save'].map((b) => el('button', { type: 'button', className: 'btn', id: `ask-${b}`, hidden: true }));
+    const file = fileOfVm(vm);
+    const show = () => {
+      const whole = what.value === 'vm';
+      diskBox.hidden = whole || ks.length < 2;
+      fromBox.hidden = whole || from.length === 0;
+      allBox.hidden = !whole || snapshots.length === 0;
+      const size = sizeText(vm.disks[disk.value]?.size ?? 0);
+      note.textContent = [
+        whole ? (file ? `${shown(file.name)} is in it, so it can take a while.` : `The image isn't in it: the machine starts wherever this page finds ${vm.image.oci ? 'the same OCI image' : v.from ? shown(imageOfVm(vm)) : 'the same image'}.`) :
+          what.value === 'raw' ? (picksFile() ? `The file has ${size}; its empty parts take no room where the file system knows holes.` : `The download has all of the disk, ${size}, its empty parts too: qcow2 leaves them out.`) :
+            'Only what isn\'t empty is in the file.',
+        !whole && !file ? 'Images of wasm-vm have their kernel beside the disk, not on it, unless they were made from a disk image: another emulator needs that too.' : '',
+        state === 'suspended' && (!whole || snapshots.length === 0) && pick.value === '' ? 'The machine is suspended: the disk is as a power cut would leave it.' : '',
+        vm.disks.length > ks.length ? `The CD/DVD image in the machine isn't exported${whole && state === 'suspended' ? ', so its copy boots: the state it was suspended in goes along as a snapshot, for when the file is inserted again' : ''}.` : '',
+        whole && sharesOf(vm).length > 0 ? 'Its further shared folders stay with this machine.' : '',
+      ].filter((t) => t).join(' ');
+    };
+    for (const e of [what, disk, pick, all]) e.onchange = show;
+    show();
+    await ask({ title: `Export "${name}"`, ok: 'Export', stoppable: true, more: [field('What', what), diskBox, fromBox, allBox, note, el('div', { className: 'row' }, again, find, save)],
+      act: async (_, { say, signal }) => {
+        const [format, k] = [what.value, Number(disk.value)];
+        const whole = format === 'vm';
+        const stopped = new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+        const or = (promise) => Promise.race([promise, stopped]);
+        try {
+          const disks = whole && !file ? [] : await or(disksOf(vm, { again, pick: find, status: (text) => say(text.charAt(0).toUpperCase() + text.slice(1)) }));
+          const to = `${name.replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '') || 'machine'}${whole || ks.length < 2 ? '' : `-vd${'abcd'[k]}`}`;
+          const [extension, description] = whole ? ['.wasmvm', 'wasm-vm machine'] : format === 'raw' ? ['.img', 'Raw disk image'] : ['.qcow2', 'qcow2 disk image'];
+          const choose = () => saveStream(`${to}${extension}`, [{ description, accept: { 'application/octet-stream': [extension] } }]);
+          const out = await or(choose().catch((e) => {
+            // (The browser opens its dialog for a while after a click only, and a question came in between.)
+            if (e?.name !== 'SecurityError') throw e;
+            save.textContent = 'Save as...';
+            save.hidden = false;
+            return new Promise((resolve, reject) => (save.onclick = () => choose().then(resolve, reject)));
+          }));
+          save.hidden = true;
+          if (!out) return false;
+          const how = { disks, out, signal, say: (share) => say(`Exporting: ${Math.floor(100 * share)}%`) };
+          const source = whole ? null : from.find((m) => m.id === pick.value) ?? null;
+          await quiet(id, source, (now) => (whole ? exportVm(now, { ...how, settings: settingsOfVm(vm), snapshots: all.checked && !allBox.hidden }) : exportDisk(now, k, { ...how, format, from: source })));
+          return true;
+        } finally {
+          for (const b of [again, find, save]) b.hidden = true;
+          await refresh(); // (it was locked meanwhile)
+        }
+      } });
+  }
+
   // Clone: a copy of the VM's disk writes as they are now (not while a tab has it open) or as a
   // snapshot has them, with its snapshots if asked.
   async function cloneOf(id) {
@@ -299,13 +391,12 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
       await ask({ title: `Clone "${name}"`, lines: ['It\'s open in another tab: close that tab first. Or take a snapshot there: a clone can start from one while the machine runs.'] });
       return;
     }
-    const pick = el('select', { id: 'ask-from' }, ...(open ? [] : [new Option('As it is now', '')]),
-      ...from.map((m) => new Option(`From ${m.name ? `"${titleOf(m)}", ` : ''}the snapshot of ${new Date(m.created).toLocaleString()}${m.auto || m.periodic ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
+    const pick = fromField(open, from);
     const all = el('input', { type: 'checkbox', id: 'ask-snapshots' });
     const allBox = el('label', { className: 'ask-check' }, all, el('span', { textContent: `Copy its ${count(snapshots.length, 'snapshot')} too (${sizeText(snapshotBytes)})` }));
     pick.onchange = () => (allBox.hidden = snapshots.length === 0 || pick.value !== '');
     pick.onchange();
-    const more = from.length > 0 ? [el('div', { className: 'field' }, el('label', { htmlFor: 'ask-from', textContent: 'Its disk' }), pick), allBox] : [allBox];
+    const more = from.length > 0 ? [field('Its disk', pick), allBox] : [allBox];
     let made = null;
     await ask({ title: `Clone "${name}"`, name: freeName(nameText(`${name} copy`), vms), more, ok: 'Clone', stoppable: true,
       lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. They share the ${fileOfVm(vm) ? 'disk file' : 'image'}.`,

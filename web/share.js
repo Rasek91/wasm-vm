@@ -61,6 +61,15 @@ const CALL_ATTRS = 128;
 const ATTR = 80;
 const CALL_SIZE = CALL_ATTRS + 16 * ATTR;
 
+// The #share= of a page that boots a Linux guest without one in its URL (null: none): the OPFS directory share, or
+// resuming `snapshot` (its meta.json), one like it had. `own`, `foreign`: as shareOptions'. A VM (its record) that
+// was opened from a file has none of the visitor's until they say so (vms.js `noShare`), whatever its snapshots had.
+export function defaultShare({ vm = null, snapshot = null, own = null, foreign = false } = {}) {
+  if (vm?.noShare) return null;
+  const had = snapshot ? snapshot.devices?.share ?? null : 'opfs';
+  return had === null ? null : foreign || had === `opfs:${own}` ? 'own' : had.startsWith('opfs') ? had : 'pick';
+}
+
 // The page's shared directory from its URL fragment, or null with #share=off. Without #share=:
 // `fallback`'s (a #share= value), or null without one. `own`: the image's own directory (opfs.js
 // ownShare), `foreign`: it's another site's image, whose `opfs` is its own.
