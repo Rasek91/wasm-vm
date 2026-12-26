@@ -31,7 +31,10 @@
 //!             then is there after a reload; the guest's clock
 //!             catches up with the time the snapshot sat (`date` is the host's again); the same
 //!             as another engine build's; and as one's with another layout, which the page refuses,
-//!             offering "Restore the disk only": a boot with the disk as it was
+//!             offering "Restore the disk only": a boot with the disk as it was. Then automatic
+//!             snapshots, chosen in the Snapshots panel, taken every few seconds instead of every hour
+//!             (window.vmAutoSnapshots): one once something changed, none while nothing does, the
+//!             older one goes, but not once it has a name; and a reload boots, with no offer to resume one
 //!   pause     "Pause": the vCPUs' instruction count stands still, also once the tab was hidden and shown
 //!             again ("Power off" and "Reboot" say why they can't), "Resume": it grows. Then a shell
 //!             variable and "Suspend": the machine is off, the page reloaded, with nothing in its URL
@@ -1400,6 +1403,53 @@ fn snapshot(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     p.run.log("ok: the disk of a snapshot this engine can't resume restored, and the machine booted", .{});
+    try automaticSnapshots(p, arena);
+}
+
+/// Automatic snapshots, every hour and the last one kept, but looked at as if an hour were two seconds.
+fn automaticSnapshots(p: *Page, arena: std.mem.Allocator) !void {
+    _ = try p.evaluate(arena, "document.getElementById('snaps').click(), ''");
+    _ = try p.soon(arena,
+        \\(() => { const [every, keep] = document.querySelectorAll('#snapshots .snap-every select'); if (!every || every.value) return '';
+        \\  every.value = 'hour'; keep.value = '1'; every.dispatchEvent(new Event('change')); document.getElementById('snaps').click();
+        \\  return 'chosen'; })()
+    , 30) orelse {
+        p.run.log("FAIL: automatic snapshots can't be chosen, or aren't off by default", .{});
+        return error.CheckFailed;
+    };
+    // (Once the machine's record has it.)
+    _ = try p.soon(arena, "window.vmAutoSnapshots.look().then(({ why }) => (why === 'not due' ? why : ''))", 30) orelse {
+        p.run.log("FAIL: automatic snapshots, just chosen: {s}", .{try p.evaluate(arena, "window.vmAutoSnapshots.look().then(JSON.stringify)")});
+        return error.CheckFailed;
+    };
+    // `window.e2eAuto`: the ids of the automatic ones, and why there's no other now.
+    _ = try p.evaluate(arena,
+        \\window.e2eAuto = async () => ({ ids: (await window.vmSnapshot.list()).filter((m) => m.periodic).map((m) => m.id).join(), why: (await window.vmAutoSnapshots.look(2000)).why ?? '' }), ''
+    );
+    const write = "echo auto >> /root/e2e-auto && sync && echo written";
+    const newer = "window.e2eAuto().then(({{ ids }}) => (ids && ids !== '{s}' && !ids.includes(',') ? ids : ''))";
+    _ = try p.check(arena, .{ .command = write, .expect = &.{"written"} });
+    const first = try p.soon(arena, std.fmt.comptimePrint(newer, .{""}), 120) orelse "";
+    const idle = try p.soon(arena, "window.e2eAuto().then(({ why }) => (why.startsWith('nothing changed') ? why : ''))", 120) orelse "";
+    _ = try p.check(arena, .{ .command = write, .expect = &.{"written"} });
+    const second = try p.soon(arena, try std.fmt.allocPrint(arena, newer, .{first}), 120) orelse "";
+    // Named, it's the visitor's, and stays beside the next one.
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena, "window.vmSnapshot.label('{s}', {{ name: 'e2e kept', note: '' }}).then(() => '')", .{second}));
+    _ = try p.check(arena, .{ .command = write, .expect = &.{"written"} });
+    const third = try p.soon(arena, try std.fmt.allocPrint(arena, newer, .{second}), 120) orelse "";
+    const left = try p.evaluate(arena, "window.vmSnapshot.list().then((l) => l.slice(0, 2).map((m) => `${m.id}${m.name ? ` ${m.name}` : ''}`).join(', '))");
+    if (first.len == 0 or idle.len == 0 or second.len == 0 or third.len == 0 or !std.mem.eql(u8, left, try std.fmt.allocPrint(arena, "{s}, {s} e2e kept", .{ third, second }))) {
+        p.run.log("FAIL: automatic snapshots: {s}, then \"{s}\", {s}, {s}; there are {s}; {s}", .{ first, idle, second, third, left, try p.evaluate(arena, "window.e2eAuto().then(JSON.stringify)") });
+        return error.CheckFailed;
+    }
+    p.run.log("ok: automatic snapshots: {s}, then {s}, and {s} after that got a name", .{ first, second, third });
+    try p.reload(arena);
+    try p.prompt();
+    const offer = try p.evaluate(arena, "window.vmResumed ? 'resumed' : /Resume where/.test(document.body.textContent) ? 'offered' : 'booted'");
+    if (!std.mem.eql(u8, offer, "booted")) {
+        p.run.log("FAIL: an automatic snapshot after a reload: {s}", .{offer});
+        return error.CheckFailed;
+    }
 }
 
 /// Changes the image's snapshot in OPFS: `js` edits `m` (its meta.json) and `machine` ([offset,

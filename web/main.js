@@ -269,6 +269,10 @@
 // the vCPUs went on for a few seconds, as the disks move on from it then. After a tab that closed or
 // crashed, the start page and the next page of the VM offer it ("Resume where you left off").
 //
+// Automatic snapshots (autosnap.js), if the visitor chose them for the VM in "Snapshots": every so often while it runs,
+// the last few kept. They are not its state: nothing resumes one by itself, and the snapshots taken next
+// don't come from it (window.vmAutoSnapshots.look(ms), for the tests: looks now, as if one were due every `ms`).
+//
 // Pause (pause.js) stops the vCPUs until Resume, like a hidden page. Suspend saves the machine as a
 // snapshot marked `suspended` and powers it off: the VM's next start resumes that by itself, in this tab
 // ("Resume") or any other, and it goes the same way (window.vmPowerControls: pause, resume, suspend).
@@ -302,10 +306,11 @@ import { imageDisks } from './disk.js';
 import { guestDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
 import { detectKbd } from './keymap.js';
-import { SNAPSHOTS, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeSnapshot, resetPlace,
+import { SNAPSHOTS, copyBudget, diskId, engineState, exportBlob as snapshotBlob, exportSnapshot, hex, importSnapshot, listSnapshots, newId, readsMachine, removeAutomatic, removeSnapshot, resetPlace,
   labelSnapshot, saveDisks, sha256 } from './snapshot.js';
 import { cleaned, linesOf, nextName, pictureFrom, titleOf } from './snapinfo.js';
-import { askBack, showSnapshotList } from './snaplist.js';
+import { askBack, schedulePicker, showSnapshotList } from './snaplist.js';
+import { Schedule, lastOf, lookAfter, pauseText, roomFor, scheduleOf, surplus } from './autosnap.js';
 import { known, pathFrom, pathOf } from './snaptree.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { MAX_RAM, chunkCacheBytes, defaultRam, deviceGb, engineFor, hasMemory64 } from './device.js';
@@ -1813,19 +1818,24 @@ async function main() {
   let clockMs = 0; // resuming: how long ago the snapshot was taken (the guest's clock catches up, unless ?catchup=0)
   // What a snapshot taken now says of itself (snapinfo.js): the next default name unless it has one, and what
   // the display shows, or the terminal's last lines. (A picture is no reason for a snapshot to fail or wait.)
-  const aboutNow = async ({ name = '', note = '', auto, suspended }) => {
+  const aboutNow = async ({ name = '', note = '', auto, suspended, periodic }) => {
     const all = await listSnapshots(imageHex, place.snapshots);
-    const about = { name: name || (auto || suspended ? '' : nextName(all)), note, parents: known(at, all) };
+    const about = { name: name || (auto || suspended || periodic ? '' : nextName(all)), note, parents: known(at, all) };
     if (!display) return cleaned({ ...about, text: workers.length > 0 ? linesOf(activeTerm()) : '' });
     const picture = Promise.resolve(display.capture()).then((image) => image && pictureFrom(image));
     const shown = await Promise.race([picture, wait(1000)]).catch((e) => console.info(`snapshot: no picture (${e.message})`));
     return cleaned({ ...about, ...(shown ? { picture: shown } : { text: linesOf(activeTerm()) }) });
   };
+  // The automatic snapshots (below, autosnap.js), and what tells whether the machine did anything since the last.
+  const facts = () => ({ writes: (disk?.overlay?.slotWrites ?? 0) + (disk?.overlay?.cleared ?? 0), output: output.length, cpus: cpus.map(({ wallMs, idleMs }) => ({ wallMs, idleMs })) });
+  const schedule = new Schedule();
+  let taking = Promise.resolve(); // the one being taken, if any
   // The machine is off (in this page), and its disks' overlays are in OPFS: a snapshot of them alone.
   let savedOff = null; // the id of the one taken since it's off
   const canSaveDisks = () => powerState === 'off' && workers.length === 0 && image?.disks.length > 0 && overlay && !check && !window.vmNotSaved;
   // A snapshot of the machine, or of its disks if it's off. `extra`: name, note, and what else its meta.json has.
   const takeSnapshot = async (extra = {}) => {
+    if (!extra.periodic) await taking;
     if (canSaveDisks() && !snapshots.busy) {
       snapshots.busy = true;
       const t0 = performance.now();
@@ -1878,8 +1888,9 @@ async function main() {
           snapshots.done = { resolve, reject, saved: release };
           workers[0].postMessage({ type: 'snapshot', meta });
         })]);
-        // (The other two are the machine's state itself, and go once it ran on.)
-        if (!marks.auto && !marks.suspended) await stateFrom(meta);
+        schedule.mark(facts());
+        // (The first two are the machine's state itself, and go once it ran on. An automatic one is beside its way.)
+        if (!marks.auto && !marks.suspended && !marks.periodic) await stateFrom(meta);
         return { ...done, pauseMs, pausedMs, ms: performance.now() - t0 };
       } finally {
         release();
@@ -1969,11 +1980,8 @@ async function main() {
   // `edit`: the snapshot whose name to ask for.
   const showSnapshots = async (edit = null) => {
     const list = await listSnapshots(imageHex, place.snapshots);
+    const record = vm && !vm.unsaved ? await readVm(vm.id).catch(() => null) : null;
     panel.classList.remove('offer');
-    if (list.length === 0) {
-      panel.textContent = 'no snapshots of this machine';
-      return;
-    }
     // (The other engine's snapshots: the page that resumes one finds out.)
     const stuck = (m) => String(m.mem) === String(mem) && !resumes(m);
     const buttons = (m) => [
@@ -1982,11 +1990,14 @@ async function main() {
       ...(hasDisks(m) ? [{ text: 'Restore disk only', title: 'Put only the disk back to this snapshot, and boot', run: () => goBack(m, bootHere(m.id)) }] : []),
       { text: 'Export', title: 'Save it as one file, to import into another browser', run: () => exportOne(m) },
     ];
-    showSnapshotList(panel, list, { at: saved ? [saved, ...at] : at, buttons, edit, label: (m, about) => labelSnapshot(m.id, about, place.snapshots), changed: () => showSnapshots(), remove: async (m) => {
+    showSnapshotList(panel, list, { at: saved ? [saved, ...at] : at, buttons, edit,
+      head: record && !check ? schedulePicker(record, aboutSchedule(record, list), (autoSnapshots) => updateVm(vm.id, (v) => ({ ...v, autoSnapshots }))
+        .catch((e) => status(`automatic snapshots: ${e.message}`, true))) : null, label: (m, about) => labelSnapshot(m.id, about, place.snapshots), changed: () => showSnapshots(), remove: async (m) => {
       await dropSnapshot(m.id);
       logEvent('snapshot', 'info', `deleted snapshot ${m.id}`);
     } });
   };
+  const exporting = new Set(); // their ids
   const exportOne = async (m) => {
     const handle = await pickExport(m.id);
     if (handle === undefined) {
@@ -1994,6 +2005,7 @@ async function main() {
       return;
     }
     status(`exporting snapshot ${m.id}`);
+    exporting.add(m.id);
     try {
       const d = await download(m.id, handle);
       status(`exported snapshot ${m.id}: ${d.name}, ${mb(d.bytes)} MB in ${Math.round(d.ms)} ms`);
@@ -2001,6 +2013,8 @@ async function main() {
     } catch (e) {
       status(`exporting snapshot ${m.id}: ${e.message}`, true);
       logEvent('snapshot', 'error', `exporting snapshot ${m.id}: ${e.message}`);
+    } finally {
+      exporting.delete(m.id);
     }
   };
   // "Save log": the input log (with the output so far) as a file, for "Replay log".
@@ -2021,6 +2035,41 @@ async function main() {
         `${mb(blob.size)} MB`, false, 10_000);
     };
   }
+  // The automatic snapshots (autosnap.js), as the machine's record says at each look: the start page changes it too.
+  // `look()`, for the tests: at once, and every `ms` if that's given.
+  const aboutSchedule = (record, list) => [pauseText(list, ramMiB * 2 ** 20, copyBudget()),
+    scheduleOf(record) && schedule.why ? `None now: ${schedule.why}.` : ''].filter((x) => x).join(' ');
+  const cantTake = () => (window.vmNotSaved ? 'this tab\'s disk writes aren\'t kept' : screen && screen.gpu !== '2d' ? 'a 3D renderer\'s state can\'t be saved' :
+    powerState !== 'on' || readies < nCpus || hiddenPaused || finishing || saved ? 'the machine isn\'t running' : full.open ? 'the browser\'s storage is full' : snapshots.busy ? 'a snapshot is being taken' : '');
+  const lookAtSchedule = async (ms = null) => {
+    const own = scheduleOf(await readVm(vm.id));
+    const s = own && ms ? { ...own, ms } : own;
+    const list = s ? await listSnapshots(imageHex, place.snapshots) : [];
+    schedule.last = Math.max(schedule.last, lastOf(list));
+    const e = s ? await navigator.storage?.estimate?.().catch(() => null) : null;
+    const before = schedule.why;
+    const why = schedule.look(s, { facts: facts(), blocked: cantTake(), free: e?.quota > 0 ? e.quota - e.usage : null, needs: roomFor(list, ramMiB * 2 ** 20) });
+    if (/storage|busy/.test(why) && why !== before) logEvent('snapshot', /storage/.test(why) ? 'warn' : 'info', `no automatic snapshot for now: ${why}`);
+    if (why) return { why };
+    let done;
+    try {
+      const run = takeSnapshot({ periodic: true });
+      taking = run.catch(() => {});
+      const m = await run;
+      schedule.taken(m.created);
+      logEvent('snapshot', 'info', `automatic snapshot ${m.id} taken: ${mb(m.bytes)} MB in ${Math.round(m.ms)} ms (the machine paused ${Math.round(m.pausedMs)} ms)`);
+      done = { id: m.id, pausedMs: m.pausedMs };
+      // (Only now: until then the older ones were all there was. And not one that is being named or exported.)
+      const busy = [...exporting, ...[...panel.querySelectorAll('.snap-item:has(form)')].map((x) => x.dataset.id)];
+      for (const old of surplus(await listSnapshots(imageHex, place.snapshots), s.keep, busy)) await removeAutomatic(old.id, place.snapshots);
+    } catch (e) {
+      if (!done) schedule.failed(s, e.message);
+      logEvent('snapshot', 'warn', `${done ? 'deleting an older automatic snapshot' : 'no automatic snapshot'}: ${e.message}`);
+      done ??= { why: e.message };
+    }
+    if (!panel.hidden && !panel.contains(document.activeElement) && !panel.querySelector('form')) showSnapshots();
+    return done;
+  };
   document.getElementById('snaps').onclick = () => {
     panel.hidden = !panel.hidden;
     if (!panel.hidden) showSnapshots();
@@ -2188,6 +2237,21 @@ async function main() {
   // Ends the run once the output is complete: another vCPU may not have posted what it took
   // before the stopping vCPU's last output yet (give it a second).
   let finishing = false;
+  // (The first look can see all of the above.)
+  if (vm && overlay && !vm.unsaved && !check) {
+    let timer = null;
+    let looking = Promise.resolve();
+    const look = (ms = null) => {
+      clearTimeout(timer);
+      looking = looking.then(() => lookAtSchedule(ms)).catch((e) => ({ why: e.message })).finally(() => {
+        clearTimeout(timer);
+        timer = setTimeout(look, lookAfter(ms ?? Infinity), ms);
+      });
+      return looking;
+    };
+    look();
+    window.vmAutoSnapshots = { look };
+  }
   const settle = (result, then = finish, deadline = performance.now() + 1000) => {
     finishing = true;
     snapshots.stopped();

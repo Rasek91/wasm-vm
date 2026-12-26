@@ -6,6 +6,7 @@
 //
 // Names and notes are the visitor's or a file's, the pictures the guest's: they're only ever text
 // (textContent), or an <img> of a checked data: URL (snapinfo.js).
+import { EVERY, KEEP, scheduleOf, scheduled } from './autosnap.js';
 import { noteOf, pictureOf, textOf, titleOf } from './snapinfo.js';
 import { treeOf } from './snaptree.js';
 import { MAX_NAME, MAX_NOTE, nameText } from './text.js';
@@ -43,8 +44,9 @@ export function pictureBox(m) {
 
 // Fills `box` with `list` (their meta.json), for a machine whose present state has path `at` (snaptree.js).
 // `buttons(m)`: [{ text, title, disabled, run }] of one; `label(m, { name, note })` and `remove(m)` do what they
-// say (and throw), then `changed()` runs; `edit`: the id of the one whose name is asked for at once.
-export function showSnapshotList(box, list, { at = [], buttons, label, remove, changed, edit = null }) {
+// say (and throw), then `changed()` runs; `edit`: the id of the one whose name is asked for at once;
+// `head`: what comes before the list (schedulePicker).
+export function showSnapshotList(box, list, { at = [], head = null, buttons, label, remove, changed, edit = null }) {
   const problem = el('div', { className: 'problem', hidden: true });
   problem.setAttribute('role', 'alert');
   const attempt = async (f) => {
@@ -59,6 +61,7 @@ export function showSnapshotList(box, list, { at = [], buttons, label, remove, c
     }
   };
   let focus = null;
+  const unfolded = new Set([...box.querySelectorAll('details.snap-more[open]')].map((d) => d.dataset.of));
   const { current, lines } = treeOf(list, at);
   const parents = new Set(); // (their ids)
   const after = (m) => `after "${titleOf(m)}"`;
@@ -114,16 +117,51 @@ export function showSnapshotList(box, list, { at = [], buttons, label, remove, c
   };
   // (`joined`: with a line to the next item, which it comes from.)
   const item = (joined, ...children) => el('li', { className: joined ? 'joined' : '' }, ...children);
+  // (The automatic ones after a snapshot, which nothing comes from, behind one line.)
+  const aside = ({ m, branches }) => m.periodic && branches.length === 0 && m !== current;
+  const branchesOf = ({ m, branches }) => {
+    const automatic = branches.filter((entry, i) => aside(entry) && entry.parent === m && branches[i - 1]?.parent !== entry.m);
+    const others = branches.filter((entry) => !automatic.includes(entry));
+    const some = automatic.length === 1 ? '1 automatic snapshot' : `${automatic.length} automatic snapshots`;
+    const list = automatic.length > 0 && listOf(automatic, `Automatic ones ${after(m)}`);
+    const more = list && el('details', { className: 'snap-more', open: unfolded.has(m.id) || automatic.some((x) => x.m.id === edit) }, el('summary', { textContent: some }), list);
+    if (more) more.dataset.of = m.id;
+    return [...(others.length > 0 ? [listOf(others, `Others ${after(m)}`)] : []), ...(more ? [more] : [])];
+  };
   const listOf = (entries, label, ...first) => {
     const ul = el('ul', { className: 'snap-list' }, ...first, ...entries.map((entry, i) => item(entry.parent !== null && entry.parent === entries[i + 1]?.m,
-      card(entry), ...(entry.branches.length > 0 ? [listOf(entry.branches, `Others ${after(entry.m)}`)] : []))));
+      card(entry), ...branchesOf(entry))));
     ul.setAttribute('aria-label', label);
     return ul;
   };
   const now = current ? [item(true, el('div', { className: 'snap-now' }, el('b', { textContent: 'Current state' }), el('small', { textContent: after(current) })))] : [];
-  box.replaceChildren(problem, listOf(lines, 'Snapshots', ...now));
+  box.replaceChildren(problem, ...(head ? [head] : []), list.length > 0 ? listOf(lines, 'Snapshots', ...now) : el('p', { className: 'muted', textContent: 'No snapshots of this machine yet.' }));
   // (Once it's in the page.)
   focus?.();
+}
+
+// The choice of automatic snapshots of VM `vm` (its record). `note`: what to say about them now; `set(autoSnapshots)`:
+// puts the choice into the record.
+export function schedulePicker(vm, note, set) {
+  const s = scheduleOf(vm);
+  const every = el('select', {}, new Option('Off', ''), ...Object.entries(EVERY).map(([value, { text }]) => new Option(text, value)));
+  const keep = el('select', {}, ...[...new Set([...KEEP, s?.keep ?? 3])].sort((a, b) => a - b).map((n) => new Option(n === 1 ? 'the last one' : `the last ${n}`, n)));
+  const small = el('small');
+  every.value = s?.every ?? '';
+  keep.value = s?.keep ?? 3;
+  const show = () => {
+    keep.parentElement.hidden = !every.value;
+    small.textContent = [every.value ? 'Taken while the machine runs, if something changed; it pauses for that. One you name or note stays.' : '', note].filter((x) => x).join(' ');
+  };
+  const box = el('div', { className: 'snap-every' }, el('label', {}, 'Automatic snapshots', every), el('label', {}, 'Keep', keep), small);
+  every.onchange = keep.onchange = () => {
+    show();
+    // (From now on, unless only their number changes.)
+    const now = scheduled(every.value, Number(keep.value));
+    set(now && s?.every === now.every ? { ...now, since: s.since } : now);
+  };
+  show();
+  return box;
 }
 
 // Before the machine goes back to snapshot `m`: what it is now would be lost. `save()` takes a snapshot of that first

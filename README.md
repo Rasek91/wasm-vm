@@ -112,7 +112,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   after it; `?resume=1`: the variable is back and the later file gone, and what is written then is there
   after a reload. Then as if the page had been
   updated since: the snapshot of another engine build resumes too, and from one with another layout
-  "Restore the disk only" boots with the disk as it was.
+  "Restore the disk only" boots with the disk as it was. Then automatic snapshots, every few seconds:
+  one after each change, the older one deleted unless it got a name.
 - `pause`: "Pause", and the instruction count stands still, also once the tab was hidden and shown
   again; then "Suspend" and a reload: the same shell process goes on, and the saved state is gone;
   then "Force off" while a snapshot is taken, a snapshot of the machine that is off, which gets a name
@@ -1638,6 +1639,16 @@ back and forth between branches; it doesn't ask when nothing would be lost, nor 
 own along: those after it stay, after the one before it. Each has the ids of the ones it comes from
 (`parents` in its meta.json); one from before that has none and stands by itself, and so does an imported one
 unless a snapshot it comes from is here too.
+
+"Snapshots" also has automatic snapshots, per machine and off by default: every 30 minutes, every hour or
+every day while the machine runs, the last 3 (or 1, 5, 10) kept. They're marked "Automatic" in the list, beside the
+machine's way, not on it. Only they are deleted to make room for the next: one you give a name or a note is yours
+from then on. None is taken while the machine is paused, its tab is hidden (then it's paused), or in a second tab of the
+same machine; nor if it did nothing since the last snapshot, a vCPU was busy for more than half of the last minute, or
+less than twice the room it needs is left. It's taken once that's over, and "Snapshots" says why there is none.
+Nothing resumes one by itself. A snapshot pauses the machine, 0.1 to 0.3 s for the demo, and "Snapshots" says how long the last
+one did. With more RAM in use than the page can copy aside at once (an eighth of the computer's, 1 GiB at most) it
+can be a minute or more (49 s measured with 5 GiB in use).
 
 `?resume=1` resumes the VM's latest snapshot instead of booting, and `?resume=<id>` resumes a
 given one. The page must have the same image, devices, vCPUs and RAM. `?mem`, `?smp`

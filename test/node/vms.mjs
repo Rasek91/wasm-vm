@@ -181,7 +181,7 @@ const PackWorker = class {
 };
 globalThis.Worker = PackWorker;
 
-const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, labelSnapshot, listSnapshots, otherCds, readsMachine, removeSnapshot, resetPlace, restoreDisks, saveDisks, sha256, hex } =
+const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, labelSnapshot, listSnapshots, otherCds, readsMachine, removeAutomatic, removeSnapshot, resetPlace, restoreDisks, saveDisks, sha256, hex } =
   await import('../../web/snapshot.js');
 const { MAX_NAME, nameText } = await import('../../web/text.js');
 const { cameFrom, cdId, cdsOf, createVm, fileOfVm, defaultId, defaultPlace, fitsDisks, freeName, hasWrites, heldLocks, holdVm, listVms, openDefault, otherDisks, placeOf, placesOf, readVm, removeVm, showRunning,
@@ -742,6 +742,41 @@ const oldData = async (place) => {
   await oldData(legacy);
 }
 
+// An automatic snapshot (autosnap.js) goes by itself, until it has a name or a note: then it's like any other. It
+// isn't the state its VM stopped in, nor does it hide the snapshot that is.
+{
+  await oldPage();
+  await updateMeta(legacy, 'snap-old', (m) => ({ ...m, periodic: true }));
+  await labelSnapshot('snap-old', { name: '', note: '' });
+  assert.equal((await listSnapshots())[0].periodic, true);
+  await labelSnapshot('snap-old', { name: '', note: 'mine' });
+  assert.equal('periodic' in (await listSnapshots())[0], false);
+  await labelSnapshot('snap-old', { name: '', note: '' });
+  await removeAutomatic('snap-old');
+  assert.equal((await listSnapshots()).length, 1);
+  await updateMeta(legacy, 'snap-old', (m) => ({ ...m, periodic: true }));
+  // Named and about to go, at once: whichever is first.
+  const [named, gone] = await Promise.allSettled([labelSnapshot('snap-old', { name: 'a', note: '' }), removeAutomatic('snap-old')]);
+  assert.deepEqual([named.status, gone.status, (await listSnapshots())[0].name], ['fulfilled', 'fulfilled', 'a']);
+  await updateMeta(legacy, 'snap-old', ({ name: _, ...m }) => ({ ...m, periodic: true }));
+  const file = await exportBlob((await listSnapshots())[0], legacy);
+  await removeAutomatic('snap-old');
+  assert.deepEqual(await listSnapshots(), []);
+  // From a file it's one the visitor wants.
+  const vm = await openDefault(of);
+  assert.equal('periodic' in (await importSnapshot(file, { imageId, disks, place: placeOf(vm, disks), name: 'f' })), false);
+
+  await updateVm(vm.id, (r) => ({ ...r, lastRun: 5 }));
+  const stopped = async (...list) => {
+    const r = await readVm(vm.id);
+    const metas = list.map((m) => ({ bytes: 1, disks: vm.disks.map((d) => ({ id: d.base.id ?? d.id })), ...m }));
+    return [suspendedAs(r, metas)?.id, leftOffAs(r, metas)?.id, savedDisks(r, metas)];
+  };
+  const p = { id: 'p', created: 9, periodic: true };
+  assert.deepEqual(await stopped(p), [undefined, undefined, false]);
+  assert.deepEqual(await stopped(p, { id: 's', created: 8, suspended: true }), ['s', undefined, false]);
+}
+
 // The disks of a VM that is off: later writes and compaction leave what the snapshot has alone, a restore
 // brings it back, and it's no state the VM could go on from.
 {
@@ -823,6 +858,15 @@ const treeText = (list, at) => lineOf(treeOf(list, at).lines);
   assert.equal(treeText(list, ['c', 'b', 'a']), 'c b(e d) a z');
   assert.equal(treeText(list, ['b', 'a']), 'b(e d c) a z');
   assert.deepEqual([treeOf(list, ['gone', 'd']).current.id, treeOf(list, ['gone']).current, treeOf([], ['a']).lines], ['d', null, []]);
+  // Automatic ones that nothing comes from are beside the line, after the others, however new; not those something
+  // comes from, nor the one the machine is at.
+  const p = (...of) => ({ ...s(...of), periodic: true });
+  const auto = [s('a', 1), p('p', 8, 'a'), p('q', 9, 'a'), s('b', 2, 'a'), s('c', 3, 'a')];
+  assert.equal(treeText(auto), 'c a(b q p)');
+  assert.equal(treeText(auto, ['a']), 'a(c b q p)');
+  assert.equal(treeText(auto, ['p', 'a']), 'p a(c b q)');
+  assert.equal(treeText([...auto, s('d', 10, 'q', 'a')], ['b', 'a']), 'b a(d q c p)');
+  assert.equal(treeText([p('p', 1), p('q', 2)]), 'q p');
   // Without the one in the middle, those after it come from the one before it.
   assert.equal(treeText(list.filter((m) => m.id !== 'b'), ['b', 'a']), 'a(e d c) z');
   assert.deepEqual([pathFrom(list[4]), known(['x', 'b', 'a'], list)], [['e', 'd', 'b', 'a'], ['b', 'a']]);

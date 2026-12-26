@@ -28,7 +28,8 @@ const time = (m) => (Number.isFinite(m.created) ? m.created : 0);
 // `list` as a tree, for a machine whose present state has path `at`: { current (the snapshot it comes from, or
 // null), lines }. `lines` are entries { m, parent (a meta.json or null), branches: [entry] }, each followed by
 // its parent as long as they are one line: first the present state's, from it back, then the others, the
-// newest first. A snapshot's `branches` are the lines that left there, likewise; those of the deepest level have
+// newest first. A snapshot's `branches` are the lines that left there, likewise (an automatic one
+// that nothing comes from, autosnap.js, is always a branch, after the others); those of the deepest level have
 // theirs beside them (`parent` tells).
 export function treeOf(list, at = []) {
   const nodes = new Map(list.map((m) => [m.id, { m, parent: null, children: [], newest: time(m), next: null, seen: 0 }]));
@@ -50,10 +51,11 @@ export function treeOf(list, at = []) {
   for (let i = 0; i < order.length; i++) for (const c of order[i].children) order.push(c);
   for (const n of order.reverse()) if (n.parent) n.parent.newest = Math.max(n.parent.newest, n.newest);
   const newestFirst = (a, b) => b.newest - a.newest || (a.m.id < b.m.id ? 1 : -1);
+  const aside = (n) => !!n.m.periodic && n.children.length === 0;
   const current = nodes.get(pathOf({ parents: at }).find((id) => nodes.has(id))) ?? null;
   for (const n of order) {
-    n.children.sort(newestFirst);
-    n.next = n.children[0] ?? null;
+    n.children.sort((a, b) => aside(a) - aside(b) || newestFirst(a, b));
+    n.next = n.children.length > 0 && !aside(n.children[0]) ? n.children[0] : null;
   }
   // (The present state is what comes next there.)
   if (current) current.next = null;

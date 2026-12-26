@@ -58,6 +58,7 @@
 //                    and list it.)
 //   mac              the network card's MAC address, a created VM's own; none: vm.js's default
 //   settings         the settings last applied (settings.js), null: none
+//   autoSnapshots    { every, keep, since }: the automatic snapshots (autosnap.js), null or none: off
 //   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
 //   at               the snapshot its present state comes from, the one that one came from, and so on: their ids
@@ -405,10 +406,10 @@ export function vmState(vm, held, snapshots) {
 // The snapshot that is the state VM `vm` stopped in, if there is one: its newest, and it hasn't run since
 // (`lastRun`). Its meta.json says what it is: `suspended`, the visitor suspended the machine, or `auto`,
 // taken while its tab was hidden (main.js saveForDiscard), which then closed or crashed. Either goes
-// once the machine ran on from it. (Imported ones and check mode's are of other runs, and one taken
-// while the VM was off has no machine.)
+// once the machine ran on from it. (Imported ones and check mode's are of other runs, one taken
+// while the VM was off has no machine, and it ran on after the ones taken every so often.)
 const stateOf = (vm, snapshots) => {
-  const m = snapshots.find((s) => !s.imported && !s.check && !s.disksOnly);
+  const m = snapshots.find((s) => !s.imported && !s.check && !s.disksOnly && !s.periodic);
   return m && m.created >= (vm.lastRun ?? 0) ? m : null;
 };
 export const suspendedAs = (vm, snapshots) => (stateOf(vm, snapshots)?.suspended ? stateOf(vm, snapshots) : null);

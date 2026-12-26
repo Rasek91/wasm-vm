@@ -7,12 +7,13 @@
 // that is open in a tab refuses, as it does a clone of its disk as it is. The list follows what other tabs do.
 //
 // Names and URLs can come from a link: they're only ever text (textContent).
+import { pauseText } from './autosnap.js';
 import { cloneVm, cloneable } from './clone.js';
 import { errorCode } from './opfs.js';
 import { imageOfVm, settingsOfVm, sharesSettings } from './settings.js';
 import { nextName, titleOf } from './snapinfo.js';
-import { showSnapshotList } from './snaplist.js';
-import { labelSnapshot, otherCds, removeSnapshot } from './snapshot.js';
+import { schedulePicker, showSnapshotList } from './snaplist.js';
+import { copyBudget, labelSnapshot, otherCds, removeSnapshot } from './snapshot.js';
 import { nameText } from './text.js';
 import { ociRepository, ownerOf, shown } from './trust.js';
 import { fileOfVm, fitsDisks, freeName, heldLocks, leftOffAs, listVms, removeVm, snapshotsOf, updateVm, pathOfVm, usageOf, vmSnapshots, vmState } from './vms.js';
@@ -275,7 +276,8 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     byId('snaps-close').onclick = () => dialog.close();
     problem.hidden = true;
     if (!dialog.open) dialog.showModal();
-    showSnapshotList(byId('snaps-list'), list, { at: pathOfVm(vm, list), edit, changed: () => snapshotsOfVm(id),
+    showSnapshotList(byId('snaps-list'), list, { at: pathOfVm(vm, list), edit,
+      head: schedulePicker(vm, pauseText(list, (list.find((m) => !m.disksOnly)?.ram ?? 0) * 2 ** 20, copyBudget()), (autoSnapshots) => attempt(() => updateVm(id, (r) => ({ ...r, autoSnapshots })))), changed: () => snapshotsOfVm(id),
       label: (m, about) => labelSnapshot(m.id, about, snapshotsOf(vm)), remove: (m) => removeSnapshot(m.id, snapshotsOf(vm)),
       buttons: (m) => [...(m.disksOnly ? [] : [button('Resume', 'The machine goes on from there, with its disk as it was', m, resume)]),
         ...(m.check || !(m.disks?.length > 0) ? [] : [button('Restore disk only', 'Put only the disk back to this snapshot, and boot', m, restore)])] });
@@ -297,7 +299,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
       return;
     }
     const pick = el('select', { id: 'ask-from' }, ...(open ? [] : [new Option('As it is now', '')]),
-      ...from.map((m) => new Option(`From ${m.name ? `"${titleOf(m)}", ` : ''}the snapshot of ${new Date(m.created).toLocaleString()}${m.auto ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
+      ...from.map((m) => new Option(`From ${m.name ? `"${titleOf(m)}", ` : ''}the snapshot of ${new Date(m.created).toLocaleString()}${m.auto || m.periodic ? ' (automatic)' : m.suspended ? ' (suspended)' : ''}`, m.id)));
     const all = el('input', { type: 'checkbox', id: 'ask-snapshots' });
     const allBox = el('label', { className: 'ask-check' }, all, el('span', { textContent: `Copy its ${count(snapshots.length, 'snapshot')} too (${sizeText(snapshotBytes)})` }));
     pick.onchange = () => (allBox.hidden = snapshots.length === 0 || pick.value !== '');
