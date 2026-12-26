@@ -241,41 +241,40 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
   #settings fieldset { padding-left: 1em; }
 }
 
-/* Narrow windows: the power controls' labels go first */
-@media (max-width: 1540px) {
-  #power-actions .btn { width: 34px; padding: 0; gap: 0; font-size: 0; }
-  #power-actions .btn::before { width: 17px; height: 17px; }
-}
-@media (max-width: 1240px) {
-  #keys-button, #log-button { width: 36px; padding: 0; gap: 0; font-size: 0; }
-  #keys-button::before, #log-button::before { width: 18px; height: 18px; }
-  #log-button .count { position: absolute; top: -4px; right: -4px; }
-}
-/* Compact (a narrow window, a phone in landscape): the power controls and the tools in menus */
-@media (max-width: 1040px), (max-height: 500px) {
-  #menu { display: inline-flex; }
-  #power-actions, #actions { display: none; position: absolute; top: calc(100% + 6px); z-index: 40; flex-direction: column; align-items: stretch;
-    gap: 2px; min-width: 230px; max-height: calc(var(--vvh, 100dvh) - var(--bar-h, 48px) - 16px); overflow: auto; padding: 6px; margin: 0;
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
-  #power-actions { left: 0; }
-  #actions { right: 8px; top: calc(100% + 2px); }
-  #power.open #power-actions, #bar.open #actions { display: flex; }
-  #power-actions .btn, #actions .btn { justify-content: flex-start; width: 100%; min-height: 40px; padding: 0 12px; gap: 10px; font-size: 15px;
-    background: transparent; border-color: transparent; }
-  #power-actions .btn:hover, #actions .btn:hover { background: var(--surface-2); }
-  #power-actions .btn::before, #actions .btn::before { width: 18px; height: 18px; }
-}
+/* The header's buttons fit whatever its width (ui.js fitBar, its steps in data-bar), and none is
+   squeezed. First the power controls lose their labels, then the other buttons */
+#bar > :not(.grow) { flex-shrink: 0; }
+[data-bar~="1"] #power-actions .btn { width: 34px; padding: 0; gap: 0; font-size: 0; }
+[data-bar~="1"] #power-actions .btn::before { width: 17px; height: 17px; }
+[data-bar~="2"] #bar > .btn:not(#ts-login, #ts-restart) { width: 36px; padding: 0; gap: 0; font-size: 0; }
+[data-bar~="2"] #bar > .btn::before { width: 18px; height: 18px; }
+[data-bar~="2"] #log-button .count { position: absolute; top: -4px; right: -4px; }
+/* Then (and in a narrow window, or a phone in landscape) the power controls and the tools are in
+   menus, and the network's state gets shorter: a tap says it all */
+[data-bar~="3"] #menu { display: inline-flex; }
+[data-bar~="3"] :is(#power-actions, #actions) { display: none; position: absolute; top: calc(100% + 6px); z-index: 40; flex-direction: column; align-items: stretch;
+  gap: 2px; min-width: 230px; max-height: calc(var(--vvh, 100dvh) - var(--bar-h, 48px) - 16px); overflow: auto; padding: 6px; margin: 0;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+[data-bar~="3"] #power-actions { left: 0; }
+[data-bar~="3"] #actions { right: 8px; top: calc(100% + 2px); }
+[data-bar~="3"] :is(#power.open #power-actions, #bar.open #actions) { display: flex; }
+[data-bar~="3"] :is(#power-actions, #actions) .btn { justify-content: flex-start; width: 100%; min-height: 40px; padding: 0 12px; gap: 10px; font-size: 15px;
+  background: transparent; border-color: transparent; }
+[data-bar~="3"] :is(#power-actions, #actions) .btn:hover { background: var(--surface-2); }
+[data-bar~="3"] :is(#power-actions, #actions) .btn::before { width: 18px; height: 18px; }
+[data-bar~="3"] #bar > #net-state { flex-shrink: 1000; min-width: 28px; }
+/* And last there are more rows. */
+[data-bar~="4"] #bar { flex-wrap: wrap; }
 /* Phones: the status under the header (at most 2 lines; a tap shows all of it), the header's
    buttons as icons, the event log as a sheet */
 @media (max-width: 760px), (max-height: 500px) {
   #bar { gap: 4px; min-height: 44px; padding: 4px 6px; }
   .brand span { display: none; }
   .brand { padding: 4px; margin-right: 0; }
-  #bar > .btn:not(#ts-login, #ts-restart), #bar > #menu { width: 36px; min-height: 34px; padding: 0; gap: 0; font-size: 0; }
-  #bar > .btn::before { width: 18px; height: 18px; }
-  #log-button .count { position: absolute; top: -4px; right: -4px; }
-  /* (Shorter where the buttons need the room: a tap says it all.) */
-  #net-state { flex: 0 1000 auto; min-width: 28px; max-width: 40vw; }
+  #bar > .btn { min-height: 34px; }
+  /* (A little narrower before the bar takes another row.) */
+  [data-bar] #bar > .btn:not(#ts-login, #ts-restart) { flex-shrink: 1; min-width: 32px; }
+  #net-state { max-width: 40vw; }
   #ts-login, #ts-restart { min-height: 32px; padding: 0 10px; font-size: 13px; }
   #exit-node { max-width: 30vw; }
   #statusbar { order: 0; min-height: 0; padding: 2px 6px; border-top: 0; border-bottom: 1px solid var(--border); }

@@ -71,6 +71,8 @@
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
 //!             The "Keys" menu's Ctrl+Alt+F2 switches the guest to its second console and back.
+//!             "Screenshot" copies a PNG of the mode's size that isn't blank, or the console's text, and
+//!             the header has room for all of its buttons at any width.
 //!             On an image with a desktop (the desktop demo's /etc/init.d/desktop): the desktop
 //!             comes up by itself instead (window.vmDesktop: Weston's clipboard module said so, or
 //!             with `--desktop xfce` XFCE's wasmvm-x11-agent), its terminal (weston-terminal,
@@ -467,8 +469,11 @@ fn e2e(run: *Run) !void {
         // A page from the internet (--url https://...) may connect to the Wisp server on
         // 127.0.0.1 without the local network access prompt, which nobody answers here.
                                                         "--disable-features=LocalNetworkAccessChecks",
+        // WebGL without a GPU, drawn by the CPU: the display uses it, as it does for the visitors, and
+        // Chrome doesn't fall back to it by itself any more.
+        "--enable-unsafe-swiftshader",
         // Room for the display's 1024x768 canvas above the terminal.
-        "--window-size=1280,1200",
+                                                                     "--window-size=1280,1200",
     });
     if (run.env.get("CHROME_FLAGS")) |flags| {
         var it = std.mem.tokenizeAny(u8, flags, " \t");
@@ -2638,6 +2643,83 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: the canvas redrew: {d} -> {d} pixels lit; display {s}", .{
         before.lit, after.lit, try p.evaluate(arena, "JSON.stringify((({ frames, fps, flushes, width, height }) => ({ frames, fps, flushes, width, height }))(window.vmDisplay.stats()))"),
     });
+    try screenshot(p, arena);
+    try barFits(p, arena);
+}
+
+/// The "Screenshot" button: the screen as a PNG of the guest's mode on the clipboard, and with the
+/// screen closed the console's text. A 3D frame (gpu=virgl's, which the renderer puts on the canvas and
+/// which has to be drawn again to be read) needs Mesa in the guest: here the page draws one itself.
+fn screenshot(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    _ = try p.cdp.call(arena, null, "Browser.grantPermissions", .{ .permissions = &[_][]const u8{ "clipboardReadWrite", "clipboardSanitizedWrite" } });
+    _ = try p.cdp.call(arena, p.session, "Emulation.setFocusEmulationEnabled", .{ .enabled = true });
+    const checks = [_]struct { what: []const u8, js: []const u8, expect: []const u8 }{
+        .{ .what = "the screen, copied", .expect = "image/png 1024x768 lit copied", .js =
+        \\(async () => { window.vmScreenshot = null; document.getElementById('screenshot').click();
+        \\  while (!window.vmScreenshot && !document.querySelector('.toast.warn')) await new Promise((r) => setTimeout(r, 50));
+        \\  if (!window.vmScreenshot) return document.querySelector('.toast.warn').textContent;
+        \\  const [item] = await navigator.clipboard.read(), blob = await item.getType('image/png'), img = await createImageBitmap(blob);
+        \\  const ctx = new OffscreenCanvas(img.width, img.height).getContext('2d'); ctx.drawImage(img, 0, 0);
+        \\  const d = ctx.getImageData(0, 0, img.width, img.height).data; let lit = 0;
+        \\  for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 60) lit++;
+        \\  return `${blob.type} ${img.width}x${img.height} ${lit > 1000 ? 'lit' : 'blank'} ${window.vmScreenshot.copied ? 'copied' : 'saved'}`; })()
+        },
+        .{ .what = "a 3D frame", .expect = "64x48 255,0,0 0,0,255", .js =
+        \\(async () => { const { Screen } = await import('./display.js'), { screenPng } = await import('./screenshot.js');
+        \\  const screen = new Screen({ memory: { buffer: new SharedArrayBuffer(4096) }, address: 0, canvas: new OffscreenCanvas(1, 1), render: 'webgl', counts: [0, 0] });
+        \\  const gl = screen.gl, texture = gl.createTexture(), rows = new Uint8Array(64 * 48 * 4);
+        \\  for (let i = 0; i < 64 * 48; i++) rows.set(i < 64 * 24 ? [255, 0, 0, 0] : [0, 0, 255, 0], i * 4);
+        \\  gl.bindTexture(gl.TEXTURE_2D, texture); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 64, 48);
+        \\  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 48, gl.RGBA, gl.UNSIGNED_BYTE, rows);
+        \\  Object.assign(screen, { enabled: true, virgl: true }); screen.present(texture, 0, 0, 64, 48);
+        \\  const capture = () => new Promise((r) => screen.captureNext((c) => r(c && new ImageData(c.data, c.width, c.height))));
+        \\  const img = await createImageBitmap(await screenPng({ capture })), ctx = new OffscreenCanvas(64, 48).getContext('2d'); ctx.drawImage(img, 0, 0);
+        \\  const at = (y) => [...ctx.getImageData(5, y, 1, 1).data.subarray(0, 3)].join();
+        \\  return `${img.width}x${img.height} ${at(0)} ${at(47)}`; })()
+        },
+        .{ .what = "the console's text, copied", .expect = "text/plain, a prompt, copied", .js =
+        \\(async () => { window.vmScreenshot = null; window.vmTerminals.closeScreen(); document.getElementById('screenshot').click();
+        \\  while (!window.vmScreenshot) await new Promise((r) => setTimeout(r, 50));
+        \\  window.vmTerminals.openScreen(); const text = await navigator.clipboard.readText();
+        \\  return `${window.vmScreenshot.blob.type}, ${/^wasm-vm:~#/m.test(text) ? 'a prompt' : 'no prompt'}, ${window.vmScreenshot.copied ? 'copied' : 'saved'}`; })()
+        },
+    };
+    for (checks) |c| {
+        const got = try p.evaluate(arena, c.js);
+        if (!std.mem.eql(u8, got, c.expect)) {
+            run.log("FAIL: Screenshot, {s}: {s}, not {s}", .{ c.what, got, c.expect });
+            return error.CheckFailed;
+        }
+        run.log("ok: Screenshot, {s}: {s}", .{ c.what, got });
+    }
+}
+
+/// Every button of the header is in sight at every width, with all of them there (the page isn't
+/// used after this).
+fn barFits(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    p.kind = null;
+    _ = try p.evaluate(arena,
+        \\(() => { for (const e of document.querySelectorAll('#bar [hidden]:not(.menu, input, .count)')) e.hidden = false;
+        \\  document.getElementById('net-state').textContent = 'Wisp connected'; return ''; })()
+    );
+    const widths = [_]u32{ 2000, 1700, 1500, 1300, 1200, 1100, 1041, 1040, 900, 761, 600, 412, 360, 320 };
+    for (widths) |width| {
+        _ = try p.cdp.call(arena, p.session, "Emulation.setDeviceMetricsOverride", .{ .width = width, .height = 800, .deviceScaleFactor = 1, .mobile = false });
+        const out = try p.evaluate(arena,
+            \\(async () => { for (let i = 0; i < 4; i++) await new Promise((r) => requestAnimationFrame(r));
+            \\  const bar = document.getElementById('bar').getBoundingClientRect();
+            \\  return [...document.querySelectorAll('#bar :is(button, a, select, .pill)')].filter((e) => {
+            \\    const r = e.getBoundingClientRect(); return r.width > 0 && (r.width < 26 || r.left < 0 || r.right > innerWidth || r.bottom > bar.bottom); }).map((e) => e.id).join(); })()
+        );
+        if (out.len > 0) {
+            run.log("FAIL: {d} px wide, the header has no room for {s}", .{ width, out });
+            return error.CheckFailed;
+        }
+    }
+    _ = try p.cdp.call(arena, p.session, "Emulation.clearDeviceMetricsOverride", .{});
+    run.log("ok: the header has room for all its buttons at {d} widths, {d} to {d} px", .{ widths.len, widths[widths.len - 1], widths[0] });
 }
 
 /// The "Keys" menu: Ctrl+Alt+F2 shows the guest's second console, and Alt held there for the next
