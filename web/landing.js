@@ -48,7 +48,7 @@ import { imageDisks } from './disk.js';
 import { diskId, hex, listSnapshots, newId, removeSnapshot, saveDisks, sha256 } from './snapshot.js';
 import { nextName, titleOf } from './snapinfo.js';
 import { askBack, factsOf } from './snaplist.js';
-import { known } from './snaptree.js';
+import { known, sourceOf } from './snaptree.js';
 import { nameText } from './text.js';
 import { cameFrom, createVm, defaultId, defaultPlace, fileOfVm, freeName, hasWrites, heldLocks, imageDisksOf, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeLostFiles,
   sameImageDisks, savedDisks, snapshotsOf, storesOfVm, suspendedAs, vmDisks, vmLock, vmSnapshots, vmState } from './vms.js';
@@ -647,7 +647,7 @@ async function takeOff(id, about) {
     // (Without an image: as main.js names it, by the disk under its own.)
     const imageId = vm.image?.id ?? hex(await sha256(`image ${vm.disks[0].base.id}`));
     const m = await saveDisks({ disks: vmDisks(vm, disks), place: placeOf(vm, disks), meta: { id: newId(), created: Date.now(), imageId,
-      image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name, parents: known(vm.at, list), ...about, devices: { disks: vm.disks.length } } });
+      image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name, parents: known(vm.at, list), source: sourceOf(vm, list), ...about, devices: { disks: vm.disks.length } } });
     await cameFrom(id, m);
     return m;
   };

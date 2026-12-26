@@ -318,14 +318,14 @@ import { SNAPSHOTS, copyBudget, diskId, engineState, exportBlob as snapshotBlob,
 import { cleaned, linesOf, nextName, pictureFrom, titleOf } from './snapinfo.js';
 import { askBack, schedulePicker, showSnapshotList } from './snaplist.js';
 import { Schedule, lastOf, lookAfter, pauseText, roomFor, scheduleOf, surplus } from './autosnap.js';
-import { known, pathFrom, pathOf } from './snaptree.js';
+import { known, pathFrom, pathOf, resetSource, sourceOf } from './snaptree.js';
 import { OutputCompare, decodeLog, describeDiff, encodeLog, loadStoredLog, storeLog } from './replay.js';
 import { MAX_RAM, chunkCacheBytes, defaultRam, deviceGb, engineFor, hasMemory64 } from './device.js';
 import { FILE_RAM, askFile, fileDisk } from './diskfile.js';
 import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOciImage, removeOciUnused, takeAuth } from './oci.js';
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, imageKey, settingsPanel, shortImage, usedBefore } from './settings.js';
-import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, wasAnswered } from './trust.js';
+import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, takeMark, trusted, wasAnswered } from './trust.js';
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
@@ -762,8 +762,11 @@ const activeTerm = () => terms.active();
 // name (Weston, XFCE) }, and a `vm-desktop` event on window (for a page that shows the display then).
 window.vmDesktop = { up: false, ms: null, at: null, name: null };
 let machineStartedAt = 0;
+// Whose the machine is (trust.js `trusted`; main() knows): what another's copies waits for the visitor.
+let machineOwners = () => ['file'];
 const guestClipboard = new GuestClipboard({ button: document.getElementById('clipboard-button'),
   dialog: document.getElementById('clipboard'), display: () => keyDisplay, status: (text, error) => status(text, error, error ? 0 : 5000),
+  allowed: () => trusted(machineOwners()),
   onReady: (name) => {
     const at = performance.now();
     window.vmDesktop = { up: true, ms: Math.round(at - machineStartedAt), at: Math.round(at), name };
@@ -1164,7 +1167,7 @@ async function prebuiltSnapshot(image, imageHex, place, imageRam, changedDisks) 
     },
   }));
   const t0 = performance.now();
-  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, place, name: 'prebuilt boot snapshot' });
+  const m = await importSnapshot(body, { imageId: imageHex, disks: image.disks, place, name: 'prebuilt boot snapshot', from: '' });
   console.info(`prebuilt boot snapshot: ${m.id}, ${mb(loaded)} MB downloaded and imported in ${Math.round(performance.now() - t0)} ms`);
   return { ...m, prebuilt: { ...j, id: m.id, downloaded: loaded, importMs: performance.now() - t0 } };
 }
@@ -1471,16 +1474,17 @@ async function main() {
   if (hashParams.has('reset')) {
     status('discarding the disk overlays and snapshots of this machine');
     await resetPlace(imageHex, place);
+    if (vm?.source && !vm.unsaved) vm = (await updateVm(vm.id, (r) => ({ ...r, source: resetSource(r) })).catch(() => null)) ?? vm;
     hashParams.delete('reset');
     const rest = hashParams.toString();
     history.replaceState(null, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`);
   }
   // Importing a snapshot: the export file dropped on the page, picked with "Import", or ?import=.
-  // `source`: a Blob (File), a Response or a ReadableStream.
-  const importFile = async (source, name) => {
+  // `source`: a Blob (File), a Response or a ReadableStream; `from`: whose it is (snaptree.js sourceOf).
+  const importFile = async (source, name, from = 'file') => {
     status(`importing snapshot ${name}`);
     const t0 = performance.now();
-    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], place, name });
+    const m = await importSnapshot(source, { imageId: imageHex, disks: image?.disks ?? [], place, name, from });
     console.info(`imported snapshot ${m.id} (${mb(m.bytes)} MB machine) in ${Math.round(performance.now() - t0)} ms`);
     return m;
   };
@@ -1575,7 +1579,8 @@ async function main() {
     status(`fetching snapshot ${url}`);
     // (Its body is read as it's imported: a break there fails the import.)
     const response = await fetchRetry(url, { what: `?import=${url}`, read: (r) => r, patience: BOOT_PATIENCE_MS });
-    const m = await importFile(response, url);
+    const other = ownerOf([url]);
+    const m = await importFile(response, url, other === '' || /^https?:/.test(other) ? other : 'file');
     window.vmImported = m;
     if (m.disksOnly) restore = m.id;
     else resume = m.id;
@@ -1610,9 +1615,10 @@ async function main() {
   }
   // The snapshots the machine's state comes from (snaptree.js), in its record too, unless the state is only this tab's.
   let at = check ? [] : pathOf({ parents: vm?.at });
+  let source = ''; // where it was imported from (snaptree.js; below, once it's known what starts)
   const stateFrom = async (m) => {
     at = pathFrom(m);
-    if (vm && !vm.unsaved && !check && !window.vmNotSaved) await cameFrom(vm.id, m).catch((e) => console.warn(`vms: ${e.message}`));
+    if (vm && !vm.unsaved && !check && !window.vmNotSaved) await cameFrom(vm.id, { ...m, source }).catch((e) => console.warn(`vms: ${e.message}`));
   };
   // The prebuilt boot snapshot, on a visit with the image's defaults (above). `bootFresh`: this
   // page booting instead.
@@ -1797,6 +1803,9 @@ async function main() {
   const ownDir = ownShare(hex(await sha256(link.place)));
   const from = (snapshot ?? restored)?.imported?.name ?? '';
   const foreign = link.foreign || (/^https?:\/\//.test(from) && ownerOf([from]) !== '');
+  // (A disk file of the visitor's may be anybody's, and so is what a snapshot from a file brought.)
+  source = sourceOf(snapshot ?? restored ?? vm ?? {}, await listSnapshots(imageHex, place.snapshots));
+  machineOwners = () => [...link.owners, ...(ownFile ? ['file'] : []), source];
   const shareFallback = bare || check ? null : defaultShare({ vm, snapshot, own: ownDir, foreign });
   const shareAsked = new URLSearchParams(location.hash.slice(1)).has('share');
   let share;
@@ -1976,7 +1985,7 @@ async function main() {
   // the display shows, or the terminal's last lines. (A picture is no reason for a snapshot to fail or wait.)
   const aboutNow = async ({ name = '', note = '', auto, suspended, periodic }) => {
     const all = await listSnapshots(imageHex, place.snapshots);
-    const about = { name: name || (auto || suspended || periodic ? '' : nextName(all)), note, parents: known(at, all) };
+    const about = { name: name || (auto || suspended || periodic ? '' : nextName(all)), note, parents: known(at, all), source };
     if (!display) return cleaned({ ...about, text: workers.length > 0 ? linesOf(activeTerm()) : '' });
     const picture = Promise.resolve(display.capture()).then((image) => image && pictureFrom(image));
     const shown = await Promise.race([picture, wait(1000)]).catch((e) => console.info(`snapshot: no picture (${e.message})`));

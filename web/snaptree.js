@@ -23,6 +23,28 @@ export function known(path, list) {
   return pathOf({ parents: path }).filter((id) => ids.has(id));
 }
 
+// Where the state came from that `of` (a snapshot's meta.json, or a machine's record) has: '' for this
+// browser's own or the site's, another origin (trust.js ownerOf), or 'file' for a snapshot file of the
+// visitor's, which may be anybody's. It goes on in the disk after the import, so both keep it as `source`:
+// the snapshot that was imported may be deleted long before the disk is reset. (Those from before that have
+// none: then the nearest of `list` they come from that says it.)
+export function sourceOf(of, list = []) {
+  const said = (m) => {
+    if (!m?.imported) return typeof m?.source === 'string' ? m.source : null;
+    return m.imported.from ?? (m.imported.name === 'prebuilt boot snapshot' ? '' : 'file');
+  };
+  const path = pathOf({ parents: of.at ?? of.parents }).map((id) => list.find((m) => m.id === id));
+  return [of, ...path].map(said).find((s) => s !== null) ?? '';
+}
+
+// `of` (likewise) as one that came with a machine's file (export.js), whatever it says of itself: anybody can
+// have made that. The last thing done before it's written, so nothing else of the file says otherwise.
+export const fromFile = (of) => ({ ...of, source: 'file', ...(of.imported ? { imported: { ...of.imported, from: 'file' } } : {}) });
+
+// The `source` of machine `vm` (its record) once its disks and snapshots are gone. What its container image is
+// run with (a command, a proxy to pull it through) is still the file's.
+export const resetSource = (vm) => (Object.keys(vm.image?.oci ?? {}).some((k) => k !== 'oci') ? vm.source : '');
+
 const time = (m) => (Number.isFinite(m.created) ? m.created : 0);
 
 // `list` as a tree, for a machine whose present state has path `at`: { current (the snapshot it comes from, or

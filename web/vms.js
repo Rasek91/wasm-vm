@@ -65,6 +65,7 @@
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
 //   at               the snapshot its present state comes from, the one that one came from, and so on: their ids
 //                    (snaptree.js; one from before that has none)
+//   source           where that state was imported from, if it was (snaptree.js sourceOf)
 //   noShare          true: made of a machine's file (export.js) without the visitor's yes to their shared folder. A page
 //                    whose URL names none gives it none (share.js defaultShare, settings.js settingsOf)
 // }
@@ -77,7 +78,7 @@
 // disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
 import { FILES, FILE_CHUNK, dropFile, fileIds, fileLock } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove, usage } from './opfs.js';
-import { pathFrom, pathOf } from './snaptree.js';
+import { pathFrom, pathOf, sourceOf } from './snaptree.js';
 import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './snapshot.js';
 
 export const ROOT = 'wasm-vm';
@@ -189,7 +190,7 @@ export function updateVm(id, change) {
 }
 
 // VM `id`'s present state comes from snapshot `m` (its meta.json) from now on: that was taken, or it went back to it.
-export const cameFrom = (id, m) => updateVm(id, (r) => ({ ...r, at: pathFrom(m) }));
+export const cameFrom = (id, m) => updateVm(id, (r) => ({ ...r, at: pathFrom(m), source: sourceOf(m) }));
 
 // The path (snaptree.js) of the state VM `vm` is in, with snapshots `list`: a suspended one's is its snapshot.
 export function pathOfVm(vm, list) {

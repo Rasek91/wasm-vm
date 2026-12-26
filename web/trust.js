@@ -115,6 +115,7 @@ function portsText(publish, net) {
 // Returns
 //   ids, once    what needs an answer, `once` each time (names): both [] for a URL that starts at once
 //   foreign  whether the machine is somebody else's (its default shared folder isn't the visitor's)
+//   owners   whose what runs is: the other origins and "oci <repository>", for `trusted`
 //   place    what names the machine's own shared folder: its image's URLs, so it stays the same when
 //            the image gets a new version
 //   runs, network, folder   what the dialog says (texts)
@@ -130,6 +131,7 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   const asks = [];
   const runs = [];
   const remembered = [];
+  const owners = [];
   let opaque = false;
   const ask = (...parts) => asks.push(JSON.stringify(parts));
 
@@ -143,6 +145,7 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
     const inside = u.origin === 'null';
     opaque ||= inside;
     ask('run', other);
+    owners.push(other);
     runs.push(`${what[name]} ${inside ? 'in the link itself' : shown(u.href)}`);
     if (!inside && !remembered.includes(other)) remembered.push(other);
   }
@@ -152,6 +155,7 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   const repository = oci ? ociRepository(oci, page) : '';
   if (repository) {
     ask('run', `oci ${repository}`);
+    owners.push(`oci ${repository}`);
     runs.push(`the container image ${shown(oci)}`);
     remembered.push(shown(repository));
     owner = [owner, `oci ${repository}`].filter((o) => o).join(' ');
@@ -244,7 +248,7 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
 
   if (runs.length === 0) runs.push(machine ?? 'this site\'s own machine');
   const ids = asks.filter((a) => opaque || !accepted.has(a));
-  return { ids, once, opaque, foreign, place, runs, network, folder, data, start: hash.has('reset') ? 'Delete and start' : 'Start',
+  return { ids, once, opaque, foreign, owners, place, runs, network, folder, data, start: hash.has('reset') ? 'Delete and start' : 'Start',
     files: files !== '' && (ids.length > 0 || !!key), remembered: ids.length > 0 ? remembered : [] };
 }
 
@@ -263,6 +267,11 @@ export function accepted(local = globalThis.localStorage) {
     return new Set();
   }
 }
+
+// Whether all of `owners` are the site's own ('') or accepted by the visitor, by now: for what the page
+// does by itself only for those (clipboard.js). One without an origin (a program in the link itself, a
+// file) never is.
+export const trusted = (owners, ids = accepted()) => owners.every((o) => o === '' || ids.has(JSON.stringify(['run', o])));
 
 // Keeps what linkQuestion asked about as accepted.
 export function accept({ ids, opaque }, local = globalThis.localStorage) {

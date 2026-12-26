@@ -18,7 +18,7 @@
 import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
 import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
 import { fileOf, hex, overlaysStay, stableReader } from './snapshot.js';
-import { pathFrom } from './snaptree.js';
+import { pathFrom, sourceOf } from './snaptree.js';
 import { ROOT, VMS, fitsDisks, leftOffAs, locked, newMac, readVm, snapshotsOf, storesOfVm, stored, suspendedAs, vmLock, vmSnapshots, write } from './vms.js';
 
 export const COPYING = 'copying';
@@ -172,7 +172,7 @@ export async function cloneVm(id, { name, settings = null, from = null, snapshot
   const cloneId = crypto.randomUUID();
   const { default: _, ...rest } = vm;
   const record = { ...rest, id: cloneId, name, disks: vm.disks.map((d, k) => ({ ...d, store: `vms/${cloneId}/disks/${k}` })), mac: newMac(), settings,
-    created: Date.now(), lastRun: null, ...(from ? { at: pathFrom(from) } : {}) };
+    created: Date.now(), lastRun: null, source: sourceOf(from ?? vm, await vmSnapshots(vm)), ...(from ? { at: pathFrom(from) } : {}) };
   const run = () => withLock(vmLock(cloneId), 'exclusive', 'being copied', () => copy(vm, record, { from, snapshots: snapshots && !from, say, signal }));
   return withLock(vmLock(id), from ? 'shared' : 'exclusive', 'the machine is open in a tab: close it first', () => (from ? overlaysStay(run) : run()));
 }
