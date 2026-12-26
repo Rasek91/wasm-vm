@@ -411,14 +411,6 @@ async function changeShare({ add, remove }) {
   else await share.remove(remove);
 }
 
-// vCPU 0's worker, while the guest runs: one more shared folder (`add`, share.js ShareHost.add), or one
-// gone (`remove`).
-async function changeShare({ add, remove }) {
-  if (!share || ended) throw new Error('the machine isn\'t running');
-  if (add) await share.add(add);
-  else await share.remove(remove);
-}
-
 // vCPU 0's worker, every vCPU paused: saves the machine (snapshot.js saveSnapshot). Check mode's
 // disks keep their writes in memory: the snapshot keeps them.
 async function snapshot(meta) {
