@@ -35,6 +35,16 @@ body[data-power="starting"] #power-button, body[data-power="paused"] #power-butt
 #log-button .count { min-width: 18px; height: 18px; padding: 0 5px; font: 700 11px/18px var(--font); text-align: center; color: #fff;
   background: var(--err); border-radius: 999px; }
 #log-button[aria-expanded="true"], #keyboard.on, #keyboard[aria-pressed="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); background: var(--accent-soft); }
+#keys-button[aria-expanded="true"], #keys-button.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); background: var(--accent-soft); }
+/* The Keys menu, under its button (main.js puts it there): keys for the screen, so not without one in sight */
+#keys-menu { top: calc(100% + 2px); left: 6px; width: min(330px, calc(100vw - 12px)); max-height: calc(var(--vvh, 100dvh) - var(--bar-h, 48px) - 16px); overflow: auto; }
+body:has(#display.closed) :is(#keys-button, #keys-menu) { display: none; }
+#keys-menu .combos { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
+#keys-menu .keycaps { display: flex; gap: 4px; padding: 0 4px 4px; }
+#keys-menu .keycaps .btn { flex: 1; justify-content: center; min-width: 0; padding: 0 2px; background: var(--surface-2); border-color: var(--border); }
+#keys-menu .keycaps .btn:hover, #keys-menu .keycaps .btn:focus-visible { background: var(--surface-3); }
+#keys-menu .keycaps .btn.on { color: #fff; background: var(--accent); border-color: transparent; }
+#keys-menu .keycaps .btn.locked { color: #fff; background: #c26a2c; border-color: transparent; }
 #clipboard-button.new { color: var(--accent-text); background: var(--accent); border-color: transparent; }
 /* The network's state in a word or two (main.js netBadge: its class is error, warn, ok or none) */
 #net-state { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 34vw; height: 26px; padding: 0 10px;
@@ -166,7 +176,7 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #keys button:active { background: var(--surface-3); }
 #keys button.on { color: #fff; background: var(--accent); border-color: transparent; }
 #keys button.locked { color: #fff; background: #c26a2c; border-color: transparent; }
-@media (pointer: coarse) { #keys { display: flex; } }
+@media (pointer: coarse) { #keys { display: flex; } #keys-menu :is([data-mod="ctrl"], [data-mod="alt"]) { display: none; } }
 
 /* Panels: snapshots, storage, files (main.js, sharefiles.js), the registry's credentials (oci.js) */
 .panel { position: fixed; z-index: 30; top: calc(var(--bar-h, 48px) + 8px); right: 10px; width: min(680px, calc(100vw - 20px)); max-height: 62vh;
@@ -232,9 +242,14 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 }
 
 /* Narrow windows: the power controls' labels go first */
-@media (max-width: 1450px) {
+@media (max-width: 1540px) {
   #power-actions .btn { width: 34px; padding: 0; gap: 0; font-size: 0; }
   #power-actions .btn::before { width: 17px; height: 17px; }
+}
+@media (max-width: 1240px) {
+  #keys-button, #log-button { width: 36px; padding: 0; gap: 0; font-size: 0; }
+  #keys-button::before, #log-button::before { width: 18px; height: 18px; }
+  #log-button .count { position: absolute; top: -4px; right: -4px; }
 }
 /* Compact (a narrow window, a phone in landscape): the power controls and the tools in menus */
 @media (max-width: 1040px), (max-height: 500px) {
@@ -259,7 +274,8 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
   #bar > .btn:not(#ts-login, #ts-restart), #bar > #menu { width: 36px; min-height: 34px; padding: 0; gap: 0; font-size: 0; }
   #bar > .btn::before { width: 18px; height: 18px; }
   #log-button .count { position: absolute; top: -4px; right: -4px; }
-  #net-state { max-width: 40vw; }
+  /* (Shorter where the buttons need the room: a tap says it all.) */
+  #net-state { flex: 0 1000 auto; min-width: 28px; max-width: 40vw; }
   #ts-login, #ts-restart { min-height: 32px; padding: 0 10px; font-size: 13px; }
   #exit-node { max-width: 30vw; }
   #statusbar { order: 0; min-height: 0; padding: 2px 6px; border-top: 0; border-bottom: 1px solid var(--border); }

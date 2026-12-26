@@ -3,7 +3,8 @@
 // context that record what they're given. Part of `zig build test`:
 //   node test/node/display.mjs
 import assert from 'node:assert/strict';
-import { Screen, autoMode, autoScale, displayOptions, gpuKinds, keyEvents } from '../../web/display.js';
+import { readFileSync } from 'node:fs';
+import { Display, Screen, autoMode, autoScale, comboEvents, displayOptions, gpuKinds, keyEvents } from '../../web/display.js';
 
 // node has no ImageData.
 globalThis.ImageData ??= class {
@@ -150,6 +151,75 @@ const tests = {
     assert.equal(displayOptions('#display=1&kbd=hu').kbd, 'hu');
     assert.equal(displayOptions('#display=1&kbd=de-nodeadkeys').kbd, 'de-nodeadkeys');
     assert.throws(() => displayOptions('#display=1&kbd=../x'), /kbd=/);
+  },
+
+  'keys: the Keys menu\'s combinations: the modifiers in order, the key, all let go in the opposite order'() {
+    const [SYN, KEY] = [[0, 0, 0], 1];
+    // The keys pressed (+) and let go (-), a SYN between any two.
+    const order = (events) => {
+      events.forEach((e, i) => assert.equal(e[0], i % 2 ? SYN[0] : KEY));
+      return events.filter((e) => e[0] === KEY).map(([, code, down]) => `${down ? '+' : '-'}${code}`).join(' ');
+    };
+    const html = readFileSync(new URL('../../web/console.html', import.meta.url), 'utf8');
+    const menu = [...html.matchAll(/data-keys="([^"]+)"/g)].map((m) => m[1]);
+    const consoles = [59, 60, 61, 62, 63, 64, 65].map((f) => `+29 +56 +${f} -${f} -56 -29`);
+    assert.deepEqual(menu.map((combo) => order(comboEvents(combo))), ['+29 +56 +111 -111 -56 -29', '+29 +56 +14 -14 -56 -29',
+      '+56 +15 -15 -56', '+56 +62 -62 -56', '+29 +17 -17 -29', '+29 +20 -20 -29', '+29 +49 -49 -29', '+125 -125', '+99 -99', ...consoles]);
+    // A letter is the key that types it in the guest: w is where z is on a US keyboard.
+    assert.equal(order(comboEvents('ctrl+w', { kbd: 'fr' })), '+29 +44 -44 -29');
+    // With modifiers armed too; none twice, and none the visitor holds down himself is let go.
+    assert.equal(order(comboEvents('PrintScreen', { alt: true, shift: true })), '+56 +42 +99 -99 -42 -56');
+    assert.equal(order(comboEvents('alt+Tab', { alt: true, shift: true })), '+56 +42 +15 -15 -42 -56');
+    assert.equal(order(comboEvents('Meta', { meta: true })), '+125 -125');
+    assert.equal(order(comboEvents('alt+Tab', { held: new Set([56]) })), '+15 -15');
+    assert.equal(order(keyEvents('A', { shift: true, meta: true })), '+42 +125 +30 -30 -125 -42');
+  },
+
+  'keys: modifiers armed for the next key wait for it and stay with none; keys held are let go'() {
+    let armed = { ctrl: true, meta: true };
+    const sent = [];
+    const d = Object.assign(Object.create(Display.prototype), { pressed: new Set(), devices: { keyboard: 1 },
+      send: (device, events) => sent.push(...events.filter((e) => e[0] === 1).map(([, code, down]) => (down ? code : -code))),
+      modifiers: () => {
+        const taken = armed;
+        armed = {};
+        return taken;
+      } });
+    // (Shift, pressed: not the next key yet.)
+    assert.equal(d.armed(42), null);
+    d.pressed.add(42);
+    d.send(1, d.armed(33));
+    assert.deepEqual(sent.splice(0), [29, 125, 33, -33, -125, -29]);
+    assert.equal(d.armed(33), null);
+    d.pressed.add(33);
+    d.letGo();
+    assert.deepEqual(sent.splice(0), [-42, -33]);
+    d.letGo();
+    assert.deepEqual(sent, []);
+  },
+
+  'keys: on a Mac, whose browsers report no release while Cmd is held, Cmd\'s own lets go of the other keys'() {
+    const run = (apple, keys) => {
+      const sent = [];
+      const canvas = Object.assign(new EventTarget(), { style: {} });
+      globalThis.document = new EventTarget();
+      const d = Object.assign(Object.create(Display.prototype), { canvas, apple, pressed: new Set(), counters: { keys: 0 },
+        devices: { keyboard: 1 }, closed: new AbortController(), send: (device, events) => sent.push(...events.map(([, code, down]) => (down ? code : -code))) });
+      d.listen();
+      for (const key of keys) {
+        canvas.dispatchEvent(Object.assign(new Event(key[0] === '+' ? 'keydown' : 'keyup', { cancelable: true }), { code: key.slice(1), repeat: false }));
+      }
+      delete globalThis.document;
+      return sent;
+    };
+    const [META, SHIFT, A, S, D] = [125, 42, 30, 31, 32];
+    // Shift is still held after it (its release is reported); A was pressed before Cmd, S and D with it.
+    const keys = ['+ShiftLeft', '+KeyA', '+MetaLeft', '+KeyS', '+KeyD', '-MetaLeft', '-ShiftLeft'];
+    assert.deepEqual(run(true, keys), [SHIFT, A, META, S, D, -A, -S, -D, -META, -SHIFT]);
+    // Elsewhere every release comes: D is still held, and let go once.
+    assert.deepEqual(run(false, ['+MetaLeft', '+KeyS', '-KeyS', '+KeyD', '-MetaLeft', '-KeyD']), [META, S, -S, D, -META, -D]);
+    // On a Mac too, a release that comes after all isn't sent twice.
+    assert.deepEqual(run(true, ['+MetaLeft', '+KeyD', '-MetaLeft', '-KeyD']), [META, D, -D, -META]);
   },
 
   '2D: a new scanout all of it, then the damaged rectangle, counted; off clears'() {

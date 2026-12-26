@@ -58,6 +58,40 @@
     <button id="ts-restart" class="btn primary" hidden title="Tailscale's client in this page stopped: start it again. It joins the tailnet as a new node (with the auth key, or another login), and the guest gets its network back">Restart Tailscale</button>
     <select id="exit-node" hidden title="The exit node the guest reaches the internet through (#exitnode=); a change resets the guest's connections"></select>
     <button id="keyboard" class="btn" data-icon="keyboard" hidden aria-pressed="false" title="The on-screen keyboard, typing on the display">Keyboard</button>
+    <button id="keys-button" class="btn" data-icon="keycap" hidden aria-haspopup="menu" aria-expanded="false" aria-controls="keys-menu" title="Keys the browser or this device keeps for itself, for the guest's screen: Ctrl+Alt+Del, Alt+Tab, ...">Keys</button>
+    <div id="keys-menu" class="menu" role="menu" aria-label="Keys for the guest's screen" hidden>
+      <div class="combos">
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+Delete">Ctrl+Alt+Del</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+Backspace">Ctrl+Alt+Backspace</button>
+        <button class="btn" role="menuitem" data-keys="alt+Tab">Alt+Tab</button>
+        <button class="btn" role="menuitem" data-keys="alt+F4">Alt+F4</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+w">Ctrl+W</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+t">Ctrl+T</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+n">Ctrl+N</button>
+        <button class="btn" role="menuitem" data-keys="Meta">Super</button>
+        <button class="btn" role="menuitem" data-keys="PrintScreen">Print Screen</button>
+      </div>
+      <hr>
+      <div class="hint" id="keys-consoles">Ctrl+Alt+</div>
+      <div class="keycaps" role="group" aria-labelledby="keys-consoles">
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F1" aria-label="Ctrl+Alt+F1">F1</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F2" aria-label="Ctrl+Alt+F2">F2</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F3" aria-label="Ctrl+Alt+F3">F3</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F4" aria-label="Ctrl+Alt+F4">F4</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F5" aria-label="Ctrl+Alt+F5">F5</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F6" aria-label="Ctrl+Alt+F6">F6</button>
+        <button class="btn" role="menuitem" data-keys="ctrl+alt+F7" aria-label="Ctrl+Alt+F7">F7</button>
+      </div>
+      <hr>
+      <!-- (Ctrl and Alt not beside the extra keys' row, which has them: console.css) -->
+      <div class="hint" id="keys-hold">Hold for the next key</div>
+      <div class="keycaps" role="group" aria-labelledby="keys-hold">
+        <button class="btn" role="menuitemcheckbox" aria-checked="false" data-mod="ctrl" title="Ctrl for the next key (twice: until pressed again)">Ctrl</button>
+        <button class="btn" role="menuitemcheckbox" aria-checked="false" data-mod="alt" title="Alt for the next key (twice: until pressed again)">Alt</button>
+        <button class="btn" role="menuitemcheckbox" aria-checked="false" data-mod="shift" title="Shift for the next key (twice: until pressed again)">Shift</button>
+        <button class="btn" role="menuitemcheckbox" aria-checked="false" data-mod="meta" title="Super (the Windows key) for the next key (twice: until pressed again)">Super</button>
+      </div>
+    </div>
     <button id="clipboard-button" class="btn" data-icon="clipboard" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
     <button id="log-button" class="btn" data-icon="log" aria-expanded="false" aria-controls="log-panel" title="The event log: the boot, power, snapshots, the network's connects, disconnects and errors">Log<span class="count" hidden></span></button>
     <button id="menu" class="btn" data-icon="menu" aria-expanded="false" aria-controls="actions">Menu</button>
