@@ -1354,6 +1354,12 @@ xfce4-terminal) alike.
 Text the page types itself (the on-screen keyboard, the extra keys, Paste) goes through the same
 layout, each character to the key that types it there; the page knows the characters of us, gb,
 de, ch, fr, be, es, it, pt, nl, se, no, dk, pl, cz, sk, hu and ro (other layouts: a US keyboard's).
+"Keys" in the bar, while the screen is shown, has the combinations the browser or this device keeps
+for itself: Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Ctrl+W, Ctrl+T, Ctrl+N, Super, Print
+Screen, and Ctrl+Alt+F1 to F7 (the guest's consoles). Under "Hold for the next key", Ctrl, Alt, Shift
+and Super go with the next key pressed on the screen or chosen in the menu (clicked twice: with every
+key, until clicked again); on a touch screen Ctrl and Alt are in the extra keys row instead. Such a
+key and its modifiers are pressed and let go at once, so none stays pressed in the guest.
 The pointer is an absolute tablet. "Lock mouse" locks it and
 sends relative moves instead (Esc unlocks), for programs that want a mouse.
 `#display=auto` counts in the screen's own pixels: a guest pixel is `scale` of them, by default the

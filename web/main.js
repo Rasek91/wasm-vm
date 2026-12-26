@@ -151,7 +151,8 @@
 //                    keyboard, tablet and mouse fed from the canvas's keyboard, pointer and touch events (the
 //                    "Lock mouse" button locks the pointer: relative moves; touch screens: a drag holds
 //                    the left button, a long press clicks right, two fingers scroll, "Keyboard"
-//                    opens the on-screen keyboard for it), see display.js. The kernel command line gets
+//                    opens the on-screen keyboard for it; "Keys": Ctrl+Alt+Del and other keys the
+//                    browser takes), see display.js. The kernel command line gets
 //                    console=tty0 first (unless it names a tty console already): kernel messages go to
 //                    the display too, while ttyAMA0 stays the console (/dev/console). Without it the
 //                    guest has no display and no input devices. &gpu=virgl: 3D too (Mesa's virgl in
@@ -690,21 +691,31 @@ let persisted = askPersist();
 // The extra keys (touch screens, console.html): Esc, Tab, arrows and a few characters, typed into the
 // terminal as if from its keyboard (into the display while it has the keyboard: display.js); Ctrl and Alt apply to the next key, from the row or the
 // on-screen keyboard (a second tap keeps them on until a third). Taps on the row leave the focus
-// (and so the on-screen keyboard) where it is.
-const modifiers = { ctrl: 0, alt: 0 }; // 0 off, 1 the next key, 2 until tapped again
+// (and so the on-screen keyboard) where it is. The "Keys" menu (below) has the same modifiers and more,
+// for the display.
+const modifiers = { ctrl: 0, alt: 0, shift: 0, meta: 0 }; // 0 off, 1 the next key, 2 until tapped again
 const keyRow = document.getElementById('keys');
-const modifierButton = (name) => keyRow.querySelector(`[data-key="${name}"]`);
+const keysButton = document.getElementById('keys-button');
+const keysMenu = document.getElementById('keys-menu');
 const showModifiers = () => {
-  for (const name of ['ctrl', 'alt']) {
-    modifierButton(name).classList.toggle('on', modifiers[name] === 1);
-    modifierButton(name).classList.toggle('locked', modifiers[name] === 2);
+  for (const [name, state] of Object.entries(modifiers)) {
+    for (const b of [keyRow.querySelector(`[data-key="${name}"]`), keysMenu.querySelector(`[data-mod="${name}"]`)]) {
+      b?.classList.toggle('on', state === 1);
+      b?.classList.toggle('locked', state === 2);
+      if (b?.dataset.mod) b.setAttribute('aria-checked', String(state > 0));
+    }
   }
+  keysButton.classList.toggle('on', Object.values(modifiers).some(Boolean));
 };
-// Takes the modifiers for one key: { ctrl, alt }, and the one-shot ones are off again.
-const takeModifiers = () => {
-  const taken = { ctrl: modifiers.ctrl > 0, alt: modifiers.alt > 0 };
-  for (const name of ['ctrl', 'alt']) if (modifiers[name] === 1) modifiers[name] = 0;
-  if (taken.ctrl || taken.alt) showModifiers();
+const armModifier = (name) => {
+  modifiers[name] = (modifiers[name] + 1) % 3;
+  showModifiers();
+};
+// Takes the modifiers `names` for one key: { ctrl, alt, shift, meta }, and the one-shot ones are off again.
+const takeModifiers = (names = Object.keys(modifiers)) => {
+  const taken = Object.fromEntries(names.map((name) => [name, modifiers[name] > 0]));
+  for (const name of names) if (modifiers[name] === 1) modifiers[name] = 0;
+  if (Object.values(taken).some(Boolean)) showModifiers();
   return taken;
 };
 // A character with Ctrl (the control character a terminal's keyboard sends) and Alt (Esc first).
@@ -719,11 +730,11 @@ function modified(ch, { ctrl, alt }) {
   return alt ? `\x1b${ch}` : ch;
 }
 // What a modifier armed on the row does to the next key typed (one character; a longer piece, from
-// an IME, gets it on its first).
+// an IME, gets it on its first). Without the row they're the "Keys" menu's: for the display only.
 let fromRow = false; // the row's own keys have their modifiers already
 const applyModifiers = (text) => {
-  if (fromRow || !(modifiers.ctrl || modifiers.alt) || text.length === 0 || text.startsWith('\x1b')) return text;
-  return modified(text[0], takeModifiers()) + text.slice(1);
+  if (fromRow || !(modifiers.ctrl || modifiers.alt) || text.length === 0 || text.startsWith('\x1b') || keyRow.offsetHeight === 0) return text;
+  return modified(text[0], takeModifiers(['ctrl', 'alt'])) + text.slice(1);
 };
 // The extra terminals (terms.js): a tab strip above the terminal while the machine has them; the
 // extra keys type into the terminal shown.
@@ -755,8 +766,7 @@ let clipboardPort = null;
 const ARROWS = { up: 'A', down: 'B', right: 'C', left: 'D' };
 async function extraKey(key) {
   if (key === 'ctrl' || key === 'alt') {
-    modifiers[key] = (modifiers[key] + 1) % 3;
-    showModifiers();
+    armModifier(key);
     return;
   }
   // While the display has the keyboard (its canvas, or its on-screen keyboard), the keys go there.
@@ -778,7 +788,7 @@ async function extraKey(key) {
     toDisplay.typeKey(key, takeModifiers());
     return;
   }
-  const mods = takeModifiers();
+  const mods = takeModifiers(['ctrl', 'alt']);
   if (key in ARROWS) {
     // Modified arrows as xterm sends them (CSI 1;<1 + Alt 2 + Ctrl 4> A), plain ones in the cursor
     // key mode the program set (application mode: SS3 A).
@@ -802,6 +812,67 @@ for (const type of ['pointerdown', 'mousedown']) keyRow.addEventListener(type, (
 keyRow.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-key]');
   if (b) extraKey(b.dataset.key);
+});
+
+// The "Keys" menu, for a machine with a display: combinations the browser or this device keeps for
+// itself (Ctrl+Alt+Del, Alt+Tab, Ctrl+W), and modifiers for the next key, pressed on the screen or
+// chosen in the menu. The screen has the keyboard all the while (a click takes it nowhere), unless
+// the menu was opened with the keyboard: then the arrows move in it, and Esc or a choice goes back.
+const openKeys = (open) => {
+  keysMenu.hidden = !open;
+  keysButton.setAttribute('aria-expanded', String(open));
+  if (!open) return;
+  const left = keysButton.getBoundingClientRect().right - bar.getBoundingClientRect().left - keysMenu.offsetWidth;
+  keysMenu.style.left = `${Math.max(6, Math.min(left, bar.clientWidth - keysMenu.offsetWidth - 6))}px`;
+};
+const closeKeys = () => {
+  openKeys(false);
+  keyDisplay?.focus();
+};
+const keysItems = () => [...keysMenu.querySelectorAll('button')].filter((b) => b.offsetParent !== null);
+keysButton.onclick = (e) => {
+  openPower(false);
+  openMenu(false);
+  if (!keysMenu.hidden) return closeKeys();
+  openKeys(true);
+  // (detail 0: Enter or Space on the button, no click.)
+  if (e.detail === 0) keysItems()[0]?.focus();
+  else keyDisplay?.focus();
+};
+for (const b of [keysButton, keysMenu]) for (const type of ['pointerdown', 'mousedown']) b.addEventListener(type, (e) => e.preventDefault());
+keysMenu.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.mod) {
+    armModifier(b.dataset.mod);
+    return;
+  }
+  keyDisplay?.typeCombo(b.dataset.keys, takeModifiers());
+  closeKeys();
+});
+document.addEventListener('keydown', (e) => {
+  if (keysMenu.hidden) return;
+  const items = keysItems();
+  const at = items.indexOf(document.activeElement);
+  const to = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: -1 }[e.key];
+  if (e.key === 'Escape' || (at >= 0 && e.key === 'Tab')) closeKeys();
+  else if (at >= 0 && to !== undefined) items.at(to % items.length).focus();
+  else {
+    // (A key for the screen: out of its way.)
+    if (at < 0 && !['Control', 'Alt', 'Shift', 'Meta'].includes(e.key) && e.target !== keysButton) openKeys(false);
+    return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+// (dismissable, but before the clicked button's own handler, which may keep the click from the page.)
+document.addEventListener('click', (e) => {
+  if (!keysMenu.hidden && e.isTrusted && !keysMenu.contains(e.target) && !keysButton.contains(e.target)) openKeys(false);
+}, true);
+// (The guest takes no keys while it's paused or off.)
+addEventListener('vm-power', ({ detail: { state } }) => {
+  keysButton.disabled = !['on', 'stopping', 'rebooting'].includes(state);
+  if (keysButton.disabled) openKeys(false);
 });
 
 // This page's engine `m` (32 or 64), fetched once: { hash (SHA-256, hex), state() (snapshot.js
@@ -2420,6 +2491,7 @@ async function main() {
               window: (enginePages + ramPages) * 65536, windowBytes: windowPages * 65536 } });
           window.vmDisplay = keyDisplay = display;
           display.clipboard = guestClipboard;
+          keysButton.hidden = false;
           document.getElementById('screen').focus();
         }
         // Replaying, the network's messages come from the log.

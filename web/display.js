@@ -60,7 +60,9 @@
 // hidden text field, which opens the on-screen keyboard: what it types goes to the guest's keyboard
 // as the keys that type it on the guest's layout (kbd=, with Shift or AltGr where needed), and the
 // page's extra keys (Esc, Tab, Ctrl, Alt, arrows: main.js) go to the display while it has the
-// keyboard. While the on-screen keyboard
+// keyboard, as do the "Keys" menu's (Ctrl+Alt+Del, Alt+Tab: main.js) always. Such keys go as one batch,
+// pressed and let go: the engine takes a batch whole or not at all, so no modifier stays pressed in
+// the guest, whatever happens to the page after it. While the on-screen keyboard
 // is open the terminal below is hidden and an auto display keeps its mode (the canvas shrinks).
 // vCPU 0's worker (DisplayHost): attaches the devices and hands the batches to the engine.
 
@@ -133,31 +135,49 @@ const KEYS = {
 const SHIFT = KEYS.ShiftLeft;
 const CTRL = KEYS.ControlLeft;
 const ALT = KEYS.AltLeft;
-
+const META = KEYS.MetaLeft;
 const ALTGR = KEYS.AltRight;
+const METAS = [META, KEYS.MetaRight];
+const MODIFIERS = new Set([CTRL, KEYS.ControlRight, SHIFT, KEYS.ShiftRight, ALT, ALTGR, ...METAS]);
 
 // Characters every layout types with the same key: [code, with Shift, with AltGr] (the rest: keymap.js).
 const SPACES = { ' ': [KEYS.Space, false, false], '\n': [KEYS.Enter, false, false], '\r': [KEYS.Enter, false, false],
   '\t': [KEYS.Tab, false, false] };
 // KeyboardEvent.key to a code where the event has no code (on-screen keyboards), and the page's
-// extra keys (main.js).
+// extra keys and "Keys" menu (main.js).
 const NAMED = { Enter: KEYS.Enter, Backspace: KEYS.Backspace, Tab: KEYS.Tab, Escape: KEYS.Escape, Delete: KEYS.Delete,
   ArrowUp: KEYS.ArrowUp, ArrowDown: KEYS.ArrowDown, ArrowLeft: KEYS.ArrowLeft, ArrowRight: KEYS.ArrowRight, Home: KEYS.Home,
   End: KEYS.End, PageUp: KEYS.PageUp, PageDown: KEYS.PageDown, esc: KEYS.Escape, tab: KEYS.Tab, up: KEYS.ArrowUp,
-  down: KEYS.ArrowDown, left: KEYS.ArrowLeft, right: KEYS.ArrowRight };
+  down: KEYS.ArrowDown, left: KEYS.ArrowLeft, right: KEYS.ArrowRight, PrintScreen: KEYS.PrintScreen, Meta: META };
+for (let n = 1; n <= 12; n++) NAMED[`F${n}`] = KEYS[`F${n}`];
 
-// The keyboard's events for character or named key `key` with `ctrl` and `alt` (and Shift or AltGr
-// where the character needs them on keyboard layout `kbd`, keymap.js), with a SYN after each, or
-// null for one the layout doesn't have.
-export function keyEvents(key, { ctrl = false, alt = false, kbd = 'us' } = {}) {
-  const [code, shift, altGr] = NAMED[key] !== undefined ? [NAMED[key], false, false] : SPACES[key] ?? layoutChars(kbd).get(key) ?? [];
-  if (code === undefined) return null;
-  const mods = [ctrl && CTRL, alt && ALT, shift && SHIFT, altGr && ALTGR].filter(Boolean);
+// The keyboard's events for evdev code `code` with modifiers, with a SYN after each: the modifiers
+// pressed, then the key, all let go in the opposite order. Not those in `held`, which the visitor
+// holds down already and lets go later.
+function chord(code, { ctrl = false, alt = false, shift = false, meta = false, altGr = false }, held = new Set()) {
+  const mods = [ctrl && CTRL, alt && ALT, shift && SHIFT, meta && META, altGr && ALTGR].filter((m) => m && m !== code && !held.has(m));
   const events = [];
   for (const m of mods) events.push([EV_KEY, m, 1], SYN);
   events.push([EV_KEY, code, 1], SYN, [EV_KEY, code, 0]);
   for (const m of mods.reverse()) events.push(SYN, [EV_KEY, m, 0]);
   return events;
+}
+
+// The keyboard's events (chord) for character or named key `key` with the modifiers `mods` ({ ctrl,
+// alt, shift, meta }), and Shift or AltGr where the character needs them on keyboard layout `kbd`
+// (keymap.js); null for one the layout doesn't have.
+export function keyEvents(key, { kbd = 'us', held, ...mods } = {}) {
+  const [code, shift, altGr] = NAMED[key] !== undefined ? [NAMED[key], false, false] : SPACES[key] ?? layoutChars(kbd).get(key) ?? [];
+  if (code === undefined) return null;
+  return chord(code, { ...mods, shift: shift || mods.shift, altGr }, held);
+}
+
+// keyEvents for a combination as the "Keys" menu names them (console.html's data-keys): modifiers and
+// a key, 'ctrl+alt+Delete', 'ctrl+w' (the key that types w on the guest's layout), 'Meta'.
+export function comboEvents(combo, options = {}) {
+  const mods = combo.split('+');
+  const key = mods.pop();
+  return keyEvents(key, { ...options, ...Object.fromEntries(mods.map((m) => [m, true])) });
 }
 
 // gpu.zig Display, as u32 indexes (and the cursor image's byte offset).
@@ -567,8 +587,8 @@ function boxOf(element) {
 // Main thread: shows the display at `address` (vm.js attachGpu) of `memory` on `canvas` (with
 // `cursorCanvas` for the cursor, inside `area`), and sends input to vCPU 0's worker with
 // `post(message)`; `devices` are the input devices' indexes ({ keyboard, tablet, mouse }).
-// `keyboardButton` opens the on-screen keyboard for the display; `modifiers()` takes the Ctrl and
-// Alt the page's extra keys armed for the next key ({ ctrl, alt }; main.js).
+// `keyboardButton` opens the on-screen keyboard for the display; `modifiers()` takes the modifiers
+// the page's extra keys and "Keys" menu armed for the next key ({ ctrl, alt, shift, meta }; main.js).
 export class Display {
   constructor({ memory, address, area, canvas, cursorCanvas, lockButton, keyboardButton = null, modifiers = null, devices,
     options, post, virgl = null }) {
@@ -621,6 +641,7 @@ export class Display {
         counts: this.counts, virgl }, [offscreen]);
     }
     this.pressed = new Set();
+    this.apple = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
     this.buttons = new Set();
     this.pending = null; // the pointer's position not yet sent ([x, y] on the tablet's scale)
     this.wheel = 0;
@@ -861,6 +882,13 @@ export class Display {
       e.preventDefault();
       // The guest repeats held keys itself.
       if (e.repeat) return;
+      const armed = down && this.armed(code);
+      if (armed) {
+        this.counters.keys++;
+        this.send(this.devices.keyboard, armed);
+        return;
+      }
+      if (!down && METAS.includes(code)) this.commandUp();
       if (down) this.pressed.add(code);
       else if (!this.pressed.delete(code)) return;
       this.counters.keys++;
@@ -871,10 +899,12 @@ export class Display {
     c.addEventListener('keyup', (e) => key(e, false));
     c.addEventListener('paste', (e) => this.pasted(e));
     // Keys and buttons held when the canvas loses the focus are let go.
-    c.addEventListener('blur', () => {
-      for (const code of this.pressed) this.send(this.devices.keyboard, [[EV_KEY, code, 0]]);
-      this.pressed.clear();
-    });
+    c.addEventListener('blur', () => this.letGo());
+    // Also without the blur: fullscreen ends while Esc is held (the browser may keep its release for
+    // itself), a phone's screen goes off.
+    for (const type of ['fullscreenchange', 'webkitfullscreenchange', 'visibilitychange']) {
+      document.addEventListener(type, () => this.letGo(), { signal: this.closed.signal });
+    }
     c.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch') {
         this.touchMove(e);
@@ -930,6 +960,35 @@ export class Display {
       this.placeCursor();
     }, { signal: this.closed.signal });
     this.listenKeyboard();
+  }
+
+  // Lets go of the keys held down (on the canvas, and on a keyboard typing into the hidden text
+  // field), but not of those in `keep`.
+  letGo(keep = new Set()) {
+    const release = (pressed, send) => {
+      for (const code of pressed) {
+        if (keep.has(code)) continue;
+        pressed.delete(code);
+        send([[EV_KEY, code, 0]]);
+      }
+    };
+    release(this.pressed, (events) => this.send(this.devices.keyboard, events));
+    release(this.inputPressed ?? new Set(), (events) => this.typed(events));
+  }
+
+  // Cmd was let go: Apple's systems don't tell the browser when a key is released while Cmd is held (its
+  // keyup never comes), so the guest would go on repeating it. A key still held is let go too:
+  // nothing tells the two apart. Other systems report every release.
+  commandUp() {
+    if (this.apple) this.letGo(MODIFIERS);
+  }
+
+  // Key `code`, just pressed on a keyboard, with the modifiers armed for the next key: pressed and let
+  // go at once. Null without any, or for a modifier itself (they wait for the key after it).
+  armed(code) {
+    if (MODIFIERS.has(code)) return null;
+    const mods = this.modifiers?.() ?? {};
+    return Object.values(mods).some(Boolean) ? chord(code, mods, this.pressed) : null;
   }
 
   // Touch. A finger down moves the pointer there; then lifted soon it clicks (left), moved it holds
@@ -1107,6 +1166,13 @@ export class Display {
       if (code === undefined) return;
       e.preventDefault();
       if (e.repeat) return;
+      const armed = down && this.armed(code);
+      if (armed) {
+        this.counters.keys++;
+        this.typed(armed);
+        return;
+      }
+      if (!down && METAS.includes(code)) this.commandUp();
       if (down) this.inputPressed.add(code);
       else if (!this.inputPressed.delete(code)) return;
       this.counters.keys++;
@@ -1122,8 +1188,7 @@ export class Display {
     input.addEventListener('focus', () => show(true));
     input.addEventListener('blur', () => {
       show(false);
-      for (const code of this.inputPressed) this.typed([[EV_KEY, code, 0]]);
-      this.inputPressed.clear();
+      this.letGo();
       input.value = '';
       last = '';
     });
@@ -1162,6 +1227,11 @@ export class Display {
     return document.activeElement === this.canvas || this.typing();
   }
 
+  // Gives the display the keyboard, unless it has it (the on-screen keyboard stays open).
+  focus() {
+    if (!this.hasKeyboard()) this.canvas.focus({ preventScroll: true });
+  }
+
   // Types `text` as the keys of the guest's keyboard layout (kbd=), each character with the
   // modifiers the extra keys armed; characters the layout doesn't have are left out (counted in
   // `untyped`).
@@ -1178,9 +1248,17 @@ export class Display {
   }
 
   // Types character or named key `key` (Enter, Backspace, an extra key's esc, tab, up, down, left,
-  // right) with `mods` ({ ctrl, alt }).
+  // right) with `mods` ({ ctrl, alt, shift, meta }).
   typeKey(key, mods = {}) {
-    const events = keyEvents(key, { ...mods, kbd: this.options.kbd });
+    this.typeEvents(keyEvents(key, { ...mods, kbd: this.options.kbd, held: this.pressed }));
+  }
+
+  // Types a combination (comboEvents) with `mods` as well.
+  typeCombo(combo, mods = {}) {
+    this.typeEvents(comboEvents(combo, { ...mods, kbd: this.options.kbd, held: this.pressed }));
+  }
+
+  typeEvents(events) {
     if (!events) return;
     this.counters.typed++;
     this.typed(events);

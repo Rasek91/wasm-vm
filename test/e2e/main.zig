@@ -70,11 +70,13 @@
 //!             with the mode and the link the guest gave it
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
+//!             The "Keys" menu's Ctrl+Alt+F2 switches the guest to its second console and back.
 //!             On an image with a desktop (the desktop demo's /etc/init.d/desktop): the desktop
 //!             comes up by itself instead (window.vmDesktop: Weston's clipboard module said so, or
 //!             with `--desktop xfce` XFCE's wasmvm-x11-agent), its terminal (weston-terminal,
 //!             xfce4-terminal) runs, its window is on the canvas, and keys typed on the canvas reach
-//!             its shell; then the page with `#desktop=0` alone (the image's own display, vm.json's
+//!             its shell (on XFCE the "Keys" menu's Alt+Tab also goes back from a second window to
+//!             the first); then the page with `#desktop=0` alone (the image's own display, vm.json's
 //!             "display"): no desktop, and tty1 as above
 //!   link      a link that names another site's image and a folder of the visitor's: the page asks
 //!             first, with Cancel focused, having asked that site for nothing, and Cancel starts
@@ -2489,6 +2491,8 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
         after = (try canvasNow(p, arena)) orelse return error.BadAnswer;
     }
     run.log("ok: the desktop redrew: {d} -> {d} pixels lit", .{ before.lit, after.lit });
+    // (Weston's switcher isn't on Alt+Tab.)
+    if (run.options.desktop == .xfce) try altTab(p, arena);
 
     // #desktop=0: the image's display still, without the desktop.
     try p.open(arena, .desktop_off);
@@ -2501,6 +2505,34 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
     const console = try waitCanvas(p, arena, 1000, null, 60);
     run.log("ok: #desktop=0: no desktop, the canvas shows the console: {d}x{d}, {d} pixels lit", .{ console.width, console.height, console.lit });
     try displayConsole(p, arena);
+}
+
+/// XFCE: a second terminal opens over the first and has the keyboard, and the "Keys" menu's Alt+Tab
+/// gives it back to the first one's window.
+fn altTab(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    _ = try p.check(arena, .{ .command = "active() { xprop -root _NET_ACTIVE_WINDOW | sed 's/.*# //; s/,.*//'; }; first=$(active); echo \"first: $first\"", .expect = &.{"first: 0x"} });
+    _ = try p.command(arena, "(xfce4-terminal --disable-server > /tmp/second.log 2>&1 &)", 30);
+    const steps = [_]struct { op: []const u8, what: []const u8, timeout_s: u32 }{
+        .{ .op = "!=", .what = "a second window has the keyboard", .timeout_s = 120 },
+        .{ .op = "=", .what = "Alt+Tab from the Keys menu went back to the first window", .timeout_s = 60 },
+    };
+    for (steps, 0..) |step, i| {
+        if (i == 1) _ = try p.evaluate(arena, "document.getElementById('keys-button').click(), document.querySelector('#keys-menu [data-keys=\"alt+Tab\"]').click(), ''");
+        const active = try std.fmt.allocPrint(arena, "now=$(active); [ \"${{now%0x0}}\" ] && [ \"$now\" {s} \"$first\" ] && echo active-$((6*7))", .{step.op});
+        const deadline = run.seconds() + @as(f64, @floatFromInt(step.timeout_s));
+        while (true) {
+            const text, _ = try p.command(arena, active, 30);
+            if (std.mem.find(u8, text, "active-42") != null) break;
+            if (run.seconds() > deadline) {
+                run.log("FAIL: not within {d} s: {s}", .{ step.timeout_s, step.what });
+                _ = p.check(arena, .{ .command = "active; xprop -root _NET_CLIENT_LIST_STACKING; cat /tmp/second.log", .show = true }) catch {};
+                return error.Timeout;
+            }
+            try run.io.sleep(.fromMilliseconds(500), .awake);
+        }
+        run.log("ok: {s}", .{step.what});
+    }
 }
 
 /// Whether the image has a desktop that starts by itself (the desktop demo's service).
@@ -2588,6 +2620,7 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
         }
         try run.io.sleep(.fromMilliseconds(500), .awake);
     }
+    try keysMenu(p, arena);
     const before = (try canvasNow(p, arena)) orelse return error.BadAnswer;
     const from = run.output.items.len;
     const t0 = run.seconds();
@@ -2605,6 +2638,43 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: the canvas redrew: {d} -> {d} pixels lit; display {s}", .{
         before.lit, after.lit, try p.evaluate(arena, "JSON.stringify((({ frames, fps, flushes, width, height }) => ({ frames, fps, flushes, width, height }))(window.vmDisplay.stats()))"),
     });
+}
+
+/// The "Keys" menu: Ctrl+Alt+F2 shows the guest's second console, and Alt held there for the next
+/// key, F1 pressed on the canvas, the first one again (where the keys typed next show that no
+/// modifier stayed pressed).
+fn keysMenu(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    // (A console that nothing opened yet isn't there to switch to.)
+    _ = try p.check(arena, .{ .command = "echo second > /dev/tty2; cat /sys/class/tty/tty0/active", .expect = &.{"tty1"} });
+    const choose = "document.getElementById('keys-button').click(), document.querySelector('#keys-menu [{s}]').click(), document.activeElement.id";
+    const focused = try p.evaluate(arena, std.fmt.comptimePrint(choose, .{"data-keys=\"ctrl+alt+F2\""}));
+    if (!std.mem.eql(u8, focused, "screen")) {
+        run.log("FAIL: after a choice in the Keys menu the focus is on \"{s}\", not on the screen", .{focused});
+        return error.CheckFailed;
+    }
+    try consoleShown(p, arena, "tty2");
+    _ = try p.evaluate(arena, std.fmt.comptimePrint(choose, .{"data-mod=\"alt\""}));
+    _ = try p.evaluate(arena, "document.getElementById('keys-button').click(), ''");
+    for ([_][]const u8{ "rawKeyDown", "keyUp" }) |event| {
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchKeyEvent", .{ .type = event, .key = "F1", .code = "F1", .windowsVirtualKeyCode = 112 });
+        try run.io.sleep(.fromMilliseconds(20), .awake);
+    }
+    try consoleShown(p, arena, "tty1");
+    run.log("ok: the Keys menu: Ctrl+Alt+F2 showed the guest's second console, Alt held for F1 the first", .{});
+}
+
+/// Waits until the guest's display shows the console `want` (tty<n>).
+fn consoleShown(p: *Page, arena: std.mem.Allocator, want: []const u8) !void {
+    const deadline = p.run.seconds() + 30;
+    while (true) {
+        const text, _ = try p.command(arena, "cat /sys/class/tty/tty0/active", 30);
+        if (std.mem.find(u8, text, want) != null) return;
+        if (p.run.seconds() > deadline) {
+            p.run.log("FAIL: the display doesn't show {s}: {s}", .{ want, text });
+            return error.Timeout;
+        }
+    }
 }
 
 /// The most vCPUs (`smp.max_cpus`) on each engine: an SMP workload on all of them.
