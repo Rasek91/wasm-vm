@@ -2121,6 +2121,12 @@ test "armv84.elf: RDM, DotProd, FlagM, LRCPC2 and DC CVAP against a model, on 1 
     }
 }
 
+test "fp16.elf: half precision, FMLAL, FCMLA and FJCVTZS against a model" {
+    const t = try runBare(@embedFile("fp16.elf"));
+    defer t.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("fp16 ok\n", t.out.buffered());
+}
+
 test "ipi.elf: PSCI, SGIs, code and TLB invalidation across vCPUs" {
     for ([_]u32{ 1, 4 }) |n| {
         const t = try runSmp(@embedFile("ipi.elf"), n, 0);

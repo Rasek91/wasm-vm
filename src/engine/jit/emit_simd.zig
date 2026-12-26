@@ -125,6 +125,8 @@ pub const Op = enum(u32) {
     i16x8_abs = 0x80,
     i16x8_q15mulr_sat_s = 0x82,
     i16x8_neg = 0x81,
+    i16x8_narrow_i32x4_s = 0x85,
+    i16x8_narrow_i32x4_u = 0x86,
     i16x8_extend_low_i8x16_s = 0x87,
     i16x8_extend_high_i8x16_s = 0x88,
     i16x8_extend_low_i8x16_u = 0x89,
@@ -2052,9 +2054,9 @@ fn permute(insn: u32, q: bool, size: u2, n: u5, m: u5) ?Program {
 fn modifiedImmediate(insn: u32) ?Program {
     const op_bit = insn >> 29 & 1 == 1;
     const cmode = insn >> 12 & 0xf;
-    if (insn >> 11 & 1 == 1) return null;
+    const half = insn >> 11 & 1 == 1; // FMOV (half precision)
     const imm8 = (insn >> 16 & 7) << 5 | (insn >> 5 & 0x1f);
-    const imm = simd.expandImm(op_bit, cmode, imm8);
+    const imm = if (half) simd.fpExpandImm(imm8, 16) * 0x0001_0001_0001_0001 else simd.expandImm(op_bit, cmode, imm8);
     const c = @as(u128, imm) << 64 | imm;
     var p: Program = .init(keepOf(insn >> 30 & 1 == 1));
     switch (cmode) {

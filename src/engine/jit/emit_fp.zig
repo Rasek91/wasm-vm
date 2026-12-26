@@ -19,7 +19,8 @@
 //! The interpreter (check mode's reference) keeps the software path, so check mode compares the
 //! two.
 //!
-//! Integer and data movement instructions are jit/emit_simd.zig.
+//! Half precision arithmetic, the complex numbers' instructions and FJCVTZS are
+//! jit/emit_fp16.zig, integer and data movement instructions jit/emit_simd.zig.
 
 const std = @import("std");
 const emit = @import("emit.zig");
@@ -27,6 +28,7 @@ const ir = @import("../ir/ir.zig");
 const simd = @import("../cpu/a64/simd.zig");
 const fp = @import("../cpu/fp.zig");
 const es = @import("emit_simd.zig");
+const fp16 = @import("emit_fp16.zig");
 const Op = es.Op;
 const Writer = emit.Writer;
 
@@ -35,6 +37,7 @@ const Writer = emit.Writer;
 pub fn emitInline(f: anytype, k: ir.Ref, o: ir.Simd) bool {
     const insn = o.insn;
     if (insn >> 25 & 7 != 0b111) return false;
+    if (fp16.emitInline(f, k, o)) return true;
     if (insn >> 28 & 1 == 1) {
         if (insn >> 30 & 1 == 0) return scalarFp(f, k, o);
         // AdvSIMD scalar FP: the vector forms on one element (the encodings are the vector ones
@@ -48,7 +51,7 @@ pub fn emitInline(f: anytype, k: ir.Ref, o: ir.Simd) bool {
 
 /// The active lanes of an operation: single or double precision, in the low `bits` bits
 /// (32 or 64 for scalars, 64 or 128 for vectors).
-const Lanes = struct {
+pub const Lanes = struct {
     double: bool,
     bits: u32,
 
@@ -146,35 +149,35 @@ const FOp = enum {
 };
 
 // v128 scratch locals.
-const X = 0;
-const Y = 1;
-const R = 2;
-const C = 3;
+pub const X = 0;
+pub const Y = 1;
+pub const R = 2;
+pub const C = 3;
 // Dekker's product, and the multiply-add's halves.
-const T0 = 4;
-const T1 = 5;
-const T2 = 6;
-const T3 = 7;
-const T4 = 8;
-const T5 = 9;
-const OK = 10;
-const IX = 11;
+pub const T0 = 4;
+pub const T1 = 5;
+pub const T2 = 6;
+pub const T3 = 7;
+pub const T4 = 8;
+pub const T5 = 9;
+pub const OK = 10;
+pub const IX = 11;
 
 // Emission helpers.
 
-fn get(f: anytype, i: u32) void {
+pub fn get(f: anytype, i: u32) void {
     f.w.local(.local_get, f.vlocal(i));
 }
 
-fn set(f: anytype, i: u32) void {
+pub fn set(f: anytype, i: u32) void {
     f.w.local(.local_set, f.vlocal(i));
 }
 
-fn tee(f: anytype, i: u32) void {
+pub fn tee(f: anytype, i: u32) void {
     f.w.local(.local_tee, f.vlocal(i));
 }
 
-fn sop(f: anytype, o: Op) void {
+pub fn sop(f: anytype, o: Op) void {
     es.op(f.w, o);
 }
 
@@ -182,11 +185,11 @@ fn fop(f: anytype, l: Lanes, x: FOp) void {
     es.op(f.w, l.op(x));
 }
 
-fn konst(f: anytype, c: u128) void {
+pub fn konst(f: anytype, c: u128) void {
     es.constant(f.w, c);
 }
 
-fn ld(f: anytype, n: u5) void {
+pub fn ld(f: anytype, n: u5) void {
     f.getV(n);
 }
 
@@ -227,7 +230,7 @@ fn notNaN(f: anytype, l: Lanes, i: u32) void {
 
 /// Opens the fallback structure: `block [i64] (block (guard) ...`. Inside, `bail*` leave for
 /// the helper; `end` closes it.
-fn begin(f: anytype, result: bool, fpcr_guard: bool) void {
+pub fn begin(f: anytype, result: bool, fpcr_guard: bool) void {
     const w: *Writer = f.w;
     w.op(.block);
     w.byte(if (result) @intFromEnum(emit.ValType.i64) else emit.void_block);
@@ -240,13 +243,13 @@ fn begin(f: anytype, result: bool, fpcr_guard: bool) void {
 }
 
 /// Leaves for the helper if the i32 on the stack is non-zero.
-fn bailIf(f: anytype) void {
+pub fn bailIf(f: anytype) void {
     f.w.op(.br_if);
     f.w.uleb(0);
 }
 
 /// Leaves for the helper unless every lane in `keep` of the mask on the stack is set.
-fn bailUnless(f: anytype, keep: u128) void {
+pub fn bailUnless(f: anytype, keep: u128) void {
     sop(f, .v128_not);
     konst(f, keep);
     sop(f, .v128_and);
@@ -256,7 +259,7 @@ fn bailUnless(f: anytype, keep: u128) void {
 
 /// Closes the structure: the fast path's end (with its result on the stack, if any), then the
 /// helper call.
-fn end(f: anytype, k: ir.Ref, o: ir.Simd, result: bool) void {
+pub fn end(f: anytype, k: ir.Ref, o: ir.Simd, result: bool) void {
     const w: *Writer = f.w;
     w.op(.br);
     w.uleb(1);
@@ -268,7 +271,7 @@ fn end(f: anytype, k: ir.Ref, o: ir.Simd, result: bool) void {
 }
 
 /// Raises IXC if any lane in `keep` of the mask on the stack is set.
-fn inexact(f: anytype, keep: u128) void {
+pub fn inexact(f: anytype, keep: u128) void {
     if (keep != std.math.maxInt(u128)) {
         konst(f, keep);
         sop(f, .v128_and);
@@ -277,7 +280,7 @@ fn inexact(f: anytype, keep: u128) void {
 }
 
 /// Vd = local i (its bits outside `keep` cleared).
-fn store(f: anytype, i: u32, d: u5, keep: u128) void {
+pub fn store(f: anytype, i: u32, d: u5, keep: u128) void {
     f.w.local(.local_get, emit.state_local);
     get(f, i);
     if (keep != std.math.maxInt(u128)) {
@@ -353,7 +356,7 @@ fn split(f: anytype, x: u32, hi: u32, lo: u32) void {
 const Arith = enum { add, sub, mul, div, nmul, abd };
 
 /// Vd = Vn op Vm (X, Y), or with Y already in its local if `y_set`.
-fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5, d: u5, y_set: bool) void {
+pub fn arith(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, kind: Arith, n: u5, m: u5, d: u5, y_set: bool) void {
     begin(f, false, true);
     if (!y_set) {
         ld(f, m);
@@ -645,11 +648,10 @@ fn compare(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, c: Compare, absolute: bo
     end(f, k, o, false);
 }
 
-/// Vd = Va + Vn * Vm, single precision (FMLA, FMLS, FMADD, FMSUB, FNMADD, FNMSUB): `prepare`
-/// has loaded X, Y and C (negated as the instruction says).
-fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) void {
+/// Vd = C + X * Y (loaded by the caller, negated as the instruction says), single precision
+/// (FMLA, FMLS, FMADD, FMSUB, FNMADD, FNMSUB), or (FRSQRTS) the half of that.
+pub fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
     begin(f, false, true);
-    prepare.load(f);
     const dl: Lanes = .{ .double = true, .bits = 128 };
     const halves: u32 = if (l.bits == 128) 2 else 1;
     for (0..halves) |h| {
@@ -733,7 +735,7 @@ fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) 
         f.w.bytes(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
         set(f, R);
     }
-    if (halved(prepare)) {
+    if (halve) {
         // Exact unless the halved result is tiny (zeros stay zeros).
         absBelow(f, l, R, 0x1p-125);
         isZero(f, l, R);
@@ -751,7 +753,7 @@ fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) 
     end(f, k, o, false);
 }
 
-/// Vd = Va + Vn * Vm, double precision: `prepare` has loaded X, Y and C as for `mulAdd`. Wasm
+/// Vd = C + X * Y (or the half of that), double precision, as `mulAdd`. Wasm
 /// has no fused multiply-add, so it is emulated (Boldo and Melquiond, "Emulation of FMA and
 /// correctly rounded sums: proved algorithms using rounding to odd"): with the exact product
 /// uh + ul (Dekker), th + tl = C + uh (TwoSum) and s + t = tl + ul (TwoSum), the result is
@@ -760,9 +762,8 @@ fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) 
 /// same on one lane, tested against cpu/fp.zig). Operands, products and results are kept far
 /// from overflow and from the denormal range (where the splits and the flags would differ);
 /// NaNs, infinities and zero products fail those checks too.
-fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: anytype) void {
+pub fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
     begin(f, false, true);
-    prepare.load(f);
     get(f, X);
     get(f, Y);
     fop(f, l, .mul);
@@ -855,7 +856,7 @@ fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, prepare: any
     get(f, T2);
     sop(f, .v128_bitselect);
     set(f, R);
-    if (halved(prepare)) {
+    if (halve) {
         get(f, R);
         konst(f, l.splat(0.5));
         fop(f, l, .mul);
@@ -1140,7 +1141,8 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
             },
             0b0_0_11111, 0b0_1_11111 => { // FRECPS, FRSQRTS: 2 - Vn * Vm, (3 - Vn * Vm) / 2
                 const step: StepFma = .{ .n = n, .m = m, .rsqrt = key == 0b0_1_11111, .double = sz };
-                if (sz) mulAddDouble(f, k, o, l, d, step) else mulAdd(f, k, o, l, d, step);
+                step.load(f);
+                if (sz) mulAddDouble(f, k, o, l, d, step.rsqrt) else mulAdd(f, k, o, l, d, step.rsqrt);
             },
             0b0_0_11100 => compare(f, k, o, l, .eq, false, n, m, d),
             0b1_0_11100 => compare(f, k, o, l, .ge, false, n, m, d),
@@ -1150,7 +1152,8 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
             0b0_0_11001, 0b0_1_11001 => { // FMLA, FMLS
                 if (sz and !q or scalar) return false;
                 const fma: VectorFma = .{ .n = n, .m = m, .d = d, .negate = key == 0b0_1_11001, .double = sz };
-                if (sz) mulAddDouble(f, k, o, l, d, fma) else mulAdd(f, k, o, l, d, fma);
+                fma.load(f);
+                if (sz) mulAddDouble(f, k, o, l, d, false) else mulAdd(f, k, o, l, d, false);
             },
             else => return false,
         }
@@ -1421,7 +1424,8 @@ fn indexedFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool, q: bool, u: bool, 
         0b0_0001, 0b0_0101 => {
             if (double and !q and !scalar) return false;
             const fma: VectorFma = .{ .n = n, .m = rm, .d = d, .negate = opcode == 0b0101, .element = index, .double = double };
-            if (double) mulAddDouble(f, k, o, l, d, fma) else mulAdd(f, k, o, l, d, fma);
+            fma.load(f);
+            if (double) mulAddDouble(f, k, o, l, d, false) else mulAdd(f, k, o, l, d, false);
         },
         else => return false,
     }
@@ -1449,7 +1453,7 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
         }
         return true;
     }
-    if (ftype >= 2) return false; // half precision arithmetic (FP16)
+    if (ftype >= 2) return false; // half precision arithmetic
     const l: Lanes = .{ .double = ftype == 1, .bits = if (ftype == 1) 64 else 32 };
     const n: u5 = @truncate(insn >> 5);
     const m: u5 = @truncate(insn >> 16);
@@ -1459,7 +1463,8 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
         const o1 = insn >> 21 & 1 == 1;
         const o0 = insn >> 15 & 1 == 1;
         const fma: ScalarFma = .{ .n = n, .m = m, .a = @truncate(insn >> 10), .negate_addend = o1, .negate_product = o0 != o1, .double = l.double };
-        if (l.double) mulAddDouble(f, k, o, l, d, fma) else mulAdd(f, k, o, l, d, fma);
+        fma.load(f);
+        if (l.double) mulAddDouble(f, k, o, l, d, false) else mulAdd(f, k, o, l, d, false);
         return true;
     }
     if (insn >> 10 & 0x1f == 0b10000) {
@@ -1570,7 +1575,7 @@ fn lane64(f: anytype, n: u5, i: u8) void {
 }
 
 /// Vd = the i64 on the stack (the state local below it), the upper half cleared.
-fn storeScalar(f: anytype, d: u5) void {
+pub fn storeScalar(f: anytype, d: u5) void {
     sop(f, .i64x2_splat);
     konst(f, es.lowBits(64));
     sop(f, .v128_and);
@@ -1908,11 +1913,6 @@ const StepFma = struct {
         set(f, C);
     }
 };
-
-/// Whether a multiply-add's result is halved (FRSQRTS).
-fn halved(prepare: anytype) bool {
-    return @TypeOf(prepare) == StepFma and prepare.rsqrt;
-}
 
 /// FRECPE, FRSQRTE (vector and scalar): the Arm ARM's 8-bit estimates (`fp.recipEstimate`,
 /// `fp.rsqrtEstimate`), which raise nothing, for normal operands with normal results (positive

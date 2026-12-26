@@ -1,8 +1,8 @@
-//! The FP and AdvSIMD instructions of ARMv8.0-A, the rounding doubling multiply-accumulates
-//! (FEAT_RDM) and the dot products (FEAT_DotProd) of later versions (not the half-precision
-//! arithmetic, FEAT_FP16, or anything newer), and the Cryptographic Extension's (AES, PMULL,
-//! SHA-1, SHA-256, SHA-512, SHA-3: cpu/a64/crypto.zig): their decoding and their reference
-//! semantics on the vCPU state.
+//! The FP and AdvSIMD instructions of ARMv8.0-A, of later versions the rounding doubling
+//! multiply-accumulates (FEAT_RDM), the dot products (FEAT_DotProd), the half-precision
+//! arithmetic (FEAT_FP16, FEAT_FHM), the complex numbers (FEAT_FCMA) and FJCVTZS (FEAT_JSCVT),
+//! and the Cryptographic Extension's (AES, PMULL, SHA-1, SHA-256, SHA-512, SHA-3:
+//! cpu/a64/crypto.zig): their decoding and their reference semantics on the vCPU state.
 //!
 //! The decoder (a64/lower_fp.zig) lowers each instruction to one IR `simd` op that names it by
 //! its encoding, plus the general-purpose register reads and writes it needs, and loads and
@@ -45,6 +45,8 @@ pub const Io = struct {
         none,
         x: u5,
         nzcv,
+        /// Wn is the low half of the result, NZCV the high half.
+        w_nzcv: u5,
     };
 };
 
@@ -233,7 +235,7 @@ fn esizeOf(size: u32) u32 {
     return @as(u32, 8) << @intCast(size);
 }
 
-/// FP lanes: the format of `esize` bits.
+/// FP lanes: the format of `esize` bits (16, 32 or 64).
 fn FpType(comptime esize: u32) type {
     return std.meta.Int(.unsigned, esize);
 }
@@ -267,6 +269,7 @@ fn advsimdVector(c: *Ctx) Error!void {
     if (!c.bit(21)) {
         if (c.bit(15)) return if (c.bit(10)) threeSameExtra(c, false) else undef();
         if (c.field(23, 21) == 0 and c.bit(10)) return copy(c);
+        if (isThreeSameHalf(c)) return threeSameFp(c, false, true);
         if (c.bit(29)) {
             if (c.field(23, 22) == 0 and !c.bit(10)) return extract(c);
             return undef();
@@ -282,10 +285,16 @@ fn advsimdVector(c: *Ctx) Error!void {
             0b10000 => return twoRegMisc(c, false),
             0b11000 => return acrossLanes(c),
             0b10100 => return aes(c),
-            else => return undef(), // FP16
+            0b11100 => if (c.bit(22)) return twoRegMiscFp(c, false, true),
+            else => {},
         }
     }
     return undef();
+}
+
+/// Whether an encoding with bits 21 and 15 clear is three same of half precision (FEAT_FP16).
+fn isThreeSameHalf(c: *const Ctx) bool {
+    return c.bit(22) and !c.bit(14) and c.bit(10);
 }
 
 fn advsimdScalar(c: *Ctx) Error!void {
@@ -299,7 +308,8 @@ fn advsimdScalar(c: *Ctx) Error!void {
         if (c.field(23, 21) == 0 and !c.bit(15) and c.bit(10)) return scalarCopy(c);
         if (c.field(23, 22) == 0 and !c.bit(15) and c.field(11, 10) == 0) return shaThree(c);
         if (c.bit(15) and c.bit(10)) return threeSameExtra(c, true);
-        return undef(); // FP16
+        if (!c.bit(15) and isThreeSameHalf(c)) return threeSameFp(c, true, true);
+        return undef();
     }
     if (c.field(11, 10) == 0) return threeDifferent(c, true);
     if (c.bit(10)) return threeSame(c, true);
@@ -308,7 +318,8 @@ fn advsimdScalar(c: *Ctx) Error!void {
             0b10000 => return twoRegMisc(c, true),
             0b11000 => return scalarPairwise(c),
             0b10100 => return shaTwo(c),
-            else => return undef(),
+            0b11100 => if (c.bit(22)) return twoRegMiscFp(c, true, true),
+            else => {},
         }
     }
     return undef();
@@ -332,14 +343,19 @@ fn scalarFp(c: *Ctx) Error!void {
     };
 }
 
-/// The scalar FP type field: 32 or 64 bits (half precision arithmetic is FEAT_FP16).
-fn fpSize(c: *const Ctx) Error!u32 {
-    if (c.bit(31)) return undef(); // M
+/// The scalar FP type field: 32, 64 or 16 bits (FEAT_FP16).
+fn fpType(c: *const Ctx) Error!u32 {
     return switch (c.field(23, 22)) {
         0b00 => 32,
         0b01 => 64,
+        0b11 => 16,
         else => undef(),
     };
+}
+
+fn fpSize(c: *const Ctx) Error!u32 {
+    if (c.bit(31)) return undef(); // M
+    return fpType(c);
 }
 
 fn fpDp2(c: *Ctx) Error!void {
@@ -348,7 +364,7 @@ fn fpDp2(c: *Ctx) Error!void {
     if (opcode > 0b1000) return undef();
     const s = c.s orelse return;
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             const x: T = @truncate(vget(s, c.rn()));
             const y: T = @truncate(vget(s, c.rm()));
@@ -377,7 +393,7 @@ fn fpDp3(c: *Ctx) Error!void {
     const o1 = c.bit(21);
     const o0 = c.bit(15);
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             var x: T = @truncate(vget(s, c.rn()));
             const y: T = @truncate(vget(s, c.rm()));
@@ -420,7 +436,7 @@ fn fpDp1(c: *Ctx) Error!void {
     }
     const s = c.s orelse return;
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             const x: T = @truncate(vget(s, c.rn()));
             const e = &c.env;
@@ -452,7 +468,7 @@ fn fpCompare(c: *Ctx) Error!void {
     const with_zero = c.bit(3);
     const signal = c.bit(4);
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             const x: T = @truncate(vget(s, c.rn()));
             const y: T = if (with_zero) 0 else @truncate(vget(s, c.rm()));
@@ -472,7 +488,7 @@ fn fpCondCompare(c: *Ctx) Error!void {
         return;
     }
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             c.result = fp.nzcv(fp.compare(T, @truncate(vget(s, c.rn())), @truncate(vget(s, c.rm())), c.bit(4), &c.env));
         },
@@ -529,8 +545,8 @@ pub fn fpExpandImm(imm8: u32, esize: u32) u64 {
     };
 }
 
-/// FCVT{N,P,M,Z,A}{S,U}, SCVTF, UCVTF (scalar, integer), and FMOV between general-purpose and
-/// FP registers.
+/// FCVT{N,P,M,Z,A}{S,U}, SCVTF, UCVTF (scalar, integer), FMOV between general-purpose and FP
+/// registers, and FJCVTZS (FEAT_JSCVT).
 fn fpInt(c: *Ctx) Error!void {
     const sf = c.bit(31);
     const ftype = c.field(23, 22);
@@ -539,12 +555,14 @@ fn fpInt(c: *Ctx) Error!void {
     const int_bits: u8 = if (sf) 64 else 32;
     switch (opcode) {
         0b110, 0b111 => {
-            // FMOV: W <-> S, X <-> D, X <-> V.D[1].
-            const kind: enum { s, d, top } = switch (@as(u32, @intFromBool(sf)) << 4 | ftype << 2 | rmode) {
+            // FMOV: W <-> S, X <-> D, X <-> V.D[1], W or X <-> H.
+            const kind: enum { h, s, d, top } = switch (@as(u32, @intFromBool(sf)) << 4 | ftype << 2 | rmode) {
                 0b0_00_00 => .s,
                 0b1_01_00 => .d,
                 0b1_10_01 => .top,
-                else => return undef(), // half precision (FP16)
+                0b0_11_00, 0b1_11_00 => .h,
+                0b0_01_11 => return if (opcode == 0b110) toInt32Js(c) else undef(),
+                else => return undef(),
             };
             const to_gp = opcode == 0b110;
             if (to_gp) c.io.out = .{ .x = c.rd() } else c.io.in = .{ .x = c.rn() };
@@ -552,11 +570,13 @@ fn fpInt(c: *Ctx) Error!void {
             if (to_gp) {
                 const v = vget(s, c.rn());
                 c.result = switch (kind) {
+                    .h => @as(u16, @truncate(v)),
                     .s => @as(u32, @truncate(v)),
                     .d => @truncate(v),
                     .top => @truncate(v >> 64),
                 };
             } else switch (kind) {
+                .h => vset(s, c.rd(), c.a, 16),
                 .s => vset(s, c.rd(), c.a & 0xffff_ffff, 32),
                 .d => vset(s, c.rd(), c.a, 64),
                 .top => s.v[c.rd()] = s.v[c.rd()] & mask(64) | @as(u128, c.a) << 64,
@@ -565,11 +585,7 @@ fn fpInt(c: *Ctx) Error!void {
         },
         else => {},
     }
-    const esize: u32 = switch (ftype) {
-        0b00 => 32,
-        0b01 => 64,
-        else => return undef(),
-    };
+    const esize = try fpType(c);
     const to_int = opcode & 0b110 != 0b010;
     if (opcode >= 0b100 and rmode != 0) return undef(); // FCVTA*: rmode 00 only
     if ((opcode == 0b010 or opcode == 0b011) and rmode != 0) return undef();
@@ -577,7 +593,7 @@ fn fpInt(c: *Ctx) Error!void {
     const s = c.s orelse return;
     const unsigned = opcode & 1 == 1;
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             if (to_int) {
                 const mode: fp.Rounding = if (opcode >= 0b100) .tie_away else @enumFromInt(rmode);
@@ -590,14 +606,18 @@ fn fpInt(c: *Ctx) Error!void {
     }
 }
 
+/// FJCVTZS: NZCV is Z if the conversion was exact, else no flag.
+fn toInt32Js(c: *Ctx) Error!void {
+    c.io.out = .{ .w_nzcv = c.rd() };
+    const s = c.s orelse return;
+    const value, const exact = fp.toInt32Js(@truncate(vget(s, c.rn())), &c.env);
+    c.result = value | @as(u64, @intFromBool(exact)) << (32 + 30);
+}
+
 /// SCVTF, UCVTF, FCVTZS, FCVTZU (scalar, fixed-point).
 fn fpFixed(c: *Ctx) Error!void {
     const sf = c.bit(31);
-    const esize: u32 = switch (c.field(23, 22)) {
-        0b00 => 32,
-        0b01 => 64,
-        else => return undef(),
-    };
+    const esize = try fpType(c);
     const scale = c.field(15, 10);
     if (!sf and scale < 32) return undef();
     const fbits: u8 = @intCast(64 - scale);
@@ -612,7 +632,7 @@ fn fpFixed(c: *Ctx) Error!void {
     const s = c.s orelse return;
     const unsigned = kind & 1 == 1;
     switch (esize) {
-        inline 32, 64 => |n| {
+        inline 16, 32, 64 => |n| {
             const T = FpType(n);
             if (to_int) {
                 c.result = fp.toFixed(T, @truncate(vget(s, c.rn())), fbits, unsigned, int_bits, &c.env, .zero);
@@ -636,7 +656,7 @@ fn threeSame(c: *Ctx, scalar: bool) Error!void {
     const u = c.bit(29);
     const size = c.field(23, 22);
     const opcode = c.field(15, 11);
-    if (opcode >= 0b11000) return threeSameFp(c, scalar);
+    if (opcode >= 0b11000) return threeSameFp(c, scalar, false);
     const q = c.bit(30);
     const esize = esizeOf(size);
     if (scalar) {
@@ -737,8 +757,8 @@ fn threeSame(c: *Ctx, scalar: bool) Error!void {
     vset(s, c.rd(), r, bits);
 }
 
-/// Three same extra: SQRDMLAH, SQRDMLSH (FEAT_RDM), SDOT, UDOT (FEAT_DotProd). (FCMLA, FCADD,
-/// USDOT and the matrix products are not implemented.)
+/// Three same extra: SQRDMLAH, SQRDMLSH (FEAT_RDM), SDOT, UDOT (FEAT_DotProd), FCMLA, FCADD
+/// (FEAT_FCMA). (USDOT and the matrix products are not implemented.)
 fn threeSameExtra(c: *Ctx, scalar: bool) Error!void {
     const u = c.bit(29);
     const size = c.field(23, 22);
@@ -746,6 +766,10 @@ fn threeSameExtra(c: *Ctx, scalar: bool) Error!void {
     switch (opcode) {
         0b0000, 0b0001 => if (!u or size == 0 or size == 3) return undef(),
         0b0010 => if (scalar or size != 2) return undef(),
+        0b1000...0b1011, 0b1100, 0b1110 => {
+            if (scalar or !u or size == 0 or (size == 3 and !c.bit(30))) return undef();
+            return complex(c, esizeOf(size), c.rm(), null);
+        },
         else => return undef(),
     }
     const s = c.s orelse return;
@@ -786,6 +810,71 @@ fn dot(acc: u128, x: u128, i: u32, group: u64, is_signed: bool) i128 {
     return v;
 }
 
+/// FCMLA, with every pair of lanes of Vm or the pair `index` of Vrm for all, and FCADD: the
+/// lanes are pairs of a real (even) and an imaginary part.
+fn complex(c: *Ctx, esize: u32, rm: u32, index: ?u32) Error!void {
+    const s = c.s orelse return;
+    const x = vget(s, c.rn());
+    const y = vget(s, rm);
+    const d = vget(s, c.rd());
+    const bits = vsize(c);
+    const e = &c.env;
+    var r: u128 = 0;
+    switch (esize) {
+        inline 16, 32, 64 => |w| {
+            const T = FpType(w);
+            for (0..bits / w / 2) |k| {
+                const re: u32 = @intCast(2 * k);
+                const im = re + 1;
+                const j = 2 * (index orelse @as(u32, @intCast(k)));
+                const y_re: T = @truncate(elem(y, w, j));
+                const y_im: T = @truncate(elem(y, w, j + 1));
+                if (index == null and c.bit(14) and c.bit(13)) {
+                    // FCADD: Vn plus Vm rotated by 90 or (bit 12) 270 degrees.
+                    const a = if (c.bit(12)) y_im else fp.neg(T, y_im);
+                    const b = if (c.bit(12)) fp.neg(T, y_re) else y_re;
+                    put(&r, w, re, fp.add(T, @truncate(elem(x, w, re)), a, e));
+                    put(&r, w, im, fp.add(T, @truncate(elem(x, w, im)), b, e));
+                    continue;
+                }
+                // FCMLA: the real or (rotated by 90 or 270 degrees) the imaginary part of Vn
+                // times Vm, rotated.
+                const rot = if (index == null) c.field(12, 11) else c.field(14, 13);
+                const f: T = @truncate(elem(x, w, if (rot & 1 == 0) re else im));
+                const a, const b = switch (@as(u2, @intCast(rot))) {
+                    0 => .{ y_re, y_im },
+                    1 => .{ fp.neg(T, y_im), y_re },
+                    2 => .{ fp.neg(T, y_re), fp.neg(T, y_im) },
+                    3 => .{ y_im, fp.neg(T, y_re) },
+                };
+                put(&r, w, re, fp.mulAdd(T, @truncate(elem(d, w, re)), f, a, e));
+                put(&r, w, im, fp.mulAdd(T, @truncate(elem(d, w, im)), f, b, e));
+            }
+        },
+        else => unreachable,
+    }
+    vset(s, c.rd(), r, bits);
+}
+
+/// FMLAL, FMLSL and (with `upper`) FMLAL2, FMLSL2 (FEAT_FHM): products of the lower or upper
+/// halves' half precision lanes (or of the element `index` of Vrm) onto single precision ones.
+fn mulAddLong(c: *Ctx, negate: bool, upper: bool, rm: u32, index: ?u32) Error!void {
+    const s = c.s orelse return;
+    const x = vget(s, c.rn());
+    const y = vget(s, rm);
+    const d = vget(s, c.rd());
+    const n = vsize(c) / 32;
+    var r: u128 = 0;
+    for (0..n) |k| {
+        const i: u32 = @intCast(k);
+        const j = if (upper) n + i else i;
+        const a: u16 = @truncate(elem(x, 16, j));
+        const b: u16 = @truncate(elem(y, 16, index orelse j));
+        put(&r, 32, i, fp.mulAddLong(@truncate(elem(d, 32, i)), if (negate) fp.neg(u16, a) else a, b, &c.env));
+    }
+    vset(s, c.rd(), r, vsize(c));
+}
+
 /// Carry-less multiplication of two bytes (PMUL, PMULL).
 fn polyMul(a: u64, b: u64) u64 {
     var r: u64 = 0;
@@ -795,13 +884,18 @@ fn polyMul(a: u64, b: u64) u64 {
     return r;
 }
 
-/// FP three same (vector and scalar).
-fn threeSameFp(c: *Ctx, scalar: bool) Error!void {
+/// FP three same (vector and scalar), of single and double or of `half` precision, whose
+/// encodings are apart, with the same opcodes.
+fn threeSameFp(c: *Ctx, scalar: bool, half: bool) Error!void {
     const u = c.bit(29);
     const a_bit = c.bit(23);
-    const sz = c.bit(22);
-    const opcode = c.field(15, 11);
+    const sz = c.bit(22) and !half;
+    const opcode = c.field(13, 11) | 0b11000;
     const key = @as(u32, @intFromBool(u)) << 6 | @as(u32, @intFromBool(a_bit)) << 5 | opcode;
+    if (!half and !scalar and !sz) switch (key) {
+        0b0_0_11101, 0b0_1_11101, 0b1_0_11001, 0b1_1_11001 => return mulAddLong(c, a_bit, u, c.rm(), null),
+        else => {},
+    };
     const Op = enum { maxnm, fmla, add, mulx, cmeq, max, recps, minnm, fmls, sub, min, rsqrts, maxnmp, addp, mul, cmge, acge, maxp, div, minnmp, abd, cmgt, acgt, minp };
     const op: Op = switch (key) {
         0b0_0_11000 => .maxnm,
@@ -835,7 +929,7 @@ fn threeSameFp(c: *Ctx, scalar: bool) Error!void {
         else => return undef(),
     } else if (sz and !c.bit(30)) return undef();
     const s = c.s orelse return;
-    const esize: u32 = if (sz) 64 else 32;
+    const esize: u32 = if (half) 16 else if (sz) 64 else 32;
     const bits: u32 = if (scalar) esize else vsize(c);
     const n = bits / esize;
     const x = vget(s, c.rn());
@@ -843,7 +937,7 @@ fn threeSameFp(c: *Ctx, scalar: bool) Error!void {
     const d = vget(s, c.rd());
     var r: u128 = 0;
     switch (esize) {
-        inline 32, 64 => |w| {
+        inline 16, 32, 64 => |w| {
             const T = FpType(w);
             const e = &c.env;
             for (0..n) |k| {
@@ -1064,7 +1158,7 @@ fn twoRegMisc(c: *Ctx, scalar: bool) Error!void {
     if (opcode >= 0b01100 and (opcode != 0b10010 and opcode != 0b10011 and opcode != 0b10100) and
         (opcode >= 0b10110 or size >= 2))
     {
-        return twoRegMiscFp(c, scalar);
+        return twoRegMiscFp(c, scalar, false);
     }
     const Op = enum { rev64, rev16, rev32, addlp, adalp, suqadd, usqadd, cls, clz, cnt, not, rbit, sqabs, sqneg, cmgt0, cmeq0, cmlt0, cmge0, cmle0, abs, neg, xtn, sqxtn, uqxtn, sqxtun, shll };
     const op: Op = switch (@as(u32, @intFromBool(u)) << 5 | opcode) {
@@ -1199,10 +1293,12 @@ fn twoRegMisc(c: *Ctx, scalar: bool) Error!void {
     vset(s, c.rd(), r, bits);
 }
 
-fn twoRegMiscFp(c: *Ctx, scalar: bool) Error!void {
+/// FP two-register miscellaneous (vector and scalar), of single and double or of `half`
+/// precision, whose encodings are apart, with the same opcodes.
+fn twoRegMiscFp(c: *Ctx, scalar: bool, half: bool) Error!void {
     const u = c.bit(29);
     const size = c.field(23, 22);
-    const sz = size & 1 == 1;
+    const sz = size & 1 == 1 and !half;
     const opcode = c.field(16, 12);
     const q = c.bit(30);
     const Op = enum { cvtn, cvtl, cvtxn, rintn, rintm, rintp, rintz, rinta, rintx, rinti, cvtns, cvtms, cvtas, cvtps, cvtzs, cvtnu, cvtmu, cvtau, cvtpu, cvtzu, scvtf, ucvtf, cmgt0, cmeq0, cmlt0, cmge0, cmle0, fabs, fneg, urecpe, ursqrte, recpe, rsqrte, recpx, sqrt };
@@ -1243,6 +1339,10 @@ fn twoRegMiscFp(c: *Ctx, scalar: bool) Error!void {
         0b1_1_11101 => .rsqrte,
         0b1_1_11111 => .sqrt,
         else => return undef(),
+    };
+    if (half) switch (op) {
+        .cvtn, .cvtl, .cvtxn, .urecpe, .ursqrte => return undef(),
+        else => {},
     };
     if (scalar) switch (op) {
         .cvtn, .cvtl, .rintn, .rintm, .rintp, .rintz, .rinta, .rintx, .rinti, .fabs, .fneg, .urecpe, .ursqrte, .sqrt => return undef(),
@@ -1302,12 +1402,12 @@ fn twoRegMiscFp(c: *Ctx, scalar: bool) Error!void {
         },
         else => {},
     }
-    const esize: u32 = if (sz) 64 else 32;
+    const esize: u32 = if (half) 16 else if (sz) 64 else 32;
     const bits: u32 = if (scalar) esize else vsize(c);
     const n = bits / esize;
     var r: u128 = 0;
     switch (esize) {
-        inline 32, 64 => |w| {
+        inline 16, 32, 64 => |w| {
             const T = FpType(w);
             const ones: T = std.math.maxInt(T);
             for (0..n) |k| {
@@ -1360,33 +1460,22 @@ fn acrossLanes(c: *Ctx) Error!void {
     const size = c.field(23, 22);
     const opcode = c.field(16, 12);
     const q = c.bit(30);
-    const fp_op = opcode == 0b01100 or opcode == 0b01111;
-    if (fp_op) {
-        if (!u or size & 1 != 0 or !q) return undef(); // 4S only (FP16 has U = 0)
-    } else {
-        switch (opcode) {
-            0b00011, 0b01010, 0b11010 => {},
-            0b11011 => if (u) return undef(),
-            else => return undef(),
-        }
-        if (size == 3 or (size == 2 and !q)) return undef();
+    if (opcode == 0b01100 or opcode == 0b01111) {
+        if (size & 1 != 0 or (u and !q)) return undef(); // 4S only; U = 0: 4H, 8H (FP16)
+        const s = c.s orelse return;
+        const x = vget(s, c.rn());
+        const is_min = size >> 1 == 1;
+        if (u) reduceFp(32, c, x, opcode == 0b01100, is_min) else reduceFp(16, c, x, opcode == 0b01100, is_min);
+        return;
     }
+    switch (opcode) {
+        0b00011, 0b01010, 0b11010 => {},
+        0b11011 => if (u) return undef(),
+        else => return undef(),
+    }
+    if (size == 3 or (size == 2 and !q)) return undef();
     const s = c.s orelse return;
     const x = vget(s, c.rn());
-    if (fp_op) {
-        // Pairwise reduction, as the Arm ARM's Reduce(): (0 op 1) op (2 op 3).
-        const e = &c.env;
-        const is_min = size >> 1 == 1;
-        const f = struct {
-            fn op(o: u32, m: bool, a: u32, b: u32, env: *fp.Env) u32 {
-                if (o == 0b01100) return if (m) fp.minNum(u32, a, b, env) else fp.maxNum(u32, a, b, env);
-                return if (m) fp.min(u32, a, b, env) else fp.max(u32, a, b, env);
-            }
-        };
-        const lo = f.op(opcode, is_min, @truncate(elem(x, 32, 0)), @truncate(elem(x, 32, 1)), e);
-        const hi = f.op(opcode, is_min, @truncate(elem(x, 32, 2)), @truncate(elem(x, 32, 3)), e);
-        return vset(s, c.rd(), f.op(opcode, is_min, lo, hi, e), 32);
-    }
     const esize = esizeOf(size);
     const n = vsize(c) / esize;
     const sgn = !u;
@@ -1404,17 +1493,38 @@ fn acrossLanes(c: *Ctx) Error!void {
     vset(s, c.rd(), @as(u128, @bitCast(acc)) & mask(out_bits), out_bits);
 }
 
+/// FMAXV, FMINV, FMAXNMV, FMINNMV (`nm`): the lanes pair by pair until one is left, as the Arm
+/// ARM's Reduce().
+fn reduceFp(comptime w: u32, c: *Ctx, x: u128, nm: bool, is_min: bool) void {
+    const T = FpType(w);
+    const e = &c.env;
+    var v = x;
+    var n = vsize(c) / w;
+    while (n > 1) : (n /= 2) {
+        for (0..n / 2) |k| {
+            const i: u32 = @intCast(k);
+            const a: T = @truncate(elem(v, w, 2 * i));
+            const b: T = @truncate(elem(v, w, 2 * i + 1));
+            put(&v, w, i, if (nm)
+                (if (is_min) fp.minNum(T, a, b, e) else fp.maxNum(T, a, b, e))
+            else if (is_min) fp.min(T, a, b, e) else fp.max(T, a, b, e));
+        }
+    }
+    vset(c.s.?, c.rd(), v, w);
+}
+
 /// ADDP (scalar), FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP (scalar).
 fn scalarPairwise(c: *Ctx) Error!void {
     const u = c.bit(29);
     const size = c.field(23, 22);
     const opcode = c.field(16, 12);
-    if (!u) {
-        if (opcode != 0b11011 or size != 3) return undef(); // ADDP; FP16 otherwise
+    if (!u and opcode == 0b11011) { // ADDP
+        if (size != 3) return undef();
         const s = c.s orelse return;
         const x = vget(s, c.rn());
         return vset(s, c.rd(), elem(x, 64, 0) +% elem(x, 64, 1), 64);
     }
+    if (!u and size & 1 != 0) return undef(); // U = 0: half precision (FP16)
     switch (opcode) {
         0b01100, 0b01111 => {},
         0b01101 => if (size >> 1 != 0) return undef(),
@@ -1424,9 +1534,8 @@ fn scalarPairwise(c: *Ctx) Error!void {
     const x = vget(s, c.rn());
     const is_min = size >> 1 == 1;
     const e = &c.env;
-    switch (@as(u32, size & 1)) {
-        inline 0, 1 => |sz| {
-            const w = if (sz == 1) 64 else 32;
+    switch (@as(u32, if (!u) 16 else if (size & 1 == 1) 64 else 32)) {
+        inline 16, 32, 64 => |w| {
             const T = FpType(w);
             const a: T = @truncate(elem(x, w, 0));
             const b: T = @truncate(elem(x, w, 1));
@@ -1590,11 +1699,11 @@ fn modifiedImmediate(c: *Ctx) Error!void {
     const op = c.bit(29);
     const cmode = c.field(15, 12);
     const o2 = c.bit(11);
-    if (o2) return undef(); // FMOV (half precision)
+    if (o2 and (cmode != 0b1111 or op)) return undef();
     if (cmode == 0b1111 and op and !q) return undef();
     const s = c.s orelse return;
     const imm8 = c.field(18, 16) << 5 | c.field(9, 5);
-    const imm = expandImm(op, cmode, imm8);
+    const imm = if (o2) fpExpandImm(imm8, 16) * 0x0001_0001_0001_0001 else expandImm(op, cmode, imm8); // FMOV (half precision)
     const bits = vsize(c);
     const imm128 = @as(u128, imm) << 64 | imm;
     const d = vget(s, c.rd());
@@ -1669,7 +1778,7 @@ fn shiftImmediate(c: *Ctx, scalar: bool) Error!void {
     switch (op) {
         .shrn, .rshrn, .shll => if (scalar or hb == 3) return undef(),
         .sqshrun, .sqrshrun, .sqshrn, .sqrshrn => if (hb == 3) return undef(),
-        .cvtf, .fcvtz => if (hb < 2 or (!scalar and hb == 3 and !q)) return undef(),
+        .cvtf, .fcvtz => if (hb < 1 or (!scalar and hb == 3 and !q)) return undef(),
         .sqshlu, .sqshl => if (!scalar and hb == 3 and !q) return undef(),
         else => if (if (scalar) hb != 3 else hb == 3 and !q) return undef(),
     }
@@ -1723,7 +1832,7 @@ fn shiftImmediate(c: *Ctx, scalar: bool) Error!void {
         const fbits: u8 = @intCast(right);
         const e = &c.env;
         switch (esize) {
-            inline 32, 64 => |w| {
+            inline 16, 32, 64 => |w| {
                 const T = FpType(w);
                 for (0..n) |k| {
                     const i: u32 = @intCast(k);
@@ -1772,7 +1881,7 @@ fn shiftImmediate(c: *Ctx, scalar: bool) Error!void {
 
 /// Vector and scalar by element: MUL, MLA, MLS, SMULL, UMULL, SMLAL, UMLAL, SMLSL, UMLSL,
 /// SQDMULL, SQDMLAL, SQDMLSL, SQDMULH, SQRDMULH, SQRDMLAH, SQRDMLSH, SDOT, UDOT, FMUL, FMLA,
-/// FMLS, FMULX.
+/// FMLS, FMULX, FMLAL, FMLSL, FCMLA.
 fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
     const u = c.bit(29);
     const q = c.bit(30);
@@ -1798,6 +1907,12 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
         0b0_0101 => .fmls,
         0b0_1001 => .fmul,
         0b1_1001 => .fmulx,
+        0b1_0001, 0b1_0011, 0b1_0101, 0b1_0111 => return complexIndexed(c, scalar),
+        0b0_0000, 0b0_0100, 0b1_1000, 0b1_1100 => { // FMLAL, FMLSL, FMLAL2, FMLSL2
+            if (scalar or size != 2) return undef();
+            const index = c.field(11, 11) << 2 | c.field(21, 20);
+            return mulAddLong(c, c.bit(14), u, c.field(19, 16), index);
+        },
         else => return undef(),
     };
     const is_fp = switch (op) {
@@ -1812,6 +1927,10 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
     var rm: u32 = c.field(19, 16);
     if (is_fp) {
         switch (size) {
+            0b00 => {
+                esize = 16;
+                index = h << 2 | l << 1 | m;
+            },
             0b10 => {
                 esize = 32;
                 index = h << 1 | l;
@@ -1823,7 +1942,7 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
                 index = h;
                 rm |= m << 4;
             },
-            else => return undef(), // FP16
+            else => return undef(),
         }
     } else {
         switch (size) {
@@ -1854,7 +1973,7 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
         var r: u128 = 0;
         const e = &c.env;
         switch (esize) {
-            inline 32, 64 => |w| {
+            inline 16, 32, 64 => |w| {
                 const T = FpType(w);
                 const b: T = @truncate(ev);
                 for (0..bits / w) |k| {
@@ -1927,6 +2046,24 @@ fn vectorIndexed(c: *Ctx, scalar: bool) Error!void {
         putInt(&r, wide, i, v);
     }
     vset(s, c.rd(), r, if (scalar) wide else 128);
+}
+
+/// FCMLA by element: a pair of half or single precision lanes.
+fn complexIndexed(c: *Ctx, scalar: bool) Error!void {
+    if (scalar) return undef();
+    const h = c.field(11, 11);
+    const l = c.field(21, 21);
+    switch (c.field(23, 22)) {
+        0b01 => {
+            if (h == 1 and !c.bit(30)) return undef();
+            return complex(c, 16, c.rm(), h << 1 | l);
+        },
+        0b10 => {
+            if (l == 1 or !c.bit(30)) return undef();
+            return complex(c, 32, c.rm(), h);
+        },
+        else => return undef(),
+    }
 }
 
 // The register part of the structure loads and stores (lowered by a64/lower_fp.zig).
@@ -2090,12 +2227,13 @@ test "classify finds the general-purpose operands" {
     try t.expectEqual(Io{ .out = .{ .x = 0 } }, try classify(0x0e07_3c20));
     try t.expectEqual(Io{ .in = .{ .x = 1 } }, try classify(0x4e04_0c20));
     try t.expectEqual(Io{}, try classify(0x4ea2_8420));
-    // sm4e v0.4s, v1.4s (SM4) / fadd h0, h1, h2 (FP16) / usdot (I8MM) /
-    // fcmla v0.4s, v1.4s, v2.4s, #0 (FCMA) / sdot with 16-bit groups
+    // fjcvtzs w3, d1 / fmov x0, h1 / fmov h0, w1
+    try t.expectEqual(Io{ .out = .{ .w_nzcv = 3 } }, try classify(0x1e7e_0023));
+    try t.expectEqual(Io{ .out = .{ .x = 0 } }, try classify(0x9ee6_0020));
+    try t.expectEqual(Io{ .in = .{ .x = 1 } }, try classify(0x1ee7_0020));
+    // sm4e v0.4s, v1.4s (SM4) / usdot (I8MM) / sdot with 16-bit groups
     try t.expectError(error.Undefined, classify(0xcec0_8420));
-    try t.expectError(error.Undefined, classify(0x1ee2_2820));
     try t.expectError(error.Undefined, classify(0x4e82_9c20));
-    try t.expectError(error.Undefined, classify(0x6e82_c420));
     try t.expectError(error.Undefined, classify(0x4e42_9420));
 }
 

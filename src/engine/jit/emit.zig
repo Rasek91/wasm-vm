@@ -50,9 +50,9 @@
 //!   block into the epilogue instead of one per access.
 //! - Instructions the engine performs (`ir.Exit.system`) and undefined ones leave the same way.
 //! - `fence` ops (DMB, DSB, acquire/release) are wasm `atomic.fence`s.
-//! - `simd` ops are wasm SIMD where jit/emit_simd.zig and jit/emit_fp.zig know the instruction
-//!   (FP under a check of FPCR and of the operands, else the helper), or call the engine's helper
-//!   (imported function 0, jit/module.zig).
+//! - `simd` ops are wasm SIMD where jit/emit_simd.zig, jit/emit_fp.zig and jit/emit_fp16.zig know
+//!   the instruction (FP under a check of FPCR and of the operands, else the helper), or call the
+//!   engine's helper (imported function 0, jit/module.zig).
 //! - The SIMD&FP registers that the region's inline code reads are v128 locals (`VRegs`): the
 //!   prologue loads them from `state.v`, and every write goes to the local and through to
 //!   `state.v`, so `state.v` is exact at every exit, slow exit, link and helper call. After a
@@ -60,7 +60,7 @@
 //!   again.
 //! - FPCR's fast-path bits (round to nearest, no flush to zero, IEEE half precision) are read
 //!   into a local at the start, and again after the helper performs an MSR or MRS of FPCR or
-//!   FPSR. The FPSR flags the inline code raises (IXC, QC) are or'ed into v128 accumulators
+//!   FPSR. The FPSR flags the inline code raises (IXC, QC, UFC) are or'ed into v128 accumulators
 //!   (any lane set raises the flag) and folded into `state.fpsr` before such a helper call and
 //!   in the epilogue.
 //! - Within a block, values are wasm locals, each free again after the value's last reader
@@ -355,18 +355,20 @@ pub const state_local = l_state;
 /// The v128 locals of a region that has `simd` ops, scratch for jit/emit_simd.zig.
 pub const n_vscratch = 12;
 /// The FPSR flags that inline code raises through accumulators (`Fn.raise`), and their bits.
-pub const Flag = enum(u1) {
+pub const Flag = enum(u2) {
     ixc,
     qc,
+    ufc,
 
     fn shift(flag: Flag) u6 {
         return switch (flag) {
             .ixc => 4,
             .qc => 27,
+            .ufc => 3,
         };
     }
 };
-const n_flags = 2;
+const n_flags = 3;
 /// The SIMD&FP registers of `State.v` (V0-V31 and the scratch registers).
 const n_vregs = 32 + 4;
 const l_entry = 1;
@@ -593,8 +595,9 @@ const state_nzcv = state_regs + 8 * @as(u32, @intFromEnum(Reg.nzcv));
 const state_fpcr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpcr));
 const state_fpsr = state_regs + 8 * @as(u32, @intFromEnum(Reg.fpsr));
 /// FPCR bits that must be clear for the inline FP's fast path: RMode and FZ
-/// (cpu/fp_fast.zig `applies`), and AHP (the inline half precision conversions are IEEE's).
-const fpcr_slow: u64 = fp.fpcr_ahp | fp.fpcr_fz | 3 << fp.fpcr_rmode_shift;
+/// (cpu/fp_fast.zig `applies`), FZ16 (jit/emit_fp16.zig keeps denormals), and AHP (the inline
+/// conversions to and from half precision are IEEE's).
+const fpcr_slow: u64 = fp.fpcr_ahp | fp.fpcr_fz | fp.fpcr_fz16 | 3 << fp.fpcr_rmode_shift;
 const state_fast_tlb = @offsetOf(State, "fast_tlb") + @offsetOf(FastTlb, "el");
 
 const Fn = struct {
@@ -615,7 +618,7 @@ const Fn = struct {
     has_simd: bool,
     vregs: VRegs,
     /// The flags that inline code raised.
-    raised: u2 = 0,
+    raised: u3 = 0,
     /// Open structured instructions inside the function body.
     depth: u32 = 0,
     /// The block being emitted.
@@ -1195,7 +1198,7 @@ const Fn = struct {
     pub fn helper(f: *Fn, o: ir.Simd) void {
         const w = f.w;
         const status = isStatusRegister(o.insn);
-        if (status) f.flushFlags(std.math.maxInt(u2));
+        if (status) f.flushFlags(std.math.maxInt(u3));
         w.local(.local_get, l_state);
         w.i32Const(o.insn);
         w.i32Const(o.aux);
@@ -1235,13 +1238,13 @@ const Fn = struct {
 
     /// FPSR |= the flags in `which` that were raised; clears their accumulators. (Before an MRS
     /// or MSR, all of them: blocks emitted later may run before it, through a back edge.)
-    fn flushFlags(f: *Fn, which: u2) void {
+    fn flushFlags(f: *Fn, which: u3) void {
         const w = f.w;
         if (which == 0) return;
         w.local(.local_get, l_state);
         w.local(.local_get, l_state);
         w.mem(.i64_load, 3, state_fpsr);
-        for ([_]Flag{ .ixc, .qc }) |flag| {
+        for ([_]Flag{ .ixc, .qc, .ufc }) |flag| {
             if (which >> @intFromEnum(flag) & 1 == 0) continue;
             const l = f.l_flags + @intFromEnum(flag);
             w.local(.local_get, l);
@@ -1288,7 +1291,7 @@ const Fn = struct {
         f.w.local(.local_get, l);
         emit_simd.op(f.w, .v128_or);
         f.w.local(.local_set, l);
-        f.raised |= @as(u2, 1) << @intFromEnum(flag);
+        f.raised |= @as(u3, 1) << @intFromEnum(flag);
     }
 
     /// v128 scratch local `i`.
