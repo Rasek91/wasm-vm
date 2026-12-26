@@ -5,6 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
+const linux = std.os.linux;
 const testing = std.testing;
 const websocket = @import("websocket");
 const wsframe = websocket.frame;
@@ -1097,13 +1098,32 @@ test "the probe limit: a rate, bursts of 4 s' worth" {
     for (0..1000) |_| try testing.expect(unlimited.take(0));
 }
 
-/// A port of 127.0.0.1 that nothing has now.
-fn freeAddress(io: Io) !net.IpAddress {
-    const any: net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try any.listen(io, .{});
-    defer listener.deinit(io);
-    return .{ .ip4 = .loopback(listener.socket.address.getPort()) };
-}
+/// A port that is this test's until `deinit`: bound, so that no other program gets it, but nobody
+/// listens there. (Only given back, another test's server could have it a moment later.) Who
+/// listens there has to set SO_REUSEADDR, as the server does.
+const Reserved = struct {
+    fd: linux.fd_t,
+    address: net.IpAddress,
+
+    fn init() !Reserved {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+        const fd: linux.fd_t = @intCast(rc);
+        errdefer _ = linux.close(fd);
+        var storage: Io.Threaded.PosixAddress = undefined;
+        var len = Io.Threaded.addressToPosix(&.{ .ip4 = .loopback(0) }, &storage);
+        if (linux.errno(linux.bind(fd, &storage.any, len)) != .SUCCESS) return error.AddressInUse;
+        if (linux.errno(linux.getsockname(fd, &storage.any, &len)) != .SUCCESS) return error.Unexpected;
+        // (Only now: with it before, the system could give a port that another one reserved.)
+        const one: c_int = 1;
+        if (linux.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int))) != .SUCCESS) return error.Unexpected;
+        return .{ .fd = fd, .address = Io.Threaded.addressFromPosix(&storage) };
+    }
+
+    fn deinit(r: Reserved) void {
+        _ = linux.close(r.fd);
+    }
+};
 
 /// Asks for `port` and gives what the server says.
 fn askFor(c: *Client, port: u16) !wisp.Listening {
@@ -1143,7 +1163,9 @@ test "wasm-vm's extensions: published ports, for one client at a time" {
     var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
     defer threaded.deinit();
     const io = threaded.io();
-    const address = try freeAddress(io);
+    const reserved = try Reserved.init();
+    defer reserved.deinit();
+    const address = reserved.address;
     const port = address.getPort();
     var f: Fixture = undefined;
     // (No rule allows the published address: the egress policy has no say in what comes in.)
@@ -1225,8 +1247,12 @@ test "published ports: what comes from outside is bounded" {
     var threaded: Io.Threaded = .init(testing.allocator, .{ .stack_size = server.stack_size });
     defer threaded.deinit();
     const io = threaded.io();
-    const address = try freeAddress(io);
-    const busy = try freeAddress(io);
+    const reserved = try Reserved.init();
+    defer reserved.deinit();
+    const address = reserved.address;
+    const other = try Reserved.init();
+    defer other.deinit();
+    const busy = other.address;
     const port = address.getPort();
     var f: Fixture = undefined;
     try f.start(io, .{
@@ -1241,7 +1267,7 @@ test "published ports: what comes from outside is bounded" {
     try handshake(&c, io, f.port(), &.{.publish});
     defer c.close();
     // Another program has the port.
-    var program = try busy.listen(io, .{});
+    var program = try busy.listen(io, .{ .reuse_address = true });
     defer program.deinit(io);
     try testing.expectEqual(.listen_failed, (try askFor(&c, busy.getPort())).reason);
     try testing.expectEqual(wisp.Listening.listens, (try askFor(&c, port)).reason);
