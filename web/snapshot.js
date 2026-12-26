@@ -32,7 +32,7 @@
 // it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
 // workers, imported: { name, at } (an import), name, note, picture, text (snapinfo.js: what they are, for a
 // person; none in older ones), parents (the ids of the snapshot the machine came from then, of the one that one came
-// from, and so on: snaptree.js; none in older ones), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
+// from, and so on: snaptree.js; none in older ones), periodic: true (taken every so often, autosnap.js), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
 // machine file, and mem, smp, ram and bytes are only there for a page that doesn't know of these: it finds
 // that it can't resume it, and offers its disks) }.
 //
@@ -48,6 +48,7 @@
 // the memory model, the vCPUs, the RAM and the devices in their slots.
 import { INDEX_HEADER, ZERO, indexHeader, readIndexHeader } from './disk.js';
 import { errorCode, opfsDirectory, opfsRemove, SyncFiles } from './opfs.js';
+import { isAutomatic } from './autosnap.js';
 import { cleaned } from './snapinfo.js';
 import { pathOf } from './snaptree.js';
 
@@ -159,15 +160,33 @@ async function put(file, data) {
   }
 }
 
-// Gives snapshot `id` of `root` another name and note (none if they're empty), and returns its meta.json.
+// Held while a snapshot gets a name, or one goes because it has none.
+const NAMES_LOCK = 'wasm-vm snapshot names';
+const naming = (f) => (globalThis.navigator?.locks ? navigator.locks.request(NAMES_LOCK, f) : f());
+
+const metaFile = async (id, root) => (await opfsDirectory(`${root}/${id}`, false)).getFileHandle('meta.json');
+const readMeta = async (file) => JSON.parse(await (await file.getFile()).text());
+
+// Removes the automatic snapshot `id` of `root`, unless it isn't one any more: it got a name or a note.
+export function removeAutomatic(id, root = SNAPSHOTS) {
+  return naming(async () => {
+    if (isAutomatic(await readMeta(await metaFile(id, root)))) await removeSnapshot(id, root);
+  });
+}
+
+// Gives snapshot `id` of `root` another name and note (none if they're empty), and returns its meta.json. An
+// automatic one (autosnap.js) that got one is the visitor's from then on.
 export async function labelSnapshot(id, { name, note }, root = SNAPSHOTS) {
   if (!/^[\w-]+$/.test(id)) throw new Error(`no snapshot ${id}`);
   try {
-    const file = await (await opfsDirectory(`${root}/${id}`, false)).getFileHandle('meta.json');
-    const { name: _, note: __, ...meta } = JSON.parse(await (await file.getFile()).text());
-    const labeled = { ...meta, ...cleaned({ name, note }) };
-    await put(file, JSON.stringify(labeled));
-    return labeled;
+    return await naming(async () => {
+      const file = await metaFile(id, root);
+      const { name: _, note: __, ...meta } = await readMeta(file);
+      const labeled = { ...meta, ...cleaned({ name, note }) };
+      if (labeled.name || labeled.note) delete labeled.periodic;
+      await put(file, JSON.stringify(labeled));
+      return labeled;
+    });
   } catch (e) {
     const code = errorCode(e);
     throw code === 'ENOENT' ? new Error('this snapshot was deleted in another tab') : code === 'EBUSY' ? new Error('the snapshot is in use: try again in a moment') : e;
@@ -1054,8 +1073,10 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
       await w.write(data);
       await w.close();
     };
-    // (What it says of itself is only for the visitor to read, and checked. The ones it came from may be here too.)
-    const imported = { ...cleaned(meta), id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
+    // (What it says of itself is only for the visitor to read, and checked. The ones it came from may be here too.
+    // An automatic one doesn't go by itself here.)
+    const { periodic: _, ...about } = cleaned(meta);
+    const imported = { ...about, id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
     if (disksOnly) {
       delete imported.pack;
     } else if (meta.pack) {

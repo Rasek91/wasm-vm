@@ -19,7 +19,7 @@ const COLUMNS = 100;
 const string = (v) => (typeof v === 'string' ? v : '');
 
 // Its name, or what it is if it has none.
-export const titleOf = (m) => nameText(string(m.name)) || (m.suspended ? 'Suspended' : m.auto ? 'Automatic snapshot' : m.imported ? 'Imported snapshot' :
+export const titleOf = (m) => nameText(string(m.name)) || (m.suspended ? 'Suspended' : m.auto ? 'Automatic snapshot' : m.periodic ? `Automatic, ${new Date(m.created).toLocaleString()}` : m.imported ? 'Imported snapshot' :
   `Snapshot of ${new Date(m.created).toLocaleString()}`);
 export const noteOf = (m) => noteText(string(m.note));
 export const textOf = (m) => string(m.text).slice(0, 4 * LINES * COLUMNS).split('\n').slice(-LINES).map((line) => lineText(line.slice(0, COLUMNS))).join('\n');
