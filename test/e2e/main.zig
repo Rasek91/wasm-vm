@@ -81,7 +81,9 @@
 //!             waits behind the Clipboard button, after those keys it's on the browser's clipboard.
 //!             The "Keys" menu's Ctrl+Alt+F2 switches the guest to its second console and back.
 //!             "Screenshot" copies a PNG of the mode's size that isn't blank, or the console's text, and
-//!             the header has room for all of its buttons at any width.
+//!             the header has room for all of its buttons at any width. The "View" menu shows the
+//!             screen twice as large, as it is (100 %) and gives it the window's size, and each time a
+//!             click reaches the guest at the pixel it was on. Then the page at 3840x2160.
 //!             On an image with a desktop (the desktop demo's /etc/init.d/desktop): the desktop
 //!             comes up by itself instead (window.vmDesktop: Weston's clipboard module said so, or
 //!             with `--desktop xfce` XFCE's wasmvm-x11-agent), its terminal (weston-terminal,
@@ -570,7 +572,7 @@ fn e2e(run: *Run) !void {
 
 /// What a page was opened for: the network (#wisp=), a shared directory, a display, a resumed
 /// snapshot, an OCI image, 8 vCPUs.
-const Kind = enum { net, share, display, desktop_off, resumed, oci, plain, smp8, bigram };
+const Kind = enum { net, share, display, desktop_off, display_4k, resumed, oci, plain, smp8, bigram };
 
 /// A command for the guest's shell and what its output must (and must not) have.
 const Check = struct {
@@ -625,6 +627,7 @@ const Page = struct {
             },
             // (The image's own display, vm.json's "display", without its desktop.)
             .desktop_off => "#desktop=0",
+            .display_4k => "#display=3840x2160&desktop=0",
             .oci => try std.fmt.allocPrint(arena, "#oci={s}", .{run.options.oci.?}),
             .plain, .smp8, .bigram => "",
         };
@@ -2621,7 +2624,10 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", "1024,768" } });
     const shown = try waitCanvas(p, arena, 1000, null, 60);
     run.log("ok: the canvas shows something: {d}x{d}, {d} pixels lit", .{ shown.width, shown.height, shown.lit });
-    if (!try hasDesktop(p, arena)) return displayConsole(p, arena);
+    if (!try hasDesktop(p, arena)) {
+        try displayConsole(p, arena);
+        return display4k(p, arena);
+    }
 
     const before = try desktopUp(p, arena);
     const from = run.output.items.len;
@@ -2661,8 +2667,10 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
     if (run.options.desktop == .xfce) try altTab(p, arena);
 
     // #desktop=0: the image's display still, without the desktop.
+    // (In the mode the page gave it: the desktop demo's is the size of the page.)
     try p.open(arena, .desktop_off);
-    _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", "1024,768" } });
+    const mode = try p.evaluate(arena, "window.vmDisplay.stats().mode.join()");
+    _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/name /sys/class/graphics/fb0/virtual_size", .expect = &.{ "virtio_gpu", mode } });
     _ = try p.check(arena, .{ .command = "grep -o 'wasmvm.desktop=0' /proc/cmdline; pgrep -x 'weston|Xorg' || echo no-desktop", .expect = &.{ "wasmvm.desktop=0", "no-desktop" } });
     if (!std.mem.eql(u8, try p.evaluate(arena, "String(!!window.vmDesktop?.up)"), "false")) {
         run.log("FAIL: #desktop=0: the page says the desktop is up", .{});
@@ -2671,6 +2679,85 @@ fn display(p: *Page, arena: std.mem.Allocator) !void {
     const console = try waitCanvas(p, arena, 1000, null, 60);
     run.log("ok: #desktop=0: no desktop, the canvas shows the console: {d}x{d}, {d} pixels lit", .{ console.width, console.height, console.lit });
     try displayConsole(p, arena);
+    try display4k(p, arena);
+}
+
+/// The largest mode: the guest's console in it, and all of it on the canvas.
+fn display4k(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .display_4k);
+    _ = try p.check(arena, .{ .command = "cat /sys/class/graphics/fb0/virtual_size; head -1 /sys/class/drm/card0-Virtual-1/modes", .expect = &.{ "3840,2160", "3840x2160" } });
+    const shown = try waitCanvas(p, arena, 1000, null, 60);
+    if (shown.width != 3840 or shown.height != 2160) {
+        run.log("FAIL: the canvas is {d}x{d}", .{ shown.width, shown.height });
+        return error.CheckFailed;
+    }
+    run.log("ok: 3840x2160: {d} pixels lit; {s}", .{ shown.lit, try p.evaluate(arena, "JSON.stringify((({ mode, scale }) => ({ mode, scale }))(window.vmDisplay.stats()))") });
+    try clickLands(p, arena, "3840x2160 in the window", 3001, 1777);
+}
+
+/// The "View" menu on the console's display: a click lands on the guest's pixel it was on with the
+/// screen larger than it is, as it is, and as large as the window.
+fn viewMenu(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    const steps = [_]struct { view: []const u8, width: u32, height: u32, expect: []const u8, what: []const u8, x: u32, y: u32 }{
+        .{ .view = "fit", .width = 1700, .height = 2000, .expect = "fit 2 true", .what = "Fit to window, twice as large", .x = 777, .y = 333 },
+        .{ .view = "100", .width = 1700, .height = 2000, .expect = "100 1 false", .what = "100 %", .x = 400, .y = 501 },
+        .{ .view = "auto", .width = 1000, .height = 900, .expect = "auto 1 false", .what = "Auto size", .x = 700, .y = 100 },
+    };
+    // (A mode of its own, whatever the image's display is, and no larger than what it booted with.)
+    _ = try p.evaluate(arena, "window.vmDisplay.setView('fit'), window.vmDisplay.resize(800, 600), ''");
+    if (try p.waitEvaluate(arena, "(({ width, height }) => (width === 800 && height === 600 ? 'yes' : ''))(window.vmDisplay.stats())", 30) == null) {
+        run.log("FAIL: the guest's screen doesn't become 800x600", .{});
+        return error.CheckFailed;
+    }
+    for (steps) |step| {
+        _ = try p.cdp.call(arena, p.session, "Emulation.setDeviceMetricsOverride", .{ .width = step.width, .height = step.height, .deviceScaleFactor = 1, .mobile = false });
+        const focused = try p.evaluate(arena, try std.fmt.allocPrint(arena, "document.getElementById('view-button').click(), document.querySelector('#view-menu [data-view=\"{s}\"]').click(), document.activeElement.id", .{step.view}));
+        if (!std.mem.eql(u8, focused, "screen")) {
+            run.log("FAIL: after a choice in the View menu the focus is on \"{s}\", not on the screen", .{focused});
+            return error.CheckFailed;
+        }
+        // (auto: once the guest's screen has the size of the area, here smaller than the mode it booted
+        // with: the kernel's console can't get larger than that.)
+        const got = try p.waitEvaluate(arena, try std.fmt.allocPrint(arena,
+            \\(() => {{ const s = window.vmDisplay.stats(), a = document.getElementById('display').getBoundingClientRect();
+            \\  if (s.view === 'auto' && (s.width !== s.mode[0] || s.width !== (a.width & ~7) || s.height !== Math.floor(a.height))) return '';
+            \\  const now = `${{s.view}} ${{s.scale}} ${{s.pixelated}}`; return now === '{s}' ? `${{now}} ${{s.width}}x${{s.height}} ${{location.hash}}` : ''; }})()
+        , .{step.expect}), 30) orelse {
+            run.log("FAIL: View, {s}: {s}", .{ step.what, try p.evaluate(arena, "JSON.stringify([window.vmDisplay.stats(), window.vmDisplay.area.getBoundingClientRect()])") });
+            return error.CheckFailed;
+        };
+        run.log("ok: View, {s}: {s}", .{ step.what, got });
+        try clickLands(p, arena, step.what, step.x, step.y);
+    }
+    _ = try p.cdp.call(arena, p.session, "Emulation.clearDeviceMetricsOverride", .{});
+}
+
+/// A click in the middle of the guest's pixel (`x`, `y`) on the canvas, as the browser sends it, is at that
+/// pixel for the guest's tablet (/dev/input/event*).
+fn clickLands(p: *Page, arena: std.mem.Allocator, what: []const u8, x: u32, y: u32) !void {
+    const run = p.run;
+    // The five events of it: ABS_X, ABS_Y, SYN, then BTN_LEFT, SYN (the same position isn't told twice).
+    _ = try p.command(arena, "ev=$(grep -l tablet /sys/class/input/event*/device/name | cut -d/ -f5); rm -f /tmp/ev; (dd if=/dev/input/$ev of=/tmp/ev bs=24 count=5 2>/dev/null &)", 30);
+    const at = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(() => {{ const r = document.getElementById('screen').getBoundingClientRect(), {{ width, height }} = window.vmDisplay.stats();
+        \\  return [r.left + (({d} + 0.5) * r.width) / width, r.top + (({d} + 0.5) * r.height) / height, width, height].join(' '); }})()
+    , .{ x, y }));
+    var it = std.mem.splitScalar(u8, at, ' ');
+    const px = try std.fmt.parseFloat(f64, it.next().?);
+    const py = try std.fmt.parseFloat(f64, it.next().?);
+    const width = it.next().?;
+    const height = it.next().?;
+    for ([_][]const u8{ "mouseMoved", "mousePressed", "mouseReleased" }) |event| {
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchMouseEvent", .{ .type = event, .x = px, .y = py, .button = if (event[5] == 'M') "none" else "left", .clickCount = @as(u32, if (event[5] == 'M') 0 else 1) });
+        // (The move goes with the page's next frame.)
+        try run.io.sleep(.fromMilliseconds(200), .awake);
+    }
+    const read = try std.fmt.allocPrint(arena, "for i in $(seq 20); do [ $(stat -c %s /tmp/ev) = 120 ] && break; sleep 0.5; done; od -A n -v -t u2 -w24 /tmp/ev | " ++
+        "awk '$9 == 3 {{ at[$10] = $11 }} $9 == 1 {{ b = $10 }} END {{ print \"pixel \" int(at[0] * {s} / 32768) \",\" int(at[1] * {s} / 32768) \" button \" b }}'", .{ width, height });
+    _ = try p.check(arena, .{ .command = read, .expect = &.{try std.fmt.allocPrint(arena, "pixel {d},{d} button 272", .{ x, y })} });
+    run.log("ok: {s}: a click on pixel {d},{d} is there for the guest", .{ what, x, y });
 }
 
 /// XFCE: a second terminal opens over the first and has the keyboard, and the "Keys" menu's Alt+Tab
@@ -2810,6 +2897,7 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
         before.lit, after.lit, try p.evaluate(arena, "JSON.stringify((({ frames, fps, flushes, width, height }) => ({ frames, fps, flushes, width, height }))(window.vmDisplay.stats()))"),
     });
     try screenshot(p, arena);
+    try viewMenu(p, arena);
     try barFits(p, arena);
 }
 
@@ -2821,7 +2909,7 @@ fn screenshot(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.cdp.call(arena, null, "Browser.grantPermissions", .{ .permissions = &[_][]const u8{ "clipboardReadWrite", "clipboardSanitizedWrite" } });
     _ = try p.cdp.call(arena, p.session, "Emulation.setFocusEmulationEnabled", .{ .enabled = true });
     const checks = [_]struct { what: []const u8, js: []const u8, expect: []const u8 }{
-        .{ .what = "the screen, copied", .expect = "image/png 1024x768 lit copied", .js =
+        .{ .what = "the screen, copied", .expect = "image/png the mode's size lit copied", .js =
         \\(async () => { window.vmScreenshot = null; document.getElementById('screenshot').click();
         \\  while (!window.vmScreenshot && !document.querySelector('.toast.warn')) await new Promise((r) => setTimeout(r, 50));
         \\  if (!window.vmScreenshot) return document.querySelector('.toast.warn').textContent;
@@ -2829,7 +2917,7 @@ fn screenshot(p: *Page, arena: std.mem.Allocator) !void {
         \\  const ctx = new OffscreenCanvas(img.width, img.height).getContext('2d'); ctx.drawImage(img, 0, 0);
         \\  const d = ctx.getImageData(0, 0, img.width, img.height).data; let lit = 0;
         \\  for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 60) lit++;
-        \\  return `${blob.type} ${img.width}x${img.height} ${lit > 1000 ? 'lit' : 'blank'} ${window.vmScreenshot.copied ? 'copied' : 'saved'}`; })()
+        \\  const size = `${img.width}x${img.height}`; return `${blob.type} ${size === window.vmDisplay.stats().mode.join('x') ? 'the mode\'s size' : size} ${lit > 1000 ? 'lit' : 'blank'} ${window.vmScreenshot.copied ? 'copied' : 'saved'}`; })()
         },
         .{ .what = "a 3D frame", .expect = "64x48 255,0,0 0,0,255", .js =
         \\(async () => { const { Screen } = await import('./display.js'), { screenPng } = await import('./screenshot.js');

@@ -63,6 +63,7 @@
 //   autoSnapshots    { every, keep, since }: the automatic snapshots (autosnap.js), null or none: off
 //   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
 //                    (`suspendedAs`), so a page that knows nothing of it ends it by running the VM
+//   display          the display it had from its image (vm.json's) when it last ran, if it had one (`displayOf`)
 //   at               the snapshot its present state comes from, the one that one came from, and so on: their ids
 //                    (snaptree.js; one from before that has none)
 //   source           where that state was imported from, if it was (snaptree.js sourceOf)
@@ -76,6 +77,7 @@
 // held shared by every page that has the VM open (removeVm and a clone of its disk refuse then), and 'wasm-vm running <id>'
 // by those where it's powered on (for the start page's list, `vmState`). Which of two tabs has the
 // disks is decided by their files (opfs.js SyncFiles), so the second one keeps its writes in memory.
+import { phone } from './device.js';
 import { FILES, FILE_CHUNK, dropFile, fileIds, fileLock } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove, usage } from './opfs.js';
 import { pathFrom, pathOf, sourceOf } from './snaptree.js';
@@ -252,13 +254,26 @@ export async function openDefault({ image, disks, name, owner = '' }) {
     return await locked(async () => {
       // (Where the image was found this time, for ?vm=: another copy of it, or a new kernel.)
       const r = await readVm(id);
-      return write(r ? { ...r, image: { ...r.image, ...image } } : made);
+      return write(r ? { ...r, ...(r.lastRun && !r.display && r.image.id !== image.id ? { display: FORMER_DISPLAY } : {}), image: { ...r.image, ...image } } : made);
     });
   } catch (e) {
     if (e instanceof NewerError) throw e;
     console.warn(`vms: the record of this VM isn't saved (its disks and snapshots are): ${e.message}`);
     return here ? { ...here, image: { ...here.image, ...image } } : { ...made, unsaved: true };
   }
+}
+
+// The display VM `vm` (null: a new one) has from its image: `own` is vm.json's "display", or null, `imageId`
+// the image's id. An `auto` there is for new machines: one that ran keeps the display it had (`display`
+// in its record), and before that was recorded the site's desktop image had 1, so an image that changed
+// since counts as one with that. On a phone a new one gets 1024x768, shown whole: windows and panels
+// don't fit into a desktop as narrow as the phone, and it would change size with every turn of it.
+const FORMER_DISPLAY = '1';
+export function displayOf(vm, own, imageId, onPhone = phone()) {
+  if (own !== 'auto') return own;
+  if (vm?.display) return vm.display;
+  if (!vm?.lastRun) return onPhone ? '1' : own;
+  return vm.image?.id === imageId ? own : FORMER_DISPLAY;
 }
 
 // A MAC address for a VM's network card: random, under QEMU's prefix, as the default one is.

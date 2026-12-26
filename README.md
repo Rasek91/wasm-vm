@@ -327,7 +327,8 @@ driver, `eglinfo`, kmscube and glmark2-es2-wayland, and 1 GiB of RAM. On the liv
 https://rasek91.github.io/wasm-vm/?image=desktop/ (2D), or
 https://rasek91.github.io/wasm-vm/?image=desktop/#display=1&gpu=virgl with 3D (it needs WebGL 2).
 It boots straight into its desktop: the image has a display by default (its `vm.json` says
-`"display": "1"`, so `?image=desktop/` alone is `#display=1`; `#display=0` turns it off), and
+`"display": "auto"`, so `?image=desktop/` alone is `#display=auto`, as large as the page, but for a new
+machine on a phone, which gets 1024x768; `#display=0` turns it off), and
 with a display Weston starts by itself at boot, root's, with a maximized weston-terminal open
 (more from the panel's icon), next to the console's login: the serial console in the terminal below
 logs root in as before, and "+ Terminal" opens more shells. With `&gpu=virgl` the desktop uses
@@ -446,7 +447,7 @@ The machine is hard to lose by mistake:
 The "Settings" button (in the header, or under Menu on a phone) sets these options without editing
 the URL (the start page has them all, below): the image (the demo, the desktop demo or another
 image's URL), RAM, CPUs, the engine (`?mem=64`), the JIT (`?jit=0`), the display
-(off, 1024x768 or the page's size, with its `&scale=`), its 3D (OpenGL, Vulkan, both) and its
+(off, the page's size, with its `&scale=`, or 1024x768), its 3D (OpenGL, Vulkan, both) and its
 keyboard layout (`&kbd=`: automatic, or one of the layouts the page knows), the network (none, `#net=fetch`
 with an optional CORS proxy, a Wisp server's URL and token, or Tailscale with an optional auth key,
 exit node and host name) and a shared folder (in the browser's storage, or one picked on the
@@ -1369,9 +1370,10 @@ scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tabl
 from the canvas:
 ```sh
 # http://localhost:8080/?image=/image/#display=1           1024x768
-# http://localhost:8080/?image=/image/#display=1280x800    that mode (64x64 to 2560x1600)
+# http://localhost:8080/?image=/image/#display=1280x800    that mode (64x64 to 3840x2160)
 # http://localhost:8080/?image=/image/#display=auto        the size of the page, following it
 # http://localhost:8080/?image=/image/#display=auto&scale=1   every pixel of a phone's screen
+# http://localhost:8080/?image=/image/#display=1&view=100  1024x768, not scaled to the page
 ```
 Click the canvas to type into it. Keys go to the guest as the physical keys they are, and the
 guest maps them with its keyboard layout: `&kbd=<layout>` (`us`, `gb`, `de`, `hu`, `fr`, `es`,
@@ -1400,7 +1402,21 @@ sends relative moves instead (Esc unlocks), for programs that want a mouse.
 page's devicePixelRatio rounded (1 on most desktops, 2 or 3 on phones), so about as big as a CSS
 pixel, and the canvas is shown at exactly that size without smoothing, so it's sharp. `&scale=1` to
 `&scale=4` picks it: `scale=1` on a phone gives the guest all of its pixels (more room, smaller
-text, and more for the guest to draw: the mode stays at most 2560x1600).
+text, and more for the guest to draw).
+A mode of its own (`#display=1`, `1280x800`) is shown as large as the page has room for, larger than it
+is too: at a whole number of the screen's pixels a guest pixel, which is sharp, where that fills nine
+tenths of the room, else smoothed. `&view=100` shows it at the size `auto` has, and scrolls what doesn't
+fit (the view follows the pointer near its edges, and two fingers on a touch screen). "View", beside the
+tabs, switches between "Auto size", "Fit to window" and "100 %" while the machine runs. The choice goes
+into the URL, and into the machine's settings. (Without a desktop the guest's text console never gets
+larger than it was at boot, a limit of Linux: it's scaled then.)
+An image's own `auto` (`wasm-vm image --display auto`: the desktop demo) is for new machines: one that ran
+before keeps the display it had, also when its image changes. A new machine on a phone gets 1024x768,
+shown whole, as a desktop as narrow as the phone has no room for windows; "View" has "Auto size" there too.
+Modes above 2560x1600, up to 3840x2160, need more memory for the guest's pictures (192 MiB in place of
+64, which count once they're used): a machine is set up for them if its URL asks for such a mode, or if
+`auto` on this whole screen is one, else `auto` stops at 2560x1600. A snapshot taken in such a mode, or
+with that much in use, resumes on a machine set up for it, which the page sees to; all others are as before.
 On a touch screen the canvas takes the fingers: a tap clicks, a drag holds the left button (move a
 window by its title bar), a long press (half a second) clicks the right button, two fingers moved
 up or down scroll (the content follows them), and two fingers tapped together click the right
@@ -1985,8 +2001,8 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   the OPFS directory `share`, another site's image one of its own, `own` (not in check mode), `off`:
   no shared directory; `<dir>` can't be the OPFS root nor the site's own data (above). `&ro=1`: the guest
   can only read it; `&shares=off`: without the machine's further shared folders
-- `#display=1|<width>x<height>|auto|0&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>&desktop=0|1`: a
-  display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
+- `#display=1|<width>x<height>|auto|0&scale=<1-4>&view=fit|100&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>&desktop=0|1`: a
+  display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `view`: a mode of its own fitted to the page or as large as it is, `render`: who draws the canvas, `gpu=virgl`: 3D
   too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout, `desktop=0`: an image with a
   desktop, the desktop demo, doesn't start it at boot; default 1, it does); without
   it the guest has neither, unless the image has a display of its own (its `vm.json`'s `"display"`:

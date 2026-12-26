@@ -4,7 +4,7 @@
 //   node test/node/display.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Display, Screen, autoMode, autoScale, comboEvents, displayOptions, gpuKinds, keyEvents } from '../../web/display.js';
+import { Display, Screen, autoMode, autoScale, comboEvents, displayOptions, fitScale, gpuKinds, keyEvents, largePool, tabletPosition } from '../../web/display.js';
 
 // node has no ImageData.
 globalThis.ImageData ??= class {
@@ -76,12 +76,18 @@ function canvasGl() {
 const tests = {
   'options: modes, auto and the renderer'() {
     assert.equal(displayOptions('#foo=1'), null);
-    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d', kbd: null, desktop: '1' });
-    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, scale: null, render: 'main', gpu: '2d', kbd: null, desktop: '1' });
-    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, scale: null, render: 'offscreen', gpu: '2d', kbd: null, desktop: '1' });
-    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, scale: null, render: 'webgl', gpu: 'virgl', kbd: null, desktop: '1' });
-    assert.throws(() => displayOptions('#display=2561x1600'), /2560x1600/);
+    assert.deepEqual(displayOptions('#display=1'), { width: 1024, height: 768, auto: false, view: 'fit', scale: null, render: 'webgl', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('#display=auto&render=main'), { width: 1024, height: 768, auto: true, view: 'auto', scale: null, render: 'main', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('#display=2560x1600&render=offscreen'), { width: 2560, height: 1600, auto: false, view: 'fit', scale: null, render: 'offscreen', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('#display=800x600&gpu=virgl'), { width: 800, height: 600, auto: false, view: 'fit', scale: null, render: 'webgl', gpu: 'virgl', kbd: null, desktop: '1' });
+    assert.throws(() => displayOptions('#display=3841x2160'), /3840x2160/);
+    assert.deepEqual([displayOptions('#display=3840x2160').width, displayOptions('#display=3840x2160').height], [3840, 2160]);
     assert.throws(() => displayOptions('#display=1&render=gpu'), /render=/);
+    // view=: for a mode that isn't auto.
+    assert.equal(displayOptions('#display=1&view=100').view, '100');
+    assert.equal(displayOptions('#display=800x600&view=fit').view, 'fit');
+    assert.equal(displayOptions('#display=auto&view=100').view, 'auto');
+    assert.throws(() => displayOptions('#display=1&view=200'), /view=/);
     assert.equal(displayOptions('#display=1&gpu=venus').gpu, 'venus');
     assert.equal(displayOptions('#display=1&gpu=venus,virgl').gpu, 'virgl,venus');
     assert.deepEqual(gpuKinds('virgl,venus'), { gl: true, venus: true });
@@ -91,9 +97,9 @@ const tests = {
   },
 
   'options: the image\'s display by default, #display=0, desktop='() {
-    // An image whose vm.json has "display" (the desktop demo's 1): on without #display=.
+    // An image whose vm.json has "display" (the desktop demo's auto): on without #display=.
     assert.equal(displayOptions('', null), null);
-    assert.deepEqual(displayOptions('', '1'), { width: 1024, height: 768, auto: false, scale: null, render: 'webgl', gpu: '2d', kbd: null, desktop: '1' });
+    assert.deepEqual(displayOptions('', '1'), { width: 1024, height: 768, auto: false, view: 'fit', scale: null, render: 'webgl', gpu: '2d', kbd: null, desktop: '1' });
     assert.equal(displayOptions('#wisp=ws://h/&token=t', 'auto').auto, true);
     assert.deepEqual([displayOptions('', '800x600').width, displayOptions('', '800x600').height], [800, 600]);
     // The URL's wins, and 0 is none.
@@ -119,8 +125,81 @@ const tests = {
     assert.deepEqual(autoMode(412, 565.25, 2.625, null), { width: 360, height: 494 });
     assert.deepEqual(autoMode(412, 565.25, 2.625, 2), { width: 536, height: 741 });
     assert.deepEqual(autoMode(412, 565.25, 2.625, 1), { width: 1080, height: 1483 });
-    // Capped at 2560x1600.
+    // Capped at 2560x1600, with the large pool at 3840x2160.
     assert.deepEqual(autoMode(2000, 1200, 2, 1), { width: 2560, height: 1600 });
+    assert.deepEqual(autoMode(3840, 2010, 1, null, true), { width: 3840, height: 2010 });
+    assert.deepEqual(autoMode(5120, 2880, 1, null, true), { width: 3840, height: 2160 });
+  },
+
+  'the large pool: only for a mode above 2560x1600, asked for or as large as the screen'() {
+    const fixed = displayOptions('#display=1');
+    const auto = displayOptions('#display=auto');
+    assert.equal(largePool(fixed), false);
+    assert.equal(largePool(displayOptions('#display=2560x1600')), false);
+    assert.equal(largePool(displayOptions('#display=3840x2160')), true);
+    assert.equal(largePool(displayOptions('#display=1920x1601')), true);
+    // Screens, by their size in CSS px and their devicePixelRatio: Full HD, 1440p, a 4K one at 150 and 200 %,
+    // a phone; a 4K one at 100 %, a wide one. (The View menu turns auto on later: the same for both.)
+    for (const options of [fixed, auto]) {
+      for (const [width, height, ratio] of [[1920, 1080, 1], [2560, 1440, 1], [2560, 1440, 1.5], [1920, 1080, 2], [412, 915, 2.625]]) {
+        assert.equal(largePool(options, { width, height }, ratio), false, `${width}x${height}`);
+      }
+      assert.equal(largePool(options, { width: 3840, height: 2160 }, 1), true);
+      assert.equal(largePool(options, { width: 3440, height: 1440 }, 1), true);
+    }
+    assert.equal(largePool(displayOptions('#display=auto&scale=1'), { width: 1920, height: 1080 }, 2), true);
+  },
+
+  'fit: a fixed mode as large as there\'s room, whole steps sharp; 100 % and auto a whole number of screen pixels'() {
+    const of = (hash, w, h, area, ratio = 1) => {
+      const { scale, sharp } = fitScale(displayOptions(hash), w, h, { width: area[0], height: area[1] }, ratio);
+      return [Math.round(scale * 1000) / 1000, sharp];
+    };
+    const FIT = '#display=1';
+    // Smaller, as before; larger too, smoothed between whole steps.
+    assert.deepEqual(of(FIT, 1024, 768, [512, 600]), [0.5, false]);
+    assert.deepEqual(of(FIT, 1024, 768, [1536, 1152]), [1.5, false]);
+    // A whole step if that fills nine tenths of the room.
+    assert.deepEqual(of(FIT, 1024, 768, [1100, 800]), [1, false]);
+    assert.deepEqual(of(FIT, 1024, 768, [2048, 1536]), [2, true]);
+    assert.deepEqual(of(FIT, 1024, 768, [2560, 1600]), [2, true]);
+    assert.deepEqual(of(FIT, 1024, 768, [2560, 1800]), [2.344, false]);
+    // In the screen's pixels: a phone's 2.625 of them a CSS px shows 1024x768 one to one.
+    assert.deepEqual(of(FIT, 1024, 768, [412, 565], 2.625), [0.381, false]);
+    assert.deepEqual(of(FIT, 1024, 768, [720, 560], 1.5), [0.667, false]);
+    assert.deepEqual(of(FIT, 1024, 768, [1100, 800], 2), [1, true]);
+    // 100 %: what auto takes, whatever the room.
+    const FULL = '#display=1&view=100';
+    assert.deepEqual(of(FULL, 1024, 768, [512, 600]), [1, false]);
+    assert.deepEqual(of(FULL, 3840, 2160, [1280, 700], 2), [1, true]);
+    assert.deepEqual(of(FULL, 1024, 768, [2560, 1600], 1.5), [1.333, true]);
+    // auto: never larger, smaller until the guest has the new size.
+    const AUTO = '#display=auto';
+    assert.deepEqual(of(AUTO, 1024, 768, [2560, 1600]), [1, false]);
+    assert.deepEqual(of(AUTO, 1024, 768, [2560, 1600], 2), [1, true]);
+    assert.deepEqual(of(AUTO, 1024, 768, [512, 600]), [0.5, false]);
+  },
+
+  'pointer: the pixel under it is the one the guest gets, at every scale'() {
+    // (As libinput and the kernel's users map it: 0 to 32767 onto the width.)
+    const guest = (v, n) => (v * n) / 32768;
+    for (const [w, h] of [[1024, 768], [64, 64], [2560, 1600], [3840, 2160], [1432, 817]]) {
+      for (const scale of [1, 2, 3, 0.4, 1.5, 1 / 1.5, 2.344]) {
+        const shown = { width: w * scale, height: h * scale };
+        for (const [px, py] of [[0, 0], [1, 1], [w - 1, h - 1], [w >> 1, h >> 1], [w - 7, 5], [31, h - 2]]) {
+          // The pixel's top left corner, its middle, and near its bottom right one.
+          for (const part of [0, 0.5, 0.95]) {
+            const [x, y] = tabletPosition((px + part) * scale, (py + part) * scale, shown, { width: w, height: h });
+            assert.deepEqual([Math.floor(guest(x, w)), Math.floor(guest(y, h))], [px, py], `${w}x${h} at ${scale}: ${px},${py}`);
+            // (Not at the pixel's edge: a guest may round.)
+            assert.ok(guest(x, w) - px < 0.5 && guest(y, h) - py < 0.5);
+          }
+        }
+        // Beyond the picture (a drag that left it): its edge.
+        assert.deepEqual(tabletPosition(-50, 1e6, shown, { width: w, height: h }), [tabletPosition(0, 0, shown, { width: w, height: h })[0],
+          tabletPosition(0, shown.height - 0.01, shown, { width: w, height: h })[1]]);
+      }
+    }
   },
 
   'keys: characters as a US keyboard types them'() {
