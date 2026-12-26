@@ -11,6 +11,7 @@ import { pauseText } from './autosnap.js';
 import { cloneVm, cloneable } from './clone.js';
 import { errorCode } from './opfs.js';
 import { imageOfVm, settingsOfVm, sharesSettings } from './settings.js';
+import { forgetFolders, sharesOf } from './shares.js';
 import { nextName, titleOf } from './snapinfo.js';
 import { schedulePicker, showSnapshotList } from './snaplist.js';
 import { copyBudget, labelSnapshot, otherCds, removeSnapshot } from './snapshot.js';
@@ -308,6 +309,7 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     let made = null;
     await ask({ title: `Clone "${name}"`, name: freeName(nameText(`${name} copy`), vms), more, ok: 'Clone', stoppable: true,
       lines: [`The clone is a machine of its own${writes > 0 ? `, with a copy of what "${name}" wrote to its disk (at most ${sizeText(writes)})` : ''}. They share the ${fileOfVm(vm) ? 'disk file' : 'image'}.`,
+        ...(sharesOf(vm).length > 0 ? [`It has the same shared folders as "${name}" (${sharesOf(vm).map((s) => shown(s.name)).join(', ')}): the folders themselves, not copies of the files.`] : []),
         ...(open ? [`"${name}" is open in another tab, so the clone starts from a snapshot of it.`] : []),
         ...(state === 'suspended' ? ['It\'s suspended: the clone boots, unless you copy the snapshots too.'] : [])],
       act: async (text, { say, signal }) => {
@@ -335,14 +337,16 @@ export function vmList(box, { imageName, stale, start, resume, restore, take, se
     const { writes, copies, snapshots, snapshotBytes } = await usageOf(vm, vms).catch(() => ({ writes: 0, copies: 0, snapshots: [], snapshotBytes: 0 }));
     const file = fileOfVm(vm);
     const copied = vm.disks.filter((d) => d.base?.file?.copy);
+    const folders = sharesOf(vm).length > 0 ? 'its shared folders' : 'the shared folder';
     const goes = [writes > 0 ? `everything it wrote to its disk (${sizeText(writes)})` : null,
       copies > 0 ? `${copied.length === 1 ? `the copy of ${shown(copied[0].base.file.name)}` : 'the copies of its disk and CD/DVD files'} (${sizeText(copies)})` : null, snapshots.length ? `${count(snapshots.length, 'snapshot')} (${sizeText(snapshotBytes)})` : null, sharesSettings(vm, vms) ? null : 'its settings'].filter((x) => x);
     const text = goes.length ? `, with ${goes.slice(0, -1).join(', ')}${goes.length > 1 ? ' and ' : ''}${goes.at(-1)}` : '';
     const at = [...cards.keys()].indexOf(id);
     const done = await ask({ title, danger: true, ok: 'Delete',
-      lines: [`This deletes the machine from this browser${text}. It can't be undone.`, file ? `The file ${shown(file.name)} on this device and the files in the shared folder stay.` : 'Its image and the files in the shared folder stay.'], act: async () => {
+      lines: [`This deletes the machine from this browser${text}. It can't be undone.`, file ? `The file ${shown(file.name)} on this device and the files in ${folders} stay.` : `Its image and the files in ${folders} stay.`], act: async () => {
         try {
           await removeVm(id);
+          await forgetFolders().catch((e) => console.warn(`shares: ${e.message}`));
         } catch (e) {
           // (A tab with a version of the page from before there were VMs says nothing of it, but has the files.)
           throw errorCode(e) === 'EBUSY' ? new Error('Another tab still uses its disk: close that tab first.') : e;

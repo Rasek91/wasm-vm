@@ -16,7 +16,9 @@
 //   net    too: ports that lead into the guest (#publish=, forward.js) that aren't in the visitor's
 //          settings of this machine: they open it to others
 //   share  a shared folder the link names (`share`, the default, isn't asked about for the site's own
-//          images; another site's image gets one of its own by default, `place`)
+//          images; another site's image gets one of its own by default, `place`). The further ones of
+//          the machine (shares.js) the visitor gave it, so they alone aren't asked about; but the dialog
+//          says them, and what else is asked is asked again for a machine that has others by now
 // And, every time (`once`), about what a link does to the visitor's own machine: deleting its disk
 // writes and snapshots (#reset), a snapshot put into it (?import=), or going back to one of its own
 // (?resume=, or ?restore= for the disk only), which drops the disk writes since; and about a Tailscale auth key in the link (secrets.js),
@@ -31,6 +33,7 @@
 import { keepWispToken, splitWispUrl } from './net.js';
 import { keepTailscaleKey } from './tailnet.js';
 import { parseForwards } from './forward.js';
+import { whichFolder } from './shares.js';
 
 const STORE = 'wasm-vm-accepted';
 const MARK = 'wasm-vm-own-url';
@@ -103,10 +106,11 @@ function portsText(publish, net) {
 //   search, hash   its options (URLSearchParams), the image's defaults not in them yet
 //   page           its location
 //   accepted       the ids accepted before (a Set: accepted())
-//   used           what the visitor's own settings have (settings.js usedBefore): { servers, share, publish, publishNet }
+//   used           what the visitor's own settings have (settings.js usedBefore): { servers, share, readOnly, publish, publishNet }
 //   token          (url) => whether this browser has a token for that Wisp server
 //   secrets        the link's own (linkSecrets): { wisp, tailscale }
 //   machine        the name of the visitor's machine it is about, by default its image's
+//   shares         that machine's further shared folders (shares.js sharesOf)
 //   again          the visitor loads the page again that they said yes to (wasAnswered)
 // Returns
 //   ids, once    what needs an answer, `once` each time (names): both [] for a URL that starts at once
@@ -121,7 +125,7 @@ function portsText(publish, net) {
 //   opaque   whether a program is in the link itself (data:): it has no origin to trust, so what is
 //            accepted with it isn't remembered
 export function linkQuestion({ search, hash, page = location, accepted = new Set(), used = {}, token = () => false,
-  secrets = {}, machine = null, again = false }) {
+  secrets = {}, machine = null, shares = [], again = false }) {
   const url = (name) => (search.get(name) ? new URL(search.get(name), page.href) : null);
   const asks = [];
   const runs = [];
@@ -161,9 +165,14 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
   const pick = share === 'pick' || share === 'pick:new';
   const own = share === 'own' || (foreign && share === 'opfs');
   const dir = pick || own || without ? null : share === 'opfs' ? 'share' : share.replace(/^opfs:/, '');
+  const readOnly = hash.get('ro') === '1';
+  const gives = (reads) => `it can ${reads ? 'read' : 'read, change and delete'} your files there`;
   // The visitor's folder it gets, '' for none: what a command or a server is accepted with, so that
-  // "without my files" isn't an answer about the same link with them.
-  const files = pick ? 'pick' : dir !== null ? `opfs:${dir}` : '';
+  // "without my files" isn't an answer about the same link with them. (To read alone, it's another one.)
+  const grant = (id, reads) => (reads ? `ro:${id}` : id);
+  const first = pick ? 'pick' : dir !== null ? `opfs:${dir}` : '';
+  const given = without || hash.get('shares') === 'off' || from.bare || search.get('check') === '1' ? [] : shares;
+  const files = [first && grant(first, readOnly), ...given.map((s) => grant(s.id, s.readOnly))].filter((f) => f).join('\n');
 
   for (const [params, name, of] of [[search, 'append', 'the kernel command line'], [search, 'extra', 'the kernel arguments'],
     [hash, 'cmd', 'the command'], [hash, 'entrypoint', 'the entry point']]) {
@@ -201,12 +210,15 @@ export function linkQuestion({ search, hash, page = location, accepted = new Set
     kind === 'tailscale' ? `${key ? 'the Tailscale network that the key in the link is for' : 'your Tailscale network'}${control ? `, of the control server ${shown(control)}` : ''}` :
     `none${through && oci ? ` (the container image is pulled${through.slice(1)})` : ''}`) + others;
 
-  if (files && (foreign || files !== 'opfs:share') && !(!foreign && used.share === files)) ask('share', owner, files);
-  const folder = without ? 'none' :
+  // (Not when the visitor's settings have it, unless they only let the machine read it and the link doesn't say so.)
+  const mayWrite = accepted.has(JSON.stringify(['share', owner, first]));
+  if (first && (foreign || !(first === 'opfs:share' || used.share === first) || (used.readOnly && !readOnly))) ask('share', owner, mayWrite ? first : grant(first, readOnly));
+  const folder = [without ? 'none' :
     own ? 'one of its own in this browser\'s storage, without your files' :
-    share === 'pick' ? 'the folder on this device you picked last, or one you pick: it can read, change and delete your files there' :
-    pick ? 'a folder on this device you pick: it can read, change and delete your files there' :
-    `your folder "${shown(dir)}" in this browser's storage: it can read, change and delete your files there`;
+    share === 'pick' ? `the folder on this device you picked last, or one you pick: ${gives(readOnly)}` :
+    pick ? `a folder on this device you pick: ${gives(readOnly)}` :
+    `your folder "${shown(dir)}" in this browser's storage: ${gives(readOnly)}`,
+  ...given.map((s) => `${shown(whichFolder(s))}, which you gave this machine: ${gives(s.readOnly)}`)].join('. And ');
 
   // The visitor's machine: check mode keeps its disk writes in memory, so a resume or a restore drops none.
   const mine = machine ?? `the machine of ${shown(oci ?? search.get('image') ?? search.get('kernel') ?? search.get('bare') ?? 'image/')}`;
@@ -273,7 +285,8 @@ export function acceptedList(local = globalThis.localStorage) {
       return [];
     }
   });
-  const text = ({ kind, value }) => (kind === 'share' ? (value === 'pick' ? 'a folder on this device' : `the folder "${shown(value.replace(/^opfs:/, ''))}"`) :
+  const folder = (value) => (value === 'pick' ? 'a folder on this device' : `the folder "${shown(value.replace(/^opfs:/, ''))}"`);
+  const text = ({ kind, value }) => (kind === 'share' ? `${folder(value.replace(/^ro:/, ''))}${value.startsWith('ro:') ? ' to read' : ''}` :
     kind === 'text' ? `the command ${shown(value)}` :
     value.startsWith('publish ') ? `connections into a machine (${portsText(value.slice(8), 'wisp')})` :
     value.startsWith('publish-tailnet ') ? `connections into a machine (${portsText(value.slice(16), 'tailscale')})` :

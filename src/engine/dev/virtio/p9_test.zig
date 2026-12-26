@@ -1039,6 +1039,10 @@ test "the server's state after any requests is one that `load` takes" {
             22 => c.rpc(T.remove, .{other}),
             else => c.rpc(T.clunk, .{other}),
         };
+        // (A share comes or goes meanwhile.)
+        if (i % 40 == 0) {
+            if (random.boolean()) _ = t.server.share(names[i / 40 % 3], random.boolean()) else t.server.unshare(names[i / 40 % 3]);
+        }
         if (i % 8 != 0) continue;
         var w: snapshot.Writer = .{ .buf = buf };
         try t.server.save(&w);
@@ -1187,4 +1191,190 @@ fn listTypes(c: *Client, fid: u32, gpa: std.mem.Allocator, out: *std.ArrayList(u
         var buf: [8]u8 = undefined;
         try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "/{d} ", .{kind}));
     }
+}
+
+/// Walks from the root to `name` ("": itself) in the share `dir` ("": the root's own).
+fn walkIn(c: *Client, fid: u32, dir: []const u8, name: []const u8) !void {
+    var names: [2][]const u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ dir, name }) |part| if (part.len > 0) {
+        names[n] = part;
+        n += 1;
+    };
+    try std.testing.expectEqual(n, try c.walk(0, fid, names[0..n]));
+}
+
+const zero: u32 = 0;
+/// Setattr's fields after `valid`: mode, owner, group, size and the two times.
+const no_attrs = Raw{ .bytes = &[_]u8{0} ** (3 * 4 + 5 * 8) };
+
+test "a read-only share: every message that would write is refused, and the host hears of none" {
+    const gpa = std.testing.allocator;
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("ro", .dir, "");
+    for ([_][]const u8{ "", "ro/" }) |at| {
+        for ([_][]const u8{ "f", "d", "l" }, [_]Kind{ .file, .dir, .symlink }, [_][]const u8{ "text", "", "f" }) |name, kind, data| {
+            const path = try std.mem.concat(gpa, u8, &.{ at, name });
+            defer gpa.free(path);
+            try t.fake.add(path, kind, data);
+        }
+    }
+    try std.testing.expect(t.server.share("ro", true));
+    const c = &t.client;
+    const mode: u32 = 0o755;
+    // The share by its name, then the root's own.
+    for ([_][]const u8{ "ro", "" }) |dir| {
+        if (dir.len == 0) try std.testing.expect(t.server.share("", true) and t.server.share("ro", false));
+        try t.mount(64 << 10);
+        try walkIn(c, 1, dir, "");
+        try walkIn(c, 2, dir, "f");
+        try walkIn(c, 3, dir, "d");
+        try walkIn(c, 4, dir, "f");
+        try c.open(4, 0);
+        const ops = t.fake.ops;
+        const f2: u32 = 2;
+        const d: u32 = 1;
+        try c.fails(E.rofs, T.lopen, .{ f2, @as(u32, 0o1) });
+        try c.fails(E.rofs, T.lopen, .{ f2, @as(u32, 0o2) });
+        try c.fails(E.rofs, T.lopen, .{ f2, @as(u32, 0o1002) });
+        try c.fails(E.rofs, T.write, .{ @as(u32, 4), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "x" } });
+        for ([_][]const u8{ "f", "new" }) |name| {
+            try c.fails(E.rofs, T.lcreate, .{ d, name, @as(u32, 0o1002), mode, zero });
+            try c.fails(E.rofs, T.mkdir, .{ d, name, mode, zero });
+            try c.fails(E.rofs, T.symlink, .{ d, name, s_("f"), zero });
+            try c.fails(E.rofs, T.mknod, .{ d, name, @as(u32, 0o010644), zero, zero, zero });
+            try c.fails(E.rofs, T.link, .{ d, f2, name });
+            try c.fails(E.rofs, T.unlinkat, .{ d, name, zero });
+            try c.fails(E.rofs, T.rename, .{ @as(u32, 3), d, name });
+        }
+        try c.fails(E.rofs, T.unlinkat, .{ d, s_("d"), @as(u32, 0x200) });
+        try c.fails(E.rofs, T.renameat, .{ d, s_("f"), d, s_("g") });
+        for ([_]u32{ p9.setattr_mode, p9.setattr_uid, p9.setattr_gid, p9.setattr_size, p9.setattr_atime, p9.setattr_mtime, p9.setattr_ctime }) |valid| {
+            try c.fails(E.rofs, T.setattr, .{ f2, valid, no_attrs });
+        }
+        try c.fails(E.rofs, T.setattr, .{ d, @as(u32, p9.setattr_mode), no_attrs });
+        try c.fails(E.rofs, T.xattrcreate, .{ f2, s_("user.a"), @as(u64, 1), zero });
+        // (Tremove takes the fid in any case.)
+        try c.fails(E.rofs, T.remove, .{f2});
+        try c.fails(E.badf, T.clunk, .{f2});
+        try std.testing.expectEqual(ops, t.fake.ops);
+
+        // Reading goes on.
+        const data = try c.readAll(4, gpa, 100);
+        defer gpa.free(data);
+        try std.testing.expectEqualStrings("text", data);
+        try walkIn(c, 5, dir, "l");
+        var r = try c.ok(T.readlink, .{@as(u32, 5)});
+        try std.testing.expectEqualStrings("f", try r.str());
+        try c.open(1, 0);
+        var names: std.ArrayList(u8) = .empty;
+        defer names.deinit(gpa);
+        try c.list(1, 4096, gpa, &names);
+        try std.testing.expectEqualStrings(if (dir.len > 0) "./../d/f l " else "./../d/f l ro/", names.items);
+        _ = try c.ok(T.fsync, .{ @as(u32, 4), zero });
+    }
+
+    // It becomes read-only while the guest writes: from then on nothing gets there, nor does an attribute
+    // that was begun before.
+    try std.testing.expect(t.server.share("", false));
+    try walkIn(c, 6, "", "f");
+    try walkIn(c, 7, "", "f");
+    try c.open(6, 1);
+    _ = try c.ok(T.write, .{ @as(u32, 6), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "T" } });
+    _ = try c.ok(T.xattrcreate, .{ @as(u32, 7), s_("user.a"), @as(u64, 1), zero });
+    _ = try c.ok(T.write, .{ @as(u32, 7), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "x" } });
+    try std.testing.expect(t.server.share("", true));
+    try c.fails(E.rofs, T.write, .{ @as(u32, 6), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "u" } });
+    try c.fails(E.rofs, T.clunk, .{@as(u32, 7)});
+    try c.fails(E.badf, T.clunk, .{@as(u32, 7)});
+    _ = try c.ok(T.clunk, .{@as(u32, 6)});
+    try std.testing.expectEqualStrings("Text", t.fake.get("f").?.data.items);
+    try std.testing.expectEqual(0, t.fake.xattrs.count());
+}
+
+test "several shares: added and removed while files in them are open, nothing gets from one to another" {
+    const gpa = std.testing.allocator;
+    const snapshot = @import("../../vm/snapshot.zig");
+    var t = try Setup.create(gpa);
+    defer t.destroy(gpa);
+    try t.fake.add("top", .file, "top");
+    try t.mount(64 << 10);
+    const c = &t.client;
+    const root: u32 = 0;
+    const mode: u32 = 0o755;
+    for ([_][]const u8{ "", ".", "..", "a/b", "a\x00b" }) |bad| if (bad.len > 0) try std.testing.expect(!t.server.share(bad, false));
+
+    // Two more, while the guest runs.
+    for ([_][]const u8{ "a", "b" }) |name| {
+        try t.fake.add(name, .dir, "");
+        try std.testing.expect(t.server.share(name, false));
+    }
+    try t.fake.add("a/f", .file, "in a");
+    try t.fake.add("a/d", .dir, "");
+    try walkIn(c, 1, "a", "");
+    try walkIn(c, 2, "b", "");
+    try walkIn(c, 3, "a", "f");
+    try walkIn(c, 4, "a", "d");
+    try c.open(3, 2);
+    var ops = t.fake.ops;
+    // Between two shares, or one and the root's: as between file systems.
+    try c.fails(E.xdev, T.renameat, .{ @as(u32, 1), s_("f"), @as(u32, 2), s_("f") });
+    try c.fails(E.xdev, T.renameat, .{ @as(u32, 1), s_("f"), root, s_("f") });
+    try c.fails(E.xdev, T.renameat, .{ root, s_("top"), @as(u32, 1), s_("top") });
+    try c.fails(E.xdev, T.link, .{ @as(u32, 2), @as(u32, 3), s_("f") });
+    // A share's own directory.
+    try c.fails(E.busy, T.renameat, .{ root, s_("a"), root, s_("z") });
+    try c.fails(E.busy, T.renameat, .{ root, s_("top"), root, s_("a") });
+    try c.fails(E.busy, T.unlinkat, .{ root, s_("a"), @as(u32, 0x200) });
+    try c.fails(E.exist, T.mkdir, .{ root, s_("a"), mode, zero });
+    try c.fails(E.exist, T.symlink, .{ root, s_("a"), s_("top"), zero });
+    try c.fails(E.exist, T.lcreate, .{ root, s_("a"), @as(u32, 0o202), mode, zero });
+    try c.fails(E.isdir, T.lcreate, .{ root, s_("a"), @as(u32, 0o2), mode, zero });
+    try c.fails(E.exist, T.link, .{ root, @as(u32, 3), s_("b") });
+    try std.testing.expectEqual(ops, t.fake.ops);
+    _ = try c.ok(T.renameat, .{ @as(u32, 1), s_("f"), @as(u32, 4), s_("g") });
+
+    // One goes, with a file and directories of it in use: each answers with an error, the host hears of
+    // nothing, and the fids can be let go.
+    t.server.unshare("a");
+    ops = t.fake.ops;
+    try c.fails(E.noent, T.read, .{ @as(u32, 3), @as(u64, 0), @as(u32, 10) });
+    try c.fails(E.noent, T.write, .{ @as(u32, 3), @as(u64, 0), @as(u32, 1), Raw{ .bytes = "x" } });
+    try c.fails(E.noent, T.fsync, .{ @as(u32, 3), zero });
+    for ([_]u32{ 1, 3, 4 }) |fid| try c.fails(E.noent, T.getattr, .{ fid, @as(u64, 0x7ff) });
+    try c.fails(E.noent, T.walk, .{ @as(u32, 4), @as(u32, 5), @as([]const []const u8, &.{"g"}) });
+    try c.fails(E.noent, T.mkdir, .{ @as(u32, 4), s_("new"), mode, zero });
+    try c.fails(E.noent, T.readdir, .{ @as(u32, 1), @as(u64, 2), @as(u32, 4096) });
+    try std.testing.expectEqual(ops, t.fake.ops);
+
+    // Another folder by the same name: the old fids don't get into it, nor into the root's `a`.
+    try std.testing.expect(t.server.share("a", true));
+    try c.fails(E.noent, T.read, .{ @as(u32, 3), @as(u64, 0), @as(u32, 10) });
+    try walkIn(c, 5, "a", "d");
+    _ = try c.ok(T.getattr, .{ @as(u32, 5), @as(u64, 0x7ff) });
+    try c.fails(E.rofs, T.mkdir, .{ @as(u32, 5), s_("new"), mode, zero });
+
+    // A snapshot has no shares: the server that loads it keeps those the machine has now.
+    const buf = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(buf);
+    var w: snapshot.Writer = .{ .buf = buf };
+    try t.server.save(&w);
+    t.server.init();
+    try std.testing.expect(t.server.share("a", true));
+    var r: snapshot.Reader = .{ .buf = buf[0..w.end] };
+    try t.server.load(&r);
+    try r.done();
+    try c.fails(E.rofs, T.mkdir, .{ @as(u32, 5), s_("new"), mode, zero });
+    try c.fails(E.noent, T.read, .{ @as(u32, 3), @as(u64, 0), @as(u32, 10) });
+    // (`b` isn't one here: its fid leads nowhere once the host says so.)
+    t.server.unshare("b");
+    try c.fails(E.noent, T.getattr, .{ @as(u32, 2), @as(u64, 0x7ff) });
+    for ([_]u32{ 1, 2, 3, 4, 5 }) |fid| _ = try c.ok(T.clunk, .{fid});
+    try std.testing.expectEqual(1, t.server.nodeCount());
+
+    // As many as there may be.
+    for (1..p9.max_shares) |i| try std.testing.expect(t.server.share(&.{ 'n', @intCast('a' + i) }, false));
+    try std.testing.expect(!t.server.share("more", false));
+    try std.testing.expect(t.server.share("a", false));
 }

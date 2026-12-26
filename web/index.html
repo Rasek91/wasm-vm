@@ -180,6 +180,16 @@ aarch64
               <option value="pick">A folder on this device</option>
             </select></div>
             <div class="field" id="f-share-dir-box"><label for="f-share-dir">Folder name</label><input id="f-share-dir" name="share-dir" placeholder="share" spellcheck="false" autocapitalize="off"></div>
+            <div class="field"><label for="f-share-ro">The guest can</label><select id="f-share-ro" name="share-ro">
+              <option value="">Read and change the files there</option>
+              <option value="1">Only read them</option>
+            </select></div>
+          </div>
+          <div class="field" id="f-shares-box">
+            <span class="label">More shared folders</span>
+            <ul id="shares" class="disks" aria-label="More shared folders" hidden></ul>
+            <p id="shares-why" class="muted small" hidden></p>
+            <div class="row"><button type="button" class="btn" id="share-add" data-icon="plus">Add folder</button></div>
           </div>
           <label class="switch danger"><input type="checkbox" name="reset"><span class="track"></span><span><b>Reset disk</b><small>Discard this machine's disk writes and snapshots before it starts (#reset)</small></span></label>
         </fieldset>

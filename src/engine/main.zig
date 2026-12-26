@@ -1239,6 +1239,25 @@ export fn vm_p9_attach(tag_len: u32) u32 {
     return @intFromEnum(Status.ok);
 }
 
+/// Makes the `len` bytes at `vm_boot_buffer` the name of one more share, a directory of the first one's
+/// root (none: the first one itself), read-only if `read_only`; also while the guest runs, but not while
+/// the host works on an operation (`snapshot_busy`). Returns a `Status`.
+export fn vm_p9_share(len: u32, read_only: u32) u32 {
+    const h = instance.share orelse return @intFromEnum(Status.no_slot);
+    if (len > p9.max_name) return @intFromEnum(Status.too_large);
+    if (h.current != null) return @intFromEnum(Status.snapshot_busy);
+    return @intFromEnum(if (h.server.share(boot_buffer[0..len], read_only != 0)) Status.ok else Status.no_slot);
+}
+
+/// Takes the share of that name away: what the guest has open in it answers with an error.
+export fn vm_p9_unshare(len: u32) u32 {
+    const h = instance.share orelse return @intFromEnum(Status.no_slot);
+    if (len > p9.max_name) return @intFromEnum(Status.too_large);
+    if (h.current != null) return @intFromEnum(Status.snapshot_busy);
+    h.server.unshare(boot_buffer[0..len]);
+    return @intFromEnum(Status.ok);
+}
+
 /// The next operation on the shared directory for the host, as a `ShareCall` (its address), or 0
 /// if there is none (or the host is still working on one). The host writes the results into it
 /// and calls `vm_p9_done`.

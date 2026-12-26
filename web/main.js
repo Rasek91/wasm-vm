@@ -130,6 +130,10 @@
 //                    directory share, an image of another site one of its own (own: any image's
 //                    own); off: no shared directory. "Files", and files and folders dropped on the
 //                    page, add files to it and download its files and folders (sharefiles.js).
+//                    &ro=1: the guest can only read it. The machine's further shared folders are
+//                    directories of it (/root/share/<name> in the demo); the visitor adds and
+//                    removes them in "Files" or on the start page, no link does (shares.js);
+//                    &shares=off leaves them out
 //   #oci=<ref>&cmd=<command>&entrypoint=<command>&shell=1&pull=1&max=<MiB>&auth=<user>:<token>
 //                    an OCI image pulled by the page from a registry that allows CORS (oci.js): its
 //                    layers made into the disk `wasm-vm image --oci` would make, booted on the kernel
@@ -303,6 +307,8 @@ import { Inbound } from './inbound.js';
 import { pickFolder, shareOptions } from './share.js';
 import { ShareFiles, askExisting, filesPanel } from './sharefiles.js';
 import { droppedItems } from './sharetree.js';
+import { MoreShares } from './moreshares.js';
+import { sharesOf } from './shares.js';
 import { imageDisks } from './disk.js';
 import { guestDirectory, ownShare } from './opfs.js';
 import { Display, displayOptions, gpuKinds, venusUnavailable, virglAvailable } from './display.js';
@@ -425,6 +431,7 @@ const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
+let moreShares = null; // the machine's shared folders besides the first one (moreshares.js)
 
 // Leaving the page while the machine runs (closing the tab or the window, reloading, typing
 // another URL, Ctrl-W outside fullscreen) asks first: its RAM goes with the page (the disks'
@@ -1094,6 +1101,7 @@ function finish(result) {
   lastFlush();
   for (const w of workers) w.terminate();
   workers = [];
+  moreShares?.halted();
   inbound.reset(false);
   // (The outcome is what the status line says now.)
   netWaits.page = netWaits.worker = netWait = null;
@@ -1190,12 +1198,15 @@ function summary({ insns, ms, stats }, cpus) {
 // visitor hasn't used...; of ?vm=, what its record says too) is asked about, once, before anything
 // of it is fetched; what it does to the visitor's machine (#reset, ?import=, ?resume=, ?restore=) each
 // time, before it does it. Throws if the visitor says no. "Without my files" goes into the URL
-// (#share=own), so it stays so. A test's page has window.vmLinkAllowed = true (set by a script: no
-// link can), and isn't asked.
+// (#share=own&shares=off), so it stays so. The shared folders of an image's own VM are known only once
+// it's read (`askAboutShares`): what was accepted without them is asked about again then. A test's page
+// has window.vmLinkAllowed = true (set by a script: no link can), and isn't asked.
 async function askAboutLink() {
-  const question = () => linkQuestion({ search: params, hash: fragment(), accepted: accepted(),
-    used: usedBefore(params.get('image'), vm), token: (url) => wispToken(url) !== '', secrets, again,
-    machine: vm && `your machine "${vm.name}"` });
+  // (The URL's own: the image's defaults go into `params` later.)
+  const search = new URLSearchParams(params);
+  const question = (of = vm) => linkQuestion({ search, hash: fragment(), accepted: accepted(),
+    used: usedBefore(search.get('image'), vm), token: (url) => wispToken(url) !== '', secrets, again, shares: sharesOf(of),
+    machine: of && `your machine "${of.name}"` });
   // (Before anything changes the URL.)
   const again = wasAnswered(location.href);
   let link = question();
@@ -1203,6 +1214,17 @@ async function askAboutLink() {
   const own = takeMark(location.href);
   // (What the start page and Settings put into the tab goes before what an old link left.)
   if (own) keepLinkSecrets(null);
+  if (!own && window.vmLinkAllowed !== true) {
+    askAboutShares = async (of) => {
+      const more = { ...question(of), once: [], data: [], start: 'Start' };
+      if (sharesOf(of).length === 0 || more.ids.length === 0) return;
+      status('a link opened this page: start its machine with your shared folders?');
+      const go = await askStart(document.getElementById('link'), more);
+      if (!go) throw new Error('not started: cancelled (Power on asks again)');
+      if (go === 'own') withoutFiles();
+      accept(go === 'own' ? question(of) : more);
+    };
+  }
   if ((link.ids.length === 0 && link.once.length === 0) || window.vmLinkAllowed === true) {
     if (!own) keepLinkSecrets(secrets);
     return link;
@@ -1212,14 +1234,20 @@ async function askAboutLink() {
     const answer = await askStart(document.getElementById('link'), link);
     if (!answer) throw new Error('not started: cancelled (Power on asks again)');
     if (answer === 'own') {
-      const rest = location.hash.slice(1).split('&').filter((p) => p && !/^share(=|$)/.test(p));
-      history.replaceState(history.state, '', `${location.pathname}${location.search}#${[...rest, 'share=own'].join('&')}`);
+      withoutFiles();
       link = question();
     }
     keepLinkSecrets(secrets);
   }
   accept(link);
   return link;
+}
+let askAboutShares = async () => {};
+
+// The URL as it is, with a shared folder of the image's own and none of the visitor's.
+function withoutFiles() {
+  const rest = location.hash.slice(1).split('&').filter((p) => p && !/^shares?(=|$)/.test(p));
+  history.replaceState(history.state, '', `${location.pathname}${location.search}#${[...rest, 'share=own', 'shares=off'].join('&')}`);
 }
 
 async function main() {
@@ -1419,6 +1447,7 @@ async function main() {
   if (image) {
     const of = { image: ownFile ? null : { url: imageKey(imageUrl), id: imageHex, ...(oci ? { oci: ociNamed(fragment()) } : {}) }, disks: image.disks };
     vm ??= await openDefault({ ...of, owner, name: pulled?.name ?? shortImage(of.image.url) });
+    if (!vmId) await askAboutShares(vm);
     openElsewhere = (await heldLocks()).has(vmLock(vm.id));
     // (Held first: from then on no other tab changes its disks. One that does is done in a moment.)
     await Promise.race([holdVm(vm.id), new Promise((resolve) => setTimeout(resolve, 5000))]);
@@ -1473,16 +1502,16 @@ async function main() {
     return `${location.pathname}${rest ? `?${rest}` : ''}${location.hash}`;
   };
   // The machine is back at the snapshot the URL named: that was for once, and a reload goes on with the disk
-  // as it is then (another site's: with its own share). Not in check mode with its disk writes in memory: the URL is
+  // as it is then (another site's: with its own share, and without the visitor's others). Not in check mode with its disk writes in memory: the URL is
   // how its run starts.
   const wentBack = () => {
     const search = new URLSearchParams(location.search);
     if ((check && !overlay) || !(search.has('resume') || search.has('restore'))) return;
     // (The rest stays as it's written.)
     const rest = location.search.slice(1).split('&').filter((p) => p && !/^(import|resume|restore|replay|fresh)(=|$)/.test(p)).join('&');
-    const hash = share?.kind === 'opfs' && share.dir === ownDir ?
-      `#${[...location.hash.slice(1).split('&').filter((p) => p && !/^share(=|$)/.test(p)), 'share=own'].join('&')}` : location.hash;
-    history.replaceState(null, '', `${location.pathname}${rest ? `?${rest}` : ''}${hash}`);
+    const set = [...(share?.kind === 'opfs' && share.dir === ownDir ? ['share=own'] : []), ...(leftOut ? ['shares=off'] : [])];
+    const hash = [...location.hash.slice(1).split('&').filter((p) => p && !set.some((s) => p.split('=')[0] === s.split('=')[0])), ...set].join('&');
+    history.replaceState(null, '', `${location.pathname}${rest ? `?${rest}` : ''}${hash ? `#${hash}` : ''}`);
   };
   // Snapshot `m` doesn't resume here: the panel offers its disks alone, and a boot.
   const offerDisks = (m) => {
@@ -1517,7 +1546,7 @@ async function main() {
   // snapshot export (.snapshot), imported, or one input log, replayed; without a shared directory one
   // file is either.
   let shareFiles = null;
-  let filesOpen = () => {};
+  let files = null; // its panel
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => {
     e.preventDefault();
@@ -1530,8 +1559,9 @@ async function main() {
     else if (file && (!shareFiles || /\.snapshot$/i.test(file.name))) importAndResume(file, file.name);
     else if (shareFiles && dropped.length > 0) {
       // (With the panel, for its progress and Cancel.)
-      if (folder) filesOpen();
-      shareFiles.add(dropped);
+      const to = files.target();
+      if (folder) files.open();
+      to.add(dropped);
     } else if (folder) status('there is no shared folder to put a folder in (Files says why)', true, 15_000);
   });
   const picker = document.getElementById('import-file');
@@ -1794,22 +1824,39 @@ async function main() {
     }
   }
   if (share?.kind === 'pick') {
-    const picked = await pickFolder(document.getElementById('pick'), document.getElementById('pick-again'), { fresh: share.fresh, status });
+    const picked = await pickFolder(document.getElementById('pick'), document.getElementById('pick-again'), { fresh: share.fresh, readOnly: share.readOnly, status });
     share.handle = picked.handle;
     share.name = picked.remembered ? `${picked.handle.name} (remembered; #share=pick:new picks another)` : picked.handle.name;
   }
   // "Files": the shared directory's files, to add and download (check mode: download only).
-  shareFiles = share && new ShareFiles(share, { status, readOnly: check, ask: (question) => askExisting(document.getElementById('files-ask'), question) });
+  const askReplace = (question) => askExisting(document.getElementById('files-ask'), question);
+  shareFiles = share && new ShareFiles(share, { status, ask: askReplace, readOnly: check ? 'not in check mode (the guest\'s files must be the recording\'s)' :
+    share.kind === 'pick' && share.readOnly ? 'it is shared read-only, and the browser lets the page read it only' : false });
   const noShare = remembered?.refused ? `no shared folder: ${remembered.refused}` :
     bare ? 'no shared folder: a bare program has none' :
     check ? 'no shared folder: check mode has one only with #share= in the URL' :
     snapshot && shareFallback === null ? `no shared folder: snapshot ${snapshot.id} was taken without one` :
     shareFallback === null || new URLSearchParams(location.hash.slice(1)).get('share') === 'off' ? 'no shared folder (#share=off)' :
     'no shared folder: this browser keeps no files for the page (OPFS)';
-  const files = filesPanel(document.getElementById('files'), document.getElementById('files-pick'), shareFiles, noShare);
+  // The machine's further ones, directories of that one (shares.js): not for what somebody else's
+  // snapshot brings into the visitor's own machine, nor for a snapshot of a machine that ran without them
+  // (that one's next snapshot).
+  const taken = snapshot?.devices?.shares;
+  const leftOut = foreign && ownerOf([from]) !== vm?.owner && /^https?:\/\//.test(from) ? `the snapshot is from another site (${from})` :
+    taken === null || (taken === undefined && !link.foreign && snapshot?.devices?.share === `opfs:${ownDir}`) ? 'the machine ran without them when the snapshot was taken (its next start from the start page has them)' : '';
+  const more = moreShares = new MoreShares({ vm, main: shareFiles, status, ask: askReplace, log: (level, text) => logEvent('share', level, text),
+    off: !share ? noShare.replace(/^no shared folder/, 'they are directories of the first one, and there is none') :
+      check ? 'check mode has the first one only' :
+      new URLSearchParams(location.hash.slice(1)).get('shares') === 'off' ? 'this start is without them (#shares=off in the URL)' :
+      !vm || vm.unsaved ? 'this browser keeps no machine to have them' : leftOut,
+    running: () => workers.length > 0,
+    busy: () => (snapshots.busy ? 'a snapshot is being taken: try again in a moment' : workers.length > 0 && readies < nCpus ? 'the machine is still starting' : ''),
+    post: (message) => workers[0].postMessage(message) });
+  await more.load();
+  files = filesPanel(document.getElementById('files'), document.getElementById('files-pick'), shareFiles, noShare, more);
   document.getElementById('files-button').onclick = files.toggle;
-  filesOpen = files.open;
   window.vmShare = shareFiles; // (tests)
+  window.vmShares = more; // (tests)
   // vmConnect(port, { from }): a TCP connection into the guest (inbound.js).
   window.vmConnect = (port, options) => {
     if (!network) throw new Error('the machine has no network');
@@ -1847,7 +1894,7 @@ async function main() {
     timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
       taken: network.mode !== 'fetch', mac: (!check && vm?.mac) || null }, fetchCa,
-    shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag },
+    shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag, readOnly: share.readOnly },
     screen: screen && { width: screen.width, height: screen.height, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };
 
@@ -1970,6 +2017,7 @@ async function main() {
     const stopped = new Promise((_, reject) => (snapshots.stopped = () => reject(new Error('the machine stopped meanwhile'))));
     stopped.catch(() => {});
     try {
+      await Promise.race([stopped, more.changing]);
       // (Before the vCPUs pause: they don't wait for it.)
       const { name, note, ...marks } = extra;
       const about = await Promise.race([stopped, aboutNow(extra)]);
@@ -1994,7 +2042,7 @@ async function main() {
       // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...marks, ...about,
-        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, display: screen && { width: screen.width, height: screen.height } } };
+        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, shares: more.about(), display: screen && { width: screen.width, height: screen.height } } };
       try {
         const done = await Promise.race([stopped, new Promise((resolve, reject) => {
           snapshots.done = { resolve, reject, saved: release };
@@ -2422,6 +2470,7 @@ async function main() {
           `${clockMs < 1000 ? '' : catchUp ? `; the guest's clock catches up by ${duration(clockMs)}, the time it sat, while it is idle` :
             `; the guest's clock is ${duration(clockMs)} behind, the time it sat (without ?catchup=0 it catches up)`})`);
         logEvent('boot', 'info', `${why}resumed ${prebuilt ? 'the prebuilt boot snapshot' : `snapshot ${snapshot.id}`}`);
+        more.resumed(data.changedShares);
         if (prebuilt) window.vmPrebuilt = { ...prebuilt.prebuilt, state: 'resumed', output: undefined };
         stateFrom(snapshot);
         wentBack();
@@ -2484,6 +2533,12 @@ async function main() {
         break;
       case 'snapshot-failed':
         snapshots.done?.reject(new Error(data.message));
+        break;
+      case 'share-done':
+        more.done(data);
+        break;
+      case 'share-problems':
+        more.failed(data.problems);
         break;
       case 'boot-chunks':
         for (const resolve of bootChunks.splice(0)) resolve(JSON.stringify(data.set));
@@ -2640,7 +2695,8 @@ async function main() {
       finish({ error: e.message });
     };
     workers.push(worker);
-    worker.postMessage({ ...options, cpu });
+    // (vCPU 0's serves the shared folders: the further ones as they are by now.)
+    worker.postMessage({ ...options, cpu, shared: cpu === 0 && options.shared ? { ...options.shared, more: moreShares.forWorker() } : null });
     for (const reason of pauses.reasons) worker.postMessage({ type: 'pause', reason });
   };
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
@@ -2689,6 +2745,7 @@ async function main() {
     window.vmStopped = { reason: result.reason, pc: result.pc, cpu: result.cpu };
     for (const w of workers) w.terminate();
     workers = [];
+    moreShares.halted();
     inbound.reset(false);
     if (network?.mode === 'wisp') {
       wisp?.stop();

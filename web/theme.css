@@ -137,6 +137,17 @@ dialog.sheet::backdrop { background: rgb(5 8 14 / 55%); backdrop-filter: blur(3p
 dialog.sheet > form, dialog.sheet > .body { padding: 18px 20px 20px; }
 dialog.sheet h2 { margin: 0 0 10px; font-size: 17px; }
 
+/* "Add a shared folder" (sharelist.js) */
+.share-dialog { width: min(30em, 94vw); }
+.share-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0 0; }
+.share-field[hidden] { display: none; }
+.share-field label { color: var(--muted); font-size: 13px; }
+.share-field small, .share-dialog p { color: var(--muted); overflow-wrap: anywhere; }
+.share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+label.share-row { margin-top: 14px; }
+.share-dialog p.share-problem { color: var(--err); }
+.share-actions { justify-content: flex-end; margin-top: 18px; }
+
 /* A machine's snapshots (snaplist.js): the console's panel, the start page's dialog */
 .snap-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; font: 13px/1.45 var(--font); }
 .snap-list > li { position: relative; }

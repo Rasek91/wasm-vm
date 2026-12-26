@@ -94,6 +94,49 @@ const tests = {
       ['?bare=/hello.elf#wisp=wss://evil.example/', false]]) assert.equal(link(url).files, files, url);
   },
 
+  'a folder to read alone: that\'s what was accepted, not to change it'() {
+    assert.deepEqual(asks('#share=opfs:work&ro=1'), ['share ro:opfs:work']);
+    assert.deepEqual(asksAfter(['#share=opfs:work&ro=1'], '#share=opfs:work&ro=1'), []);
+    assert.deepEqual(asksAfter(['#share=opfs:work&ro=1'], '#share=opfs:work'), ['share opfs:work']);
+    assert.deepEqual(asksAfter(['#share=opfs:work'], '#share=opfs:work&ro=1'), []);
+    assert.deepEqual(asks('#share=opfs&ro=1'), []);
+    // The visitor's own settings let the machine read only: a link that leaves that out is asked about.
+    const used = { share: 'opfs:work', readOnly: true };
+    assert.deepEqual([asks('#share=opfs:work&ro=1', { used }), asks('#share=opfs:work', { used }), asks('', { used: { share: 'opfs', readOnly: true } })], [[], ['share opfs:work'], ['share opfs:share']]);
+    assert.match(link('#share=opfs:work&ro=1').folder, /it can read your files there/);
+    assert.match(link('#share=opfs:work').folder, /it can read, change and delete your files there/);
+    const local = storage();
+    accept(link('#share=opfs:work&ro=1'), local);
+    assert.deepEqual(acceptedList(local).map((r) => r.text), ['the folder "work" to read']);
+  },
+
+  'the machine\'s other shared folders: said, and a yes without them isn\'t one with them'() {
+    const shares = [{ name: 'w', id: 'opfs:work', kind: 'opfs', dir: 'work', readOnly: false }, { name: 'd', id: 'pick:1', kind: 'pick', label: 'docs', readOnly: true }];
+    // The visitor gave them to it: alone they're no question, nor does a link add or name one.
+    assert.deepEqual(asks('', { shares }), []);
+    assert.deepEqual(asks('#share=opfs&shares=opfs:private', { shares }), []);
+    for (const url of ['?append=x', '#wisp=wss://evil.example/', `?vm=1&append=x#share=own`]) {
+      const q = link(url, { shares });
+      assert.equal(q.files, true, url);
+      assert.match(q.folder, /"work" in this browser's storage, which you gave this machine: it can read, change and delete.*"docs" on this device, .*: it can read your files/, url);
+      assert.deepEqual(asksAfter([url], url, { shares }), [], url);
+      const [before, after] = [storage(), storage()];
+      accept(link(url), before);
+      assert.notDeepEqual(asks(url, { shares, accepted: accepted(before) }), [], url);
+      // (To write there now, or one more.)
+      accept(q, after);
+      assert.deepEqual(asks(url, { shares, accepted: accepted(after) }), [], url);
+      for (const other of [[shares[0], { ...shares[1], readOnly: false }], [...shares, { ...shares[0], name: 'x', id: 'opfs:x', dir: 'x' }]]) {
+        assert.notDeepEqual(asks(url, { shares: other, accepted: accepted(after) }), [], url);
+      }
+    }
+    // "Without my files", and where there are none.
+    for (const url of ['?append=x#share=own&shares=off', '?append=x#share=off', '?check=1&append=x']) {
+      const q = link(url, { shares });
+      assert.deepEqual([q.files, /work/.test(q.folder)], [false, false], url);
+    }
+  },
+
   'a link\'s commands, in the site\'s own image too'() {
     const init = '?append=init%3D/bin/sh%20--%20-c%20evil#net=fetch';
     assert.deepEqual(asks(init), ['text append=init=/bin/sh -- -c evil']);

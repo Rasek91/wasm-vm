@@ -57,6 +57,8 @@
 //                    before them refuse to run such a VM, by the base, the size or the chunkSize,
 //                    and list it.)
 //   mac              the network card's MAC address, a created VM's own; none: vm.js's default
+//   shares           the shared folders besides the settings' one (shares.js), none: none. (An older
+//                    page runs the VM without them.)
 //   settings         the settings last applied (settings.js), null: none
 //   autoSnapshots    { every, keep, since }: the automatic snapshots (autosnap.js), null or none: off
 //   created, lastRun (epoch ms; null: never): a suspended VM's state is a snapshot newer than lastRun
@@ -160,6 +162,13 @@ async function records({ all = false } = {}) {
     }
   }
   return out;
+}
+
+// Every VM's record, for who removes what none has: null if a newer page's is among them (it may have it
+// somewhere else), and it throws if one can't be read.
+export async function allRecords() {
+  const all = await records({ all: true });
+  return all.some((r) => r.format > FORMAT) ? null : all;
 }
 
 // The VMs this page can use: their records, the one run last first.

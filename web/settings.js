@@ -1,7 +1,7 @@
 // The settings, as the page's own URL options (main.js's list): the console's "Settings" panel
 // (the image, RAM, vCPUs, engine, JIT, display, GPU, keyboard layout, desktop, network and shared
 // directory, as a form that builds ?image=, ?ram=, ?smp=, ?mem=, ?jit=, #display=, &gpu=, &kbd=,
-// &desktop=, #net=, #wisp=, &publish=, #share= and goes to that URL), and the start
+// &desktop=, #net=, #wisp=, &publish=, #share=, &ro= and goes to that URL), and the start
 // page's (landing.js: all of them, and ?check=, ?background=, ?prefetch=, ?catchup=, ?fresh=, ?resume=, #reset too).
 // An image with a display of its own (vm.json's "display": the desktop demo) gets it by default,
 // written into the URL; its "Off" is #display=0. The URL stays the configuration: it can
@@ -56,7 +56,7 @@ export const ramNote = (ram) => (phone() && Number(ram) > PHONE_RAM ? `more than
 export const MAX_CPUS = 8;
 // The search options the panel sets, and the fragment's: everything else in the URL stays.
 const SEARCH_KEYS = ['vm', 'image', 'ram', 'smp'];
-const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share', 'publish'];
+const HASH_KEYS = ['display', 'scale', 'gpu', 'kbd', 'desktop', 'net', 'wisp', 'token', 'proxy', 'authkey', 'exitnode', 'hostname', 'share', 'ro', 'publish'];
 // A network's own extra options: kept while the network stays the same kind.
 const NET_EXTRAS = { fetch: ['ports', 'proxyhosts'], wisp: ['dns', 'ipv6'], tailscale: ['controlurl', 'dns', 'ipv6', 'tsverbose'] };
 // The networks through which others can reach the guest (#publish=, forward.js).
@@ -133,6 +133,7 @@ export function settingsOf(url) {
     // is none.)
     share: share === 'off' ? 'none' : share === 'own' ? 'own' : share?.startsWith('pick') ? 'pick' : 'opfs',
     shareDir: share?.startsWith('opfs:') ? share.slice(5) : '',
+    shareRo: share !== 'off' && hash.get('ro') === '1' ? '1' : '',
     // (The extra search options as their URL has them, '' for the default.)
     ...Object.fromEntries(Object.entries(EXTRA).map(([k, def]) => [k, search.has(k) && search.get(k) !== def ? search.get(k) : ''])),
     reset: hash.has('reset'),
@@ -227,6 +228,7 @@ export function settingsUrl(s, from = location, { restore = null } = {}) {
   if (s.share === 'none') hash.set('share', 'off');
   else if (s.share === 'opfs' && s.shareDir) hash.set('share', `opfs:${s.shareDir}`);
   else if (s.share === 'pick' || s.share === 'own') hash.set('share', s.share);
+  if (s.share !== 'none' && s.shareRo) hash.set('ro', '1');
   for (const [k, def] of Object.entries(EXTRA)) {
     if (!(k in s)) continue;
     search.delete(k);
@@ -279,12 +281,12 @@ export function applyRemembered(vm = null) {
 }
 
 // What the visitor's settings have used, which a link may use without a question (trust.js): the
-// servers, and the shared folder of `image`, or of the VM `vm` (its record), as #share= has it, and its ports
+// servers, and the shared folder of `image`, or of the VM `vm` (its record), as #share= has it, read-only or not, and its ports
 // into the guest as #publish= does, with the network they are of.
 export function usedBefore(image, vm = null) {
   const stored = load();
-  const { net, share, shareDir, publish } = (vm ? settingsOfVm(vm) : stored.images?.[imageKey(image)]) ?? {};
-  return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share,
+  const { net, share, shareDir, shareRo, publish } = (vm ? settingsOfVm(vm) : stored.images?.[imageKey(image)]) ?? {};
+  return { servers: [stored.wisp?.url, stored.proxy].filter((s) => s), share: share === 'opfs' && shareDir ? `opfs:${shareDir}` : share, ...(shareRo ? { readOnly: true } : {}),
     publish: PORTS_NETS.includes(net) ? publish ?? '' : '', publishNet: net ?? '' };
 }
 
@@ -292,8 +294,8 @@ export function usedBefore(image, vm = null) {
 export async function remember(s) {
   const vm = s.vm ? await readVm(s.vm).catch(() => null) : null;
   const image = vm ? imageOfVm(vm) : s.image;
-  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, publish } = s;
-  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, publish };
+  const { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo = '', publish } = s;
+  const mine = { ram, smp, display, scale, gpu, kbd, desktop, net, share, shareDir, shareRo, publish };
   // (The start page's too, kept when the console's panel doesn't set them; check mode and the
   // one-shot ones aren't remembered.)
   const old = (vm ? settingsOfVm(vm) : load().images?.[image]) ?? {};
@@ -394,6 +396,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     publish: $('publish').value,
     share: $('share').value,
     shareDir: $('share-dir').value.trim(),
+    shareRo: $('share').value === 'none' ? '' : $('share-ro').value,
   });
 
   // The image's own RAM size, for "the image's default", and its display (its vm.json): null if
@@ -434,6 +437,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     if (lna) hints.push(lna.text.replace(/^(The|This|An) /, (w) => w.toLowerCase()));
     if (s.net === 'wisp' && s.token) hints.push('the token is kept in this browser (this tab, and the remembered settings), never in the URL above');
     if (s.net === 'tailscale' && !s.authkey) hints.push('without an auth key the bar shows a "Log in to Tailscale" link');
+    $('share-ro').disabled = s.share === 'none';
     if (s.share === 'pick') hints.push('the page asks for the folder when it starts');
     if (s.gpu !== '2d' && s.display && s.gpu.includes('venus') && !navigator.gpu) hints.push('this browser has no WebGPU: no Vulkan');
     if (s.gpu !== '2d' && s.display && s.gpu.includes('virgl') && !virglLikely()) hints.push('this browser has no WebGL 2 in a worker: no OpenGL');
@@ -493,6 +497,7 @@ export function settingsPanel(dialog, button, { current = () => null, onClose = 
     showPorts(s.publish);
     $('share').value = s.share;
     $('share-dir').value = s.shareDir;
+    $('share-ro').value = s.shareRo ?? '';
     ramChoices(s.image, s.ram, s.display);
   };
 

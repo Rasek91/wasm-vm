@@ -130,13 +130,17 @@ const encoder = new TextEncoder();
 const OPS = ['forget', 'stat', 'walk', 'read', 'write', 'readdir', 'create', 'mkdir', 'remove', 'rename', 'truncate',
   'fsync', 'close', 'statfs', 'setattr', 'symlink', 'readlink', 'mknod', 'link', 'xattrwalk', 'xattrcreate',
   'xattrread', 'xattrwrite', 'xattrclunk'];
-const ERRNO = { 0: 0, 1: 'EPERM', 2: 'ENOENT', 9: 'EBADF', 13: 'EACCES', 17: 'EEXIST', 22: 'EINVAL', 28: 'ENOSPC', 61: 'ENODATA' };
+const ERRNO = { 0: 0, 1: 'EPERM', 2: 'ENOENT', 9: 'EBADF', 13: 'EACCES', 16: 'EBUSY', 17: 'EEXIST', 18: 'EXDEV', 22: 'EINVAL', 28: 'ENOSPC', 30: 'EROFS', 61: 'ENODATA' };
 
-function host(root, options) {
+// `share`: more of the page's options. `told`: what the engine heard of the shares.
+function host(root, options, share = {}) {
   const memory = { buffer: new ArrayBuffer(1 << 20) };
-  const vm = { attachShare() {}, shareNext: () => 0, shareDone() {}, shareStats: () => ({}) };
-  return ShareHost.open(vm, memory, { kind: 'pick', tag: 'share', handle: root }, options).then((h) => ({ h, memory }));
+  const told = [];
+  const vm = { attachShare() {}, shareNext: () => 0, shareDone() {}, shareStats: () => ({}),
+    share: (name, readOnly) => told.push(`${name}${readOnly ? ' ro' : ''}`), unshare: (name) => told.push(`-${name}`) };
+  return ShareHost.open(vm, memory, { kind: 'pick', tag: 'share', handle: root, ...share }, options).then((h) => ({ h, memory, vm, told }));
 }
+const more = (name, handle, rest = {}) => ({ name, id: `pick:${name}`, kind: 'pick', handle, ...rest });
 
 // Runs `op` with `fields` (path, path2, offset, count, flags, now, mode, uid, gid, valid, rdev, atime,
 // mtime: [s, ns], fid, data: bytes) and returns { err, n, attrs, data }.
@@ -565,6 +569,126 @@ const tests = {
     }
   },
 
+  async 'several folders: each a directory of the root, with files, metadata and inode numbers of its own'() {
+    const [root, a, b] = ['root', 'a', 'b'].map((n) => new FakeDir(n));
+    const s = await host(root, {}, { more: [more('one', a), more('two', b)] });
+    assert.deepEqual([s.told, s.h.problems], [['one', 'two'], []]);
+    await op(s, 'forget');
+    for (const dir of ['', 'one/', 'two/']) {
+      await op(s, 'create', { path: `${dir}f`, mode: 0o100600 });
+      await op(s, 'write', { path: `${dir}f`, data: encoder.encode(`in ${dir}`) });
+      await op(s, 'close', { path: `${dir}f` });
+      await op(s, 'link', { path: `${dir}f`, path2: `${dir}g` });
+    }
+    await op(s, 'symlink', { path: 'one/l', path2: '../two/f' });
+    assert.deepEqual([root, a, b].map((r) => text(r.children.get('f'))), ['in ', 'in one/', 'in two/']);
+    // The root's list has them; the walk goes from one to another, and up.
+    assert.deepEqual(await list(s, ''), ['f:1', 'g:1', 'one:2', 'two:2']);
+    assert.deepEqual(await list(s, 'one'), ['f:1', 'g:1', 'l:3']);
+    const w = await op(s, 'walk', { path: 'one', path2: '../two/./g/../../one/l' });
+    assert.deepEqual([w.err, w.n, w.attrs.slice(0, 8).map((x) => x.kind)], [0, 8, [2, 2, 2, 1, 2, 2, 2, 3]]);
+    assert.deepEqual([(await op(s, 'walk', { path: '', path2: 'one/none/x' })).n, (await op(s, 'walk', { path: '', path2: `one/${META_NAME}` })).err], [1, 'ENOENT']);
+    // f and g are one file in each, and the three are different ones for the guest's tar.
+    const inos = [];
+    for (const dir of ['', 'one/', 'two/']) {
+      const [f, g] = [(await op(s, 'stat', { path: `${dir}f` })).attrs[0], (await op(s, 'stat', { path: `${dir}g` })).attrs[0]];
+      assert.deepEqual([f.ino, f.nlink, f.mode.toString(8)], [g.ino, 2, '100600']);
+      assert.equal((await op(s, 'walk', { path: '', path2: `${dir}g` })).attrs[dir ? 1 : 0].ino, f.ino);
+      inos.push(f.ino);
+    }
+    assert.equal(new Set(inos).size, 3);
+    // An extended attribute's value stays with its fid.
+    await op(s, 'xattrcreate', { path: 'two/f', path2: 'user.a', offset: 2, fid: 7 });
+    await op(s, 'xattrwrite', { fid: 7, data: encoder.encode('hi') });
+    assert.equal((await op(s, 'xattrclunk', { path: 'two/f', fid: 7 })).err, 0);
+    assert.deepEqual([(await op(s, 'xattrwalk', { path: 'two/g', path2: 'user.a', fid: 8 })).n, (await op(s, 'xattrwalk', { path: 'one/g', path2: 'user.a', fid: 9 })).err], [2, 'ENODATA']);
+    // Nothing from one to another, and their own directories stay.
+    assert.equal((await op(s, 'rename', { path: 'one/f', path2: 'two/x' })).err, 'EXDEV');
+    assert.equal((await op(s, 'link', { path: 'f', path2: 'two/x' })).err, 'EXDEV');
+    for (const [kind, fields] of [['remove', { flags: 1 }], ['rename', { path2: 'x' }], ['mkdir', {}], ['create', {}]]) assert.equal((await op(s, kind, { path: 'one', ...fields })).err, 'EBUSY', kind);
+    assert.equal((await op(s, 'rename', { path: 'one/f', path2: 'one/x' })).err, 0);
+    // The folder's own directory has attributes.
+    await op(s, 'setattr', { path: 'one', valid: SET.mode, mode: 0o700 });
+    assert.equal((await op(s, 'stat', { path: 'one' })).attrs[0].mode.toString(8), '40700');
+    await s.h.flush();
+    assert.deepEqual([root, a, b].map((r) => Object.keys(JSON.parse(text(r.children.get(META_NAME))).files).sort()), [['', 'f', 'g'], ['', 'g', 'l', 'x'], ['', 'f', 'g']]);
+  },
+
+  async 'a read-only folder: nothing is written to it, its metadata file neither'() {
+    const [root, ro] = [new FakeDir('root'), new FakeDir('ro')];
+    const files = { version: 1, files: { gone: { m: 0o100600 }, f: { m: 0o100640 } } };
+    for (const [name, data] of [['f', 'text'], [META_NAME, JSON.stringify(files)]]) (await ro.getFileHandle(name, { create: true })).data = encoder.encode(data);
+    const before = [...ro.children].map(([n, f]) => [n, text(f), f.lastModified]);
+    ro.getFileHandle = (name, { create } = {}) => (assert.ok(!create), FakeDir.prototype.getFileHandle.call(ro, name));
+    const s = await host(root, {}, { more: [more('ro', ro, { readOnly: true })] });
+    assert.deepEqual(s.told, ['ro ro']);
+    await op(s, 'forget');
+    for (const kind of ['write', 'create', 'mkdir', 'remove', 'rename', 'truncate', 'setattr', 'symlink', 'mknod', 'link', 'xattrcreate', 'xattrclunk']) {
+      assert.equal((await op(s, kind, { path: 'ro/f', path2: 'ro/g', data: encoder.encode('x'), valid: SET.mode })).err, 'EROFS', kind);
+    }
+    assert.deepEqual(await list(s, 'ro'), ['f:1']); // (which drops the entry of what is gone)
+    const r = await op(s, 'read', { path: 'ro/f', count: 10 });
+    assert.equal(new TextDecoder().decode(r.data.slice(0, r.n)), 'text');
+    assert.equal((await op(s, 'stat', { path: 'ro/f' })).attrs[0].mode.toString(8), '100640');
+    for (const kind of ['fsync', 'close']) assert.equal((await op(s, kind, { path: 'ro/f' })).err, 0);
+    await s.h.close();
+    assert.deepEqual([...ro.children].map(([n, f]) => [n, text(f), f.lastModified]), before);
+    // The first one, too (&ro=1).
+    const first = await host(ro, {}, { readOnly: true });
+    assert.deepEqual(first.told, [' ro']);
+    assert.equal((await op(first, 'create', { path: 'x' })).err, 'EROFS');
+    assert.equal(shareOptions('#share=opfs:x&ro=1').readOnly, true);
+  },
+
+  async 'folders come, go and are allowed again while the guest runs, between two operations'() {
+    const [root, a] = [new FakeDir('root'), new FakeDir('a')];
+    await root.getDirectoryHandle('taken', { create: true });
+    const s = await host(root, {}, { more: [more('taken', a), more('locked', a, { locked: true, readOnly: true })] });
+    // Not over a file or folder of the first one's.
+    assert.deepEqual(s.h.problems, [{ name: 'taken', why: 'the first shared folder has a file or folder named taken' }]);
+    // One without the browser's permission: there, and shut.
+    assert.deepEqual(await list(s, ''), ['taken:2', 'locked:2']);
+    assert.equal((await op(s, 'stat', { path: 'locked' })).attrs[0].kind, 2);
+    for (const [kind, path] of [['readdir', 'locked'], ['stat', 'locked/f'], ['read', 'locked/f'], ['create', 'locked/f']]) assert.match((await op(s, kind, { path })).err, /EACCES|EROFS/, kind);
+    assert.equal((await op(s, 'walk', { path: '', path2: 'locked/f' })).err, 'EACCES');
+    await assert.rejects(s.h.add({ ...more('locked', a), id: 'pick:other' }), /there is a shared folder named locked/);
+    await s.h.add(more('locked', a));
+    assert.equal((await op(s, 'create', { path: 'locked/f' })).err, 0);
+
+    // The guest's file is still being written: the folder goes once that operation is done.
+    await op(s, 'write', { path: 'locked/f', data: encoder.encode('written') });
+    let done;
+    s.h.pending = new Promise((resolve) => (done = resolve)).then(() => {
+      s.h.pending = null;
+      for (const f of s.h.waiting.splice(0)) f();
+    });
+    s.told.length = 0;
+    const gone = s.h.remove('locked');
+    await null;
+    assert.deepEqual([s.told, s.h.folders.has('locked')], [[], true]);
+    done();
+    await gone;
+    assert.deepEqual([s.told, s.h.folders.has('locked')], [['-locked'], false]);
+    assert.equal(text(a.children.get('f')), 'written');
+    assert.equal((await op(s, 'stat', { path: 'locked/f' })).err, 'ENOENT');
+    await s.h.remove('');
+    assert.equal(s.h.folders.size, 1);
+  },
+
+  async 'a snapshot of other folders: what its guest had open is cut off, never put into another'() {
+    const s = await host(new FakeDir('root'), {}, { more: ['same', 'other', 'new'].map((n) => more(n, new FakeDir(n), { readOnly: n === 'other' })) });
+    s.told.length = 0;
+    const changed = s.h.resumed([{ name: 'same', id: 'pick:same' }, { name: 'other', id: 'opfs:x' }, { name: 'gone', id: 'opfs:y' }, { name: '' }, { name: 'a/b' }, null, { name: 'x'.repeat(300) }]);
+    assert.deepEqual(changed, [{ name: 'other', other: true }, { name: 'gone', other: false }]);
+    assert.deepEqual(s.told, ['-other', 'other ro', '-gone', '-new', 'new']);
+    // Imported: a directory of the storage by the same name may be another browser's.
+    const was = [{ name: 'dir', id: 'opfs:dir' }, { name: 'same', id: 'pick:same' }];
+    await s.h.add({ name: 'dir', id: 'opfs:dir', kind: 'pick', handle: new FakeDir('dir') });
+    assert.deepEqual(s.h.resumed(was), []);
+    assert.deepEqual(s.h.resumed(was, { imported: true }), [{ name: 'dir', other: true }]);
+    for (const none of [undefined, 'x', {}]) assert.deepEqual(s.h.resumed(none), []);
+  },
+
   async 'what opens the shared directory checks its name again, before it makes anything'() {
     const root = new FakeDir('');
     const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -612,11 +736,18 @@ const tests = {
     const from = new URL('http://localhost/console.html?image=image/#share=own');
     assert.equal(settingsOf(from).share, 'own');
     assert.equal(new URL(settingsUrl(settingsOf(from), from)).hash, '#share=own');
+    // Read-only stays with a folder, and "without the others" with the link's own URL.
+    const ro = new URL('http://localhost/console.html#share=opfs:work&ro=1&shares=off');
+    assert.equal(settingsOf(ro).shareRo, '1');
+    assert.equal(new URL(settingsUrl(settingsOf(ro), ro)).hash, '#shares=off&share=opfs:work&ro=1');
+    assert.equal(new URL(settingsUrl({ ...settingsOf(ro), share: 'none' }, ro)).hash, '#shares=off&share=off');
     const stored = { wisp: { url: 'wss://a/' }, proxy: 'http://b/', images: { '': { share: 'opfs', shareDir: 'work', net: 'wisp', publish: '2222:22' }, 'x/': { share: 'pick', shareDir: 'work' }, 'y/': { share: 'opfs', shareDir: '', net: 'none', publish: '2222:22' } } };
     globalThis.localStorage = { getItem: () => JSON.stringify(stored) };
     try {
       assert.deepEqual(usedBefore(null), { servers: ['wss://a/', 'http://b/'], share: 'opfs:work', publish: '2222:22', publishNet: 'wisp' });
       assert.equal(usedBefore('image/').share, 'opfs:work');
+      stored.images[''].shareRo = '1';
+      assert.equal(usedBefore(null).readOnly, true);
       assert.equal(usedBefore('x/').share, 'pick');
       // Another image's ports aren't its own, and those of a machine without its network are closed.
       assert.deepEqual([usedBefore('x/').publish, usedBefore('y/').publish], ['', '']);

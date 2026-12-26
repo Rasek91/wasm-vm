@@ -138,7 +138,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that. Then a folder is dropped on the page: the guest finds the same
   SHA-256 hashes; dropped again, the page asks about the files that are there; and the guest's tar
-  unpacks its download to the same tree, with the mode and the link the guest gave it.
+  unpacks its download to the same tree, with the mode and the link the guest gave it. And two more
+  folders are shared while the machine runs, one of them read-only, and removed with a file of it open.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
   redraws the canvas. On the desktop demo the desktop comes up by itself instead (the page's
@@ -253,7 +254,8 @@ with which network and shared folder, before it fetches anything of it, and star
 kernel, snapshot (`?import=`) or input log of another origin, an OCI image, a command line or
 command in the link (`?append=`, `?extra=`, `&cmd=`, `&entrypoint=`), a Wisp server, CORS proxy or
 Tailscale control server you haven't used, ports into the guest that aren't in that machine's
-settings, and a shared folder other than the default one. Each is asked about once: the browser
+settings, and a shared folder other than the default one. (No link adds or names a machine's further
+shared folders; if the machine it starts has some, the dialog lists them.) Each is asked about once: the browser
 remembers the origins (for an OCI image, the repository) and what they were given; Settings lists
 them ("Accepted from links"), to remove. The site's own images start at once, and so does what you pick on the start page or in Settings. The same dialog asks, every
 time, before a link touches your own machine: `#reset` (it deletes the machine's disk writes and
@@ -1297,7 +1299,28 @@ and Edge only). The page remembers the folder (its handle in IndexedDB): the nex
 it at once if the browser still allows it, else it offers "Share <folder> again" (one click to allow
 it) next to "Pick another folder"; `pick:new` shows only the picker. `&tag=<tag>` changes the mount
 tag (default `share`); it can be combined with `#wisp=` (`#wisp=...&share=opfs`). The guest's kernel
-needs `9p` and `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself).
+needs `9p` and `9pnet_virtio` (modules in Alpine's linux-virt, which mount loads itself). `&ro=1`
+("The guest can: only read them" in the settings) makes it read-only: the 9p server refuses every change
+(EROFS) whatever the guest does; the page can still add files, but not to a picked folder, which
+the browser then lets it only read.
+
+A machine can have up to 15 more shared folders: "Add folder" in "Files", also while it runs, or on the
+start page. Each has a name, is a directory of the browser's storage or a folder on your device, and is
+read-only or not. They are directories of the first one, on the same device and mount: the guest has them at once at
+`/root/share/<name>` in the demo images, at `/mnt/<name>` after the `mount` above, and nothing in
+it has to know (`mount --bind /mnt/work /srv/work` puts one elsewhere). A machine without the first one, or in
+check mode, has none. To the guest each is a filesystem of its own: `mv` from one to another
+copies, a hard link between two is refused (EXDEV), and it can't remove or rename the directory itself.
+"Files" has a choice of the folder to show. "Remove folder" takes one away from the guest at once: what it has open there gives
+errors, and the folder and its files stay. (Linux finds another folder by the same name only when no program
+has a file or its working directory in the one before.) Two of a machine's folders can't be the same or one inside the other.
+
+They belong to the machine (its record, not the URL) and only you add them: an image of another site has only
+those you gave that machine, a link can't add any (`&shares=off` leaves them out of a start, as "Start without my
+files" does), and a snapshot from another site resumes without them. After a reload the browser may want your permission again for a picked folder: until "Allow
+again" in "Files" the guest finds its directory and can't open anything in it (EACCES). A clone has the
+same folders, not copies. A snapshot notes which folders its guest had: resumed with others, the page says which changed, and
+what the guest had open in one that is gone, or whose name is another folder's now, gives errors.
 
 Modes, owners, times, symbolic links, FIFOs, device nodes, hard links and extended attributes are
 kept in a small file at the top of the shared directory, `.wasm-vm-meta.json` (OPFS and the File
@@ -1921,10 +1944,11 @@ the page's server; the ones after `#` stay in the browser. No secret goes into e
   internet through the exit node, and ports of the node that lead into the guest; the auth key from the start page or Settings (the tab keeps it;
   an old link's `&authkey=` is taken out of the address bar at once), without one the page shows
   Tailscale's login link
-- `#share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>`: a directory shared with the guest over virtio-9p
+- `#share=opfs[:<dir>]|own|pick[:new]|off&tag=<tag>&ro=1&shares=off`: a directory shared with the guest over virtio-9p
   (above; `pick` remembers the folder, `pick:new` picks another); without it a Linux guest shares
   the OPFS directory `share`, another site's image one of its own, `own` (not in check mode), `off`:
-  no shared directory; `<dir>` can't be the OPFS root nor the site's own data (above)
+  no shared directory; `<dir>` can't be the OPFS root nor the site's own data (above). `&ro=1`: the guest
+  can only read it; `&shares=off`: without the machine's further shared folders
 - `#display=1|<width>x<height>|auto|0&scale=<1-4>&render=webgl|offscreen|main&gpu=2d|virgl|venus|virgl,venus&kbd=<layout>&desktop=0|1`: a
   display and a keyboard, tablet and mouse (above; `scale`: auto's screen pixels a guest pixel, `render`: who draws the canvas, `gpu=virgl`: 3D
   too, `gpu=venus`: Vulkan, `kbd`: the guest's keyboard layout, `desktop=0`: an image with a
