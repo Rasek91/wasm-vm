@@ -16,7 +16,7 @@
 // dragged out of the panel, onto the desktop or into a folder (`DownloadURL`; no other browser has it,
 // and it takes one file).
 import { guestDirectory } from './opfs.js';
-import { hidden } from './sharemeta.js';
+import { KIND, Meta, hidden } from './sharemeta.js';
 import { archiveName } from './sharetar.js';
 import { Cancelled, PART, gather } from './sharetree.js';
 
@@ -167,31 +167,79 @@ export class ShareFiles {
     return r.files;
   }
 
-  // The folder's entries: [{ name, kind, size, mtime, handle, file }], directories first.
+  // What the guest gave its files (vCPU 0's worker writes it a second after a change).
+  async meta() {
+    const top = await this.root();
+    return Meta.open(top).catch(() => new Meta(top));
+  }
+
+  // The folder's entries, directories first: [{ name, path, kind, link, why, at, size, mtime, handle,
+  // file }]. On the host a guest's symbolic link is a file with its target in it, and another name of
+  // a hard-linked file an empty one: `kind`, `at` (names from the top), `size`, `handle` and `file` are
+  // those of the file or folder it leads to. `link`: the target; `why`: there's nothing to download.
   async list(path) {
     const dir = await this.folder(path);
+    const meta = await this.meta();
     const out = [];
     for await (const [name, handle] of dir.entries()) {
       if ((path.length === 0 && hidden(name)) || PART.test(name)) continue;
-      if (handle.kind === 'directory') {
-        out.push({ name, kind: 'directory', handle });
-        continue;
-      }
-      try {
-        const file = await handle.getFile();
-        out.push({ name, kind: 'file', size: file.size, mtime: file.lastModified, handle, file });
-      } catch {
-        // (Gone since, or open in the guest: listed without its size.)
-        out.push({ name, kind: 'file', size: null, mtime: null, handle, file: null });
-      }
+      out.push(await this.entry(meta, path, name, handle));
     }
     return out.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1));
+  }
+
+  async entry(meta, path, name, handle) {
+    const own = [...path, name];
+    const e = { name, path, kind: handle.kind, at: own, size: null, mtime: null, handle, file: null };
+    const p = own.join('/');
+    const link = handle.kind === 'file' ? meta.inode(p)?.l : undefined;
+    if (link !== undefined) e.link = link;
+    if (handle.kind === 'directory') return e;
+    if (link !== undefined || meta.resolve(p) !== p) {
+      const to = meta.follow(own, this.guestPath);
+      if (to.why) return { ...e, why: to.why };
+      try {
+        e.handle = await this.handle(to.path);
+      } catch {
+        return { ...e, why: 'what it leads to is not there' };
+      }
+      Object.assign(e, { at: to.path, kind: e.handle.kind });
+      if (e.kind === 'directory') return e;
+    }
+    if (meta.kind(e.at.join('/'), 'file') === KIND.special) return { ...e, why: 'a device, FIFO or socket' };
+    try {
+      e.file = await e.handle.getFile();
+      Object.assign(e, { size: e.file.size, mtime: e.file.lastModified });
+    } catch {
+      // (Gone since, or open in the guest: listed without its size.)
+    }
+    return e;
+  }
+
+  // The file or folder at `path`.
+  async handle(path) {
+    if (path.length === 0) return this.root();
+    const dir = await this.folder(path.slice(0, -1));
+    try {
+      return await dir.getFileHandle(path.at(-1));
+    } catch (e) {
+      if (e?.name !== 'TypeMismatchError') throw e;
+      return dir.getDirectoryHandle(path.at(-1));
+    }
+  }
+
+  // The File of an entry of list() as it is now: the guest may have changed the link since.
+  async file({ path, name }) {
+    const e = await this.entry(await this.meta(), path, name, await this.handle([...path, name]));
+    if (e.why) throw new Error(e.why);
+    if (e.kind !== 'file') throw new Error('a folder now');
+    return e.file ?? e.handle.getFile();
   }
 
   // Saves the file (an entry of list()) as a download: the browser reads it from the disk as it
   // saves it.
   async download(entry) {
-    const file = await entry.handle.getFile();
+    const file = await this.file(entry);
     this.offer(file, entry.name);
     return file.size;
   }
@@ -300,8 +348,13 @@ export function filesPanel(panel, picker, files, why) {
 
   const download = async (entries) => {
     const [e] = entries;
+    // (Among several a link stays one, as in any archive; one to the shared folder itself does, too.)
+    if (entries.length === 1 && e.kind === 'directory' && e.at.length > 0) {
+      await files.save([e.at.at(-1)], e.at.slice(0, -1), { folder: true });
+      return;
+    }
     if (entries.length > 1 || e.kind === 'directory') {
-      await files.save(entries.map((x) => x.name), path, { folder: entries.length === 1 });
+      await files.save(entries.map((x) => x.name), path);
       return;
     }
     try {
@@ -318,8 +371,9 @@ export function filesPanel(panel, picker, files, why) {
     const name = element('span', '', e.name);
     name.draggable = true;
     name.title = 'Drag it out of the page to save it there';
-    name.onpointerdown = () => e.handle.getFile().then((f) => (e.file = f), () => {});
+    name.onpointerdown = () => files.file(e).then((f) => (e.file = f), () => (e.file = null));
     name.ondragstart = (event) => {
+      if (!e.file) return event.preventDefault();
       const url = URL.createObjectURL(e.file);
       event.dataTransfer.setData('DownloadURL', dragUrl(e.name, url));
       event.dataTransfer.effectAllowed = 'copy';
@@ -365,11 +419,13 @@ export function filesPanel(panel, picker, files, why) {
       const name = row.insertCell();
       name.className = 'name';
       if (drags && e.file) draggable(name, e);
-      else name.textContent = e.kind === 'directory' ? `${e.name}/` : e.name;
-      row.insertCell().textContent = e.kind === 'directory' ? '' : e.size === null ? '?' : size(e.size);
+      else name.append(e.kind === 'directory' && e.link === undefined ? `${e.name}/` : e.name);
+      if (e.link !== undefined) name.append(` \u2192 ${e.link}`);
+      row.insertCell().textContent = e.kind === 'directory' || e.why ? '' : e.size === null ? '?' : size(e.size);
       const cell = row.insertCell();
-      if (e.kind === 'directory') cell.append(button('Open', null, () => enter([...path, e.name])), ' ');
-      cell.append(button('Download', e.kind === 'directory' ? `Save ${e.name} with everything in it on this device, as a tar archive` : `Save ${e.name} on this device`, () => download([e])));
+      if (e.kind === 'directory') cell.append(button('Open', null, () => enter(e.at)), ' ');
+      if (e.why) cell.append(element('span', '', `(${e.why})`));
+      else if (e.at.length > 0) cell.append(button('Download', e.kind === 'directory' ? `Save ${e.name} with everything in it on this device, as a tar archive` : `Save ${e.name} on this device`, () => download([e])));
     }
     picked();
     tools.append(' ', some);

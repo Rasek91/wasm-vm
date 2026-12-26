@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dragUrl } from '../../web/sharefiles.js';
+import { ShareFiles, dragUrl } from '../../web/sharefiles.js';
 import { META_NAME, Meta } from '../../web/sharemeta.js';
 import { archiveName, listTree, pourTar, tarBlob, tarHeader } from '../../web/sharetar.js';
 import { PART, addTree, droppedItems, gather, nameProblem } from '../../web/sharetree.js';
@@ -403,6 +403,42 @@ const tests = {
     assert.ok(!top.entries.some((e) => e.at.includes(META_NAME)));
     for (const [name, plain] of [['a b.c', 'a b.c'], ['../../x', '_.._x'], ['C:\\x', 'C__x'], ['a\u202egnp.exe', 'a_gnp.exe'], ['', 'share'], ['x'.repeat(300), 'x'.repeat(80)]]) assert.equal(archiveName(name), plain);
     assert.equal(dragUrl('a:https://other-site.invalid/x', 'blob:u'), 'application/octet-stream:a_https___other-site.invalid_x:blob:u');
+  },
+
+  async "a guest's links in the panel: what they lead to in the share is downloaded, never anything outside it"() {
+    const root = await new FakeDir().fill({
+      'd/real': 'data', 'd/two': '', 'd/ln': 'real', 'd/up': '../top', 'd/abs': '/root/share/top', 'd/etc': '/etc/passwd', 'd/like': '/root/shared/top', 'd/out': '../../x',
+      'd/sneak': 'sub/../../../../x', 'd/loop': 'loop', 'd/dead': 'gone', 'd/own': `../${META_NAME}`, 'd/dir': 'sub/', 'd/via': 'dir/f', 'd/home': '..', 'd/fifo': '', 'd/hop': 'ln',
+      'd/sub/f': 'in sub', top: 'T',
+    });
+    const l = (target) => ({ l: target });
+    await meta(root, {
+      'd/real': { ln: ['d/two'], i: '0123456789abcdef' }, 'd/two': { h: 'd/real' }, 'd/fifo': { m: 0o010644 },
+      ...Object.fromEntries(['ln', 'up', 'abs', 'etc', 'like', 'out', 'sneak', 'loop', 'dead', 'own', 'dir', 'via', 'home', 'hop'].map((n) => [`d/${n}`, l(new TextDecoder().decode(root.children.get('d').children.get(n).data))])),
+    });
+    const files = new ShareFiles({ handle: root }, { status: () => {} });
+    const saved = {};
+    files.offer = (file, name) => (saved[name] = file.text());
+    const listed = Object.fromEntries((await files.list(['d'])).map((e) => [e.name, e]));
+    const good = { real: 'data', two: 'data', ln: 'data', hop: 'data', up: 'T', abs: 'T', via: 'in sub' };
+    for (const [name, text] of Object.entries(good)) {
+      const e = listed[name];
+      assert.deepEqual([e.kind, e.why, e.size, await e.file.text()], ['file', undefined, text.length, text], name);
+      assert.equal(await files.download(e), text.length);
+      assert.equal(await saved[name], text);
+    }
+    assert.deepEqual([listed.ln.link, listed.two.link, listed.real.link], ['real', undefined, undefined]);
+    for (const [name, why] of [['etc', /out of the shared/], ['like', /out of the shared/], ['out', /out of the shared/], ['sneak', /out of the shared/], ['loop', /too many/], ['dead', /not there/],
+      ['own', /not found/], ['fifo', /a device/]]) {
+      assert.match(listed[name].why, why, name);
+      assert.equal(listed[name].file, null, name);
+      await assert.rejects(files.download(listed[name]), why);
+    }
+    assert.deepEqual([listed.dir.kind, listed.dir.at, listed.home.kind, listed.home.at], ['directory', ['d', 'sub'], 'directory', []]);
+    assert.equal(Object.keys(saved).length, Object.keys(good).length);
+    // The guest has made it another one since it was listed.
+    await meta(root, { 'd/ln': l('/etc/passwd') });
+    await assert.rejects(files.download(listed.ln), /out of the shared/);
   },
 
   async 'files that change while they are read: the archive stays whole, and it ends'() {
