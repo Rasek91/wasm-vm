@@ -389,6 +389,7 @@ const AUTO_SNAPSHOT_MS = 5000;
 const AUTO_TRIES = 3;
 // A snapshot that was the machine's state goes once the machine ran on from it for so long.
 const RAN_ON_MS = 5000;
+const LAST_FLUSH_MS = 500; // how long vCPU 0's worker is waited for, at most, before it's ended (lastFlush)
 let autoResumed = (() => {
   try {
     const a = JSON.parse(sessionStorage.getItem(AUTO_SNAPSHOT_KEY));
@@ -979,7 +980,21 @@ function tailnetControls(s) {
   if (document.activeElement !== picker) picker.value = t.exitNodeWanted ?? '';
 }
 
+// Before vCPU 0's worker ends without the guest's power off (the page goes away, or a vCPU or a worker
+// failed): the disks' writes made durable, and waited for. What the guest's own flush left (Linux's `sync`
+// writes the directories of a filesystem without a journal after it) would be lost. Not before the
+// machine started: there is nothing of it to lose, and a worker that failed to start doesn't answer.
+function lastFlush() {
+  const [first] = workers;
+  if (!first?.started) return;
+  const done = new Int32Array(new SharedArrayBuffer(4));
+  first.postMessage({ type: 'flush', done });
+  // (Atomics.wait isn't allowed here.)
+  for (const until = performance.now() + LAST_FLUSH_MS; Atomics.load(done, 0) === 0 && performance.now() < until;);
+}
+
 function finish(result) {
+  lastFlush();
   for (const w of workers) w.terminate();
   workers = [];
   inbound.reset(false);
@@ -2093,10 +2108,10 @@ async function main() {
       logEvent('snapshot', 'error', `snapshot: ${e.message}`);
     }
   };
-  // The disks' writes made durable when the page goes away or out of sight.
-  const flush = () => workers[0]?.postMessage({ type: 'flush' });
-  addEventListener('pagehide', flush);
-  document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
+  // The disks' writes made durable when the page goes away (the browser ends the workers with it) or out
+  // of sight.
+  addEventListener('pagehide', lastFlush);
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && workers[0]?.postMessage({ type: 'flush' }));
   // `saved`: the id of the snapshot that is the machine's state, automatic or `suspended`, which goes
   // once the machine ran on from it for RAN_ON_MS (a page that closes or fails before resumes it
   // again), stopped, or is paused again: then the record says that the VM ran, so a state from before is
@@ -2388,6 +2403,7 @@ async function main() {
         }
         // vCPU 0 has set the machine up: start the others, and the network's WebSocket.
         if (data.cpu !== 0) break;
+        workers[0].started = true;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
         terms.ready(data.consoles ?? 0, (message) => workers[0]?.postMessage(message));
         clipboardPort = data.clipboard ?? null;

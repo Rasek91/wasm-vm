@@ -1562,7 +1562,12 @@ deleted: "Storage" counts it with the others.
 Disk writes go to an overlay in the browser's origin private file system (OPFS), one per disk of a
 VM. The default VM's are keyed by the disk's content (its chunk list in `vm.json`), so a rebuilt
 image starts with a fresh one. Reads look in the overlay first, then in the chunks. The overlay is
-made durable when the guest flushes (`sync`) and when the page is hidden or closed. `#reset` in the
+made durable when the guest flushes (`sync`), when the page is hidden or closed, and when the machine
+stops: first the chunks written, then the index that says where they are, so it never points to a
+chunk that isn't there. A guest that doesn't flush has the index written a quarter of a second after
+its last write to a new chunk, or 5 seconds after the first one if it keeps writing. So a tab that
+crashes, like a power cut, loses at most what the guest wrote since its last flush, as with any disk
+that has a write cache. `#reset` in the
 URL (or the "Reset disk" button) discards the VM's overlays and snapshots before it starts; in a
 link it asks first. `?overlay=0` keeps the writes in memory only. If another tab already has the disk, this one keeps
 its writes in memory and says so in the status line, and with a "writes not saved" badge in the bar
