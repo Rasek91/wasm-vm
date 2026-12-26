@@ -169,6 +169,9 @@ onmessage = ({ data }) => {
       if (data.done) Atomics.store(data.done, 0, 1);
       share?.flush();
       return;
+    case 'share':
+      changeShare(data).then(() => postMessage({ type: 'share-done', id: data.id }), (e) => postMessage({ type: 'share-done', id: data.id, error: e.message }));
+      return;
     case 'boot-chunks':
       postMessage({ type: 'boot-chunks', set: disks[0]?.disk.bootSet() ?? null });
       return;
@@ -415,6 +418,14 @@ async function packLoader({ pack, slots, offsets = null, chunk_size: chunkSize }
   };
 }
 
+// vCPU 0's worker, while the guest runs: one more shared folder (`add`, share.js ShareHost.add), or one
+// gone (`remove`).
+async function changeShare({ add, remove }) {
+  if (!share || ended) throw new Error('the machine isn\'t running');
+  if (add) await share.add(add);
+  else await share.remove(remove);
+}
+
 // vCPU 0's worker, every vCPU paused: saves the machine (snapshot.js saveSnapshot). Check mode's
 // disks keep their writes in memory: the snapshot keeps them.
 async function snapshot(meta) {
@@ -481,6 +492,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     if (network) net = new NetHost(vm, { ...network, mac: resume ? resume.mac : network.mac }, (message, transfer) => postMessage(message, transfer));
     // The shared directory after it.
     if (shared) share = await ShareHost.open(vm, memory, shared, { check });
+    if (share?.problems.length > 0) postMessage({ type: 'share-problems', problems: share.problems });
     // The display and its input devices after that.
     if (screen) display = new DisplayHost(vm, screen);
     if (display?.virgl) gpu = display;
@@ -502,7 +514,8 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       // which replays).
       if (!check) vm.renewGeneration(crypto.getRandomValues(new Uint8Array(16)));
       if (clockShared) clockShared.f[2] = hostNow();
-      postMessage({ type: 'resumed', ...r });
+      const changed = share?.resumed(resume.devices?.shares, { imported: !!resume.imported }) ?? [];
+      postMessage({ type: 'resumed', ...r, changedShares: changed });
     } else if (kernel) {
       // Both downloaded first, the page showing how far (main.js 'download'), then unpacked.
       const fetchFile = (url, size) => fetchRetry(url, { patience: BOOT_PATIENCE_MS,
@@ -680,8 +693,7 @@ async function release() {
     // (Without room for the last of it the disks are let go all the same.)
     try {
       while (share.pending) await share.pending;
-      await share.tree.forget();
-      await share.flush();
+      await share.close();
     } catch (e) {
       console.warn(`releasing the shared directory: ${e.message}`);
     }

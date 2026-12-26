@@ -80,6 +80,13 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
   }
   if (jit) vm.vm_jit_init(cpu, host.reserve(), threshold);
   const wake = new Int32Array(memory.buffer, vm.vm_wake(cpu) >>> 0, 1);
+  // Puts `text` where the engine reads it; returns its length in bytes.
+  const boot = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length > vm.vm_boot_capacity() >>> 0) throw new Error('too long for the engine');
+    new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length).set(bytes);
+    return bytes.length;
+  };
 
   return {
     jit: host,
@@ -257,11 +264,12 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
 
     // Gives the machine its shared directory (virtio-9p in the next virtio-mmio slot, before boot)
     // with the mount tag `tag`. share.js's ShareHost answers it.
-    attachShare(tag) {
-      const bytes = new TextEncoder().encode(tag);
-      new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length).set(bytes);
-      expect('vm_p9_attach', vm.vm_p9_attach(bytes.length));
-    },
+    attachShare: (tag) => expect('vm_p9_attach', vm.vm_p9_attach(boot(tag))),
+
+    // One more share: the directory `name` of the shared directory's root ('': the root itself), or
+    // whether it's `readOnly`; `unshare` takes it away. Not while an operation is carried out.
+    share: (name, readOnly) => expect('vm_p9_share', vm.vm_p9_share(boot(name), readOnly ? 1 : 0)),
+    unshare: (name) => expect('vm_p9_unshare', vm.vm_p9_unshare(boot(name))),
 
     // The address of the next operation on the shared directory (main.zig ShareCall), or 0; once
     // it's carried out (its results written there), shareDone.

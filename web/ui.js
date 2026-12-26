@@ -15,7 +15,7 @@
 // - askStart(dialog, question): the question before a link's machine starts (trust.js).
 // - fitBar(bar): the header's buttons fit at any width.
 // - saveFile(name, blob): a download; fileName(what, extension): its name.
-// - dismissable(panel, toggles): `panel` hides at a click outside it and outside its `toggles`, but
+// - dismissable(panel, toggles): `panel` hides at a click outside it, its `toggles` and any dialog, but
 //   not at one the page makes itself (a file input's click() for a panel's button, a download's link).
 import { logEntries } from './log.js';
 
@@ -315,7 +315,8 @@ export function dismissable(panel, toggles = [], hide = () => (panel.hidden = tr
   document.addEventListener('click', (e) => {
     if (!e.isTrusted || panel.hidden || !panel.isConnected) return;
     const path = e.composedPath();
-    if (path.includes(panel) || toggles.some((t) => t && path.includes(t))) return;
+    // (A dialog on top of it isn't outside: one the panel opened, mostly.)
+    if (path.includes(panel) || path.some((e) => e.localName === 'dialog') || toggles.some((t) => t && path.includes(t))) return;
     hide();
   });
 }

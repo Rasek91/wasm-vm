@@ -148,8 +148,9 @@ export class Meta {
     return meta;
   }
 
-  constructor(root, { delayMs = 1000 } = {}) {
-    Object.assign(this, { root, delayMs });
+  // `readOnly`: nothing is ever written, whatever changes here.
+  constructor(root, { delayMs = 1000, readOnly = false } = {}) {
+    Object.assign(this, { root, delayMs, readOnly });
     this.files = new Map(); // path -> entry
     this.dirs = new Map(); // directory path -> names in it that have an entry
     this.exists = false; // the file is there
@@ -544,6 +545,7 @@ export class Meta {
   }
 
   changed() {
+    if (this.readOnly) return;
     this.dirty = true;
     this.timer ??= setTimeout(() => this.flush(), this.delayMs);
   }

@@ -210,6 +210,7 @@ const tests = {
       assert.equal(click([input], true), true);
       assert.equal(click([{}, panel], true), false);
       assert.equal(click([toggle], true), false);
+      assert.equal(click([{}, { localName: 'dialog' }], true), false); // "Add folder"
     } finally {
       delete globalThis.document;
     }
@@ -436,6 +437,10 @@ const tests = {
     }
     assert.deepEqual([listed.dir.kind, listed.dir.at, listed.home.kind, listed.home.at], ['directory', ['d', 'sub'], 'directory', []]);
     assert.equal(Object.keys(saved).length, Object.keys(good).length);
+    // One into another shared folder of the machine is that one's, whatever is there here.
+    files.others = () => ['top', 'd2'];
+    assert.match((await files.list(['d'])).find((e) => e.name === 'up').why, /another shared folder/);
+    files.others = () => [];
     // The guest has made it another one since it was listed.
     await meta(root, { 'd/ln': l('/etc/passwd') });
     await assert.rejects(files.download(listed.ln), /out of the shared/);

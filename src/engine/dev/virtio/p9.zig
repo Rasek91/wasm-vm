@@ -24,6 +24,14 @@
 //! Txattrcreate): the host keeps the value for that fid between the requests (`Op.fid`) and sets
 //! it when the fid is clunked.
 //!
+//! There can be more shares than the one that is the mount's root: each is a directory of the root by
+//! its name (`share`, `unshare`), which the host serves from another folder. So the guest needs no
+//! further device or mount, and they come and go while it runs. A share can be read-only (the root's
+//! too): the server refuses whatever would write to it (`permit`), before the host hears of it. Files
+//! don't move or link from one share to another (EXDEV, as between file systems: mv copies then), and a
+//! share's own directory stays what it is. The fids of a removed share answer ENOENT, also if one comes
+//! back by its name.
+//!
 //! The device (`P9`): `take` gives the host the next request (copied out of the chain), `reply`
 //! writes the answer into the chain's writable part and gives it back, both with the bus's device
 //! lock held. A notification wakes the host (`on_kick`). Check mode's reference device (`mirror`)
@@ -52,6 +60,8 @@ pub const max_name = 255;
 /// drops unused dentries at once), so this is how many files it can use at the same time.
 pub const node_max = 16384;
 const fid_slots = 2 * node_max;
+/// Shares besides the root's at most.
+pub const max_shares = 16;
 
 /// What the guest sees of a file the host reports no mode for.
 const file_mode = 0o100644;
@@ -102,11 +112,13 @@ pub const E = struct {
     pub const acces = 13;
     pub const busy = 16;
     pub const exist = 17;
+    pub const xdev = 18;
     pub const notdir = 20;
     pub const isdir = 21;
     pub const inval = 22;
     pub const nfile = 23;
     pub const nospc = 28;
+    pub const rofs = 30;
     pub const range = 34;
     pub const nametoolong = 36;
     pub const notempty = 39;
@@ -299,6 +311,10 @@ pub const Error = error{
     NotSupported,
     /// A name or value too long for an extended attribute.
     Range,
+    ReadOnly,
+    /// From one share to another.
+    OtherShare,
+    Exists,
     /// The host's operation failed: its errno is in `op.err`.
     Host,
 };
@@ -395,6 +411,17 @@ pub const Fid = struct {
     xattr: enum(u8) { none, read, write } = .none,
 };
 
+/// A share that is a directory of the root.
+const Share = struct {
+    name: [max_name]u8 = undefined,
+    len: u8,
+    read_only: bool,
+
+    fn nameOf(sh: *const Share) []const u8 {
+        return sh.name[0..sh.len];
+    }
+};
+
 pub const Stats = struct {
     requests: u64 = 0,
     host_ops: u64 = 0,
@@ -416,9 +443,21 @@ pub const Server = struct {
     /// readdir: the host's entries.
     scratch: [max_msize]u8,
     stats: Stats,
+    /// The shares besides the root's: what the host serves now, so not part of a snapshot, and
+    /// a new session or a loaded one has them too.
+    shares: [max_shares]Share,
+    n_shares: u32,
+    /// Whether the root's own share is read-only.
+    read_only: bool,
 
-    /// Sets the server up in place, without fids.
+    /// Sets the server up in place, without fids or further shares.
     pub fn init(s: *Server) void {
+        s.n_shares = 0;
+        s.read_only = false;
+        s.clear();
+    }
+
+    fn clear(s: *Server) void {
         s.msize = 8192;
         s.op = .{ .kind = .forget };
         s.stats = .{};
@@ -458,7 +497,7 @@ pub const Server = struct {
     }
 
     pub fn load(s: *Server, r: *snapshot.Reader) snapshot.Error!void {
-        s.init();
+        s.clear();
         s.msize = try r.value(u32);
         if (s.msize < min_msize or s.msize > max_msize) return error.Corrupt;
         s.stats = try r.counters(Stats);
@@ -548,8 +587,76 @@ pub const Server = struct {
     /// Clunks every fid (a new session, or the device was reset).
     pub fn reset(s: *Server) void {
         const stats = s.stats;
-        s.init();
+        s.clear();
         s.stats = stats;
+    }
+
+    /// Makes `name` a share of the root, or sets whether it's read-only ("": the root's own). False if it
+    /// can't have that name or there are too many. What the guest had by that name is gone: it was
+    /// another folder's. Between requests, like `unshare`.
+    pub fn share(s: *Server, name: []const u8, read_only: bool) bool {
+        if (name.len == 0) {
+            s.read_only = read_only;
+            return true;
+        }
+        if (s.shareAt(name)) |i| {
+            s.shares[i].read_only = read_only;
+            return true;
+        }
+        if (!validName(name) or name.len > max_name or s.n_shares == max_shares) return false;
+        const sh = &s.shares[s.n_shares];
+        sh.* = .{ .len = @intCast(name.len), .read_only = read_only };
+        @memcpy(sh.name[0..name.len], name);
+        s.n_shares += 1;
+        if (s.lookup(0, name)) |c| s.detach(c);
+        return true;
+    }
+
+    /// The root has no share `name` any more: the fids of its files answer ENOENT. (Also for one that a
+    /// snapshot's guest had and the machine now hasn't.)
+    pub fn unshare(s: *Server, name: []const u8) void {
+        if (s.shareAt(name)) |i| {
+            s.n_shares -= 1;
+            s.shares[i] = s.shares[s.n_shares];
+        }
+        if (s.lookup(0, name)) |c| s.detach(c);
+    }
+
+    /// The share whose directory the first name of `path` is, or null: the root's own.
+    fn shareAt(s: *const Server, path: []const u8) ?usize {
+        const first = path[0 .. std.mem.indexOfScalar(u8, path, '/') orelse path.len];
+        for (s.shares[0..s.n_shares], 0..) |*sh, i| if (std.mem.eql(u8, sh.nameOf(), first)) return i;
+        return null;
+    }
+
+    fn readOnly(s: *const Server, path: []const u8) bool {
+        return if (s.shareAt(path)) |i| s.shares[i].read_only else s.read_only;
+    }
+
+    /// Whether the shares allow `op`: nothing writes to a read-only one, moves or links between two, or
+    /// makes, moves or removes a share's own directory.
+    fn permit(s: *const Server, op: Op) Error!void {
+        const own = s.isShare(op.path);
+        switch (op.kind) {
+            .forget, .stat, .walk, .read, .readdir, .fsync, .close, .statfs, .readlink, .xattrwalk, .xattrread => return,
+            // (Into the value kept for the fid; `xattrcreate` and `xattrclunk` have the file.)
+            .xattrwrite => return,
+            .write, .truncate, .setattr, .xattrcreate, .xattrclunk => {},
+            .create => if (own) return if (op.flags & Op.create_excl != 0) error.Exists else error.IsDir,
+            .mkdir, .symlink, .mknod => if (own) return error.Exists,
+            .remove => if (own) return error.Busy,
+            .rename, .link => {
+                if (s.isShare(op.path2)) return if (op.kind == .link) error.Exists else error.Busy;
+                if (own) return error.Busy;
+                if (s.shareAt(op.path) != s.shareAt(op.path2)) return error.OtherShare;
+            },
+        }
+        if (s.readOnly(op.path)) return error.ReadOnly;
+    }
+
+    /// Whether `path` is a share's own directory.
+    fn isShare(s: *const Server, path: []const u8) bool {
+        return std.mem.indexOfScalar(u8, path, '/') == null and s.shareAt(path) != null;
     }
 
     /// Takes a request (a whole message): returns the reply's length in `reply`, or an operation
@@ -614,6 +721,9 @@ pub const Server = struct {
             error.Busy => E.busy,
             error.Perm => E.perm,
             error.NotSupported => E.opnotsupp,
+            error.ReadOnly => E.rofs,
+            error.OtherShare => E.xdev,
+            error.Exists => E.exist,
             error.Host => if (s.op.err != 0) s.op.err else E.io,
         };
     }
@@ -654,7 +764,8 @@ pub const Server = struct {
     // The steps of a request: `start` describes the host's operation; `finish` (the same
     // request again, checked the same way) takes its results.
 
-    fn call(s: *Server, op: Op) Step {
+    fn call(s: *Server, op: Op) Error!Step {
+        try s.permit(op);
         s.op = op;
         return .host;
     }
@@ -904,6 +1015,12 @@ pub const Server = struct {
         const node = &s.nodes[f.node];
         if (node.kind == .dir and flags & o_accmode != 0) return error.IsDir;
         if (node.kind == .file and flags & o_directory != 0) return error.NotDir;
+        // (Here, as on any file system, and not at the first write.)
+        if (s.phase == .start and node.kind == .file and flags & o_accmode != 0) {
+            if (s.pathOf(f.node, 0)) |path| {
+                if (s.readOnly(path)) return error.ReadOnly;
+            } else |_| {}
+        }
         if (node.kind == .file and flags & o_trunc != 0 and flags & o_accmode != 0) {
             if (s.phase == .start) return s.call(.{ .kind = .truncate, .path = try s.pathOf(f.node, 0) });
             try s.hostResult();
@@ -1077,11 +1194,16 @@ pub const Server = struct {
         const step_or_err: Error!Step = blk: {
             if (node == 0) break :blk error.Busy;
             const path = s.pathOf(node, 0) catch |err| break :blk err;
-            if (s.phase == .start) return s.call(.{ .kind = .remove, .path = path, .flags = if (s.nodes[node].kind == .dir) Op.remove_dir else 0 });
+            if (s.phase == .start) {
+                break :blk s.call(.{ .kind = .remove, .path = path, .flags = if (s.nodes[node].kind == .dir) Op.remove_dir else 0 });
+            }
             s.hostResult() catch |err| break :blk err;
             s.detach(node);
             break :blk .{ .reply = T.remove + 1 };
         };
+        if (step_or_err) |step| {
+            if (step == .host) return step;
+        } else |_| {}
         s.clunkFid(f);
         return step_or_err;
     }
@@ -1236,11 +1358,14 @@ pub const Server = struct {
         const step: Error!Step = blk: {
             if (s.phase == .start) {
                 const path = s.pathOf(f.node, 0) catch |err| break :blk err;
-                return s.call(.{ .kind = .xattrclunk, .path = path, .fid = f.fid });
+                break :blk s.call(.{ .kind = .xattrclunk, .path = path, .fid = f.fid });
             }
             s.hostResult() catch |err| break :blk err;
             break :blk .{ .reply = T.clunk + 1 };
         };
+        if (step) |st| {
+            if (st == .host) return st;
+        } else |_| {}
         s.clunkFid(f);
         return step;
     }

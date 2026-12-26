@@ -51,6 +51,8 @@ import { removeHalfCopies } from './clone.js';
 import { diskList, gib, sizesAbove } from './disklist.js';
 import { finishMove, finishMoves } from './vmdisks.js';
 import { ask, fileText, vmList, vmName } from './vmlist.js';
+import { shareList } from './sharelist.js';
+import { forgetFolders, sharesOf } from './shares.js';
 import { tailscaleKey } from './tailnet.js';
 import { markOwn, ownerOf, shown } from './trust.js';
 import { themeButton } from './ui.js';
@@ -229,7 +231,7 @@ async function showSnapshots(image, pick = selectedSnapshot) {
     const small = document.createElement('small');
     const dev = m.devices ?? {};
     small.textContent = `${factsOf(m)}` +
-      `${dev.net ? ', network' : ''}${dev.display ? `, display ${dev.display.width}x${dev.display.height}` : ''}${dev.share ? `, share ${dev.share}` : ', no share'}`;
+      `${dev.net ? ', network' : ''}${dev.display ? `, display ${dev.display.width}x${dev.display.height}` : ''}${dev.share ? `, share ${dev.share}${dev.shares?.length ? ` and ${dev.shares.length} more` : ''}` : ', no share'}`;
     text.append(b, small);
     const del = document.createElement('button');
     del.type = 'button';
@@ -265,7 +267,7 @@ function read() {
     display: $('display').value, scale: $('scale').value, gpu: $('gpu').value || '2d', kbd: $('kbd').value, desktop: $('desktop').value,
     net: $('net').value || 'none', wisp: $('wisp').value.trim(), token: $('token').value.trim(), proxy: $('proxy').value.trim(),
     hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(), publish: $('publish').value,
-    share: $('share').value, shareDir: $('share-dir').value.trim(),
+    share: $('share').value, shareDir: $('share-dir').value.trim(), shareRo: $('share').value === 'none' ? '' : $('share-ro').value,
     background: $('background').checked ? 'run' : '', prefetch: $('prefetch').checked ? '' : '0', catchup: $('catchup').checked ? '' : '0',
     check: $('check').checked ? '1' : '', fresh: boot === 'fresh' ? '1' : '', resume: boot === 'resume' ? selectedSnapshot : '', reset: $('reset').checked,
   };
@@ -333,6 +335,7 @@ async function show(s, { create = false, name = null, disk = '', blank = [], cds
   showPorts(s.publish);
   $('share').value = s.share;
   $('share-dir').value = s.shareDir;
+  $('share-ro').value = s.shareRo ?? '';
   $('background').checked = s.background === 'run';
   $('prefetch').checked = s.prefetch !== '0';
   $('catchup').checked = s.catchup !== '0';
@@ -430,6 +433,7 @@ async function update() {
   byId('net-ports').hidden = !PORTS_NETS.includes(s.net);
   for (const k of PORTS_NETS) byId(`net-ports-${k}`).hidden = s.net !== k;
   byId('f-share-dir-box').hidden = s.share !== 'opfs';
+  $('share-ro').disabled = s.share === 'none';
   $('smp').disabled = !!s.check || !!s.resume;
   $('ram').disabled = !!s.resume;
   for (const r of form.querySelectorAll('input[name="mem"]')) r.disabled = !!s.resume;
@@ -451,6 +455,9 @@ async function update() {
   byId('f-disk-box').hidden = !!openVm || !info?.disks.length;
   disks.show({ vm: openVm, state: openVm ? list.state(openVm.id) ?? 'off' : 'off', images: info?.disks.length ?? 0,
     off: openVm && stale.has(openVm.id) ? 'The site has another image now: this machine can\'t start' : s.check && !openVm ? 'Check mode runs on the image\'s disks' : '' });
+  shares.show({ vm: openVm, state: openVm ? list.state(openVm.id) ?? 'off' : 'off', off: s.check ? 'Check mode doesn\'t have them' : '',
+    first: s.share === 'none' ? null : s.share !== 'opfs' ? { kind: s.share } : !s.shareDir && elsewhere(s.image) ? { kind: 'own' } : { kind: 'opfs', dir: s.shareDir || 'share' } });
+  const more = s.check || s.share === 'none' ? [] : sharesOf(openVm);
   const ramDefault = info ? defaultRam(info.ram) : null;
   const snap = s.resume ? currentSnapshots().find((m) => m.id === s.resume) : null;
   const rows = [
@@ -464,7 +471,8 @@ async function update() {
       .filter(([, sizes]) => sizes),
     ['Display', displayWords(s)],
     ['Network', netWords(s)],
-    ['Shared folder', s.share === 'none' ? 'none' : s.share === 'own' || (s.share === 'opfs' && !s.shareDir && elsewhere(s.image)) ? 'the image\'s own, in the browser\'s storage' : s.share === 'pick' ? 'a folder on this device' : `the browser's storage (${s.shareDir || 'share'})`],
+    ['Shared folder', (s.share === 'none' ? 'none' : s.share === 'own' || (s.share === 'opfs' && !s.shareDir && elsewhere(s.image)) ? 'the image\'s own, in the browser\'s storage' : s.share === 'pick' ? 'a folder on this device' : `the browser's storage (${s.shareDir || 'share'})`) +
+      (s.shareRo ? ', read-only' : '') + (more.length ? `, and ${more.length} more` : '')],
     ['Start', s.resume ? `resume ${s.resume}` : s.fresh ? 'boot fresh' : 'start'],
   ];
   const opts = [s.background ? 'runs while hidden' : null, s.prefetch === '0' ? 'no prefetch' : null, s.catchup === '0' ? 'no clock catch-up' : null,
@@ -920,6 +928,8 @@ async function checkImages() {
 
 // The disks of the form's machine, or of the new one.
 const disks = diskList({ update: () => update(), changed: () => list.refresh(), choose: () => chooseFile(true) });
+// Its shared folders besides the first one.
+const shares = shareList({ list: byId('shares'), add: byId('share-add'), why: byId('shares-why'), ask, changed: () => list.refresh() });
 
 // What the form shows by itself: the VM that ran last, else a new one of the site's image.
 let shownOnce = false;
@@ -953,7 +963,7 @@ async function main() {
   fill($('kbd'), [['', 'Automatic (this computer\'s, else US)'], ...Object.entries(LAYOUT_NAMES).map(([k, name]) => [k, `${name} (${k})`])]);
   if (!window.showDirectoryPicker) $('share').querySelector('option[value="pick"]').disabled = true;
   presets();
-  for (const clean of [removeHalfCopies, removeLostFiles, finishMoves]) clean().catch((e) => console.warn(`vms: ${e.message}`));
+  for (const clean of [removeHalfCopies, removeLostFiles, finishMoves, forgetFolders]) clean().catch((e) => console.warn(`vms: ${e.message}`));
   dropFiles();
   for (const cd of [false, true]) {
     byId(cd ? 'cd-file' : 'disk-file').onchange = (e) => {

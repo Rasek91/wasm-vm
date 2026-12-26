@@ -7,7 +7,8 @@
 // The page reads and writes the directory itself (sharefiles-worker.js, with sharetree.js to add and
 // sharetar.js for the archives), next to vCPU 0's worker serving it to the guest (share.js): a file the
 // guest has open can't be replaced (OPFS: the worker's sync access handle), that's reported as busy.
-// Files go into the folder the panel shows (the top one for a drop). Files alone replace those by
+// A machine may have more shared folders (shares.js), a ShareFiles each: the panel has one of them at a time.
+// Files go into the folder the panel shows (the top one of the first for a drop while it's closed). Files alone replace those by
 // their names; of a dropped folder the visitor is asked once about all the files that are there.
 //
 // A download of several files or a folder goes straight into the file the visitor picks, where the
@@ -35,10 +36,11 @@ const canDragOut = () => navigator.userAgentData?.brands?.some((b) => b.brand ==
 
 export class ShareFiles {
   // `share`: shareOptions' (with `handle` for pick); `status(text, error, ms)`: the page's status
-  // line; `ask(question)`: about files that are there already (askExisting); `readOnly`: files are
-  // only downloaded (check mode: the guest's files must be those of the recording).
+  // line; `ask(question)`: about files that are there already (askExisting); `readOnly`: why files are
+  // only downloaded, if they are (check mode: the guest's files must be those of the recording).
   constructor(share, { status, ask = async () => 'replace', readOnly = false, guestPath = '/root/share' }) {
     Object.assign(this, { share, status, ask, readOnly, guestPath });
+    this.others = () => []; // the names of the machine's further shared folders, for its first one
     this.queue = Promise.resolve();
     this.jobs = new Set(); // what's being added and downloaded: { text, percent, cancel() }
     this.problems = null; // what the last one couldn't: { text, list: [{ path, why }] }
@@ -108,6 +110,17 @@ export class ShareFiles {
     }
   }
 
+  // Whether there is something by that name at the top.
+  async has(name) {
+    try {
+      await this.handle([name]);
+      return true;
+    } catch (e) {
+      if (e?.name === 'NotFoundError') return false;
+      throw e;
+    }
+  }
+
   // Which folder, for the worker.
   place(path) {
     return { root: this.share.handle ?? null, opfs: this.share.handle ? null : this.share.dir, path };
@@ -120,7 +133,9 @@ export class ShareFiles {
     const list = [...dropped];
     const what = list.some((d) => d.isDirectory) ? 'item' : 'file';
     const p = this.job(`adding ${list.length === 1 ? list[0].name : count(list.length, what)}`, async (job) => {
-      if (this.readOnly) throw new Error('not in check mode (the guest\'s files must be the recording\'s)');
+      if (this.readOnly) throw new Error(this.readOnly);
+      const other = path.length === 0 && this.others().find((name) => list.some((d) => d.name === name));
+      if (other) throw new Error(`${this.where([other])} is another shared folder: choose it in "Files", and add what is in it there`);
       const before = this.queue;
       let done;
       this.queue = new Promise((resolve) => (done = resolve));
@@ -198,6 +213,7 @@ export class ShareFiles {
     if (link !== undefined || meta.resolve(p) !== p) {
       const to = meta.follow(own, this.guestPath);
       if (to.why) return { ...e, why: to.why };
+      if (this.others().includes(to.path[0])) return { ...e, why: 'the link leads into another shared folder' };
       try {
         e.handle = await this.handle(to.path);
       } catch {
@@ -296,10 +312,11 @@ export function askExisting(dialog, { count: n, files, names, where }) {
   return new Promise((resolve) => dialog.addEventListener('close', () => resolve(dialog.returnValue || null), { once: true }));
 }
 
-// The "Files" panel: the folder at `path` of `files` (a ShareFiles, or null: no shared directory,
-// `why` says why), with what's being added and downloaded, "Add files" (the `picker` input), "Up",
-// "Refresh", and a download per file and folder and for the selected ones.
-export function filesPanel(panel, picker, files, why) {
+// The "Files" panel: the folder at `path` of `files` (`main`, a ShareFiles, or null: no shared directory,
+// `why` says why; or another one of `more`, moreshares.js MoreShares), with what's being added and downloaded, "Add
+// files" (the `picker` input), "Up", "Refresh", and a download per file and folder and for the selected ones.
+export function filesPanel(panel, picker, main, why, more = null) {
+  let files = main;
   let path = [];
   let selected = new Set(); // names in `path`
   let listing = 0;
@@ -321,11 +338,27 @@ export function filesPanel(panel, picker, files, why) {
     show();
   };
 
+  // The folder to show, of the machine's.
+  const all = () => [main, ...(more?.list ?? [])];
+  const choose = (to) => {
+    files = to;
+    enter([]);
+  };
+  const nameOf = (f) => (f === main ? `${main.guestPath} (the first one)` : `${f.guestPath}${f.share.readOnly ? ', read-only' : ''}${f.share.locked ? ', needs your permission' : ''}`);
+  const chooser = () => {
+    const select = element('select', 'which');
+    select.setAttribute('aria-label', 'Shared folder');
+    for (const [i, f] of all().entries()) select.add(new Option(nameOf(f), i, false, f === files));
+    select.onchange = () => choose(all()[select.value]);
+    return select;
+  };
+  const doing = (what) => what().catch((e) => files.status(`share: ${e.message}`, true, 30_000));
+
   // What's under way, each with its Cancel, and what the last one couldn't do.
   const jobs = element('div', 'jobs');
   const showJobs = () => {
     jobs.replaceChildren();
-    for (const job of files.jobs) {
+    for (const job of all().flatMap((f) => [...f.jobs])) {
       const line = element('div', 'job');
       const bar = element('progress');
       bar.max = 100;
@@ -333,17 +366,19 @@ export function filesPanel(panel, picker, files, why) {
       line.append(element('span', '', job.text), bar, button('Cancel', 'End it: what is complete stays', job.cancel));
       jobs.append(line);
     }
-    const p = files.problems;
-    if (!p) return;
+    for (const f of all().filter((x) => x.problems)) jobs.append(problems(f));
+  };
+  const problems = (f) => {
+    const p = f.problems;
     const box = element('div', 'problems');
     box.append(element('b', '', `${p.text} (${p.list.length.toLocaleString()}):`));
     for (const { path: at, why: reason } of p.list.slice(0, SHOWN)) box.append(element('div', '', `${at}: ${reason}`));
     if (p.list.length > SHOWN) box.append(element('div', '', `and ${(p.list.length - SHOWN).toLocaleString()} more`));
     box.append(button('OK', null, () => {
-      files.problems = null;
+      f.problems = null;
       showJobs();
     }));
-    jobs.append(box);
+    return box;
   };
 
   const download = async (entries) => {
@@ -439,8 +474,27 @@ export function filesPanel(panel, picker, files, why) {
       return;
     }
     const mine = ++listing;
-    const parts = [element('div', 'head', `Shared folder ${files.share.name}${path.map((n) => `/${n}`).join('')}: ${files.where(path)} in the guest`)];
+    const { share } = files;
+    const parts = [element('div', 'head', `Shared folder ${files === main || share.kind === 'opfs' ? share.name : share.label}${path.map((n) => `/${n}`).join('')}: ${files.where(path)} in the guest${share.readOnly ? ', which can only read it' : ''}`)];
+    if (more) {
+      const folders = element('div', 'tools');
+      if (more.list.length > 0) folders.append(chooser(), ' ');
+      const add = button('Add folder', more.off || 'Share one more folder with this machine', () => doing(() => more.add()));
+      add.disabled = !!more.off;
+      folders.append(add);
+      if (files !== main) folders.append(' ', button('Remove folder', 'Take it away from the guest: the folder and its files stay', () => doing(() => more.remove(files))));
+      parts.push(folders);
+    }
     const tools = element('div', 'tools');
+    if (share.locked) {
+      parts.push(element('div', '', share.lost ? 'This browser doesn\'t have this folder any more: remove it, and add it again.' :
+        `The browser wants your permission again for the folder "${share.label}" on this device. Until then the guest can't open anything in it.`));
+      if (!share.lost) tools.append(button('Allow again', null, () => doing(() => more.allow(files))), ' ');
+      tools.append(button('Close', null, () => (panel.hidden = true)));
+      showJobs();
+      panel.replaceChildren(...parts, tools, jobs);
+      return;
+    }
     if (!files.readOnly) {
       tools.append(button('Add files', 'Put files from this device into this folder (or drop files and folders on the page)', () => picker.click()), ' ');
     }
@@ -467,16 +521,28 @@ export function filesPanel(panel, picker, files, why) {
     }
     panel.replaceChildren(...parts);
   };
-  if (files) {
-    files.onchange = show;
-    files.onjobs = showJobs;
+  if (main) {
+    const listen = () => {
+      for (const f of all()) Object.assign(f, { onchange: () => f === files && show(), onjobs: showJobs });
+    };
+    listen();
+    if (more) {
+      // (`added`: it is shown next. One that is gone isn't shown any more.)
+      more.onchange = (added) => {
+        listen();
+        if (added && !panel.hidden) choose(added);
+        else if (!all().includes(files)) choose(main);
+        else show();
+      };
+    }
     picker.onchange = () => {
       const picked = [...picker.files];
       picker.value = '';
       if (picked.length > 0) files.add(picked, path);
     };
   }
-  return { show, toggle: () => {
+  // `target()`: where a drop goes.
+  return { show, target: () => (panel.hidden ? main : files), toggle: () => {
     panel.hidden = !panel.hidden;
     show();
   }, open: () => {

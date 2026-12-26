@@ -23,7 +23,7 @@
 // meta.json: { id, created (epoch ms), imageId (hex), image (what the page ran), search (its
 // ?query), engine (the SHA-256 of the engine's wasm), state: { version, format, layout } (how that
 // build saves a machine, from the machine file's header; missing in older ones), mem, smp, ram (MiB),
-// devices: { net, share, display }, mac (the network card's MAC address, if it isn't vm.js's default), disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
+// devices: { net, share, shares (moreshares.js about()), display }, mac (the network card's MAC address, if it isn't vm.js's default), disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
 // in memory: { id, pending: true, layout: 2 }; a CD image's: { id, readOnly: true, file (its name) }, with
 // no file of its own here), nowMs (the page's clock then), clockOrigin (the host's time when the

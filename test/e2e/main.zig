@@ -67,7 +67,8 @@
 //!             (9p, /root/share) and writes one, which the page then lists and reads. A folder dropped
 //!             on the page is in the guest with the same hashes; dropped again the page asks about
 //!             the files that are there; and its download, a tar, is unpacked by the guest's own tar,
-//!             with the mode and the link the guest gave it
+//!             with the mode and the link the guest gave it. Two more folders, added in "Files" while
+//!             the machine runs: one read-only, one removed while a file of it is open
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
 //!             The "Keys" menu's Ctrl+Alt+F2 switches the guest to its second console and back.
@@ -2236,6 +2237,59 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
     };
     run.log("ok: the Files panel stays open for \"Add files\", and closes with a click elsewhere", .{});
     try shareFolder(p, arena);
+    try moreShares(p, arena);
+}
+
+/// Two more shared folders, while the guest runs (web/shares.js): directories of the first one.
+fn moreShares(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    // (The guest has looked for it before.)
+    _ = try p.check(arena, .{ .command = "ls /root/share/work", .expect = &.{"No such file"} });
+    for ([_][]const u8{ "work", "keep" }) |name| {
+        const add = try std.fmt.allocPrint(arena,
+            \\(async () => {{ const root = await navigator.storage.getDirectory(); const dir = await root.getDirectoryHandle('{s}-{s}', {{ create: true }});
+            \\  const out = await (await dir.getFileHandle('host.txt', {{ create: true }})).createWritable(); await out.write('of {s}\n'); await out.close();
+            \\  if (document.getElementById('files').hidden) document.getElementById('files-button').click();
+            \\  [...document.querySelectorAll('#files button')].find((b) => b.textContent === 'Add folder').click();
+            \\  document.getElementById('share-name').value = '{s}'; document.getElementById('share-folder').value = dir.name;
+            \\  document.getElementById('share-ro').checked = {}; document.querySelector('.share-dialog [type=submit]').click(); return ''; }})()
+        , .{ run.share_dir, name, name, name, std.mem.eql(u8, name, "keep") });
+        _ = try p.evaluate(arena, add);
+        const added = try p.waitEvaluate(arena, "document.querySelector('.share-dialog') ? document.querySelector('.share-problem').textContent : 'added'", 60) orelse "nothing";
+        if (!std.mem.eql(u8, added, "added")) {
+            run.log("FAIL: the shared folder {s}: {s}", .{ name, added });
+            return error.CheckFailed;
+        }
+    }
+    run.log("ok: \"Files\" added two shared folders while the machine runs", .{});
+    _ = try p.check(arena, .{
+        .command = "cd /root/share; cat work/host.txt keep/host.txt; echo guest > work/guest.txt && ln -s host.txt work/l && cat work/l work/guest.txt; echo x > keep/new; echo x >> keep/host.txt; rm keep/host.txt; ln work/guest.txt second; ls; cat keep/host.txt; cd",
+        .expect = &.{ "of work", "guest", "keep/new: Read-only file system", "keep/host.txt: Read-only file system", "'keep/host.txt': Read-only file system", "Cross-device link", "of keep" },
+        .show = true,
+    });
+    _ = try p.check(arena, .{ .command = "exec 5<> /root/share/work/guest.txt && echo open-$((1 + 1))", .expect = &.{"open-2"} });
+    _ = try p.evaluate(arena,
+        \\(async () => { const select = document.querySelector('#files select'); select.value = [...select.options].find((o) => o.textContent === '/root/share/work').value; select.dispatchEvent(new Event('change'));
+        \\  [...document.querySelectorAll('#files button')].find((b) => b.textContent === 'Remove folder').click(); return ''; })()
+    );
+    _ = try p.waitEvaluate(arena, "window.vmShares.list.length === 1 && /is gone from the guest/.test(document.getElementById('status').textContent) ? 'gone' : ''", 30) orelse {
+        run.log("FAIL: \"Remove folder\" didn't", .{});
+        return error.CheckFailed;
+    };
+    _ = try p.check(arena, .{
+        .command = "cat <&5; echo more >&5; exec 5>&-; ls /root/share/work; cat /root/share/keep/host.txt /root/share/page.txt",
+        .expect = &.{ "No such file", "of keep" },
+        .reject = &.{"guest\r"},
+        .show = true,
+    });
+    const stays = try p.evaluate(arena, try std.fmt.allocPrint(arena,
+        \\(async () => {{ const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('{s}-work'); return (await (await dir.getFileHandle('guest.txt')).getFile()).text(); }})()
+    , .{run.share_dir}));
+    if (!std.mem.eql(u8, stays, "guest\n")) {
+        run.log("FAIL: guest.txt of the folder that was removed has \"{s}\"", .{stays});
+        return error.CheckFailed;
+    }
+    run.log("ok: \"Remove folder\" took it away from the guest, and its files stay", .{});
 }
 
 /// A folder dropped on the page, and the same folder downloaded.
