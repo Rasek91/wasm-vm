@@ -27,7 +27,7 @@
 //
 // Such a file can be anybody's, so what is imported is made anew from fields that are checked (`checkedVm`,
 // `checkedSnapshot`): ids and directories are this page's own, and it gets the visitor's network and shared
-// folder only if the visitor says so.
+// folder only if the visitor says so. And it stays known as a file's (snaptree.js fromFile).
 import { COPYING, checkRoom, exists, holdDisks, planDisk, removeHalfCopies, snapshotsAlong, withLock } from './clone.js';
 import { Disk, INDEX_HEADER, ZERO, indexHeader } from './disk.js';
 import { DiskFile, FILE_CHUNK, copyPath, dropFile, fileLoader, fileLock, newFileId } from './diskfile.js';
@@ -38,7 +38,7 @@ import { scheduleOf, scheduled } from './autosnap.js';
 import { cleaned } from './snapinfo.js';
 import { Deflaters, HEADER_IMAGE, checkMeta, fileOf, hex, inOrder, overlaysStay, sha256, unhex } from './snapshot.js';
 import { lineText, nameText } from './text.js';
-import { known, pathOf } from './snaptree.js';
+import { fromFile, known, pathOf } from './snaptree.js';
 import { ownerOf } from './trust.js';
 import { finishMove } from './vmdisks.js';
 import { MAX_DISKS, VMS, freeName, listVms, locked, newMac, pathOfVm, readVm, sameDisk, snapshotsOf, vmLock, vmSnapshots, write } from './vms.js';
@@ -583,7 +583,7 @@ async function take(file, { id, newFile, name, reach, say, signal }) {
         if (!(await exists(`${dir}/${d.pending ? 'import' : 'disk'}${k}`))) throw bad(`snapshot ${m.id} has no disk ${k + 1}`);
         if (d.pending) await put(`${dir}/disk${k}`, new Uint8Array(0));
       }
-      await put(`${dir}/meta.json`, new TextEncoder().encode(JSON.stringify(m)));
+      await put(`${dir}/meta.json`, new TextEncoder().encode(JSON.stringify(fromFile(m))));
     }
     signal?.throwIfAborted();
     const vms = await listVms();
@@ -591,12 +591,12 @@ async function take(file, { id, newFile, name, reach, say, signal }) {
     // which is nothing of the visitor's.)
     const share = vm.settings?.share ?? (vm.image && ownerOf([vm.image.url]) !== '' ? 'own' : 'opfs');
     const settings = reach ? vm.settings : { ...vm.settings, net: 'none', share: share === 'own' ? 'own' : 'none', shareDir: '', shareRo: '', publish: '' };
-    const record = { format: vm.image ? 1 : 2, id, name: name ?? freeName(vm.name, vms), image: vm.image,
+    const record = fromFile({ format: vm.image ? 1 : 2, id, name: name ?? freeName(vm.name, vms), image: vm.image,
       disks: vm.disks.map(({ base, size, chunkSize, serial }, k) => ({ store: `vms/${id}/disks/${k}`, base, size, chunkSize, serial })),
       // (Its own, as its network and its guest know it, unless a machine here has it.)
       mac: vm.mac && !vms.some((v) => v.mac === vm.mac) ? vm.mac : newMac(), settings, created: Date.now(), lastRun: null,
       ...(reach && share === 'opfs' ? {} : { noShare: true }),
-      ...(vm.autoSnapshots ? { autoSnapshots: scheduled(vm.autoSnapshots.every, vm.autoSnapshots.keep) } : {}), ...(vm.at.length > 0 ? { at: vm.at } : {}) };
+      ...(vm.autoSnapshots ? { autoSnapshots: scheduled(vm.autoSnapshots.every, vm.autoSnapshots.keep) } : {}), ...(vm.at.length > 0 ? { at: vm.at } : {}) });
     await locked(() => write(record));
     await opfsRemove(`${home}/${COPYING}`).catch(() => {});
     return record;

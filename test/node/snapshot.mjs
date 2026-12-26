@@ -16,8 +16,9 @@ import { deflateRawSync } from 'node:zlib';
 import { ChunksCheck, ExportWriter, MAGIC, RECORD_BYTES, Sha256, TABLE_ENTRY, blocksOf, chunkHead, chunksHead, decodeTable, deflate, encodeTable,
   inflate, piecesBytes, readChunks, readExport } from '../../web/pack.js';
 import { SyncFiles, opfsDirectory } from '../../web/opfs.js';
-import { chunksInto, encodeOverlay, importSnapshot, listSnapshots, readsMachine, restoreDisks, resumeSnapshot } from '../../web/snapshot.js';
+import { chunksInto, encodeOverlay, importSnapshot, listSnapshots, readsMachine, removeSnapshot, restoreDisks, resumeSnapshot } from '../../web/snapshot.js';
 import { cleaned, linesOf, nextName, pictureOf, textOf, titleOf } from '../../web/snapinfo.js';
+import { sourceOf } from '../../web/snaptree.js';
 
 const concat = (pieces) => {
   const out = new Uint8Array(pieces.reduce((n, p) => n + p.length, 0));
@@ -528,6 +529,13 @@ function encodeExportV1(meta, parts) {
   const short = encodeExportV1({ ...old, pack: { ...packs, blocks: 1000, tableOffset: null }, id: 's3', disks: [{ id: 'd0' }] }, parts);
   await assert.rejects(importSnapshot(new Blob([short]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }], place }), /its machine's block table/);
   assert.deepEqual((await listSnapshots('ab')).map((m) => m.id), ['s1']);
+  // Whose it is, only `from` says (snaptree.js sourceOf): not the file.
+  for (const from of ['file', 'https://a.test', '']) {
+    const file = encodeExportV1({ ...old, source: '', imported: { name: 'prebuilt boot snapshot', at: 1, from: '' }, id: 's3', disks: [{ id: 'd0' }] }, parts);
+    const m = await importSnapshot(new Blob([file]), { imageId: 'ab', disks: [{ id: 'd0', size: 4096, chunk_size: 512 }], place, name: 'prebuilt boot snapshot', ...(from === 'file' ? {} : { from }) });
+    assert.deepEqual([sourceOf(m), m.source, sourceOf((await listSnapshots('ab')).find((x) => x.id === m.id))], [from, from, from]);
+    await removeSnapshot(m.id, place.snapshots);
+  }
   // Writes that are in memory only wouldn't last: refused.
   const memory = new Overlay(new MemoryStore(), 512, 8);
   await assert.rejects(restoreDisks({ disks: [{ id: 'd0', overlay: memory, flush() {} }], place, meta: old }), /in memory only/);

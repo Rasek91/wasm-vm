@@ -30,7 +30,7 @@
 // guest's clock was 0), check (taken in check mode), bytes (the machine file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
 // pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for
 // it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
-// workers, imported: { name, at } (an import), name, note, picture, text (snapinfo.js: what they are, for a
+// workers, imported: { name, at, from } (an import; from: snaptree.js sourceOf), source, name, note, picture, text (snapinfo.js: what they are, for a
 // person; none in older ones), parents (the ids of the snapshot the machine came from then, of the one that one came
 // from, and so on: snaptree.js; none in older ones), periodic: true (taken every so often, autosnap.js), disksOnly: true (taken while the VM was off, `saveDisks`: there is no
 // machine file, and mem, smp, ram and bytes are only there for a page that doesn't know of these: it finds
@@ -1007,7 +1007,7 @@ export async function exportBlob(meta, place) {
 // specs, with their ids) and returns its meta.json (the original id, or a new one if that's taken
 // here). One whose machine this page's engine doesn't read is imported too, for its disks. Throws
 // with what's wrong: not an export, truncated, damaged, of another image (and leaves nothing behind).
-export async function importSnapshot(source, { imageId, disks, place, name = '' }) {
+export async function importSnapshot(source, { imageId, disks, place, name = '', from = 'file' }) {
   await pack();
   const stream = source instanceof Blob ? source.stream() : source.body ?? source;
   if (!stream) throw new Error('the snapshot file is empty');
@@ -1075,7 +1075,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '' 
     // (What it says of itself is only for the visitor to read, and checked. The ones it came from may be here too.
     // An automatic one doesn't go by itself here.)
     const { periodic: _, ...about } = cleaned(meta);
-    const imported = { ...about, id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), imported: { name, at: Date.now() } };
+    const imported = { ...about, id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), source: from, imported: { name, at: Date.now(), from } };
     if (disksOnly) {
       delete imported.pack;
     } else if (meta.pack) {

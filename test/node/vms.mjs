@@ -188,7 +188,7 @@ const { compactOverlay, diskId, encodeOverlay, exportBlob, importSnapshot, label
 const { MAX_NAME, nameText } = await import('../../web/text.js');
 const { cameFrom, cdId, cdsOf, createVm, fileOfVm, defaultId, defaultPlace, fitsDisks, freeName, hasWrites, heldLocks, holdVm, listVms, openDefault, otherDisks, placeOf, placesOf, readVm, removeVm, showRunning,
   leftOffAs, pathOfVm, savedDisks, storesOf, suspendedAs, updateVm, usageOf, vmDisks, vmSnapshots, vmState } = await import('../../web/vms.js');
-const { known, pathFrom, pathOf, treeOf } = await import('../../web/snaptree.js');
+const { known, pathFrom, pathOf, sourceOf, treeOf } = await import('../../web/snaptree.js');
 const { nextName, noteOf, titleOf } = await import('../../web/snapinfo.js');
 const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { addDisk, ejectCd, enlargeDisk, finishMove, finishMoves, insertCd, removeDisk, snapshotsWith } = await import('../../web/vmdisks.js');
@@ -1003,6 +1003,14 @@ const treeText = (list, at) => lineOf(treeOf(list, at).lines);
   assert.equal(treeText(await vmSnapshots(c), pathOfVm(c, await vmSnapshots(c))), 'right first(left) snap-old');
   const d = await cloneVm(id, { name: 'd', from: (await list()).find((m) => m.id === 'right') });
   assert.deepEqual([d.at, await vmSnapshots(d)], [['right', 'one', 'first'], []]);
+  // What an import brought stays in the record, and in a clone's, until the machine goes back to one of its own.
+  const sources = [d.source];
+  await cameFrom(d.id, again);
+  sources.push((await readVm(d.id)).source, (await cloneVm(d.id, { name: 'e' })).source);
+  await cameFrom(d.id, (await list()).find((m) => m.id === 'right'));
+  await updateMeta(place, 'right', (m) => ({ ...m, source: 'file' }));
+  sources.push((await readVm(d.id)).source, (await cloneVm(id, { name: 'f', from: (await list()).find((m) => m.id === 'right') })).source);
+  assert.deepEqual(sources, ['', 'file', 'file', '', 'file']);
   // A suspended VM's state is the snapshot of it, until it ran on.
   await snapshot(place, 'state', { created: time++, suspended: true, parents: ['right', 'first'] });
   assert.equal(await tree(), 'state right first(left) snap-old');
@@ -2248,6 +2256,28 @@ const nothingNew = async (before) => assert.deepEqual(files(), before);
   assert.deepEqual([odd.owner, odd.default, odd.settings], [undefined, undefined, { smp: '3', net: 'none', share: 'none', shareDir: '', shareRo: '', publish: '' }]);
   assert.match(odd.mac, /^52:54:00/);
   assert.equal(odd.disks[0].store, `vms/${odd.id}/disks/0`);
+
+  // Whose it is (snaptree.js sourceOf) is not for the file to say: neither the machine, nor a snapshot in it, nor
+  // a clone is the site's own then, with a yes to its network or not, with its snapshots or not.
+  root = here.root;
+  const claims = [{ source: '' }, { source: '', imported: { name: 'prebuilt boot snapshot', at: 1, from: '' } }, { source: 'https://site.test', imported: { name: 'x', at: 1, from: 'https://site.test' } }];
+  const claimed = await forged(file, (m, parts) => {
+    m.vm.source = '';
+    claims.forEach((c, j) => meta(j, c)(m, parts));
+  });
+  for (const [from, more, count] of [[claimed, {}, 3], [claimed, { reach: true }, 3], [file, {}, 3], [await machineFile(vm, specs, { snapshots: false }), {}, 0]]) {
+    const theirs = await importVm(from, more);
+    assert.equal(theirs.source, 'file');
+    const list = await vmSnapshots(theirs);
+    assert.deepEqual([...new Set(list.map((m) => `${sourceOf(m)} ${m.source} ${m.imported?.from ?? 'file'}`))], count ? ['file file file'] : []);
+    assert.deepEqual([list.length, (await cloneVm(theirs.id, { name: 'c', snapshots: true })).source], [count, 'file']);
+    if (!count) continue;
+    const first = list.find((m) => m.id === 'first');
+    assert.equal((await cloneVm(theirs.id, { name: 'd', from: first })).source, 'file');
+    // Back to one of its snapshots, too.
+    await cameFrom(theirs.id, first);
+    assert.equal((await readVm(theirs.id)).source, 'file');
+  }
 }
 
 // A machine with a CD image, and snapshots that branch: the new one has no CD and starts, the tree and what its state
@@ -2414,18 +2444,18 @@ const nothingNew = async (before) => assert.deepEqual(files(), before);
   // (What it says of the further ones is at most their names, in a snapshot.)
   await forged(file, (meta) => assert.deepEqual([meta.vm.shares, meta.vm.more, meta.vm.autoSnapshots, JSON.stringify(meta).includes('mine')], [undefined, undefined, { every: 'hour', keep: 5 }, false]));
   const before = Date.now();
-  const KNOWN = ['format', 'id', 'name', 'image', 'disks', 'mac', 'settings', 'created', 'lastRun', 'noShare', 'autoSnapshots', 'at'];
+  const KNOWN = ['format', 'id', 'name', 'image', 'disks', 'mac', 'settings', 'created', 'lastRun', 'noShare', 'autoSnapshots', 'at', 'source'];
   const taken = async (f, more = {}) => {
     const copy = await readVm((await importVm(f, more)).id);
     assert.deepEqual(Object.keys(copy).filter((k) => !KNOWN.includes(k)), []);
-    assert.deepEqual(sharesOf(copy), []);
+    assert.deepEqual([sharesOf(copy), copy.source], [[], 'file']);
     return copy;
   };
   const copy = await taken(file, { reach: true });
   assert.deepEqual([scheduleOf(copy).every, scheduleOf(copy).keep, copy.autoSnapshots.since >= before, copy.settings.shareRo], ['hour', 5, true, '1']);
   assert.equal((await taken(file)).settings.shareRo, '');
   for (const reach of [false, true]) {
-    await taken(await forged(file, (meta) => Object.assign(meta.vm, { shares: folders, default: true, owner: '', more: 'x' })), { reach });
+    await taken(await forged(file, (meta) => Object.assign(meta.vm, { shares: folders, default: true, owner: '', source: '', more: 'x' })), { reach });
     await taken(await forged(file, (meta) => Object.assign(meta.vm.settings, { shares: folders })), { reach }).then((c) => assert.equal(c.settings.shares, undefined));
   }
   for (const [auto, want] of [[{ every: 'hour', keep: 1e9, since: 1e15, x: 1 }, ['hour', 3]], [{ every: 'day', keep: '2' }, ['day', 3]], [{ every: '1s', keep: 3 }, null],
@@ -2492,7 +2522,7 @@ const nothingNew = async (before) => assert.deepEqual(files(), before);
     handles.clear();
     const copy = await importVm(out, {});
     const mine = copy.disks[0].base.id;
-    assert.deepEqual([copy.format, copy.image, mine === id, copy.disks[0].size], [2, null, false, 45 * FILE_CHUNK]);
+    assert.deepEqual([copy.format, copy.image, mine === id, copy.disks[0].size, copy.source], [2, null, false, 45 * FILE_CHUNK, 'file']);
     await removeLostFiles();
     const theirs = vmDisks(copy, [await fileDisk(copy.disks[0])]);
     same((await exported(copy, 0, {}, theirs)).bytes, want);

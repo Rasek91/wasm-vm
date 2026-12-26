@@ -66,7 +66,8 @@
 //!             dialog that gives a file of OPFS (headless Chrome has none), which has the file's text,
 //!             and the whole VM as a download, which the service worker streams. The VM deleted, the
 //!             downloaded file dropped on the start page: the machine it makes has the file, and
-//!             no shared folder, though its address doesn't say so
+//!             no shared folder, though its address doesn't say so, and what it copies after a key on
+//!             the display waits behind the Clipboard button
 //!   share     `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files"
 //!             and a drop do, web/sharefiles.js), the guest reads it where the demo mounts the share
 //!             (9p, /root/share) and writes one, which the page then lists and reads. A folder dropped
@@ -76,6 +77,8 @@
 //!             the machine runs: one read-only, one removed while a file of it is open
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
+//!             What the guest writes to the clipboard's port before anything is done on the display
+//!             waits behind the Clipboard button, after those keys it's on the browser's clipboard.
 //!             The "Keys" menu's Ctrl+Alt+F2 switches the guest to its second console and back.
 //!             "Screenshot" copies a PNG of the mode's size that isn't blank, or the console's text, and
 //!             the header has room for all of its buttons at any width.
@@ -1819,9 +1822,13 @@ fn exportImport(p: *Page, arena: std.mem.Allocator) !void {
         \\import('./vms.js').then((m) => m.updateVm('{s}', (r) => ({{ ...r, shares: [{{ name: 'work', kind: 'opfs', dir: 'e2e-work', ro: false }}] }}))).then((r) => String(r.shares.length))
     , .{made}));
     if (!std.mem.eql(u8, given, "1")) return error.CheckFailed;
-    try p.navigate(arena, try std.fmt.allocPrint(arena, console_url, .{ site, made, run.options.mem, run.options.smp }));
+    try p.navigate(arena, try std.fmt.allocPrint(arena, console_url ++ "#display=1", .{ site, made, run.options.mem, run.options.smp }));
     try p.prompt();
     _ = try p.check(arena, .{ .command = "cat /root/e2e-export", .expect = &.{token} });
+    // It's of the site's image, but the file could be anybody's: a key on the display isn't enough.
+    _ = try p.evaluate(arena, "document.getElementById('screen').focus(), ''");
+    try typeOnCanvas(p, arena, "\n");
+    try guestCopies(p, arena, "opened", "false true");
     // (Nobody ticked the box, and this address names no folder: the visitor's isn't the page's default for it, and
     // a further one, given to it before the start, is a directory of that one.)
     const folder = try p.evaluate(arena, "window.vmShare === null && !window.vmLive.share && window.vmShares.list.length === 0 ? window.vmShares.off : ''");
@@ -2779,6 +2786,8 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
         }
         try run.io.sleep(.fromMilliseconds(500), .awake);
     }
+    // The guest's text before anybody used the display: it waits (web/clipboard.js CopyRules).
+    try guestCopies(p, arena, "before", "false true");
     try keysMenu(p, arena);
     const before = (try canvasNow(p, arena)) orelse return error.BadAnswer;
     const from = run.output.items.len;
@@ -2787,6 +2796,9 @@ fn displayConsole(p: *Page, arena: std.mem.Allocator) !void {
     try typeOnCanvas(p, arena, "echo kbd-$((6*7)) > /dev/ttyAMA0\n");
     _ = try p.waitOutput(arena, from, "kbd-42", 60);
     run.log("ok: keys typed on the canvas reached tty1's shell: kbd-42 on the serial console {d:.1} s after the first key", .{run.seconds() - t0});
+    try guestCopies(p, arena, "after", "true false");
+    // (Once for what was typed.)
+    try guestCopies(p, arena, "again", "false true");
     const after = try waitCanvas(p, arena, 0, before.hash, 30);
     const picture = try p.evaluate(arena, "window.vmSnapshot.take().then((m) => `${m.picture ?? m.text ?? 'none'}`.slice(0, 23))");
     if (!std.mem.eql(u8, picture, "data:image/webp;base64,")) {
@@ -2911,6 +2923,19 @@ fn consoleShown(p: *Page, arena: std.mem.Allocator, want: []const u8) !void {
             return error.Timeout;
         }
     }
+}
+
+/// The guest copies `text` as a desktop's clipboard module does; `want`: whether it's on the browser's
+/// clipboard then, and whether the Clipboard button is lit.
+fn guestCopies(p: *Page, arena: std.mem.Allocator, text: []const u8, want: []const u8) !void {
+    _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo \"S $(printf {s} | base64)\" > /dev/vport*p2 && echo copied-$((6*7))", .{text}), .expect = &.{"copied-42"} });
+    const state = "`${window.vmClipboard.copied} ${document.getElementById('clipboard-button').classList.contains('new')}`";
+    const got = try p.waitEvaluate(arena, try std.fmt.allocPrint(arena, "window.vmClipboard.guest === '{s}' && {s} === '{s}' ? 'yes' : ''", .{ text, state, want }), 20);
+    if (got == null) {
+        p.run.log("FAIL: the guest copied \"{s}\": on the clipboard, button lit: {s}, not {s}", .{ text, try p.evaluate(arena, state), want });
+        return error.CheckFailed;
+    }
+    p.run.log("ok: the guest copied \"{s}\": on the clipboard, button lit: {s}", .{ text, want });
 }
 
 /// The most vCPUs (`smp.max_cpus`) on each engine: an SMP workload on all of them.

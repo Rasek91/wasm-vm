@@ -136,7 +136,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   gone with its machine.
 - `export`: a file in a VM, whose disk the start page exports as a qcow2 image with that file in it, and
   the whole VM as a download; the VM is deleted, the download dropped on the start page, and the
-  machine made of it has the file, and no shared folder.
+  machine made of it has the file, and no shared folder, and what it copies waits behind the
+  Clipboard button.
 - `share`: `#share=opfs:<a fresh dir>`: the page adds a file to the shared folder (as "Files" and
   a drop do), the guest reads it where the demo mounts the share (/root/share) and writes one, and
   the page lists and reads that. Then a folder is dropped on the page: the guest finds the same
@@ -145,7 +146,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   folders are shared while the machine runs, one of them read-only, and removed with a file of it open.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
-  redraws the canvas. On the desktop demo the desktop comes up by itself instead (the page's
+  redraws the canvas; what the guest copies before that waits behind the Clipboard button, after
+  it it's on the browser's clipboard. On the desktop demo the desktop comes up by itself instead (the page's
   `window.vmDesktop`), its weston-terminal's window covers the screen and a command typed on the
   canvas reaches its shell (typed again after a Ctrl+U if it didn't come back); then `#desktop=0` alone (the image's own display): no Weston, tty1 as above.
   `--desktop xfce` does the same with XFCE (`#desktop=xfce`): the page says XFCE is up, and the
@@ -1414,8 +1416,15 @@ ttyAMA0 stays the console in the terminal. On the desktop demo Weston takes the 
 default (with `&gpu=virgl`, below, its GL renderer), and a weston-terminal.
 The desktop demo's Weston shares its clipboard (text) with the page once it runs: a "Clipboard"
 button appears in the bar. Text copied in the guest (Ctrl+Shift+C in weston-terminal) goes onto
-this device's clipboard; where the browser doesn't let the page write it (another browser, the
-page not focused), the button lights up and its panel has the text with "Copy to this device".
+this device's clipboard by itself for the site's own images and those of an origin (or a container
+image's repository) you accepted: once for each thing you do on the display (a key, a click, a touch)
+since the machine started or resumed, and at most 5 times in 10 seconds, since any program in the
+guest can do it. Otherwise, and where the browser doesn't let the page write it (another browser, the
+page not focused), the button lights up and its panel has the text with "Copy to this device". It is
+only by the button for a disk file of yours, for a machine you opened from a machine's file (`.wasmvm`),
+and for one that goes on from a snapshot file you imported, until its disk is reset or goes back to a
+snapshot from before (a reset changes nothing for a disk file, or a container image that has a command
+or a proxy of its own); a snapshot imported from a URL counts as its origin.
 Ctrl+Shift+V on the display pastes this device's clipboard into the guest: the text becomes
 Weston's selection, then the guest gets Ctrl+Shift+V (weston-terminal's paste). On a phone the
 extra keys' Paste does the same while the display has the keyboard, and the panel takes text to

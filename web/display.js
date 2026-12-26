@@ -879,6 +879,7 @@ export class Display {
       // Ctrl+Shift+V with the guest's clipboard module there: left to the browser, whose paste
       // event (below) brings the host's text (clipboard.js), then the guest gets the keys.
       if (pastes(e)) return;
+      if (down) this.clipboard?.use();
       e.preventDefault();
       // The guest repeats held keys itself.
       if (e.repeat) return;
@@ -921,6 +922,7 @@ export class Display {
       if (code === undefined) return;
       e.preventDefault();
       if (down) {
+        this.clipboard?.use();
         c.focus();
         if (!this.locked) c.setPointerCapture(e.pointerId);
         this.buttons.add(code);
@@ -998,6 +1000,7 @@ export class Display {
   // within TWO_TAP_MS without moving click right. Further fingers do nothing.
   touchDown(e) {
     e.preventDefault();
+    this.clipboard?.use();
     // The canvas takes the keys (the extra keys go to the display then), unless the on-screen
     // keyboard is typing for it.
     if (!this.typing()) this.canvas.focus({ preventScroll: true });
@@ -1142,6 +1145,7 @@ export class Display {
     this.inputPressed = new Set();
     let last = '';
     const changed = (composing) => {
+      this.clipboard?.use();
       const now = input.value;
       let same = 0;
       while (same < last.length && same < now.length && last[same] === now[same]) same++;
@@ -1164,6 +1168,7 @@ export class Display {
       if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) return;
       const code = KEYS[e.code] ?? NAMED[e.key];
       if (code === undefined) return;
+      if (down) this.clipboard?.use();
       e.preventDefault();
       if (e.repeat) return;
       const armed = down && this.armed(code);
@@ -1259,6 +1264,7 @@ export class Display {
   }
 
   typeEvents(events) {
+    this.clipboard?.use();
     if (!events) return;
     this.counters.typed++;
     this.typed(events);
