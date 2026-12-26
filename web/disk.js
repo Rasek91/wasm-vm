@@ -97,9 +97,16 @@ export function imageDisks(spec) {
 // A slot is pinned while a snapshot points to it (its disk<k>, snapshot.js), or one being taken
 // will: it's never written again. A write to a chunk whose slot isn't pinned goes there; any other
 // write copies the chunk into a new slot first (copy on write). A new slot is the lowest free one
-// (one that neither the live index nor a snapshot points to), else one more at the end. The index
-// is written through as it changes; `flush` makes it all durable (the guest's FLUSH, and the page
-// going away).
+// (one that neither the live index nor a snapshot points to), else one more at the end.
+//
+// The index in the store is behind the one in memory: the pages of it that changed are written by
+// `flush` (the guest's FLUSH, the page going away, a while after the last change: DiskHost), all at
+// once instead of one by one while the guest waits. `flush` makes the data durable first, then the
+// index, so no index in the store ever points to data that isn't. A crash loses what was written
+// since the last flush, as on any disk with a write cache (the guest knows it has one:
+// VIRTIO_BLK_F_FLUSH). Whatever else reads the index in the store, or may outlive this overlay, finds
+// one that is flushed: a snapshot (`freeze`), an import (`seal`), a resume (`adopt`), the compaction,
+// and who opens it once the machine is off.
 //
 // An index of fewer chunks than the disk has now is of before the disk was enlarged (vmdisks.js): it gets
 // longer, first the entries (not written), then the header that counts them.
@@ -119,14 +126,14 @@ export function imageDisks(spec) {
 //   - the data file is cut only after that, and only after the last slot any index points to.
 //
 // A write the store has no room for (the browser's storage is full) throws, and can be made again as
-// it was: until it gets through, the index points to what the chunk held before, and an index entry
-// that couldn't be written goes with the next one, or the flush.
+// it was: until it gets through, the index points to what the chunk held before. So does a flush that
+// can't write the index: the next one writes all of it that changed.
 //
 // A chunk made zeros (`clear`) leaves its slot at once; the slot stays pinned until the next flush
 // (the index on disk could point to it until then), then it's free like any other.
 //
 // A store: { read(file, at, dst) -> bytes read, write(file, at, src), size(file), truncate(file,
-// size), flush(), close(), persistent }. MemoryStore below; opfs.js SyncFiles for OPFS (worker.js
+// size), flush(file), close(), persistent }. MemoryStore below; opfs.js SyncFiles for OPFS (worker.js
 // opens it).
 const INDEX_MAGIC = 'wvm-ovl1';
 const INDEX_VERSION = 1;
@@ -134,6 +141,8 @@ export const INDEX_HEADER = 64;
 export const ZERO = 0xffffffff; // an index entry: the chunk is all zeros, in no slot
 const MOVE_MS = 4; // compact: copies in steps of about this long, each flushed (the guest waits
 const MOVE_CHUNKS = 16; // meanwhile), and of at most this many chunks
+const INDEX_PAGE = 4096; // the index is written in pages of this many bytes,
+const INDEX_GAP = 16; // in one write with unchanged ones between them, up to so many
 
 // An index's header as it's on disk, and back: { chunkSize, nChunks, nSlots, frozen, instance (hex) }.
 // Null if it's no index of this version.
@@ -155,18 +164,23 @@ export function readIndexHeader(header) {
 export class Overlay {
   constructor(store, chunkSize, nChunks) {
     Object.assign(this, { store, chunkSize, nChunks });
-    this.slots = new Uint32Array(nChunks);
+    this.index = new Uint8Array(INDEX_HEADER + 4 * nChunks); // the index file, as `writeIndex` writes it
+    this.slots = new Uint32Array(this.index.buffer, INDEX_HEADER);
+    this.dirty = new Uint8Array(Math.ceil(this.index.length / INDEX_PAGE)); // per page: the store's is older (1)
+    this.late = false; // whether any is
+    this.unsynced = false; // the store's index was written since its last flush
+    this.header = { written: 0, durable: 0 }; // the slots the store's header counts (durable: at least; 0: not known)
+    this.onLate = null; // called when the index changes (`first`: since it was last written)
     this.nSlots = 0;
     this.frozen = 0;
     this.instance = '';
-    this.counters = { slotWrites: 0, copies: 0, flushes: 0, reused: 0, cleared: 0 };
+    this.counters = { slotWrites: 0, copies: 0, flushes: 0, reused: 0, cleared: 0, indexWrites: 0 };
     this.released = []; // slots `clear` took chunks out of since the last flush (pinned until it)
     // Per slot: pinned (1), and the chunk the live index has in it (-1: none). Free: neither.
     this.pinned = new Uint8Array(0);
     this.owner = new Int32Array(0);
     this.next = 0; // no free slot below this one
     this.holds = new Set(); // the indexes of the snapshots being taken (freeze, until done)
-    this.stale = false; // the store's index may lack entries: a write of it failed
     this.generation = 0; // counts the changes `refresh` must not miss (pins added, holds let go)
     this.compaction = { runs: 0, active: false, moved: 0, cut: 0, ms: 0, maxStepMs: 0, maxFlushMs: 0, steps: 0, busy: 0, error: null };
     this.compacting = null;
@@ -177,20 +191,22 @@ export class Overlay {
       this.nSlots = header.nSlots;
       this.frozen = Math.min(header.frozen, this.nSlots);
       this.instance = header.instance;
-      store.read('index', INDEX_HEADER, new Uint8Array(this.slots.buffer, 0, 4 * header.nChunks));
+      store.read('index', INDEX_HEADER, this.index.subarray(INDEX_HEADER, INDEX_HEADER + 4 * header.nChunks));
       // The slots are written before the index points to them: a slot past nSlots can't be in it.
       if (this.slots.some((s) => s > this.nSlots && s !== ZERO)) throw new Error('the disk overlay\'s index is damaged (#reset discards it)');
       this.grow(this.nSlots);
       this.pinned.fill(1, 0, this.frozen);
       this.slots.forEach((s, i) => inSlot(s) && (this.owner[s - 1] = i));
       if (header.nChunks < nChunks) {
-        store.write('index', INDEX_HEADER + 4 * header.nChunks, new Uint8Array(this.slots.buffer, 4 * header.nChunks));
-        store.flush();
+        store.write('index', INDEX_HEADER + 4 * header.nChunks, this.index.subarray(INDEX_HEADER + 4 * header.nChunks));
+        store.flush('index');
+        this.touchIndex();
         this.writeIndex();
       }
       this.reopened = true;
     } else {
       this.instance = hex(crypto.getRandomValues(new Uint8Array(16)));
+      this.dirty.fill(1);
       this.writeIndex();
       this.reopened = false;
     }
@@ -207,18 +223,47 @@ export class Overlay {
     Object.assign(this, { pinned, owner });
   }
 
-  // The header and index entry `i` (or all of them), to the store. The header first: one that
-  // counts more slots than the entries use is fine, the other way round it's damaged.
-  writeIndex(i = -1) {
-    if (this.stale) i = -1;
-    this.stale = true;
-    this.store.write('index', 0, indexHeader(this));
-    if (i < 0) {
-      this.store.write('index', INDEX_HEADER, new Uint8Array(this.slots.buffer));
-    } else {
-      this.store.write('index', INDEX_HEADER + 4 * i, new Uint8Array(this.slots.buffer, 4 * i, 4));
+  // The header, and chunk `i`'s entry, changed: the next flush writes their pages.
+  touchIndex(i = 0) {
+    this.dirty[0] = 1;
+    this.dirty[Math.floor((INDEX_HEADER + 4 * i) / INDEX_PAGE)] = 1;
+    const first = !this.late;
+    this.late = true;
+    this.onLate?.(first);
+  }
+
+  // The index's changed pages, to the store. The data they point to is durable (`flush`). The header,
+  // in the first one, goes first, and is durable before a page with an entry past the slots it counted:
+  // one that counts more slots than the entries use is fine, the other way round it's damaged.
+  writeIndex() {
+    const { dirty, header } = this;
+    const write = (from, end) => {
+      this.store.write('index', from * INDEX_PAGE, this.index.subarray(from * INDEX_PAGE, end * INDEX_PAGE));
+      this.counters.indexWrites++;
+    };
+    this.index.set(indexHeader(this));
+    this.unsynced = true;
+    let p = 0;
+    if (this.nSlots > header.durable && dirty.indexOf(1, 1) > 0) {
+      write(0, 1);
+      this.store.flush('index');
+      header.durable = this.nSlots;
+      p = 1;
     }
-    this.stale = false;
+    for (p = dirty.indexOf(1, p); p >= 0;) {
+      let end = p + 1;
+      let next = dirty.indexOf(1, end);
+      while (next >= 0 && next - end <= INDEX_GAP) {
+        end = next + 1;
+        next = dirty.indexOf(1, end);
+      }
+      write(p, end);
+      p = next;
+    }
+    header.written = this.nSlots;
+    header.durable = Math.min(header.durable, this.nSlots);
+    dirty.fill(0);
+    this.late = false;
   }
 
   has(i) {
@@ -311,7 +356,7 @@ export class Overlay {
     this.counters.slotWrites++;
     this.slots[i] = slot + 1;
     this.owner[slot] = i;
-    this.writeIndex(i);
+    this.touchIndex(i);
   }
 
   // Chunk `i` all zeros, in no slot: not here at all if the image's chunk is zeros too
@@ -331,14 +376,18 @@ export class Overlay {
       }
       this.counters.cleared++;
     }
-    this.writeIndex(i);
+    this.touchIndex(i);
     return inSlot(old);
   }
 
+  // What was written so far made durable: the data, then the index that points to it.
   flush() {
     this.counters.flushes++;
-    if (this.stale) this.writeIndex();
-    this.store.flush();
+    this.store.flush('data');
+    if (this.late) this.writeIndex();
+    if (this.unsynced) this.store.flush('index');
+    this.unsynced = false;
+    this.header.durable = this.header.written;
     // No index on disk points to the slots `clear` took chunks out of any more.
     for (const s of this.released.splice(0)) {
       if (this.owner[s] >= 0) continue;
@@ -362,8 +411,9 @@ export class Overlay {
   freeze() {
     const slots = this.slots.slice();
     this.pin(slots);
+    this.touchIndex();
+    this.flush();
     this.holds.add(slots);
-    this.writeIndex();
     return slots;
   }
 
@@ -383,11 +433,12 @@ export class Overlay {
 
   // The appended slots durable (in the index's header too).
   seal() {
-    this.writeIndex();
+    this.touchIndex();
     this.flush();
   }
 
-  // Resuming a snapshot: back to the index `freeze` gave it (its slots pinned). The slots the live
+  // Resuming a snapshot: back to the index `freeze` gave it (its slots pinned), durable when this
+  // returns: the page forgets then that it was to go back, and starts on this next time. The slots the live
   // index had stay pinned too, until `refresh` (which flushes first) frees them: given out now, the
   // index on disk could still point to them.
   adopt(slots) {
@@ -395,10 +446,14 @@ export class Overlay {
     const old = this.slots.slice();
     for (const s of old) if (inSlot(s)) this.owner[s - 1] = -1;
     this.slots.set(slots);
-    this.slots.forEach((s, i) => inSlot(s) && (this.owner[s - 1] = i));
+    this.slots.forEach((s, i) => {
+      if (inSlot(s)) this.owner[s - 1] = i;
+      if (s !== old[i]) this.touchIndex(i);
+    });
     this.pin(old);
     this.pin(slots);
-    this.writeIndex();
+    this.touchIndex();
+    this.flush();
   }
 
   // Pins exactly the slots that `refs` (indexes: Uint32Arrays) and the snapshots being taken point
@@ -425,6 +480,7 @@ export class Overlay {
     this.released = [];
     this.pinned = pinned;
     this.frozen = frozen;
+    this.touchIndex();
     this.writeIndex();
     this.next = 0;
     this.compaction.maxStepMs = Math.max(this.compaction.maxStepMs, performance.now() - t);
@@ -496,7 +552,7 @@ export class Overlay {
             this.owner[s] = -1;
             this.pinned[h] = 0;
             this.pinned[s] = 1;
-            this.writeIndex(i);
+            this.touchIndex(i);
             c.moved++;
           }
           return k;
@@ -538,7 +594,7 @@ export class Overlay {
               this.slots[i] = h + 1;
               this.owner[h] = i;
               this.owner[s] = -1;
-              this.writeIndex(i);
+              this.touchIndex(i);
             }
             c.moved++;
           }
@@ -561,7 +617,7 @@ export class Overlay {
 
   timedFlush() {
     const t = performance.now();
-    this.store.flush();
+    this.store.flush('data');
     this.compaction.maxFlushMs = Math.max(this.compaction.maxFlushMs, performance.now() - t);
   }
 
@@ -583,16 +639,17 @@ export class Overlay {
     return from.map((s, k) => [s, to[k]]);
   }
 
-  // The data file cut after the last slot in use.
+  // The data file cut after the last slot in use (and after the last there is: a page that crashed left
+  // the data of chunks there that no index ever pointed to).
   cut() {
     let end = this.nSlots;
     while (end > 0 && this.isFree(end - 1)) end--;
+    if (this.store.size('data') > end * this.chunkSize) this.store.truncate('data', end * this.chunkSize);
     if (end === this.nSlots) return;
     this.compaction.cut += this.nSlots - end;
-    this.store.truncate('data', end * this.chunkSize);
     this.nSlots = end;
     if (this.next > end) this.next = end;
-    this.writeIndex();
+    this.touchIndex();
     this.flush();
   }
 
@@ -1032,42 +1089,38 @@ export class Disk {
       this.cache.delete(i);
       this.cached -= c.length;
     };
-    // First every chunk writable: a new slot for one the write covers (the chunk's once it's all
-    // there: without room for it the chunk keeps what it holds), else a copy of what the chunk
-    // holds now (a frozen slot's, or the image's).
-    const fresh = new Map(); // chunk index -> its new slot
+    // First a new slot for every chunk that isn't writable, and what the chunk holds now (a frozen
+    // slot's, or the image's) unless the write covers it. Then the guest's bytes: into the copy in
+    // memory, so that a new slot is written once, and is the chunk's once all of it is there (without
+    // room for it the chunk keeps what it holds).
+    const fresh = new Map(); // chunk index -> { slot, bytes (the whole chunk; null: written already, or none yet) }
     try {
       for (let i = first; i <= last; i++) {
         if (o.writable(i)) continue;
-        if (this.covered(i, pos, total)) {
-          fresh.set(i, o.reserve());
-          continue;
-        }
-        if (o.has(i)) {
-          const bytes = new Uint8Array(this.chunkSize);
-          o.read(i, 0, bytes);
-          o.put(i, bytes);
-        } else {
-          o.put(i, got?.get(i) ?? this.peek(i));
-        }
-        uncache(i);
+        const f = { slot: o.reserve(), bytes: null };
+        fresh.set(i, f);
+        if (this.covered(i, pos, total)) continue;
+        if (o.has(i)) o.read(i, 0, (f.bytes = new Uint8Array(this.chunkSize)));
+        else f.bytes = (got?.get(i) ?? this.peek(i)).slice();
       }
       for (const s of sources) {
         this.each(pos, s.length, (i, at, done, n) => {
           const bytes = s.subarray(done, done + n);
-          const slot = fresh.get(i);
-          if (slot === undefined) o.write(i, at, bytes);
-          else o.fill(slot, at, bytes);
+          const f = fresh.get(i);
+          if (!f) o.write(i, at, bytes);
+          else if (n === this.chunkSize) o.fill(f.slot, 0, bytes);
+          else (f.bytes ??= new Uint8Array(this.chunkSize)).set(bytes, at);
         });
         pos += s.length;
       }
-      for (const [i, slot] of fresh) {
+      for (const [i, { slot, bytes }] of fresh) {
+        if (bytes) o.fill(slot, 0, bytes);
         fresh.delete(i);
         o.commit(i, slot);
         uncache(i);
       }
     } finally {
-      for (const slot of fresh.values()) o.cancel(slot);
+      for (const { slot } of fresh.values()) o.cancel(slot);
     }
   }
 
@@ -1130,6 +1183,8 @@ const T_DISCARD = 11;
 const T_WRITE_ZEROES = 13;
 const S_OK = 0;
 const S_IOERR = 1;
+const INDEX_MS = 250;
+const INDEX_MAX_MS = 5000;
 
 // Connects a Disk to the engine on vCPU 0's worker: `poll` after every vm_run takes the requests
 // the driver made and starts them; reads and writes the chunks have here complete at once, the
@@ -1141,6 +1196,10 @@ const S_IOERR = 1;
 // I/O errors, which can make ext4 read-only. Any other error completes the request with an I/O
 // error, and so does this one in check mode or once the visitor chose to go on with errors (`giveUp`).
 //
+// The overlay's index, which the guest's flush writes, is also flushed INDEX_MS after its last change
+// (INDEX_MAX_MS after the first one, for a guest that keeps writing and never flushes), so that a
+// guest at rest has nothing left to lose. Not while a snapshot or a compaction is under way: later.
+//
 // `ordered` (check mode): the requests one poll takes are carried out one after the other, in the
 // order taken, once every chunk any of them needs has arrived (fetched in parallel), and completed
 // in that order. So what each request reads doesn't depend on which fetch came first, and the
@@ -1151,8 +1210,8 @@ export class DiskHost {
   // disk goes into the next virtio-mmio slot.
   // `onFull(message)`: the storage is full, the first request held; `onError(message)`: a request
   // completed with an I/O error.
-  constructor(vm, disk, memory, ramAddress, ramBytes, { ordered = false, onFull = () => {}, onError = () => {} } = {}) {
-    Object.assign(this, { vm, disk, memory, ramAddress, ramBytes, ordered, onFull, onError });
+  constructor(vm, disk, memory, ramAddress, ramBytes, { ordered = false, onFull = () => {}, onError = () => {}, indexMs = INDEX_MS, indexMaxMs = INDEX_MAX_MS } = {}) {
+    Object.assign(this, { vm, disk, memory, ramAddress, ramBytes, ordered, onFull, onError, indexMs, indexMaxMs });
     this.held = []; // requests waiting for room, in the order taken
     this.fullError = null; // what the last try of one said
     this.taken = 0;
@@ -1167,6 +1226,47 @@ export class DiskHost {
     this.waiters = [];
     this.batches = Promise.resolve(); // ordered: the batches, one after the other
     this.index = vm.attachDisk(disk.sectors, disk.readOnly, disk.serial);
+    this.timer = null; // the index's flush to come
+    this.firstLate = 0; // when the index changed first since it was last written
+    this.lastLate = 0; // ... and last
+    this.lateFlushes = 0;
+    if (disk.overlay?.store.persistent) disk.overlay.onLate = (first) => this.indexLate(first);
+  }
+
+  // The overlay's index changed (`first`: since it was last written).
+  indexLate(first) {
+    this.lastLate = performance.now();
+    if (first) this.firstLate = this.lastLate;
+    this.timer ??= setTimeout(() => this.flushLate(), this.indexMs);
+  }
+
+  flushLate() {
+    this.timer = null;
+    const o = this.disk.overlay;
+    if (!o.late) return; // (the guest flushed)
+    const left = Math.min(this.lastLate + this.indexMs, this.firstLate + this.indexMaxMs) - performance.now();
+    if (left > 0 || o.compaction.active || o.holds.size > 0) {
+      this.timer = setTimeout(() => this.flushLate(), left > 0 ? left : this.indexMs);
+      return;
+    }
+    try {
+      o.flush();
+      this.lateFlushes++;
+    } catch (e) {
+      // (No room for it, say: the guest's own flush will tell.)
+      console.warn(`flushing the disk overlay: ${e.message}`);
+    }
+  }
+
+  // The machine is over: what it wrote made durable (or it throws), the overlay's files closed.
+  close() {
+    clearTimeout(this.timer);
+    this.disk.overlay.onLate = null;
+    try {
+      this.disk.flush();
+    } finally {
+      this.disk.overlay.store.close();
+    }
   }
 
   get busy() {
@@ -1340,6 +1440,6 @@ export class DiskHost {
 
   stats() {
     const waitMs = this.waitMs + (this.busy ? performance.now() - this.since : 0);
-    return { ...this.disk.stats(), inFlight: this.inFlight, waitMs, waits: this.waits, held: this.held.length, error: this.error };
+    return { ...this.disk.stats(), inFlight: this.inFlight, waitMs, waits: this.waits, held: this.held.length, lateFlushes: this.lateFlushes, error: this.error };
   }
 }

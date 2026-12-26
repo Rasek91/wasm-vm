@@ -246,8 +246,9 @@ export class SyncFiles {
     this.handle(name).truncate(size);
   }
 
-  flush() {
-    for (const h of this.handles.values()) h.flush();
+  // File `name` durable (all of them without one).
+  flush(name = null) {
+    for (const h of name === null ? this.handles.values() : [this.handle(name)]) h.flush();
   }
 
   close() {

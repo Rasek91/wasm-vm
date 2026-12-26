@@ -6,7 +6,10 @@
 // And DiskHost's check mode (`ordered`): completions in the order the requests were taken, each
 // at the boundary it was taken at, the same whatever the fetches' timing. The compaction: free
 // slots reused, slots moved with the snapshots' indexes, the guest writing and a snapshot taken
-// meanwhile, a crash at every write it makes, 10 snapshot/resume/delete cycles of 50 MB. The chunk
+// meanwhile, a crash at every write it makes, 10 snapshot/resume/delete cycles of 50 MB. The index
+// written at the flush instead of with every new chunk: how many writes that saves, who flushes it when
+// the guest doesn't, and a crash or a power cut at every write of guests that write, discard, flush,
+// take, resume and delete snapshots, and of the compaction meanwhile. The chunk
 // cache: within its bound, the chunk used longest ago evicted first, requests bigger than it, the
 // direct loader's hold, and the RAM and cache device.js scales to the device. The boot set: the
 // chunks the guest needs noted in order, `warm` fetching a list of them ahead (a stale entry
@@ -130,8 +133,8 @@ class SmallStore extends MemoryStore {
     return super.write(name, at, src);
   }
 
-  flush() {
-    this.log.push('flush');
+  flush(name) {
+    this.log.push(`flush ${name}`);
     super.flush();
   }
 }
@@ -302,7 +305,251 @@ function fragmented(store, chunk = 512, n = 64) {
   m.take('F');
   m.remove('B');
   for (let i = 50; i < 56; i++) m.write(i, 6);
+  o.flush();
   return m;
+}
+
+// A store that dies at its `budget`-th write, truncation or flush. `left(random)`: the store the next page
+// finds. After a crash of the page that's everything written, and a part of the write it died in.
+// After a power cut (with `random`) it's what was flushed, and of the rest any 4 KiB blocks, whatever
+// the order they were written in.
+const BLOCK = 4096;
+class DyingStore {
+  constructor(budget = Infinity) {
+    Object.assign(this, { budget, ops: 0, persistent: true, now: new MemoryStore(), durable: new MemoryStore(), pending: [], last: null });
+  }
+
+  op(change) {
+    if (this.ops === this.budget) {
+      this.last = change;
+      throw new Error('crash');
+    }
+    this.ops++;
+  }
+
+  size(name) {
+    return this.now.size(name);
+  }
+
+  read(name, at, dst) {
+    return this.now.read(name, at, dst);
+  }
+
+  write(name, at, src) {
+    const change = { name, at, bytes: src.slice() };
+    this.op(change);
+    this.pending.push(change);
+    return this.now.write(name, at, src);
+  }
+
+  truncate(name, size) {
+    const change = { name, size };
+    this.op(change);
+    this.pending.push(change);
+    this.now.truncate(name, size);
+  }
+
+  flush(name) {
+    this.op(null);
+    for (const { at, bytes, size } of this.pending.filter((c) => c.name === name)) {
+      if (bytes) this.durable.write(name, at, bytes);
+      else this.durable.truncate(name, size);
+    }
+    this.pending = this.pending.filter((c) => c.name !== name);
+  }
+
+  left(random = null) {
+    const from = random ? this.durable : this.now;
+    const out = new MemoryStore(structuredClone(from.files));
+    out.persistent = true;
+    for (const { name, at, bytes, size } of [...(random ? this.pending : []), ...(this.last ? [this.last] : [])]) {
+      if (!bytes) {
+        if (random && random() < 0.5) out.truncate(name, size);
+        continue;
+      }
+      for (let k = 0; k < bytes.length;) {
+        const end = Math.min(bytes.length, k + BLOCK - ((at + k) % BLOCK));
+        if (random ? random() < 0.5 : k < bytes.length >> 1) out.write(name, at + k, bytes.subarray(k, end));
+        k = end;
+      }
+    }
+    return out;
+  }
+}
+
+const seeded = (a) => () => {
+  a = (a + 0x6d2b79f5) | 0;
+  let t = Math.imul(a ^ (a >>> 15), 1 | a);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+};
+
+// A guest that writes, discards and flushes, on a machine whose snapshots are taken, resumed and deleted
+// and whose overlay is compacted, all as `seed` says: what each sector may hold after a crash is what it
+// held at the last completed flush, or anything written to it since. Chunks of four sectors, some of the
+// image's zeros, near each other and in three pages of the index.
+const GUEST_CHUNK = 2048;
+const GUEST_CHUNKS = 2600;
+const PLACES = [0, 1, 2, 3, 4, 5, 1005, 1006, 1007, 1008, 1009, 1010, 2590, 2591, 2592, 2593];
+const imageByte = (i) => (i % 3 === 0 ? 0 : 200 + (i % 50));
+const guestDisk = (store) => new Disk({ base: null, size: GUEST_CHUNK * GUEST_CHUNKS, chunk_size: GUEST_CHUNK, chunks: Array.from({ length: GUEST_CHUNKS }, (_, i) => (i % 3 === 0 ? null : 'c')) },
+  { verify: false, overlay: new Overlay(store, GUEST_CHUNK, GUEST_CHUNKS), load: async (i) => new Uint8Array(GUEST_CHUNK).fill(imageByte(i)).buffer });
+
+class Guest {
+  constructor(store, seed) {
+    Object.assign(this, { store, random: seeded(seed), v: 0, d: guestDisk(store), snaps: new Map(), taken: 0 });
+    this.now = new Map(PLACES.flatMap((i) => [0, 1, 2, 3].map((k) => [4 * i + k, imageByte(i)]))); // sector -> its byte
+    this.may = new Map([...this.now].map(([s, b]) => [s, new Set([b])]));
+    this.d.flush();
+  }
+
+  pick(n) {
+    return Math.floor(this.random() * n);
+  }
+
+  // Sectors to write (some past a chunk's end), only those of PLACES.
+  range() {
+    const at = 4 * PLACES[this.pick(PLACES.length)] + (this.pick(3) === 0 ? 0 : this.pick(4));
+    let n = this.pick(3) === 0 ? 4 : 1 + this.pick(9);
+    while (!this.now.has(at + n - 1)) n--;
+    return [at, n];
+  }
+
+  async change(at, n, byte, f) {
+    for (let s = at; s < at + n; s++) this.may.get(s).add(byte);
+    await f();
+    for (let s = at; s < at + n; s++) this.now.set(s, byte);
+  }
+
+  async write() {
+    const [at, n] = this.range();
+    this.v = (this.v % 190) + 1;
+    const bytes = new Uint8Array(512 * n).fill(this.v);
+    const cut = 512 * this.pick(n + 1);
+    await this.change(at, n, this.v, () => this.d.write(512 * at, [bytes.subarray(0, cut), bytes.subarray(cut)]));
+  }
+
+  async discard() {
+    const [at, n] = this.range();
+    await this.change(at, n, 0, () => this.d.zeroes(512 * at, 512 * n));
+  }
+
+  durable() {
+    for (const [s, b] of this.now) this.may.set(s, new Set([b]));
+  }
+
+  flush() {
+    this.d.flush();
+    this.durable();
+  }
+
+  file(id) {
+    return `snap-${id}`;
+  }
+
+  take() {
+    const id = ++this.taken;
+    const slots = this.d.overlay.freeze();
+    this.durable();
+    this.store.write(this.file(id), 0, new Uint8Array(slots.buffer));
+    this.store.flush(this.file(id));
+    this.snaps.set(id, new Map(this.now));
+    this.d.overlay.done(slots);
+  }
+
+  slotsOf(id, store = this.store) {
+    const slots = new Uint32Array(GUEST_CHUNKS);
+    store.read(this.file(id), 0, new Uint8Array(slots.buffer));
+    return slots;
+  }
+
+  resume() {
+    const ids = [...this.snaps.keys()];
+    if (ids.length === 0) return;
+    const id = ids[this.pick(ids.length)];
+    const was = this.snaps.get(id);
+    for (const [s, b] of was) this.may.get(s).add(b);
+    this.d.overlay.adopt(this.slotsOf(id));
+    this.now = new Map(was);
+    this.durable();
+  }
+
+  remove() {
+    const ids = [...this.snaps.keys()];
+    if (ids.length > 0) this.snaps.delete(ids[this.pick(ids.length)]);
+  }
+
+  refs(store = this.store) {
+    return async () => [...this.snaps.keys()].map((id) => ({ id, slots: this.slotsOf(id, store), save: async (slots) => {
+      if (!this.snaps.has(id)) return;
+      store.write(this.file(id), 0, new Uint8Array(slots.buffer));
+      store.flush(this.file(id));
+    } }));
+  }
+
+  // (Every step of it as short as can be, the guest going on between them.)
+  async compact() {
+    const real = performance.now;
+    let t = 0;
+    performance.now = () => (t += 1);
+    try {
+      await this.d.overlay.compact(this.refs(), async () => {
+        for (let k = this.pick(4); k > 0; k--) await this.step(false);
+      });
+    } finally {
+      performance.now = real;
+    }
+  }
+
+  async step(alone = true) {
+    const r = this.random();
+    if (r < 0.55) await this.write();
+    else if (r < 0.65) await this.discard();
+    else if (r < 0.8) this.flush();
+    else if (r < 0.86) this.take();
+    else if (r < 0.9) this.remove();
+    else if (alone && r < 0.94) this.resume();
+    else if (alone) await this.compact();
+  }
+
+  // The next page on `store`, which this one left: each sector holds something it may, the snapshots
+  // exactly what they were taken of, also once it compacted the overlay, which leaves nothing else in
+  // the data file, and wrote on.
+  async check(store, what) {
+    const d = guestDisk(store);
+    const sectors = async () => {
+      const got = new Map();
+      for (const i of PLACES) {
+        const bytes = await read(d, i * GUEST_CHUNK, GUEST_CHUNK);
+        for (let k = 0; k < 4; k++) {
+          const sector = bytes.subarray(512 * k, 512 * (k + 1));
+          assert.ok(sector.every((b) => b === sector[0]), `${what}: sector ${4 * i + k} is torn`);
+          got.set(4 * i + k, sector[0]);
+        }
+      }
+      return got;
+    };
+    const snapshots = async () => {
+      const live = d.overlay.slots.slice();
+      for (const [id, want] of this.snaps) {
+        d.overlay.slots.set(this.slotsOf(id, store));
+        assert.deepEqual(await sectors(), want, `${what}: snapshot ${id}`);
+      }
+      d.overlay.slots.set(live);
+    };
+    const found = await sectors();
+    for (const [s, b] of found) assert.ok(this.may.get(s).has(b), `${what}: sector ${s} has ${b}, not one of ${[...this.may.get(s)]}`);
+    await snapshots();
+    await d.overlay.compact(this.refs(store));
+    assert.deepEqual(await sectors(), found, `${what}: compacted`);
+    await snapshots();
+    const used = new Set([d.overlay.slots, ...[...this.snaps.keys()].map((id) => this.slotsOf(id, store))].flatMap((slots) => [...slots]).filter((s) => s !== 0 && s !== 0xffffffff));
+    assert.equal(store.size('data'), used.size * GUEST_CHUNK, `${what}: the data file`);
+    await write(d, PLACES[3] * GUEST_CHUNK, new Uint8Array(3 * GUEST_CHUNK).fill(199));
+    d.flush();
+    assert.equal((await read(guestDisk(store), PLACES[4] * GUEST_CHUNK, 1))[0], 199);
+    await snapshots();
+  }
 }
 
 const tests = {
@@ -336,11 +583,20 @@ const tests = {
   },
 
   async 'the guest FLUSH flushes the store'() {
-    const store = new MemoryStore();
+    const store = new SmallStore();
     const d = disk(store);
-    await write(d, 0, Uint8Array.of(1));
     d.flush();
-    assert.equal(store.flushes, 1);
+    store.log = [];
+    await write(d, 0, Uint8Array.of(1));
+    assert.deepEqual(store.log, ['data']);
+    // The data is durable before the index points to it.
+    d.flush();
+    assert.deepEqual(store.log, ['data', 'flush data', 'index', 'flush index']);
+    // No new chunk: nothing to say in the index.
+    store.log = [];
+    await write(d, 9, Uint8Array.of(1));
+    d.flush();
+    assert.deepEqual(store.log, ['data', 'flush data']);
   },
 
   async 'a store in memory goes on in another worker: its files structured-cloned (a reboot)'() {
@@ -359,6 +615,9 @@ const tests = {
     const d = disk(store);
     await write(d, 7 * CHUNK + 100, Uint8Array.of(42, 43));
     const instance = d.overlay.instance;
+    // (Until the flush, the store has what was there before.)
+    assert.deepEqual([...(await read(disk(store), 7 * CHUNK + 99, 4))], [8, 8, 8, 8]);
+    d.flush();
     const again = disk(store);
     assert.ok(again.overlay.reopened);
     assert.equal(again.overlay.instance, instance);
@@ -375,6 +634,121 @@ const tests = {
     o.put(1, new Uint8Array(CHUNK));
     bad.write('index', 64 + 4 * 2, new Uint8Array(Uint32Array.of(7).buffer));
     assert.throws(() => new Overlay(bad, CHUNK, N), /damaged/);
+  },
+
+  async 'the first write to a chunk is one write to the store, a flush writes the changed pages of the index'() {
+    // 3000 chunks: 3 pages of the index, the entries of chunks 1008 to 2031 in the second.
+    const store = new SmallStore();
+    const n = 3000;
+    const d = new Disk({ base: null, size: CHUNK * n, chunk_size: CHUNK, chunks: new Array(n).fill('c') }, { verify: false, overlay: new Overlay(store, CHUNK, n), load: async () => new Uint8Array(CHUNK).fill(7).buffer });
+    d.flush();
+    const wrote = [];
+    const real = store.write;
+    store.write = (name, at, src) => {
+      wrote.push([name, at, src.length]);
+      return real.call(store, name, at, src);
+    };
+    // Parts of a chunk, a whole one in pieces, whole ones in one piece, and parts of two around it.
+    const piece = (len, v) => new Uint8Array(len).fill(v);
+    await d.write(512, [piece(512, 1), piece(1024, 2)]);
+    await d.write(10 * CHUNK, [piece(512, 3), piece(CHUNK - 512, 4)]);
+    await d.write(20 * CHUNK, [piece(2 * CHUNK, 5)]);
+    await d.write(31 * CHUNK - 512, [piece(CHUNK + 1024, 6)]);
+    // (Of the last one's the whole chunk first, straight from the guest's memory.)
+    assert.deepEqual(wrote, [0, 1, 2, 3, 5, 4, 6].map((slot) => ['data', slot * CHUNK, CHUNK]));
+    assert.deepEqual([...(await read(d, 0, CHUNK))].filter((_, i) => i % 512 === 0), [7, 1, 2, 2, 7, 7, 7, 7]);
+    assert.deepEqual([...(await read(d, 10 * CHUNK + 511, 2))], [3, 4]);
+    assert.deepEqual([...(await read(d, 31 * CHUNK - 513, 2))], [7, 6]);
+    assert.deepEqual([...(await read(d, 32 * CHUNK + 511, 2))], [6, 7]);
+    // A chunk that has its slot: the guest's bytes alone.
+    wrote.length = 0;
+    await d.write(1024, [piece(512, 8)]);
+    assert.deepEqual(wrote, [['data', 1024, 512]]);
+    // All seven entries at once, and only their page.
+    wrote.length = 0;
+    d.flush();
+    assert.deepEqual(wrote, [['index', 0, 4096]]);
+    // The last page's: the header (more slots) durable first.
+    wrote.length = 0;
+    store.log = [];
+    await d.write(2999 * CHUNK, [piece(CHUNK, 9)]);
+    d.flush();
+    assert.deepEqual(wrote.slice(1), [['index', 0, 4096], ['index', 8192, 64 + 4 * n - 8192]]);
+    assert.deepEqual(store.log, ['data', 'flush data', 'index', 'flush index', 'index', 'flush index']);
+    assert.deepEqual(new Overlay(store, CHUNK, n).slots, d.overlay.slots);
+  },
+
+  async 'the index of a guest that never flushes: flushed a while after its last change, not during a snapshot or a compaction'() {
+    const store = Object.assign(new MemoryStore(), { persistent: true });
+    const engine = new FakeEngine();
+    const host = new DiskHost(engine, disk(store), engine.memory, RAM, RAM_BYTES, { indexMs: 40, indexMaxMs: 200 });
+    const o = host.disk.overlay;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const until = async (f) => {
+      for (const deadline = performance.now() + 5000; !f(); await sleep(5)) assert.ok(performance.now() < deadline, String(f));
+    };
+    const there = (i) => disk(store).overlay.has(i);
+    const guestWrites = (i) => {
+      engine.submit(1, i * CHUNK, CHUNK, 0, new Uint8Array(CHUNK).fill(i));
+      host.poll();
+    };
+    guestWrites(1);
+    assert.equal(there(1), false);
+    await until(() => there(1));
+    assert.equal(host.stats().lateFlushes, 1);
+    // Flushed by the guest meanwhile: nothing left to do.
+    guestWrites(2);
+    engine.submit(4, 0, 0, 0);
+    host.poll();
+    assert.ok(there(2));
+    await sleep(80);
+    assert.equal(host.stats().lateFlushes, 1);
+    // A guest that goes on: after the most at the latest.
+    const from = performance.now();
+    for (let k = 0; !there(3); k++) {
+      o.clear(4, k % 2 === 0);
+      o.clear(3, false);
+      await sleep(5);
+      assert.ok(performance.now() - from < 5000);
+    }
+    assert.ok(performance.now() - from > 150, 'not while it changes');
+    // While a snapshot is written, and while the overlay is compacted: later.
+    await until(() => !o.late);
+    const slots = o.freeze();
+    guestWrites(6);
+    await sleep(120);
+    assert.equal(there(6), false);
+    o.done(slots);
+    await until(() => there(6));
+    o.compaction.active = true;
+    guestWrites(7);
+    await sleep(120);
+    assert.equal(there(7), false);
+    o.compaction.active = false;
+    await until(() => there(7));
+    // No room for it: tried again with the next change. The machine's end writes what is left, and
+    // nothing comes after it.
+    const { warn } = console;
+    const real = store.write;
+    const said = [];
+    console.warn = (m) => said.push(m);
+    store.write = () => {
+      throw new DOMException('No space available for this operation', 'QuotaExceededError');
+    };
+    o.clear(1, false);
+    await until(() => said.length > 0);
+    store.write = real;
+    console.warn = warn;
+    guestWrites(0);
+    await until(() => there(0) && disk(store).overlay.zero(1));
+    guestWrites(5);
+    let closed = 0;
+    store.close = () => closed++;
+    host.close();
+    assert.ok(there(5));
+    const { flushes } = store;
+    await sleep(80);
+    assert.deepEqual([store.flushes, closed], [flushes, 1]);
   },
 
   // A disk that was enlarged (web/vmdisks.js): the same overlay with more chunks, zeros past the old end.
@@ -515,7 +889,9 @@ const tests = {
     // The frozen slots stay frozen: a write copies again.
     await write(d, 10, Uint8Array.of(7));
     assert.deepEqual([...(await read(d, 10, 3))], [7, 2, 3]);
-    // Reopened, the overlay is the adopted one plus the write since.
+    // Reopened, the overlay is the adopted one, plus the write since once it's flushed.
+    assert.deepEqual([...(await read(disk(store), 10, 3))], [1, 2, 3]);
+    d.flush();
     const again = disk(store);
     assert.deepEqual([...(await read(again, 10, 3))], [7, 2, 3]);
     assert.throws(() => d.overlay.adopt(new Uint32Array(N).fill(1000)), /fit/);
@@ -556,6 +932,7 @@ const tests = {
     assert.deepEqual([...(await read(d2, 511, 3))], [1, 0, 0]);
     assert.deepEqual([...(await read(d2, 1023, 2))], [0, 1]);
     // Reopened: the same disk; compacted: the data file holds only the chunks in use.
+    d.flush();
     const again = disk(store);
     assert.ok((await read(again, 4 * CHUNK, 2 * CHUNK - 512)).every((b) => b === 0));
     assert.deepEqual([...(await read(again, 3 * CHUNK + 9, 3))], [0, 5, 0]);
@@ -984,7 +1361,7 @@ const tests = {
     const start = counted.ops;
     await m0.o.compact(m0.refs());
     const total = counted.ops - start;
-    assert.ok(total > 40);
+    assert.ok(total > 20);
     for (let budget = 0; budget <= total; budget++) {
       const inner = new MemoryStore();
       const store = new CrashStore(inner);
@@ -1007,6 +1384,42 @@ const tests = {
       m.check();
       assert.equal(inner.size('data'), m.used() * 512, `budget ${budget}`);
     }
+  },
+
+  async 'a guest at work: the page crashing or the power cut at any write or flush loses only what came after the last flush'() {
+    let runs = 0;
+    for (let seed = 1; seed <= 4; seed++) {
+      const work = async (store) => {
+        const guest = new Guest(store, seed);
+        let crashed = false;
+        try {
+          for (let k = 0; k < 60; k++) await guest.step();
+        } catch (e) {
+          if (e.message !== 'crash') throw e;
+          crashed = true;
+        }
+        return { guest, crashed };
+      };
+      const whole = new DyingStore();
+      // (The overlay's first writes make it: a page that crashes there has no disk to lose.)
+      const start = (() => {
+        const store = new DyingStore();
+        guestDisk(store).flush();
+        return store.ops;
+      })();
+      const { guest } = await work(whole);
+      const total = whole.ops;
+      assert.ok(total > 100 && guest.d.overlay.compaction.runs > 0, `${total}`);
+      for (let budget = start; budget <= total; budget++) {
+        const store = new DyingStore(budget);
+        const { guest, crashed } = await work(store);
+        assert.equal(crashed, budget < total);
+        await guest.check(store.left(), `seed ${seed}, budget ${budget}, crash`);
+        for (let k = 0; k < 2; k++) await guest.check(store.left(seeded(1000 * seed + 2 * budget + k)), `seed ${seed}, budget ${budget}, power cut ${k}`);
+        runs += 3;
+      }
+    }
+    console.log(`     ${runs} crashes and power cuts`);
   },
 
   async '10 snapshot, write 50 MB, resume, delete cycles: the data file is the live data plus the remaining snapshot\'s'() {
@@ -1410,7 +1823,7 @@ Object.assign(tests, {
     const from = store.log.length;
     assert.equal(await host.retry(), false);
     assert.deepEqual(engine.completed.slice(1).map((c) => [c.id, c.status]), [[ids[0], 0], [ids[1], 0]]);
-    assert.deepEqual(store.log.slice(from), ['data', 'index', 'index', 'flush']);
+    assert.deepEqual(store.log.slice(from), ['data', 'flush data', 'index', 'flush index']);
     store.room = Infinity;
     assert.equal(await host.retry(), true);
     assert.deepEqual(engine.completed.slice(1).map((c) => [c.id, c.status]), ids.map((id) => [id, 0]));
@@ -1508,14 +1921,32 @@ Object.assign(tests, {
     assert.deepEqual([...d.overlay.slots.subarray(0, 2)], [2, 3]);
   },
 
+  async 'the storage is full: a flush that can\'t write the index waits for room too'() {
+    const store = new SmallStore();
+    const engine = new FakeEngine();
+    const told = [];
+    const host = new DiskHost(engine, disk(store), engine.memory, RAM, RAM_BYTES, { onFull: (m) => told.push(m), onError: assert.fail });
+    store.failIndex = 2;
+    const ids = [engine.submit(1, CHUNK, CHUNK, 0, new Uint8Array(CHUNK).fill(5)), engine.submit(4, 0, 0, 0), engine.submit(1, 0, 512, 0x2000, new Uint8Array(512).fill(6))];
+    host.poll();
+    // The write is done, the flush isn't, and what comes after it waits.
+    assert.deepEqual(engine.completed.map((c) => c.id), [ids[0]]);
+    assert.equal(told.length, 1);
+    assert.equal(await host.retry(), false);
+    assert.equal((await read(disk(new MemoryStore(structuredClone(store.files))), CHUNK, 1))[0], 2);
+    assert.equal(await host.retry(), true);
+    assert.deepEqual(engine.completed.map((c) => [c.id, c.status]), ids.map((id) => [id, 0]));
+    assert.equal((await read(disk(store), CHUNK, 1))[0], 5);
+  },
+
   async 'an index entry that couldn\'t be written is with the next flush'() {
     for (const make of [(d) => d.write(0, [new Uint8Array(CHUNK).fill(9)]), (d) => d.zeroes(0, CHUNK)]) {
       const store = new SmallStore();
       const d = disk(store);
-      store.failIndex = 1;
-      assert.throws(() => make(d), { name: 'QuotaExceededError' });
       make(d);
-      await write(d, 3 * CHUNK, new Uint8Array(CHUNK).fill(7)); // (another chunk's entry gets through)
+      store.failIndex = 1;
+      assert.throws(() => d.flush(), { name: 'QuotaExceededError' });
+      await write(d, 3 * CHUNK, new Uint8Array(CHUNK).fill(7)); // (another chunk's entry goes with it)
       d.flush();
       const again = disk(new MemoryStore(store.files));
       assert.deepEqual(await read(again, 0, CHUNK), await read(d, 0, CHUNK));

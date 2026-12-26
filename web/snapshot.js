@@ -475,7 +475,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
   const files = await SyncFiles.open(`${place.snapshots}/${meta.id}`, names);
   let pool = null;
   let copies = false;
-  let frozen = [];
+  const frozen = [];
   try {
     const tPool = performance.now();
     pool = await getPool();
@@ -506,14 +506,16 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
     pool.copyBlocking(blocks, aside);
     const tCopy = performance.now();
     pool.deflateBlocking(blocks.slice(aside.length), (b, bytes) => put(aside.length + b, bytes));
-    frozen = disks.map((d, k) => {
-      if (d.readOnly) return null;
+    for (const [k, d] of disks.entries()) {
+      if (d.readOnly) {
+        frozen.push(null);
+        continue;
+      }
       const slots = d.overlay.freeze();
+      frozen.push(slots);
       files.truncate(`disk${k}`, 0);
       if (!inMemory[k]) files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
-      d.flush();
-      return slots;
-    });
+    }
     const diskMeta = disks.map((d, k) => (d.readOnly ? { id: d.id, readOnly: true, file: d.name } : inMemory[k] ? { id: d.id, pending: true, layout: 2 } : { id: d.id, instance: d.overlay.instance }));
     files.flush();
     const t2 = performance.now();
@@ -624,23 +626,19 @@ export function copyBudget() {
 // vCPU 0's worker, the machine set up (devices attached) but not booted: loads snapshot `meta` (of
 // `place`) into it, the disks' overlays back to what they were then (an imported snapshot's chunks moved
 // into them first; an overlay in memory gets the snapshot's chunks, every time). A compressed one
-// is decompressed by `pool()`'s workers. The disks are durable then: the page forgets that it was to go back.
+// is decompressed by `pool()`'s workers. The disks are durable then (Overlay.adopt): the page forgets that it was to go back.
 // Throws (saying why) if it doesn't fit.
 export async function resumeSnapshot({ vm, memory, imageId, disks, place, meta, pool: getPool }) {
   await pack();
   checkMeta(meta);
-  const r = await goBack({ disks, place, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
-  for (const d of disks) d.flush();
-  return r;
+  return goBack({ disks, place, meta, machine: (files, timing) => loadMachine({ vm, memory, imageId, meta, files, timing, pool: getPool }) });
 }
 
 // vCPU 0's worker, before the boot: only the disks' overlays back to what they were at snapshot
 // `meta`, whatever engine it is of. They must be in OPFS: the page doesn't do this twice.
 export async function restoreDisks({ disks, place, meta }) {
   if (disks.some((d) => !d.readOnly && !d.overlay.store.persistent)) throw new Error('the disk\'s writes are in memory only (another tab has it open, or ?overlay=0): it can\'t be restored now');
-  const r = await goBack({ disks, place, meta });
-  for (const d of disks) d.flush();
-  return r;
+  return goBack({ disks, place, meta });
 }
 
 // The numbers of a snapshot's meta.json the page counts with, which come from a file if it was

@@ -165,14 +165,8 @@ onmessage = ({ data }) => {
         (e) => postMessage({ type: 'snapshot-failed', message: e.message }));
       return;
     case 'flush':
-      for (const d of disks) {
-        // (No room for it, say: the guest's own flush will tell.)
-        try {
-          d.disk.flush();
-        } catch (e) {
-          console.warn(`flushing the disk overlay: ${e.message}`);
-        }
-      }
+      flushDisks();
+      if (data.done) Atomics.store(data.done, 0, 1);
       share?.flush();
       return;
     case 'boot-chunks':
@@ -284,6 +278,18 @@ async function compactDisks() {
     compactSoon(0);
   } else if (retry) {
     compactSoon(COMPACT_RETRY_MS);
+  }
+}
+
+// What the disks wrote so far made durable.
+function flushDisks() {
+  for (const d of disks) {
+    // (No room for it, say: the guest's own flush will tell.)
+    try {
+      d.disk.flush();
+    } catch (e) {
+      console.warn(`flushing the disk overlay: ${e.message}`);
+    }
   }
 }
 
@@ -648,8 +654,11 @@ function run(vm, clock, now, port, check) {
     // Powered off or reset (not in check mode, whose run ends there): the page may start the
     // machine again, in new workers, so the disks and the shared directory let go of their files
     // first; the disks' writes kept in memory go with the message, for the new machine.
-    if (vm.cpu !== 0 || check || (stop !== 'poweroff' && stop !== 'reset')) postMessage(stopped);
-    else {
+    // (Any other end isn't one the guest chose: the disks keep what it wrote until then.)
+    if (vm.cpu !== 0 || check || (stop !== 'poweroff' && stop !== 'reset')) {
+      flushDisks();
+      postMessage(stopped);
+    } else {
       release().then(({ kept, transfer }) => postMessage({ ...stopped, kept }, transfer), (e) => {
         console.warn(`releasing the disks: ${e.message}`);
         postMessage(stopped);
@@ -683,7 +692,7 @@ async function release() {
   for (const d of disks) {
     const store = d.disk.overlay.store;
     try {
-      d.disk.flush();
+      d.close();
     } catch (e) {
       console.warn(`flushing the disk overlay: ${e.message}`);
     }
@@ -691,7 +700,6 @@ async function release() {
       kept.push({ id: d.disk.id, files: store.files });
       for (const f of store.files.values()) for (const page of f.pages.values()) transfer.push(page.buffer);
     }
-    store.close();
   }
   disks = [];
   return { kept, transfer };
