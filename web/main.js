@@ -2706,11 +2706,11 @@ async function main() {
         if (data.cpu !== 0) break;
         workers[0].started = true;
         for (let cpu = 1; cpu < nCpus; cpu++) spawn(cpu);
-        terms.ready(data.consoles ?? 0, (message) => workers[0]?.postMessage(message));
+        terms.ready(data.consoles ?? 0, sendInput);
         clipboardPort = data.clipboard ?? null;
         machineStartedAt = performance.now();
         window.vmDesktop = { up: false, ms: null, at: null, name: null };
-        guestClipboard.ready(clipboardPort, (message) => workers[0]?.postMessage(message));
+        guestClipboard.ready(clipboardPort, sendInput);
         agentPort = data.agent ?? null;
         agent.start(agentPort, (message) => workers[0]?.postMessage(message));
         // (A clock that catches up is set after that, if it is still off: 'caught-up'.)
@@ -2723,7 +2723,7 @@ async function main() {
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
             lockButton: document.getElementById('lock'), keyboardButton: document.getElementById('keyboard'),
             modifiers: takeModifiers, devices: data.display.devices, options: screen,
-            post: (message) => workers[0]?.postMessage(message),
+            post: sendInput,
             virgl: data.display.virgl && { ...data.display.virgl, ram: enginePages * 65536, ramBytes: ramPages * 65536,
               window: (enginePages + ramPages) * 65536, windowBytes: windowPages * 65536 } });
           window.vmDisplay = keyDisplay = display;
@@ -2843,7 +2843,21 @@ async function main() {
       }
     }
   };
+  // Input for the guest (terminal, keyboard, pointer), to vCPU 0's worker: posted with its
+  // number, then that number in shared memory, so a busy vCPU's slice ends for it (worker.js inputSent;
+  // not in check mode, whose slices don't depend on the host). A new worker starts from 0 again.
+  let inputSent = null;
+  const sendInput = (message) => {
+    if (!inputSent || workers.length === 0) {
+      workers[0]?.postMessage(message);
+      return;
+    }
+    const nth = (inputSent[0] + 1) | 0;
+    workers[0].postMessage({ ...message, nth });
+    Atomics.store(inputSent, 0, nth);
+  };
   const spawn = (cpu) => {
+    if (cpu === 0) inputSent = check ? null : new Int32Array(new SharedArrayBuffer(4));
     const worker = new Worker('worker.js', { type: 'module' });
     // (Not what a worker of the machine before a restart still had on its way.)
     const boot = boots;
@@ -2856,12 +2870,12 @@ async function main() {
     };
     workers.push(worker);
     // (vCPU 0's serves the shared folders: the further ones as they are by now.)
-    worker.postMessage({ ...options, cpu, shared: cpu === 0 && options.shared ? { ...options.shared, more: moreShares.forWorker() } : null });
+    worker.postMessage({ ...options, cpu, inputSent: cpu === 0 ? inputSent : null, shared: cpu === 0 && options.shared ? { ...options.shared, more: moreShares.forWorker() } : null });
     for (const reason of pauses.reasons) worker.postMessage({ type: 'pause', reason });
   };
   // Keystrokes (and the terminal's replies to queries) go to the PL011, through vCPU 0's worker.
-  term.onData((text) => workers[0]?.postMessage({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
-  term.onBinary((text) => workers[0]?.postMessage({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
+  term.onData((text) => sendInput({ type: 'input', bytes: encoder.encode(applyModifiers(text)) }));
+  term.onBinary((text) => sendInput({ type: 'input', bytes: Uint8Array.from(text, (c) => c.charCodeAt(0)) }));
   const starting = () => (snapshot ? `resuming snapshot ${snapshot.id}` : restored ? `restoring the disk of snapshot ${restored.id}, then booting` : kernel ? `loading ${kernel}` : image?.boot === 'disk' ? 'reading the disk' : `running ${bare}`);
   status(starting());
   logEvent('boot', 'info', `${build}: ${starting()}${network ? `, network ${network.mode}` : ''}`);
@@ -3048,7 +3062,7 @@ async function main() {
       }
     }
     if (atPrompt(output) && workers.length > 0) {
-      workers[0].postMessage({ type: 'input', bytes: encoder.encode(`\x15${command}\r`) });
+      sendInput({ type: 'input', bytes: encoder.encode(`\x15${command}\r`) });
       return 'the console (ttyAMA0)';
     }
     return null;
