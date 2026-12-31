@@ -336,31 +336,76 @@ async function retryDisks(giveUp) {
   postMessage(held ? { type: 'disk-full', message: held.fullError } : { type: 'disk-room' });
 }
 
-// Boots a full disk with the direct loader: runs it until the chunks it reads have all arrived,
-// then boots the entry it found with its command line (or `append` instead), plus `extra`.
-async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }) {
+// Runs the direct loader on disk `k` until the chunks it reads have all arrived. Returns its { status, text }
+// (vm.js loadDisk), with how long it took.
+async function loadFrom(vm, memory, k, entry) {
   const t0 = performance.now();
   vm.onDiskRead((d, offset, len, dst) => disks[d].disk.readNow(offset, len, dst ? new Uint8Array(memory.buffer, dst, len) : null));
   let rounds = 0;
   let result;
   // Each round reads it all again: the caches keep every chunk until it's done (disk.js `hold`).
-  for (const d of disks) d.disk.hold(true);
+  disks[k].disk.hold(true);
   try {
-    while ((result = vm.loadDisk(entry ?? '')).status === 'disk_pending') {
+    while ((result = vm.loadDisk(entry ?? '', k)).status === 'disk_pending') {
       rounds++;
-      await disks[0].disk.settle();
+      await disks[k].disk.settle();
     }
   } finally {
-    for (const d of disks) d.disk.hold(false);
+    disks[k].disk.hold(false);
   }
-  if (result.status !== 'ok') throw new Error(`the direct loader: ${result.text || result.status}`);
+  return { ...result, rounds, ms: performance.now() - t0 };
+}
+
+// The kernel's command line: the boot entry's (`found`) and `extra`. The terminal is ttyAMA0: an entry that names
+// other consoles only (installers for PCs with a screen: tty0) gets it too, else nothing would show there.
+function bootLine(found, extra) {
+  const isTty = (w) => /^console=tty\d/.test(w);
+  const words = found.split(/\s+/).filter((w) => w);
+  // (Named again, tty0 would be the last one, so /dev/console.)
+  const more = (extra ?? '').split(/\s+/).filter((w) => w && !(isTty(w) && words.some(isTty)));
+  const all = [...words, ...more];
+  if (all.some((w) => w.startsWith('console=')) && !all.some((w) => w.startsWith('console=ttyAMA'))) all.push('console=ttyAMA0');
+  return all.join(' ');
+}
+
+// Boots what the direct loader loaded from disk `k` (`result`: loadFrom's) with its command line (or `append`
+// instead), plus `extra`. `cd`: disk `k` is a CD or DVD image.
+function bootLoaded(vm, k, result, { append, extra, seed, fetchCa, cd = false }) {
+  const { disk } = disks[k];
   const newline = result.text.indexOf('\n');
-  const found = result.text.slice(0, newline);
-  const cmdline = [append ?? found, extra].filter((s) => s).join(' ');
+  const cmdline = append === null ? bootLine(result.text.slice(0, newline), extra) : [append, extra].filter((s) => s).join(' ');
   vm.boot(cmdline, seed, fetchCa);
-  const s = disks[0].disk.stats();
-  postMessage({ type: 'loaded', what: result.text.slice(newline + 1), cmdline, rounds, ms: performance.now() - t0,
+  const s = disk.stats();
+  postMessage({ type: 'loaded', what: result.text.slice(newline + 1), cmdline, rounds: result.rounds, ms: result.ms, cd: cd ? disk.name : null,
     fetches: s.fetches, fetchedBytes: s.fetchedBytes });
+}
+
+// Boots from the first of the CD and DVD images `cd` (main.js: their disks' numbers) that starts something.
+// Returns null, or why none does: the machine starts as without them then.
+async function bootCd(vm, memory, { disks: numbers, append, extra }, { entry, seed, fetchCa }) {
+  const why = [];
+  for (const k of numbers) {
+    const result = await loadFrom(vm, memory, k, entry);
+    if (result.status === 'ok') {
+      bootLoaded(vm, k, result, { append, extra, seed, fetchCa, cd: true });
+      return null;
+    }
+    why.push(`${disks[k].disk.name}: ${result.text || result.status}`);
+  }
+  return why.join('; ');
+}
+
+// Boots a full disk, the machine's first, with the direct loader. `cdWhy`: why its CDs didn't start (bootCd).
+async function bootDisk(vm, memory, { append, extra, entry, seed, fetchCa }, cdWhy) {
+  if (disks.length === 0 || disks[0].disk.readOnly) throw new Error(cdWhy ? `the CD/DVD image doesn't start: ${cdWhy}` : 'the machine has nothing to start from: it needs a disk or a CD/DVD image');
+  const result = await loadFrom(vm, memory, 0, entry);
+  if (result.status !== 'ok') {
+    const why = result.text || result.status;
+    if (cdWhy) throw new Error(`neither the CD/DVD image nor the disk starts. ${cdWhy}. The disk: ${why}`);
+    const hint = disks[0].disk.id.startsWith('blank-') ? '. To install a system on it, insert the CD/DVD image of an installer (the start page, Disks)' : '';
+    throw new Error(`the direct loader: ${why}${hint}`);
+  }
+  bootLoaded(vm, 0, result, { append, extra, seed, fetchCa });
 }
 
 // Fetches the chunks of the image's boot set (`boot-chunks.json` next to vm.json, recorded by the
@@ -440,7 +485,7 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, place, network, shared, screen, overlay = true, imageId, resume, restore = null,
-  replay = null, fetchCa = null, container = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
+  replay = null, fetchCa = null, container = null, cd = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
   thisCpu = cpu;
   quickCatchUp = quick;
   if (clockJump) {
@@ -493,6 +538,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       if (!d.resized) continue;
       await growGpt(disks[k].disk).catch((e) => postMessage({ type: 'warning', message: `the partition table of disk ${k + 1} doesn't know its new size yet: ${e.message}` }));
     }
+    let cdWhy = null;
     if (resume) {
       const r = await (await snapshots()).resumeSnapshot({ vm, memory, imageId, disks: disks.map((d) => d.disk), place, meta: resume, pool: getPool });
       // Two machines resumed from one snapshot draw different random numbers (not in check mode,
@@ -501,6 +547,12 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       if (clockShared) clockShared.f[2] = hostNow();
       const changed = share?.resumed(resume.devices?.shares, { imported: !!resume.imported }) ?? [];
       postMessage({ type: 'resumed', ...r, changedShares: changed });
+    } else if (cd) {
+      cdWhy = await bootCd(vm, memory, cd, { entry, seed: rngSeed, fetchCa });
+      if (cdWhy) postMessage({ type: 'cd-skipped', why: cdWhy });
+    }
+    if (resume || (cd && !cdWhy)) {
+      // (It has started.)
     } else if (kernel) {
       // Both downloaded first, the page showing how far (main.js 'download'), then unpacked.
       const fetchFile = (url, size) => fetchRetry(url, { patience: BOOT_PATIENCE_MS,
@@ -523,7 +575,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       // The kernel and initrd are in: the chunks the boot will read, ahead of it.
       if (prefetch && image?.base && disks.length > 0 && !disks[0].disk.load) warmBoot(disks[0].disk, image.base, image.bootSet);
     } else if (image?.boot === 'disk') {
-      await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed, fetchCa });
+      await bootDisk(vm, memory, { append, extra, entry, seed: rngSeed, fetchCa }, cdWhy);
     } else {
       vm.load(await fetchBytes(bare));
     }

@@ -29,7 +29,8 @@
 // (moved ones would lose their chunks to it). It doesn't see the other VMs, so it can't harm them.
 //
 // The record: {
-//   format           1, or 2 for a VM without an image (a page that knows no such VM expects one).
+//   format           1, 2 for a VM without an image (a page that knows no such VM expects one), 3 for one
+//                    that has no disk file either (it would take the site's image for its own).
 //                    This page leaves the VM of a higher one than it knows alone, says so, and
 //                    keeps the fields it doesn't know when it rewrites a record. (A change that an
 //                    older page would do harm with needs a new format, a new field that it may
@@ -39,7 +40,8 @@
 //   owner            a default VM's other origins (trust.js ownerOf), if it has any
 //   image            { url (as ?image= has it, '' the site's own), id (the SHA-256 of its vm.json,
 //                    snapshots' imageId; the last one seen), oci: the fragment's parameters that
-//                    name an #oci= image, { oci, cmd, ... } }; null: a VM of a disk file
+//                    name an #oci= image, { oci, cmd, ... } }; null: a VM of a disk file, or of blank
+//                    disks, whose system is installed from a CD image
 //   disks            in the order of the guest's /dev/vda, vdb, ...: { store (its overlay's
 //                    directory under wasm-vm/), base: what's under the overlay, size (bytes),
 //                    chunkSize }. First the image's: base { image: k (the image's disk k), id (its
@@ -83,7 +85,7 @@ import { DISKS, SNAPSHOTS, hex, listSnapshots, removeSnapshot, sha256 } from './
 
 export const ROOT = 'wasm-vm';
 export const VMS = `${ROOT}/vms`;
-const FORMAT = 2; // the highest this page knows
+const FORMAT = 3; // the highest this page knows
 const RECORDS_LOCK = 'wasm-vm vms';
 const LOCK_MS = 5000;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -265,7 +267,7 @@ export async function openDefault({ image, disks, name, owner = '' }) {
 export const newMac = () => `52:54:00${Array.from(crypto.getRandomValues(new Uint8Array(3)), (b) => `:${b.toString(16).padStart(2, '0')}`).join('')}`;
 
 // A new VM of an image, with nothing written yet (`image`, `disks`: as openDefault's), or of a disk file
-// (`image`: null, `disks`: fileDisk's). `size`: its first disk's, in bytes, if it's to be bigger than
+// (`image`: null, `disks`: fileDisk's), or of neither (`disks`: none). `size`: its first disk's, in bytes, if it's to be bigger than
 // that one's; `blank`: the sizes of blank ones after them; `cds`: the CD images after those (cdDisk's).
 export async function createVm({ image, disks, name, settings = null, size = null, blank = [], cds = [] }) {
   const id = crypto.randomUUID();
@@ -276,7 +278,7 @@ export async function createVm({ image, disks, name, settings = null, size = nul
   }
   if (mine.length + blank.length + cds.length > MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
   mine.push(...blank.map((n) => blankDisk(id, n)), ...cds.map((base) => cdDisk(id, base)));
-  return locked(() => write({ format: image ? 1 : FORMAT, id, name, image, disks: mine, mac: newMac(), settings, created: Date.now(), lastRun: null }));
+  return locked(() => write({ format: image ? 1 : disks.length > 0 ? 2 : 3, id, name, image, disks: mine, mac: newMac(), settings, created: Date.now(), lastRun: null }));
 }
 
 // The most disks a machine has (the engine's max_disks), and the biggest one this page makes.

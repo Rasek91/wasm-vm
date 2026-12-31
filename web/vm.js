@@ -192,15 +192,15 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       hooks.diskRead = read;
     },
 
-    // The direct loader (boot/loader.zig) on disk 0: finds the boot entry `selector` picks ('':
+    // The direct loader (boot/loader.zig) on disk `disk`: finds the boot entry `selector` picks ('':
     // the default, an index or a title), loads its kernel and initrds. Returns { status, text }:
     // 'ok' with text = the entry's command line, a newline and what was found where;
     // 'disk_pending' when chunks are on their way (call again once they are); else an error,
     // with text saying why.
-    loadDisk(selector = '') {
+    loadDisk(selector = '', disk = 0) {
       const bytes = new TextEncoder().encode(selector);
       new Uint8Array(memory.buffer, vm.vm_boot_buffer() >>> 0, bytes.length).set(bytes);
-      const status = vm.vm_load_disk(bytes.length);
+      const status = vm.vm_load_disk(disk, bytes.length);
       const len = vm.vm_loader_text_len();
       const text = new TextDecoder().decode(new Uint8Array(memory.buffer, vm.vm_loader_text() >>> 0, len).slice());
       return { status: STATUS[status] ?? `status ${status}`, text };

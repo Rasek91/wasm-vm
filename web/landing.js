@@ -23,6 +23,9 @@
 //   next ones are made beside it (vms.js createVm) once they start, or with "Create without starting";
 //   so is one with a disk bigger than the image's or a blank one more, first or not. Check mode
 //   writes nothing to a disk: it runs on the image's default VM.
+// - A CD or DVD image of this computer (an installer's or a live system's .iso), chosen or dropped on the page:
+//   a new VM without an image, with that in it and a blank disk (NO_IMAGE). The settings have what it starts from
+//   (?from=disk once the system is installed).
 // - A disk file of this computer (diskfile.js), chosen or dropped on the page: a new VM of it, which reads
 //   the file or a copy of it in the browser's storage. It has no image and no link but ?vm=.
 // - A machine's file (export.js), chosen or dropped likewise: the machine in it, once more.
@@ -32,14 +35,14 @@
 //   console, which boots what it has. Where the page isn't cross-origin isolated (GitHub Pages)
 //   it starts the service worker (sw.js) at once, so the console needn't load twice.
 // window.vmLanding for the tests: { read(), url(), show(settings), start(), openFile(file, handle), ready }.
-import { IMAGES, MAX_CPUS, defaultCpus, desktopChoice, fileKey, forgetSettings, imageKey, imageOfVm, isFile, keepSecrets, load, phone, problem, ramItems, ramNote,
+import { IMAGES, MAX_CPUS, defaultCpus, desktopChoice, fileKey, forgetSettings, imageKey, imageOfVm, isFile, keepSecrets, load, ownRam, phone, problem, ramItems, ramNote,
   remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, shortImage, virglLikely, PORTS_NETS } from './settings.js';
 import { EVERY } from './autosnap.js';
 import { portsTable } from './forward.js';
 import { askLocalNetwork, knownState, lnaHint, watchLocalNetwork } from './lna.js';
 import { wispToken } from './net.js';
 import { defaultRam, engineFor } from './device.js';
-import { DiskFile, FILE_CHUNK, FILE_RAM, askFile, canKeep, copyIn, fileDisk, fileLock, keepHandle, newFileId } from './diskfile.js';
+import { DiskFile, FILE_CHUNK, askFile, canKeep, copyIn, fileDisk, fileLock, keepHandle, newFileId } from './diskfile.js';
 import { importVm, readVmFile } from './export.js';
 import { pulledDisk } from './oci.js';
 import { SNAPSHOT, VM, exportKind } from './pack.js';
@@ -85,8 +88,12 @@ const PRESETS = [
   { id: 'check', icon: 'check', title: 'Check mode', text: 'Deterministic: a reference interpreter in lockstep on one vCPU. Slow; the run replays. Makes no VM of its own.',
     s: { image: '', check: '1', smp: '1' }, once: true },
   { id: 'other', icon: 'globe', title: 'Another image', text: 'By its URL: a directory with a vm.json, from wasm-vm image.', s: {}, other: true },
+  { id: 'iso', icon: 'folder', title: 'Install from an ISO', text: 'The installer or live system of an arm64 Linux: its .iso on this computer, and a blank disk. Choose it, or drop it on this page.', s: {}, file: true },
   { id: 'file', icon: 'folder', title: 'A disk file', text: 'A disk image of an arm64 Linux on this computer (raw, qcow2, VMDK, VDI, VHD, VHDX), or a machine exported here (.wasmvm): choose it, or drop it on this page.', s: {}, file: true },
 ];
+// The `image` of a new VM that has none, only blank disks and CD images, and the size of its first disk.
+const NO_IMAGE = fileKey('none');
+const NEW_DISK_BYTES = 16 * 2 ** 30;
 // The settings with nothing chosen: the console's defaults.
 const defaults = (vm = null) => ({ ...settingsOf(new URL(CONSOLE.href), vm), net: 'none' });
 
@@ -137,12 +144,13 @@ function imageBase(image) {
   }
   return bases.get(image);
 }
-// The same of a disk file, the new one or a VM's.
+// The same of a disk file, the new one or a VM's, and of a VM of blank disks (it has no disk of an image).
 async function fileBase(image) {
-  const of = newFile && fileKey(newFile.id) === image ? newFile : vms.find((vm) => imageOfVm(vm) === image)?.disks[0].base;
-  if (!of) return null;
-  return { json: null, spec: {}, base: null, hex: hex(await sha256(`image ${of.id}`)), disks: [{ id: of.id, size: of.size, chunk_size: FILE_CHUNK }], owner: '', id: null,
-    ram: FILE_RAM, display: null, prebuilt: null };
+  const vm = vms.find((vm) => imageOfVm(vm) === image);
+  const of = newFile && fileKey(newFile.id) === image ? newFile : vm && fileOfVm(vm) ? vm.disks[0].base : null;
+  if (!of && !vm && image !== NO_IMAGE) return null;
+  return { json: null, spec: {}, base: null, hex: hex(await sha256(`image ${of?.id ?? vm?.disks[0]?.base.id}`)), disks: of ? [{ id: of.id, size: of.size, chunk_size: FILE_CHUNK }] : [], owner: '', id: null,
+    ram: ownRam(image), display: null, prebuilt: null };
 }
 // The same with what the form's VM has of it in this browser: its snapshots, and whether it has disk
 // writes.
@@ -199,7 +207,7 @@ async function imageChoices(image, s) {
   fill($('display'), items);
   $('display').value = display;
   const def = info ? defaultRam(info.ram) : null;
-  fill($('ram'), [['', `The image's default${def ? ` (${def} MiB)` : ''}`], ...ramItems(s.ram)]);
+  fill($('ram'), [['', `${isFile(s.image) ? 'Default' : 'The image\'s default'}${def ? ` (${def} MiB)` : ''}`], ...ramItems(s.ram)]);
   $('ram').value = s.ram;
   const disk = info?.disks[0];
   fill($('disk'), [['', `The image's${disk ? ` (${gib(disk.size)})` : ''}`],
@@ -273,7 +281,7 @@ function read() {
     net: $('net').value || 'none', wisp: $('wisp').value.trim(), token: $('token').value.trim(), proxy: $('proxy').value.trim(),
     hostname: $('hostname').value.trim(), exitnode: $('exitnode').value.trim(), authkey: $('authkey').value.trim(), publish: $('publish').value,
     share: $('share').value, shareDir: $('share-dir').value.trim(), shareRo: $('share').value === 'none' ? '' : $('share-ro').value,
-    background: $('background').checked ? 'run' : '', prefetch: $('prefetch').checked ? '' : '0', catchup: $('catchup').checked ? '' : '0',
+    background: $('background').checked ? 'run' : '', prefetch: $('prefetch').checked ? '' : '0', catchup: $('catchup').checked ? '' : '0', from: $('from').value,
     check: $('check').checked ? '1' : '', fresh: boot === 'fresh' ? '1' : '', resume: boot === 'resume' ? selectedSnapshot : '', reset: $('reset').checked,
   };
   if (s.check) s.smp = '1';
@@ -321,7 +329,7 @@ async function show(s, { create = false, name = null, disk = '', blank = [], cds
   if (vm) for (const c of byId('presets').children) c.classList.remove('on');
   const known = !other && IMAGES.some((i) => i.value === s.image);
   const file = isFile(s.image);
-  if (!file || vm) newFile = null;
+  if (!newFile || s.image !== fileKey(newFile.id) || vm) newFile = null;
   $('image').querySelector('option[value="file"]')?.remove();
   if (file) $('image').append(new Option(fileWords(), 'file'));
   $('image').value = file ? 'file' : known ? s.image : 'other';
@@ -344,6 +352,7 @@ async function show(s, { create = false, name = null, disk = '', blank = [], cds
   $('background').checked = s.background === 'run';
   $('prefetch').checked = s.prefetch !== '0';
   $('catchup').checked = s.catchup !== '0';
+  $('from').value = s.from === 'disk' ? 'disk' : '';
   $('check').checked = s.check === '1';
   $('reset').checked = !!s.reset;
   setRadio('boot', s.resume ? 'resume' : s.fresh === '1' ? 'fresh' : '');
@@ -353,8 +362,11 @@ async function show(s, { create = false, name = null, disk = '', blank = [], cds
   update();
 }
 
-// The form's disk file in words.
-const fileWords = () => (openVm ? fileText(fileOfVm(openVm)) : `${shown(newFile.file.name)} (a disk file)`);
+// The form's disk file in words, or that there is no image.
+const fileWords = () => {
+  const file = openVm && fileOfVm(openVm);
+  return file ? fileText(file) : newFile ? `${shown(newFile.file.name)} (a disk file)` : 'None: its own disks';
+};
 
 // Empty network fields from what this browser remembers (settings.js).
 function withRemembered(s) {
@@ -397,7 +409,7 @@ function prebuiltNote(s, url, info) {
   const why = s.resume ? 'it resumes a snapshot' : s.fresh ? 'Boot fresh' : s.check ? 'check mode' :
     (openVm ? otherDisks(openVm, info.disks) : $('disk').value || disks.blank().length || disks.cds().length) ? 'a bigger disk or one more' :
     [...hash.keys()].length ? 'a device or a network (the URL\'s #...)' :
-    ![...u.searchParams.keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram'].includes(k)) ? 'an option (JIT, catch-up)' :
+    ![...u.searchParams.keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram', 'from'].includes(k)) ? 'an option (JIT, catch-up)' :
     (s.mem || '32') !== String(j.mem) ? `engine${s.mem || '32'} (the snapshot is engine${j.mem}'s)` :
     (s.smp ? s.smp !== String(j.smp) : defaultCpus() < j.smp) ? `${s.smp || defaultCpus()} vCPUs (the snapshot has ${j.smp})` :
     (s.ram ? s.ram !== String(j.ram) : defaultRam(info.ram) < j.ram) ? `${s.ram || defaultRam(info.ram)} MiB (the snapshot has ${j.ram})` :
@@ -448,7 +460,7 @@ async function update() {
   const bad = problem(s) || (s.image === '' && $('image').value === 'other' ? 'the image needs a URL' : '') ||
     ($('boot').value === 'resume' && !s.resume ? 'pick the snapshot to resume' : '') ||
     (openVm && stale.has(openVm.id) ? 'the site has another image now, which this machine\'s disk writes don\'t fit. Make a new VM' : '');
-  const url = bad || newFile ? '' : settingsUrl(s, CONSOLE);
+  const url = bad || (!openVm && isFile(s.image)) ? '' : settingsUrl(s, CONSOLE);
   byId('url').value = url;
   byId('problem').hidden = !bad;
   byId('problem').textContent = bad ? `Fix this first: ${bad}` : '';
@@ -463,6 +475,8 @@ async function update() {
   shares.show({ vm: openVm, state: openVm ? list.state(openVm.id) ?? 'off' : 'off', off: s.check ? 'Check mode doesn\'t have them' : '',
     first: s.share === 'none' ? null : s.share !== 'opfs' ? { kind: s.share } : !s.shareDir && elsewhere(s.image) ? { kind: 'own' } : { kind: 'opfs', dir: s.shareDir || 'share' } });
   const more = s.check || s.share === 'none' ? [] : sharesOf(openVm);
+  const inside = openVm ? openVm.disks.filter((d) => d.readOnly).map((d) => d.base) : disks.cds();
+  byId('f-from-box').hidden = inside.length === 0;
   const ramDefault = info ? defaultRam(info.ram) : null;
   const snap = s.resume ? currentSnapshots().find((m) => m.id === s.resume) : null;
   const rows = [
@@ -470,15 +484,15 @@ async function update() {
     ['Image', isFile(s.image) ? fileWords() : openVm?.image.oci ? `OCI image ${shown(openVm.image.oci.oci)}` : imageName(s.image) || '(its URL)'],
     ['Engine', snap ? `engine${snap.mem} (the snapshot's)` : `engine${s.mem || '32'}${s.mem === '64' ? ' (Memory64)' : ''}${s.jit === '0' ? ', no JIT' : ''}`],
     ['CPUs', snap ? `${snap.smp} (the snapshot's)` : s.smp ? s.smp : `${defaultCpus()} (this device's default)`],
-    ['RAM', snap ? `${snap.ram} MiB (the snapshot's)` : s.ram ? `${s.ram} MiB` : `${ramDefault ?? '?'} MiB (the image's)`],
-    ...(openVm ? [['Disk', openVm.disks.filter((d) => !d.readOnly).map((d) => gib(d.size)).join(', ')], ['CD/DVD', openVm.disks.filter((d) => d.readOnly).map((d) => shown(d.base.file.name)).join(', ')]] :
-      info ? [['Disk', [...info.disks.map((d, k) => (k === 0 && Number($('disk').value)) || d.size), ...disks.blank()].map(gib).join(', ')], ['CD/DVD', disks.cds().map((d) => shown(d.file.name)).join(', ')]] : [])
+    ['RAM', snap ? `${snap.ram} MiB (the snapshot's)` : s.ram ? `${s.ram} MiB` : `${ramDefault ?? '?'} MiB (${isFile(s.image) ? 'the default' : 'the image\'s'})`],
+    ...(openVm ? [['Disk', openVm.disks.filter((d) => !d.readOnly).map((d) => gib(d.size)).join(', ')], ['CD/DVD', inside.map((d) => shown(d.file.name)).join(', ')]] :
+      info ? [['Disk', [...info.disks.map((d, k) => (k === 0 && Number($('disk').value)) || d.size), ...disks.blank()].map(gib).join(', ')], ['CD/DVD', inside.map((d) => shown(d.file.name)).join(', ')]] : [])
       .filter(([, sizes]) => sizes),
     ['Display', displayWords(s)],
     ['Network', netWords(s)],
     ['Shared folder', (s.share === 'none' ? 'none' : s.share === 'own' || (s.share === 'opfs' && !s.shareDir && elsewhere(s.image)) ? 'the image\'s own, in the browser\'s storage' : s.share === 'pick' ? 'a folder on this device' : `the browser's storage (${s.shareDir || 'share'})`) +
       (s.shareRo ? ', read-only' : '') + (more.length ? `, and ${more.length} more` : '')],
-    ['Start', s.resume ? `resume ${s.resume}` : s.fresh ? 'boot fresh' : 'start'],
+    ['Start', s.resume ? `resume ${s.resume}` : s.fresh ? 'boot fresh' : inside.length > 0 ? (s.from === 'disk' ? 'from the disk' : 'from the CD/DVD image') : 'start'],
   ];
   const opts = [s.background ? 'runs while hidden' : null, s.prefetch === '0' ? 'no prefetch' : null, s.catchup === '0' ? 'no clock catch-up' : null,
     s.check ? 'check mode' : null, s.reset ? 'reset disk first' : null].filter((x) => x);
@@ -493,7 +507,7 @@ async function update() {
     notes.push(['', `Start makes a new machine with a disk of its own. The link opens ${own ? 'one with the image\'s disks as they are' : 'the first one of this image'}`]);
   }
   if (bigger) notes.push(['', 'The disk is bigger, not yet the filesystem on it: cloud images grow it at boot, in others resize2fs /dev/vda does it']);
-  if (newFile) notes.push(['', 'A link can\'t have a file of your computer in it: this machine gets a link of its own once it\'s made, for this browser only']);
+  if (!openVm && isFile(s.image)) notes.push(['', 'A link can\'t have a file of your computer in it: this machine gets a link of its own once it\'s made, for this browser only']);
   if (typing) notes.push(['', 'Press Enter or leave the field to read the image']);
   else if (!info && s.image !== '') notes.push(['warn', 'This image\'s vm.json can\'t be read from here: the console says why when it starts']);
   if (url && info) {
@@ -552,6 +566,9 @@ function netHint(s) {
 // without).
 async function makeVm(s) {
   if (newFile) return makeFileVm(newFile);
+  if (s.image === NO_IMAGE) {
+    return createVm({ image: null, disks: [], blank: disks.blank(), cds: disks.cds(), name: nameText($('vm-name').value) || freeName('Linux', await listVms()) });
+  }
   const base = await imageBase(s.image);
   if (!base) return null;
   const of = { image: { url: s.image, id: base.hex }, disks: base.disks, owner: base.owner };
@@ -592,7 +609,7 @@ async function makeFileVm({ id, file, handle, size }) {
     }) });
   return vm;
 }
-const fileTitle = (file) => file.name.replace(/\.(img|raw|image|bin|dd|qcow2?|vmdk|vdi|vhdx?|vpc)$/i, '') || file.name;
+const fileTitle = (file) => file.name.replace(/\.(iso|img|raw|image|bin|dd|qcow2?|vmdk|vdi|vhdx?|vpc)$/i, '') || file.name;
 
 // Whether a page from before there were VMs left disk writes or snapshots of the image.
 async function leftOf(base) {
@@ -645,9 +662,9 @@ async function takeOff(id, about) {
     if (suspendedAs(vm, list)) throw new Error('The machine is suspended: resume it first');
     const disks = await imageDisksNow(vm);
     // (Without an image: as main.js names it, by the disk under its own.)
-    const imageId = vm.image?.id ?? hex(await sha256(`image ${vm.disks[0].base.id}`));
+    const imageId = vm.image?.id ?? hex(await sha256(`image ${vm.disks[0]?.base.id}`));
     const m = await saveDisks({ disks: vmDisks(vm, disks), place: placeOf(vm, disks), meta: { id: newId(), created: Date.now(), imageId,
-      image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name, parents: known(vm.at, list), source: sourceOf(vm, list), ...about, devices: { disks: vm.disks.length } } });
+      image: vm.image?.oci?.oci ?? vm.image?.url ?? fileOfVm(vm)?.name ?? vm.name, parents: known(vm.at, list), source: sourceOf(vm, list), ...about, devices: { disks: vm.disks.length } } });
     await cameFrom(id, m);
     return m;
   };
@@ -691,7 +708,7 @@ async function create() {
 }
 
 async function startNow(s, keep, restore) {
-  if (!openVm && !(await madeVm(s)) && newFile) return; // (Stopped.)
+  if (!openVm && !(await madeVm(s)) && isFile(s.image)) return; // (Stopped.)
   if (keep) await remember(s);
   keepSecrets(s, settingsUrl(s, CONSOLE));
   const url = netUrl(s);
@@ -712,8 +729,9 @@ function sameNet() {
   return { net, wisp, token, proxy, authkey, exitnode, hostname };
 }
 
-// The disk file `file` (a File) into the form, as a new VM, or, if it's a CD or DVD image, into the form's
-// machine (disklist.js). `handle`: its FileSystemFileHandle, if the browser gave one. `cd`: only a CD will do.
+// The disk file `file` (a File) into the form, as a new VM, or, if it's a CD or DVD image, a new VM that starts
+// from it. `handle`: its FileSystemFileHandle, if the browser gave one. `cd`: only a CD will do, for the form's
+// machine (disklist.js).
 async function openFile(file, handle = null, cd = false) {
   if (starting) return;
   const kind = cd ? null : await exportKind(file).catch(() => null);
@@ -737,7 +755,12 @@ async function openFile(file, handle = null, cd = false) {
     reader.close();
   }
   if (isCd) {
-    await disks.insert(file, handle, size);
+    await disks.insert(file, handle, size, cd ? null : async () => {
+      await show({ ...defaults(), ...sameNet(), image: NO_IMAGE }, { create: true, name: freeName(nameText(fileTitle(file)), vms), blank: [NEW_DISK_BYTES] });
+      showNew(true);
+      for (const c of byId('presets').children) c.classList.toggle('on', c.dataset.preset === 'iso');
+      showForm();
+    });
     return;
   }
   if (cd) {
@@ -773,7 +796,7 @@ async function openVmFile(file) {
   const bytes = vm.disks.reduce((n, d) => n + d.size, 0);
   const lines = [
     oci ? `Runs the OCI image ${shown(oci)}${other ? `, started by an image from ${shown(other)}, not this site` : ''}.` : other ? `Runs an image from ${shown(other)}, not this site: ${shown(url)}.` :
-      vm.image ? `Runs ${IMAGES.some((i) => i.value === url) ? `this site's image "${imageName(url)}"` : `the image ${shown(url)}`}.` : `Its disk is a copy of ${shown(vm.disks[0].base.file.name)}, which is in the file.`,
+      vm.image ? `Runs ${IMAGES.some((i) => i.value === url) ? `this site's image "${imageName(url)}"` : `the image ${shown(url)}`}.` : vm.disks[0].base.file ? `Its disk is a copy of ${shown(vm.disks[0].base.file.name)}, which is in the file.` : 'It has only its own disks, no image.',
     `${vm.disks.length} disk${vm.disks.length === 1 ? '' : 's'}${bytes ? ` (${gib(bytes)})` : ''}${vm.snapshots ? `, ${vm.snapshots} snapshot${vm.snapshots === 1 ? '' : 's'}` : ''}${vm.suspended ? '. It\'s suspended, and goes on from there' : ''}.`,
     ...(vm.autoSnapshots ? [`Takes snapshots by itself: ${EVERY[vm.autoSnapshots.every].text.toLowerCase()}, the last ${vm.autoSnapshots.keep === 1 ? 'one' : vm.autoSnapshots.keep} kept.`] : []),
     ...(fits ? [] : [here ? 'This site has another image now, or never had the machine\'s: it can\'t start here.' : 'This site doesn\'t have that image: it can\'t start here.']),
@@ -836,7 +859,7 @@ function dropFiles() {
     const file = items[0]?.getAsFile();
     const handle = await items[0]?.getAsFileSystemHandle?.()?.catch(() => null);
     if (items.length !== 1 || !file || handle?.kind === 'directory') {
-      await ask({ title: 'One disk file at a time', lines: ['Drop a single disk image or exported machine to make a machine of it, or a CD/DVD image (.iso) to insert it.'] });
+      await ask({ title: 'One disk file at a time', lines: ['Drop a single disk image or exported machine to make a machine of it, or a CD/DVD image (.iso) to start one from it.'] });
       return;
     }
     await openFile(file, handle ?? null);
@@ -940,6 +963,8 @@ const list = vmList(byId('vm-list'), {
     if (fileOfVm(vm)) {
       const d = vm.disks[0];
       specs = [await fileDisk(d, d.base.file.copy ? null : await askFile(d.base, asking))];
+    } else if (!vm.image) {
+      specs = [];
     } else if (vm.image.oci) {
       specs = [await pulledDisk(vm.disks[0].base.id)];
       if (!specs[0]) throw new Error('Its OCI image isn\'t in this browser now: start the machine once, which pulls it again');

@@ -193,7 +193,7 @@ const { nextName, noteOf, titleOf } = await import('../../web/snapinfo.js');
 const { cloneVm, cloneable, removeHalfCopies } = await import('../../web/clone.js');
 const { addDisk, ejectCd, enlargeDisk, finishMove, finishMoves, insertCd, removeDisk, snapshotsWith } = await import('../../web/vmdisks.js');
 const { ownerOf } = await import('../../web/trust.js');
-const { applyRemembered, forgetSettings, problem, ramItems, remember, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
+const { applyRemembered, forgetSettings, problem, ramItems, remember, rememberFrom, settingsOf, settingsOfVm, settingsUrl, sharesSettings, usedBefore } = await import('../../web/settings.js');
 
 // Every file, { path: its contents }.
 function files(dir = root, at = '', out = {}) {
@@ -383,7 +383,7 @@ const oldData = async (place) => {
   await oldPage();
   const vm = await openDefault(of);
   const file = root.children.get('wasm-vm').children.get('vms').children.get(vm.id).children.get('vm.json');
-  file.data = new TextEncoder().encode(JSON.stringify({ ...vm, format: 3, disks: 'elsewhere' }));
+  file.data = new TextEncoder().encode(JSON.stringify({ ...vm, format: 4, disks: 'elsewhere' }));
   await assert.rejects(openDefault(of), /newer version of this page/);
   await assert.rejects(readVm(vm.id), /newer version of this page/);
   await assert.rejects(updateVm(vm.id, (r) => r), /newer version of this page/);
@@ -1666,7 +1666,7 @@ for (const size of [null, 80 * FILE_CHUNK]) {
   const good = record.data;
   record.data = new TextEncoder().encode('{');
   await assert.rejects(removeLostFiles(), /damaged/);
-  record.data = new TextEncoder().encode(JSON.stringify({ ...clone, format: 3, disks: {} }));
+  record.data = new TextEncoder().encode(JSON.stringify({ ...clone, format: 4, disks: {} }));
   await removeLostFiles();
   assert.equal(root.children.get('wasm-vm').children.get('files').children.size, 2);
   record.data = good;
@@ -2539,6 +2539,39 @@ const nothingNew = async (before) => assert.deepEqual(files(), before);
     // The copy's chunks are in order, within the disk.
     for (const index of [40, 1]) await assert.rejects(importVm(await forged(out, (_, parts) => parts.get('base0').writeUInt32LE(index, 4)), {}), /disk 1's file/);
   }
+}
+
+// A machine without an image, to install a system on: blank disks and a CD; started from its disk once that's done.
+{
+  await oldPage();
+  handles.clear();
+  local.clear();
+  const base = await cdBase(await fileAt('a.iso', iso));
+  let vm = await createVm({ image: null, disks: [], blank: [BLANK], cds: [base], name: 'new' });
+  assert.deepEqual([vm.format, vm.image, vm.disks.map((d) => [!!d.base.blank, !!d.readOnly])], [3, null, [[true, false], [false, true]]]);
+  assert.equal(fileOfVm(vm), null);
+  assert.deepEqual([vmDisks(vm, []).length, vmDisks(vm, [])[0].size], [2, BLANK]);
+  const own = imageOfVm(vm);
+  vm = await ejectCd(vm.id, 1);
+  assert.equal(imageOfVm(vm), own);
+  assert.ok(isFile(own));
+  location = new URL(`http://page.test/console.html?vm=${vm.id}&ram=1024`);
+  assert.equal(settingsOf(location).from, '');
+  await rememberFrom(vm, 'disk');
+  vm = await readVm(vm.id);
+  assert.deepEqual([vm.settings.from, vm.settings.ram], ['disk', '1024']);
+  location = new URL(`http://page.test/console.html?vm=${vm.id}`);
+  applyRemembered(vm);
+  assert.equal(location.searchParams.get('from'), 'disk');
+  // Exported without the CD, and imported again: the same machine, its snapshot's image too.
+  vm = await insertCd(vm.id, base);
+  await assert.rejects(machineFile(await createVm({ image: null, disks: [], cds: [base], name: 'live' }), []), /no disk of its own/);
+  const exported = await machineFile(vm, vmDisks(vm, []), { settings: settingsOfVm(vm) });
+  assert.deepEqual((await readVmFile(exported)).disks.map((d) => d.base), [vm.disks[0].base]);
+  const copy = await readVm((await importVm(exported, { reach: true })).id);
+  assert.deepEqual([copy.format, copy.image, copy.disks.map((d) => d.base), imageOfVm(copy), copy.settings.from], [3, null, [vm.disks[0].base], own, 'disk']);
+  await rememberFrom(vm, '');
+  assert.deepEqual([(await readVm(vm.id)).settings.from ?? '', (await readVm(vm.id)).settings.ram], ['', '1024']);
 }
 
 console.log('ok: the VMs\' records, places, settings and states');

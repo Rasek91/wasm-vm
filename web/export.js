@@ -199,6 +199,7 @@ export async function exportVm(vm, { disks, out, settings = null, snapshots = tr
   const metas = snapshots ? await snapshotsAlong(vm, { cds: false }) : [];
   const at = known(pathOfVm(vm, await vmSnapshots(vm)), metas);
   const ks = [...vm.disks.keys()].filter((k) => !vm.disks[k].readOnly);
+  if (!vm.image && ks.length === 0) throw new Error('the machine has no disk of its own, only a CD/DVD image, which isn\'t exported');
   const plans = [];
   for (const k of ks) plans.push(await planDisk(vm, k, null, metas));
   const base = (k) => vm.disks[k].base.file && { ...disks[k], size: vm.disks[k].base.size, chunks: disks[k].chunks.slice(0, vm.disks[k].base.size / FILE_CHUNK) };
@@ -292,7 +293,7 @@ export async function exportVm(vm, { disks, out, settings = null, snapshots = tr
 
 // The settings in a machine's file: what the machine is, and what it reaches (its network, the shared folder). No
 // token and no key: `remember` keeps none in a VM's settings either.
-const MACHINE = ['ram', 'smp', 'mem', 'jit', 'display', 'scale', 'gpu', 'kbd', 'desktop', 'background', 'prefetch', 'catchup'];
+const MACHINE = ['ram', 'smp', 'mem', 'jit', 'display', 'scale', 'gpu', 'kbd', 'desktop', 'background', 'prefetch', 'catchup', 'from'];
 const REACH = ['net', 'share', 'shareDir', 'shareRo', 'publish'];
 const publicSettings = (s) => Object.fromEntries([...MACHINE, ...REACH].filter((k) => typeof s[k] === 'string' && s[k].length <= 1000).map((k) => [k, s[k]]));
 
@@ -340,7 +341,7 @@ function checkedVm(meta) {
     if (image === null || base?.image !== k || !/^[0-9a-f]{32}(\.\d)?$/.test(base.id)) throw bad(`disk ${k + 1}`);
     return { ...out, base: { image: k, id: base.id, ...(base.size === undefined ? {} : { size: base.size }) } };
   });
-  if (image === null && !disks[0]?.base.file) throw bad('it has neither an image nor a disk');
+  if (image === null && disks.length === 0) throw bad('it has neither an image nor a disk');
   const auto = typeof vm.autoSnapshots?.every === 'string' ? scheduleOf(vm) : null;
   return { name: nameText(String(vm.name ?? '')) || 'Imported machine', image, disks, mac: /^52:54:00(:[0-9a-f]{2}){3}$/.test(vm.mac) ? vm.mac : null,
     settings: typeof vm.settings === 'object' && vm.settings !== null ? publicSettings(vm.settings) : null, at: pathOf({ parents: vm.at }),
@@ -543,7 +544,7 @@ async function take(file, { id, newFile, name, reach, say, signal }) {
       size: file.size,
       manifest: async (meta, _, names) => {
         vm = checkedVm(meta);
-        if (!vm.image) images = await Promise.all([vm.disks[0].base.id, newFile].map(async (f) => hex(await sha256(`image ${f}`))));
+        if (!vm.image) images = await Promise.all([vm.disks[0].base.id, vm.disks[0].base.file ? newFile : vm.disks[0].base.id].map(async (f) => hex(await sha256(`image ${f}`))));
         const want = [];
         for (const [k, d] of vm.disks.entries()) {
           overlays[k] = d.slots === null ? null : { live: null, instance: hex(crypto.getRandomValues(new Uint8Array(16))) };
@@ -567,7 +568,7 @@ async function take(file, { id, newFile, name, reach, say, signal }) {
       },
       open: sinkOf,
     });
-    if (vm.image === null) vm.disks[0].base = { ...vm.disks[0].base, id: newFile };
+    if (vm.disks[0]?.base.file) vm.disks[0].base = { ...vm.disks[0].base, id: newFile };
     // What makes the parts whole: the overlays' indexes, the copy's, the snapshots' meta.json.
     for (const [k, o] of overlays.entries()) {
       const { size, chunkSize, slots } = vm.disks[k];
@@ -591,7 +592,7 @@ async function take(file, { id, newFile, name, reach, say, signal }) {
     // which is nothing of the visitor's.)
     const share = vm.settings?.share ?? (vm.image && ownerOf([vm.image.url]) !== '' ? 'own' : 'opfs');
     const settings = reach ? vm.settings : { ...vm.settings, net: 'none', share: share === 'own' ? 'own' : 'none', shareDir: '', shareRo: '', publish: '' };
-    const record = fromFile({ format: vm.image ? 1 : 2, id, name: name ?? freeName(vm.name, vms), image: vm.image,
+    const record = fromFile({ format: vm.image ? 1 : vm.disks[0].base.file ? 2 : 3, id, name: name ?? freeName(vm.name, vms), image: vm.image,
       disks: vm.disks.map(({ base, size, chunkSize, serial }, k) => ({ store: `vms/${id}/disks/${k}`, base, size, chunkSize, serial })),
       // (Its own, as its network and its guest know it, unless a machine here has it.)
       mac: vm.mac && !vms.some((v) => v.mac === vm.mac) ? vm.mac : newMac(), settings, created: Date.now(), lastRun: null,

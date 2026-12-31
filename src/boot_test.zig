@@ -1,7 +1,7 @@
 //! Tests of the direct loader's readers (src/engine/boot/) against disk images made by the
 //! image tools (src/image/): our ext4 and FAT writers, mkfs.ext4 and mkfs.vfat when the host has
-//! them, and the btrfs, XFS and LVM fixtures in src/engine/boot/testdata/. A module of
-//! its own, so that it can see both directories.
+//! them, and the btrfs, XFS, LVM and ISO 9660 fixtures in src/engine/boot/testdata/. A module
+//! of its own, so that it can see both directories.
 
 const std = @import("std");
 const Io = std.Io;
@@ -11,6 +11,7 @@ const fat = @import("engine/boot/fat.zig");
 const btrfs = @import("engine/boot/btrfs.zig");
 const xfs = @import("engine/boot/xfs.zig");
 const lvm = @import("engine/boot/lvm.zig");
+const iso9660 = @import("engine/boot/iso9660.zig");
 const uki = @import("engine/boot/uki.zig");
 const gpt = @import("engine/boot/gpt.zig");
 const loader = @import("engine/boot/loader.zig");
@@ -640,7 +641,7 @@ test "loader: a btrfs it can't read says so" {
     var why_buffer: [1024]u8 = undefined;
     var why: Io.Writer = .fixed(&why_buffer);
     try testing.expectError(error.NoFilesystem, loader.plan(arena, &d, "", &why));
-    try testing.expectEqualStrings("no partition with an ext2/3/4, btrfs, XFS or FAT filesystem; can't read the disk (unsupported)", why.buffered());
+    try testing.expectEqualStrings("no partition with an ext2/3/4, btrfs, XFS, FAT or ISO 9660 filesystem; can't read the disk (unsupported)", why.buffered());
 }
 
 test "btrfs reader: sizes of 0 in the superblock" {
@@ -1284,6 +1285,30 @@ test "loader: unified kernel images" {
     try expectNoPlan(bytes, "", error.Unsupported, "entry \"A\" of /loader/entries: /x64.efi isn't for arm64");
 }
 
+test "loader: a kernel in a stub with device trees, as Ubuntu's" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kernel = try kernelBytes(arena, 300000);
+    const trees: [30]uki.TestSection = @splat(.{ ".dtbauto", "tree" ** 9 });
+    const file = try uki.testImage(arena, &(trees ++ [_]uki.TestSection{ .{ ".uname", "7.0.0-30-generic" }, .{ ".linux", kernel } }));
+    const conf = "menuentry 'Try' {\n linux /casper/vmlinuz --- console=tty0\n initrd /casper/initrd\n}\n";
+    const live = try espImage(arena, &.{ .{ .name = "boot/grub/grub.cfg", .data = conf }, .{ .name = "casper/vmlinuz", .data = file }, .{ .name = "casper/initrd", .data = "cpio" } });
+    // Without a configuration too.
+    const bare = try espImage(arena, &.{ .{ .name = "vmlinuz-7.0.0-30-generic", .data = file }, .{ .name = "initrd.img-7.0.0-30-generic", .data = "cpio" }, .{ .name = "etc/fstab", .data = "" } });
+    for ([_][]const u8{ live, bare }) |bytes| {
+        var d = disk.memory(&@as([]const u8, bytes));
+        var why_buffer: [1024]u8 = undefined;
+        var why: Io.Writer = .fixed(&why_buffer);
+        const p = try loader.plan(arena, &d, "", &why);
+        const got = try arena.alloc(u8, @intCast(p.kernel.size()));
+        try p.kernel.read(got);
+        try testing.expectEqualSlices(u8, kernel, got);
+        try testing.expectEqual(1, p.initrds.len);
+        try testing.expectEqualStrings(if (bytes.ptr == live.ptr) "--- console=tty0" else "", p.cmdline);
+    }
+}
+
 test "loader: a disk for x86 PCs is told from one with nothing to boot" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1337,4 +1362,212 @@ test "loader: a corrupt unified kernel image fails cleanly" {
         @memcpy(head, saved);
     }
     try testing.expect(good > 0 and good < 3000);
+}
+
+// CD and DVD images: small ones with the layouts of distributions' media (testdata/iso.sh).
+
+fn isoFixture(arena: std.mem.Allocator, comptime name: []const u8) ![]u8 {
+    return fixture(arena, "iso-" ++ name);
+}
+
+fn expectIsoFile(fs: *iso9660.Fs, path: []const u8, want: []const u8) !void {
+    const n = try fs.lookup(path) orelse {
+        std.debug.print("not found: {s}\n", .{path});
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqual(iso9660.Kind.file, n.kind);
+    try testing.expectEqual(want.len, n.size);
+    // A little past the end: zeros.
+    const got = try fs.gpa.alloc(u8, want.len + 10);
+    try fs.read(n, 0, got, got.len, true);
+    try testing.expectEqualSlices(u8, want, got[0..want.len]);
+    try testing.expect(std.mem.allEqual(u8, got[want.len..], 0));
+    if (want.len > 5000) {
+        try fs.read(n, 4999, got[0..100], 100, false);
+        try testing.expectEqualSlices(u8, want[4999..][0..100], got[0..100]);
+    }
+}
+
+const long_name = "a-directory-with-quite-a-long-name-for-a-file-on-a-cd";
+
+test "ISO 9660 reader: Rock Ridge" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var d = disk.memory(&@as([]const u8, try isoFixture(arena, "debian")));
+    var fs = (try iso9660.Fs.probe(arena, .whole(&d))).?;
+    try testing.expectEqualStrings("Debian 13.0.0 arm64 n", fs.labelText());
+    var uuid: [22]u8 = undefined;
+    try testing.expectEqualStrings("2025-06-15-15-06-40-00", fs.uuidText(&uuid));
+    const kernel = try kernelBytes(arena, 9000);
+    const initrd = try numbered(arena, 18000);
+    try expectIsoFile(&fs, "/install.a64/vmlinuz", kernel);
+    try expectIsoFile(&fs, "/install.a64/initrd.gz", initrd);
+    try expectIsoFile(&fs, "/pool/" ++ long_name ++ "/" ++ long_name ++ "/" ++ long_name ++ "-" ++ long_name ++ "-" ++ long_name ++ "-" ++ long_name ++ ".txt", "long\n");
+    // Symlinks, one of them longer than a record; "." and ".."; other case; what isn't there.
+    try expectIsoFile(&fs, "/pool/linux", kernel);
+    try expectIsoFile(&fs, "/pool/" ++ long_name ++ "/" ++ long_name ++ "-link", initrd);
+    try expectIsoFile(&fs, "/debian/./debian/pool/../install.a64//vmlinuz", kernel);
+    try expectIsoFile(&fs, "/INSTALL.A64/VMLinuz", kernel);
+    try testing.expectEqual(null, try fs.lookup("/install.a64/vmlinuz/x"));
+    try testing.expectEqual(null, try fs.lookup("/install"));
+    try testing.expectEqual(iso9660.Kind.dir, (try fs.lookup("/")).?.kind);
+    const names = try fs.list((try fs.lookup("/install.a64")).?);
+    try testing.expectEqual(3, names.len);
+    try testing.expectEqualStrings("gtk", names[0].name);
+    try testing.expectEqualStrings("initrd.gz", names[1].name);
+
+    // Directories that were moved.
+    d = disk.memory(&@as([]const u8, try isoFixture(arena, "deep")));
+    fs = (try iso9660.Fs.probe(arena, .whole(&d))).?;
+    try expectIsoFile(&fs, "/1/2/3/4/5/6/7/8/9/vmlinuz", kernel);
+    try expectIsoFile(&fs, "/1/2/3/4/5/6/7/8/9/10/initrd", initrd);
+    try testing.expectEqual(0, (try fs.list((try fs.lookup("/rr_moved")).?)).len);
+}
+
+test "ISO 9660 reader: Joliet and plain names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try isoFixture(arena, "joliet");
+    var d = disk.memory(&@as([]const u8, bytes));
+    var fs = (try iso9660.Fs.probe(arena, .whole(&d))).?;
+    const kernel = try kernelBytes(arena, 9000);
+    const initrd = try numbered(arena, 18000);
+    try expectIsoFile(&fs, "/boot/Vmlinuz-Long.Name-6.12.0-arm64", kernel);
+    try expectIsoFile(&fs, "/boot/Initrd ä.img", initrd);
+    // Without the Joliet descriptor.
+    bytes[17 * 2048] = 0;
+    fs = (try iso9660.Fs.probe(arena, .whole(&d))).?;
+    try expectIsoFile(&fs, "/readme.txt", "plain\n");
+    try expectIsoFile(&fs, "/boot/vmlinuz_.0_a", kernel);
+    // Files the reader refuses: interleaved (the first record of the root directory that is one).
+    const root = 28 * 2048;
+    const at = root + std.mem.indexOf(u8, bytes[root..][0..2048], "README.TXT;1").? - 33;
+    bytes[at + 26] = 1;
+    const file = (try fs.lookup("/readme.txt")).?;
+    var out: [6]u8 = undefined;
+    try testing.expectError(error.Unsupported, fs.read(file, 0, &out, 6, true));
+}
+
+test "loader: install media with the layouts of Debian and Fedora" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const debian = try isoFixture(arena, "debian");
+    const medium = "cdrom-detect/load_media=false cdrom-detect/manual_config=true cdrom-detect/cdrom_module=none cdrom-detect/cdrom_device=/dev/vda ";
+    try expectPlan(debian, "", medium ++ "--- quiet", "\"Install\" from /boot/grub/grub.cfg on partition 1 (iso9660)");
+    try expectPlan(debian, "Expert", medium ++ "priority=low ---", "\"... Expert install\" from /boot/grub/grub.cfg on partition 1 (iso9660)");
+    // As another disk than the first.
+    var d = disk.memory(&@as([]const u8, debian));
+    d.letter = 'c';
+    var why: Io.Writer = .fixed(&.{});
+    const p = try planOf(&d, arena, "Graphical", &why);
+    try testing.expect(std.mem.indexOf(u8, p.cmdline, "cdrom_device=/dev/vdc --- quiet") != null);
+    try testing.expectEqualStrings("/install.a64/gtk/initrd.gz", p.initrds[0].path);
+
+    const fedora = try isoFixture(arena, "fedora");
+    const from = "from /EFI/BOOT/grub.cfg on partition 1 (iso9660)";
+    try expectPlan(fedora, "", "inst.stage2=hd:LABEL=Fedora-S-dvd-aarch64-42 rd.live.check ro", "\"Test this media & install Fedora 42\" " ++ from);
+    try expectPlan(fedora, "0", "inst.stage2=hd:LABEL=Fedora-S-dvd-aarch64-42 ro", "\"Install Fedora 42\" " ++ from);
+    // Without the partition table: one filesystem.
+    @memset(fedora[0..32768], 0);
+    @memset(fedora[fedora.len - 512 ..], 0);
+    try expectPlan(fedora, "0", "inst.stage2=hd:LABEL=Fedora-S-dvd-aarch64-42 ro", "\"Install Fedora 42\" from /EFI/BOOT/grub.cfg on the disk (iso9660)");
+
+    try expectPlan(try isoFixture(arena, "deep"), "", "quiet", "\"Deep\" from /boot/grub/grub.cfg on the disk (iso9660)");
+    try expectPlan(try isoFixture(arena, "joliet"), "", "quiet", "\"Joliet\" from /boot/grub/grub.cfg on the disk (iso9660)");
+}
+
+test "loader: a CD image's filesystem under a partition table that doesn't have it; an old one's on an installed disk" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The partition table of Alpine's: the EFI system partition only.
+    const bytes = try isoFixture(arena, "deep");
+    var padded = try arena.alloc(u8, bytes.len + 2048 * 512);
+    @memset(padded, 0);
+    @memcpy(padded[0..bytes.len], bytes);
+    gpt.testTable(padded, &.{.{ bytes.len / 512, bytes.len / 512 + 100, 0 }});
+    try expectPlan(padded, "", "quiet", "\"Deep\" from /boot/grub/grub.cfg on the disk (iso9660)");
+
+    const installed = try disks(arena, &.{try rootImage(arena, &.{ "etc/fstab", "boot/vmlinuz-6.1", "boot/initrd.img-6.1" })});
+    @memcpy(installed[32768..][0 .. 1 << 16], bytes[32768..][0 .. 1 << 16]);
+    try expectPlan(installed, "", "root=UUID=bba8ec68-d9ff-4ef0-8c8f-02d7ae2e880b rootfstype=ext4 ro", "/boot/vmlinuz-6.1 on partition 1 (ext4), initrd /boot/initrd.img-6.1, root on partition 1 (ext4); no boot configuration on the disk, so took the only kernel");
+}
+
+test "ISO 9660 reader: corrupt and truncated filesystems fail cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const heap = try arena.alloc(u8, 4 << 20);
+    var prng: std.Random.DefaultPrng = .init(252);
+    const r = prng.random();
+    const Check = struct {
+        /// Boots from it, and reads all of its directories: whether it boots.
+        fn all(memory: []u8, bytes: []const u8) bool {
+            const loaded = loadsCleanly(memory, bytes);
+            var fba: std.heap.FixedBufferAllocator = .init(memory);
+            var d = disk.memory(&bytes);
+            var fs = (iso9660.Fs.probe(fba.allocator(), .whole(&d)) catch return loaded) orelse return loaded;
+            walk(&fs, fs.root, 0);
+            for ([_][]const u8{ "/pool/linux", "/debian/debian/pool/" ++ long_name ++ "/" ++ long_name ++ "-link", "/1/2/3/4/5/6/7/8/9/10/initrd", "/boot/Initrd ä.img" }) |path| {
+                _ = fs.lookup(path) catch {};
+            }
+            return loaded;
+        }
+        fn walk(fs: *iso9660.Fs, dir: iso9660.Node, depth: u32) void {
+            // (Changed ones may lead in circles.)
+            if (depth == 12) return;
+            const entries = fs.list(dir) catch return;
+            for (entries[0..@min(entries.len, 12)]) |e| if (e.node.kind == .dir) walk(fs, e.node, depth + 1);
+        }
+    };
+    inline for (.{ "debian", "fedora", "deep", "joliet" }) |name| {
+        const bytes = try isoFixture(arena, name);
+        try testing.expect(Check.all(heap, bytes));
+        // The blocks up to the files: the descriptors, path tables and directories.
+        const end: usize = 90 * 2048;
+        var loaded: u32 = 0;
+        for (0..2000) |_| {
+            const block = bytes[r.intRangeLessThan(usize, 16, end / 2048) * 2048 ..][0..2048];
+            if (std.mem.allEqual(u8, block, 0)) continue;
+            const saved = block.*;
+            for (0..r.intRangeAtMost(usize, 1, 4)) |_| {
+                // (Most of a block is empty.)
+                const where = if (r.boolean()) r.uintLessThan(usize, 300) else r.uintLessThan(usize, block.len);
+                switch (r.uintLessThan(u8, 4)) {
+                    0 => block[where] ^= @as(u8, 1) << r.int(u3),
+                    1 => block[where] = r.int(u8),
+                    2 => if (where + 4 <= block.len) std.mem.writeInt(u32, block[where..][0..4], r.int(u32), .little),
+                    else => if (where + 4 <= block.len) std.mem.writeInt(u32, block[where..][0..4], r.uintLessThan(u32, 120), .little),
+                }
+            }
+            if (Check.all(heap, bytes)) loaded += 1;
+            block.* = saved;
+        }
+        // Many changes don't matter (unused bytes, other files).
+        try testing.expect(loaded > 0);
+        // Cut short anywhere.
+        for (0..200) |_| _ = Check.all(heap, bytes[0..r.uintLessThan(usize, bytes.len)]);
+        try testing.expect(Check.all(heap, bytes));
+    }
+}
+
+test "ISO 9660 reader: a symlink that leads to itself" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try isoFixture(arena, "debian");
+    // /pool/linux leads to itself.
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, at, "SL")) |k| : (at = k + 2) {
+        // (Two components: "..", then "install.a64".)
+        if (std.mem.indexOf(u8, bytes[k..][0..40], "install.a64") == null) continue;
+        bytes[k + 5] = 2; // "."
+        @memcpy(bytes[k + 9 ..][0..11], "linux/linux");
+    }
+    var d = disk.memory(&@as([]const u8, bytes));
+    var fs = (try iso9660.Fs.probe(arena, .whole(&d))).?;
+    try testing.expectEqual(null, try fs.lookup("/pool/linux"));
 }

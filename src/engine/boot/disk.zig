@@ -29,6 +29,8 @@ pub const Disk = struct {
     /// returns false and the host fetches what is missing. A null `dst` only checks (and asks
     /// for what is missing).
     readFn: *const fn (ctx: *anyopaque, offset: u64, len: u64, dst: ?[*]u8) bool,
+    /// Its letter in the guest: 'a' is /dev/vda.
+    letter: u8 = 'a',
     /// A data read missed.
     missed: bool = false,
 

@@ -58,10 +58,13 @@
 //!             /dev/vdb, with a serial number of its own, and a filesystem and a file on it are there
 //!             after a reload; then the start page enlarges the VM's first disk, and resize2fs grows
 //!             the filesystem on it. (mkfs.ext4 and resize2fs come with apk unless the image has them.)
-//!   iso       a small ISO 9660 image dropped on the start page, into a VM that is off: the guest mounts
-//!             it, its files have the hashes they were written with, and nothing can be written to it.
+//!   iso       a small ISO 9660 image with the image's system on it, dropped on the start page: it makes
+//!             a new machine with a blank disk, or goes into a VM that is off, which starts from it:
+//!             the guest mounts it, its files have the hashes they were written with, and nothing can be
+//!             written to it.
 //!             A snapshot with it goes on reading it; ejected, the snapshot's resume says which file it
-//!             wants, and a boot has no such disk. A second VM gets it as a copy, which goes with it
+//!             wants, and a boot has no such disk. Inserted as a copy, which goes with the VM; after a
+//!             reboot "Start from the disk" does that, with the CD still in it
 //!   export    a file in a VM, exported on the start page: its disk as a qcow2 image, through a save
 //!             dialog that gives a file of OPFS (headless Chrome has none), which has the file's text,
 //!             and the whole VM as a download, which the service worker streams. The VM deleted, the
@@ -1960,13 +1963,29 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     // Its last file ends in the middle of the page's last chunk of it.
     const big = try arena.alloc(u8, 3 * 1024 * 1024 + 12345);
     run.io.random(big);
-    const files = [_]iso.File{ .{ .name = "BIG.BIN;1", .data = big }, .{ .name = "HELLO.TXT;1", .data = "hello from a CD\n" } };
+    // The image's own system is on it too, started with one more word on its command line.
+    const from = run.options.image orelse try std.fmt.allocPrint(arena, "{s}/image", .{run.options.root});
+    const dir = Io.Dir.cwd().openDir(run.io, from, .{}) catch |err| {
+        // (A deployed site is tested from a checkout without one.)
+        if (err != error.FileNotFound or run.options.url == null) return err;
+        return run.log("skipped: no image in {s} to make a CD image of", .{from});
+    };
+    defer dir.close(run.io);
+    const Spec = struct { kernel: []const u8, initrd: []const u8, append: []const u8 };
+    const spec = try std.json.parseFromSliceLeaky(Spec, arena, try dir.readFileAlloc(run.io, "vm.json", arena, .limited(64 << 20)), .{ .ignore_unknown_fields = true });
+    const files = [_]iso.File{
+        .{ .name = "BIG.BIN;1", .data = big },
+        .{ .name = "BOOT/GRUB/GRUB.CFG;1", .data = try std.fmt.allocPrint(arena, "menuentry --hotkey=e 'e2e' {{\n  linux /boot/kernel {s} from=e2e-cd ---\n  initrd /boot/initrd\n}}\n", .{spec.append}) },
+        .{ .name = "BOOT/INITRD.;1", .data = try dir.readFileAlloc(run.io, spec.initrd, arena, .limited(64 << 20)) },
+        .{ .name = "BOOT/KERNEL.;1", .data = try dir.readFileAlloc(run.io, spec.kernel, arena, .limited(64 << 20)) },
+        .{ .name = "HELLO.TXT;1", .data = "hello from a CD\n" },
+    };
     var buffer: [4096]u8 = undefined;
     const path = try arena.dupe(u8, run.path(&buffer, "e2e.iso"));
     const image = try iso.build(arena, &files);
     try Io.Dir.cwd().writeFile(run.io, .{ .sub_path = path, .data = image });
-    var sums: [files.len][]const u8 = undefined;
-    for (files, &sums) |f, *sum| {
+    var sums: [2][]const u8 = undefined;
+    for ([_]iso.File{ files[0], files[files.len - 1] }, &sums) |f, *sum| {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(f.data, &digest, .{});
         sum.* = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
@@ -1981,7 +2000,10 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     _ = try listSteps(p, arena, &.{
         .{ .what = "a VM's settings", .do = settings, .until = ready },
         .{ .what = "a CD image dropped there: asked first", .drop = path, .until = asked },
-        .{ .what = "inserted", .do = "document.getElementById('ask-ok').click(), ''", .until = listed },
+        .{ .what = "a new machine of it", .do = "document.getElementById('ask-ok').click(), ''", .until = "!document.getElementById('ask').open && document.getElementById('f-name').value === 'e2e' && /e2e\\.iso[^]*CD\\/DVD image/.test(document.getElementById('disks').innerText) ? document.getElementById('summary').innerText : ''" },
+        .{ .what = "the VM's settings again", .do = settings, .until = ready },
+        .{ .what = "the CD image dropped again", .drop = path, .until = asked },
+        .{ .what = "inserted", .do = "document.getElementById('ask-into').value = 'this', document.getElementById('ask-ok').click(), ''", .until = listed },
     }) orelse return run.log("skipped: the page has no start page", .{});
 
     const base = run.page_url[0 .. std.mem.findScalar(u8, run.page_url, '?') orelse run.page_url.len];
@@ -1990,6 +2012,8 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     try p.navigate(arena, fresh);
     try readAgain(p, arena, path);
     try p.prompt();
+    const booted = "grep -c from=e2e-cd /proc/cmdline | sed s/^/cd=/";
+    _ = try p.check(arena, .{ .command = booted, .expect = &.{"cd=1"} });
     const mount = "mount -t iso9660 -o ro /dev/vdb /mnt && sha256sum /mnt/big.bin /mnt/hello.txt";
     _ = try p.check(arena, .{ .command = mount, .expect = &sums });
     const size = try std.fmt.allocPrint(arena, "ro=1 {d}=", .{image.len / 512});
@@ -2030,12 +2054,30 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     _ = try listSteps(p, arena, &.{
         .{ .what = "its settings again", .do = settings, .until = ready },
         .{ .what = "the CD image again", .drop = path, .until = asked },
-        .{ .what = "copied", .do = "document.getElementById('ask-how').value = 'copy', document.getElementById('ask-ok').click(), ''", .until = listed },
+        .{ .what = "copied", .do = "document.getElementById('ask-into').value = 'this', document.getElementById('ask-how').value = 'copy', document.getElementById('ask-ok').click(), ''", .until = listed },
     });
     try Io.Dir.cwd().deleteFile(run.io, path);
     try p.navigate(arena, fresh);
     try p.prompt();
     _ = try p.check(arena, .{ .command = mount, .expect = &sums });
+    // As after an installation: a reboot, and from then on the disk.
+    _ = try p.evaluate(arena, "document.querySelector('.xterm-helper-textarea')?.focus(), ''");
+    try p.cdp.typeText(arena, p.session, "reboot\n");
+    const offered = "[...document.querySelectorAll('#toasts button')].find((b) => b.textContent === 'Start from the disk')";
+    if (try p.waitEvaluate(arena, "window.vmBoots === 2 && " ++ offered ++ " ? 'yes' : ''", 120) == null) {
+        run.log("FAIL: no \"Start from the disk\" after a reboot from the CD", .{});
+        return error.CheckFailed;
+    }
+    _ = try p.evaluate(arena, offered ++ ".click(), ''");
+    try startedAgain(p, arena, "Start from the disk", 3);
+    _ = try p.check(arena, .{ .command = booted, .expect = &.{"cd=0"} });
+    _ = try p.check(arena, .{ .command = "ls /dev/vdb && echo in-$((40 + 2))", .expect = &.{"in-42"} });
+    // (The CD's system may be anybody's, and has had the disk: clipboard.js.)
+    const source = try p.evaluate(arena, try std.fmt.allocPrint(arena, "import('./vms.js').then((m) => m.readVm('{s}')).then((vm) => String(vm.source))", .{id}));
+    if (!std.mem.eql(u8, source, "file")) {
+        run.log("FAIL: a machine that started from a CD counts as from \"{s}\", not as from a file", .{source});
+        return error.CheckFailed;
+    }
     _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
     _ = try listSteps(p, arena, &.{
         .{ .what = "Delete says what goes", .do = try std.fmt.allocPrint(arena, "button('{s}', 'Delete').click(), ''", .{id}), .until = "/the copy of e2e\\.iso/.test(document.getElementById('ask-text').innerText) ? document.getElementById('ask-text').innerText : ''" },
