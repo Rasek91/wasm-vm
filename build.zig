@@ -257,6 +257,9 @@ pub fn build(b: *std.Build) void {
     const node = b.addSystemCommand(&.{ "node", "test/node/bare.mjs", b.install_path });
     node.step.dependOn(b.getInstallStep());
     node_step.dependOn(&node.step);
+    const fma_node = b.addSystemCommand(&.{ "node", "test/node/fma.mjs", b.install_path });
+    fma_node.step.dependOn(b.getInstallStep());
+    node_step.dependOn(&fma_node.step);
     // The fetch network's fetchnet.wasm and fetchnet.js in node, with node's TLS client.
     const fetch_node = b.addSystemCommand(&.{ "node", "test/node/fetch.mjs", b.install_path });
     fetch_node.step.dependOn(b.getInstallStep());

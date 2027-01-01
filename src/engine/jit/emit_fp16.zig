@@ -857,7 +857,7 @@ fn complexMulAdd(f: anytype, k: ir.Ref, o: ir.Simd, size: u32, turns: u2, m: u5,
     switch (size) {
         1 => mulAdd(f, k, o, .of(false, q), d),
         2 => ef.mulAdd(f, k, o, .{ .double = false, .bits = if (q) 128 else 64 }, d, false),
-        else => ef.mulAddDouble(f, k, o, .{ .double = true, .bits = 128 }, d, false),
+        else => ef.mulAdd(f, k, o, .{ .double = true, .bits = 128 }, d, false),
     }
 }
 
@@ -1266,6 +1266,7 @@ test "every form is valid code" {
         var buf: [4 * es.max_inline_bytes]u8 = undefined;
         var w: Writer = .{ .buf = &buf };
         var t: es.Probe = .{ .w = &w };
+        t.layout.fma = r.boolean(); // FMLAL's and FCMLA's
         if (!emitInline(&t, 1, .{ .insn = insn, .a = 0 })) continue;
         errdefer std.debug.print("0x{x:0>8}\n", .{insn});
         try std.testing.expect(!w.overflow and w.len <= es.max_inline_bytes);

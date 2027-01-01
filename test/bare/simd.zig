@@ -7,7 +7,8 @@
 //! `simd FAIL <case>...` on the PL011, and spins on `b .`. The checksum comes from a vector
 //! loop over a buffer, and from FP and AdvSIMD instructions run on edge-case operands with their
 //! FPSR flags (`sweep`), so the same output in every mode also compares the JIT with the
-//! interpreter. `fastPath` checks the JIT's inline FP (and its fallbacks) against fixed values.
+//! interpreter. `multiplyAdds` does so for the multiply-adds, which the JIT has two ways for.
+//! `fastPath` checks the JIT's inline FP (and its fallbacks) against fixed values.
 //! `cryptoSweep` checks the AES instructions and 64-bit PMULL (which the JIT inlines) against
 //! their definitions, and sums the SHA instructions.
 
@@ -48,6 +49,7 @@ export fn main() u32 {
     for (0..sweep_rounds) |round| sum ^= intSweep(round);
     for (0..estimate_rounds) |round| sum ^= estimates(round);
     for (0..half_rounds) |round| sum ^= halves(round);
+    for (0..multiply_add_rounds) |round| sum ^= multiplyAdds(round);
     for (0..structure_rounds) |round| sum ^= structures(round);
     for (0..crypto_rounds) |round| sum ^= cryptoSweep(round);
     setFpcr(0);
@@ -831,6 +833,93 @@ fn structures(r: usize) u64 {
         h = (h ^ end) *% 0x100_0000_01b3;
     }
     return h;
+}
+
+const multiply_add_rounds = 1536;
+
+/// The multiply-adds where one rounding differs from two, and at the ends of the ranges that the
+/// JIT does inline, with IXC clear before and set: then it doesn't ask whether the result is
+/// exact (jit/emit_fp.zig `mulAddFused`).
+fn multiplyAdds(r: usize) u64 {
+    @setEvalBranchQuota(100_000);
+    var in_: In = undefined;
+    in_.nzcv = 0;
+    in_.v1 = factors(f64, r, 1);
+    in_.v2 = factors(f64, r, 2);
+    in_.v0 = addends(f64, r, in_.v1, in_.v2);
+    setFpcr(0);
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    const forms64 = .{ "fmadd d0, d1, d2, d0", "fnmsub d0, d1, d2, d0", "fmla v0.2d, v1.2d, v2.2d", "fmls v0.2d, v1.2d, v2.2d", "frsqrts v0.2d, v1.2d, v2.2d", "frecps d0, d1, d2" };
+    const forms32 = .{ "fmadd s0, s1, s2, s0", "fnmsub s0, s1, s2, s0", "fmla v0.4s, v1.4s, v2.4s", "fmls v0.2s, v1.2s, v2.2s", "frsqrts s0, s1, s2", "frecps v0.4s, v1.4s, v2.4s" };
+    inline for (.{ forms64, forms32 }, 0..) |forms, single| {
+        if (single == 1) {
+            in_.v1 = factors(f32, r, 1);
+            in_.v2 = factors(f32, r, 2);
+            in_.v0 = addends(f32, r, in_.v1, in_.v2);
+        }
+        inline for (forms) |text| for ([_]u64{ 0, ixc }) |fpsr| {
+            in_.x0 = fpsr;
+            const out = run("msr fpsr, x0\n" ++ text, &in_);
+            for ([_]u64{ @truncate(out.v0), @truncate(out.v0 >> 64), out.fpsr }) |v|
+                h = (h ^ v) *% 0x100_0000_01b3;
+        };
+    }
+    return h;
+}
+
+/// The lanes of factor `which` (1 or 2) for round `r` of `multiplyAdds`: of random bits, near 1,
+/// small integers, near a power of two whose products are where the JIT's ranges end, or zeros.
+fn factors(comptime T: type, r: usize, which: u64) u128 {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const fraction = std.math.floatMantissaBits(T);
+    const bias = std.math.floatExponentMax(T);
+    const ends = if (T == f64) [_]i32{ -511, -450, 500, 511, -537, -400 } else [_]i32{ -62, -50, 62, 63, -74, -40 };
+    var lanes: [128 / @bitSizeOf(T)]T = undefined;
+    for (&lanes, 0..) |*lane, i| {
+        const x = mix(r * 8 + i * 2 + which);
+        const sign = @as(U, @truncate(x >> 57 & 1)) << @bitSizeOf(T) - 1;
+        const bits = @as(U, @truncate(x)) & (1 << fraction) - 1;
+        const exponent: i32 = switch (r % 8) {
+            6 => ends[r / 8 % ends.len],
+            else => @as(i32, @intCast(x >> 58 & 7)) - 4,
+        };
+        lane.* = @bitCast(sign | @as(U, @intCast(exponent + bias)) << fraction | bits);
+        if (r % 8 == 5) lane.* = @floatFromInt(@as(i32, @intCast(x >> 54)) - 512);
+        if (r % 8 == 7 and (r / 8 + i + which) % 3 == 0) lane.* = if (x >> 63 == 0) 0.0 else -0.0;
+    }
+    return @bitCast(lanes);
+}
+
+/// The addends: the rounded product negated (which leaves its error), that and a few ulps, one
+/// far smaller than the product or far larger, a small integer, or one of any exponent.
+fn addends(comptime T: type, r: usize, v1: u128, v2: u128) u128 {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const n = 128 / @bitSizeOf(T);
+    const a: [n]T = @bitCast(v1);
+    const b: [n]T = @bitCast(v2);
+    var lanes: [n]T = undefined;
+    for (&lanes, a, b, 0..) |*lane, x, y, i| {
+        const m = mix(r * 8 + i * 2);
+        const product = -(x * y);
+        lane.* = switch (r % 8) {
+            0, 6 => product,
+            1 => @bitCast(@as(U, @bitCast(product)) +% @as(U, @truncate(m >> 61))),
+            2 => product * (if (T == f64) 0x1p-60 else 0x1p-30),
+            3 => product * (if (T == f64) 0x1.8p52 else 0x1.8p23),
+            4 => @bitCast(@as(U, @truncate(m))),
+            5 => @floatFromInt(@as(i32, @intCast(m >> 48)) - 32768),
+            else => if (m >> 62 == 0) 0 else if (m >> 62 == 1) @bitCast(@as(U, @truncate(m >> 40))) else 1.5,
+        };
+    }
+    return @bitCast(lanes);
+}
+
+/// Random bits for `i`.
+fn mix(i: u64) u64 {
+    var x = (i +% 1) *% 0x9e37_79b9_7f4a_7c15;
+    x = (x ^ x >> 30) *% 0xbf58_476d_1ce4_e5b9;
+    x = (x ^ x >> 27) *% 0x94d0_49bb_1331_11eb;
+    return x ^ x >> 31;
 }
 
 const sweep_inputs = blk: {

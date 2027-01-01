@@ -998,11 +998,18 @@ export fn vm_set_stack(cpu: u32) void {
     );
 }
 
+/// What vCPU 0's worker found out about the host (`vm_jit_init`). Not in snapshots: the results
+/// are the same either way.
+var host_fma = false;
+
 /// Turns on the JIT of vCPU `cpu` (in its worker): regions go to the worker's funcref table
 /// from slot `table_base` on, and a block is compiled after `threshold` interpreted runs.
-export fn vm_jit_init(cpu: u32, table_base: u32, threshold: u32) void {
+/// `fma`: whether the host's relaxed multiply-adds round once (web/jit.js `fusedMadd`). What
+/// vCPU 0 found holds for all of them, whose workers start after it.
+export fn vm_jit_init(cpu: u32, table_base: u32, threshold: u32, fma: u32) void {
     const c = instance.cpus[cpu];
-    c.jit.init(install, table_base, threshold);
+    if (cpu == 0) host_fma = fma != 0;
+    c.jit.init(install, table_base, threshold, host_fma);
     c.jit_on = true;
 }
 

@@ -4,7 +4,7 @@
 //
 // Engine exports return u32 (a signed i32 in JS: `>>> 0` makes offsets unsigned) or u64 (a
 // BigInt), the same in both builds, so this file doesn't care which one it runs.
-import { Jit } from './jit.js';
+import { Jit, fusedMadd } from './jit.js';
 
 export const STOP = ['budget', 'self_loop', 'exception_loop', 'bus_error', 'divergence', 'idle', 'poweroff', 'reset', 'host']; // machine.Stop
 const STATUS = ['ok', 'bad_ram', 'too_large', 'invalid_elf', 'not_aarch64', 'segment_outside_ram', 'not_a_kernel',
@@ -64,8 +64,9 @@ export function layout(ramPages, check, nCpus = 1, net = false, share = false, d
 
 // Options: module (the engine's WebAssembly.Module), memory, mem ('32' or '64'), cpu (this
 // instance's vCPU), nCpus, enginePages, ramPages, jit (bool), threshold (interpreted runs before
-// a block is compiled), check (bool). vCPU 0's instance sets the machine up: create it first.
-export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, enginePages, ramPages, jit, threshold, check }) {
+// a block is compiled), check (bool), fma (false: no relaxed SIMD even if the host's multiply-adds
+// round once, for the tests). vCPU 0's instance sets the machine up: create it first.
+export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, enginePages, ramPages, jit, threshold, check, fma = true }) {
   const host = new Jit(memory, mem);
   // The direct loader's reads (vCPU 0's worker sets `diskRead`: disk.js `Disk.readNow`).
   const hooks = { diskRead: null };
@@ -80,7 +81,8 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // Before anything else: off the stack vCPU 0's instance uses.
     vm.vm_set_stack(cpu);
   }
-  if (jit) vm.vm_jit_init(cpu, host.reserve(), threshold);
+  // vCPU 0 finds out about the multiply-adds for all (the engine ignores what the others say).
+  if (jit) vm.vm_jit_init(cpu, host.reserve(), threshold, cpu === 0 && fma && fusedMadd() ? 1 : 0);
   const wake = new Int32Array(memory.buffer, vm.vm_wake(cpu) >>> 0, 1);
   // Puts `text` where the engine reads it; returns its length in bytes.
   const boot = (text) => {

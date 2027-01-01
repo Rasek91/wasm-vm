@@ -74,16 +74,19 @@ pub const Jit = struct {
     memory64: bool,
     /// The maximum of the shared memory in wasm pages (the import must declare it).
     max_pages: u64,
+    /// Whether the host's relaxed multiply-adds round once (web/jit.js `fusedMadd`).
+    fma: bool,
     stats: Stats = .{},
     buffer: [max_module_bytes]u8 = undefined,
     scratch: emit.Scratch = undefined,
 
-    pub fn init(jit: *Jit, install: *const fn ([]const u8, u32) bool, table_base: u32, threshold: u32) void {
+    pub fn init(jit: *Jit, install: *const fn ([]const u8, u32) bool, table_base: u32, threshold: u32, fma: bool) void {
         jit.install = install;
         jit.table_base = table_base;
         jit.threshold = @max(threshold, 1);
         jit.memory64 = @sizeOf(usize) == 8;
         jit.max_pages = if (jit.memory64) 262144 else 65536;
+        jit.fma = fma;
         jit.stats = .{};
     }
 
@@ -189,6 +192,7 @@ pub const Jit = struct {
             .code_map = @intFromPtr(m.code.pages.ptr) & mask,
             .crc_tables = @intFromPtr(&crc32.tables) & mask,
             .aes_tables = @intFromPtr(&crypto.tables) & mask,
+            .fma = jit.fma,
         };
     }
 
@@ -425,7 +429,8 @@ test "regions of the bare programs are valid modules" {
         @embedFile("fp16.elf"),
     };
     for (images) |image| {
-        for ([_]bool{ false, true }) |memory64| {
+        // wasm32 and wasm64, and on hosts without and with multiply-adds that round once.
+        for ([_]bool{ false, true, false, true }, [_]bool{ false, false, true, true }) |memory64, fma| {
             const t = try machine.TestMachine.create(gpa, 1 << 20);
             defer t.destroy(gpa);
             const jit = try gpa.create(Jit);
@@ -441,7 +446,7 @@ test "regions of the bare programs are valid modules" {
             };
             Host.memory64_ = memory64;
             Host.modules = 0;
-            jit.init(Host.install, 16, 1);
+            jit.init(Host.install, 16, 1, fma);
             jit.memory64 = memory64;
             jit.max_pages = if (memory64) 262144 else 65536;
             t.jit = jit;

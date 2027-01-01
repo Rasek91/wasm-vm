@@ -319,6 +319,8 @@ pub const Layout = struct {
     crc_tables: u64 = 0,
     /// Wasm address of cpu/a64/crypto.zig `tables`.
     aes_tables: u64 = 0,
+    /// Whether the host's relaxed multiply-adds round once (web/jit.js `fusedMadd`).
+    fma: bool = false,
 
     pub fn addrType(l: Layout) ValType {
         return if (l.memory64) .i64 else .i32;
@@ -369,6 +371,8 @@ pub const Flag = enum(u2) {
     }
 };
 const n_flags = 3;
+/// The labels that `Fn.ifExact` opens.
+pub const exact_levels = 2;
 /// The SIMD&FP registers of `State.v` (V0-V31 and the scratch registers).
 const n_vregs = 32 + 4;
 const l_entry = 1;
@@ -472,7 +476,7 @@ pub fn function(w: *Writer, layout: Layout, regime: Regime, blocks: []const Regi
             if (op == .simd or op == .vload or op == .vstore) break true;
         } else false) break true;
     } else false;
-    const vregs: VRegs = if (has_simd) .find(blocks, scratch, l_v128 + n_vscratch + n_flags) else .{};
+    const vregs: VRegs = if (has_simd) .find(blocks, scratch, l_v128 + n_vscratch + n_flags, layout.fma) else .{};
     const n_v128 = if (has_simd) n_vscratch + n_flags + vregs.count else 0;
 
     const size_at = w.reserve();
@@ -563,9 +567,10 @@ const VRegs = struct {
 
     /// The registers that the `simd` ops (emitted as the region will, into the probe buffer)
     /// and the `vstore`s of `blocks` read, as locals from `first` on.
-    fn find(blocks: []const RegionBlock, scratch: *Scratch, first: u32) VRegs {
+    fn find(blocks: []const RegionBlock, scratch: *Scratch, first: u32, fma: bool) VRegs {
         var w: Writer = .{ .buf = &scratch.probe };
         var probe: emit_simd.Probe = .{ .w = &w };
+        probe.layout.fma = fma;
         for (blocks) |rb| for (rb.block.ops, 0..) |op, k| switch (op) {
             .simd => |o| {
                 w.len = 0;
@@ -1292,6 +1297,35 @@ const Fn = struct {
         emit_simd.op(f.w, .v128_or);
         f.w.local(.local_set, l);
         f.raised |= @as(u3, 1) << @intFromEnum(flag);
+    }
+
+    /// Opens an `if` for when IXC isn't set yet, neither in `state.fpsr` nor raised here since
+    /// (`ifEnd` closes it): what the code in it finds out is of no use otherwise. IXC stays set
+    /// until the guest clears it, so the code mostly doesn't run, and the accumulator keeps what
+    /// `state.fpsr` said.
+    pub fn ifExact(f: *Fn) void {
+        const w = f.w;
+        const l = f.l_flags + @intFromEnum(Flag.ixc);
+        for (0..2) |i| {
+            if (i == 1) {
+                w.local(.local_get, l_state);
+                w.mem(.i64_load, 3, state_fpsr);
+                w.i64Const(fp.ixc);
+                w.op(.i64_and);
+                emit_simd.op(w, .i64x2_splat);
+                w.local(.local_set, l);
+            }
+            w.local(.local_get, l);
+            emit_simd.op(w, .v128_any_true);
+            w.op(.i32_eqz);
+            w.op(.@"if");
+            w.byte(void_block);
+        }
+    }
+
+    /// Closes `ifExact`'s, which has `exact_levels` labels.
+    pub fn ifEnd(f: *Fn) void {
+        for (0..exact_levels) |_| f.w.op(.end);
     }
 
     /// v128 scratch local `i`.
