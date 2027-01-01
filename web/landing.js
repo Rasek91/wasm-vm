@@ -843,6 +843,11 @@ async function chooseFile(cd = false) {
 function dropFiles() {
   const box = byId('drop');
   const files = (e) => e.dataTransfer?.types.includes('Files');
+  // (Every element that gets under the files takes them, too: a drop goes only to what took the last of these events,
+  // and the page may be scrolling.)
+  addEventListener('dragenter', (e) => {
+    if (files(e)) e.preventDefault();
+  });
   addEventListener('dragover', (e) => {
     if (!files(e)) return;
     e.preventDefault();

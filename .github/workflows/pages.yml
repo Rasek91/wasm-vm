@@ -93,10 +93,12 @@ jobs:
             run: zig build e2e -- --url http://127.0.0.1:8000/ --part 1/2
           - name: engine32, 2/2
             run: zig build e2e -- --url http://127.0.0.1:8000/ --part 2/2
-          - name: engine64, 1/2
-            run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2 --part 1/2
-          - name: engine64, 2/2
-            run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2 --part 2/2 --timeout 1500
+          - name: engine64, 1/3
+            run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2 --part 1/3 --timeout 1500
+          - name: engine64, 2/3
+            run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2 --part 2/3 --timeout 1500
+          - name: engine64, 3/3
+            run: zig build e2e -De2e-root=zig-out/site -De2e-image= -- --mem 64 --smp 2 --part 3/3 --timeout 1500
           - name: OCI and desktop
             run: |
               zig build e2e -- --url http://127.0.0.1:8000/ --oci http://127.0.0.1:8000/registry/alpine:3.24

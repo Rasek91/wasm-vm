@@ -156,7 +156,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,disks,iso,export,share,display,link,smp8,bigram] [--part <n>/<m>]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,snapshot,pause,vms,file,disks,iso,export,share,display,bigram,smp8,link] [--part <n>/<m>]
     \\           [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
@@ -166,7 +166,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, iso, @"export", share, display, link, smp8, bigram };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, snapshot, pause, vms, file, disks, iso, @"export", share, display, bigram, smp8, link };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -2234,9 +2234,10 @@ fn writeQcow2(run: *Run, arena: std.mem.Allocator, raw: []const u8, path: []cons
 }
 
 /// Drops the file on the page.
+/// (The drop comes on another element than the events before it, as on a page that scrolls.)
 fn dropFile(p: *Page, arena: std.mem.Allocator, path: []const u8) !void {
-    for ([_][]const u8{ "dragEnter", "dragOver", "drop" }) |event| {
-        _ = try p.cdp.call(arena, p.session, "Input.dispatchDragEvent", .{ .type = event, .x = 400, .y = 400, .data = .{ .items = [0]i32{}, .files = [_][]const u8{path}, .dragOperationsMask = 1 } });
+    for ([_][]const u8{ "dragEnter", "dragOver", "drop" }, [_]u32{ 400, 400, 200 }) |event, y| {
+        _ = try p.cdp.call(arena, p.session, "Input.dispatchDragEvent", .{ .type = event, .x = 400, .y = y, .data = .{ .items = [0]i32{}, .files = [_][]const u8{path}, .dragOperationsMask = 1 } });
     }
 }
 
@@ -2253,7 +2254,7 @@ fn readAgain(p: *Page, arena: std.mem.Allocator, path: []const u8) !void {
     };
     if (std.mem.eql(u8, button, "no")) return p.run.log("(the page may still read the file)", .{});
     _ = try p.evaluate(arena,
-        \\addEventListener('dragover', (e) => e.preventDefault()), addEventListener('drop', async (e) => {
+        \\['dragenter', 'dragover'].forEach((t) => addEventListener(t, (e) => e.preventDefault())), addEventListener('drop', async (e) => {
         \\  e.preventDefault(); e.stopImmediatePropagation(); window.e2eDropped = await e.dataTransfer.items[0].getAsFileSystemHandle();
         \\}, true), ''
     );
