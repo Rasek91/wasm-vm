@@ -218,6 +218,9 @@ pub const Op = enum(u32) {
     i32x4_trunc_sat_f64x2_u_zero = 0xfd,
     f64x2_convert_low_i32x4_s = 0xfe,
     f64x2_convert_low_i32x4_u = 0xff,
+    // Relaxed SIMD, only with `emit.Layout.fma`: a * b + c with one rounding.
+    f32x4_relaxed_madd = 0x105,
+    f64x2_relaxed_madd = 0x107,
     _,
 };
 
@@ -2376,5 +2379,17 @@ pub const Probe = struct {
     pub fn raise(t: *Probe, _: emit.Flag) void {
         op(t.w, .v128_any_true);
         t.w.op(.drop);
+    }
+
+    pub fn ifExact(t: *Probe) void {
+        for (0..emit.exact_levels) |_| {
+            t.w.i32Const(1);
+            t.w.op(.@"if");
+            t.w.byte(emit.void_block);
+        }
+    }
+
+    pub fn ifEnd(t: *Probe) void {
+        for (0..emit.exact_levels) |_| t.w.op(.end);
     }
 };

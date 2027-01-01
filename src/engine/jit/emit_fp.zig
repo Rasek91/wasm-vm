@@ -16,6 +16,11 @@
 //!   for the single precision multiply-add, and conversions back.
 //! - If either fails, nothing has been written yet, and the instruction goes to the helper
 //!   (which still has the fast path in software for the cases inside its ranges).
+//!
+//! The multiply-adds are the host's own where its relaxed SIMD has one that rounds once
+//! (`mulAddFused`; web/jit.js finds out), else emulated. The results are the same bit by bit, so
+//! nothing outside the regions depends on which it is.
+//!
 //! The interpreter (check mode's reference) keeps the software path, so check mode compares the
 //! two.
 //!
@@ -163,29 +168,30 @@ pub const T5 = 9;
 pub const OK = 10;
 pub const IX = 11;
 
-// Emission helpers.
+// Emission helpers. Those called for every wasm operation are never inlined: that would make the
+// engine 14 % larger, and regions aren't emitted faster with it.
 
-pub fn get(f: anytype, i: u32) void {
+pub noinline fn get(f: anytype, i: u32) void {
     f.w.local(.local_get, f.vlocal(i));
 }
 
-pub fn set(f: anytype, i: u32) void {
+pub noinline fn set(f: anytype, i: u32) void {
     f.w.local(.local_set, f.vlocal(i));
 }
 
-pub fn tee(f: anytype, i: u32) void {
+pub noinline fn tee(f: anytype, i: u32) void {
     f.w.local(.local_tee, f.vlocal(i));
 }
 
-pub fn sop(f: anytype, o: Op) void {
+pub noinline fn sop(f: anytype, o: Op) void {
     es.op(f.w, o);
 }
 
-fn fop(f: anytype, l: Lanes, x: FOp) void {
+noinline fn fop(f: anytype, l: Lanes, x: FOp) void {
     es.op(f.w, l.op(x));
 }
 
-pub fn konst(f: anytype, c: u128) void {
+pub noinline fn konst(f: anytype, c: u128) void {
     es.constant(f.w, c);
 }
 
@@ -250,11 +256,25 @@ pub fn bailIf(f: anytype) void {
 
 /// Leaves for the helper unless every lane in `keep` of the mask on the stack is set.
 pub fn bailUnless(f: anytype, keep: u128) void {
-    sop(f, .v128_not);
-    konst(f, keep);
-    sop(f, .v128_and);
-    sop(f, .v128_any_true);
+    notAll(f, keep);
     bailIf(f);
+}
+
+/// As `bailUnless`, inside `levels` more blocks.
+fn bailUnlessIn(f: anytype, keep: u128, levels: u32) void {
+    notAll(f, keep);
+    f.w.op(.br_if);
+    f.w.uleb(levels);
+}
+
+/// Pushes non-zero unless every lane in `keep` of the mask on the stack is set.
+fn notAll(f: anytype, keep: u128) void {
+    sop(f, .v128_not);
+    if (keep != std.math.maxInt(u128)) {
+        konst(f, keep);
+        sop(f, .v128_and);
+    }
+    sop(f, .v128_any_true);
 }
 
 /// Closes the structure: the fast path's end (with its result on the stack, if any), then the
@@ -648,9 +668,17 @@ fn compare(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, c: Compare, absolute: bo
     end(f, k, o, false);
 }
 
-/// Vd = C + X * Y (loaded by the caller, negated as the instruction says), single precision
-/// (FMLA, FMLS, FMADD, FMSUB, FNMADD, FNMSUB), or (FRSQRTS) the half of that.
+/// Vd = C + X * Y (loaded by the caller, negated as the instruction says: FMLA, FMLS, FMADD,
+/// FMSUB, FNMADD, FNMSUB), or (FRSQRTS) the half of that.
 pub fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
+    if (f.layout.fma) return mulAddFused(f, k, o, l, d, halve);
+    if (l.double) return mulAddDouble(f, k, o, l, d, halve);
+    mulAddSingle(f, k, o, l, d, halve);
+}
+
+/// `mulAdd` in single precision: the sum of the exact product in double precision, rounded
+/// again.
+fn mulAddSingle(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
     begin(f, false, true);
     const dl: Lanes = .{ .double = true, .bits = 128 };
     const halves: u32 = if (l.bits == 128) 2 else 1;
@@ -753,16 +781,15 @@ pub fn mulAdd(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) v
     end(f, k, o, false);
 }
 
-/// Vd = C + X * Y (or the half of that), double precision, as `mulAdd`. Wasm
-/// has no fused multiply-add, so it is emulated (Boldo and Melquiond, "Emulation of FMA and
-/// correctly rounded sums: proved algorithms using rounding to odd"): with the exact product
-/// uh + ul (Dekker), th + tl = C + uh (TwoSum) and s + t = tl + ul (TwoSum), the result is
-/// th + RO(tl + ul) rounded to nearest, where RO rounds to odd (s, or if t != 0 and s is even,
-/// its neighbour toward t). It is exact iff t == 0 and the last sum is (`mulAddModel` is the
+/// `mulAdd` in double precision. Wasm has no multiply-add that is sure to round once, so it is
+/// emulated (Boldo and Melquiond, "Emulation of FMA and correctly rounded sums: proved algorithms
+/// using rounding to odd"): with the exact product uh + ul (Dekker), th + tl = C + uh (TwoSum)
+/// and s + t = tl + ul (TwoSum), the result is th + RO(tl + ul) rounded to nearest, where RO
+/// rounds to odd (s, or if t != 0 and s is even, its neighbour toward t). It is exact iff t == 0 and the last sum is (`mulAddModel` is the
 /// same on one lane, tested against cpu/fp.zig). Operands, products and results are kept far
 /// from overflow and from the denormal range (where the splits and the flags would differ);
 /// NaNs, infinities and zero products fail those checks too.
-pub fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
+fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
     begin(f, false, true);
     get(f, X);
     get(f, Y);
@@ -870,6 +897,112 @@ pub fn mulAddDouble(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: b
     inexact(f, l.keep());
     end(f, k, o, false);
 }
+
+/// `mulAdd` on a host whose relaxed multiply-add rounds once: that is the result. Whether it is
+/// exact matters only while IXC is clear, and comes from its error then (Boldo and Muller, "Exact
+/// and approximated error of the FMA"): with the exact product p + e, a + b = C + e and
+/// g + h = p + a (TwoSums), the result's error is ((g - z) + h) + b, where only the last sum can
+/// round, and never to zero. The results are kept from overflow and from the denormal range,
+/// where there are other flags, and where the error is computed, the product too, as its error
+/// must be a number of the format (`fusedModel` is the same on one lane, tested against
+/// cpu/fp.zig).
+fn mulAddFused(f: anytype, k: ir.Ref, o: ir.Simd, l: Lanes, d: u5, halve: bool) void {
+    const r: FusedRanges = if (l.double) .double else .single;
+    const madd: Op = if (l.double) .f64x2_relaxed_madd else .f32x4_relaxed_madd;
+    begin(f, false, true);
+    get(f, X);
+    get(f, Y);
+    get(f, C);
+    sop(f, madd);
+    set(f, R); // z
+    absWithin(f, l, R, r.min, r.max);
+    tee(f, OK);
+    notAll(f, l.keep());
+    f.w.op(.@"if");
+    f.w.byte(emit.void_block);
+    // The other results that are right: the addend plus a zero product, exactly, and a sum that
+    // cancels to zero (not one that is too small: the product's last bit isn't).
+    get(f, OK);
+    isZero(f, l, X);
+    isZero(f, l, Y);
+    sop(f, .v128_or);
+    absBelow(f, l, R, std.math.inf(f64));
+    sop(f, .v128_and);
+    sop(f, .v128_or);
+    isZero(f, l, R);
+    get(f, C);
+    fop(f, l, .abs);
+    konst(f, l.splat(r.low));
+    fop(f, l, .ge);
+    sop(f, .v128_and);
+    sop(f, .v128_or);
+    bailUnlessIn(f, l.keep(), 1);
+    f.w.op(.end);
+
+    f.ifExact();
+    get(f, X);
+    get(f, Y);
+    fop(f, l, .mul);
+    set(f, T0); // p
+    absWithin(f, l, T0, r.low, r.high);
+    absBelow(f, l, C, r.high);
+    sop(f, .v128_and);
+    isZero(f, l, X);
+    isZero(f, l, Y);
+    sop(f, .v128_or); // z is C then, and every error below 0
+    sop(f, .v128_or);
+    bailUnlessIn(f, l.keep(), emit.exact_levels);
+    get(f, X);
+    get(f, Y);
+    get(f, T0);
+    fop(f, l, .neg);
+    sop(f, madd);
+    set(f, T1); // e
+    get(f, C);
+    get(f, T1);
+    fop(f, l, .add);
+    set(f, T2); // a
+    twoSumError(f, l, C, T1, T2);
+    set(f, T4); // b
+    get(f, T0);
+    get(f, T2);
+    fop(f, l, .add);
+    set(f, T5); // g
+    get(f, T5);
+    get(f, R);
+    fop(f, l, .sub);
+    twoSumError(f, l, T0, T2, T5); // h
+    fop(f, l, .add);
+    get(f, T4);
+    fop(f, l, .add);
+    konst(f, 0);
+    fop(f, l, .ne);
+    inexact(f, l.keep());
+    f.ifEnd();
+
+    if (halve) {
+        get(f, R);
+        konst(f, l.splat(0.5));
+        fop(f, l, .mul);
+        set(f, R);
+    }
+    store(f, R, d, l.keep());
+    end(f, k, o, false);
+}
+
+/// The magnitudes `mulAddFused` takes.
+const FusedRanges = struct {
+    /// Results (not tiny when halved, either).
+    min: f64,
+    max: f64,
+    /// Products whose error is a number of the format (its last bit is twice the precision
+    /// below), and addends and products whose sums don't overflow.
+    low: f64,
+    high: f64,
+
+    const single: FusedRanges = .{ .min = 0x1p-125, .max = std.math.floatMax(f32), .low = 0x1p-100, .high = 0x1p125 };
+    const double: FusedRanges = .{ .min = 0x1p-1021, .max = std.math.floatMax(f64), .low = 0x1p-900, .high = 0x1p1000 };
+};
 
 /// Pushes the error of local x + local y, whose rounded sum is local s (TwoSum; uses T3).
 fn twoSumError(f: anytype, l: Lanes, x: u32, y: u32, s: u32) void {
@@ -1142,7 +1275,7 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
             0b0_0_11111, 0b0_1_11111 => { // FRECPS, FRSQRTS: 2 - Vn * Vm, (3 - Vn * Vm) / 2
                 const step: StepFma = .{ .n = n, .m = m, .rsqrt = key == 0b0_1_11111, .double = sz };
                 step.load(f);
-                if (sz) mulAddDouble(f, k, o, l, d, step.rsqrt) else mulAdd(f, k, o, l, d, step.rsqrt);
+                mulAdd(f, k, o, l, d, step.rsqrt);
             },
             0b0_0_11100 => compare(f, k, o, l, .eq, false, n, m, d),
             0b1_0_11100 => compare(f, k, o, l, .ge, false, n, m, d),
@@ -1153,7 +1286,7 @@ fn vectorFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool) bool {
                 if (sz and !q or scalar) return false;
                 const fma: VectorFma = .{ .n = n, .m = m, .d = d, .negate = key == 0b0_1_11001, .double = sz };
                 fma.load(f);
-                if (sz) mulAddDouble(f, k, o, l, d, false) else mulAdd(f, k, o, l, d, false);
+                mulAdd(f, k, o, l, d, false);
             },
             else => return false,
         }
@@ -1425,7 +1558,7 @@ fn indexedFp(f: anytype, k: ir.Ref, o: ir.Simd, scalar: bool, q: bool, u: bool, 
             if (double and !q and !scalar) return false;
             const fma: VectorFma = .{ .n = n, .m = rm, .d = d, .negate = opcode == 0b0101, .element = index, .double = double };
             fma.load(f);
-            if (double) mulAddDouble(f, k, o, l, d, false) else mulAdd(f, k, o, l, d, false);
+            mulAdd(f, k, o, l, d, false);
         },
         else => return false,
     }
@@ -1464,7 +1597,7 @@ fn scalarFp(f: anytype, k: ir.Ref, o: ir.Simd) bool {
         const o0 = insn >> 15 & 1 == 1;
         const fma: ScalarFma = .{ .n = n, .m = m, .a = @truncate(insn >> 10), .negate_addend = o1, .negate_product = o0 != o1, .double = l.double };
         fma.load(f);
-        if (l.double) mulAddDouble(f, k, o, l, d, false) else mulAdd(f, k, o, l, d, false);
+        mulAdd(f, k, o, l, d, false);
         return true;
     }
     if (insn >> 10 & 0x1f == 0b10000) {
@@ -2559,17 +2692,18 @@ test "inlining covers the common FP instructions" {
         0x6ee2_f420, // fminp v0.2d, v1.2d, v2.2d
         0x2e22_c420, // fmaxnmp v0.2s, v1.2s, v2.2s
     };
-    for (insns) |insn| {
-        errdefer std.debug.print("0x{x:0>8}\n", .{insn});
+    for (insns) |insn| for ([_]bool{ false, true }) |fma| {
+        errdefer std.debug.print("0x{x:0>8}, fma {}\n", .{ insn, fma });
         _ = try simd.classify(insn);
         var buf: [16384]u8 = undefined;
         var w: Writer = .{ .buf = &buf };
         var t: es.Probe = .{ .w = &w };
+        t.layout.fma = fma;
         try std.testing.expect(emitInline(&t, 1, .{ .insn = insn, .a = 0 }));
         try std.testing.expect(!t.w.overflow);
         try std.testing.expect(w.len <= es.max_inline_bytes);
         try es.validateProbe(w.written());
-    }
+    };
 }
 
 /// The double precision multiply-add of `mulAddDouble` on one lane, for the tests: the result
@@ -2635,6 +2769,85 @@ test "the emulated double precision multiply-add is the architecture's" {
         if (got[1]) inexact_seen += 1;
     }
     try std.testing.expect(checked > 200_000 and inexact_seen > 100_000 and checked - inexact_seen > 1000);
+}
+
+/// `mulAddFused` on one lane, for the tests: the result, or null where the inline code takes the
+/// helper, if IXC is set already ...
+fn fusedModel(comptime T: type, addend: T, x: T, y: T) ?T {
+    const r: FusedRanges = if (T == f64) .double else .single;
+    const z = @mulAdd(T, x, y, addend);
+    if (@abs(z) >= @as(T, @floatCast(r.min)) and @abs(z) <= @as(T, @floatCast(r.max))) return z;
+    if ((x == 0 or y == 0) and @abs(z) < std.math.inf(T)) return z;
+    if (z == 0 and @abs(addend) >= @as(T, @floatCast(r.low))) return z;
+    return null;
+}
+
+/// ... and if it is clear: whether the result `z` is inexact.
+fn fusedInexact(comptime T: type, addend: T, x: T, y: T, z: T) ?bool {
+    const r: FusedRanges = if (T == f64) .double else .single;
+    const p = x * y;
+    const low: T = @floatCast(r.low);
+    const high: T = @floatCast(r.high);
+    if (!(@abs(p) >= low and @abs(p) <= high and @abs(addend) < high) and x != 0 and y != 0) return null;
+    const a, const b = twoSum(T, addend, @mulAdd(T, x, y, -p));
+    const g, const h = twoSum(T, p, a);
+    return ((g - z) + h) + b != 0;
+}
+
+fn twoSum(comptime T: type, x: T, y: T) struct { T, T } {
+    const s = x + y;
+    const bb = s - x;
+    return .{ s, (x - (s - bb)) + (y - bb) };
+}
+
+test "the host's multiply-add is the architecture's, and its error says whether it is exact" {
+    var prng: std.Random.DefaultPrng = .init(0xf3a);
+    const r = prng.random();
+    inline for (.{ f32, f64 }) |T| {
+        const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+        const fraction = std.math.floatMantissaBits(T);
+        const bias = std.math.floatExponentMax(T);
+        const ranges: FusedRanges = if (T == f64) .double else .single;
+        // The ends of the ranges and of the format, as exponents.
+        const ends = [_]i32{ 0, 1 - bias, 2 - bias, 3 - bias, -fraction, fraction, bias, bias - 1, std.math.ilogb(ranges.low), std.math.ilogb(ranges.high) };
+        var results: u32 = 0;
+        var inexact_seen: u32 = 0;
+        var exact_seen: u32 = 0;
+        for (0..1_000_000) |i| {
+            var v: [3]T = undefined;
+            for (&v) |*x| {
+                x.* = @bitCast(r.int(U)); // NaNs, infinities and denormals too
+                if (i % 16 != 0) x.* = std.math.ldexp(@as(T, if (i % 3 == 0) @floatFromInt(r.int(i8)) else @bitCast(r.int(U) >> 1 & (1 << fraction) - 1 | bias << fraction)), r.intRangeAtMost(i32, -4, 4));
+            }
+            var x, const y, var c = v;
+            if (i % 2 == 0) {
+                // The product's exponent at one of the ends, or the addend's or the result's.
+                x = std.math.ldexp(x, ends[r.uintLessThan(usize, ends.len)] + r.intRangeAtMost(i32, -2, 2));
+                c = std.math.ldexp(c, ends[r.uintLessThan(usize, ends.len)] + r.intRangeAtMost(i32, -2, 2));
+            }
+            switch (r.uintLessThan(u32, 8)) {
+                0 => c = -(x * y),
+                1 => c = @bitCast(@as(U, @bitCast(-(x * y))) +% r.int(u3)),
+                2 => c = x * y * std.math.ldexp(@as(T, 1), r.intRangeAtMost(i32, -2 * fraction - 4, 2 * fraction + 4)),
+                3 => c = 0,
+                4 => if (r.uintLessThan(u32, 8) == 0) {
+                    x = -0.0;
+                },
+                else => {},
+            }
+            const z = fusedModel(T, c, x, y) orelse continue;
+            var env: fp.Env = .{ .fpcr = 0 };
+            const want = fp.mulAdd(U, @bitCast(c), @bitCast(x), @bitCast(y), &env);
+            errdefer std.debug.print("{x} + {x} * {x}: {x}, want {x}, flags {x}\n", .{ c, x, y, z, @as(T, @bitCast(want)), env.flags });
+            try std.testing.expectEqual(want, @as(U, @bitCast(z)));
+            try std.testing.expectEqual(0, env.flags & ~fp.ixc); // no overflow, no underflow
+            results += 1;
+            const inexact_ = fusedInexact(T, c, x, y, z) orelse continue;
+            try std.testing.expectEqual(@as(u32, if (inexact_) fp.ixc else 0), env.flags);
+            if (inexact_) inexact_seen += 1 else exact_seen += 1;
+        }
+        try std.testing.expect(results > 500_000 and inexact_seen > 200_000 and exact_seen > 50_000);
+    }
 }
 
 /// The estimates of `estimate` on one lane, as the inline code computes them (f32 arithmetic

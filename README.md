@@ -533,6 +533,11 @@ pointer authentication and BTI, whose hints do nothing. For the kernel
 it's ARMv8.0 with PAN (no VHE or hardware access flag) and 4K pages. A guest resumed from an older
 build's snapshot sees the new features once it boots again.
 
+Compilers for arm64 make most `a * b + c` of a program one instruction that rounds once (FMADD,
+FMLA). Where the browser has relaxed SIMD and the host's CPU does the same (x86 with FMA3, arm64),
+those use it, several times as fast as the emulation that is used elsewhere. The results are the
+same to the last bit, so a snapshot or a recording goes from one host to the other.
+
 Or boot a whole system from a disk image: `wasm-vm image` turns a root filesystem (a directory,
 e.g. an extracted Alpine minirootfs with packages, or a disk image) into an ext4 disk cut into
 compressed, content-addressed chunks, plus `vm.json` with the kernel, a small initramfs (an `/init`

@@ -4,12 +4,18 @@
 // (Node can't load the wasm64 engine: its JIT modules need memory64 + table64, so that build is
 // tested in Chrome only.)
 //
-//   node test/node/bare.mjs <zig-out>
+// The JIT has two ways for multiply-adds, by what the host's relaxed SIMD does (web/jit.js
+// `fusedMadd`): programs with them also run with the emulation where the host has the other one
+// (without FMA3 or NEON, that is what every run uses). test/node/fma.mjs runs them in each of
+// V8's compilers.
+//
+//   node test/node/bare.mjs <zig-out> [<program>,...]
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { engineState } from '../../web/snapshot.js';
+import { fusedMadd } from '../../web/jit.js';
 import { createVm, layout, memoryDescriptor } from '../../web/vm.js';
 
 const BUDGET = 100_000;
@@ -64,18 +70,27 @@ async function main() {
     jit: { jit: true, check: false, threshold: 32 },
     check: { jit: true, check: true, threshold: 1 },
   };
+  const fused = fusedMadd();
+  console.log(`     relaxed SIMD's multiply-adds ${fused ? 'round once: the JIT uses them' : 'are missing or round twice: the JIT emulates them'}`);
+  const emulated = {
+    'jit, emul.': { ...modes.jit, fma: false },
+    'check, emul.': { ...modes.check, fma: false },
+  };
+  const multiplyAdds = ['simd', 'fp16'];
+  const only = process.argv[3]?.split(',');
+  const chosen = (list) => Object.entries(list).filter(([name]) => !only || only.includes(name));
   const ramPages = 1024;
 
   let failed = 0;
   const report = (ok, name, mode, stop, output, rest) => {
     if (!ok) failed++;
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name.padEnd(8)} ${mode.padEnd(11)} ${stop} ${JSON.stringify(output)} ${rest}`);
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name.padEnd(8)} ${mode.padEnd(12)} ${stop} ${JSON.stringify(output)} ${rest}`);
   };
 
-  for (const [name, want] of Object.entries(programs)) {
+  for (const [name, want] of chosen(programs)) {
     // A checksum must be the same in every mode (the JIT's code against the interpreter).
     let first;
-    for (const [mode, options] of Object.entries(modes)) {
+    for (const [mode, options] of Object.entries({ ...modes, ...(fused && multiplyAdds.includes(name) ? emulated : {}) })) {
       const { pages, enginePages } = layout(ramPages, options.check);
       const memory = new WebAssembly.Memory(memoryDescriptor('32', pages, 65536));
       const vm = await createVm({ module, memory, mem: '32', enginePages, ramPages, ...options });
@@ -106,7 +121,7 @@ async function main() {
   // 4 vCPUs, or 2 on hosts with fewer than 8 cores (CI): spinning vCPUs on oversubscribed host
   // cores wait for preempted lock holders for whole OS time slices.
   const nCpus = availableParallelism() >= 8 ? 4 : 2;
-  for (const [name, want] of Object.entries(smp)) {
+  for (const [name, want] of chosen(smp)) {
     for (const mode of ['interpreter', 'jit']) {
       const options = modes[mode];
       const { pages, enginePages } = layout(ramPages, false, nCpus);

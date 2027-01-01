@@ -511,7 +511,7 @@ fn simdOp(r: *Reader, c: *Checker, addr: T, memory64: bool) Error!void {
         .f64x2_convert_low_i32x4_u,
         => try c.unary(.v128, .v128),
         .v128_any_true => try c.unary(.v128, .i32),
-        .v128_bitselect => {
+        .v128_bitselect, .f32x4_relaxed_madd, .f64x2_relaxed_madd => {
             _ = try c.pop(.v128);
             try c.binary(.v128, .v128);
         },
