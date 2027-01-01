@@ -11,7 +11,7 @@
  *   - tells the page that the desktop is up ("R XFCE"): once a window of the class given with
  *     --ready-class (the session's first terminal) is managed (the window manager's
  *     _NET_CLIENT_LIST has it), which it makes the active window (with the keyboard), or
- *     --ready-timeout seconds after it started;
+ *     --ready-timeout seconds after it started (that window gets the keyboard once it comes);
  *   - follows the page's display size: when an output is plugged in or unplugged (the page's
  *     resize, src/engine/dev/virtio/gpu.zig: the output is unplugged and plugged in again with the
  *     new mode), `xrandr --auto` gives the connected ones their preferred mode and turns off the
@@ -95,7 +95,7 @@ static size_t last_len;
 
 static const char *ready_class = "xfce4-terminal";
 static const char *desktop_name = "XFCE";
-static bool ready_sent;
+static bool ready_sent, activated;
 static long long ready_deadline, randr_due;
 /* The outputs' connection states as last seen (a few outputs at most). */
 static struct { xcb_randr_output_t output; uint8_t connection; } outputs[8];
@@ -468,11 +468,13 @@ activate(xcb_window_t w)
 }
 
 /* Whether the window manager manages a window of class ready_class (WM_CLASS's instance or class):
- * the desktop is up then, and that window gets the keyboard. */
+ * the desktop is up then, and that window gets the keyboard, once (after ready_deadline too: on a
+ * slow machine the page has been told already, and only a click would give the window the
+ * keyboard). */
 static void
 check_clients(void)
 {
-	if (ready_sent)
+	if (activated)
 		return;
 	xcb_get_property_reply_t *r = xcb_get_property_reply(conn,
 		xcb_get_property(conn, false, root, atoms[NET_CLIENT_LIST], XCB_ATOM_WINDOW, 0, 1024), NULL);
@@ -480,7 +482,7 @@ check_clients(void)
 		return;
 	xcb_window_t *list = xcb_get_property_value(r);
 	int n = xcb_get_property_value_length(r) / 4;
-	for (int i = 0; i < n && !ready_sent; i++) {
+	for (int i = 0; i < n && !activated; i++) {
 		xcb_get_property_reply_t *c = xcb_get_property_reply(conn,
 			xcb_get_property(conn, false, list[i], XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 0, 64), NULL);
 		if (!c)
@@ -492,8 +494,9 @@ check_clients(void)
 			int end = at;
 			while (end < len && v[end])
 				end++;
-			if (!ready_sent && (size_t)(end - at) == strlen(ready_class) && strncasecmp(v + at, ready_class, end - at) == 0) {
+			if (!activated && (size_t)(end - at) == strlen(ready_class) && strncasecmp(v + at, ready_class, end - at) == 0) {
 				activate(list[i]);
+				activated = true;
 				send_ready();
 			}
 			at = end + 1;
