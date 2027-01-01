@@ -50,6 +50,8 @@ body:has(#display.closed) :is(#keys-button, #keys-menu, #view-button, #view-menu
 #sound-menu { top: calc(100% + 2px); left: 6px; width: 220px; }
 #sound-menu label { padding: 4px 10px 0; color: var(--muted); font-size: 13px; }
 #sound-menu input { min-height: 32px; padding: 0 4px; border: 0; background: none; accent-color: var(--accent); }
+/* The microphone is on (mic.js): in words at any width, and the button like no other */
+#mic-button.on { color: #fff; background: #c62828; border-color: transparent; font-weight: 600; }
 #clipboard-button.new { color: var(--accent-text); background: var(--accent); border-color: transparent; }
 /* The network's state in a word or two (main.js netBadge: its class is error, warn, ok or none) */
 #net-state { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 34vw; height: 26px; padding: 0 10px;
@@ -306,7 +308,7 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #bar > :not(.grow) { flex-shrink: 0; }
 [data-bar~="1"] #power-actions .btn { width: 34px; padding: 0; gap: 0; font-size: 0; }
 [data-bar~="1"] #power-actions .btn::before { width: 17px; height: 17px; }
-[data-bar~="2"] #bar > .btn:not(#ts-login, #ts-restart) { width: 36px; padding: 0; gap: 0; font-size: 0; }
+[data-bar~="2"] #bar > .btn:not(#ts-login, #ts-restart, #mic-button.on) { width: 36px; padding: 0; gap: 0; font-size: 0; }
 [data-bar~="2"] #bar > .btn::before { width: 18px; height: 18px; }
 [data-bar~="2"] #log-button .count { position: absolute; top: -4px; right: -4px; }
 /* Then (and in a narrow window, or a phone in landscape) the power controls and the tools are in
@@ -333,7 +335,7 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
   .brand { padding: 4px; margin-right: 0; }
   #bar > .btn { min-height: 34px; }
   /* (A little narrower before the bar takes another row.) */
-  [data-bar] #bar > .btn:not(#ts-login, #ts-restart) { flex-shrink: 1; min-width: 32px; }
+  [data-bar] #bar > .btn:not(#ts-login, #ts-restart, #mic-button.on) { flex-shrink: 1; min-width: 32px; }
   #net-state { max-width: 40vw; }
   #ts-login, #ts-restart { min-height: 32px; padding: 0 10px; font-size: 13px; }
   #exit-node { max-width: 30vw; }

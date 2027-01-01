@@ -156,6 +156,9 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   folders are shared while the machine runs, one of them read-only, and removed with a file of it open.
 - `sound`: `aplay` of a sine of 4 s, a WAV file the page put into the shared folder: it takes 4 s, and
   the page plays it along, which isn't silence; "Mute" mutes it.
+- `microphone`: `arecord` of 3 s from the browser's fake microphone, which beeps: silence, and the
+  browser isn't asked, until "Mic" in the bar is clicked; then it isn't silent; another click stops
+  it and the guest records silence again.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
   redraws the canvas; what the guest copies before that waits behind the Clipboard button, after
@@ -1440,16 +1443,26 @@ back (at once on `sync` or fsync, else within about 30 s), so sync before using 
 With it `cat` of a 12.6 MB file from OPFS or a picked folder runs at about 90 MB/s with smp=1
 (40-50 with smp=4), `cp` into the share at about 40 (20).
 
-A Linux guest has a sound card (virtio-snd; not in check mode): one playback stream, 48 kHz stereo,
-16 bits, to which ALSA converts what programs play. Linux's driver is `virtio_snd` (a module in
-Alpine's linux-virt), and the demo images have `aplay` and `speaker-test`. The page plays it with an
-AudioWorklet, 30 to 80 ms after the guest, plus the browser's own delay. Once the guest uses the
-card, "Sound" in the bar has the volume and "Mute" (remembered). Browsers allow sound only after a
-click or a key in the page: a guest that plays before that isn't held up, and the page says to click.
-Its programs never wait for the page: the card keeps the time of this computer's clock, whether
-anybody hears it or not, and stands still while the machine is paused. After a pause or a resume the
-guest's clock catches up only once the sound is over. A machine resumed from a snapshot of an older
-version has no sound card until its next boot.
+A Linux guest has a sound card (virtio-snd; not in check mode): a playback stream and a recording
+one, 48 kHz stereo, 16 bits, to which ALSA converts what programs play and record. Linux's driver
+is `virtio_snd` (a module in Alpine's linux-virt), and the demo images have `aplay`, `arecord` and
+`speaker-test`. The page plays it with an AudioWorklet, 30 to 80 ms after the guest, plus the
+browser's own delay. Once the guest uses the card, "Sound" in the bar has the volume and "Mute"
+(remembered). Browsers allow sound only after a click or a key in the page: a guest that plays
+before that isn't held up, and the page says to click. Its programs never wait for the page: the
+card keeps the time of this computer's clock, whether anybody hears it or not, and stands still
+while the machine is paused. After a pause or a resume the guest's clock catches up only once the
+sound is over. A machine resumed from a snapshot of an older version has no sound card until its
+next boot, or one that only plays.
+
+What the guest records is silence until you turn the microphone on: "Mic" in the bar, once the
+guest uses the card. Only that click makes the page ask the browser for it, and it's off again in
+every new page. While it's on, the button says "Mic on"; a click turns it off, which ends the
+browser's access too. So do a pause (the page then offers to turn it on again), Suspend and a power
+off; over a reboot it stays on. For a machine from another site or from a file the page asks first,
+and says whose it is. What you say goes to the guest alone, about 30 ms later (its programs buffer
+more), and not into the page's log. A snapshot has none of it but what the guest has recorded in
+its own memory.
 
 Give the guest a screen: with `#display=` in the page's URL it gets a virtio-gpu (2D, one
 scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tablet and mouse fed

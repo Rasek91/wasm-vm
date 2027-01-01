@@ -5,10 +5,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { H, HEADER_BYTES, LATE, RING_FRAMES, RUNNING, RingReader, START } from '../../web/sound-worklet.js';
+import { M } from '../../web/mic-worklet.js';
 import { SoundHost, gainOf, savedVolume } from '../../web/sound.js';
 
 const QUANTUM = 128;
 const ADDRESS = 4096;
+const MIC = 6144;
 
 // The engine's side: frames that count up from 1 (left; right is their negative), so each one heard
 // says which it is. `clock` moves the guest's clock on.
@@ -184,7 +186,8 @@ const tests = {
     const state = new Int32Array(memory.buffer, ADDRESS, 16);
     let next = -1;
     const said = [];
-    const host = new SoundHost({ soundRing: () => ADDRESS, soundPoll: () => next }, memory, (m) => said.push(m));
+    const host = new SoundHost({ soundRing: () => ADDRESS, soundMic: () => MIC, soundPoll: () => next }, memory, (m) => said.push(m));
+    assert.equal(host.begin(), MIC);
     host.poll();
     assert.deepEqual([host.playing, host.sleep(100)], [false, 100]);
     state[H.state] = RUNNING;
@@ -195,7 +198,10 @@ const tests = {
     state[H.state] = 0;
     next = -1;
     host.poll();
-    assert.deepEqual(said, [{ type: 'sound', state: RUNNING }, { type: 'sound', state: 0 }]);
+    Atomics.store(new Int32Array(memory.buffer, MIC, 16), M.state, RUNNING);
+    host.poll();
+    host.poll();
+    assert.deepEqual(said, [{ type: 'sound', state: RUNNING, recording: 0 }, { type: 'sound', state: 0, recording: 0 }, { type: 'sound', state: 0, recording: RUNNING }]);
     assert.deepEqual([host.playing, host.sleep(100)], [false, 100]);
   },
 
