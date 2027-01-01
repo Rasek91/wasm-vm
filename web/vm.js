@@ -32,8 +32,9 @@ const INPUT_KINDS = ['keyboard', 'tablet', 'mouse']; // dev/virtio/input.zig Kin
 // maps and the snapshot buffer (44 MiB), per vCPU its state,
 // block cache, JIT and stack (main.zig cpu_heap_bytes, 32 MiB), with a network card its stack
 // (main.zig net_heap_bytes, 24 MiB), with a shared directory its 9P server (main.zig
-// share_heap_bytes, 8 MiB), with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB), and
-// with its 3D side (gpu=virgl or venus) the ring to the renderer (main.zig virgl_heap_bytes, 9 MiB).
+// share_heap_bytes, 8 MiB), with a display its pool (main.zig gpu_heap_bytes, 64 MiB + 64 KiB; the
+// `large` one, for modes above 2560x1600, takes gpu_large_bytes more, 128 MiB), and with its 3D side
+// (gpu=virgl or venus) the ring to the renderer (main.zig virgl_heap_bytes, 9 MiB).
 // vm_init, vm_net_attach, vm_p9_attach, vm_gpu_attach and vm_gpu_virgl fail if they outgrow this.
 // With gpu=venus the device's host-visible window takes VENUS_WINDOW_PAGES after the RAM (virgl.zig),
 // and the code map 16 KiB more of the engine's part.
@@ -42,6 +43,7 @@ const ENGINE_CPU_PAGES = 512;
 const ENGINE_NET_PAGES = 384;
 const ENGINE_SHARE_PAGES = 128;
 const ENGINE_GPU_PAGES = 1025;
+const ENGINE_GPU_LARGE_PAGES = 2048;
 const ENGINE_VIRGL_PAGES = 144;
 export const VENUS_WINDOW_PAGES = 2048; // 128 MiB
 // The base part has room for the code maps (vm/machine.zig CodeMap: a byte per 4 KiB of RAM, another
@@ -52,11 +54,11 @@ const MAPPED_PAGES = 4096;
 
 // Memory layout in wasm pages: the engine first, then the guest RAM, then (check mode) the
 // reference interpreter's copy of it, or (gpu=venus, never in check mode) the 3D display's window.
-export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false, virgl = false, venus = false) {
+export function layout(ramPages, check, nCpus = 1, net = false, share = false, display = false, virgl = false, venus = false, large = false) {
   const windowPages = display && venus && !check ? VENUS_WINDOW_PAGES : 0;
   const mapPages = Math.ceil(Math.max(0, ramPages - BASE_RAM_PAGES) / MAPPED_PAGES) * (check || windowPages > 0 ? 2 : 1);
   const enginePages = ENGINE_BASE_PAGES + mapPages + nCpus * ENGINE_CPU_PAGES + (net ? ENGINE_NET_PAGES : 0) +
-    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES : 0) + (display && (virgl || venus) ? ENGINE_VIRGL_PAGES : 0);
+    (share ? ENGINE_SHARE_PAGES : 0) + (display ? ENGINE_GPU_PAGES + (large ? ENGINE_GPU_LARGE_PAGES : 0) : 0) + (display && (virgl || venus) ? ENGINE_VIRGL_PAGES : 0);
   return { enginePages, ramPages, windowPages, pages: enginePages + ramPages * (check ? 2 : 1) + windowPages };
 }
 
@@ -278,9 +280,10 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     shareStats: () => Object.fromEntries(SHARE_STATS.map((name, i) => [name, Number(vm.vm_p9_stat(i))])),
 
     // Gives the machine its display (virtio-gpu in the next virtio-mmio slot, before boot) with the
-    // mode width x height; returns the address of what the page reads of it (gpu.zig Display).
-    attachGpu(width, height) {
-      expect('vm_gpu_attach', vm.vm_gpu_attach(width, height));
+    // mode width x height and, for modes above 2560x1600, the `large` pool; returns the address of what
+    // the page reads of it (gpu.zig Display).
+    attachGpu(width, height, large = false) {
+      expect('vm_gpu_attach', vm.vm_gpu_attach(width, height, large ? 1 : 0));
       return vm.vm_gpu_display() >>> 0;
     },
 

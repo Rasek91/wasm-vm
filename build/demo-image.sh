@@ -99,8 +99,9 @@ case $DEMO in
     # Only their headers, for wasmvm-clipboard.so and wasmvm-x11-agent: not installed.
     BUILD_PACKAGES="weston-dev wayland-dev pixman-dev libxkbcommon-dev libxcb-dev"
     RAM=1024
-    # The page shows its display by default (vm.json "display": #display=1 without one in the URL).
-    VM_DISPLAY=1
+    # The page shows its display by default, as large as the page (vm.json "display": #display=auto
+    # without one in the URL).
+    VM_DISPLAY=auto
     DISK=4096
     ;;
   *) echo "DEMO=$DEMO: alpine (the default) or desktop" >&2; exit 2 ;;
