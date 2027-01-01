@@ -62,6 +62,7 @@ import { InputLog } from './replay.js';
 // and a branch per byte) can't fill the engine's 64 KiB PL011 buffer between two drains.
 const BUDGET = 100_000;
 const SLICE_MS = 20; // return to the event loop this often
+const INPUT_EVERY_MS = 10; // input from the page ends a slice early, at most this often
 const MAX_IDLE_MS = 100; // WFI without an armed timer, or powered off: look again this often
 const IDLE_PROGRESS_MS = 250; // an idle vCPU tells the page how it's doing at most this often
 const DISK_SLICE_MS = 2; // while disk chunks are on their way: return to the event loop this often
@@ -112,6 +113,19 @@ const getPool = () => (pool ??= snapshots().then((s) => s.Pool.start(machine.mem
   throw e;
 }));
 let thisCpu = -1;
+// vCPU 0's worker, not in check mode: input from the page (terminal, keyboard, pointer) ends a slice
+// early instead of waiting up to SLICE_MS for its end. A slice can't see messages, only the shared
+// memory: `inputSent` is the number of the page's last input message. Only the page writes it (main.js
+// sendInput), after it posted that message, which has the number too (`nth`); `inputSeen` is the
+// number of the last one handled here (it may be ahead for a moment). While `inputSent` is ahead,
+// a message is in the queue: the slice ends, and the queue is handled before the next one. Nobody
+// clears anything, so no input is missed because another one was being handled just then.
+// A flood of input must not cost the guest its speed: input ends a slice only INPUT_EVERY_MS after it
+// ended one (`inputFrom`). (The network's messages never do: they'd cost throughput.)
+let inputSent = null;
+let inputSeen = 0;
+let inputFrom = 0;
+const inputWaits = () => inputSent !== null && ((Atomics.load(inputSent, 0) - inputSeen) | 0) > 0;
 // Resuming a snapshot (main.js gives the workers `clockJump`, shared by them all, unless check mode):
 // the guest's clock goes on from the snapshot's, then catches up with the time the snapshot sat
 // (unless ?catchup=0), as if the guest had slept that long. So does the time the page was hidden,
@@ -159,6 +173,7 @@ let ended = false;
 let powerKeyboard = null;
 
 onmessage = ({ data }) => {
+  if (data.nth !== undefined) inputSeen = data.nth;
   switch (data.type) {
     case 'pause':
       pauses.add(data.reason ?? 'snapshot');
@@ -581,8 +596,9 @@ async function snapshot(meta) {
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
   ramPages, jit, threshold, check, timeOrigin, rtc = null, image, place, network, shared, screen, sound: hasSound = false, overlay = true, imageId, resume, restore = null,
-  replay = null, fetchCa = null, container = null, cd = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
+  replay = null, fetchCa = null, container = null, cd = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false, inputSent: sent = null }) {
   thisCpu = cpu;
+  inputSent = sent;
   quickCatchUp = quick;
   if (clockJump) {
     clockShared = { f: new Float64Array(clockJump, 0, 3 + nCpus), steps: new Int32Array(clockJump, 8 * (3 + nCpus), 1 + nCpus), nCpus };
@@ -597,7 +613,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     () => performance.timeOrigin + performance.now() - timeOrigin;
 
   // Time in vm_run (for MIPS), asleep in WFI, and (check mode) waiting for the host's replies.
-  const clock = { ms: 0, idleMs: 0, idles: 0, hostMs: 0, hostWaits: 0, started: 0, insns0: 0, posted: 0 };
+  const clock = { ms: 0, idleMs: 0, idles: 0, hostMs: 0, hostWaits: 0, started: 0, insns0: 0, posted: 0, ran: 0 };
   if (cpu === 0) {
     const rngSeed = seed === null ? crypto.getRandomValues(new Uint8Array(64)) : seedBytes(seed);
     // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`;
@@ -767,7 +783,7 @@ function run(vm, clock, now, port, check) {
       gpu?.poll();
       sound?.poll();
       if (check) owed = hostOwed();
-    } while (stop === 'budget' && !owed && !halting && performance.now() < deadline);
+    } while (stop === 'budget' && !owed && !halting && performance.now() < (inputWaits() ? Math.min(inputFrom, deadline) : deadline));
   }
   if (halting && !failed) {
     stop = halting;
@@ -801,7 +817,14 @@ function run(vm, clock, now, port, check) {
       run(vm, clock, now, port, check);
     });
   } else if (stop === 'budget') {
-    postMessage({ type: 'running', ...progress(), stats: vm.stats() });
+    // Ended early: by input. Such slices don't make more messages: collecting all the counters costs
+    // about as much as the rest of a slice's end.
+    const early = end < deadline;
+    if (early) inputFrom = end + INPUT_EVERY_MS;
+    if (!early || end - clock.ran >= SLICE_MS) {
+      clock.ran = end;
+      postMessage({ type: 'running', ...progress(), stats: vm.stats() });
+    }
     port.postMessage(null);
   } else if (stop === 'idle') {
     // WFI (or off): sleep until woken or the next timer interrupt is due.

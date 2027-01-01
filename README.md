@@ -103,6 +103,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   nothing to do.
 - `overlay`: a file written and synced, the page reloaded: the file is still there, the disk's
   overlay in OPFS.
+- `input`: keys typed into the terminal while every vCPU is busy (`yes`): their echoes take a few
+  milliseconds, not a run slice's 20.
 - `full`: the browser's quota used up while the guest writes: the machine pauses, and once there's
   room again Retry goes on, the file is whole (also after a reload) and the guest saw no error.
 - `reboot`: a file written and synced, `reboot`: the machine starts again in the same tab, back

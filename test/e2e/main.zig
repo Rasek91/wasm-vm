@@ -20,6 +20,8 @@
 //!   overlay   a file written and synced, the page reloaded (it asks first: beforeunload,
 //!             answered "leave"): the file is still there (the disk overlay in OPFS)
 //!             First the status line's disk light: it goes on as `dd` reads the disk, and off after it
+//!   input     keys typed into the terminal while every vCPU is busy (`yes`): their echoes are back
+//!             well before a run slice's 20 ms are over (web/worker.js inputSent)
 //!   full      the browser's storage full (a file of ballast in OPFS, the origin's quota lowered over
 //!             DevTools) while the guest writes: the machine pauses with the page's card, a Retry
 //!             without room says so, and once the ballast is gone Retry goes on: the file is whole,
@@ -169,7 +171,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,disks,iso,export,share,display,sound,bigram,smp8,link] [--part <n>/<m>]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,disks,iso,export,share,display,sound,bigram,smp8,link,input] [--part <n>/<m>]
     \\           [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
@@ -179,7 +181,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, disks, iso, @"export", share, display, sound, bigram, smp8, link };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, disks, iso, @"export", share, display, sound, bigram, smp8, link, input };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -550,6 +552,7 @@ fn e2e(run: *Run) !void {
                 .ports => ports(&page, arena),
                 .apk => apk(&page, arena),
                 .overlay => overlay(&page, arena),
+                .input => busyInput(&page, arena),
                 .full => storageFull(&page, arena),
                 .reboot => reboot(&page, arena),
                 .agent => agent(&page, arena),
@@ -1258,6 +1261,45 @@ fn overlayInOpfs(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     p.run.log("ok: the disk's overlay is in OPFS: {s}", .{overlay_state});
+}
+
+/// A key typed into the terminal while the guest is busy: its echo takes the guest a few ms, not the
+/// 10 ms and more (half a run slice, and the echo) it takes when input waits for the slice's end. The
+/// median of 30 keys, and the best of three tries: other programs of this machine only add to it.
+fn busyInput(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .plain);
+    const echo_js =
+        \\(async () => {
+        \\  const term = window.vmTerminal;
+        \\  const ms = [];
+        \\  for (let i = 0; i < 30; i++) {
+        \\    await new Promise((resolve) => setTimeout(resolve, 50 + 40 * Math.random()));
+        \\    const from = performance.now();
+        \\    await new Promise((resolve) => {
+        \\      const seen = term.onWriteParsed(() => (seen.dispose(), resolve()));
+        \\      term.input('x', true);
+        \\    });
+        \\    ms.push(performance.now() - from);
+        \\  }
+        \\  term.input('\x15', true);
+        \\  return ms.sort((a, b) => a - b)[15].toFixed(1);
+        \\})()
+    ;
+    const idle = try p.evaluate(arena, echo_js);
+    _ = try p.check(arena, .{ .command = "for i in $(seq $(nproc)); do (yes > /dev/null 2>&1 &); done; sleep 1" });
+    const most_ms = 10;
+    var best: f64 = std.math.inf(f64);
+    for (0..3) |_| {
+        best = @min(best, std.fmt.parseFloat(f64, try p.evaluate(arena, echo_js)) catch return error.BadAnswer);
+        if (best < most_ms) break;
+    }
+    _ = try p.check(arena, .{ .command = "killall yes" });
+    if (best >= most_ms) {
+        run.log("FAIL: a key's echo takes {d} ms while the guest is busy (idle: {s} ms), not under {d}", .{ best, idle, most_ms });
+        return error.CheckFailed;
+    }
+    run.log("ok: a key's echo takes {d} ms while the guest is busy (idle: {s} ms)", .{ best, idle });
 }
 
 /// The browser's storage full while the guest writes: the machine waits for room instead of getting
