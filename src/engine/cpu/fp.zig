@@ -9,13 +9,13 @@
 //! - Results are exact values rounded once (multiply-add is fused).
 //! - Tininess is detected before rounding; an inexact tiny result raises UFC.
 //! - FZ flushes single and double denormal inputs to zero (raising IDC) and tiny results to
-//!   zero (raising UFC but not IXC). Half precision ignores FZ (FZ16 is not implemented, nor
-//!   is half-precision arithmetic: halves only appear in conversions).
+//!   zero (raising UFC but not IXC). FZ16 does the same for half precision, but its inputs
+//!   raise nothing. The conversions between formats never flush halves.
 //! - NaNs: a signaling NaN operand raises IOC and wins over quiet ones, the first operand over
 //!   later ones; the result is that NaN made quiet, or the default NaN if DN is set. Invalid
 //!   operations give the default NaN.
 //! - AHP makes conversions to and from half precision use the alternative format (no infinities
-//!   or NaNs).
+//!   or NaNs). Half precision arithmetic ignores it.
 //! - Exception traps are not implemented (FPCR's trap enables are RAZ/WI).
 
 const std = @import("std");
@@ -26,8 +26,9 @@ pub const fpcr_ahp = 1 << 26;
 pub const fpcr_dn = 1 << 25;
 pub const fpcr_fz = 1 << 24;
 pub const fpcr_rmode_shift = 22;
-/// The writable bits of FPCR: AHP, DN, FZ and RMode.
-pub const fpcr_mask = 0x07c0_0000;
+pub const fpcr_fz16 = 1 << 19;
+/// The writable bits of FPCR: AHP, DN, FZ, RMode and FZ16.
+pub const fpcr_mask = 0x07c8_0000;
 
 // FPSR cumulative flags.
 pub const ioc: u32 = 1 << 0;
@@ -66,12 +67,14 @@ pub const Env = struct {
         return @enumFromInt(@as(u2, @truncate(e.fpcr >> fpcr_rmode_shift)));
     }
 
-    fn fz(e: *const Env) bool {
-        return e.fpcr & fpcr_fz != 0;
+    /// Whether denormals of format `T` are flushed to zero.
+    fn fz(e: *const Env, comptime T: type) bool {
+        return e.fpcr & (if (T == u16) fpcr_fz16 else fpcr_fz) != 0;
     }
 
-    /// Whether `fp_fast.zig` may do a single or double precision operation.
-    fn useFast(e: *const Env, comptime T: type) bool {
+    /// Whether `fp_fast.zig` may do an operation: a single or double precision one (inline, so
+    /// that nothing of it is compiled for half precision).
+    inline fn useFast(e: *const Env, comptime T: type) bool {
         return T != u16 and e.fast and fast.applies(e.fpcr);
     }
 };
@@ -136,22 +139,27 @@ const Num = struct {
     }
 };
 
-/// FPUnpack: flushes single and double denormals to zero if FZ (raising IDC). Half precision
-/// uses the alternative format if AHP.
+/// FPUnpack: flushes denormals to zero if FZ (raising IDC) or, half precision, FZ16.
 fn unpack(comptime T: type, x: T, env: *Env) Num {
+    return unpackAs(T, x, env, false);
+}
+
+/// FPUnpack, or with `cv` FPUnpackCV, for the conversions between formats: a half is never
+/// flushed, and in the alternative format if AHP.
+fn unpackAs(comptime T: type, x: T, env: *Env, comptime cv: bool) Num {
     const F = Format(T);
     const sign: u1 = @intCast(x >> (F.bits - 1));
     const e: u32 = @intCast((x >> F.fbits) & F.emax_field);
     const f: u64 = x & F.frac_mask;
     if (e == 0) {
         if (f == 0) return .{ .kind = .zero, .sign = sign };
-        if (T != u16 and env.fz()) {
-            env.flags |= idc;
+        if (env.fz(T) and !(cv and T == u16)) {
+            if (T != u16) env.flags |= idc;
             return .{ .kind = .zero, .sign = sign };
         }
         return .{ .kind = .normal, .sign = sign, .exp = F.emin - F.fbits, .mant = f };
     }
-    if (e == F.emax_field and !(T == u16 and env.fpcr & fpcr_ahp != 0)) {
+    if (e == F.emax_field and !(cv and T == u16 and env.fpcr & fpcr_ahp != 0)) {
         if (f == 0) return .{ .kind = .inf, .sign = sign };
         return .{ .kind = if (x & F.quiet_bit != 0) .qnan else .snan, .sign = sign };
     }
@@ -214,6 +222,11 @@ fn zeroSum(comptime T: type, env: *const Env) T {
 /// FPRound: rounds the non-zero value `mant * 2^exp` (plus something between 0 and 1 units of
 /// `mant`'s last place if `sticky`) to `T`.
 fn round(comptime T: type, sign: u1, exp_in: i32, mant_in: u128, sticky_in: bool, env: *Env, mode: Rounding) T {
+    return roundAs(T, sign, exp_in, mant_in, sticky_in, env, mode, false);
+}
+
+/// FPRound, or with `cv` FPRoundCV, for the conversions between formats (see `unpackAs`).
+fn roundAs(comptime T: type, sign: u1, exp_in: i32, mant_in: u128, sticky_in: bool, env: *Env, mode: Rounding, comptime cv: bool) T {
     const F = Format(T);
     std.debug.assert(mant_in != 0);
     var exp = exp_in;
@@ -229,7 +242,7 @@ fn round(comptime T: type, sign: u1, exp_in: i32, mant_in: u128, sticky_in: bool
     const top: i32 = 127 - @as(i32, @clz(mant));
     // The value is in [2^e, 2^(e+1)).
     const e = exp + top;
-    if (T != u16 and env.fz() and e < F.emin) {
+    if (env.fz(T) and !(cv and T == u16) and e < F.emin) {
         env.flags |= ufc;
         return zero(T, sign);
     }
@@ -266,7 +279,7 @@ fn round(comptime T: type, sign: u1, exp_in: i32, mant_in: u128, sticky_in: bool
         q += 1;
     }
     const biased: i32 = if (s >> F.fbits != 0) q + F.fbits + F.bias else 0;
-    if (T == u16 and env.fpcr & fpcr_ahp != 0) {
+    if (cv and T == u16 and env.fpcr & fpcr_ahp != 0) {
         if (biased > F.emax_field) {
             env.flags |= ioc;
             return signed(T, sign, ~F.sign_bit);
@@ -480,6 +493,28 @@ pub fn mulAdd(comptime T: type, addend: T, a: T, b: T, env: *Env) T {
     return addExact(.of(z), product).rounded(T, env, env.mode());
 }
 
+/// FPMulAddH (FMLAL, FMLSL): `addend + a * b` in single precision, rounded once, with half
+/// precision factors: `mulAdd` of the factors in single precision, which holds every half
+/// exactly. Only NaN factors need more: they are processed as halves, then widened.
+pub fn mulAddLong(addend: u32, a: u16, b: u16, env: *Env) u32 {
+    if (!isNaN(u16, a) and !isNaN(u16, b)) return mulAdd(u32, addend, widen(a, env), widen(b, env), env);
+    const z = unpack(u32, addend, env);
+    const x = unpack(u16, a, env);
+    const y = unpack(u16, b, env);
+    if (z.kind == .snan) return processNaN(u32, addend, z, env);
+    const a_first = x.kind == .snan or (x.kind == .qnan and y.kind != .snan);
+    if (z.kind == .qnan and x.kind != .snan and y.kind != .snan) return processNaN(u32, addend, z, env);
+    const half = if (a_first) processNaN(u16, a, x, env) else processNaN(u16, b, y, env);
+    return widen(half, env);
+}
+
+/// A half (no signaling NaN) as an operand of arithmetic, in single precision: exact, and
+/// nothing is raised; a denormal is zero if FZ16.
+fn widen(x: u16, env: *Env) u32 {
+    var plain: Env = .{ .fpcr = 0 };
+    return convert(u32, u16, effective(u16, x, unpack(u16, x, env)), &plain, .tie_even);
+}
+
 /// FRECPS: 2 - a * b, fused.
 pub fn recipStep(comptime T: type, a: T, b: T, env: *Env) T {
     return step(T, neg(T, a), b, false, env);
@@ -604,7 +639,7 @@ pub fn convert(comptime D: type, comptime S: type, x: S, env: *Env, mode: Roundi
     if (D != u16 and S != u16 and mode == .tie_even and env.useFast(D)) if (fast.convert(D, S, x, env)) |r| return r;
     const FD = Format(D);
     const FS = Format(S);
-    const n = unpack(S, x, env);
+    const n = unpackAs(S, x, env, true);
     const alt = D == u16 and env.fpcr & fpcr_ahp != 0;
     switch (n.kind) {
         .snan, .qnan => {
@@ -626,7 +661,7 @@ pub fn convert(comptime D: type, comptime S: type, x: S, env: *Env, mode: Roundi
             return infinity(D, n.sign);
         },
         .zero => return zero(D, n.sign),
-        .normal => return round(D, n.sign, n.exp, n.mant, false, env, mode),
+        .normal => return roundAs(D, n.sign, n.exp, n.mant, false, env, mode, true),
     }
 }
 
@@ -669,7 +704,41 @@ pub fn toFixed(comptime T: type, x: T, fbits: u8, unsigned: bool, bits: u8, env:
     if (inexact) env.flags |= ixc;
     const v: u64 = @truncate(ip);
     const r = if (n.sign == 1) 0 -% v else v;
-    return if (bits == 64) r else r & 0xffff_ffff;
+    return r & ones(bits);
+}
+
+/// `bits` ones.
+fn ones(bits: u8) u64 {
+    return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - bits);
+}
+
+/// FPToFixedJS (FJCVTZS): a double truncated to an integer and that modulo 2^32, as JavaScript's
+/// ToInt32, and whether that's the operand's exact value: no NaN, -0, fraction, flushed denormal
+/// or value beyond a signed 32-bit integer.
+pub fn toInt32Js(x: u64, env: *Env) struct { u32, bool } {
+    const n = unpack(u64, x, env);
+    switch (n.kind) {
+        .snan, .qnan, .inf => {
+            env.flags |= ioc;
+            return .{ 0, false };
+        },
+        .zero => return .{ 0, x == 0 },
+        .normal => {},
+    }
+    // The magnitude's integer part modulo 2^64, and whether anything was cut off.
+    const mag: u64, const inexact: bool = if (n.exp >= 0)
+        .{ if (n.exp >= 32) 0 else n.mant << @intCast(n.exp), false }
+    else if (n.exp > -64)
+        .{ n.mant >> @intCast(-n.exp), n.mant & ones(@intCast(-n.exp)) != 0 }
+    else
+        .{ 0, true };
+    const result: u32 = @truncate(if (n.sign == 1) 0 -% mag else mag);
+    if (n.exp >= 0 or mag > @as(u64, 1 << 31) - 1 + n.sign) { // (n.mant has 53 bits if n.exp >= 0)
+        env.flags |= ioc;
+        return .{ result, false };
+    }
+    if (inexact) env.flags |= ixc;
+    return .{ result, !inexact };
 }
 
 fn roundUp(mode: Rounding, sign: u1, round_bit: bool, sticky: bool, odd: bool) bool {
@@ -684,21 +753,21 @@ fn roundUp(mode: Rounding, sign: u1, round_bit: bool, sticky: bool, odd: bool) b
 
 fn saturate(sign: u1, unsigned: bool, bits: u8, env: *Env) u64 {
     env.flags |= ioc;
-    const ones: u64 = if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
-    if (unsigned) return if (sign == 1) 0 else ones;
-    const max_s = ones >> 1;
-    return if (sign == 1) ~max_s & ones else max_s;
+    const all = ones(bits);
+    if (unsigned) return if (sign == 1) 0 else all;
+    const max_s = all >> 1;
+    return if (sign == 1) ~max_s & all else max_s;
 }
 
 /// FixedToFP: the integer `v` (the low `bits` bits; signed or not) divided by 2^fbits.
 pub fn fromFixed(comptime T: type, v: u64, is_signed: bool, bits: u8, fbits: u8, env: *Env, mode: Rounding) T {
     if (mode == .tie_even and env.useFast(T)) if (fast.fromFixed(T, v, is_signed, bits, fbits, env)) |r| return r;
-    const raw = if (bits == 64) v else v & 0xffff_ffff;
+    const raw = v & ones(bits);
     var sign: u1 = 0;
     var mag = raw;
     if (is_signed and raw >> @intCast(bits - 1) & 1 != 0) {
         sign = 1;
-        mag = (0 -% raw) & if (bits == 64) @as(u64, std.math.maxInt(u64)) else 0xffff_ffff;
+        mag = (0 -% raw) & ones(bits);
     }
     if (mag == 0) return zero(T, 0);
     return round(T, sign, -@as(i32, fbits), mag, false, env, mode);
@@ -779,8 +848,8 @@ pub fn recipEstimate(comptime T: type, x: T, env: *Env) T {
         };
         return signed(T, n.sign, if (to_inf) F.inf else F.max_normal);
     }
-    // 2^bias (2^126 for single) and above: the reciprocal is tiny, flushed if FZ.
-    if (T != u16 and env.fz() and mag >= @as(T, F.emax_field - 2) << F.fbits) {
+    // 2^(bias-1) (2^126 for single) and above: the reciprocal is tiny, flushed if FZ.
+    if (env.fz(T) and mag >= @as(T, F.emax_field - 2) << F.fbits) {
         env.flags |= ufc;
         return zero(T, n.sign);
     }
@@ -853,10 +922,9 @@ pub fn recpx(comptime T: type, x: T, env: *Env) T {
     const F = Format(T);
     const n = unpack(T, x, env);
     if (n.isNaN()) return processNaN(T, x, n, env);
-    const exp: T = (x >> F.fbits) & F.emax_field;
     const sign = x & F.sign_bit;
-    if (exp == 0) return sign | @as(T, F.emax_field - 1) << F.fbits;
-    return sign | (~exp & F.emax_field) << F.fbits;
+    if (x & F.inf == 0) return sign | @as(T, F.emax_field - 1) << F.fbits;
+    return sign | (~x & F.inf);
 }
 
 // Tests: against the host's FPU for normal operands (x86-64 SSE with MXCSR for the rounding
@@ -1222,4 +1290,287 @@ test "estimates" {
     try testing.expectEqual(0x7f00_0000 | 0x8000_0000, recpx(u32, 0x8000_0001, &env));
     try testing.expectEqual(0xffff_ffff, unsignedRecipEstimate(0x7fff_ffff));
     try testing.expectEqual(0xff80_0000, unsignedRecipEstimate(0x8000_0000));
+}
+
+// Half precision against a reference of its own: with 2^16 values, the one that a result rounds
+// to is found by comparing the exact result, a quotient of integers (or its square root), with
+// the halves around it and with the middle between them.
+
+/// The magnitude of the half `m` (without its sign) in units of 2^-24. Infinity's code is 2^16,
+/// the next step after the largest finite one.
+fn halfUnits(m: u16) u64 {
+    return if (m < 0x400) m else @as(u64, 0x400 | (m & 0x3ff)) << @intCast((m >> 10) - 1);
+}
+
+/// `x` (not a NaN or infinity) in units of 2^-24.
+fn halfInt(x: u16) i128 {
+    const v: i128 = halfUnits(x & 0x7fff);
+    return if (x >> 15 != 0) -v else v;
+}
+
+/// The value num / den (`root`: its square root), not 0, in units of 2^-25, where the middles
+/// between halves are integers.
+const Ratio = struct {
+    num: i128,
+    den: i128 = 1,
+    root: bool = false,
+
+    fn order(x: Ratio, t: u64) std.math.Order {
+        const p = @as(i128, t) * (if (x.root) t else 1) * @as(i128, @intCast(@abs(x.den)));
+        return std.math.order(@as(i128, @intCast(@abs(x.num))), p);
+    }
+
+    fn half(x: Ratio, mode: Rounding, fz16: bool) struct { u16, u32 } {
+        const negative = (x.num < 0) != (x.den < 0);
+        const sign: u16 = if (negative) 0x8000 else 0;
+        const tiny = x.order(2 * halfUnits(0x400)) == .lt;
+        if (tiny and fz16) return .{ sign, ufc };
+        // The largest half that isn't above it.
+        var below: u16 = 0;
+        var above: u16 = 0x7c00;
+        while (above - below > 1) {
+            const m = (below + above) / 2;
+            if (x.order(2 * halfUnits(m)) == .lt) above = m else below = m;
+        }
+        const huge = x.order(2 * halfUnits(0x7c00)) != .lt;
+        if (!huge and x.order(2 * halfUnits(below)) == .eq) return .{ sign | below, 0 };
+        const middle = if (huge) .gt else x.order(halfUnits(below) + halfUnits(above));
+        const up = switch (mode) {
+            .tie_even => middle == .gt or (middle == .eq and below & 1 == 1),
+            .tie_away => middle != .lt,
+            .pos_inf => !negative,
+            .neg_inf => negative,
+            .zero => false,
+            .odd => unreachable,
+        };
+        var flags = ixc;
+        if (tiny) flags |= ufc;
+        if (huge or (up and above == 0x7c00)) flags |= ofc;
+        return .{ sign | (if (up) above else below), flags };
+    }
+};
+
+/// What is not finite, around the ends of the ranges, few and many bits, and ties.
+const half_operands = [_]u16{
+    0x0000, 0x0001, 0x0002, 0x0003, 0x01ff, 0x0200, 0x0201, 0x03ff, 0x0400, 0x0401, 0x07ff, 0x0800, 0x0c00, 0x0fff,
+    0x1000, 0x1400, 0x2e66, 0x3400, 0x3555, 0x3800, 0x3801, 0x3bff, 0x3c00, 0x3c01, 0x3e00, 0x3fff, 0x4000, 0x4200,
+    0x4248, 0x4a00, 0x5140, 0x5bff, 0x63ff, 0x6400, 0x6800, 0x7000, 0x7800, 0x7bfe, 0x7bff, 0x7c00, 0x7e00, 0x7d55,
+};
+
+fn expectHalf(what: []const u8, operands: anytype, env: Env, got: u16, want: struct { u16, u32 }) !void {
+    if (got == want[0] and env.flags == want[1]) return;
+    std.debug.print("{s} {any} fpcr 0x{x}: 0x{x} flags 0x{x}, reference 0x{x} flags 0x{x}\n", .{ what, operands, env.fpcr, got, env.flags, want[0], want[1] });
+    return error.TestUnexpectedResult;
+}
+
+const half_modes = [_]Rounding{ .tie_even, .pos_inf, .neg_inf, .zero };
+
+fn halfEnv(mode: Rounding, fz16: bool) Env {
+    return .{ .fpcr = @as(u64, @intFromEnum(mode)) << fpcr_rmode_shift | (if (fz16) @as(u64, fpcr_fz16) else 0) | fpcr_fz | fpcr_ahp };
+}
+
+test "half precision arithmetic against exact quotients" {
+    var prng: std.Random.DefaultPrng = .init(0xf16);
+    const rng = prng.random();
+    const n = half_operands.len;
+    for (0..4 * n * n + 60_000) |i| {
+        var o: [3]u16 = undefined;
+        for (&o) |*x| x.* = rng.int(u16);
+        if (i < 4 * n * n) {
+            o[0] = half_operands[i / 4 % n] ^ @as(u16, @intCast(i % 2)) << 15;
+            o[1] = half_operands[i / 4 / n] ^ @as(u16, @intCast(i / 2 % 2)) << 15;
+            if (rng.boolean()) o[2] = half_operands[rng.uintLessThan(usize, n)];
+        } else if (rng.boolean()) {
+            // Near what cancels the product.
+            var env: Env = .{ .fpcr = 0 };
+            o[2] = neg(u16, mul(u16, o[0], o[1], &env)) +% rng.uintLessThan(u16, 3) -% 1;
+        }
+        var finite = true;
+        for (o) |x| finite = finite and x & 0x7c00 != 0x7c00;
+        if (!finite) continue; // the generic code of every format
+        for (half_modes) |mode| for ([_]bool{ false, true }) |fz16| {
+            var v: [3]i128 = undefined;
+            for (&v, o) |*r, x| r.* = if (fz16 and x & 0x7c00 == 0) 0 else halfInt(x);
+            const zero_sum: struct { u16, u32 } = .{ if (mode == .neg_inf) 0x8000 else 0, 0 };
+            var env = halfEnv(mode, fz16);
+            const signs = o[0] ^ o[1];
+            const sum = v[0] + v[1];
+            var got = add(u16, o[0], o[1], &env);
+            try expectHalf("add", o, env, got, if (sum != 0) (Ratio{ .num = 2 * sum }).half(mode, fz16) else if (v[0] == 0 and signs >> 15 == 0) .{ o[0] & 0x8000, 0 } else zero_sum);
+            env.flags = 0;
+            const difference = v[0] - v[1];
+            got = sub(u16, o[0], o[1], &env);
+            try expectHalf("sub", o, env, got, if (difference != 0) (Ratio{ .num = 2 * difference }).half(mode, fz16) else if (v[0] == 0 and signs >> 15 == 1) .{ o[0] & 0x8000, 0 } else zero_sum);
+            env.flags = 0;
+            const product = v[0] * v[1];
+            got = mul(u16, o[0], o[1], &env);
+            try expectHalf("mul", o, env, got, if (product != 0) (Ratio{ .num = product, .den = 1 << 23 }).half(mode, fz16) else .{ signs & 0x8000, 0 });
+            env.flags = 0;
+            got = div(u16, o[0], o[1], &env);
+            if (v[1] != 0) try expectHalf("div", o, env, got, if (v[0] != 0) (Ratio{ .num = v[0] << 25, .den = v[1] }).half(mode, fz16) else .{ signs & 0x8000, 0 });
+            env.flags = 0;
+            const fused = product + (v[2] << 24);
+            got = mulAdd(u16, o[2], o[0], o[1], &env);
+            try expectHalf("mulAdd", o, env, got, if (fused != 0) (Ratio{ .num = fused, .den = 1 << 23 }).half(mode, fz16) else if (product == 0 and (o[2] ^ signs) >> 15 == 0) .{ o[2] & 0x8000, 0 } else zero_sum);
+            env.flags = 0;
+            const step2 = (2 << 48) - product;
+            got = recipStep(u16, o[0], o[1], &env);
+            try expectHalf("recipStep", o, env, got, if (step2 != 0) (Ratio{ .num = step2, .den = 1 << 23 }).half(mode, fz16) else zero_sum);
+            env.flags = 0;
+            const step3 = (3 << 48) - product;
+            got = rsqrtStep(u16, o[0], o[1], &env);
+            try expectHalf("rsqrtStep", o, env, got, if (step3 != 0) (Ratio{ .num = step3, .den = 1 << 24 }).half(mode, fz16) else zero_sum);
+            // The factors of the long multiply-add in single precision.
+            env.flags = 0;
+            const addend = randomOperand(u32, rng);
+            const single = mulAddLong(addend, o[0], o[1], &env);
+            var exact = halfEnv(mode, false);
+            var plain: Env = .{ .fpcr = 0 };
+            const x = if (v[0] == 0) @as(u32, o[0] >> 15) << 31 else convert(u32, u16, o[0], &plain, .tie_even);
+            const y = if (v[1] == 0) @as(u32, o[1] >> 15) << 31 else convert(u32, u16, o[1], &plain, .tie_even);
+            try testing.expectEqual(mulAdd(u32, addend, x, y, &exact), single);
+            try testing.expectEqual(exact.flags, env.flags);
+        };
+    }
+}
+
+test "every half: roots, roundings, conversions, estimates" {
+    for (0..1 << 16) |i| {
+        const x: u16 = @intCast(i);
+        if (x & 0x7c00 == 0x7c00) continue;
+        const negative = x >> 15 == 1;
+        for (half_modes ++ .{Rounding.tie_away}) |mode| for ([_]bool{ false, true }) |fz16| {
+            var env = halfEnv(if (mode == .tie_away) .tie_even else mode, fz16);
+            const v = if (fz16 and x & 0x7c00 == 0) 0 else halfInt(x);
+            if (mode != .tie_away) {
+                const got = sqrt(u16, x, &env);
+                try expectHalf("sqrt", x, env, got, if (v == 0) .{ x & 0x8000, 0 } else if (negative) .{ 0x7e00, ioc } else (Ratio{ .num = v << 26, .root = true }).half(mode, fz16));
+            }
+            // As an integer with `fbits` fraction bits: the quotient by 2^(24 - fbits).
+            for ([_]u8{ 0, 1, 5, 16 }) |fbits| {
+                const unit = @as(i128, 1) << @intCast(24 - fbits);
+                const down = @divFloor(v, unit);
+                const twice = 2 * @mod(v, unit);
+                const up = switch (mode) {
+                    .tie_even => twice > unit or (twice == unit and @mod(down, 2) == 1),
+                    .tie_away => if (negative) twice > unit else twice >= unit,
+                    .pos_inf => twice != 0,
+                    .neg_inf => false,
+                    .zero => twice != 0 and negative,
+                    .odd => unreachable,
+                };
+                const r = if (up) down + 1 else down;
+                for ([_]u8{ 16, 32, 64 }) |bits| for ([_]bool{ false, true }) |unsigned| {
+                    env.flags = 0;
+                    const top = @as(i128, 1) << @intCast(if (unsigned) bits else bits - 1);
+                    const clamped = std.math.clamp(r, if (unsigned) 0 else -top, top - 1);
+                    const want: u64 = @truncate(@as(u128, @bitCast(clamped)) & (@as(u128, 1) << @intCast(bits)) - 1);
+                    try testing.expectEqual(want, toFixed(u16, x, fbits, unsigned, bits, &env, mode));
+                    try testing.expectEqual(if (clamped != r) ioc else if (twice != 0) ixc else 0, env.flags);
+                };
+                if (fbits == 0) for ([_]bool{ false, true }) |exact| {
+                    env.flags = 0;
+                    const got = roundInt(u16, x, &env, mode, exact);
+                    const want = if (r == 0) x & 0x8000 else (Ratio{ .num = r << 25 }).half(.zero, false)[0];
+                    try expectHalf("roundInt", x, env, got, .{ want, if (exact and twice != 0) ixc else 0 });
+                };
+            }
+            // The integer of the same bits, with fraction bits.
+            if (mode != .tie_away) for ([_]u8{ 0, 1, 9, 16, 40 }) |fbits| for ([_]bool{ false, true }) |is_signed| {
+                env.flags = 0;
+                const n: i128 = if (is_signed) @as(i16, @bitCast(x)) else x;
+                const got = fromFixed(u16, x, is_signed, 16, fbits, &env, mode);
+                try expectHalf("fromFixed", .{ x, fbits, is_signed }, env, got, if (n == 0) .{ 0, 0 } else (Ratio{ .num = n << 25, .den = @as(i128, 1) << @intCast(fbits) }).half(mode, fz16));
+            };
+        };
+        // The estimates have 8 bits: those in single precision fit, unless they overflow.
+        var env = halfEnv(.tie_even, false);
+        var plain: Env = .{ .fpcr = 0 };
+        const wide = convert(u32, u16, x, &plain, .tie_even);
+        const recip = recipEstimate(u16, x, &env);
+        const wide_recip = recipEstimate(u32, wide, &plain);
+        if (x & 0x7fff >= 0x100) {
+            try testing.expectEqual(wide_recip, convert(u32, u16, recip, &plain, .tie_even));
+            try testing.expectEqual(0, env.flags);
+        } else {
+            try testing.expectEqual(x & 0x8000 | 0x7c00, recip);
+            try testing.expectEqual(if (x & 0x7fff == 0) dzc else ofc | ixc, env.flags);
+        }
+        if (!negative) {
+            const root = rsqrtEstimate(u16, x, &env);
+            try testing.expectEqual(rsqrtEstimate(u32, wide, &plain), convert(u32, u16, root, &plain, .tie_even));
+        }
+        const e = x >> 10 & 31;
+        try testing.expectEqual(x & 0x8000 | (if (e == 0) 30 else 31 - e) << 10, recpx(u16, x, &env));
+    }
+}
+
+test "FZ16, AHP and NaNs in half precision" {
+    // FZ16 flushes operands without a flag, and tiny results with UFC; FZ does nothing.
+    var env: Env = .{ .fpcr = fpcr_fz16 };
+    try testing.expectEqual(0x0400, add(u16, 0x0001, 0x0400, &env));
+    try testing.expectEqual(0, env.flags);
+    try testing.expectEqual(0x8000, mul(u16, 0x8400, 0x3800, &env)); // -2^-14 * 0.5
+    try testing.expectEqual(ufc, env.flags);
+    env = .{ .fpcr = fpcr_fz };
+    try testing.expectEqual(0x0401, add(u16, 0x0001, 0x0400, &env));
+    try testing.expectEqual(0, env.flags);
+    // The conversions between formats keep denormals.
+    env = .{ .fpcr = fpcr_fz16 };
+    try testing.expectEqual(0x3380_0000, convert(u32, u16, 0x0001, &env, .tie_even));
+    try testing.expectEqual(0x0001, convert(u16, u32, 0x3380_0000, &env, .tie_even));
+    try testing.expectEqual(0, env.flags);
+    // AHP is for the conversions only: 0x7c00 is infinity to the arithmetic.
+    env = .{ .fpcr = fpcr_ahp };
+    try testing.expectEqual(0x7c00, add(u16, 0x7c00, 0x3c00, &env));
+    try testing.expectEqual(0x7c00, mul(u16, 0x7bff, 0x4000, &env));
+    try testing.expectEqual(0x4780_0000, convert(u32, u16, 0x7c00, &env, .tie_even)); // 65536
+    // The long multiply-add: the addend's NaN before the factors', which are widened.
+    env = .{ .fpcr = 0 };
+    try testing.expectEqual(0x7fc0_0001, mulAddLong(0x7fc0_0001, 0x7e02, 0x7e03, &env));
+    try testing.expectEqual(0xffc0_4000, mulAddLong(0x3f80_0000, 0xfe02, 0x7e03, &env));
+    try testing.expectEqual(0, env.flags);
+    try testing.expectEqual(0x7fc0_6000, mulAddLong(0x7fc0_0001, 0x7e02, 0x7c03, &env));
+    try testing.expectEqual(ioc, env.flags);
+    env = .{ .fpcr = fpcr_dn };
+    try testing.expectEqual(0x7fc0_0000, mulAddLong(0x3f80_0000, 0xfe02, 0x7e03, &env));
+    env = .{ .fpcr = 0 };
+    try testing.expectEqual(0x7fc0_0000, mulAddLong(0x7fc0_0001, 0x7c00, 0x8000, &env)); // infinity * 0
+    try testing.expectEqual(ioc, env.flags);
+}
+
+test toInt32Js {
+    const Case = struct { f64, u32, bool, u32 };
+    for ([_]Case{
+        .{ 0, 0, true, 0 },
+        .{ -0.0, 0, false, 0 },
+        .{ 1, 1, true, 0 },
+        .{ -1, 0xffff_ffff, true, 0 },
+        .{ 1.5, 1, false, ixc },
+        .{ -1.5, 0xffff_ffff, false, ixc },
+        .{ 0x1p-1074, 0, false, ixc },
+        .{ 0x7fff_ffff, 0x7fff_ffff, true, 0 },
+        .{ 2147483647.5, 0x7fff_ffff, false, ixc },
+        .{ 0x1p31, 0x8000_0000, false, ioc },
+        .{ -0x1p31, 0x8000_0000, true, 0 },
+        .{ -2147483648.5, 0x8000_0000, false, ixc },
+        .{ -2147483649, 0x7fff_ffff, false, ioc },
+        .{ 0x1p32 + 5.75, 5, false, ioc },
+        .{ -0x1p32 - 5, 0xffff_fffb, false, ioc },
+        .{ 0x1.0000000000001p52, 1, false, ioc },
+        .{ 0x1.0000000000001p83, 0x8000_0000, false, ioc },
+        .{ 0x1.0000000000001p84, 0, false, ioc },
+        .{ 0x1.fffffffffffffp1023, 0, false, ioc },
+        .{ std.math.inf(f64), 0, false, ioc },
+        .{ std.math.nan(f64), 0, false, ioc },
+    }) |c| {
+        var env: Env = .{ .fpcr = 0 };
+        errdefer std.debug.print("{x}\n", .{c[0]});
+        try testing.expectEqual(.{ c[1], c[2] }, toInt32Js(@bitCast(c[0]), &env));
+        try testing.expectEqual(c[3], env.flags);
+    }
+    // A flushed denormal isn't exact.
+    var env: Env = .{ .fpcr = fpcr_fz };
+    try testing.expectEqual(.{ 0, false }, toInt32Js(1, &env));
+    try testing.expectEqual(idc, env.flags);
 }

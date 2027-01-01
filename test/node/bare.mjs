@@ -53,6 +53,7 @@ async function main() {
     lse: 'lse ok\n',
     wrap: 'wrap ok\n',
     armv84: 'armv84 ok\n',
+    fp16: 'fp16 ok\n',
     boot: 'boot ok console=ttyAMA0 boot-test\n',
   };
   // Typed into the PL011 once the program waits in WFI.

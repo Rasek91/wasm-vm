@@ -416,11 +416,9 @@ const undefined_cases = [_]struct { u32, []const u8 }{
     .{ 0xd400_0002, "hvc #0" }, // no PSCI handler in the test machine
     .{ 0xd400_0003, "smc #0" },
     .{ 0xd503_30ff, "sb" },
-    .{ 0x1ee2_2820, "fadd h0, h1, h2 (FP16)" },
     .{ 0xcec0_8420, "sm4e v0.4s, v1.4s (SM4)" },
     .{ 0xce42_0c20, "sm3ss1 v0.4s, v1.4s, v2.4s, v3.4s (SM3)" },
     .{ 0x4e82_9c20, "usdot v0.4s, v1.16b, v2.16b (I8MM)" },
-    .{ 0x6e82_c420, "fcmla v0.4s, v1.4s, v2.4s, #0 (FCMA)" },
     .{ 0xd500_403f, "xaflag (FlagM2)" },
     .{ 0xd500_405f, "axflag (FlagM2)" },
     .{ 0xd50b_7d20, "dc cvadp, x0 (DPB2)" },

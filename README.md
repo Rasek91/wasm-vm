@@ -524,11 +524,12 @@ With Alpine's `netboot/initramfs-virt` it ends at a shell (after looking for boo
 while): the terminal takes keyboard input, which goes to the guest's PL011.
 
 The guest's CPU runs programs built for ARMv8.2 and older (`-march=armv8.2-a`), also with the
-options `crypto`, `sha3`, `dotprod`, `rcpc` and `flagm`, and those of `rcpc-immo` (ARMv8.4's LDAPUR
-and STLUR). `/proc/cpuinfo` lists `fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics cpuid
-asimdrdm lrcpc dcpop sha3 asimddp sha512 ilrcpc flagm`. Not there: half-precision arithmetic
-(`fp16`) and SVE, which are optional in ARMv8.2, the rest of ARMv8.3 and later (complex numbers,
-JSCVT, memory tagging), and pointer authentication and BTI, whose hints do nothing. For the kernel
+options `crypto`, `sha3`, `fp16`, `fp16fml`, `dotprod`, `rcpc` and `flagm`, and those of `rcpc-immo`
+(ARMv8.4's LDAPUR and STLUR) and the complex numbers and JavaScript conversion of ARMv8.3 (FCMLA,
+FCADD, FJCVTZS). `/proc/cpuinfo` lists `fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp
+asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm ilrcpc flagm`. Not there:
+SVE, which is optional in ARMv8.2, the rest of what came later (memory tagging, for one), and
+pointer authentication and BTI, whose hints do nothing. For the kernel
 it's ARMv8.0 with PAN (no VHE or hardware access flag) and 4K pages. A guest resumed from an older
 build's snapshot sees the new features once it boots again.
 
@@ -2009,8 +2010,8 @@ The bare test programs in `test/bare` are installed in `zig-out/bare`: `mmu.elf`
 `gic.elf` and `timer.elf` the exclusives, the GIC and the timers, `spin.elf` (an atomics and
 spinlock stress test) and `ipi.elf` (PSCI CPU_ON, IPIs, cross-vCPU code and TLB invalidation) are
 for `?smp=4`, `boot.img` boots like a kernel and tests the boot protocol and PSCI, `simd.elf` tests
-FP and AdvSIMD, `armv84.elf` the later instructions from ARMv8.1 to ARMv8.4, `wrap.elf` runs
-instructions at the end of the address space, `uart.elf` echoes a line typed into the terminal, and
+FP and AdvSIMD, `fp16.elf` half precision, complex numbers and FJCVTZS, `armv84.elf` the other
+later instructions from ARMv8.1 to ARMv8.4, `wrap.elf` runs instructions at the end of the address space, `uart.elf` echoes a line typed into the terminal, and
 `bench.elf` and `benchmmu.elf` measure speed with the MMU off and on.
 Then open http://localhost:8080.
 A bare program ends by spinning on a branch to itself (`b .`), and the run stops there, when

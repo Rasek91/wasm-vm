@@ -27,12 +27,17 @@ pub fn dataProcessing(b: *ir.Builder, insn: u32, pc: u64, ctx: Context) Error!vo
         .none => b.imm(0),
         .x => |n| getX(b, n),
         .nzcv => b.get(.nzcv),
+        .w_nzcv => unreachable, // results only
     };
     const r = b.simd(insn, a, 0);
     switch (io.out) {
         .none => {},
         .x => |n| setX(b, n, r),
         .nzcv => b.set(.nzcv, r),
+        .w_nzcv => |n| {
+            setX(b, n, b.bin(.@"and", r, b.imm(0xffff_ffff), .x));
+            b.set(.nzcv, b.bin(.lshr, r, b.imm(32), .x));
+        },
     }
 }
 
