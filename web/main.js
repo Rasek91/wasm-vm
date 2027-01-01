@@ -335,6 +335,7 @@ import { askAuth, holdImage, ociNamed, ociOptions, ociStorage, pullOci, removeOc
 import { BOOT_PATIENCE_MS, fetchRetry, readProgress, waitText, watch } from './retry.js';
 import { applyRemembered, defaultCpus, imageKey, imageOfVm, ownRam, rememberFrom, rememberView, settingsPanel, shortImage, tidyUrl, usedBefore } from './settings.js';
 import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecrets, markOwn, ownerOf, shown as shownName, takeMark, trusted, wasAnswered } from './trust.js';
+import { showActivity } from './activity.js';
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
@@ -3268,6 +3269,9 @@ async function main() {
     if (c && powerState === 'on') chips.push(['clock', '', duration(c.wallMs), 'How long this machine has run']);
     return chips;
   });
+  showActivity({ button: document.getElementById('activity'), opener: document.getElementById('performance-button'), panel: document.getElementById('performance'),
+    badge: document.getElementById('net-state'), facts: () => ({ live: window.vmLive, boot: boots, still: pauses.reasons.length > 0 || workers.length === 0,
+      smp: nCpus, screen: !!screen, network: network?.mode ?? null }) });
   spawn(0);
   followVisibility();
 }

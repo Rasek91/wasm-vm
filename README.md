@@ -318,15 +318,21 @@ page starts any of this, never a link. Scripts in the page have the same as func
 `.readFile(path, { signal, progress, max })` (a Blob, 1 GiB at most) and
 `.writeFile(path, data, { signal, progress })`, with an `AbortSignal` to cancel.
 
-The bar at the bottom shows the engine, vCPUs, RAM, MIPS, the disk's downloads, the time since the
-start and the status line; the network's badge is in the header. "Log" opens the event log: the
+The bar at the bottom shows what the machine is doing, the engine, vCPUs, RAM, MIPS, the disk's
+downloads, the time since the start and the status line; the network's badge is in the header. What
+it's doing is an icon each for the CPU, the disk, the network (with its state) and the shared folder,
+filled while there's activity (the CPU's from 10 % of a vCPU), with the details as a tooltip. They and
+the "Performance" tool open a panel with graphs of the last 60 s or 10 min: each vCPU, the disk's and
+the network's bytes a second, and the screen's frames. They're drawn from what the workers tell the
+page anyway, and only while the page is visible: the time it was hidden, and the time the machine was
+paused or off, is a gap in the lines. "Log" opens the event log: the
 boot's milestones, power, snapshots and the network's connects, disconnects and errors (a Wisp
 server's refused token or origin, an unreachable server, Tailscale's refused key, ...), with a
 filter, Copy and Save; an error also shows a notice and a count on the button. The console, the
 screen and the extra terminals are tabs, each closable (its ×, or Delete on the focused tab) and
 opened again from "+" (a closed terminal's shell goes on); with every tab closed the page says so
 and offers them. The other tools (Settings, Fullscreen, Screenshot, Files, Snapshot, Snapshots,
-Export, Import, logs, offline, Storage, Reset disk) are icons in the header (a menu where it has no
+Export, Import, logs, offline, Performance, Storage, Reset disk) are icons in the header (a menu where it has no
 room for them, as on a phone), and the light or dark theme is a button there and on the start page
 (dark by default, remembered).
 Its disk writes stay in the browser ("Reset disk" starts over). With a network,
