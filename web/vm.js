@@ -182,6 +182,19 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
       return index;
     },
 
+    // `n` empty CD drives (virtio-scsi in the next slot, before boot): the guest's /dev/sr0 and on.
+    attachDrives: (n) => expect('vm_cd_attach', vm.vm_cd_attach(n)),
+    // Another medium of `sectors` 512-byte sectors into CD drive `drive`, or none (0), at any time. Its disk's
+    // number is FIRST_DRIVE + `drive`. False while a request of the drive is still the host's.
+    changeCd: (drive, sectors) => vm.vm_cd_change(drive, sectors % 2 ** 32, Math.floor(sectors / 2 ** 32)) === 1,
+    // Asks the guest to let go of the medium in CD drive `drive`, as the drive's button would.
+    askEject: (drive) => vm.vm_cd_ask_eject(drive),
+    // CD drive `drive`: { locked: the guest uses its medium, ejected: it ejected it since the last call }.
+    driveState(drive) {
+      const s = vm.vm_cd_state(drive);
+      return { locked: (s & 1) !== 0, ejected: (s & 2) !== 0 };
+    },
+
     // The address of disk `disk`'s next request (dev/virtio/blk.zig Request), now the host's, or 0.
     takeDisk: (disk) => vm.vm_blk_take(disk) >>> 0,
 

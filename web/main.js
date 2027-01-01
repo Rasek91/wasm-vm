@@ -317,6 +317,7 @@ import { ShareFiles, askExisting, filesPanel } from './sharefiles.js';
 import { droppedItems } from './sharetree.js';
 import { MoreShares } from './moreshares.js';
 import { sharesOf } from './shares.js';
+import { CdDrives } from './cddrive.js';
 import { imageDisks } from './disk.js';
 import { guestDirectory, ownShare } from './opfs.js';
 import { Display, autoScale, displayOptions, gpuKinds, largePool, venusUnavailable, virglAvailable } from './display.js';
@@ -338,7 +339,7 @@ import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { copyOrSave, screenPng, terminalText } from './screenshot.js';
-import { cameFrom, cdsOf, createVm, defaultPlace, displayOf, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
+import { cameFrom, cdsOf, createVm, defaultPlace, drivesOf, displayOf, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
   updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
 import { finishMove } from './vmdisks.js';
 import { makeOffline, offlineImages, offlinePlan, offlineState, removeOffline, removeSeen, seenBytes, shellKept, updatePage } from './offline.js';
@@ -442,6 +443,7 @@ const encoder = new TextEncoder();
 let output = '';
 const decoder = new TextDecoder();
 let workers = [];
+let cdDrives = null; // the machine's CD drives (cddrive.js), null: not for this one
 let moreShares = null; // the machine's shared folders besides the first one (moreshares.js)
 
 // Leaving the page while the machine runs (closing the tab or the window, reloading, typing
@@ -1148,6 +1150,7 @@ function finish(result) {
   for (const w of workers) w.terminate();
   workers = [];
   moreShares?.halted();
+  cdDrives?.halted();
   inbound.reset(false);
   // (The outcome is what the status line says now.)
   netWaits.page = netWaits.worker = netWait = null;
@@ -1187,6 +1190,7 @@ async function prebuiltSnapshot(image, imageHex, place, imageRam, changedDisks) 
   if (!want('smp', j.smp, defaultCpus() >= j.smp)) return notTaken(`${params.get('smp') ?? `${defaultCpus()} cores`}, the snapshot has ${j.smp} vCPUs`);
   if (!want('ram', j.ram, defaultRam(imageRam) >= j.ram)) return notTaken(`${params.get('ram') ?? defaultRam(imageRam)} MiB of RAM, the snapshot's is ${j.ram}`);
   if (changedDisks) return notTaken('this VM has a bigger disk than the image\'s, or one more');
+  if (image.drives > 0) return notTaken('this VM has a CD drive');
   if ((await listSnapshots(imageHex, place.snapshots)).some((m) => !m.disksOnly)) return notTaken('this browser has snapshots of the image');
   try {
     if (await hasWrites(place.disks)) return notTaken('this browser has disk writes of the image');
@@ -1509,6 +1513,7 @@ async function main() {
     const cds = [];
     for (const d of cdsOf(vm)) cds.push(await openDisk(d, true));
     image.disks = vmDisks(vm, image.disks, cds);
+    image.drives = drivesOf(vm).count;
     runs = showRunning(vm.id);
     runs(poweredOn(powerState));
     // (What it wrote before images of other sites had disks of their own could be the site's.)
@@ -1816,12 +1821,23 @@ async function main() {
     if (screen.desktop === 'xfce' && image) image.bootSet = 'boot-chunks-xfce.json';
   }
 
+  // A snapshot has each CD in the drive that it was in then.
+  const cdsThen = snapshot ?? restored;
+  if (image && cdsThen) {
+    const at = (d) => cdsThen.disks.findIndex((x) => x.id === d.id);
+    if (cdsThen.drives) for (const d of image.disks) if (d.readOnly) d.drive = cdsThen.disks[at(d)]?.drive ?? d.drive;
+    image.disks = [...image.disks.filter((d) => !d.readOnly), ...image.disks.filter((d) => d.readOnly).sort((a, b) => at(a) - at(b))];
+    image.drives = Math.max(image.drives, cdsThen.drives ?? 0);
+  }
+
   // The CD and DVD images to start from, if one of them starts something (worker.js bootCd), before the
   // machine's own way: with the command line of their system, not the image's.
-  const cdDisks = (image?.disks ?? []).flatMap((d, k) => (d.readOnly ? [k] : []));
-  if (!params.has('kernel') && !oci && params.get('from') !== 'disk' && cdDisks.length > 0) {
-    image.cd = { disks: cdDisks, append: askedAppend, extra: screen ? ttyConsole(askedExtra ?? PATIENCE) : askedExtra ?? PATIENCE };
-  }
+  let fromDisk = params.get('from') === 'disk'; // (or "Start from the disk")
+  const cdStart = () => {
+    const cdDisks = (image?.disks ?? []).flatMap((d, k) => (d.readOnly ? [k] : []));
+    if (params.has('kernel') || oci || fromDisk || cdDisks.length === 0) return null;
+    return { disks: cdDisks, append: askedAppend, extra: screen ? ttyConsole(askedExtra ?? PATIENCE) : askedExtra ?? PATIENCE };
+  };
 
   const network = netOptions(location.hash);
   // The fetch network starts before the boot: its CA goes into the initramfs and the device tree.
@@ -1960,12 +1976,29 @@ async function main() {
   }
   const options = { module, memory, mem, nCpus, bare: absolute(bare), kernel: absolute(kernel), initrd: absolute(initrd),
     append, extra: image?.extra ?? null, entry: params.get('entry'), seed, enginePages, ramPages, jit, threshold, check,
-    timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cd: image?.cd ?? null, cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
+    timeOrigin: performance.timeOrigin, rtc, image, place, overlay, imageId, resume: snapshot, restore: restored, replay, container, cd: cdStart(), cacheBytes: cacheMiB * 1048576, kept: [], prefetch,
     network: network && { resolver: network.resolver, resolverPort: network.resolverPort, ipv6: network.ipv6, credit: network.mode === 'fetch',
       taken: network.mode !== 'fetch', mac: (!check && vm?.mac) || null }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag, readOnly: share.readOnly },
     screen: screen && { width: screen.width, height: screen.height, large: screen.large, virgl: kinds.gl, venus: kinds.venus, windowPages },
     sizes };
+
+  // The machine's CD drives (not in check mode, whose recording has no such changes).
+  if (vm && image && !oci && !check) {
+    cdDrives = new CdDrives({ image, vm, from: vm.owner ?? '', running: () => workers.length > 0,
+      busy: () => (snapshots.busy ? 'a snapshot is being taken: try again in a moment' : workers.length > 0 && readies < nCpus ? 'the machine is still starting' : ''),
+      post: (message) => workers[0].postMessage(message), log: (level, text) => logEvent('machine', level, text),
+      changed: () => {
+        vm = cdDrives.vm;
+        image.drives = Math.max(image.drives, cdDrives.count);
+        options.cd = cdStart();
+        if (fromCd && !image.disks.some((d) => d.readOnly && d.name === fromCd)) fromCd = null;
+      } });
+    const button = document.getElementById('cd-button');
+    button.hidden = false;
+    button.onclick = () => cdDrives.open();
+    window.vmCds = cdDrives; // (tests)
+  }
 
   // Progress by vCPU, and the PL011 output in order: the vCPUs take it in turns.
   const freshCpus = () => Array.from({ length: nCpus }, () => ({ insns: 0, ms: 0, idleMs: 0, idles: 0, wallMs: 0 }));
@@ -2530,6 +2563,12 @@ async function main() {
         status(`booting ${kernel} (unpacked in ${Math.round(data.loadMs)} ms)`);
         logEvent('boot', 'info', `booting ${kernel}`);
         break;
+      case 'cd-done':
+        cdDrives?.done(data);
+        break;
+      case 'cd-ejected':
+        cdDrives?.ejected(data.id);
+        break;
       case 'cd-skipped':
         logEvent('boot', 'info', `not started from the CD/DVD image: ${data.why}`);
         break;
@@ -2636,6 +2675,7 @@ async function main() {
         break;
       case 'ready':
         readies++;
+        if (data.cpu === 0) cdDrives?.started(data.drives);
         if (readies === nCpus) {
           document.getElementById('snap').disabled = false;
           logEvent('boot', 'info', `the machine runs (${nCpus} vCPU${nCpus === 1 ? '' : 's'})`);
@@ -2839,7 +2879,7 @@ async function main() {
   // The CD or DVD image the machine started from (its name), null if from none. An installer ends with a reboot
   // or a power off: what it installed starts from the disk, with the visitor's "Start from the disk", for good
   // (the start page's settings have it), or once the CD is ejected.
-  let fromCd = snapshot && image?.cd ? image.disks[image.cd.disks[0]].name : null;
+  let fromCd = snapshot && options.cd ? image.disks[options.cd.disks[0]].name : null;
   const offerDisk = () => {
     if (!fromCd || !image.disks.some((d) => !d.readOnly)) return;
     const again = () => {
@@ -2851,6 +2891,7 @@ async function main() {
       }
     };
     toast('info', 'Is the system installed?', `The machine starts from ${shownName(fromCd)} as long as that is in it.`, [['Start from the disk', async () => {
+      fromDisk = true;
       options.cd = null;
       const search = new URLSearchParams(location.search);
       search.set('from', 'disk');
@@ -2866,6 +2907,7 @@ async function main() {
     for (const w of workers) w.terminate();
     workers = [];
     moreShares.halted();
+    cdDrives?.halted();
     inbound.reset(false);
     if (network?.mode === 'wisp') {
       wisp?.stop();

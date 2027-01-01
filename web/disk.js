@@ -1205,6 +1205,7 @@ const T_DISCARD = 11;
 const T_WRITE_ZEROES = 13;
 const S_OK = 0;
 const S_IOERR = 1;
+const FIRST_DRIVE = 16; // the disk number of the first CD drive's medium (engine/main.zig first_drive)
 const INDEX_MS = 250;
 const INDEX_MAX_MS = 5000;
 
@@ -1230,10 +1231,12 @@ const INDEX_MAX_MS = 5000;
 export class DiskHost {
   // vm: vm.js's instance of vCPU 0; ramAddress, ramBytes: where guest RAM is in the memory. The
   // disk goes into the next virtio-mmio slot.
+  // `drive`: the CD drive it goes into (vm.js attachDrives) instead of a slot of its own, at any time (no request
+  // of the drive's last medium is out).
   // `onFull(message)`: the storage is full, the first request held; `onError(message)`: a request
   // completed with an I/O error.
-  constructor(vm, disk, memory, ramAddress, ramBytes, { ordered = false, onFull = () => {}, onError = () => {}, indexMs = INDEX_MS, indexMaxMs = INDEX_MAX_MS } = {}) {
-    Object.assign(this, { vm, disk, memory, ramAddress, ramBytes, ordered, onFull, onError, indexMs, indexMaxMs });
+  constructor(vm, disk, memory, ramAddress, ramBytes, { drive = null, ordered = false, onFull = () => {}, onError = () => {}, indexMs = INDEX_MS, indexMaxMs = INDEX_MAX_MS } = {}) {
+    Object.assign(this, { vm, disk, drive, memory, ramAddress, ramBytes, ordered, onFull, onError, indexMs, indexMaxMs });
     this.held = []; // requests waiting for room, in the order taken
     this.fullError = null; // what the last try of one said
     this.taken = 0;
@@ -1247,7 +1250,14 @@ export class DiskHost {
     this.error = null;
     this.waiters = [];
     this.batches = Promise.resolve(); // ordered: the batches, one after the other
-    this.index = vm.attachDisk(disk.sectors, disk.readOnly, disk.serial);
+    this.leaving = false; // the guest's requests stay where they are
+    if (drive === null) {
+      this.index = vm.attachDisk(disk.sectors, disk.readOnly, disk.serial);
+    } else {
+      this.index = FIRST_DRIVE + drive;
+      // (Whole blocks of a CD, 2048 bytes: what the file has less reads as zeros.)
+      if (!vm.changeCd(drive, 4 * Math.ceil(disk.sectors / 4))) throw new Error(`CD drive ${drive + 1} isn't there, or still in use`);
+    }
     this.timer = null; // the index's flush to come
     this.firstLate = 0; // when the index changed first since it was last written
     this.lastLate = 0; // ... and last
@@ -1291,6 +1301,13 @@ export class DiskHost {
     }
   }
 
+  // Takes a CD out of its drive, once what the guest reads from it now is read.
+  async takeOut() {
+    this.leaving = true;
+    await this.idle();
+    this.vm.changeCd(this.drive, 0);
+  }
+
   get busy() {
     return this.inFlight > 0;
   }
@@ -1303,6 +1320,7 @@ export class DiskHost {
 
   poll() {
     let batch = null;
+    if (this.leaving) return;
     for (let addr; (addr = this.vm.takeDisk(this.index)) !== 0;) {
       if (!this.ordered) this.start(this.request(addr));
       else (batch ??= []).push(this.request(addr));

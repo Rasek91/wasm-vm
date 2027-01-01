@@ -59,6 +59,7 @@ const Pl031 = @import("../dev/pl031.zig").Pl031;
 const mmio = @import("../dev/virtio/mmio.zig");
 const queue = @import("../dev/virtio/queue.zig");
 const blk = @import("../dev/virtio/blk.zig");
+const scsi = @import("../dev/virtio/scsi.zig");
 const net = @import("../dev/virtio/net.zig");
 const p9 = @import("../dev/virtio/p9.zig");
 const gpu = @import("../dev/virtio/gpu.zig");
@@ -195,12 +196,24 @@ fn anything(comptime T: type) bool {
 }
 
 /// What sits in a virtio-mmio slot.
-pub const SlotKind = enum(u8) { none, blk, net, p9, gpu, keyboard, tablet, mouse, console };
+pub const SlotKind = enum(u8) {
+    none,
+    blk,
+    net,
+    p9,
+    gpu,
+    keyboard,
+    tablet,
+    mouse,
+    console,
+    // Later than the first layout, which stays the same: no snapshot from before has one (`hashType`).
+    scsi,
+};
 
 pub const Slot = extern struct {
     kind: SlotKind = .none,
     _pad: [7]u8 = @splat(0),
-    /// A disk's sectors, the display's pool units.
+    /// A disk's sectors, the CD drives, the display's pool units.
     size: u64 = 0,
 };
 
@@ -227,6 +240,7 @@ pub const Config = extern struct {
             .slots = @splat(.{}),
         };
         for (m.blks[0..m.n_disks]) |*b| c.slots[slotOf(&b.transport)] = .{ .kind = .blk, .size = b.sectors };
+        if (m.has_scsi) c.slots[slotOf(&m.scsi.transport)] = .{ .kind = .scsi, .size = m.scsi.n_drives };
         if (m.has_net) c.slots[slotOf(&m.net.transport)] = .{ .kind = .net };
         if (m.has_p9) c.slots[slotOf(&m.p9.transport)] = .{ .kind = .p9 };
         if (m.has_gpu) c.slots[slotOf(&m.gpu.transport)] = .{ .kind = .gpu, .size = m.gpu.savedUnits() };
@@ -300,6 +314,7 @@ pub const Config = extern struct {
                 if (i > 0) try w.writeByte(' ');
                 try w.writeAll(@tagName(s.kind));
                 if (s.kind == .blk) try w.print("({d} sectors)", .{s.size});
+                if (s.kind == .scsi) try w.print("(CD drives: {d})", .{s.size});
             }
         }
     };
@@ -393,6 +408,7 @@ fn hashType(comptime h: *std.hash.Fnv1a_64, comptime T: type) void {
         .vector => |v| hashType(h, v.child),
         .optional => |o| hashType(h, o.child),
         .@"enum" => |e| for (e.fields) |f| {
+            if (T == SlotKind and f.value == @intFromEnum(SlotKind.scsi)) continue;
             h.update(f.name);
             hashInt(h, f.value);
         },
@@ -501,6 +517,11 @@ pub fn save(m: *Machine, parts: Parts, engine: u32, image: [32]u8, now_ms: f64, 
     for (m.blks[0..m.n_disks]) |*b| {
         s = try w.begin("blk ");
         try b.save(&w);
+        w.finish(s);
+    }
+    if (m.has_scsi) {
+        s = try w.begin("scsi");
+        try m.scsi.save(&w);
         w.finish(s);
     }
     if (m.has_net) {
@@ -686,6 +707,11 @@ pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []
         try b.load(&sec);
         try sec.done();
     }
+    if (m.has_scsi) {
+        sec = try r.section("scsi");
+        try m.scsi.load(&sec);
+        try sec.done();
+    }
     if (m.has_net) {
         sec = try r.section("net ");
         try m.net.load(&sec);
@@ -832,6 +858,7 @@ const Rig = struct {
         server.init();
         const m = &t.machine;
         _ = m.attachDisk(2048, false).?;
+        std.debug.assert(m.attachDrives(1));
         if (with_net) std.debug.assert(m.attachNet(.{ 2, 0, 0, 0, 0, 1 }));
         std.debug.assert(m.attachShare("share"));
         std.debug.assert(m.attachGpu(640, 480, n_units, .{ .pool = pool, .display = display }));
@@ -1145,7 +1172,7 @@ test "load refuses snapshots of other machines, images and builds, and damaged o
     };
     const cases = [_]Case{
         .{ .n_cpus = 1, .err = error.Mismatch, .why = "the snapshot has 2 vCPUs, this machine 1" },
-        .{ .net = false, .err = error.Mismatch, .why = "the snapshot's devices are blk(2048 sectors) net p9 gpu keyboard tablet mouse, this machine's blk(2048 sectors) p9 gpu keyboard tablet mouse" },
+        .{ .net = false, .err = error.Mismatch, .why = "the snapshot's devices are blk(2048 sectors) scsi(CD drives: 1) net p9 gpu keyboard tablet mouse, this machine's blk(2048 sectors) scsi(CD drives: 1) p9 gpu keyboard tablet mouse" },
         .{ .image = @splat(1), .err = error.Mismatch, .why = "the snapshot is of another image" },
         .{ .edit = edits.magic_, .err = error.Corrupt },
         .{ .edit = edits.layout_, .err = error.Mismatch, .why = "the snapshot is of an engine build that saves the machine another way" },
@@ -1522,7 +1549,7 @@ test "load masks the bits of system registers that a guest can't set" {
 }
 
 test "a value read from a snapshot is one of its type" {
-    var r: Reader = .{ .buf = &.{ 1, 2, 8, 9 } };
+    var r: Reader = .{ .buf = &.{ 1, 2, 8, 10 } };
     try std.testing.expectEqual(true, try r.value(bool));
     try std.testing.expectError(error.Corrupt, r.value(bool));
     try std.testing.expectEqual(.console, try r.value(SlotKind));
@@ -1659,13 +1686,13 @@ test "what snapshots hold and what a resumed guest relies on: raise format_versi
     };
     try w.writeAll("\nfeatures:");
     for ([_]*const mmio.Transport{
-        &m.blks[0].transport, &m.net.transport, &m.p9.transport, &m.gpu.transport, &m.inputs[0].transport, &m.console.transport,
+        &m.blks[0].transport, &m.scsi.transport, &m.net.transport, &m.p9.transport, &m.gpu.transport, &m.inputs[0].transport, &m.console.transport,
     }) |t| try w.print(" {d}:{x}", .{ t.backend.device_id, t.backend.features });
     try std.testing.expectEqualStrings(
         \\format 1, layout 350be5cc991befa4
-        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 426 ram 4 pool 4
+        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 scsi 348 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 426 ram 4 pool 4
         \\map: 8000000 8010000 9020000 a000000 40000000 35 48
         \\cpu: f0570 b444c004 4 62500000 4.0=1100000000000011 5.0=101006 6.0=10100110212120 6.1=200001 7.0=f000025 7.1=200000 7.2=1000000000000000
-        \\features: 2:110006246 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002
+        \\features: 2:110006246 8:110000000 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002
     , text.written());
 }

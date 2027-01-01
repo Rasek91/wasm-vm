@@ -430,6 +430,8 @@ if [ -n "$BASH_VERSION" ] && [[ $- == *i* ]]; then
 fi
 EOT
 echo '/dev/vda / ext4 rw,noatime 0 1' > "$R/etc/fstab"
+# What busybox's mount tries without -t, and the kernel loads the module of: a CD's iso9660 too (/dev/sr0).
+printf '%s\n' ext4 iso9660 udf vfat > "$R/etc/filesystems"
 echo wasm-vm > "$R/etc/hostname"
 cat > "$R/etc/motd" <<'EOT'
 Alpine Linux on wasm-vm: an aarch64 VM in your browser tab (https://github.com/Rasek91/wasm-vm).

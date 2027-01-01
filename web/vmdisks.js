@@ -2,7 +2,8 @@
 //
 // A disk is only an entry of the record and an overlay (disk.js Overlay), so what counts is one write of
 // the record: a page that closes before it leaves the VM as it was. An overlay that isn't there yet is
-// made, and one that is smaller than its disk gets longer, when the machine starts.
+// made, and one that is smaller than its disk gets longer, when the machine starts. Only the CDs also change while the
+// machine is open, in the page that has it (`setCds`).
 //
 // Snapshots are of the disks the machine had. One from before a disk was added resumes again once that disk
 // is removed, one with a CD in the machine once that CD is in it again; those of a disk that is enlarged or
@@ -17,7 +18,7 @@ import { exists, withLock } from './clone.js';
 import { letCdGo } from './diskfile.js';
 import { errorCode, opfsDirectory, opfsRemove } from './opfs.js';
 import { removeSnapshot } from './snapshot.js';
-import { MAX_DISKS, MAX_DISK_BYTES, ROOT, blankDisk, cdDisk, listVms, locked, readVm, removeLostFiles, sameDisk, snapshotsOf, suspendedAs, updateVm, vmLock, vmSnapshots, write } from './vms.js';
+import { MAX_DISKS, MAX_DISK_BYTES, ROOT, blankDisk, cdDisk, drivesOf, listVms, locked, readVm, removeLostFiles, sameDisk, snapshotsOf, suspendedAs, updateVm, vmLock, vmSnapshots, withDisks, write } from './vms.js';
 
 const FILES = ['data', 'index']; // moved in this order: an index is never without its data
 const PIECE = 4 << 20; // copied at a time
@@ -29,7 +30,7 @@ async function change(id, f) {
     if (!vm) throw new Error('this machine was deleted in another tab');
     if (suspendedAs(vm, await vmSnapshots(vm))) throw new Error('the machine is suspended: resume it and shut it down first');
     const disks = await f(vm);
-    await updateVm(id, (r) => ({ ...r, disks }));
+    await updateVm(id, (r) => withDisks(r, disks));
     return finishMove(id);
   });
 }
@@ -46,15 +47,26 @@ export const addDisk = (id, size) => change(id, (vm) => {
   if (vm.disks.length >= MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
   const disk = blankDisk(id, size);
   checkSize(size, disk.chunkSize);
-  return [...vm.disks.filter((d) => !d.readOnly), disk, ...vm.disks.filter((d) => d.readOnly)];
+  return [...vm.disks, disk];
 });
 
-// A CD image more, the last disk: `base` { file, id, size } as cdDisk's (its file is kept: diskfile.js keepCd).
+// A CD image more, in the first empty CD drive: `base` { file, id, size } as cdDisk's (its file is kept: diskfile.js
+// keepCd).
 export const insertCd = (id, base) => change(id, (vm) => {
   if (vm.disks.length >= MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
   if (vm.disks.some((d) => d.base?.id === base.id)) throw new Error('it\'s in the machine already');
-  return [...vm.disks, cdDisk(id, base)];
+  return [...vm.disks, cdDisk(id, base, drivesOf(vm).free)];
 });
+
+// The CDs of VM `id`, which this page has open, are `cds` now ([{ base, drive }]), while it runs or is off (cddrive.js).
+// Returns its new record. What isn't in any machine any more is let go of.
+export async function setCds(id, cds) {
+  const before = await readVm(id);
+  const vm = await updateVm(id, (r) => withDisks(r, [...r.disks.filter((d) => !d.readOnly), ...cds.map(({ base, drive }) => cdDisk(id, base, drive))]));
+  for (const { base } of before?.disks.filter((d) => d.readOnly) ?? []) if (!cds.some((c) => c.base.id === base.id)) await letCdGo(base.id);
+  await removeLostFiles().catch((e) => console.warn(`vms: ${e.message}`));
+  return vm;
+}
 
 // CD image `k` out of the machine.
 export async function ejectCd(id, k) {

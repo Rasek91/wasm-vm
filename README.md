@@ -138,8 +138,9 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   VM's first disk, and `resize2fs` grows the filesystem on it.
 - `iso`: a small ISO 9660 image with the image's system on it, dropped on the start page: a new machine
   with a blank disk, or into a VM that is off, which starts from it: the guest mounts it, the hashes
-  of its files are right, and writes to it are refused; a snapshot with it resumes and reads on, and
-  once it's ejected says which file it wants; then the image as a copy in the browser, after a reboot
+  of its files are right, and writes to it are refused; a snapshot with it resumes and reads on; while
+  the machine runs the guest ejects it, and mounts another one that the page inserts; without the first
+  one its snapshot says which file it wants; then the image as a copy in the browser, after a reboot
   "Start from the disk", and the copy gone with its machine.
 - `export`: a file in a VM, whose disk the start page exports as a qcow2 image with that file in it, and
   the whole VM as a download; the VM is deleted, the download dropped on the start page, and the
@@ -758,17 +759,15 @@ partitions are named in the error when nothing else can be booted.
 A CD or DVD image is read as its ISO 9660 filesystem, with Rock Ridge's or Joliet's names if it has
 them, and the FAT partition many have beside it. There is no El Torito: what it names for arm64 is a
 UEFI program, and its `grub.cfg` is a file in one of the two. Only the kernel, the initrd and the
-command line come from the loader; the installer then finds the CD by itself among the disks:
+command line come from the loader; the installer then finds the CD by itself in the CD drive:
 
 - Alpine (tried: `alpine-virt` 3.25.1, installed with `setup-alpine` and started from the disk): it needs
   the network, as that image has no kernel package. Under `#net=fetch` give an `http://` mirror: the
   live system doesn't trust the page's CA.
 - Ubuntu Server (tried: 26.04.1 live-server, as far as its installer's first screen, not an installation):
   it finds the CD by itself. It is slow to start: 46 minutes on a busy computer.
-- Debian (not tried; made after its documented layout): the installer looks for CD drives and USB
-  sticks only, so the loader answers its question with the disk's name (`cdrom-detect/...` on the command
-  line).
-- Fedora (not tried; made after its documented layout): `inst.stage2=hd:LABEL=...` finds any disk. The
+- Debian (not tried; made after its documented layout): its installer looks for CD drives.
+- Fedora (not tried; made after its documented layout): `inst.stage2=hd:LABEL=...` finds any disk or CD. The
   menu's default checks the medium first, which takes long here: `?entry=0` skips it.
 
 Such a system is slower here than its services expect, so the command line gets
@@ -1653,12 +1652,20 @@ A clone shares the file or the copy, and the copy goes with the last VM that has
 such a VM for others, and its RAM is 1 GiB unless you choose another.
 
 A CD or DVD image (an ISO 9660 or UDF file, `.iso`) goes into a machine that is off with "Insert CD/DVD
-image" in its settings. It is a read-only disk after all the others (`mount /dev/vdb /mnt`; the letter is
-in the list), up to 4 disks with it. The file is used in place or copied, as a disk
-file is, and machines that have the same one share it. "Eject" takes it out. A snapshot has only the
-name of the file: one taken with the CD resumes only while that CD is in the machine (the page says
-which file it wants; inserting the same one again will do), and one taken without it only once it's
-ejected. A page from before this refuses to run a VM with a CD.
+image" in its settings. It is in a CD drive (virtio-scsi, src/engine/dev/virtio/scsi.zig): `mount
+/dev/sr0 /mnt`, a second one is in `/dev/sr1`, and disks and CDs are 4 at most together. The file is
+used in place or copied, as a disk file is, and machines that have the same one share it. "Eject" takes
+it out. A snapshot has only the name of the file and the drive: one taken with the CD resumes only while
+that CD is in the machine (the page says which file it wants; inserting the same one again will do), and
+one taken without it only once it's ejected. A page from before this refuses to run a VM with a CD.
+
+While the machine runs, "CD/DVD" in the console ejects the CD or inserts another one (web/cddrive.js),
+as long as the machine has a drive: it gets one with its first CD, at its next start if it runs, and
+keeps it. What the guest has mounted isn't taken out: the page asks the guest to let go of it
+(`umount`), and "Eject anyway" does it all the same. `eject` in the guest takes the CD out of the
+machine too, as an installer does at its end, which then starts from its disk. A snapshot from before
+there were CD drives still resumes, with its CD as the read-only disk it was then (`/dev/vdb` or so);
+that machine has the drive from its next boot.
 
 To install a system, choose "Install from an ISO" on the start page, or drop the `.iso` there: a new
 machine with the CD image in it, a blank disk of 16 GiB and no image of its own (the page can put the

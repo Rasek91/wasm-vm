@@ -5,7 +5,7 @@
 // while it's off.
 import { keepCd } from './diskfile.js';
 import { shown } from './trust.js';
-import { MAX_DISKS, cdId, imageDisksOf } from './vms.js';
+import { MAX_DISKS, cdId, drivesOf, imageDisksOf } from './vms.js';
 import { addDisk, ejectCd, enlargeDisk, insertCd, removeDisk, snapshotsWith } from './vmdisks.js';
 import { ask, sizeText, vmName } from './vmlist.js';
 
@@ -21,6 +21,7 @@ export const gib = (n) => (n >= 2 ** 30 ? `${Number((n / 2 ** 30).toFixed(1))} G
 // The sizes to offer for a disk of more than `min` bytes in chunks of `chunkSize`.
 export const sizesAbove = (min, chunkSize = 1) => SIZES.filter((n) => n > min && n % chunkSize === 0);
 const device = (k) => `/dev/vd${'abcd'[k]}`;
+const cdDevice = (drive) => `/dev/sr${drive}`;
 
 // `changed()`: a machine's disks changed; `update()`: a new one's; `choose()`: the visitor picks a CD image, for
 // `insert`.
@@ -30,7 +31,7 @@ export function diskList({ changed, update, choose }) {
   const addCd = byId('cd-add');
   const why = byId('disks-why');
   let blank = []; // the sizes of a new machine's blank disks
-  let cds = []; // its CD images (vms.js cdDisk's `base`)
+  let cds = []; // its CD images (vms.js cdDisk's `base`), each in a CD drive
   let now = {};
 
   const sizeField = (sizes, pick) => {
@@ -43,7 +44,7 @@ export function diskList({ changed, update, choose }) {
   };
 
   add.onclick = async () => {
-    const { vm, count } = now; // (Before the CDs.)
+    const { vm, count } = now;
     const field = sizeField(SIZES, 8 * 2 ** 30);
     await ask({ title: 'Add a disk', more: field.more, ok: 'Add',
       lines: [`A blank disk, ${device(count)} in the machine. It takes storage in this browser only as it's written. The guest has to format it, e.g. with mkfs.ext4 ${device(count)}.`,
@@ -77,7 +78,7 @@ export function diskList({ changed, update, choose }) {
       return;
     }
     await ask({ title: `Remove disk ${k + 1} of "${vmName(vm)}"?`, danger: true, ok: 'Remove',
-      lines: ['Everything on it is deleted. It can\'t be undone.', ...(await goes(k)), ...(k < vm.disks.length - 1 ? [`The disks after it move up: ${device(k + 1)} becomes ${device(k)}.`] : [])],
+      lines: ['Everything on it is deleted. It can\'t be undone.', ...(await goes(k)), ...(k < now.count - 1 ? [`The disks after it move up: ${device(k + 1)} becomes ${device(k)}.`] : [])],
       act: async () => {
         await removeDisk(vm.id, k);
         await changed();
@@ -90,7 +91,7 @@ export function diskList({ changed, update, choose }) {
   // `fresh`: into a new machine, whose form `fresh()` shows before it's in there; into the one in the settings if
   // the visitor chooses that.
   const insert = async (file, handle, size, fresh = null) => {
-    const { vm, count, inside, reason } = now;
+    const { vm, count, inside, free, reason } = now;
     const name = shown(file.name);
     const id = await cdId(file);
     const full = reason || (count + inside.length >= MAX_DISKS ? `A machine has at most ${MAX_DISKS} disks: remove one or eject a CD/DVD image first` :
@@ -105,12 +106,12 @@ export function diskList({ changed, update, choose }) {
     const into = el('select', { id: 'ask-into' }, new Option('A new one', ''), ...(vm && !full ? [new Option(vmName(vm), 'this')] : []));
     const isNew = () => !!fresh && into.value === '';
     const field = (label, select) => el('div', { className: 'field' }, el('label', { htmlFor: select.id, textContent: label }), select);
-    const dev = device(count + inside.length);
+    const dev = cdDevice(free);
     await ask({ title: fresh ? `Start a machine from ${name}` : `Insert ${name} into ${to}`, ok: fresh ? 'Continue' : 'Insert', stoppable: true,
       lines: [fresh ? 'It needs the installer or the live system of an arm64 (aarch64) Linux on it. A new machine gets a blank disk to install the system on.' :
-        `A read-only disk, ${dev} in the machine: "mount ${dev} /mnt" shows its files. If it has an installer or a live system for arm64, the machine starts from it.`,
+        `It's in the machine's CD drive, ${dev}: "mount ${dev} /mnt" shows its files. If it has an installer or a live system for arm64, the machine starts from it.`,
         ...(handle ? [] : [`It's copied into the browser's storage: ${sizeText(file.size)} at most.`]),
-        ...(!vm || full ? [] : fresh ? [`In ${to} it's a read-only disk; the machine's snapshots of before can't be resumed while it's in there.`] :
+        ...(!vm || full ? [] : fresh ? [`In ${to} it's in the CD drive; the machine's snapshots of before can't be resumed while it's in there.`] :
           ['The machine\'s snapshots of before can\'t be resumed while it\'s in there.'])],
       more: [...(into.length > 1 && fresh ? [field('The machine', into)] : []), ...(handle ? [field('The file', how)] : [])],
       act: async (_, { say, signal }) => {
@@ -137,8 +138,7 @@ export function diskList({ changed, update, choose }) {
     const n = (await snapshotsWith(vm, k)).length;
     await ask({ title: `Eject ${shown(d.base.file.name)}?`, ok: 'Eject',
       lines: [d.base.file.copy ? 'The copy in this browser goes too, unless another machine has it. The file on this device stays.' : 'The file on this device stays.',
-        ...(n > 0 ? [`${n === 1 ? 'A snapshot was' : `${n} snapshots were`} taken with it in the machine: to resume ${n === 1 ? 'it' : 'one'}, insert it again.`] : []),
-        ...(k < vm.disks.length - 1 ? [`The disks after it move up: ${device(k + 1)} becomes ${device(k)}.`] : [])],
+        ...(n > 0 ? [`${n === 1 ? 'A snapshot was' : `${n} snapshots were`} taken with it in the machine: to resume ${n === 1 ? 'it' : 'one'}, insert it again.`] : [])],
       act: async () => {
         await ejectCd(vm.id, k);
         await changed();
@@ -157,9 +157,10 @@ export function diskList({ changed, update, choose }) {
     // `images` disks. `off`: they can't be changed at all, for that reason.
     show({ vm, state = 'off', images = 0, off = '' }) {
       const disks = vm ? vm.disks : [...new Array(images).fill(null), ...blank.map((size) => ({ size, base: { blank: true } })), ...cds.map((base) => ({ base, readOnly: true }))];
-      const reason = off || (!vm || state === 'off' ? '' : state === 'suspended' ? 'It\'s suspended: resume it and shut it down to change its disks' : 'It\'s open in another tab: close that tab to change its disks');
+      const reason = off || (!vm || state === 'off' ? '' : state === 'suspended' ? 'It\'s suspended: resume it and shut it down to change its disks' : 'It\'s open in another tab: close that tab to change its disks ("CD/DVD" there changes its CDs)');
       const isCd = (d) => !!d?.readOnly;
-      now = { vm, images, reason, count: disks.filter((d) => !isCd(d)).length, inside: disks.filter(isCd).map((d) => d.base.id) };
+      const drives = drivesOf({ disks: disks.map((d) => d ?? {}) });
+      now = { vm, images, reason, count: disks.filter((d) => !isCd(d)).length, inside: disks.filter(isCd).map((d) => d.base.id), free: drives.free };
       why.textContent = reason;
       why.hidden = !reason;
       add.hidden = addCd.hidden = disks.length >= MAX_DISKS;
@@ -174,7 +175,7 @@ export function diskList({ changed, update, choose }) {
         const eject1 = button('Eject', k, () => eject(k, d));
         eject1.setAttribute('aria-label', `Eject ${shown(d.base.file.name)}`);
         return el('li', {}, el('span', {}, el('b', { textContent: shown(d.base.file.name), dir: 'auto' }),
-          el('small', { textContent: `${device(k)}, CD/DVD image, ${sizeText(d.base.file.size)}${d.base.file.copy ? ', copied into this browser' : ''}` })), eject1);
+          el('small', { textContent: `${cdDevice(drives.of[k])}, CD/DVD image, ${sizeText(d.base.file.size)}${d.base.file.copy ? ', copied into this browser' : ''}` })), eject1);
       };
       list.replaceChildren(...disks.flatMap((d, k) => (!d ? [] : isCd(d) ? [cdItem(d, k)] : [el('li', {},
         el('span', {}, el('b', { textContent: gib(d.size) }), el('small', { textContent: `${device(k)}, ${k >= shared ? 'added' : d.base.file ? 'the disk file' : 'the image\'s'}` })),

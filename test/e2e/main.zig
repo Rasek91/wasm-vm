@@ -69,8 +69,9 @@
 //!             a new machine with a blank disk, or goes into a VM that is off, which starts from it:
 //!             the guest mounts it, its files have the hashes they were written with, and nothing can be
 //!             written to it.
-//!             A snapshot with it goes on reading it; ejected, the snapshot's resume says which file it
-//!             wants, and a boot has no such disk. Inserted as a copy, which goes with the VM; after a
+//!             A snapshot with it goes on reading it. While the machine runs, the page doesn't eject it as
+//!             long as it's mounted; the guest ejects it, the page inserts another one, and that mounts.
+//!             Ejected, the snapshot's resume says which file it wants, and a boot has an empty drive. Inserted as a copy, which goes with the VM; after a
 //!             reboot "Start from the disk" does that, with the CD still in it
 //!   export    a file in a VM, exported on the start page: its disk as a qcow2 image, through a save
 //!             dialog that gives a file of OPFS (headless Chrome has none), which has the file's text,
@@ -2125,10 +2126,11 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     try p.prompt();
     const booted = "grep -c from=e2e-cd /proc/cmdline | sed s/^/cd=/";
     _ = try p.check(arena, .{ .command = booted, .expect = &.{"cd=1"} });
-    const mount = "mount -t iso9660 -o ro /dev/vdb /mnt && sha256sum /mnt/big.bin /mnt/hello.txt";
+    const mount = "mount -t iso9660 -o ro /dev/sr0 /mnt && sha256sum /mnt/big.bin /mnt/hello.txt";
+    // (First: Linux unlocks the drive after a refused write, whoever else uses it.)
+    const size = try std.fmt.allocPrint(arena, "size={d}=", .{image.len / 512});
+    _ = try p.check(arena, .{ .command = "echo size=$(cat /sys/block/sr0/size)=; dd if=/dev/zero of=/dev/sr0 bs=2048 count=1 conv=fsync || echo refused-$((40 + 2))", .expect = &.{ size, "refused-42" } });
     _ = try p.check(arena, .{ .command = mount, .expect = &sums });
-    const size = try std.fmt.allocPrint(arena, "ro=1 {d}=", .{image.len / 512});
-    _ = try p.check(arena, .{ .command = "echo ro=$(cat /sys/block/vdb/ro) $(cat /sys/block/vdb/size)=; dd if=/dev/zero of=/dev/vdb bs=2048 count=1 conv=fsync || echo refused-$((40 + 2))", .expect = &.{ size, "refused-42" } });
 
     const meta = try p.evaluate(arena, "window.vmSnapshot.take().then((m) => m.id)");
     const resumed = try std.fmt.allocPrint(arena, "{s}&resume={s}", .{ url, meta });
@@ -2138,11 +2140,48 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     p.kind = .resumed;
     _ = try p.check(arena, .{ .command = "echo 3 > /proc/sys/vm/drop_caches; sha256sum /mnt/big.bin", .expect = sums[0..1] });
 
+    // Another one while the machine runs: not while it's mounted, unless the visitor says so.
+    const second = try arena.dupe(u8, run.path(&buffer, "second.iso"));
+    try Io.Dir.cwd().writeFile(run.io, .{ .sub_path = second, .data = try iso.build(arena, &.{.{ .name = "HELLO.TXT;1", .data = "hello from the second CD\n" }}) });
+    const dialog = "document.getElementById('cd-dialog')";
+    const press = "[...document.querySelectorAll('#cd-dialog .disks button')].find((b) => b.textContent === '{s}').click(), ''";
+    _ = try p.evaluate(arena, "document.getElementById('cd-button').click(), ''");
+    _ = try p.evaluate(arena, try std.fmt.allocPrint(arena, press, .{"Eject"}));
+    const steps = [_]struct { what: []const u8, until: []const u8 }{
+        .{ .what = "a mounted CD isn't ejected", .until = "/The guest uses e2e\\.iso/.test(" ++ dialog ++ ".innerText) && /Eject anyway/.test(" ++ dialog ++ ".innerText) ? " ++ dialog ++ ".innerText : ''" },
+        .{ .what = "the guest ejected it", .until = "/Empty/.test(" ++ dialog ++ ".innerText) ? " ++ dialog ++ ".innerText : ''" },
+        .{ .what = "another one", .until = "/second\\.iso/.test(" ++ dialog ++ ".querySelector('.disks').innerText) ? " ++ dialog ++ ".innerText : ''" },
+    };
+    for (steps, 0..) |step, k| {
+        if (k == 1) {
+            // (An open dialog has the keys.)
+            _ = try p.evaluate(arena, dialog ++ ".close(), ''");
+            _ = try p.check(arena, .{ .command = "umount /mnt && eject /dev/sr0 && echo out-$((40 + 2)); mount -t iso9660 /dev/sr0 /mnt || echo empty-$((40 + 2))", .expect = &.{ "out-42", "empty-42" } });
+            _ = try p.evaluate(arena, "document.getElementById('cd-button').click(), ''");
+        }
+        if (k == 2) {
+            // (With the file input, its dialog left out: that takes a person, and headless Chrome cancels it at
+            // once, maybe before the file is there.)
+            _ = try p.evaluate(arena, "delete window.showOpenFilePicker, " ++ dialog ++ ".querySelector('input[type=file]').click = () => {}, ''");
+            _ = try p.evaluate(arena, try std.fmt.allocPrint(arena, press, .{"Insert"}));
+            const input = try p.cdp.call(arena, p.session, "Runtime.evaluate", .{ .expression = dialog ++ ".querySelector('input[type=file]')" });
+            const object = getString(input.object.get("result") orelse return error.BadAnswer, "objectId") orelse return error.BadAnswer;
+            _ = try p.cdp.call(arena, p.session, "DOM.setFileInputFiles", .{ .files = [_][]const u8{second}, .objectId = object });
+        }
+        const got = try p.waitEvaluate(arena, step.until, 60) orelse {
+            run.log("FAIL: {s}: {s}", .{ step.what, try p.evaluate(arena, dialog ++ ".innerText") });
+            return error.CheckFailed;
+        };
+        run.log("ok: {s}: {s}", .{ step.what, try oneLine(arena, got) });
+    }
+    _ = try p.evaluate(arena, dialog ++ ".close(), ''");
+    _ = try p.check(arena, .{ .command = "mount -t iso9660 /dev/sr0 /mnt && cat /mnt/hello.txt", .expect = &.{"hello from the second CD"} });
+
     // Ejected, the page itself elsewhere: the machine has to be off.
     _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
     _ = try listSteps(p, arena, &.{
         .{ .what = "its settings again", .do = settings, .until = ready },
-        .{ .what = "Eject says what of the snapshot", .do = "document.querySelector('#disks button[aria-label=\"Eject e2e.iso\"]').click(), ''", .until = asked },
+        .{ .what = "Eject asks", .do = "document.querySelector('#disks button[aria-label=\"Eject second.iso\"]').click(), ''", .until = asked },
         .{ .what = "ejected", .do = "document.getElementById('ask-ok').click(), ''", .until = "!document.getElementById('ask').open && document.getElementById('disks').children.length === 1 ? 'yes' : ''" },
     });
     try p.navigate(arena, resumed);
@@ -2157,7 +2196,7 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: refused: {s}", .{p.stop_reason.items});
     try p.navigate(arena, fresh);
     try p.prompt();
-    _ = try p.check(arena, .{ .command = "test -e /dev/vdb || echo no-vdb-$((40 + 2))", .expect = &.{"no-vdb-42"} });
+    _ = try p.check(arena, .{ .command = "mount -t iso9660 /dev/sr0 /mnt || echo empty-$((40 + 2))", .expect = &.{"empty-42"} });
 
     // Copied into the browser: the page asks for no file, and the copy goes with its machine.
     _ = try p.cdp.call(arena, p.session, "Page.navigate", .{ .url = "about:blank" });
@@ -2182,7 +2221,7 @@ fn cdImage(p: *Page, arena: std.mem.Allocator) !void {
     _ = try p.evaluate(arena, offered ++ ".click(), ''");
     try startedAgain(p, arena, "Start from the disk", 3);
     _ = try p.check(arena, .{ .command = booted, .expect = &.{"cd=0"} });
-    _ = try p.check(arena, .{ .command = "ls /dev/vdb && echo in-$((40 + 2))", .expect = &.{"in-42"} });
+    _ = try p.check(arena, .{ .command = "mount -t iso9660 /dev/sr0 /mnt && echo in-$((40 + 2))", .expect = &.{"in-42"} });
     // (The CD's system may be anybody's, and has had the disk: clipboard.js.)
     const source = try p.evaluate(arena, try std.fmt.allocPrint(arena, "import('./vms.js').then((m) => m.readVm('{s}')).then((vm) => String(vm.source))", .{id}));
     if (!std.mem.eql(u8, source, "file")) {

@@ -177,6 +177,9 @@ onmessage = ({ data }) => {
     case 'share':
       changeShare(data).then(() => postMessage({ type: 'share-done', id: data.id }), (e) => postMessage({ type: 'share-done', id: data.id, error: e.message }));
       return;
+    case 'cd':
+      changeCd(data).then((result) => postMessage({ type: 'cd-done', id: data.id, result }), (e) => postMessage({ type: 'cd-done', id: data.id, error: e.message }));
+      return;
     case 'boot-chunks':
       postMessage({ type: 'boot-chunks', set: disks[0]?.disk.bootSet() ?? null });
       return;
@@ -263,8 +266,10 @@ async function fetchBytes(url) {
 // The fetches waiting for the network (the disks' chunks, the kernel), for the status line.
 watch((wait) => postMessage({ type: 'net-wait', wait }));
 
-// vCPU 0's worker owns the disks, if there are any: a DiskHost each.
+// vCPU 0's worker owns the disks, if there are any: a DiskHost each, those of the CDs in the CD drives (`drive`)
+// last, in the drives' order. `drives`: how many drives the machine has.
 let disks = [];
+let drives = 0;
 
 // The disks' overlays compacted (snapshot.js compactOverlay) `ms` from now; again later if an
 // export was reading them (or it failed).
@@ -322,7 +327,12 @@ function flushDisks() {
 }
 
 const diskHost = {
-  poll: () => disks.forEach((d) => d.poll()),
+  poll() {
+    for (const d of [...disks]) {
+      d.poll();
+      if (d.drive !== null && !d.leaving) driveState(d);
+    }
+  },
   get busy() {
     return disks.some((d) => d.busy);
   },
@@ -337,6 +347,53 @@ const diskHost = {
     return sum;
   },
 };
+
+// The state of the CD `d`'s drive (vm.js driveState). If the guest ejected it, it's gone, and the page hears of it.
+const lastOut = new Map(); // drive -> once what the guest still reads from the CD it ejected there is read
+function driveState(d) {
+  const s = machine.vm.driveState(d.drive);
+  if (s.ejected) {
+    d.leaving = true;
+    lastOut.set(d.drive, d.idle().then(() => d.disk.load?.close?.()));
+    disks = disks.filter((x) => x !== d);
+    postMessage({ type: 'cd-ejected', id: d.disk.id });
+  }
+  return s;
+}
+
+// The CD in `drive` out, and the one of `insert` (an image's disk: main.js) in. While the guest uses the one
+// that's there nothing happens but that it's asked to let go of it ('locked'), unless with `force`.
+let changing = Promise.resolve();
+function changeCd(change) {
+  const p = Promise.all([changing, taking]).then(() => changeCdNow(change));
+  changing = p.catch(() => {});
+  return p;
+}
+async function changeCdNow({ drive, insert, force }) {
+  if (!machine || ended) throw new Error('the machine isn\'t running');
+  if (!(drive < drives)) throw new Error('the machine has no such CD drive');
+  const inside = () => disks.find((d) => d.drive === drive);
+  if (inside() && driveState(inside()).locked && !force) {
+    machine.vm.askEject(drive);
+    return 'locked';
+  }
+  // (Before the old one goes: if the new one can't be read, that stays.)
+  const next = insert && (await openDisk(insert, null, false));
+  const old = inside();
+  if (old) {
+    await old.takeOut();
+    disks = disks.filter((d) => d !== old);
+    old.disk.load?.close?.();
+  }
+  await lastOut.get(drive);
+  lastOut.delete(drive);
+  if (ended) throw new Error('the machine stopped meanwhile');
+  if (next) {
+    const at = disks.findIndex((d) => d.drive > drive);
+    disks = disks.toSpliced(at < 0 ? disks.length : at, 0, hostDisk(next, drive));
+  }
+  return 'done';
+}
 
 // The browser's storage is full, a disk holds the guest's requests: no more slices here from now on
 // (the page pauses the other vCPUs).
@@ -365,13 +422,13 @@ async function retryDisks(giveUp) {
 // (vm.js loadDisk), with how long it took.
 async function loadFrom(vm, memory, k, entry) {
   const t0 = performance.now();
-  vm.onDiskRead((d, offset, len, dst) => disks[d].disk.readNow(offset, len, dst ? new Uint8Array(memory.buffer, dst, len) : null));
+  vm.onDiskRead((_, offset, len, dst) => disks[k].disk.readNow(offset, len, dst ? new Uint8Array(memory.buffer, dst, len) : null));
   let rounds = 0;
   let result;
   // Each round reads it all again: the caches keep every chunk until it's done (disk.js `hold`).
   disks[k].disk.hold(true);
   try {
-    while ((result = vm.loadDisk(entry ?? '', k)).status === 'disk_pending') {
+    while ((result = vm.loadDisk(entry ?? '', disks[k].index)).status === 'disk_pending') {
       rounds++;
       await disks[k].disk.settle();
     }
@@ -449,6 +506,11 @@ async function warmBoot(disk, base, name = 'boot-chunks.json') {
   if (Array.isArray(list)) await disk.warm(list);
 }
 
+// (Set by `start`.) A disk of the image's (main.js) with its overlay in `dir` (or in memory, without `persist`), and a
+// Disk's place in the machine: as the next one, or in CD drive `drive`.
+let openDisk;
+let hostDisk;
+
 // The disk's overlay: in OPFS (`dir`) unless `persist` is false or that fails (then in memory, with a
 // warning that the page shows for good: `memoryOnly`). `kept`: the files of its overlay in memory
 // before the machine restarted (release), which it goes on with.
@@ -484,6 +546,7 @@ async function changeShare({ add, remove }) {
 // vCPU 0's worker, every vCPU paused: saves the machine (snapshot.js saveSnapshot). Check mode's
 // disks keep their writes in memory: the snapshot keeps them.
 async function snapshot(meta) {
+  const cds = changing;
   if (!machine) throw new Error('the machine is still starting');
   if (ended) throw new Error('the machine stopped meanwhile');
   const volatile = disks.find((d) => !d.disk.readOnly && !d.disk.overlay.store.persistent);
@@ -493,8 +556,11 @@ async function snapshot(meta) {
   for (let tries = 0; ; tries++) {
     while (share?.pending) await share.pending;
     if (machine.check) await hostOwed();
+    await cds;
+    // (A CD that the guest ejected last isn't in it any more.)
+    for (const d of disks.filter((x) => x.drive !== null)) driveState(d);
     try {
-      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta: { ...meta, ...(net?.mac ? { mac: net.mac } : {}) }, pool: getPool,
+      return await (await snapshots()).saveSnapshot({ ...machine, disks: disks.map((d) => d.disk), meta: { ...meta, ...(net?.mac ? { mac: net.mac } : {}), ...(drives > 0 ? { drives } : {}) }, pool: getPool,
         saved: () => postMessage({ type: 'snapshot-saved' }) });
     } catch (e) {
       if (!/snapshot_busy/.test(e.message) || tries > 100) {
@@ -532,17 +598,32 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     // The guest's real-time clock: the counter runs from the page's time origin (or from `rtc`;
     // resuming, minus the catch-up, which the counter gets later).
     vm.setRtc(rtc ?? (timeOrigin - (clockShared?.f[1] ?? 0)) / 1000);
-    for (const [k, d] of (image?.disks ?? []).entries()) {
-      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, place.disks[k], overlay && !d.readOnly, kept.find((k) => k.id === d.id)?.files),
+    openDisk = async (d, dir, persist) => {
+      const disk = new Disk({ base: image.base, ...d }, { overlay: await openOverlay(d, dir, persist && !d.readOnly, kept.find((k) => k.id === d.id)?.files),
         load: d.pack ? await packLoader(d) : d.of ? await fileLoader(d) : null, verify: !d.of, cacheBytes, readAhead: !check });
       disk.id = d.id;
       disk.serial = d.serial;
       disk.name = d.name;
       disk.onClear = () => compactSoon(COMPACT_CLEARED_MS);
-      disks.push(new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { ordered: check, onFull: diskFull,
-        onError: (message) => postMessage({ type: 'disk-error', message }) }));
+      return disk;
+    };
+    hostDisk = (disk, drive = null) => {
+      if (drive !== null) disk.drive = drive;
+      return new DiskHost(vm, disk, memory, vm.ramAddress, vm.ramBytes, { drive, ordered: check, onFull: diskFull,
+        onError: (message) => postMessage({ type: 'disk-error', message }) });
+    };
+    // The CD images are in CD drives, in a slot after the disks'. (A machine of a snapshot from before there were any
+    // has them as read-only disks, and any other as many drives as it had, each CD in the same one.)
+    drives = resume ? resume.drives ?? 0 : image?.drives ?? 0;
+    const cds = [];
+    for (const [k, d] of (image?.disks ?? []).entries()) {
+      const disk = await openDisk(d, place.disks[k], overlay);
+      if (d.readOnly && drives > 0) cds.push([disk, resume ? resume.disks[k]?.drive : d.drive]);
+      else disks.push(hostDisk(disk));
     }
-    // The network card goes into the slot after the disks.
+    if (drives > 0) vm.attachDrives(drives);
+    for (const [disk, drive] of cds) disks.push(hostDisk(disk, drive ?? 0));
+    // The network card goes into the slot after them.
     // (A resumed guest goes on with the MAC address its card had: it asks for it only at boot.)
     if (network) net = new NetHost(vm, { ...network, mac: resume ? resume.mac : network.mac }, (message, transfer) => postMessage(message, transfer));
     // The shared directory after it.
@@ -615,7 +696,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       new BroadcastChannel((await snapshots()).CHANNEL).onmessage = ({ data }) => data?.type === 'removed' && compactSoon(COMPACT_DELETED_MS);
     }
   }
-  postMessage({ type: 'ready', cpu, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
+  postMessage({ type: 'ready', cpu, drives, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
     consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null, agent: consoles ? AGENT_PORT : null });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
