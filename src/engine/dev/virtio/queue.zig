@@ -4,9 +4,16 @@
 //! descriptors instead (VIRTIO_RING_F_INDIRECT_DESC).
 //!
 //! The device takes chains off the available ring (`pop`, `walk`) when the driver notifies it, and
-//! hands them back on the used ring (`push`) when it is done, in any order. Event indexes
-//! (VIRTIO_RING_F_EVENT_IDX) aren't offered: the driver notifies for every batch, and the device
-//! interrupts for every completion unless the driver set VIRTQ_AVAIL_F_NO_INTERRUPT.
+//! hands them back on the used ring (`push`) when it is done, in any order. The driver notifies for
+//! every batch, and the device interrupts for every completion unless the driver set
+//! VIRTQ_AVAIL_F_NO_INTERRUPT.
+//!
+//! Event indexes (VIRTIO_RING_F_EVENT_IDX) aren't offered: they'd save nothing that can be measured.
+//! The host completes requests between vCPU 0's slices, and the line stays high until the driver
+//! acknowledges it, so all completions of one poll are one interrupt already (16 readers at a disk: 4.7
+//! requests per interrupt). One request at a time (a disk read, 9P, a ping) takes its notification and
+//! its interrupt with event indexes too. They do drop the notifications of a guest that floods the
+//! network (80,000 datagrams: 3,700 instead of 80,000), but one is an MMIO write of under 1 us.
 //!
 //! The rings' indexes are read and written atomically: the driver on another vCPU reads the used
 //! index while the device writes it.
@@ -174,7 +181,10 @@ pub const Queue = struct {
     pub fn publish(q: *Queue, m: *const Memory) void {
         if (q.num == 0) return;
         const idx = m.index(q.device +| 2) orelse return;
-        @atomicStore(u16, idx, q.used_idx, .release);
+        // Before `wantsInterrupt` reads the flags, which the driver may be changing on another vCPU: it
+        // allows interrupts and then looks at this index once more. Were the two the other way round here
+        // (as ARM and x86 may have them after a release), both could miss each other.
+        @atomicStore(u16, idx, q.used_idx, .seq_cst);
         m.wrote(q.device + 2 - m.base, 2);
     }
 
@@ -196,10 +206,10 @@ pub const Queue = struct {
         return m.read(u16, q.driver +| 4 +| 2 * @as(u64, (q.last_avail +% ahead) % q.num));
     }
 
-    /// Whether the driver wants an interrupt for used buffers.
+    /// Whether the driver wants an interrupt for used buffers (asked after `publish`).
     pub fn wantsInterrupt(q: *const Queue, m: *const Memory) bool {
-        const flags = m.read(u16, q.driver) orelse return true;
-        return flags & avail_no_interrupt == 0;
+        const flags = m.index(q.driver) orelse return true;
+        return @atomicLoad(u16, flags, .seq_cst) & avail_no_interrupt == 0;
     }
 
     /// The byte range [from, from + len) of the readable (or writable) part of a chain as RAM
@@ -353,6 +363,61 @@ test Queue {
     t.offer(&q, 6);
     try std.testing.expectEqual(6, q.pop(&m));
     try std.testing.expectEqual(0, q.last_avail);
+}
+
+test "Queue: a completion while the driver turns interrupts on is seen or interrupts" {
+    // The driver (as Linux's virtqueue_enable_cb on another vCPU) allows interrupts, then looks at the
+    // used index; the device completes a chain and then looks whether it may interrupt. Both at once,
+    // over and over: one of them has to see the other, else nobody ever takes the chain.
+    const Shared = struct {
+        ram: TestRam = .{},
+        q: Queue = .{ .num = 8, .ready = true, .desc = base + 0x1000, .driver = base + 0x2000, .device = base + 0x3000 },
+        go: u32 = 0,
+        done: u32 = 0,
+        seen: bool = false,
+
+        const base = 0x4000_0000;
+        const rounds = 50_000;
+
+        fn await(at: *const u32, round: u32) void {
+            var spins: u32 = 0;
+            while (@atomicLoad(u32, at, .acquire) != round) : (spins += 1) {
+                if (spins < 1000) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
+            }
+        }
+
+        fn driver(s: *@This()) void {
+            const m = s.ram.memory();
+            const flags = m.index(s.q.driver).?;
+            const used = m.index(s.q.device + 2).?;
+            for (1..rounds + 1) |round| {
+                await(&s.go, @intCast(round));
+                @atomicStore(u16, flags, 0, .monotonic);
+                // (The driver's barrier: a full one.)
+                _ = @atomicRmw(u32, &s.done, .Or, 0, .seq_cst);
+                s.seen = @atomicLoad(u16, used, .monotonic) == @as(u16, @truncate(round));
+                @atomicStore(u32, &s.done, @intCast(round), .release);
+            }
+        }
+    };
+    const s = try std.testing.allocator.create(Shared);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+    const m = s.ram.memory();
+    const thread = try std.Thread.spawn(.{}, Shared.driver, .{s});
+    var lost: u32 = 0;
+    for (1..Shared.rounds + 1) |round| {
+        _ = m.write(u16, s.q.driver, avail_no_interrupt);
+        @atomicStore(u32, &s.go, @intCast(round), .release);
+        // (The other one needs a moment to notice: more or less of it from round to round.)
+        for (0..round % 16) |_| std.atomic.spinLoopHint();
+        s.q.push(&m, 0, 0);
+        const interrupts = s.q.wantsInterrupt(&m);
+        Shared.await(&s.done, @intCast(round));
+        lost += @intFromBool(!interrupts and !s.seen);
+    }
+    thread.join();
+    try std.testing.expectEqual(0, lost);
 }
 
 test "Queue: addresses at the end of the address space are outside RAM" {
