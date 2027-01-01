@@ -49,6 +49,8 @@ const elf = @import("../boot/elf.zig");
 const smp = @import("../cpu/smp.zig");
 const psci = @import("../dev/psci.zig");
 const Blk = @import("../dev/virtio/blk.zig").Blk;
+const scsi = @import("../dev/virtio/scsi.zig");
+const Scsi = scsi.Scsi;
 const Net = @import("../dev/virtio/net.zig").Net;
 const P9 = @import("../dev/virtio/p9.zig").P9;
 const gpu = @import("../dev/virtio/gpu.zig");
@@ -69,7 +71,7 @@ pub const pl011_base: u64 = 0x0900_0000;
 pub const pl031_base: u64 = 0x0901_0000;
 pub const vmgenid_base: u64 = 0x0902_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
-/// take them in the order they are attached (`attachDisk`, `attachNet`, `attachShare`, `attachGpu`,
+/// take them in the order they are attached (`attachDisk`, `attachDrives`, `attachNet`, `attachShare`, `attachGpu`,
 /// `attachInput`, `attachConsole`).
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
@@ -456,6 +458,9 @@ pub const Machine = struct {
     /// virtio-blk, as disks are attached (`attachDisk`): `n_disks` of them.
     blks: [max_disks]Blk,
     n_disks: u32,
+    /// virtio-scsi with the CD drives, once attached (`attachDrives`).
+    scsi: Scsi,
+    has_scsi: bool,
     /// virtio-net, once attached (`attachNet`).
     net: Net,
     has_net: bool,
@@ -533,6 +538,9 @@ pub const Machine = struct {
             b.on_request = .{ .ctx = m, .f = wakeIo };
         }
         m.n_disks = 0;
+        m.scsi.init(m.bus.dma(), &m.gic, 0);
+        m.scsi.on_request = .{ .ctx = m, .f = wakeIo };
+        m.has_scsi = false;
         m.net.init(m.bus.dma(), &m.gic, 0);
         m.net.on_kick = .{ .ctx = m, .f = wakeIo };
         m.has_net = false;
@@ -577,6 +585,7 @@ pub const Machine = struct {
         m.uart.reset();
         m.rtc.reset();
         for (m.blks[0..m.n_disks]) |*b| b.reset();
+        if (m.has_scsi) m.scsi.reset();
         if (m.has_net) m.net.reset();
         if (m.has_p9) m.p9.reset();
         if (m.has_gpu) m.gpu.reset();
@@ -598,6 +607,20 @@ pub const Machine = struct {
         m.addSlot(b.device(m.slotBase()));
         m.n_disks += 1;
         return index;
+    }
+
+    /// Gives the machine `n` CD drives, empty ones: virtio-scsi in the next virtio-mmio slot. The host
+    /// puts media in (`Scsi.change`) and reads them (`Scsi.take`, `Scsi.complete`). False if it has
+    /// drives already, or no slot is left.
+    pub fn attachDrives(m: *Machine, n: u32) bool {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.has_scsi or n == 0 or n > scsi.max_drives or m.n_slots == max_virtio) return false;
+        m.scsi.attach(n);
+        m.scsi.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(m.scsi.device(m.slotBase()));
+        m.has_scsi = true;
+        return true;
     }
 
     /// Gives the machine its network card with the MAC address `mac`: virtio-net in the next
@@ -694,7 +717,7 @@ pub const Machine = struct {
         return s.timer.base;
     }
 
-    /// A disk has a request for the host, the network card frames, the shared directory a
+    /// A disk or a CD drive has a request for the host, the network card frames, the shared directory a
     /// request, or the extra terminals output: vCPU 0's worker handles them, so wake it.
     fn wakeIo(ctx: *anyopaque) void {
         const m: *Machine = @ptrCast(@alignCast(ctx));
@@ -725,6 +748,8 @@ pub const Machine = struct {
         m.vmgenid.id = other.vmgenid.id;
         for (&m.blks, &other.blks) |*b, *o| b.copyFrom(o);
         m.n_disks = other.n_disks;
+        m.scsi.copyFrom(&other.scsi);
+        m.has_scsi = other.has_scsi;
         m.net.copyFrom(&other.net);
         m.has_net = other.has_net;
         m.p9.copyFrom(&other.p9);

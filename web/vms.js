@@ -54,10 +54,13 @@
 //                    (vmdisks.js): base { blank: true, id (a random one) }, serial (its serial
 //                    number; the others have fixed ones, vmDisks). `from`: the overlay's files are
 //                    on their way from that store. Then CD and DVD images (cdDisk): `readOnly`, base
-//                    { file, id, size } as a disk file's. They have no overlay (there's never
-//                    anything in `store`) and no chunkSize. (Format 1 with these too: the pages from
+//                    { file, id, size } as a disk file's, `drive`: the CD drive it's in, 0 for the
+//                    guest's /dev/sr0 (one from before there were any: `drivesOf`). They have no overlay
+//                    (there's never anything in `store`) and no chunkSize. (Format 1 with these too: the pages from
 //                    before them refuse to run such a VM, by the base, the size or the chunkSize,
 //                    and list it.)
+//   drives           how many CD drives it has, if there's no CD in the last ones; none: no more than
+//                    its CDs need. (One that had a CD keeps its drive.)
 //   mac              the network card's MAC address, a created VM's own; none: vm.js's default
 //   shares           the shared folders besides the settings' one (shares.js), none: none. (An older
 //                    page runs the VM without them.)
@@ -292,7 +295,7 @@ export async function createVm({ image, disks, name, settings = null, size = nul
     mine[0].size = size;
   }
   if (mine.length + blank.length + cds.length > MAX_DISKS) throw new Error(`a machine has at most ${MAX_DISKS} disks`);
-  mine.push(...blank.map((n) => blankDisk(id, n)), ...cds.map((base) => cdDisk(id, base)));
+  mine.push(...blank.map((n) => blankDisk(id, n)), ...cds.map((base, k) => cdDisk(id, base, k)));
   return locked(() => write({ format: image ? 1 : disks.length > 0 ? 2 : 3, id, name, image, disks: mine, mac: newMac(), settings, created: Date.now(), lastRun: null }));
 }
 
@@ -310,7 +313,37 @@ export function blankDisk(id, size) {
 
 // A CD or DVD image for VM `id`'s record: a disk file that the guest can only read, `base` { file, id (cdId),
 // size }. They're the last ones, so the disk the machine boots from stays the first.
-export const cdDisk = (id, base) => ({ store: `vms/${id}/disks/${base.id}`, base, readOnly: true, size: base.size, serial: `wasm-vm-cd-${base.id.slice(5, 13)}` });
+// `drive`: the CD drive it's in.
+export const cdDisk = (id, base, drive) => ({ store: `vms/${id}/disks/${base.id}`, base, readOnly: true, drive, size: base.size, serial: `wasm-vm-cd-${base.id.slice(5, 13)}` });
+
+// VM `vm`'s CD drives: { count, of (for each of its disks the drive that it's in, null for one that isn't a CD),
+// free (the first empty one, or the next to come) }.
+export function drivesOf(vm) {
+  const taken = new Set(vm.disks.filter((d) => d.readOnly).map((d) => d.drive));
+  const free = () => {
+    let n = 0;
+    while (taken.has(n)) n++;
+    return n;
+  };
+  const of = vm.disks.map((d) => {
+    if (!d.readOnly) return null;
+    const drive = d.drive ?? free();
+    taken.add(drive);
+    return drive;
+  });
+  // (With as many hard disks as there can be there's no room for a drive, a virtio slot of its own.)
+  const full = vm.disks.filter((d) => !d.readOnly).length >= MAX_DISKS;
+  return { count: full ? 0 : Math.max(vm.drives ?? 0, ...of.map((n) => (n ?? -1) + 1)), of, free: free() };
+}
+
+// Record `r` with `disks`: the CDs last, in their drives' order. A machine keeps the CD drives it has.
+export function withDisks(r, disks) {
+  const { of } = drivesOf({ disks });
+  const cds = disks.flatMap((d, k) => (d.readOnly ? [{ ...d, drive: of[k] }] : [])).sort((a, b) => a.drive - b.drive);
+  const next = { ...r, disks: [...disks.filter((d) => !d.readOnly), ...cds] };
+  const drives = Math.max(drivesOf(r).count, drivesOf(next).count);
+  return drives > 0 ? { ...next, drives } : next;
+}
 
 // The id of a CD image: from what tells its file from others (diskfile.js sameFile), so the same one inserted
 // again is the disk that the snapshots taken with it have. (Not random as a disk file's: a machine's
@@ -360,7 +393,7 @@ export function placeOf(vm, disks) {
 // have to follow (gpt.js). `serial`: the first one's is what it always was. `cds`: its CD images (cdsOf), as
 // fileDisk gives them (none, if only their ids are asked).
 export const vmDisks = (vm, disks, cds = []) => vm.disks.map(({ base, size, chunkSize, serial, readOnly }, k) => {
-  if (readOnly) return { ...cds.find((d) => d.id === base.id), id: base.id, serial, readOnly, name: base.file.name, bytes: base.file.size };
+  if (readOnly) return cdFor(vm.disks[k], drivesOf(vm).of[k], cds.find((d) => d.id === base.id));
   if (base.blank) {
     return { size, chunk_size: chunkSize, compression: 'none', chunks: new Array(size / chunkSize).fill(null), id: `${base.id}+${size}`, serial, resized: true };
   }
@@ -369,6 +402,9 @@ export const vmDisks = (vm, disks, cds = []) => vm.disks.map(({ base, size, chun
   const chunks = [...d.chunks, ...new Array((size - d.size) / d.chunk_size).fill(null)];
   return { ...d, size, chunks, id: `${d.id}+${size}`, resized: true };
 });
+
+// A CD of a VM (cdDisk) in drive `drive`, to run the VM with; `file`: fileDisk's of it.
+export const cdFor = ({ base, serial }, drive, file) => ({ ...file, id: base.id, serial, readOnly: true, drive, name: base.file.name, bytes: base.file.size });
 
 // VM `vm`'s CD images, as diskfile.js fileDisk wants them.
 export const cdsOf = (vm) => vm.disks.filter((d) => d.readOnly).map(({ base }) => ({ base, chunkSize: FILE_CHUNK }));

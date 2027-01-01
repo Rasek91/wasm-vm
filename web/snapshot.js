@@ -25,8 +25,9 @@
 // build saves a machine, from the machine file's header; missing in older ones), mem, smp, ram (MiB),
 // devices: { net, share, shares (moreshares.js about()), display }, mac (the network card's MAC address, if it isn't vm.js's default), disks: [{ id, instance }] (the overlay it belongs to; an import's: { id, pending:
 // true, layout (of import<k>: 1 if missing) } until its chunks are in the overlay; check mode's
-// in memory: { id, pending: true, layout: 2 }; a CD image's: { id, readOnly: true, file (its name) }, with
-// no file of its own here), nowMs (the page's clock then), clockOrigin (the host's time when the
+// in memory: { id, pending: true, layout: 2 }; a CD image's: { id, readOnly: true, file (its name), drive
+// (vms.js; none if it was a read-only disk, as before there were CD drives) }, with no file of its own here), drives (how
+// many CD drives the machine had, if any), nowMs (the page's clock then), clockOrigin (the host's time when the
 // guest's clock was 0), check (taken in check mode), bytes (the machine file's size), rawBytes (what it would be uncompressed), dataBytes (the data uncompressed),
 // pack: { format, blockBytes, blocks, tableOffset } (format 2 only), saveMs (the vCPUs paused for
 // it), engineMs, copyMs, copiedBytes, packMs (compressed and written after), openMs, poolMs,
@@ -517,7 +518,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
       files.truncate(`disk${k}`, 0);
       if (!inMemory[k]) files.write(`disk${k}`, 0, new Uint8Array(slots.buffer));
     }
-    const diskMeta = disks.map((d, k) => (d.readOnly ? { id: d.id, readOnly: true, file: d.name } : inMemory[k] ? { id: d.id, pending: true, layout: 2 } : { id: d.id, instance: d.overlay.instance }));
+    const diskMeta = disks.map((d, k) => (d.readOnly ? { id: d.id, readOnly: true, file: d.name, drive: d.drive } : inMemory[k] ? { id: d.id, pending: true, layout: 2 } : { id: d.id, instance: d.overlay.instance }));
     files.flush();
     const t2 = performance.now();
     release();
@@ -561,7 +562,7 @@ export async function saveSnapshot({ vm, memory, imageId, now, disks, place, met
 
 // The page, while the VM is off (no worker has its overlays open): saves its disks as they are now as snapshot
 // `meta` (its id, created, imageId, ...) in `place`. `disks`: { id (the one the workers know the disk by), size,
-// chunk_size } each, or a CD image's { id, readOnly, name }. It costs next to nothing: a table that points to the overlay's slots, which are
+// chunk_size } each, or a CD image's { id, readOnly, name, drive }. It costs next to nothing: a table that points to the overlay's slots, which are
 // pinned first, as Overlay.freeze does it. Returns its meta.json.
 export function saveDisks({ disks, place, meta }) {
   const dir = `${place.snapshots}/${meta.id}`;
@@ -572,9 +573,9 @@ export function saveDisks({ disks, place, meta }) {
     try {
       const tables = [];
       const saved = [];
-      for (const [k, { id, size, chunk_size: chunkSize, readOnly, name }] of disks.entries()) {
+      for (const [k, { id, size, chunk_size: chunkSize, readOnly, name, drive }] of disks.entries()) {
         if (readOnly) {
-          saved.push({ id, readOnly, file: name });
+          saved.push({ id, readOnly, file: name, drive });
           continue;
         }
         const nChunks = size / chunkSize;
@@ -642,13 +643,20 @@ export async function restoreDisks({ disks, place, meta }) {
   return goBack({ disks, place, meta });
 }
 
+const MAX_DRIVES = 4; // engine/dev/virtio/scsi.zig max_drives
+
 // The numbers of a snapshot's meta.json the page counts with, which come from a file if it was
 // imported: throws if they make no sense.
-export async function checkMeta({ pack: p, nowMs, clockOrigin }) {
+export async function checkMeta({ pack: p, nowMs, clockOrigin, drives, disks }) {
   if (p) (await pack()).checkPack(p);
   for (const ms of [nowMs, clockOrigin]) {
     if (ms != null && !(Number.isFinite(ms) && Math.abs(ms) <= MAX_MS)) throw new Error('the snapshot is damaged (its clock)');
   }
+  // (Each CD in a drive of its own, if there are any.)
+  if (drives === undefined) return;
+  const taken = disks.filter((d) => d?.readOnly).map((d) => d.drive);
+  if (!Number.isInteger(drives) || !(drives > 0 && drives <= MAX_DRIVES) || new Set(taken).size < taken.length ||
+    !taken.every((n) => Number.isInteger(n) && n >= 0 && n < drives)) throw new Error('the snapshot is damaged (its CD drives)');
 }
 
 // A file's name for a message (an import's is anyone's).
@@ -916,7 +924,7 @@ async function exportNow(meta, place, sink) {
   const out = new P.ExportWriter(sink);
   try {
     const { disks, ...rest } = meta;
-    const exported = { ...rest, disks: disks.map(({ id, readOnly, file }) => ({ id, readOnly, file })) };
+    const exported = { ...rest, disks: disks.map(({ id, readOnly, file, drive }) => ({ id, readOnly, file, drive })) };
     let dataOffset = 0;
     if (machine && !meta.pack) {
       // Format 1: its data is compressed in blocks on the way (the importer finds the table at the end).
@@ -1075,7 +1083,7 @@ export async function importSnapshot(source, { imageId, disks, place, name = '',
     // (What it says of itself is only for the visitor to read, and checked. The ones it came from may be here too.
     // An automatic one doesn't go by itself here.)
     const { periodic: _, ...about } = cleaned(meta);
-    const imported = { ...about, id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file } : { id: diskId, pending: true, layout })), source: from, imported: { name, at: Date.now(), from } };
+    const imported = { ...about, id, parents: pathOf(meta), disks: disks.map(({ id: diskId, readOnly, name: file }) => (readOnly ? { id: diskId, readOnly, file, drive: meta.disks.find((d) => d.id === diskId)?.drive } : { id: diskId, pending: true, layout })), source: from, imported: { name, at: Date.now(), from } };
     if (disksOnly) {
       delete imported.pack;
     } else if (meta.pack) {

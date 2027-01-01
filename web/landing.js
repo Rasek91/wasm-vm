@@ -53,7 +53,7 @@ import { nextName, titleOf } from './snapinfo.js';
 import { askBack, factsOf } from './snaplist.js';
 import { known, sourceOf } from './snaptree.js';
 import { nameText } from './text.js';
-import { cameFrom, createVm, defaultId, defaultPlace, displayOf, fileOfVm, freeName, hasWrites, heldLocks, imageDisksOf, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeLostFiles,
+import { cameFrom, createVm, defaultId, defaultPlace, drivesOf, displayOf, fileOfVm, freeName, hasWrites, heldLocks, imageDisksOf, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeLostFiles,
   sameImageDisks, savedDisks, snapshotsOf, storesOfVm, suspendedAs, vmDisks, vmLock, vmSnapshots, vmState } from './vms.js';
 import { removeHalfCopies } from './clone.js';
 import { diskList, gib, sizesAbove } from './disklist.js';
@@ -410,6 +410,7 @@ function prebuiltNote(s, url, info) {
   hash.delete('reset');
   const why = s.resume ? 'it resumes a snapshot' : s.fresh ? 'Boot fresh' : s.check ? 'check mode' :
     (openVm ? otherDisks(openVm, info.disks) : $('disk').value || disks.blank().length || disks.cds().length) ? 'a bigger disk or one more' :
+    openVm && drivesOf(openVm).count > 0 ? 'a CD drive' :
     [...hash.keys()].length ? 'a device or a network (the URL\'s #...)' :
     ![...u.searchParams.keys()].every((k) => ['image', 'vm', 'cache', 'background', 'prefetch', 'mem', 'smp', 'ram', 'from'].includes(k)) ? 'an option (JIT, catch-up)' :
     (s.mem || '32') !== String(j.mem) ? `engine${s.mem || '32'} (the snapshot is engine${j.mem}'s)` :

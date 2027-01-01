@@ -1455,15 +1455,11 @@ test "loader: install media with the layouts of Debian and Fedora" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const debian = try isoFixture(arena, "debian");
-    const medium = "cdrom-detect/load_media=false cdrom-detect/manual_config=true cdrom-detect/cdrom_module=none cdrom-detect/cdrom_device=/dev/vda ";
-    try expectPlan(debian, "", medium ++ "--- quiet", "\"Install\" from /boot/grub/grub.cfg on partition 1 (iso9660)");
-    try expectPlan(debian, "Expert", medium ++ "priority=low ---", "\"... Expert install\" from /boot/grub/grub.cfg on partition 1 (iso9660)");
-    // As another disk than the first.
+    try expectPlan(debian, "", "--- quiet", "\"Install\" from /boot/grub/grub.cfg on partition 1 (iso9660)");
+    try expectPlan(debian, "Expert", "priority=low ---", "\"... Expert install\" from /boot/grub/grub.cfg on partition 1 (iso9660)");
     var d = disk.memory(&@as([]const u8, debian));
-    d.letter = 'c';
     var why: Io.Writer = .fixed(&.{});
     const p = try planOf(&d, arena, "Graphical", &why);
-    try testing.expect(std.mem.indexOf(u8, p.cmdline, "cdrom_device=/dev/vdc --- quiet") != null);
     try testing.expectEqualStrings("/install.a64/gtk/initrd.gz", p.initrds[0].path);
 
     const fedora = try isoFixture(arena, "fedora");

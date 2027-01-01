@@ -137,6 +137,14 @@ dialog.sheet::backdrop { background: rgb(5 8 14 / 55%); backdrop-filter: blur(3p
 dialog.sheet > form, dialog.sheet > .body { padding: 18px 20px 20px; }
 dialog.sheet h2 { margin: 0 0 10px; font-size: 17px; }
 
+/* A machine's disks, shared folders, CD drives: a line each, with its buttons */
+.disks { display: grid; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
+.disks[hidden] { display: none; }
+.disks li { display: flex; align-items: center; gap: 6px; padding: 7px 7px 7px 12px; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius); }
+.disks li > span { flex: 1; min-width: 0; }
+.disks b { display: block; font-size: 13px; }
+.disks small { color: var(--muted); }
+.disks .btn { min-height: 28px; padding: 0 9px; }
 /* "Add a shared folder" (sharelist.js) */
 .share-dialog { width: min(30em, 94vw); }
 .share-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0 0; }
@@ -205,6 +213,7 @@ label.share-row { margin-top: 14px; }
   --i-clipboard: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2'/%3E%3Crect x='8' y='2' width='8' height='4' rx='1'/%3E%3C/svg%3E");
   --i-folder: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z'/%3E%3C/svg%3E");
   --i-camera: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z'/%3E%3Ccircle cx='12' cy='13' r='4'/%3E%3C/svg%3E");
+  --i-disc: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
   --i-layers: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='12 2 2 7 12 12 22 7 12 2'/%3E%3Cpolyline points='2 17 12 22 22 17'/%3E%3Cpolyline points='2 12 12 17 22 12'/%3E%3C/svg%3E");
   --i-upload: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/%3E%3Cpolyline points='17 8 12 3 7 8'/%3E%3Cline x1='12' y1='3' x2='12' y2='15'/%3E%3C/svg%3E");
   --i-download: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/%3E%3Cpolyline points='7 10 12 15 17 10'/%3E%3Cline x1='12' y1='15' x2='12' y2='3'/%3E%3C/svg%3E");
@@ -251,6 +260,7 @@ label.share-row { margin-top: 14px; }
 [data-icon="clipboard"]::before { --icon: var(--i-clipboard); }
 [data-icon="folder"]::before { --icon: var(--i-folder); }
 [data-icon="camera"]::before { --icon: var(--i-camera); }
+[data-icon="disc"]::before { --icon: var(--i-disc); }
 [data-icon="layers"]::before { --icon: var(--i-layers); }
 [data-icon="upload"]::before { --icon: var(--i-upload); }
 [data-icon="download"]::before { --icon: var(--i-download); }

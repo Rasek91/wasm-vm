@@ -32,6 +32,7 @@ const exception = @import("cpu/exception.zig");
 const simd = @import("cpu/a64/simd.zig");
 const Pl011 = @import("dev/pl011.zig").Pl011;
 const blk = @import("dev/virtio/blk.zig");
+const scsi = @import("dev/virtio/scsi.zig");
 const virtio_net = @import("dev/virtio/net.zig");
 const gpu = @import("dev/virtio/gpu.zig");
 const virgl = @import("dev/virtio/virgl.zig");
@@ -127,6 +128,12 @@ pub const Status = enum(u32) {
 };
 
 const uart_capacity = 64 << 10;
+/// The disk number of the first CD drive's medium (web/vm.js FIRST_DRIVE).
+pub const first_drive = 16;
+
+comptime {
+    std.debug.assert(first_drive >= machine.max_disks);
+}
 
 /// One vCPU and what only its worker touches: its state, block cache, TLB and JIT, and the
 /// PL011 output it took last.
@@ -173,7 +180,8 @@ pub const Vm = struct {
     virgl: ?*VirglHost,
     /// Check mode: each disk's requests the host took, completed in that order (vm/inorder.zig).
     /// Twice the queue: requests of the driver from before a reset of the device can still be out.
-    disk_order: [machine.max_disks]InOrder(2 * blk.queue_max),
+    /// The CD drives' after the disks' (`orderOf`).
+    disk_order: [machine.max_disks + scsi.max_drives]InOrder(2 * blk.queue_max),
 
     /// Sets up the machine on `ram` in place (`vm` must not move afterwards) with one vCPU per
     /// entry of `cpus`, with the JIT and check mode off. `ram` must be zeros (a new wasm memory
@@ -360,28 +368,57 @@ pub const Vm = struct {
         for (m.blks[0..m.n_disks], vm.disk_order[0..m.n_disks]) |*b, *o| {
             if (b.waiting() > 0 or o.owed() > 0) return true;
         }
+        if (m.has_scsi) for (vm.disk_order[machine.max_disks..][0..m.scsi.n_drives], 0..) |*o, i| {
+            if (m.scsi.waiting(@intCast(i)) > 0 or o.owed() > 0) return true;
+        };
         const h = vm.share orelse return false;
         return h.current != null or m.p9.waiting();
     }
 
+    /// Whether there is a disk `disk`: virtio-blk's by their index, the CD drives' media from
+    /// `first_drive` on.
+    pub fn hasDisk(vm: *const Vm, disk: u32) bool {
+        const m = &vm.machine;
+        return disk < m.n_disks or (disk >= first_drive and m.has_scsi and disk - first_drive < m.scsi.n_drives);
+    }
+
+    /// The sectors of disk `disk`.
+    pub fn diskSectors(vm: *const Vm, disk: u32) u64 {
+        return if (disk < first_drive) vm.machine.blks[disk].sectors else vm.machine.scsi.drives[disk - first_drive].sectors;
+    }
+
+    fn orderOf(vm: *Vm, disk: u32) *InOrder(2 * blk.queue_max) {
+        return &vm.disk_order[if (disk < first_drive) disk else machine.max_disks + (disk - first_drive)];
+    }
+
     /// The oldest request of disk `disk` waiting for the host (now taken by it), or null.
     pub fn blkTake(vm: *Vm, disk: u32) ?*blk.Request {
-        if (disk >= vm.machine.n_disks) return null;
-        vm.machine.bus.lock.acquire();
-        defer vm.machine.bus.lock.release();
-        const r = vm.machine.blks[disk].take() orelse return null;
+        if (!vm.hasDisk(disk)) return null;
+        const taken = take: {
+            const m = &vm.machine;
+            m.bus.lock.acquire();
+            defer m.bus.lock.release();
+            break :take if (disk < first_drive) m.blks[disk].take() else m.scsi.take(disk - first_drive);
+        };
+        if (vm.check) |c| if (disk >= first_drive) {
+            c.machine.bus.lock.acquire();
+            defer c.machine.bus.lock.release();
+            c.machine.scsi.takeMirror(disk - first_drive, if (taken) |r| r.id else null);
+        };
+        const r = taken orelse return null;
         // Full (only with the driver's requests from before a reset still out): that one is
         // completed when the host is done with it.
-        if (vm.check != null) _ = vm.disk_order[disk].took(r.id);
+        if (vm.check != null) _ = vm.orderOf(disk).took(r.id);
         return r;
     }
 
     /// Requests of disk `disk` waiting for the host.
     pub fn blkWaiting(vm: *Vm, disk: u32) u32 {
-        if (disk >= vm.machine.n_disks) return 0;
-        vm.machine.bus.lock.acquire();
-        defer vm.machine.bus.lock.release();
-        return vm.machine.blks[disk].waiting();
+        if (!vm.hasDisk(disk)) return 0;
+        const m = &vm.machine;
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        return if (disk < first_drive) m.blks[disk].waiting() else m.scsi.waiting(disk - first_drive);
     }
 
     /// Completes disk request `id` (the host has moved its data). In check mode on both
@@ -389,25 +426,76 @@ pub const Vm = struct {
     /// the older ones), and it ends a WFI without skipping time: the vCPU waited for the disk,
     /// not for the next timer (dev/timer.zig `syncVirtual`).
     pub fn blkComplete(vm: *Vm, disk: u32, id: u32, status: u8) void {
-        if (disk >= vm.machine.n_disks) return;
+        if (!vm.hasDisk(disk)) return;
         if (vm.check == null) return vm.blkDeliver(disk, id, status);
-        const o = &vm.disk_order[disk];
+        const o = vm.orderOf(disk);
         if (!o.finished(id, status)) return vm.blkDeliver(disk, id, status);
         while (o.next()) |done| vm.blkDeliver(disk, done.id, done.status);
     }
 
     fn blkDeliver(vm: *Vm, disk: u32, id: u32, status: u8) void {
         {
-            vm.machine.bus.lock.acquire();
-            defer vm.machine.bus.lock.release();
-            vm.machine.blks[disk].complete(id, status);
+            const m = &vm.machine;
+            m.bus.lock.acquire();
+            defer m.bus.lock.release();
+            if (disk < first_drive) m.blks[disk].complete(id, status) else m.scsi.complete(id, status);
         }
         const c = vm.check orelse return;
         c.machine.bus.lock.acquire();
         defer c.machine.bus.lock.release();
-        c.machine.blks[disk].completeMirror(id, status, vm.machine.bus.ram);
+        const ram = vm.machine.bus.ram;
+        if (disk < first_drive) c.machine.blks[disk].completeMirror(id, status, ram) else c.machine.scsi.completeMirror(id, status, ram);
         vm.cpus[0].slot.state.timer.idled = 0;
         c.state.timer.idled = 0;
+    }
+
+    /// Gives the machine `n` empty CD drives (before `boot`; on both machines in check mode). False if
+    /// it has some already.
+    pub fn attachDrives(vm: *Vm, n: u32) bool {
+        if (!vm.machine.attachDrives(n)) return false;
+        if (vm.check) |c| {
+            std.debug.assert(c.machine.attachDrives(n));
+            c.machine.scsi.mirror = true;
+        }
+        return true;
+    }
+
+    /// Another medium into CD drive `drive`, at any time, or none (`Scsi.change`, on both machines in
+    /// check mode). False while the host works on one of its reads.
+    pub fn changeMedium(vm: *Vm, drive: u32, sectors: u64) bool {
+        if (!vm.hasDisk(first_drive +| drive)) return false;
+        for ([_]?*machine.Machine{ &vm.machine, if (vm.check) |c| &c.machine else null }) |each| if (each) |m| {
+            m.bus.lock.acquire();
+            defer m.bus.lock.release();
+            if (!m.scsi.change(drive, sectors)) return false;
+        };
+        return true;
+    }
+
+    /// Asks the guest to let go of the medium in CD drive `drive` (`Scsi.askEject`).
+    pub fn askEject(vm: *Vm, drive: u32) void {
+        if (!vm.hasDisk(first_drive +| drive)) return;
+        for ([_]?*machine.Machine{ &vm.machine, if (vm.check) |c| &c.machine else null }) |each| if (each) |m| {
+            m.bus.lock.acquire();
+            defer m.bus.lock.release();
+            m.scsi.askEject(drive);
+        };
+    }
+
+    pub const DriveState = packed struct(u32) {
+        /// The guest prevents the medium's removal: it uses it.
+        locked: bool = false,
+        /// The guest ejected the medium since the last look.
+        ejected: bool = false,
+        _: u30 = 0,
+    };
+
+    pub fn driveState(vm: *Vm, drive: u32) DriveState {
+        if (!vm.hasDisk(first_drive +| drive)) return .{};
+        const m = &vm.machine;
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        return .{ .locked = m.scsi.drives[drive].locked, .ejected = m.scsi.takeEjected(drive) };
     }
 
     /// Gives the machine its network card (before `boot`; on both machines in check mode), with
@@ -1053,7 +1141,7 @@ fn hostRead(ctx: *anyopaque, offset: u64, len: u64, dst: ?[*]u8) bool {
 /// means chunks are on their way, call again once they are there. `vm_loader_text` has the
 /// entry's command line and a description (ok), or why it failed. Then `vm_boot`.
 export fn vm_load_disk(disk: u32, selector_len: u32) u32 {
-    if (disk >= instance.machine.n_disks) return @intFromEnum(Status.no_disk);
+    if (!instance.hasDisk(disk)) return @intFromEnum(Status.no_disk);
     if (selector_len > 256) return @intFromEnum(Status.too_large);
     var selector_buffer: [256]u8 = undefined;
     const selector = selector_buffer[0..selector_len];
@@ -1061,7 +1149,7 @@ export fn vm_load_disk(disk: u32, selector_len: u32) u32 {
     var fba: std.heap.FixedBufferAllocator = .init(&loader_heap);
     var text: std.Io.Writer = .fixed(&loader_text);
     var k = disk;
-    var d: boot_disk.Disk = .{ .ctx = &k, .size = instance.machine.blks[disk].sectors * blk.sector_size, .readFn = hostRead, .letter = 'a' + @as(u8, @intCast(disk)) };
+    var d: boot_disk.Disk = .{ .ctx = &k, .size = instance.diskSectors(disk) * blk.sector_size, .readFn = hostRead };
     defer loader_text_len = text.end;
     instance.loadDisk(fba.allocator(), &d, selector, &text) catch |err| {
         if (err == error.Missing) return @intFromEnum(Status.disk_pending);
@@ -1189,6 +1277,30 @@ export fn vm_blk_attach(sectors_lo: u32, sectors_hi: u32, read_only: u32, serial
     const index = instance.attachDisk(@as(u64, sectors_hi) << 32 | sectors_lo, read_only != 0) orelse return std.math.maxInt(u32);
     instance.setDiskSerial(index, boot_buffer[0..@min(serial_len, blk.id_len)]);
     return index;
+}
+
+/// Gives the machine `n` empty CD drives (virtio-scsi in the next virtio-mmio slot), before `vm_boot`.
+/// Drive `i`'s medium is disk `first_drive` + i for `vm_load_disk`, `disk_read` and `vm_blk_*`. Returns a `Status`.
+export fn vm_cd_attach(n: u32) u32 {
+    return @intFromEnum(if (instance.attachDrives(n)) Status.ok else Status.no_slot);
+}
+
+/// Another medium of `sectors_hi << 32 | sectors_lo` 512-byte sectors into CD drive `drive`, or none (0),
+/// also while the guest runs, on vCPU 0's worker. Returns 0 while the host still has a request of the
+/// drive (`vm_blk_take`): once that's completed. 1 when it's done.
+export fn vm_cd_change(drive: u32, sectors_lo: u32, sectors_hi: u32) u32 {
+    return @intFromBool(instance.changeMedium(drive, @as(u64, sectors_hi) << 32 | sectors_lo));
+}
+
+/// Asks the guest to let go of the medium in CD drive `drive`, as the drive's button does.
+export fn vm_cd_ask_eject(drive: u32) void {
+    instance.askEject(drive);
+}
+
+/// Bit 0: the guest uses the medium of CD drive `drive` (it prevents its removal); bit 1: it ejected
+/// the medium since the last call.
+export fn vm_cd_state(drive: u32) u32 {
+    return @bitCast(instance.driveState(drive));
 }
 
 /// The address of the oldest request of disk `disk` waiting for the host (dev/virtio/blk.zig
@@ -1844,6 +1956,7 @@ test {
     _ = @import("dev/virtio/queue.zig");
     _ = @import("dev/virtio/mmio.zig");
     _ = blk;
+    _ = scsi;
     _ = virtio_net;
     _ = gpu;
     _ = @import("dev/virtio/virgl.zig");
@@ -2320,6 +2433,56 @@ test "check mode: a slice waits for the disk's completions, which arrive in the 
     try std.testing.expectEqualStrings("", c.text());
 }
 
+test "check mode: an eject while the host reads the CD ends the same on both sides" {
+    const gpa = std.testing.allocator;
+    // The reference is told of the read, or copies the device that has it already.
+    for ([_]bool{ false, true }) |copied| {
+        const tv = try TestVm.create(gpa, 1 << 20, 1);
+        defer tv.destroy(gpa);
+        const t = tv.vm;
+        const c = try tv.checkMode(gpa);
+        defer tv.destroyCheck(gpa, c);
+        try std.testing.expect(t.attachDrives(1));
+        try std.testing.expect(t.changeMedium(0, 4000));
+        try t.loadElf(@embedFile("hello.elf"));
+
+        const q: TestQueue = .{ .ram = tv.ram, .table = 0x80000 };
+        const regs = &t.machine.scsi.transport.regs;
+        q.setUp(&regs.queues[2]);
+        regs.status = 0xf;
+        c.reset(&t.machine, t.cpuState(0));
+
+        // Two reads, of which the host takes the first, then the eject.
+        for (0..3) |i| {
+            const at = 0x90000 + 0x1000 * i;
+            const head: u16 = @intCast(2 * i);
+            const request = if (i < 2) scsi.testRead(0, @intCast(4 * i), 1) else scsi.testRequest(0, &.{ 0x1b, 0, 0, 0, 2, 0 });
+            for ([_]*machine.Machine{ &t.machine, &c.machine }) |m| {
+                const side: TestQueue = .{ .ram = m.bus.ram, .table = q.table };
+                @memcpy(side.ram[at..][0..request.len], &request);
+                side.desc(head, at, request.len, 1, head + 1);
+                side.desc(head + 1, at + 0x200, 108 + 2048, 2, 0);
+                side.offer(head);
+            }
+            if (i == 2) {
+                try std.testing.expectEqual(0, t.blkTake(first_drive).?.id & 0xff);
+                if (copied) c.reset(&t.machine, t.cpuState(0));
+            }
+            for ([_]*machine.Machine{ &t.machine, &c.machine }) |m| {
+                try std.testing.expect(m.bus.write(machine.virtio_base + 0x050, .b32, 2, 0));
+            }
+        }
+        // The eject, and the read that waited; the other one ends with the old medium's data.
+        try std.testing.expectEqual(2, q.used());
+        try std.testing.expectEqualSlices(u8, tv.ram, c.machine.bus.ram);
+        @memset(tv.ram[0x90200 + 108 ..][0..2048], 0xc5);
+        t.blkComplete(first_drive, t.machine.scsi.slots[0].r.id, blk.s_ok);
+        try std.testing.expectEqual(3, q.used());
+        for ([_]u32{ 4, 2, 0 }, 0..) |head, i| try std.testing.expectEqual(head, q.usedHead(i));
+        try std.testing.expectEqualSlices(u8, tv.ram, c.machine.bus.ram);
+    }
+}
+
 test "check mode: the shared directory's requests are owed until answered" {
     const gpa = std.testing.allocator;
     const tv = try TestVm.create(gpa, 1 << 20, 1);
@@ -2485,11 +2648,11 @@ const BusyVm = struct {
     base: usize,
 
     const tables = 0x100000;
-    const buffers = 0x140000;
+    const buffers = 0x1e0000;
     const backing = 0x300000;
     const size = 4 << 20;
     /// The machine's virtio-mmio slots, in order.
-    const Slot = enum { blk, net, p9, gpu, keyboard, tablet, mouse, console };
+    const Slot = enum { blk, scsi, net, p9, gpu, keyboard, tablet, mouse, console };
 
     fn create(gpa: std.mem.Allocator, base: usize) !BusyVm {
         const tv = try TestVm.create(gpa, base + size, 2);
@@ -2504,6 +2667,8 @@ const BusyVm = struct {
         errdefer gpa.free(g.pool);
         const vm = tv.vm;
         try std.testing.expectEqual(0, vm.attachDisk(2048, false));
+        try std.testing.expect(vm.attachDrives(2));
+        try std.testing.expect(vm.changeMedium(1, 4096));
         try std.testing.expect(vm.machine.attachNet(.{ 2, 0, 0, 0, 0, 1 }));
         try std.testing.expect(vm.attachShare(share, "share"));
         try std.testing.expect(vm.attachGpu(g, 640, 480));
@@ -2523,6 +2688,7 @@ const BusyVm = struct {
         const m = &b.tv.vm.machine;
         return switch (slot) {
             .blk => &m.blks[0].transport,
+            .scsi => &m.scsi.transport,
             .net => &m.net.transport,
             .p9 => &m.p9.transport,
             .gpu => &m.gpu.transport,
@@ -2641,6 +2807,13 @@ const BusyVm = struct {
             if (i < 2) b.notify(.blk, 0);
             if (i == 0) try std.testing.expect(vm.blkTake(0) != null);
         }
+        // The second CD drive: a read taken, one waiting, and one not seen yet.
+        for (0..3) |i| {
+            // (A block and the response: as long as the buffers of three descriptors.)
+            b.offer(.scsi, 2, @intCast(4 * i), &scsi.testRead(1, @intCast(4 * i), 1), 108 + 2048);
+            if (i < 2) b.notify(.scsi, 2);
+            if (i == 0) try std.testing.expect(vm.blkTake(first_drive + 1) != null);
+        }
         // The network: room for frames, and a frame to send.
         for (0..4) |i| b.offer(.net, 0, @intCast(2 * i), "", 0x400);
         b.offer(.net, 1, 0, &@as([100]u8, @splat(0)), 0);
@@ -2725,6 +2898,11 @@ const BusyVm = struct {
                 if (r.data().len > 0) try std.testing.expectEqual(r.len, len);
                 vm.blkComplete(0, r.id, blk.s_ok);
             }
+            for (0..2) |drive| while (vm.blkTake(@intCast(first_drive + drive))) |r| {
+                try std.testing.expect(r.sector + r.len / 512 <= 4096);
+                for (r.data()) |p| @memset(b.tv.ram[@intCast(p.offset)..][0..p.len], 0x66);
+                vm.blkComplete(@intCast(first_drive + drive), r.id, blk.s_ok);
+            };
             try b.serveShare();
             {
                 m.bus.lock.acquire();
@@ -2799,6 +2977,10 @@ test "more than 4 GiB of RAM: every device's queues, buffers and data past 4 GiB
     const m = &b.tv.vm.machine;
     try std.testing.expectEqual(3, b.queue(.blk, 0).used());
     try std.testing.expect(std.mem.allEqual(u8, b.buffer(.blk, 0, 1)[0..512], 0x77));
+    // The CD drive: all three reads.
+    try std.testing.expectEqual(3, b.queue(.scsi, 2).used());
+    try std.testing.expectEqual(0, b.buffer(.scsi, 2, 9)[10]);
+    try std.testing.expect(std.mem.allEqual(u8, b.buffer(.scsi, 2, 9)[108..], 0x66));
     // The network: a frame received, one sent.
     try std.testing.expect(b.queue(.net, 0).used() > 0);
     try std.testing.expectEqual(0x5a, b.buffer(.net, 0, 1)[virtio_net.header_len]);

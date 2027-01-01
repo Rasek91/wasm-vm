@@ -370,7 +370,7 @@ async function checkedSnapshot(m, disks, { taken, newFile, images }) {
   const idOf = (id, k) => (disks[k].base.file ? `${newFile}${id.slice(disks[k].base.id.length)}` : id);
   // (A CD or DVD image that was in the machine isn't in the file, only which one it was.)
   return { ...rest, ...(typeof devices === 'object' && devices !== null ? { devices: { ...devices, shares } } : {}), imageId: m.imageId === images?.[0] ? images[1] : m.imageId,
-    disks: m.disks.map(({ id, readOnly, file, pending, layout }, k) => (readOnly ? { id, readOnly: true, file: lineText(file) } :
+    disks: m.disks.map(({ id, readOnly, file, drive, pending, layout }, k) => (readOnly ? { id, readOnly: true, file: lineText(file), ...(m.drives ? { drive } : {}) } :
       pending ? { id: idOf(id, k), pending: true, layout: layout === 1 ? 1 : 2 } : { id: idOf(id, k) })),
     ...(parents ? { parents: pathOf({ parents }) } : {}), ...(cds.length > 0 ? { suspended: undefined, auto: undefined } : {}),
     ...(imported ? { imported: { name: lineText(String(imported.name ?? '')), at: Number(imported.at) || 0 } } : {}) };

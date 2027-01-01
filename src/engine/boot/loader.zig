@@ -21,8 +21,7 @@
 //!
 //! A CD or DVD image is an ISO 9660 filesystem from the disk's start (boot/iso9660.zig), and most have
 //! a partition table too, with their EFI system partition in it. What they boot, an installer or a
-//! live system, looks for its medium on every disk by itself, but for Debian's installer, which
-//! is told (`withMedium`).
+//! live system, looks for its medium on the CD drives (dev/virtio/scsi.zig) by itself.
 //!
 //! Everything here is read through `disk.Disk`, whose bytes may not have arrived yet: see
 //! boot/disk.zig for how a load is repeated until they have. To ask for many chunks at once,
@@ -631,11 +630,7 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
     try findSubvolumes(vols);
     const failed = if (planOn(gpa, vols, selector, skipped.buffered(), why)) |found| blk: {
         // (Whether a unified kernel image is for arm64 is known by now.)
-        if (found.kernel.section != null or !try x86Kernel(found.kernel)) {
-            var p = found;
-            p.cmdline = try withMedium(gpa, d, p);
-            return p;
-        }
+        if (found.kernel.section != null or !try x86Kernel(found.kernel)) return found;
         break :blk error.Unsupported;
     } else |err| err;
     // Most disks to download are for PCs, whose programs can't run here: that's what to say then.
@@ -644,17 +639,6 @@ pub fn plan(gpa: std.mem.Allocator, d: *Disk, selector: []const u8, why: *std.Io
     why.end = 0;
     why.print("this disk is for x86 PCs ({s} on {f}), and this machine is an arm64 one: it needs a disk for arm64 (aarch64)", .{ found.path, found.volume.name }) catch {};
     return error.Unsupported;
-}
-
-/// The command line of `p`, and for Debian's installer where its medium is: it looks on CD drives and
-/// USB sticks only, and asks if there is none. These are its answers (its manual: "Using boot
-/// parameters to answer questions"), before the `---` after which they'd be the installed system's.
-fn withMedium(gpa: std.mem.Allocator, d: *const Disk, p: Plan) Error![]const u8 {
-    if (p.kernel.volume.fs != .iso9660 or !std.mem.startsWith(u8, p.kernel.path, "/install")) return p.cmdline;
-    if (try p.kernel.volume.find("/.disk/info") == null) return p.cmdline;
-    const own = std.mem.indexOf(u8, p.cmdline, "---") orelse p.cmdline.len;
-    return std.fmt.allocPrint(gpa, "cdrom-detect/load_media=false cdrom-detect/manual_config=true cdrom-detect/cdrom_module=none " ++
-        "cdrom-detect/cdrom_device=/dev/vd{c} {s}{s}", .{ d.letter, p.cmdline[0..own], p.cmdline[own..] });
 }
 
 /// Whether a kernel file is an x86 one (Documentation/arch/x86/boot.rst: "HdrS" in its setup header).
