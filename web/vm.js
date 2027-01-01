@@ -359,6 +359,15 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // Whether a program in the guest has port `port` open (the clipboard's or the guest agent's).
     consoleOpen: (port) => vm.vm_console_open(port) === 1,
 
+    // Gives the machine a sound card (virtio-snd in the next virtio-mmio slot, before boot; not in
+    // check mode). False if no slot is left. What the guest plays is in the ring at soundRing()
+    // (sound-worklet.js).
+    attachSound: () => vm.vm_sound_attach() === 0,
+    soundRing: () => vm.vm_sound_ring() >>> 0,
+    // Goes on with what the guest plays, at host time `nowMs`; returns how many milliseconds later
+    // to call it again, -1 if nothing plays.
+    soundPoll: (nowMs) => vm.vm_sound_poll(nowMs),
+
     // Saves the machine (no vCPU may run meanwhile) with the image id `imageId` (32 bytes) and the
     // page's clock `nowMs`. Returns { status, head, extents }: on 'ok', `head` is the snapshot's
     // header and sections (a view of the engine's buffer, valid until the next snapshot call) and

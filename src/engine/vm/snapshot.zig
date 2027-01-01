@@ -208,6 +208,7 @@ pub const SlotKind = enum(u8) {
     console,
     // Later than the first layout, which stays the same: no snapshot from before has one (`hashType`).
     scsi,
+    sound,
 };
 
 pub const Slot = extern struct {
@@ -250,6 +251,7 @@ pub const Config = extern struct {
             .mouse => .mouse,
         } };
         if (m.has_console) c.slots[slotOf(&m.console.transport)] = .{ .kind = .console };
+        if (m.has_sound) c.slots[slotOf(&m.sound.transport)] = .{ .kind = .sound };
         return c;
     }
 
@@ -408,7 +410,7 @@ fn hashType(comptime h: *std.hash.Fnv1a_64, comptime T: type) void {
         .vector => |v| hashType(h, v.child),
         .optional => |o| hashType(h, o.child),
         .@"enum" => |e| for (e.fields) |f| {
-            if (T == SlotKind and f.value == @intFromEnum(SlotKind.scsi)) continue;
+            if (T == SlotKind and f.value > @intFromEnum(SlotKind.console)) continue;
             h.update(f.name);
             hashInt(h, f.value);
         },
@@ -549,6 +551,11 @@ pub fn save(m: *Machine, parts: Parts, engine: u32, image: [32]u8, now_ms: f64, 
     if (m.has_console) {
         s = try w.begin("cons");
         try m.console.save(&w);
+        w.finish(s);
+    }
+    if (m.has_sound) {
+        s = try w.begin("snd ");
+        try m.sound.save(&w);
         w.finish(s);
     }
     // The page lists: the RAM's pages that aren't zeros, the pool's units in use. Found in the
@@ -739,6 +746,11 @@ pub fn load(m: *Machine, parts: Parts, image: [32]u8, bytes: []const u8, out: []
     if (m.has_console) {
         sec = try r.section("cons");
         try m.console.load(&sec);
+        try sec.done();
+    }
+    if (m.has_sound) {
+        sec = try r.section("snd ");
+        try m.sound.load(&sec);
         try sec.done();
     }
     sec = try r.section("ram ");
@@ -1549,10 +1561,10 @@ test "load masks the bits of system registers that a guest can't set" {
 }
 
 test "a value read from a snapshot is one of its type" {
-    var r: Reader = .{ .buf = &.{ 1, 2, 8, 10 } };
+    var r: Reader = .{ .buf = &.{ 1, 2, 10, 11 } };
     try std.testing.expectEqual(true, try r.value(bool));
     try std.testing.expectError(error.Corrupt, r.value(bool));
-    try std.testing.expectEqual(.console, try r.value(SlotKind));
+    try std.testing.expectEqual(.sound, try r.value(SlotKind));
     try std.testing.expectError(error.Corrupt, r.value(SlotKind));
     // Inside structs and arrays, and an enum with gaps.
     var res = std.mem.toBytes([2]gpu.Resource{ .{ .id = 1, .format = .r8g8b8x8 }, .{} });
@@ -1642,6 +1654,47 @@ test "a machine with a power button resumes a snapshot from before it had one" {
     try std.testing.expectEqualStrings("the snapshot's devices are blk(2048 sectors) console keyboard, this machine's blk(2048 sectors) console", why.buffered());
 }
 
+test "the sound card and the power button: which snapshots from before them load" {
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
+    defer gpa.free(buf);
+    // As worker.js sets a machine without a display up: a disk, the terminals, the sound card, the button.
+    const Has = struct { sound: bool, button: bool };
+    const create = struct {
+        fn f(a: std.mem.Allocator, has: Has) !*machine.TestMachine {
+            const t = try machine.TestMachine.create(a, 1 << 20);
+            errdefer t.destroy(a);
+            try std.testing.expect(t.machine.attachDisk(2048, false) != null);
+            try std.testing.expect(t.machine.attachConsole());
+            if (has.sound) try std.testing.expect(t.machine.attachSound());
+            if (has.button) try std.testing.expectEqual(0, t.machine.attachInput(.keyboard));
+            return t;
+        }
+    }.f;
+    const all = [_]Has{ .{ .sound = false, .button = false }, .{ .sound = false, .button = true }, .{ .sound = true, .button = false }, .{ .sound = true, .button = true } };
+    for (all) |saved| for (all) |now| {
+        const a = try create(gpa, saved);
+        defer a.destroy(gpa);
+        a.machine.console.transport.regs.status = 7;
+        if (saved.sound) a.machine.sound.transport.regs.status = 3;
+        var a_states = [_]*State{&a.state};
+        const snap = try gpa.dupe(u8, buf[0..(try save(&a.machine, .{ .cpus = &a_states }, 1, test_image, 0, buf)).len]);
+        defer gpa.free(snap);
+        const b = try create(gpa, now);
+        defer b.destroy(gpa);
+        var b_states = [_]*State{&b.state};
+        var why_buf: [256]u8 = undefined;
+        var why: std.Io.Writer = .fixed(&why_buf);
+        const loaded = load(&b.machine, .{ .cpus = &b_states }, test_image, snap, buf, &why);
+        // The button may be new, the sound card not: the page gives a machine one only if the snapshot's had it.
+        if (saved.sound == now.sound and (now.button or !saved.button)) {
+            _ = try loaded;
+            try std.testing.expectEqual(7, b.machine.console.transport.regs.status);
+            if (now.sound) try std.testing.expectEqual(3, b.machine.sound.transport.regs.status);
+        } else try std.testing.expectError(error.Mismatch, loaded);
+    };
+}
+
 test "save fails cleanly when the buffer is too small" {
     const gpa = std.testing.allocator;
     const a = try Rig.create(gpa, 1, false);
@@ -1661,6 +1714,7 @@ test "what snapshots hold and what a resumed guest relies on: raise format_versi
     defer a.destroy(gpa);
     const m = &a.t.machine;
     try std.testing.expect(m.attachConsole());
+    try std.testing.expect(m.attachSound());
     const buf = try gpa.alignedAlloc(u8, .@"16", 4 << 20);
     defer gpa.free(buf);
     var states: [smp.max_cpus]*State = undefined;
@@ -1686,13 +1740,13 @@ test "what snapshots hold and what a resumed guest relies on: raise format_versi
     };
     try w.writeAll("\nfeatures:");
     for ([_]*const mmio.Transport{
-        &m.blks[0].transport, &m.scsi.transport, &m.net.transport, &m.p9.transport, &m.gpu.transport, &m.inputs[0].transport, &m.console.transport,
+        &m.blks[0].transport, &m.scsi.transport, &m.net.transport, &m.p9.transport, &m.gpu.transport, &m.inputs[0].transport, &m.console.transport, &m.sound.transport,
     }) |t| try w.print(" {d}:{x}", .{ t.backend.device_id, t.backend.features });
     try std.testing.expectEqualStrings(
         \\format 1, layout 350be5cc991befa4
-        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 scsi 348 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 426 ram 4 pool 4
+        \\sections: mach 13 cpu 1199 gic 1616 uart 40 rtc 28 blk 320 scsi 348 net 288 9p 375 gpu 22026 inpt 330 inpt 330 inpt 330 cons 426 snd 298 ram 4 pool 4
         \\map: 8000000 8010000 9020000 a000000 40000000 35 48
         \\cpu: f0570 b444c004 4 62500000 4.0=1100000000000011 5.0=101006 6.0=10100110212120 6.1=200001 7.0=f000025 7.1=200000 7.2=1000000000000000
-        \\features: 2:110006246 8:110000000 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002
+        \\features: 2:110006246 8:110000000 1:1100199a3 9:110000001 16:110000002 18:110000000 3:110000002 25:110000000
     , text.written());
 }
