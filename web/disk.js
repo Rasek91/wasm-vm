@@ -676,6 +676,16 @@ export class Overlay {
   }
 }
 
+// `pieces` (Uint8Arrays) one after the other in `buffer`.
+function joined(pieces, buffer) {
+  let n = 0;
+  for (const p of pieces) {
+    buffer.set(p, n);
+    n += p.length;
+  }
+  return buffer.subarray(0, n);
+}
+
 // Whether index entry `s` points to a slot.
 export function inSlot(s) {
   return s !== 0 && s !== ZERO;
@@ -1103,16 +1113,28 @@ export class Disk {
         if (o.has(i)) o.read(i, 0, (f.bytes = new Uint8Array(this.chunkSize)));
         else f.bytes = (got?.get(i) ?? this.peek(i)).slice();
       }
+      // Into a chunk that is writable, the pieces of guest memory that follow one another in it go in
+      // one write: put together in `joint`, which has room for a chunk.
+      let run = null; // { i, at, n, pieces }
+      const put = () => {
+        if (run) o.write(run.i, run.at, run.pieces.length === 1 ? run.pieces[0] : joined(run.pieces, (this.joint ??= new Uint8Array(this.chunkSize))));
+        run = null;
+      };
       for (const s of sources) {
         this.each(pos, s.length, (i, at, done, n) => {
           const bytes = s.subarray(done, done + n);
           const f = fresh.get(i);
-          if (!f) o.write(i, at, bytes);
-          else if (n === this.chunkSize) o.fill(f.slot, 0, bytes);
+          if (f || run?.i !== i || at !== run.at + run.n) put();
+          if (!f) {
+            run ??= { i, at, n: 0, pieces: [] };
+            run.pieces.push(bytes);
+            run.n += n;
+          } else if (n === this.chunkSize) o.fill(f.slot, 0, bytes);
           else (f.bytes ??= new Uint8Array(this.chunkSize)).set(bytes, at);
         });
         pos += s.length;
       }
+      put();
       for (const [i, { slot, bytes }] of fresh) {
         if (bytes) o.fill(slot, 0, bytes);
         fresh.delete(i);
