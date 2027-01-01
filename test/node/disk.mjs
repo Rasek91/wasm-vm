@@ -104,6 +104,18 @@ class FakeEngine {
     return id;
   }
 
+  // Request `id`'s buffer in pieces of `lens` bytes instead of one (at most 14).
+  cut(id, lens) {
+    const view = new DataView(this.memory.buffer, 0x100 * id, 0x100);
+    let at = Number(view.getBigUint64(24, true));
+    view.setUint32(20, lens.length, true);
+    for (const [k, len] of lens.entries()) {
+      view.setBigUint64(24 + 16 * k, BigInt(at), true);
+      view.setUint32(32 + 16 * k, len, true);
+      at += len;
+    }
+  }
+
   takeDisk() {
     return this.queue.shift() ?? 0;
   }
@@ -1899,6 +1911,89 @@ Object.assign(tests, {
     await checked.idle();
     assert.equal(engine.completed[4].status, 1);
     assert.equal(told.filter((t) => t === 'full').length, 1);
+  },
+
+  async 'a request in many pieces: one write for each chunk that has its slot'() {
+    const store = new SmallStore();
+    const d = disk(store);
+    // Chunk 1 in slot 0, chunk 2 in slot 1, chunk 5 in slot 2.
+    for (const i of [1, 2, 5]) await write(d, i * CHUNK, new Uint8Array(CHUNK).fill(100 + i));
+    let wrote = [];
+    const real = store.write;
+    store.write = (name, at, src) => {
+      wrote.push([name, at, src.length]);
+      return real.call(store, name, at, src);
+    };
+    let v = 0;
+    // Pieces of `lens` bytes at `pos`: the writes they make, and the disk's bytes checked.
+    const pieces = async (pos, lens) => {
+      const before = await read(d, 0, CHUNK * N);
+      const all = lens.map((n) => new Uint8Array(n).map(() => (v = (v + 1) % 251)));
+      let at = pos;
+      for (const p of all) {
+        before.set(p, at);
+        at += p.length;
+      }
+      wrote = [];
+      await d.write(pos, all);
+      assert.deepEqual(await read(d, 0, CHUNK * N), before);
+      return wrote;
+    };
+    // Inside one chunk, the whole of one, and one piece.
+    assert.deepEqual(await pieces(CHUNK + 512, [512, 1024, 512]), [['data', 512, 2048]]);
+    assert.deepEqual(await pieces(2 * CHUNK, [1024, 1024, 2048]), [['data', CHUNK, CHUNK]]);
+    assert.deepEqual(await pieces(2 * CHUNK + 512, [512]), [['data', CHUNK + 512, 512]]);
+    // Across two chunks, whose slots follow one another: a write each, also with a piece in both.
+    assert.deepEqual(await pieces(2 * CHUNK - 1024, [512, 512, 512, 1024]), [['data', CHUNK - 1024, 1024], ['data', CHUNK, 1536]]);
+    assert.deepEqual(await pieces(2 * CHUNK - 1024, [512, 1024, 512]), [['data', CHUNK - 1024, 1024], ['data', CHUNK, 1024]]);
+    // From a chunk that has its slot into new ones and back into one: the new ones' slots (3 and 4) in
+    // one write each too, a whole one from one piece in its turn.
+    assert.deepEqual(await pieces(3 * CHUNK - 1024, [512, 512, CHUNK, 512, 512, CHUNK - 1024, 512, 512]),
+      [['data', 2 * CHUNK - 1024, 1024], ['data', 3 * CHUNK, CHUNK], ['data', 2 * CHUNK, 1024], ['data', 4 * CHUNK, CHUNK]]);
+  },
+
+  async 'a request in many pieces the store fails: the same answer and the same disk as in one piece'() {
+    // Chunks 1 and 2 have their slots, chunk 3 none yet. Write `fail` of the request finds no room.
+    const run = async (lens, pos, len, fail, giveUp) => {
+      const store = new SmallStore();
+      const d = disk(store);
+      await write(d, CHUNK, new Uint8Array(2 * CHUNK).fill(100));
+      await read(d, 3 * CHUNK, CHUNK);
+      d.flush();
+      const engine = new FakeEngine();
+      const told = [];
+      const host = new DiskHost(engine, d, engine.memory, RAM, RAM_BYTES, { onFull: () => told.push('full'), onError: () => told.push('error') });
+      const real = store.write;
+      let n = 0;
+      store.write = (name, at, src) => {
+        if (n++ === fail) store.room = -1;
+        return real.call(store, name, at, src);
+      };
+      const id = engine.submit(1, pos, len, 0, Uint8Array.from({ length: len }, (_, k) => k % 249));
+      if (lens) engine.cut(id, lens);
+      host.poll();
+      const files = () => structuredClone([store.files.get('data'), [...d.overlay.slots], d.overlay.nSlots]);
+      const failed = [files(), host.held.length, engine.completed.length];
+      store.write = real;
+      if (!giveUp) store.room = Infinity;
+      assert.equal(await host.retry(giveUp), true);
+      const now = [files(), engine.completed.map((c) => [c.id, c.status]), await read(d, 0, CHUNK * N)];
+      return { failed, now, told, writes: n };
+    };
+    for (const [pos, len, lens, writes] of [
+      [CHUNK + 512, 2048, [512, 1024, 512], 1],
+      [2 * CHUNK - 1024, 2048, [512, 512, 512, 512], 2],
+      [3 * CHUNK - 1024, 2048, [512, 512, 512, 512], 2],
+    ]) {
+      for (let fail = 0; fail < writes; fail++) {
+        for (const giveUp of [false, true]) {
+          const one = await run(null, pos, len, fail, giveUp);
+          assert.deepEqual([one.failed[1], one.failed[2], one.now[1], one.told], [1, 0, [[1, giveUp ? 1 : 0]], giveUp ? ['full', 'error'] : ['full']]);
+          assert.deepEqual(await run(lens, pos, len, fail, giveUp), one, `${pos} write ${fail} ${giveUp}`);
+        }
+      }
+      assert.equal((await run(lens, pos, len, -1, false)).writes, writes);
+    }
   },
 
   async 'a write without room leaves the disk as it was, and its slot free'() {
