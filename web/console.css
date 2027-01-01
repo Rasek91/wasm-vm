@@ -65,6 +65,21 @@ body:has(#display.closed) :is(#keys-button, #keys-menu, #view-button, #view-menu
 /* The status line: chips, then the page's message (a click shows all of it) */
 #statusbar { order: 10; flex: none; display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 3px 10px;
   background: var(--bg-2); border-top: 1px solid var(--border); font-size: 12px; }
+/* What the machine is doing (activity.js): a light is an icon that's filled while it's on */
+#activity { flex: none; display: inline-flex; align-items: center; gap: 2px; padding: 0; background: none; border: 0; border-radius: 6px; cursor: pointer; }
+#activity [data-light] { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 20px;
+  color: var(--muted); border-radius: 5px; }
+#activity [data-light]::before { width: 13px; height: 13px; }
+#activity:hover [data-light]:not(.lit) { background: var(--surface-3); }
+#activity [data-light].lit { color: var(--surface); background: var(--accent); }
+/* (The network's state, a shape each: connected a dot, trouble "!", an error "×", none a line through it) */
+#activity [data-state]::after { position: absolute; right: -1px; bottom: -2px; min-width: 9px; font: 800 11px/11px var(--font); text-align: center;
+  background: var(--bg-2); border-radius: 5px; }
+#activity [data-state="ok"]::after { content: ""; min-width: 0; width: 7px; height: 7px; background: var(--ok); border: 1px solid var(--bg-2); border-radius: 50%; }
+#activity [data-state="warn"]::after { content: "!"; color: var(--warn); }
+#activity [data-state="error"]::after { content: "\d7"; color: var(--err); }
+#activity [data-state="none"]::after { content: ""; right: 3px; bottom: 9px; width: 18px; height: 2px; background: currentColor; transform: rotate(-45deg); }
+@media (prefers-reduced-motion: no-preference) { #activity [data-light] { transition: background-color 0.15s, color 0.15s; } }
 #chips { flex: none; display: flex; gap: 5px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; font: 600 11px/20px var(--mono); color: var(--muted);
   background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; white-space: nowrap; }
@@ -191,7 +206,7 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #keys button.locked { color: #fff; background: #c26a2c; border-color: transparent; }
 @media (pointer: coarse) { #keys { display: flex; } #keys-menu :is([data-mod="ctrl"], [data-mod="alt"]) { display: none; } }
 
-/* Panels: snapshots, storage, files (main.js, sharefiles.js), the guest's (agentpanel.js), the registry's credentials (oci.js) */
+/* Panels: snapshots, storage, files (main.js, sharefiles.js), the guest's (agentpanel.js), the graphs (activity.js), the registry's credentials (oci.js) */
 .panel { position: fixed; z-index: 30; top: calc(var(--bar-h, 48px) + 8px); right: 10px; width: min(680px, calc(100vw - 20px)); max-height: 62vh;
   overflow: auto; padding: 12px 14px; font: 12px/1.5 var(--mono); color: var(--text); background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); box-shadow: var(--shadow); }
@@ -215,6 +230,32 @@ body:has(#log-panel:not([hidden])) #toasts { right: calc(min(420px, 38vw) + 10px
 #guest pre { max-height: 26vh; overflow: auto; margin: 4px 0; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg);
   border: 1px solid var(--border); border-radius: 6px; }
 #guest pre.err, #guest .note.bad { color: var(--err); }
+/* The graphs (activity.js). The lines' colours are told apart on --surface by the colour-blind too; the second line is dashed. */
+#performance { --series-1: #5b8cff; --series-2: #e76624; width: min(420px, calc(100vw - 20px)); max-height: calc(var(--vvh, 100dvh) - var(--bar-h, 48px) - 48px); font-family: var(--font); }
+:root[data-theme="light"] #performance { --series-1: #2f6be4; --series-2: #c9560f; }
+#performance h2 { flex: 1; margin: 0; font-size: 14px; }
+#performance .seg button:not(.on) { background: none; }
+#performance .seg button { min-height: 24px; margin: 0; border: 0; }
+#performance .seg button.on { font-weight: 700; }
+:root[data-theme="light"] #performance .seg button.on { background: var(--surface); }
+#performance .perf-words { margin: 6px 0 10px; color: var(--muted); overflow-wrap: anywhere; }
+#performance .perf-head { display: flex; justify-content: space-between; color: var(--muted); }
+#performance .perf-head span:first-child { color: var(--text); font-weight: 600; }
+#performance [data-perf="cpus"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px 10px; }
+#performance .graph { margin-top: 10px; }
+#performance .graph.small { margin: 0; }
+#performance .graph-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; color: var(--muted); }
+#performance .graph-title { flex: 1; color: var(--text); font-weight: 600; white-space: nowrap; }
+#performance .small .graph-title { color: var(--muted); font-weight: 400; }
+#performance .key b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+#performance .key i { display: inline-block; width: 14px; margin-right: 5px; vertical-align: middle; border-top: 2px solid var(--series-1); }
+#performance .key + .key i { border-top: 2px dashed var(--series-2); }
+#performance canvas { display: block; width: 100%; height: 96px; touch-action: pan-y; }
+#performance .small canvas { height: 38px; }
+#performance summary { margin-top: 10px; cursor: pointer; }
+#performance :is(th, td) { padding: 4px 6px; text-align: right; font-weight: 400; font-variant-numeric: tabular-nums; border-bottom: 1px solid var(--border); }
+#performance :is(th[scope="row"], thead th) { color: var(--muted); }
+#performance th[scope="row"] { text-align: left; }
 .panel button { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; margin: 2px 0; font: 500 12px/1 var(--font);
   color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .panel button:hover { background: var(--surface-3); }

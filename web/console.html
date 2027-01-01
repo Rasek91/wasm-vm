@@ -118,13 +118,18 @@
       <button id="load-log" class="btn" data-icon="file" title="Replay a saved input log: the page starts again in check mode and the run replays it, comparing the output with the recording">Replay log</button>
       <input id="log-file" type="file" accept=".json,application/json" hidden>
       <button id="offline" class="btn" data-icon="offline" hidden title="Download the whole image into this browser's storage, so it boots without a network (Storage lists it, to remove)">Make available offline</button>
+      <button id="performance-button" class="btn" data-icon="activity" disabled aria-expanded="false" aria-controls="performance" title="Performance: graphs of the CPUs, the disk, the network and the screen">Performance</button>
       <button id="storage-button" class="btn" data-icon="storage" title="What the page keeps in the browser's storage: pulled OCI images, disk writes, snapshots">Storage</button>
       <button id="reset-disk" class="btn" data-icon="undo" title="Reset disk: discard this machine's disk writes and snapshots, and start over">Reset disk</button>
       <button id="theme" class="btn" data-icon="sun" title="The light or the dark theme">Light theme</button>
     </div>
   </header>
-  <!-- The status line: the machine's facts (chips) and what the page says (#status) -->
+  <!-- The status line: what the machine is doing (the lights, activity.js), its facts (chips) and what
+       the page says (#status) -->
   <div id="statusbar">
+    <button id="activity" hidden aria-label="Performance" aria-describedby="activity-words" aria-expanded="false" aria-controls="performance">
+      <span data-light="cpu" data-icon="cpu"></span><span data-light="disk" data-icon="storage" hidden></span><span data-light="net" data-icon="globe"></span><span data-light="share" data-icon="folder" hidden></span>
+    </button>
     <div id="chips" aria-label="The machine"></div>
     <div id="status" title="What the page says (a tap shows all of it)">loading the page</div>
   </div>
@@ -213,6 +218,26 @@
     <div class="row"><a id="ts-card-login" class="btn primary big" target="_blank" rel="noopener">Log in to Tailscale</a> <button type="button" class="btn big" id="ts-card-later">Later</button></div>
     <p id="ts-card-note" class="note">The link stays in the bar. An auth key (on the start page, or in Settings) logs in without this page.</p>
   </div>
+  <!-- The graphs (activity.js). It stays open while the machine is used. -->
+  <section id="performance" class="panel" hidden aria-label="Performance">
+    <div class="row">
+      <h2>Performance</h2>
+      <div class="seg" role="group" aria-label="The time shown">
+        <button data-span="60 s" class="on" aria-pressed="true">60 s</button>
+        <button data-span="10 min" aria-pressed="false">10 min</button>
+      </div>
+      <button class="btn icon ghost" data-perf="close" data-icon="x" title="Close Performance"><span class="label">Close</span></button>
+    </div>
+    <p class="perf-words" data-perf="words" id="activity-words"></p>
+    <div class="perf-head"><span>CPU</span><span data-perf="when">Now</span></div>
+    <div data-perf="cpus"></div>
+    <div data-perf="graphs"></div>
+    <details>
+      <summary>As a table</summary>
+      <table><thead><tr><td></td><th scope="col">Now</th><th scope="col">Average</th><th scope="col">Peak</th></tr></thead><tbody></tbody></table>
+    </details>
+    <div class="note">No line: the machine was paused or off, or this tab was hidden.</div>
+  </section>
   <div id="snapshots" class="panel" hidden></div>
   <div id="storage" class="panel" hidden></div>
   <div id="files" class="panel" hidden></div>

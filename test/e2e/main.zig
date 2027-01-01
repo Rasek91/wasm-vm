@@ -19,6 +19,7 @@
 //!             `apk fix` find nothing to do
 //!   overlay   a file written and synced, the page reloaded (it asks first: beforeunload,
 //!             answered "leave"): the file is still there (the disk overlay in OPFS)
+//!             First the status line's disk light: it goes on as `dd` reads the disk, and off after it
 //!   full      the browser's storage full (a file of ballast in OPFS, the origin's quota lowered over
 //!             DevTools) while the guest writes: the machine pauses with the page's card, a Retry
 //!             without room says so, and once the ballast is gone Retry goes on: the file is whole,
@@ -1214,6 +1215,7 @@ fn overlay(p: *Page, arena: std.mem.Allocator) !void {
     const token = try randomName(p.run, arena, "overlay-");
     _ = try p.check(arena, .{ .command = try std.fmt.allocPrint(arena, "echo {s} > /root/e2e-overlay && sync && cat /root/e2e-overlay", .{token}), .expect = &.{token} });
     try overlayInOpfs(p, arena);
+    try diskLight(p, arena);
     const leaves = p.cdp.leaves;
     try p.reload(arena);
     try p.prompt();
@@ -1225,6 +1227,28 @@ fn overlay(p: *Page, arena: std.mem.Allocator) !void {
     p.run.log("ok: the page asked before the reload (beforeunload), answered \"leave\"", .{});
     try overlayInOpfs(p, arena);
     _ = try p.check(arena, .{ .command = "cat /root/e2e-overlay", .expect = &.{token} });
+}
+
+/// The disk's light in the status line (web/activity.js).
+fn diskLight(p: *Page, arena: std.mem.Allocator) !void {
+    const dark = "document.querySelector('#activity [data-light=disk]').matches(':not(.lit, [hidden])') ? 'dark' : ''";
+    const lit = "String(window.vmActivity.lit.disk)";
+    if (try p.waitEvaluate(arena, dark, 60) == null) {
+        p.run.log("FAIL: the disk's light is on (or missing) at the prompt", .{});
+        return error.Timeout;
+    }
+    const before = try p.evaluate(arena, lit);
+    _ = try p.check(arena, .{ .command = "echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/vda of=/dev/null bs=1M skip=100 count=50 && echo read-$((40 + 2))", .expect = &.{"read-42"}, .timeout_s = 120 });
+    const after = try p.evaluate(arena, lit);
+    if (std.mem.eql(u8, before, after)) {
+        p.run.log("FAIL: the disk's light stayed dark while dd read the disk", .{});
+        return error.CheckFailed;
+    }
+    if (try p.waitEvaluate(arena, dark, 30) == null) {
+        p.run.log("FAIL: the disk's light stayed on after dd", .{});
+        return error.Timeout;
+    }
+    p.run.log("ok: the disk's light went on while dd read the disk, and off after it", .{});
 }
 
 fn overlayInOpfs(p: *Page, arena: std.mem.Allocator) !void {
