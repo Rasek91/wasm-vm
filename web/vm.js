@@ -366,6 +366,8 @@ export async function createVm({ module, memory, mem, cpu = 0, nCpus = 1, engine
     // (sound-worklet.js).
     attachSound: () => vm.vm_sound_attach() === 0,
     soundRing: () => vm.vm_sound_ring() >>> 0,
+    // What the guest records comes from the ring at soundMic() (mic-worklet.js), 0 if its card can't record.
+    soundMic: () => vm.vm_sound_mic() >>> 0,
     // Goes on with what the guest plays, at host time `nowMs`; returns how many milliseconds later
     // to call it again, -1 if nothing plays.
     soundPoll: (nowMs) => vm.vm_sound_poll(nowMs),

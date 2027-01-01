@@ -144,7 +144,7 @@ const inputWaits = () => inputSent !== null && ((Atomics.load(inputSent, 0) - in
 // one: an idle Alpine catches up an hour in under a second, Debian (systemd's services, the hourly
 // and daily jobs that came due) takes minutes. So what is left STEPS_MS after the resume goes in
 // one step at the next quiet moment (systemd may then restart the services whose watchdog it
-// overran; they come back by themselves). While the guest plays sound there are no steps at all: ALSA
+// overran; they come back by themselves). While the guest plays or records sound there are no steps at all: ALSA
 // takes a card that needs much longer for a buffer than it lasts for broken (an I/O error for
 // the program, after 0.1 to 0.2 s of the guest's clock), so the clock catches up after the sound.
 // Float64s: 0 the milliseconds added to the clock so far, 1 the time the snapshot sat, 2 the host's
@@ -721,7 +721,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     }
   }
   postMessage({ type: 'ready', cpu, drives, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
-    sound: sound && { address: sound.address }, consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null, agent: consoles ? AGENT_PORT : null });
+    sound: sound && { address: sound.address, mic: sound.begin() }, consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null, agent: consoles ? AGENT_PORT : null });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
   clock.insns0 = vm.insns();

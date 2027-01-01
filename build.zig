@@ -243,10 +243,10 @@ pub fn build(b: *std.Build) void {
     // snapshot compression and export files (web/pack.js), what pauses the machine (web/pause.js),
     // the machine's rates and lights (web/activity.js),
     // the VMs' records and places (web/vms.js), the display's options and frames (web/display.js), its screenshots (web/screenshot.js), what plays
-    // the guest's sound (web/sound-worklet.js, web/sound.js), the 3D renderer and its
+    // the guest's sound (web/sound-worklet.js, web/sound.js) and what it records (web/mic-worklet.js, web/mic.js), the 3D renderer and its
     // shaders (web/virgl.js, web/tgsi.js), and venus with its codec and shader translator
     // (web/venus.js, web/venus-codec.js, web/spirv.js), in node.
-    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/lna.mjs", "test/node/replay.mjs", "test/node/agent.mjs", "test/node/share.mjs", "test/node/sharefiles.mjs", "test/node/shares.mjs", "test/node/trust.mjs", "test/node/clipboard.mjs", "test/node/snapshot.mjs", "test/node/pause.mjs", "test/node/activity.mjs", "test/node/autosnap.mjs", "test/node/vms.mjs", "test/node/display.mjs", "test/node/screenshot.mjs", "test/node/sound.mjs", "test/node/virgl.mjs", "test/node/venus.mjs", "test/node/offline.mjs" }) |script| {
+    for ([_][]const u8{ "test/node/disk.mjs", "test/node/net.mjs", "test/node/lna.mjs", "test/node/replay.mjs", "test/node/agent.mjs", "test/node/share.mjs", "test/node/sharefiles.mjs", "test/node/shares.mjs", "test/node/trust.mjs", "test/node/clipboard.mjs", "test/node/snapshot.mjs", "test/node/pause.mjs", "test/node/activity.mjs", "test/node/autosnap.mjs", "test/node/vms.mjs", "test/node/display.mjs", "test/node/screenshot.mjs", "test/node/sound.mjs", "test/node/mic.mjs", "test/node/virgl.mjs", "test/node/venus.mjs", "test/node/offline.mjs" }) |script| {
         const node_tests = b.addSystemCommand(&.{ "node", script });
         node_tests.has_side_effects = true;
         test_step.dependOn(&node_tests.step);

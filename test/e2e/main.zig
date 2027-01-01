@@ -22,6 +22,10 @@
 //!             First the status line's disk light: it goes on as `dd` reads the disk, and off after it
 //!   input     keys typed into the terminal while every vCPU is busy (`yes`): their echoes are back
 //!             well before a run slice's 20 ms are over (web/worker.js inputSent)
+//!   microphone  the guest records (`arecord`) from the browser's fake microphone, which beeps: silence, on
+//!             time, and the browser isn't asked, until the header's "Mic" is clicked; then it isn't
+//!             silent; another click stops the track and leaves nothing in the ring, and the guest has
+//!             silence again. Skipped where the image has no arecord
 //!   full      the browser's storage full (a file of ballast in OPFS, the origin's quota lowered over
 //!             DevTools) while the guest writes: the machine pauses with the page's card, a Retry
 //!             without room says so, and once the ballast is gone Retry goes on: the file is whole,
@@ -171,7 +175,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,disks,iso,export,share,display,sound,bigram,smp8,link,input] [--part <n>/<m>]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,disks,iso,export,share,display,sound,bigram,smp8,link,input,microphone] [--part <n>/<m>]
     \\           [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
@@ -181,7 +185,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, disks, iso, @"export", share, display, sound, bigram, smp8, link, input };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, disks, iso, @"export", share, display, sound, bigram, smp8, link, input, microphone };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -501,8 +505,11 @@ fn e2e(run: *Run) !void {
         // WebGL without a GPU, drawn by the CPU: the display uses it, as it does for the visitors, and
         // Chrome doesn't fall back to it by itself any more.
         "--enable-unsafe-swiftshader",
+        // A microphone that beeps, which the page may have without the browser's question.
+                                                                     "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
         // Room for the display's 1024x768 canvas above the terminal.
-                                                                     "--window-size=1280,1200",
+                                                                  "--window-size=1280,1200",
     });
     if (run.env.get("CHROME_FLAGS")) |flags| {
         var it = std.mem.tokenizeAny(u8, flags, " \t");
@@ -566,6 +573,7 @@ fn e2e(run: *Run) !void {
                 .@"export" => exportImport(&page, arena),
                 .share => share(&page, arena),
                 .sound => sound(&page, arena),
+                .microphone => microphone(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
                 .smp8 => smp8(&page, arena),
@@ -2672,6 +2680,63 @@ fn sound(p: *Page, arena: std.mem.Allocator) !void {
         return error.CheckFailed;
     }
     run.log("ok: \"Mute\" mutes it", .{});
+}
+
+/// The visitor's microphone (web/mic.js): the browser's fake one, which beeps.
+fn microphone(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .share);
+    const have, _ = try p.command(arena, "command -v arecord || echo none", 30);
+    if (std.mem.find(u8, have, "none") != null) {
+        run.log("skipped: the image has no arecord", .{});
+        return;
+    }
+    _ = try p.evaluate(arena,
+        \\(() => { const m = navigator.mediaDevices, get = m.getUserMedia.bind(m); window.e2eAsked = 0;
+        \\  m.getUserMedia = (c) => { window.e2eAsked++; return get(c); }; return ''; })()
+    );
+    // 3 s, and how many of its bytes aren't 0.
+    const command = "TIMEFORMAT='took %R s' && time arecord -q -f dat -t raw -d 3 /tmp/heard; echo \"arecord: $?\"; " ++
+        "echo \"bytes: $(wc -c < /tmp/heard)\"; echo \"loud: $(tr -d '\\000' < /tmp/heard | wc -c)\"";
+    const state =
+        \\(async () => { for (let k = 0; window.vmMic.asking && k < 300; k++) await new Promise((r) => setTimeout(r, 100));
+        \\  const s = window.vmMic.stats(), b = document.getElementById('mic-button');
+        \\  return `asked ${window.e2eAsked}, on ${s.on}, track ${s.track}, button ${b.hidden ? 'hidden' : b.textContent}, in the ring ${s.on ? '-' : s.loud}`; })()
+    ;
+    const click = "document.getElementById('mic-button').click(); " ++ state;
+    for ([_]struct { bool, []const u8, []const u8 }{
+        .{ false, state, "asked 0, on false, track null, button Mic, in the ring 0" },
+        .{ true, click, "asked 1, on true, track live, button Mic on, in the ring -" },
+        .{ false, click, "asked 1, on false, track null, button Mic, in the ring 0" },
+    }, 0..) |step, i| {
+        const on, const script, const want = step;
+        // (The first time the guest records, then the page is looked at: that alone asks for nothing.)
+        if (i > 0) try micIs(p, arena, script, want);
+        const text = try p.check(arena, .{ .command = command, .expect = &.{ "arecord: 0", "bytes: 576000" }, .timeout_s = 120 });
+        const seconds = try numberAfter(f64, text, "took ");
+        const loud = try numberAfter(u32, text, "loud: ");
+        if (seconds < 2.9 or seconds > 12 or if (on) loud < 1000 else loud != 0) {
+            run.log("FAIL: with the microphone {s} 3 s of arecord took {d} s, and {d} of its bytes aren't 0", .{ if (on) "on" else "off", seconds, loud });
+            return error.CheckFailed;
+        }
+        run.log("ok: with the microphone {s} 3 s of arecord took {d} s, and {d} of its bytes aren't 0", .{ if (on) "on" else "off", seconds, loud });
+        if (i == 0) try micIs(p, arena, script, want);
+    }
+}
+
+fn micIs(p: *Page, arena: std.mem.Allocator, script: []const u8, want: []const u8) !void {
+    const is = try p.evaluate(arena, script);
+    if (std.mem.eql(u8, is, want)) return p.run.log("ok: the microphone: {s}", .{is});
+    p.run.log("FAIL: the microphone: {s}, not {s}", .{ is, want });
+    return error.CheckFailed;
+}
+
+/// The number that follows `name` in `text`, up to the end of its word.
+fn numberAfter(comptime T: type, text: []const u8, name: []const u8) !T {
+    const at = std.mem.find(u8, text, name) orelse return error.CheckFailed;
+    const word = text[at + name.len ..];
+    const end = std.mem.findAny(u8, word, " \r\n") orelse word.len;
+    return if (T == f64) std.fmt.parseFloat(T, word[0..end]) else std.fmt.parseInt(T, word[0..end], 10);
 }
 
 /// Two more shared folders, while the guest runs (web/shares.js): directories of the first one.

@@ -340,6 +340,7 @@ import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
 import { Sound } from './sound.js';
+import { Mic } from './mic.js';
 import { RUNNING } from './sound-worklet.js';
 import { copyOrSave, screenPng, terminalText } from './screenshot.js';
 import { cameFrom, cdsOf, createVm, defaultPlace, drivesOf, displayOf, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
@@ -943,6 +944,11 @@ const sound = new Sound({ button: soundButton, menu: soundMenu, slider: document
 dismissable(soundMenu, [soundButton], () => sound.open(false));
 window.vmSound = sound; // (tests)
 
+// What the guest records: the visitor's microphone, while they have it on (mic.js).
+const mic = new Mic({ button: document.getElementById('mic-button'), dialog: document.getElementById('mic-ask') },
+  { toast, log: (level, text) => logEvent('sound', level, text), owners: () => machineOwners() });
+window.vmMic = mic; // (tests)
+
 // "Screenshot": the guest's screen, while it's shown and on, else the text of the terminal shown.
 // window.vmScreenshot is the last one, for the tests: { blob, copied }.
 const screenshotButton = document.getElementById('screenshot');
@@ -1163,6 +1169,7 @@ function finish(result) {
   moreShares?.halted();
   cdDrives?.halted();
   inbound.reset(false);
+  mic.ended();
   // (The outcome is what the status line says now.)
   netWaits.page = netWaits.worker = netWait = null;
   clearInterval(netWaitTimer);
@@ -2153,7 +2160,7 @@ async function main() {
         if (pausedMs !== null) return;
         pausedMs = performance.now() - t0;
         // (Its sound goes on where it was: worker.js catchUp. Not twice for a pause that ended meanwhile.)
-        if (sound.state === RUNNING && pauses.reasons.length === 0) holdClock(performance.now() - Math.max(pausedAt, heldAt));
+        if ((sound.state === RUNNING || mic.state === RUNNING) && pauses.reasons.length === 0) holdClock(performance.now() - Math.max(pausedAt, heldAt));
         for (const w of workers) w.postMessage({ type: 'resume' });
       };
       // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
@@ -2449,9 +2456,13 @@ async function main() {
       for (const w of workers) w.postMessage({ type, reason });
     },
     // (What the machine did since it went on is missing in the saved state.)
-    paused: () => ranTimer !== null && ranOn(),
+    paused: () => {
+      if (ranTimer !== null) ranOn();
+      mic.pausing();
+    },
     goesOn: (ms) => {
       holdClock(ms);
+      mic.goesOn();
       goesOn();
       agent.goesOn();
     },
@@ -2715,7 +2726,11 @@ async function main() {
         agent.start(agentPort, (message) => workers[0]?.postMessage(message));
         // (A clock that catches up is set after that, if it is still off: 'caught-up'.)
         if (window.vmResumed && boots === 1 && clockMs > 0 && !catchUp) agent.resumed();
-        if (data.sound) sound.attach(memory, data.sound.address);
+        if (data.sound) {
+          sound.attach(memory, data.sound.address);
+          // (None from a snapshot of before the card could record; its next boot has it.)
+          mic.attach(memory, data.sound.mic);
+        }
         else if (options.sound) logEvent('sound', 'warn', 'this machine has no sound card: its other devices leave no room for one');
         options.sound = !!data.sound;
         if (data.display) {
@@ -2746,6 +2761,8 @@ async function main() {
         break;
       case 'sound':
         sound.changed(data.state);
+        if (data.state > 0) mic.usable();
+        mic.changed(data.recording);
         break;
       case 'inputs':
         inputLog.push(...data.entries);
@@ -2958,6 +2975,7 @@ async function main() {
     clipboardPort = agentPort = null;
     agent.start(null, null);
     sound.detach();
+    mic.detach();
     if (display) {
       display.close();
       display = null;
@@ -2967,6 +2985,7 @@ async function main() {
     options.kept = kept;
     if (saved && saved === stateSaved) {
       window.vmResult = { done: true, ...result, suspended: saved };
+      mic.ended();
       // (Not another start's URL: the next one, a reload too, resumes it.)
       history.replaceState(null, '', bootHere(null));
       setPower('suspended');
@@ -2987,6 +3006,7 @@ async function main() {
       return;
     }
     window.vmResult = { done: true, ...result };
+    mic.ended();
     setPower('off');
     logEvent('power', 'info', 'the machine is off: Power on starts it again');
     powerOn.hidden = false;

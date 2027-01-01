@@ -100,6 +100,7 @@
       <input id="sound-volume" type="range" min="0" max="100" step="1">
       <button id="sound-mute" class="btn" data-icon="sound-off">Mute</button>
     </div>
+    <button id="mic-button" class="btn" data-icon="mic-off" hidden aria-pressed="false">Mic</button>
     <button id="clipboard-button" class="btn" data-icon="clipboard" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
     <button id="log-button" class="btn" data-icon="log" aria-expanded="false" aria-controls="log-panel" title="The event log: the boot, power, snapshots, the network's connects, disconnects and errors">Log<span class="count" hidden></span></button>
     <button id="menu" class="btn" data-icon="menu" aria-expanded="false" aria-controls="actions">Menu</button>
@@ -295,6 +296,17 @@
       <div class="row">
         <button value="start" type="submit" class="btn">Start</button>
         <button value="own" type="submit" class="btn">Start without my files</button>
+        <button value="" type="submit" class="btn primary" autofocus>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <!-- Before another's machine hears the visitor (mic.js) -->
+  <dialog id="mic-ask" class="sheet" role="alertdialog" aria-labelledby="mic-ask-title" aria-describedby="mic-ask-what">
+    <form method="dialog">
+      <h2 id="mic-ask-title">Let this machine hear you?</h2>
+      <p id="mic-ask-what">It isn't this site's own. It comes from: <b data-mic="who"></b>. While the microphone is on, its programs can record you, and send that through the network the machine has.</p>
+      <div class="row">
+        <button value="on" type="submit" class="btn">Turn on</button>
         <button value="" type="submit" class="btn primary" autofocus>Cancel</button>
       </div>
     </form>

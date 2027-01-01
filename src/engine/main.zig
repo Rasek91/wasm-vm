@@ -681,11 +681,11 @@ pub const Vm = struct {
         return vm.machine.attachSound();
     }
 
-    /// Goes on with what the guest plays, at the host's time `now` (milliseconds), on vCPU 0's
-    /// worker. Returns how long until it's to be called again, null if nothing plays.
+    /// Goes on with what the guest plays and records, at the host's time `now` (milliseconds), on vCPU
+    /// 0's worker. Returns how long until it's to be called again, null if it does neither.
     pub fn soundPoll(vm: *Vm, now: f64) ?f64 {
         const m = &vm.machine;
-        // (Called after every slice: without the lock when nothing plays.)
+        // (Called after every slice: without the lock when there's nothing to do.)
         if (!m.has_sound or !m.sound.running()) return null;
         return locked(m, sound.Sound.poll, .{ &m.sound, now });
     }
@@ -1920,9 +1920,16 @@ export fn vm_sound_ring() u32 {
     return address(&instance.machine.sound.ring);
 }
 
-/// Goes on with what the guest plays, at host time `now_ms` (milliseconds on a monotonic clock), on
-/// vCPU 0's worker. Returns how many milliseconds later it's to be called again, -1 if nothing
-/// plays.
+/// Where the page puts what the visitor's microphone hears (`sound.Mic`), for its other AudioWorklet; 0
+/// for a machine whose card can't record (from a snapshot of before it could).
+export fn vm_sound_mic() u32 {
+    const s = &instance.machine.sound;
+    return if (s.n_streams > sound.record_stream) address(&s.mic) else 0;
+}
+
+/// Goes on with what the guest plays and records, at host time `now_ms` (milliseconds on a monotonic
+/// clock), on vCPU 0's worker. Returns how many milliseconds later it's to be called again, -1 if it
+/// does neither.
 export fn vm_sound_poll(now_ms: f64) f64 {
     return instance.soundPoll(now_ms) orelse -1;
 }
@@ -2939,7 +2946,15 @@ const BusyVm = struct {
         _ = vm.soundPoll(0);
         _ = vm.soundPoll(1);
         b.offer(.sound, 2, 4, &samples, 8);
-        b.offer(.sound, 3, 0, "", 0x108);
+        // And one that records, in its first buffer of two, with a third one not seen yet.
+        try std.testing.expectEqual(sound.S.ok, b.askSound(&.{ R.pcm_set_params, 1, 1024, 512, 0, 0x070502 }));
+        for ([_]u32{ R.pcm_prepare, R.pcm_start }) |code| try std.testing.expectEqual(sound.S.ok, b.askSound(&.{ code, 1 }));
+        for (0..3) |i| {
+            b.offer(.sound, 3, @intCast(2 * i), &.{ 1, 0, 0, 0 }, 512 + 8);
+            if (i == 1) b.notify(.sound, 3);
+        }
+        _ = vm.soundPoll(1);
+        _ = vm.soundPoll(2);
         vm.machine.rtc.epoch_ms = 1_800_000_000_000;
         const rtc = vm.machine.rtc.device(0);
         rtc.write(rtc.ctx, 0, 0x004, .b32, 1_800_000_001); // RTCMR: the alarm
@@ -3002,6 +3017,10 @@ const BusyVm = struct {
                 _ = vm.consoleInput(@intCast(p), "more");
             }
             _ = vm.uartInput("more");
+            const mic = &m.sound.mic;
+            mic.on = 1;
+            mic.write +%= 5000;
+            @memset(&mic.frames, 0x2222_2222);
             for (0..3) |i| if (vm.soundPoll(@floatFromInt(1000 * round + 4 * i))) |ms| try std.testing.expect(ms >= 0 and ms <= 200);
             const ring = &m.sound.ring;
             try std.testing.expect(ring.limit -% ring.pos <= sound.lead + sound.max_buffer_frames);
@@ -3075,6 +3094,11 @@ test "more than 4 GiB of RAM: every device's queues, buffers and data past 4 GiB
     try std.testing.expectEqual(0x1111_1111, m.sound.ring.frames[(m.sound.ring.pos -% 1) % sound.ring_frames]);
     try std.testing.expectEqual(3, b.queue(.sound, 2).used());
     try std.testing.expectEqual(sound.S.ok, std.mem.readInt(u32, b.buffer(.sound, 2, 1)[0..4], .little));
+    // What it recorded, and its status after it.
+    try std.testing.expectEqual(3, b.queue(.sound, 3).used());
+    const recorded = b.buffer(.sound, 3, 5);
+    try std.testing.expect(std.mem.allEqual(u8, recorded[0..512], 0x22));
+    try std.testing.expectEqual(sound.S.ok, std.mem.readInt(u32, recorded[512..516], .little));
 }
 
 test "a snapshot with changed bytes is refused, or gives a machine that runs without a trap" {

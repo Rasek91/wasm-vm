@@ -1,6 +1,6 @@
 // The guest's sound card (virtio-snd: engine/dev/virtio/sound.zig). SoundHost is vCPU 0's worker's
-// part: it keeps the guest's stream going, at the pace of this computer's clock, whether the page
-// plays it or not. Sound is the page's: an AudioContext with sound-worklet.js, which reads the ring
+// part: it keeps what the guest plays and records (mic.js) going, at the pace of this computer's clock,
+// whether the page plays it or not. Sound is the page's: an AudioContext with sound-worklet.js, which reads the ring
 // in the machine's memory, once the guest plays something, and the volume and mute in the header.
 //
 // Browsers let a page make a sound only after a click or a key in it. Until then the guest plays to
@@ -10,29 +10,41 @@
 // window.vmSound (Sound) is for the tests: stats(), and `node`, what the guest's sound comes out of
 // (before the volume).
 import { H, HEADER_BYTES, RATE, RING_FRAMES, RUNNING } from './sound-worklet.js';
+import { M } from './mic-worklet.js';
 
 const KEY = 'wasm-vm-sound'; // localStorage: { volume (0 to 100), muted }
 const BLOCKED_MS = 500; // a context that doesn't start in this time waits for a click
 const IDLE_MS = 10_000; // nothing plays for so long: the audio device is let go
 
 export class SoundHost {
-  // `post` tells the page when the guest opens, starts, stops or closes the stream.
+  // `post` tells the page when the guest opens, starts, stops or closes one of the card's streams.
   constructor(vm, memory, post) {
     this.vm = vm;
     this.post = post;
     this.address = vm.soundRing();
     this.header = new Int32Array(memory.buffer, this.address, HEADER_BYTES / 4);
-    this.state = 0;
-    this.wait = -1; // ms until the next poll is due, -1: nothing plays
+    this.memory = memory;
+    this.mic = null; // the header of the ring the guest records from (mic-worklet.js)
+    this.state = this.recording = 0;
+    this.wait = -1; // ms until the next poll is due, -1: nothing plays or records
+  }
+
+  // The machine is set up (or as its snapshot had it): returns where that ring is, 0 if there's none.
+  begin() {
+    const address = this.vm.soundMic();
+    this.mic = address ? new Int32Array(this.memory.buffer, address, HEADER_BYTES / 4) : null;
+    return address;
   }
 
   // After every slice.
   poll() {
     this.wait = this.vm.soundPoll(performance.now());
     const state = Atomics.load(this.header, H.state);
-    if (state === this.state) return;
+    const recording = this.mic ? Atomics.load(this.mic, M.state) : 0;
+    if (state === this.state && recording === this.recording) return;
     this.state = state;
-    this.post({ type: 'sound', state });
+    this.recording = recording;
+    this.post({ type: 'sound', state, recording });
   }
 
   // The guest waits for the card to be done with a buffer.
