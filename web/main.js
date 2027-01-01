@@ -1593,7 +1593,8 @@ async function main() {
   // file is either.
   let shareFiles = null;
   let files = null; // its panel
-  addEventListener('dragover', (e) => e.preventDefault());
+  // (Both events: landing.js dropFiles.)
+  for (const type of ['dragenter', 'dragover']) addEventListener(type, (e) => e.preventDefault());
   addEventListener('drop', (e) => {
     e.preventDefault();
     const dropped = droppedItems(e.dataTransfer);
