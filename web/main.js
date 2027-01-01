@@ -304,6 +304,7 @@ import { Terminal } from './vendor/xterm.mjs';
 import { Terminals, clipboardKeys, fitXterm } from './terms.js';
 import { GuestClipboard } from './clipboard.js';
 import { GuestAgent } from './agent.js';
+import { agentPanel } from './agentpanel.js';
 import { layout, memoryDescriptor } from './vm.js';
 import { logEvent } from './log.js';
 import { askLocalNetwork, lnaTarget, lnaText } from './lna.js';
@@ -593,7 +594,8 @@ dismissable(powerBox, [], () => openPower(false));
 eventLog({ panel: document.getElementById('log-panel'), list: document.getElementById('log-list'), empty: document.getElementById('log-empty'),
   button: document.getElementById('log-button'), copy: document.getElementById('log-copy'), save: document.getElementById('log-save'),
   close: document.getElementById('log-close'), onToggle: () => requestAnimationFrame(fitTerminal) });
-for (const [panel, button] of [['snapshots', 'snaps'], ['storage', 'storage-button'], ['files', 'files-button']]) {
+for (const [panel, button] of [['snapshots', 'snaps'], ['storage', 'storage-button'], ['files', 'files-button'],
+  ['guest', 'guest-button']]) {
   dismissable(document.getElementById(panel), [button, 'toasts', 'files-ask'].map((id) => document.getElementById(id)));
 }
 
@@ -788,6 +790,7 @@ let clipboardPort = null;
 // The guest agent (agent.js), on the same device's port `agentPort`.
 let agentPort = null;
 const agent = new GuestAgent({ log: (level, text) => logEvent('agent', level, text) });
+agentPanel(document.getElementById('guest'), document.getElementById('guest-button'), document.getElementById('guest-pick'), agent);
 const ARROWS = { up: 'A', down: 'B', right: 'C', left: 'D' };
 async function extraKey(key) {
   if (key === 'ctrl' || key === 'alt') {
@@ -2930,7 +2933,7 @@ async function main() {
   };
   // The power controls (console.html's header). Power off and Reboot ask the guest, which then shuts
   // down and powers off (Power on starts it again) or restarts in this tab. In this order, each with
-  // GUEST_WAIT_S: the QEMU guest agent, if one runs (agent.js); for Power off the machine's power button
+  // a time to do it: the QEMU guest agent, if one runs (agent.js); for Power off the machine's power button
   // (worker.js pressPower: KEY_POWER), which systemd-logind, elogind and acpid listen to without anything
   // set up in the guest. A guest that is still on then, or has neither, is asked with a command: the
   // page runs `poweroff` or `reboot` in a shell of its own on a terminal port nobody opened (the
@@ -2983,7 +2986,10 @@ async function main() {
     }
     return null;
   };
-  const GUEST_WAIT_S = 30;
+  // (An agent that took the command shuts the guest down, on a loaded host in more than half a minute.
+  // Nobody may listen to the button.)
+  const AGENT_WAIT_S = 60;
+  const BUTTON_WAIT_S = 30;
   // Presses the power button; false if no driver in the guest took it (or the worker, busy or
   // replaying a log, didn't answer).
   const pressPowerButton = () => Promise.race([wait(5000).then(() => false), new Promise((resolve) => {
@@ -3014,15 +3020,15 @@ async function main() {
     };
     // Each way the guest was asked, and how the page waits for it to do it.
     const asked = [];
-    const waitFor = async (what) => {
+    const waitFor = async (what, seconds) => {
       asked.push(what);
-      const until = performance.now() + GUEST_WAIT_S * 1000;
+      const until = performance.now() + seconds * 1000;
       for (let left; (left = Math.ceil((until - performance.now()) / 1000)) > 0;) {
         status(`${name}: ${what}, waiting for the guest to shut down (${left} s)`, false, 1500);
         await wait(Math.min(1000, until - performance.now()));
         if (done()) return;
       }
-      logEvent('power', 'info', `${name}: the guest is still on after ${GUEST_WAIT_S} s`);
+      logEvent('power', 'info', `${name}: the guest is still on after ${seconds} s`);
     };
     if (agent.open) {
       status(`${name}: asking the guest's agent`, false, 20_000);
@@ -3033,7 +3039,7 @@ async function main() {
       if (done()) return;
       if (took) {
         logEvent('power', 'info', `${name}: asked the guest's agent`);
-        await waitFor('asked the guest\'s agent');
+        await waitFor('asked the guest\'s agent', AGENT_WAIT_S);
         if (done()) return;
       }
     }
@@ -3041,7 +3047,7 @@ async function main() {
       const pressed = await pressPowerButton();
       if (done()) return;
       logEvent('power', 'info', `${name}: ${pressed ? 'pressed the machine\'s power button' : 'no driver in the guest took the power button'}`);
-      if (pressed) await waitFor('pressed the power button');
+      if (pressed) await waitFor('pressed the power button', BUTTON_WAIT_S);
       if (done()) return;
     }
     if (asked.length || off) logEvent('power', 'info', `${name}: trying a shell`);
