@@ -86,6 +86,10 @@
 //!             the files that are there; and its download, a tar, is unpacked by the guest's own tar,
 //!             with the mode and the link the guest gave it. Two more folders, added in "Files" while
 //!             the machine runs: one read-only, one removed while a file of it is open
+//!   sound     the guest plays a sine of 4 s (`aplay`, a WAV file the page put into the shared folder) on
+//!             its sound card (virtio-snd): that takes 4 s, the page plays it along, and what it plays
+//!             is the sine, not silence; the header has the volume, and "Mute" mutes. Skipped where the
+//!             image has no aplay
 //!   display   `#display=1`: fbcon on virtio-gpu, the canvas shows text, keys typed on the canvas
 //!             reach tty1's shell (a command there writes to the serial console) and redraw it.
 //!             What the guest writes to the clipboard's port before anything is done on the display
@@ -164,7 +168,7 @@ const getString = cdp_.getString;
 
 const usage =
     \\usage: e2e --wasm-vm <file> [--root <dir>] [--image <dir>] [--url <url>] [--oci <ref>]
-    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,disks,iso,export,share,display,bigram,smp8,link] [--part <n>/<m>]
+    \\           [--only prebuilt,boot,ports,apk,overlay,full,reboot,agent,power,snapshot,pause,vms,file,disks,iso,export,share,display,sound,bigram,smp8,link] [--part <n>/<m>]
     \\           [--record <file> [--record-display]]
     \\           [--desktop weston|xfce]
     \\           [--boot-snapshot <dir>]
@@ -174,7 +178,7 @@ const usage =
     \\
 ;
 
-pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, disks, iso, @"export", share, display, bigram, smp8, link };
+pub const Scenario = enum { prebuilt, boot, ports, apk, overlay, full, reboot, agent, power, snapshot, pause, vms, file, disks, iso, @"export", share, display, sound, bigram, smp8, link };
 
 /// The desktop demo's desktops (its /etc/init.d/desktop), and their first terminal's program.
 pub const Desktop = enum {
@@ -557,6 +561,7 @@ fn e2e(run: *Run) !void {
                 .iso => cdImage(&page, arena),
                 .@"export" => exportImport(&page, arena),
                 .share => share(&page, arena),
+                .sound => sound(&page, arena),
                 .display => display(&page, arena),
                 .link => link(&page, arena),
                 .smp8 => smp8(&page, arena),
@@ -2538,6 +2543,69 @@ fn share(p: *Page, arena: std.mem.Allocator) !void {
     run.log("ok: the Files panel stays open for \"Add files\", and closes with a click elsewhere", .{});
     try shareFolder(p, arena);
     try moreShares(p, arena);
+}
+
+/// What a guest plays reaches the page, on time (web/sound.js).
+fn sound(p: *Page, arena: std.mem.Allocator) !void {
+    const run = p.run;
+    try p.open(arena, .share);
+    const have, _ = try p.command(arena, "command -v aplay || echo none", 30);
+    if (std.mem.find(u8, have, "none") != null) {
+        run.log("skipped: the image has no aplay", .{});
+        return;
+    }
+    const added = try p.evaluate(arena,
+        \\(async () => { const rate = 48000, n = 4 * rate, b = new DataView(new ArrayBuffer(44 + 4 * n));
+        \\  const text = (at, s) => [...s].forEach((c, i) => b.setUint8(at + i, c.charCodeAt(0)));
+        \\  text(0, 'RIFF'); b.setUint32(4, 36 + 4 * n, true); text(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 2, true);
+        \\  b.setUint32(24, rate, true); b.setUint32(28, 4 * rate, true); b.setUint16(32, 4, true); b.setUint16(34, 16, true); text(36, 'data'); b.setUint32(40, 4 * n, true);
+        \\  for (let i = 0; i < n; i++) for (const c of [0, 1]) b.setInt16(44 + 4 * i + 2 * c, Math.round(16000 * Math.sin(2 * Math.PI * 440 * i / rate)), true);
+        \\  for (let k = 0; !window.vmShare && k < 300; k++) await new Promise((r) => setTimeout(r, 100));
+        \\  return String(await window.vmShare.add([new File([b.buffer], 'sine.wav')])); })()
+    );
+    if (!std.mem.eql(u8, added, "1")) {
+        run.log("FAIL: the page added {s} files to the share, not 1", .{added});
+        return error.CheckFailed;
+    }
+    // While it plays: how fast its frames go by, the loudest sample, and how often the page was playing.
+    _ = try p.evaluate(arena,
+        \\(() => { const e2e = window.e2eSound = { first: null, last: null, peak: 0, playing: 0, looks: 0 };
+        \\  setInterval(() => { const s = window.vmSound.stats(); if (s?.state !== 2) return;
+        \\    const now = [performance.now(), s.frames]; e2e.first ??= now; e2e.last = now; e2e.looks++; e2e.playing += s.playing; e2e.peak = Math.max(e2e.peak, s.peak); }, 20); return ''; })()
+    );
+    // (From the disk, so that it's there in time.)
+    const text = try p.check(arena, .{
+        .command = "(mountpoint -q /root/share || (mkdir -p /root/share && mount -t 9p -o trans=virtio share /root/share)) && cp /root/share/sine.wav /tmp/ && " ++
+            "cat /proc/asound/cards && TIMEFORMAT='took %R s' && time aplay -q /tmp/sine.wav; echo \"aplay: $?\"",
+        .expect = &.{ "virtio-snd", "aplay: 0" },
+        .timeout_s = 120,
+    });
+    const after = std.mem.find(u8, text, "took ") orelse return error.CheckFailed;
+    const seconds = try std.fmt.parseFloat(f64, std.mem.sliceTo(text[after + 5 ..], ' '));
+    const heard = try p.evaluate(arena,
+        \\(() => { const e = window.e2eSound, s = window.vmSound.stats(); return JSON.stringify({ seconds: (e.last[1] - e.first[1]) / 48000, rate: Math.round((e.last[1] - e.first[1]) * 1000 / (e.last[0] - e.first[0])),
+        \\  peak: e.peak, playing: e.playing / e.looks, context: s.context, underruns: s.underruns, skips: s.skips, button: !document.getElementById('sound-button').hidden }); })()
+    );
+    const Heard = struct { seconds: f64, rate: f64, peak: u32, playing: f64, context: []const u8, button: bool };
+    const h = try std.json.parseFromSliceLeaky(Heard, arena, heard, .{ .ignore_unknown_fields = true });
+    // (Longer on a busy machine: the program's start, and a guest that was too late with a buffer.)
+    if (seconds < 3.9 or seconds > 12 or h.seconds < 3 or h.seconds > 4.2 or h.rate < 30_000 or h.rate > 49_500 or h.peak < 15_900 or h.peak > 16_000 or
+        !std.mem.eql(u8, h.context, "running") or h.playing < 0.5 or !h.button)
+    {
+        run.log("FAIL: 4 s of a sine took aplay {d} s; the page: {s}", .{ seconds, heard });
+        return error.CheckFailed;
+    }
+    run.log("ok: 4 s of a sine took aplay {d} s; the page: {s}", .{ seconds, heard });
+    const muted = try p.evaluate(arena,
+        \\(() => { const click = (id) => document.getElementById(id).click(); click('sound-button'); const shown = !document.getElementById('sound-menu').hidden;
+        \\  click('sound-mute'); return new Promise((done) => setTimeout(() => { const g = window.vmSound.gain.gain.value; click('sound-mute'); click('sound-button');
+        \\    done(shown && g < 0.001 && document.getElementById('sound-menu').hidden ? 'muted' : `menu ${shown}, gain ${g}`); }, 500)); })()
+    );
+    if (!std.mem.eql(u8, muted, "muted")) {
+        run.log("FAIL: \"Mute\" in the header's sound menu: {s}", .{muted});
+        return error.CheckFailed;
+    }
+    run.log("ok: \"Mute\" mutes it", .{});
 }
 
 /// Two more shared folders, while the guest runs (web/shares.js): directories of the first one.

@@ -94,6 +94,12 @@
         <button class="btn" role="menuitemcheckbox" aria-checked="false" data-mod="meta" title="Super (the Windows key) for the next key (twice: until pressed again)">Super</button>
       </div>
     </div>
+    <button id="sound-button" class="btn" data-icon="sound" hidden aria-expanded="false" aria-controls="sound-menu">Sound</button>
+    <div id="sound-menu" class="menu" role="group" aria-label="The guest's sound" hidden>
+      <label for="sound-volume">Volume</label>
+      <input id="sound-volume" type="range" min="0" max="100" step="1">
+      <button id="sound-mute" class="btn" data-icon="sound-off">Mute</button>
+    </div>
     <button id="clipboard-button" class="btn" data-icon="clipboard" hidden title="The clipboard shared with the guest's desktop: what was copied there, and text to paste there (Ctrl+Shift+V on the display pastes this device's clipboard)">Clipboard</button>
     <button id="log-button" class="btn" data-icon="log" aria-expanded="false" aria-controls="log-panel" title="The event log: the boot, power, snapshots, the network's connects, disconnects and errors">Log<span class="count" hidden></span></button>
     <button id="menu" class="btn" data-icon="menu" aria-expanded="false" aria-controls="actions">Menu</button>

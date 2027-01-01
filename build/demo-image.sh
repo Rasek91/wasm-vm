@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the demo image: Alpine Linux for aarch64 (busybox, OpenRC, bash, curl, ssh, the QEMU guest
+# Builds the demo image: Alpine Linux for aarch64 (busybox, OpenRC, bash, curl, ssh, aplay, the QEMU guest
 # agent, which the page asks for the guest's address and to shut down: web/agent.js) with its
 # linux-virt kernel, root logged in on the console, eth0 on DHCP (with #wisp=), as an image
 # directory for ?image= (`wasm-vm image`: vm.json, kernel, initrd, chunks/).
@@ -67,7 +67,7 @@ DEMO=${DEMO:-alpine}
 WASM_VM=${WASM_VM:-$REPO/zig-out/bin/wasm-vm}
 # (MIRROR, and the functions that download and check.)
 . "$REPO/build/alpine.sh"
-PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt kbd-bkeymaps qemu-guest-agent"
+PACKAGES="alpine-base openrc busybox-openrc bash curl ssl_client ca-certificates-bundle openssh-client-default linux-virt kbd-bkeymaps qemu-guest-agent alsa-utils"
 # REPOS: <name>=<path under the mirror>, searched in this order (the first one with a package
 # wins); the first is the branch's main, the others are named in SOURCES.txt by their path
 # without the branch (community, edge/testing). A package wanted as <name>@<repository> may come
@@ -439,7 +439,7 @@ Disk writes stay in this browser (OPFS); "Reset disk" starts over. Networking: a
 (`wasm-vm wisp`) or Tailscale, on the start page's Network or in Settings, then try
   wget -qO- https://example.com     curl -I https://alpinelinux.org     apk update
 Files dropped on the page (or added with Files) are in /root/share; files copied there can be
-downloaded with the page's Files.
+downloaded with the page's Files. Sound: speaker-test -t sine -l 1, or aplay <a .wav file>.
 
 EOT
 # Networking: eth0 on DHCP (busybox udhcpc through ifupdown-ng), when the machine has a network
@@ -472,8 +472,8 @@ printf 'auto lo\niface lo inet loopback\n' > "$R/etc/network/interfaces.lo"
 # did in several: /sys (sysfs mounted debugfs, tracefs, pstore, bpf and more too), the console's log
 # level (dmesg), the login records (bootmisc) and the drivers of the devices there are, as hwdrivers
 # loads them (virtio_net with a network card; #display=: virtio-gpu, fbcon, virtio-input, evdev;
-# 9p with a shared folder), without hwdrivers' busybox mdev (devtmpfs has the device nodes), and
-# the console's keymap (wasmvm.kbd=, above). Left
+# 9p with a shared folder; virtio_snd and ALSA for the sound card), without hwdrivers' busybox mdev
+# (devtmpfs has the device nodes), and the console's keymap (wasmvm.kbd=, above). Left
 # out: modules (/etc/modules), bootmisc's /tmp cleaning and hwclock (the kernel set the clock from
 # the RTC already: osclock is the clock). OpenRC's dependency cache (savecache) stays off: a tab
 # closed during the boot leaves it empty on the disk, and the next boot then starts no service.

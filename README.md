@@ -152,6 +152,8 @@ GitHub's runners; every page but `prebuilt`'s has `?fresh=1`, so it boots):
   SHA-256 hashes; dropped again, the page asks about the files that are there; and the guest's tar
   unpacks its download to the same tree, with the mode and the link the guest gave it. And two more
   folders are shared while the machine runs, one of them read-only, and removed with a file of it open.
+- `sound`: `aplay` of a sine of 4 s, a WAV file the page put into the shared folder: it takes 4 s, and
+  the page plays it along, which isn't silence; "Mute" mutes it.
 - `display`: `#display=1`: fbcon on virtio-gpu, the canvas shows text, and a command typed on the
   canvas (keys through the virtio keyboard to tty1's shell) writes to the serial console and
   redraws the canvas; what the guest copies before that waits behind the Clipboard button, after
@@ -1423,6 +1425,17 @@ see changes made outside (on the host, from another tab) to files it has cached 
 back (at once on `sync` or fsync, else within about 30 s), so sync before using them outside.
 With it `cat` of a 12.6 MB file from OPFS or a picked folder runs at about 90 MB/s with smp=1
 (40-50 with smp=4), `cp` into the share at about 40 (20).
+
+A Linux guest has a sound card (virtio-snd; not in check mode): one playback stream, 48 kHz stereo,
+16 bits, to which ALSA converts what programs play. Linux's driver is `virtio_snd` (a module in
+Alpine's linux-virt), and the demo images have `aplay` and `speaker-test`. The page plays it with an
+AudioWorklet, 30 to 80 ms after the guest, plus the browser's own delay. Once the guest uses the
+card, "Sound" in the bar has the volume and "Mute" (remembered). Browsers allow sound only after a
+click or a key in the page: a guest that plays before that isn't held up, and the page says to click.
+Its programs never wait for the page: the card keeps the time of this computer's clock, whether
+anybody hears it or not, and stands still while the machine is paused. After a pause or a resume the
+guest's clock catches up only once the sound is over. A machine resumed from a snapshot of an older
+version has no sound card until its next boot.
 
 Give the guest a screen: with `#display=` in the page's URL it gets a virtio-gpu (2D, one
 scanout) shown on a canvas above the terminal, and a virtio-input keyboard, tablet and mouse fed

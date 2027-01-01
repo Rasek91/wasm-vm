@@ -38,6 +38,7 @@ const gpu = @import("dev/virtio/gpu.zig");
 const virgl = @import("dev/virtio/virgl.zig");
 const input = @import("dev/virtio/input.zig");
 const console = @import("dev/virtio/console.zig");
+const sound = @import("dev/virtio/sound.zig");
 const p9 = @import("dev/virtio/p9.zig");
 const nat = @import("net/nat.zig");
 const loader = @import("boot/loader.zig");
@@ -673,6 +674,22 @@ pub const Vm = struct {
         return vm.machine.attachConsole();
     }
 
+    /// Gives the machine a sound card (virtio-snd, before `boot`). Never in check mode: false there,
+    /// and if it has one already.
+    pub fn attachSound(vm: *Vm) bool {
+        if (vm.check != null) return false;
+        return vm.machine.attachSound();
+    }
+
+    /// Goes on with what the guest plays, at the host's time `now` (milliseconds), on vCPU 0's
+    /// worker. Returns how long until it's to be called again, null if nothing plays.
+    pub fn soundPoll(vm: *Vm, now: f64) ?f64 {
+        const m = &vm.machine;
+        // (Called after every slice: without the lock when nothing plays.)
+        if (!m.has_sound or !m.sound.running()) return null;
+        return locked(m, sound.Sound.poll, .{ &m.sound, now });
+    }
+
     /// Takes what the guest wrote to terminal `port` into `out`; returns how many bytes.
     pub fn consoleTake(vm: *Vm, port: u32, out: []u8) usize {
         if (!vm.machine.has_console) return 0;
@@ -743,6 +760,7 @@ pub const Vm = struct {
             defer vm.machine.bus.lock.release();
             vm.machine.gic.update();
             if (vm.machine.has_gpu) vm.machine.gpu.loaded();
+            if (vm.machine.has_sound) vm.machine.sound.loaded();
         }
         for (vm.machine.cpus[0..vm.n_cpus]) |*mb| mb.kick(smp.event_irq, true);
         if (vm.check) |c| c.reset(&vm.machine, vm.cpuState(0));
@@ -1884,6 +1902,24 @@ export fn vm_console_open(port: u32) u32 {
     return @intFromBool(instance.consoleOpen(port));
 }
 
+/// Gives the machine a sound card: virtio-snd in the next virtio-mmio slot (before `vm_boot`; not in
+/// check mode). 0 on success, else `Status.no_slot`.
+export fn vm_sound_attach() u32 {
+    return if (instance.attachSound()) 0 else @intFromEnum(Status.no_slot);
+}
+
+/// Where what the guest plays is (`sound.Ring`), for the page's AudioWorklet.
+export fn vm_sound_ring() u32 {
+    return address(&instance.machine.sound.ring);
+}
+
+/// Goes on with what the guest plays, at host time `now_ms` (milliseconds on a monotonic clock), on
+/// vCPU 0's worker. Returns how many milliseconds later it's to be called again, -1 if nothing
+/// plays.
+export fn vm_sound_poll(now_ms: f64) f64 {
+    return instance.soundPoll(now_ms) orelse -1;
+}
+
 /// Where JS puts terminal input for `vm_uart_input`.
 var input_buffer: [Pl011.rx_capacity]u8 = undefined;
 
@@ -1962,6 +1998,7 @@ test {
     _ = @import("dev/virtio/virgl.zig");
     _ = input;
     _ = console;
+    _ = sound;
     _ = @import("dev/virtio/p9.zig");
     _ = @import("dev/virtio/p9_test.zig");
     _ = @import("net/ring.zig");
@@ -2647,12 +2684,19 @@ const BusyVm = struct {
     /// after this offset.
     base: usize,
 
+    /// Queues of a device at most (virtio-console's).
+    const queues = console.n_queues;
     const tables = 0x100000;
-    const buffers = 0x1e0000;
-    const backing = 0x300000;
+    const buffers = 0x230000;
+    const backing = 0x3c0000;
     const size = 4 << 20;
     /// The machine's virtio-mmio slots, in order.
-    const Slot = enum { blk, scsi, net, p9, gpu, keyboard, tablet, mouse, console };
+    const Slot = enum { blk, scsi, net, p9, gpu, keyboard, tablet, mouse, console, sound };
+
+    comptime {
+        const n = queues * std.enums.values(Slot).len;
+        std.debug.assert(tables + 0x3000 * n <= buffers and buffers + 0x400 * 16 * n <= backing and backing + 0x5000 <= size);
+    }
 
     fn create(gpa: std.mem.Allocator, base: usize) !BusyVm {
         const tv = try TestVm.create(gpa, base + size, 2);
@@ -2674,6 +2718,7 @@ const BusyVm = struct {
         try std.testing.expect(vm.attachGpu(g, 640, 480));
         for (std.enums.values(input.Kind)) |k| _ = vm.attachInput(k).?;
         try std.testing.expect(vm.attachConsole());
+        try std.testing.expect(vm.attachSound());
         return .{ .tv = tv, .share = share, .gpu = g, .base = base };
     }
 
@@ -2694,12 +2739,13 @@ const BusyVm = struct {
             .gpu => &m.gpu.transport,
             .keyboard, .tablet, .mouse => &m.inputs[@intFromEnum(slot) - @intFromEnum(Slot.keyboard)].transport,
             .console => &m.console.transport,
+            .sound => &m.sound.transport,
         };
     }
 
     /// Queue `i` of a device, in guest RAM.
     fn queue(b: BusyVm, slot: Slot, i: u32) TestQueue {
-        return .{ .ram = b.tv.ram, .table = b.base + tables + 0x3000 * (8 * @as(usize, @intFromEnum(slot)) + i) };
+        return .{ .ram = b.tv.ram, .table = b.base + tables + 0x3000 * (queues * @as(usize, @intFromEnum(slot)) + i) };
     }
 
     /// The 4 KiB of guest RAM for the data of descriptor `i` of a queue.
@@ -2708,7 +2754,7 @@ const BusyVm = struct {
     }
 
     fn at(b: BusyVm, slot: Slot, q: u32, i: u16) usize {
-        return b.base + buffers + 0x400 * (16 * (8 * @as(usize, @intFromEnum(slot)) + q) + i);
+        return b.base + buffers + 0x400 * (16 * (queues * @as(usize, @intFromEnum(slot)) + q) + i);
     }
 
     /// Makes a chain of the descriptors `head` and `head` + 1 available: `out` for the device to read
@@ -2776,6 +2822,13 @@ const BusyVm = struct {
         std.mem.writeInt(u32, buf[0..4], kind, .little);
         for (fields, 0..) |f, i| std.mem.writeInt(u32, buf[gpu.hdr_len + 4 * i ..][0..4], f, .little);
         b.offer(.gpu, q, head, buf[0 .. gpu.hdr_len + 4 * fields.len], if (q == 0) 0x400 else 0);
+    }
+
+    /// A request to the sound card; its answer's status.
+    fn askSound(b: BusyVm, words: []const u32) u32 {
+        b.offer(.sound, 0, 0, std.mem.sliceAsBytes(words), 0x100);
+        b.notify(.sound, 0);
+        return std.mem.readInt(u32, b.buffer(.sound, 0, 1)[0..4], .little);
     }
 
     fn fill(b: BusyVm) !void {
@@ -2869,6 +2922,17 @@ const BusyVm = struct {
         _ = vm.consoleInput(0, "typed");
         for (0..3) |q| b.offer(.console, 2 * @as(u32, @intCast(q)), 2, "", 0x10);
         try std.testing.expectEqual(3, vm.uartInput("abc"));
+        // The sound: a stream in its first buffer of two, with a third one not seen yet.
+        const R = sound.R;
+        try std.testing.expectEqual(sound.S.ok, b.askSound(&.{ R.pcm_set_params, 0, 1024, 512, 0, 0x070502 }));
+        for ([_]u32{ R.pcm_prepare, R.pcm_start }) |code| try std.testing.expectEqual(sound.S.ok, b.askSound(&.{ code, 0 }));
+        const samples = [_]u8{0} ** 4 ++ [_]u8{0x11} ** 512;
+        for (0..2) |i| b.offer(.sound, 2, @intCast(2 * i), &samples, 8);
+        b.notify(.sound, 2);
+        _ = vm.soundPoll(0);
+        _ = vm.soundPoll(1);
+        b.offer(.sound, 2, 4, &samples, 8);
+        b.offer(.sound, 3, 0, "", 0x108);
         vm.machine.rtc.epoch_ms = 1_800_000_000_000;
         const rtc = vm.machine.rtc.device(0);
         rtc.write(rtc.ctx, 0, 0x004, .b32, 1_800_000_001); // RTCMR: the alarm
@@ -2931,6 +2995,9 @@ const BusyVm = struct {
                 _ = vm.consoleInput(@intCast(p), "more");
             }
             _ = vm.uartInput("more");
+            for (0..3) |i| if (vm.soundPoll(@floatFromInt(1000 * round + 4 * i))) |ms| try std.testing.expect(ms >= 0 and ms <= 200);
+            const ring = &m.sound.ring;
+            try std.testing.expect(ring.limit -% ring.pos <= sound.lead + sound.max_buffer_frames);
             _ = vm.gpuResize(800, 600);
             _ = vm.gpuReconnect();
         }
@@ -2997,6 +3064,10 @@ test "more than 4 GiB of RAM: every device's queues, buffers and data past 4 GiB
     for ([_]BusyVm.Slot{ .keyboard, .tablet, .mouse }) |k| try std.testing.expect(b.queue(k, 0).used() > 0);
     try std.testing.expectEqualStrings("typed", b.buffer(.console, 0, 3)[0..5]);
     try std.testing.expectEqual(1, b.queue(.console, 1).used());
+    // The sound: the samples in the ring, and all three buffers back by now.
+    try std.testing.expectEqual(0x1111_1111, m.sound.ring.frames[(m.sound.ring.pos -% 1) % sound.ring_frames]);
+    try std.testing.expectEqual(3, b.queue(.sound, 2).used());
+    try std.testing.expectEqual(sound.S.ok, std.mem.readInt(u32, b.buffer(.sound, 2, 1)[0..4], .little));
 }
 
 test "a snapshot with changed bytes is refused, or gives a machine that runs without a trap" {
@@ -3035,7 +3106,7 @@ test "a snapshot with changed bytes is refused, or gives a machine that runs wit
     // The table of resource 1's backing is in the data, in the last unit before resource 2's pixels.
     // One that points outside RAM is dropped with the backing: the guest's transfer from it fails.
     const table = bad.data.len - 5 * gpu.unit;
-    try std.testing.expectEqual(0x300000, std.mem.readInt(u64, bad.data[table..][0..8], .little));
+    try std.testing.expectEqual(BusyVm.backing, std.mem.readInt(u64, bad.data[table..][0..8], .little));
     for ([_]u64{ 1 << 40, std.math.maxInt(u64) - 0xfff, (4 << 20) - 0xfff }) |offset| {
         std.mem.writeInt(u64, bad.data[table..][0..8], offset, .little);
         @memset(b.tv.ram, 0);

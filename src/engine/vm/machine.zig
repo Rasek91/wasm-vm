@@ -58,6 +58,7 @@ const Gpu = gpu.Gpu;
 const input = @import("../dev/virtio/input.zig");
 const Input = input.Input;
 const Console = @import("../dev/virtio/console.zig").Console;
+const Sound = @import("../dev/virtio/sound.zig").Sound;
 const Pl031 = @import("../dev/pl031.zig").Pl031;
 const Vmgenid = @import("../dev/vmgenid.zig").Vmgenid;
 const virtio_mmio = @import("../dev/virtio/mmio.zig");
@@ -72,7 +73,7 @@ pub const pl031_base: u64 = 0x0901_0000;
 pub const vmgenid_base: u64 = 0x0902_0000;
 /// The virtio-mmio slots, `virtio_mmio.size` apart; slot `i` interrupts with SPI 16 + i. Devices
 /// take them in the order they are attached (`attachDisk`, `attachDrives`, `attachNet`, `attachShare`, `attachGpu`,
-/// `attachInput`, `attachConsole`).
+/// `attachInput`, `attachConsole`, `attachSound`).
 pub const virtio_base: u64 = 0x0a00_0000;
 pub const ram_base: u64 = 0x4000_0000;
 /// The PL011's interrupt: SPI 1.
@@ -476,6 +477,9 @@ pub const Machine = struct {
     /// virtio-console (the page's extra terminals), once attached (`attachConsole`).
     console: Console,
     has_console: bool,
+    /// virtio-snd, once attached (`attachSound`).
+    sound: Sound,
+    has_sound: bool,
     /// virtio-mmio slots 0 to `n_slots` - 1 hold devices.
     n_slots: u32,
     devices: [fixed_devices + max_virtio]Device,
@@ -554,6 +558,9 @@ pub const Machine = struct {
         m.console.init(m.bus.dma(), &m.gic, 0);
         m.console.on_output = .{ .ctx = m, .f = wakeIo };
         m.has_console = false;
+        m.sound.init(m.bus.dma(), &m.gic, 0);
+        m.sound.on_play = .{ .ctx = m, .f = wakeIo };
+        m.has_sound = false;
         m.n_slots = 0;
         m.bus.devices = m.devices[0..fixed_devices];
         m.psci = false;
@@ -591,6 +598,7 @@ pub const Machine = struct {
         if (m.has_gpu) m.gpu.reset();
         for (m.inputs[0..m.n_inputs]) |*i| i.reset();
         if (m.has_console) m.console.reset();
+        if (m.has_sound) m.sound.reset();
     }
 
     /// Gives the machine another disk of `sectors` 512-byte sectors: virtio-blk in the next
@@ -695,6 +703,19 @@ pub const Machine = struct {
         return true;
     }
 
+    /// Gives the machine a sound card: virtio-snd in the next virtio-mmio slot. What the guest plays
+    /// is in its ring (`Sound.ring`), at the pace of `Sound.poll`. False if it has one already, or
+    /// no slot is left.
+    pub fn attachSound(m: *Machine) bool {
+        m.bus.lock.acquire();
+        defer m.bus.lock.release();
+        if (m.has_sound or m.n_slots == max_virtio) return false;
+        m.sound.transport.irq = virtio_irq + m.n_slots;
+        m.addSlot(m.sound.device(m.slotBase()));
+        m.has_sound = true;
+        return true;
+    }
+
     fn slotBase(m: *const Machine) u64 {
         return virtio_base + virtio_mmio.size * @as(u64, m.n_slots);
     }
@@ -718,7 +739,8 @@ pub const Machine = struct {
     }
 
     /// A disk or a CD drive has a request for the host, the network card frames, the shared directory a
-    /// request, or the extra terminals output: vCPU 0's worker handles them, so wake it.
+    /// request, the extra terminals output, or the sound card something to play: vCPU 0's worker
+    /// handles them, so wake it.
     fn wakeIo(ctx: *anyopaque) void {
         const m: *Machine = @ptrCast(@alignCast(ctx));
         m.cpus[0].kick(smp.event_io, true);

@@ -219,7 +219,8 @@ export function fitBar(bar) {
   small.addEventListener('change', soon);
 }
 
-// A notice in the corner: `level` info, ok, warn or error; `actions`: [[label, run], ...].
+// A notice in the corner: `level` info, ok, warn or error; `actions`: [[label, run], ...]. Returns
+// what takes it away.
 export function toast(level, title, text, actions = [], ms = level === 'error' ? 12_000 : 5000) {
   const box = document.getElementById('toasts');
   if (!box) return;
@@ -253,6 +254,7 @@ export function toast(level, title, text, actions = [], ms = level === 'error' ?
   box.append(t);
   while (box.children.length > 3) box.firstElementChild.remove();
   setTimeout(dismiss, ms);
+  return dismiss;
 }
 
 // The status line's chips: facts() gives [[icon, label, value, title], ...] (value bold).

@@ -7,7 +7,8 @@
 // the Wisp server's messages come from the main thread's WebSocket, and what to send goes back.
 // With a shared directory it serves that too (share.js ShareHost). With a display it attaches the
 // virtio-gpu and the input devices and hands the page's input events to them (display.js
-// DisplayHost); the page reads the display from the shared memory itself.
+// DisplayHost); the page reads the display from the shared memory itself. So it does with what the
+// guest plays, which this worker keeps on time (sound.js SoundHost).
 //
 // A disk the page pulled from an OCI registry (oci.js) is read from its pack in OPFS instead of
 // fetched, and the container's cpio (what to run) is appended to the initrd.
@@ -54,6 +55,7 @@ import { NetHost } from './net.js';
 import { appendCpio, caCpio } from './fetchnet.js';
 import { ShareHost } from './share.js';
 import { DisplayHost } from './display.js';
+import { SoundHost } from './sound.js';
 import { InputLog } from './replay.js';
 
 // Guest instructions per vm_run. Small enough that a guest printing in a loop (at least a store
@@ -86,6 +88,7 @@ let agentOpen = false; // a program in the guest has the agent's port open, as t
 let net = null;
 let share = null;
 let display = null;
+let sound = null; // the guest's sound card (sound.js SoundHost)
 let gpu = null; // the display, if it has a 3D renderer to poll (gpu=virgl)
 // Paused (for a snapshot, or for one of the page's reasons, pause.js: 'pause' and 'resume' say
 // which): the next slice waits in `parked` until no reason is left.
@@ -127,7 +130,9 @@ let thisCpu = -1;
 // one: an idle Alpine catches up an hour in under a second, Debian (systemd's services, the hourly
 // and daily jobs that came due) takes minutes. So what is left STEPS_MS after the resume goes in
 // one step at the next quiet moment (systemd may then restart the services whose watchdog it
-// overran; they come back by themselves).
+// overran; they come back by themselves). While the guest plays sound there are no steps at all: ALSA
+// takes a card that needs much longer for a buffer than it lasts for broken (an I/O error for
+// the program, after 0.1 to 0.2 s of the guest's clock), so the clock catches up after the sound.
 // Float64s: 0 the milliseconds added to the clock so far, 1 the time the snapshot sat, 2 the host's
 // time at the resume, then per vCPU the host's time of its next timer (Infinity: none) while it
 // waits for an interrupt (0 while it runs). After them Int32s: 0 the steps made, times 2 (odd while
@@ -575,7 +580,7 @@ async function snapshot(meta) {
 }
 
 async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, append, extra, entry, seed, enginePages,
-  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, place, network, shared, screen, overlay = true, imageId, resume, restore = null,
+  ramPages, jit, threshold, check, timeOrigin, rtc = null, image, place, network, shared, screen, sound: hasSound = false, overlay = true, imageId, resume, restore = null,
   replay = null, fetchCa = null, container = null, cd = null, clockJump = null, quickCatchUp: quick = false, cacheBytes, sizes = null, kept = [], prefetch = false }) {
   thisCpu = cpu;
   quickCatchUp = quick;
@@ -637,6 +642,9 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
       vm.attachConsole();
       consoles = Array.from({ length: CONSOLE_PORTS }, () => new Uint8Array(0));
     }
+    // The sound card after them (not for a snapshot from before there was one). A machine with so many
+    // devices that there's no slot left goes without.
+    if (!check && !bare && hasSound && vm.attachSound()) sound = new SoundHost(vm, memory, (message) => postMessage(message));
     // The power button after everything, so a snapshot from before there was one still fits
     // (vm/snapshot.zig `newPowerButton`).
     if (display) powerKeyboard = display.devices.keyboard;
@@ -697,7 +705,7 @@ async function start({ module, memory, mem, cpu, nCpus, bare, kernel, initrd, ap
     }
   }
   postMessage({ type: 'ready', cpu, drives, display: display && { address: display.address, devices: display.devices, virgl: display.virgl },
-    consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null, agent: consoles ? AGENT_PORT : null });
+    sound: sound && { address: sound.address }, consoles: consoles ? TERMINAL_PORTS : 0, clipboard: consoles ? CLIPBOARD_PORT : null, agent: consoles ? AGENT_PORT : null });
   clock.started = performance.now();
   // Counted from here (a resumed vCPU's count starts at the snapshot's).
   clock.insns0 = vm.insns();
@@ -732,6 +740,7 @@ function run(vm, clock, now, port, check) {
   net?.poll();
   share?.poll();
   gpu?.poll();
+  sound?.poll();
   let owed = check ? hostOwed() : null;
   const deadline = start + (disk?.busy ? DISK_SLICE_MS : SLICE_MS);
   let stop = null;
@@ -756,6 +765,7 @@ function run(vm, clock, now, port, check) {
       net?.poll();
       share?.poll();
       gpu?.poll();
+      sound?.poll();
       if (check) owed = hostOwed();
     } while (stop === 'budget' && !owed && !halting && performance.now() < deadline);
   }
@@ -796,7 +806,8 @@ function run(vm, clock, now, port, check) {
   } else if (stop === 'idle') {
     // WFI (or off): sleep until woken or the next timer interrupt is due.
     const wait = vm.idleMs();
-    const ms = Math.min(wait < 0 ? MAX_IDLE_MS : wait, MAX_IDLE_MS);
+    const idle = Math.min(wait < 0 ? MAX_IDLE_MS : wait, MAX_IDLE_MS);
+    const ms = sound ? sound.sleep(idle) : idle;
     clock.idles++;
     // A guest waking up for its timers many times a second doesn't make as many messages.
     if (end - clock.posted >= IDLE_PROGRESS_MS) {
@@ -876,7 +887,7 @@ function catchUpWhenQuiet(vm, idleMs) {
     return;
   }
   const t = hostNow();
-  const owed = vm.cpu === 0 && (disks.some((d) => d.busy) || share?.pending);
+  const owed = vm.cpu === 0 && (disks.some((d) => d.busy) || share?.pending || sound?.playing);
   f[3 + vm.cpu] = idleMs === null || owed ? 0 : idleMs < 0 ? Infinity : t + idleMs;
   Atomics.store(steps, 1 + vm.cpu, seen);
   const made = Atomics.load(steps, 0);

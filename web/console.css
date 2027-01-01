@@ -45,6 +45,11 @@ body:has(#display.closed) :is(#keys-button, #keys-menu, #view-button, #view-menu
 #keys-menu .keycaps .btn:hover, #keys-menu .keycaps .btn:focus-visible { background: var(--surface-3); }
 #keys-menu .keycaps .btn.on { color: #fff; background: var(--accent); border-color: transparent; }
 #keys-menu .keycaps .btn.locked { color: #fff; background: #c26a2c; border-color: transparent; }
+/* The sound's volume and mute, under their button (sound.js puts it there) */
+#sound-button[aria-expanded="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); background: var(--accent-soft); }
+#sound-menu { top: calc(100% + 2px); left: 6px; width: 220px; }
+#sound-menu label { padding: 4px 10px 0; color: var(--muted); font-size: 13px; }
+#sound-menu input { min-height: 32px; padding: 0 4px; border: 0; background: none; accent-color: var(--accent); }
 #clipboard-button.new { color: var(--accent-text); background: var(--accent); border-color: transparent; }
 /* The network's state in a word or two (main.js netBadge: its class is error, warn, ok or none) */
 #net-state { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 34vw; height: 26px; padding: 0 10px;

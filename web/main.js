@@ -338,6 +338,8 @@ import { accept, accepted, keepAnswer, keepLinkSecrets, linkQuestion, linkSecret
 import { Pauses } from './pause.js';
 import { fullCard, watchSpace } from './space.js';
 import { askStart, dismissable, eventLog, fileName, fitBar, onTheme, saveFile, statusChips, terminalTheme, themeButton, toast } from './ui.js';
+import { Sound } from './sound.js';
+import { RUNNING } from './sound-worklet.js';
 import { copyOrSave, screenPng, terminalText } from './screenshot.js';
 import { cameFrom, cdsOf, createVm, defaultPlace, drivesOf, displayOf, fileOfVm, fitsDisks, hasWrites, heldLocks, holdVm, leftOffAs, listVms, openDefault, otherDisks, placeOf, readVm, removeVm, showRunning, suspendedAs,
   updateVm, vmDisks, vmLock, vmSnapshots } from './vms.js';
@@ -931,6 +933,14 @@ const views = screenMenu(viewButton, viewMenu, (b) => {
   viewChosen(b.dataset.view);
   views.close();
 }, showView);
+
+// The guest's sound: its volume and mute, in the header once the guest uses it (sound.js).
+const soundMenu = document.getElementById('sound-menu');
+const soundButton = document.getElementById('sound-button');
+const sound = new Sound({ button: soundButton, menu: soundMenu, slider: document.getElementById('sound-volume'), mute: document.getElementById('sound-mute') },
+  { toast, log: (level, text) => logEvent('sound', level, text) });
+dismissable(soundMenu, [soundButton], () => sound.open(false));
+window.vmSound = sound; // (tests)
 
 // "Screenshot": the guest's screen, while it's shown and on, else the text of the terminal shown.
 // window.vmScreenshot is the last one, for the tests: { blob, copied }.
@@ -1981,6 +1991,8 @@ async function main() {
       taken: network.mode !== 'fetch', mac: (!check && vm?.mac) || null }, fetchCa,
     shared: share && { kind: share.kind, dir: share.dir, handle: share.handle, tag: share.tag, readOnly: share.readOnly },
     screen: screen && { width: screen.width, height: screen.height, large: screen.large, virgl: kinds.gl, venus: kinds.venus, windowPages },
+    // (A machine from a snapshot of before there was a sound card goes on without; its next boot has one.)
+    sound: !check && !bare && (!snapshot || !!snapshot.devices?.sound),
     sizes };
 
   // The machine's CD drives (not in check mode, whose recording has no such changes).
@@ -2132,19 +2144,22 @@ async function main() {
         };
         for (const w of workers) w.postMessage({ type: 'pause' });
       })]);
-      const pauseMs = performance.now() - t0;
+      const pausedAt = performance.now();
+      const pauseMs = pausedAt - t0;
       // The vCPUs go on once the state is saved (its data copied aside), before it's all written.
       let pausedMs = null;
       const release = () => {
         if (pausedMs !== null) return;
         pausedMs = performance.now() - t0;
+        // (Its sound goes on where it was: worker.js catchUp. Not twice for a pause that ended meanwhile.)
+        if (sound.state === RUNNING && pauses.reasons.length === 0) holdClock(performance.now() - Math.max(pausedAt, heldAt));
         for (const w of workers) w.postMessage({ type: 'resume' });
       };
       // clockOrigin: the host's time when the guest's clock was zero (caught up or not yet), so a
       // resume knows how long ago the snapshot was taken.
       const meta = { id: newId(), created: Date.now(), imageId: imageHex, image: pulled?.name ?? imageUrl ?? kernel ?? bare ?? ownFile?.name ?? vm?.name, search: location.search,
         engine: engineHash, mem, smp: nCpus, ram: ramMiB, clockOrigin: options.timeOrigin - clockMs, ...(check ? { check: true } : {}), ...marks, ...about,
-        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, shares: more.about(), display: screen && { width: screen.width, height: screen.height, ...(screen.large ? { large: true } : {}) } } };
+        devices: { disks: image?.disks.length ?? 0, net: network !== null, share: share?.name ?? null, shares: more.about(), display: screen && { width: screen.width, height: screen.height, ...(screen.large ? { large: true } : {}) }, sound: options.sound } };
       try {
         const done = await Promise.race([stopped, new Promise((resolve, reject) => {
           snapshots.done = { resolve, reject, saved: release };
@@ -2414,7 +2429,9 @@ async function main() {
   // The guest's clock after `ms` paused: it goes on from where it paused, and catches up in steps, at
   // its quiet moments, as after a resume (worker.js catchUp; the steps made, times 2, odd while a worker
   // makes one: so is this). Check mode's clock follows the instructions.
+  let heldAt = 0;
   const holdClock = (ms) => {
+    heldAt = performance.now();
     const jump = options.clockJump;
     if (!jump || !(ms > 0)) return;
     const f = new Float64Array(jump, 0, 3);
@@ -2697,6 +2714,9 @@ async function main() {
         agent.start(agentPort, (message) => workers[0]?.postMessage(message));
         // (A clock that catches up is set after that, if it is still off: 'caught-up'.)
         if (window.vmResumed && boots === 1 && clockMs > 0 && !catchUp) agent.resumed();
+        if (data.sound) sound.attach(memory, data.sound.address);
+        else if (options.sound) logEvent('sound', 'warn', 'this machine has no sound card: its other devices leave no room for one');
+        options.sound = !!data.sound;
         if (data.display) {
           display = new Display({ memory, address: data.display.address, area: displayArea,
             canvas: document.getElementById('screen'), cursorCanvas: document.getElementById('cursor'),
@@ -2722,6 +2742,9 @@ async function main() {
             },
           });
         }
+        break;
+      case 'sound':
+        sound.changed(data.state);
         break;
       case 'inputs':
         inputLog.push(...data.entries);
@@ -2919,6 +2942,7 @@ async function main() {
     guestClipboard.stop();
     clipboardPort = agentPort = null;
     agent.start(null, null);
+    sound.detach();
     if (display) {
       display.close();
       display = null;
@@ -3194,7 +3218,7 @@ async function main() {
     snapshot = restored = savedOff = null;
     clockMs = 0;
     if (!check) options.clockJump = newClockJump(0);
-    Object.assign(options, { memory, resume: null, restore: null, timeOrigin: performance.timeOrigin + performance.now() });
+    Object.assign(options, { memory, resume: null, restore: null, sound: !check && !bare, timeOrigin: performance.timeOrigin + performance.now() });
     cpus = freshCpus();
     uartAt = 0;
     uartPending.clear();
